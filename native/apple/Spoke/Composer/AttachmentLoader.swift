@@ -16,6 +16,11 @@ enum AttachmentError: LocalizedError, Equatable {
 }
 
 enum AttachmentLoader {
+    /// Keeps the slow part of `load` off the main actor.
+    @Sendable static func loadInBackground(_ url: URL, remaining: Int, limit: Int) async throws -> ComposeAttachment {
+        try await Task.detached { try load(url, remaining: remaining, limit: limit) }.value
+    }
+
     /// Reads a file the user picked. Checks the size first so a huge file is never loaded.
     static func load(_ url: URL, remaining: Int, limit: Int) throws -> ComposeAttachment {
         let hasAccess = url.startAccessingSecurityScopedResource()

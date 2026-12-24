@@ -12,10 +12,10 @@ enum DraftIssue: Equatable, Hashable, Sendable {
 
     var message: String {
         switch self {
-        case .noAccount: return "Choose an account to send from."
+        case .noAccount: return "This message has no account to send from. Start a new message from an account."
         case .accountUnavailable: return "The account for this message is not signed in on this device."
         case .noRecipients: return "Add at least one recipient."
-        case .incompleteAddress(let text): return "“\(text)” is not a complete email address."
+        case .incompleteAddress(let text): return "“\(text)” is not one complete email address."
         case .sendTimePassed: return "The scheduled time has passed. Choose another time, or remove it to send now."
         case .reminderTooEarly: return "The follow-up reminder must be after the message is sent."
         case .attachmentsTooLarge(let limit):

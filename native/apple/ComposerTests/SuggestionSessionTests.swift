@@ -89,11 +89,9 @@ final class SuggestionSessionTests: XCTestCase {
         await wait { self.session.phase == .ready }
 
         XCTAssertNil(session.accept(.replaceMessage, into: draft, reviewedMessage: "", threadVersion: "v2"))
-        var other = draft
-        other.accountId = "personal"
+        var other = ComposeDraft(id: draft.id, accountId: "personal", threadId: draft.threadId)
         XCTAssertNil(session.accept(.replaceMessage, into: other, reviewedMessage: "", threadVersion: "v1"))
-        other = draft
-        other.id = "d2"
+        other = ComposeDraft(id: "d2", accountId: draft.accountId, threadId: draft.threadId)
         XCTAssertNil(session.accept(.replaceMessage, into: other, reviewedMessage: "", threadVersion: "v1"))
         XCTAssertEqual(session.fit(with: draft, threadVersion: "v1"), .unchanged)
     }
@@ -109,6 +107,27 @@ final class SuggestionSessionTests: XCTestCase {
         await fulfillment(of: [ended], timeout: 2)
         XCTAssertEqual(session.text, "Early")
         XCTAssertEqual(session.phase, .stopped)
+    }
+
+    func testClearingOrStoppingRightAwayNeverCallsTheHandler() async {
+        var called: [String] = []
+        func start(_ name: String) {
+            session.start(
+                SuggestionRequest(draft: reply(""), threadVersion: nil, action: .write, instruction: name)
+            ) { request in
+                called.append(request.instruction)
+                return Stream { $0.yield(.text(request.instruction)); $0.finish() }
+            }
+        }
+        start("cleared")
+        session.clear()
+        start("stopped")
+        session.stop()
+        start("replaced")
+        start("kept")
+        await wait { self.session.phase == .ready }
+        XCTAssertEqual(called, ["kept"])
+        XCTAssertEqual(session.text, "kept")
     }
 
     func testNewRequestIgnoresTheOldHandler() async {
@@ -175,6 +194,27 @@ final class SuggestionSessionTests: XCTestCase {
         XCTAssertEqual(request.text, "Can do.")
         let everything = String(describing: request)
         for secret in ["555", "private", "dana@example.com"] { XCTAssertFalse(everything.contains(secret)) }
+    }
+
+    func testRequestLeavesOutASignatureWithoutTheTrailingSpace() {
+        for separator in ["--", "--  ", "\u{2014}"] {
+            for tail in ["", "\n\nOn 3 June, dana@example.com wrote:\n> private\nInline 555"] {
+                let draft = reply("Can do.\n\n\(separator)\nSam\n+1 555 0100" + tail)
+                let request = SuggestionRequest(draft: draft, threadVersion: nil, action: .shorten, instruction: "")
+                XCTAssertEqual(request.text, "Can do.")
+            }
+        }
+    }
+
+    func testDisclosureSaysWhatIsAndIsNotLeftOut() throws {
+        let access = ComposerAIAccess.allowed(destination: "Example AI", sharedContext: "this thread")
+        let plain = try XCTUnwrap(access.disclosure(for: "Hi"))
+        for part in ["Example AI", "this thread", "what you ask for", "A signature without that line counts as your text"] {
+            XCTAssertTrue(plain.contains(part), part)
+        }
+        XCTAssertFalse(plain.contains("quoted lines"))
+        XCTAssertTrue(try XCTUnwrap(access.disclosure(for: "Yes\n> Friday?\nFriday")).contains("quoted lines in it"))
+        XCTAssertNil(ComposerAIAccess.off.disclosure(for: "Hi"))
     }
 
     func testAssistanceIsOffByDefault() {

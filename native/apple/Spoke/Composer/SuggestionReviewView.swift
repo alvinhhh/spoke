@@ -5,7 +5,7 @@ struct SuggestionReviewView: View {
     let session: SuggestionSession
     let access: ComposerAIAccess
     let fit: SuggestionFit
-    /// The user's current text, without signature or quoted history.
+    /// The user's current text, up to the signature line or a quote at the end.
     let message: String
     let canAccept: Bool
     /// Held by the composer, so they survive a change of layout.
@@ -69,15 +69,15 @@ struct SuggestionReviewView: View {
             EmptyView()
         case .unavailable(let reason):
             ComposerNotice(symbol: "exclamationmark.circle", text: reason)
-        case .allowed(let destination, let sharedContext):
+        case .allowed:
             if session.phase != .idle { review }
-            if session.phase != .streaming { form(destination: destination, sharedContext: sharedContext) }
+            if session.phase != .streaming { form }
         }
     }
 
     // MARK: Request
 
-    @ViewBuilder private func form(destination: String, sharedContext: String?) -> some View {
+    @ViewBuilder private var form: some View {
         if session.phase != .idle { Divider() }
         Picker("Action", selection: $action) {
             ForEach(SuggestionAction.allCases) { Text($0.title).tag($0) }
@@ -91,7 +91,7 @@ struct SuggestionReviewView: View {
                 .focused(isInstructionFocused)
                 .accessibilityLabel(action.instructionLabel)
         }
-        Text(disclosure(destination: destination, sharedContext: sharedContext))
+        Text(access.disclosure(for: message) ?? "")
             .font(.caption).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
         if action.needsText, !hasText {
@@ -107,11 +107,6 @@ struct SuggestionReviewView: View {
     private var canRequest: Bool {
         let hasInstruction = !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return canAccept && (hasText || !action.needsText) && (hasInstruction || !action.needsInstruction)
-    }
-
-    private func disclosure(destination: String, sharedContext: String?) -> String {
-        let shared = sharedContext.map { "your text, the subject and \($0)" } ?? "your text and the subject"
-        return "Uses \(shared). Processed by \(destination). Recipients, attachments and your signature are left out."
     }
 
     // MARK: Review

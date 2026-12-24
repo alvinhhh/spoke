@@ -102,7 +102,8 @@ struct ComposerStatus: Equatable, Sendable {
 /// Callbacks to the host. All run on the main actor.
 struct ComposerActions {
     /// Called synchronously with the full draft after every user edit, including the last
-    /// one before closing. The host orders and coalesces the writes.
+    /// one before closing. It is the same value, with the same new `revision`, that was just
+    /// written to the binding. The host orders and coalesces the writes.
     var autosave: @MainActor (ComposeDraft) -> Void
     /// Puts the draft in the outbox. Return once it is stored durably, and set
     /// `ComposerStatus.outbox` before returning. Throw if it could not be queued.
@@ -148,6 +149,22 @@ enum ComposerAIAccess: Equatable, Sendable {
         if case .allowed = self { return true }
         return false
     }
+
+    /// Says what a request for this message would hand over, or nil if suggestions cannot be used.
+    func disclosure(for message: String) -> String? {
+        guard case .allowed(let destination, let sharedContext) = self else { return nil }
+        let context = sharedContext.map { ", and also \($0)" } ?? ""
+        var parts = [
+            "Uses your text, the subject and what you ask for here\(context).",
+            "Processed by \(destination).",
+            "Recipients and attachments are not added.",
+            "Your text stops at a “--” line or at a quoted message at the end. A signature without that line counts as your text.",
+        ]
+        if MessageBody(message).messageHasQuotedLines {
+            parts.append("Your text has quoted lines in it, and those are included.")
+        }
+        return parts.joined(separator: " ")
+    }
 }
 
 enum SuggestionAction: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
@@ -178,8 +195,9 @@ enum SuggestionAction: String, CaseIterable, Codable, Equatable, Sendable, Ident
     var needsText: Bool { self != .write }
 }
 
-/// Everything the composer hands over for a suggestion. Recipients, attachments, the
-/// signature and quoted history are left out on purpose.
+/// Everything the composer hands over for a suggestion. Recipients and attachments are left
+/// out, and so is all text from the first signature separator or a quote at the end. A
+/// signature or quote that is not marked as one cannot be told apart from the user's text.
 struct SuggestionRequest: Equatable, Sendable, Identifiable {
     var id: UUID
     var draftId: String

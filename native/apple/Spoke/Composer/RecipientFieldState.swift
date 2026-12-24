@@ -10,17 +10,48 @@ struct Recipient: Equatable, Sendable, Identifiable {
     init(_ text: String, id: UUID = UUID()) {
         self.id = id
         raw = text.trimmingCharacters(in: .whitespaces)
-        if raw.hasSuffix(">"), let open = raw.lastIndex(of: "<") {
-            address = raw[raw.index(after: open)...].dropLast().trimmingCharacters(in: .whitespaces)
-            name = raw[..<open]
-                .trimmingCharacters(in: .whitespaces)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-                .replacingOccurrences(of: "\\\"", with: "\"")
+        if let parts = Self.parts(of: raw) {
+            (name, address) = parts
         } else {
-            address = raw
+            // Not valid as an address, so it is shown and kept whole.
             name = ""
+            address = raw
         }
     }
+
+    /// Splits `Dana <dana@example.com>`. Returns nil if there is any other way to read it, such
+    /// as two recipients with no comma between them.
+    private static func parts(of raw: String) -> (name: String, address: String)? {
+        guard raw.hasSuffix(">"), let open = raw.lastIndex(of: "<") else { return nil }
+        let address = raw[raw.index(after: open)...].dropLast().trimmingCharacters(in: .whitespaces)
+        let label = raw[..<open].trimmingCharacters(in: .whitespaces)
+        guard !address.isEmpty else { return nil }
+
+        var unquoted = ""
+        var isQuoted = false, isEscaped = false
+        for character in label {
+            if isEscaped {
+                isEscaped = false
+            } else if isQuoted, character == "\\" {
+                isEscaped = true
+            } else if character == "\"" {
+                isQuoted.toggle()
+            } else if !isQuoted {
+                unquoted.append(character)
+            }
+        }
+        // An address outside quotes may be another recipient, unless it repeats this one.
+        let isAmbiguous = unquoted.contains("@") && label.caseInsensitiveCompare(address) != .orderedSame
+        guard !isQuoted, !isAmbiguous, !unquoted.contains(where: { "<>".contains($0) }) else { return nil }
+
+        let name = label
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            .replacingOccurrences(of: "\\\"", with: "\"")
+        return (name, address)
+    }
+
+    /// What goes in the draft: the address alone, or the text as typed if it is not valid.
+    var serialized: String { isValid ? address : raw }
 
     /// The name alone would be misleading if it looks like some other address.
     var displayName: String { name.isEmpty || name.contains("@") ? raw : name }
@@ -39,7 +70,7 @@ struct Recipient: Equatable, Sendable, Identifiable {
     }
 }
 
-/// Edits one recipient line. `serialized` always includes text that is still being typed,
+/// Edits one recipient line. Names are kept here for display. `serialized` always includes text that is still being typed,
 /// so autosave never drops a half-finished address.
 struct RecipientFieldState: Equatable, Sendable {
     private(set) var recipients: [Recipient] = []
@@ -48,8 +79,18 @@ struct RecipientFieldState: Equatable, Sendable {
     init(_ text: String = "") { load(text) }
 
     var serialized: String {
-        let pending = entry.trimmingCharacters(in: .whitespaces)
-        return (recipients.map(\.raw) + (pending.isEmpty ? [] : [pending])).joined(separator: ", ")
+        Self.join(recipients + [Recipient(entry)])
+    }
+
+    /// Rewrites a recipient line with bare addresses. Leaves a value made by `serialized` as it
+    /// is, repeats included, so it never disturbs an address that is still being typed.
+    static func bareAddresses(in text: String) -> String {
+        let (complete, rest) = split(text)
+        return join((complete + [rest]).map { Recipient($0) })
+    }
+
+    private static func join(_ recipients: [Recipient]) -> String {
+        recipients.map(\.serialized).filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     /// Takes a value from the host, unless it is the one this state just produced.

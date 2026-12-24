@@ -98,13 +98,58 @@ final class RecipientFieldStateTests: XCTestCase {
         XCTAssertEqual(state.entry, "dan")
     }
 
+    func testTwoRecipientsWithoutACommaAreRejectedWhole() {
+        for text in [
+            "Alice <a@example.com> Bob <b@example.com>", "<a@example.com> <b@example.com>",
+            "a@example.com Bob <b@example.com>", "a@example.com <b@example.com>",
+            "\"Alice\" <a@example.com> \"Bob\" <b@example.com>", "\"Alice <a@example.com>, Bob <b@example.com>",
+            "Alice <a@example.com, Bob <b@example.com>", "a@example.com b@example.com",
+        ] {
+            let state = RecipientFieldState(text)
+            XCTAssertEqual(state.recipients.map(\.raw), [text])
+            XCTAssertEqual(state.recipients.map(\.isValid), [false], text)
+            XCTAssertEqual(state.recipients.first?.displayName, text, "The user must see both")
+            XCTAssertEqual(state.serialized, text)
+            let draft = ComposeDraft(id: "d", accountId: "work", to: text)
+            let identity = ComposerIdentity(accountId: "work", label: "Work", name: "", address: "")
+            XCTAssertEqual(draft.issues(identities: [identity], attachmentLimit: 1), [.incompleteAddress(text)])
+        }
+    }
+
+    func testARejectedEntryIsNotMistakenForARepeat() {
+        let state = RecipientFieldState("b@example.com, Alice <a@example.com> Bob <b@example.com>, Dana <>, Sam <>")
+        XCTAssertEqual(state.recipients.count, 4)
+    }
+
+    func testCompleteRecipientsAreWrittenAsBareAddresses() {
+        var state = RecipientFieldState("\"Reyes, Dana\" <dana@example.com>; Sam <sam@d.co>\na@b.co <a@b.co>")
+        XCTAssertEqual(state.serialized, "dana@example.com, sam@d.co, a@b.co")
+        XCTAssertEqual(state.recipients[0].displayName, "Reyes, Dana")
+        let ids = state.recipients.map(\.id)
+        state.sync(from: "dana@example.com, sam@d.co, a@b.co")
+        XCTAssertEqual(state.recipients.map(\.id), ids, "The echo must not lose the names on screen")
+
+        state.type("Kim <kim@e.co>")
+        XCTAssertEqual(state.serialized, "dana@example.com, sam@d.co, a@b.co, kim@e.co")
+    }
+
+    func testRewritingALineLeavesTypingAlone() {
+        // The second address repeats the first until its last letter is typed.
+        var state = RecipientFieldState("dan@example.co")
+        for text in ["d", "dan@example.co", "dan@example.com", "Dan <d@e", "\"Dan", "Dan <d@e.co>", "x y"] {
+            state.type(text)
+            XCTAssertEqual(state.entry, text)
+            XCTAssertEqual(RecipientFieldState.bareAddresses(in: state.serialized), state.serialized)
+        }
+    }
+
     func testNamesWithCommasAndPastedLists() {
         let text = "\"Reyes, Dana\" <dana@example.com>; b@c.co\nSam <sam@d.co>"
         let state = RecipientFieldState(text)
         XCTAssertEqual(state.recipients.map(\.address), ["dana@example.com", "b@c.co", "sam@d.co"])
         XCTAssertEqual(state.recipients[0].name, "Reyes, Dana")
         XCTAssertTrue(state.recipients.allSatisfy(\.isValid))
-        XCTAssertEqual(RecipientFieldState(state.serialized).recipients.map(\.raw), state.recipients.map(\.raw))
+        XCTAssertEqual(RecipientFieldState(state.serialized).recipients.map(\.address), state.recipients.map(\.address))
     }
 
     func testLineBreaksNeverReachTheHeader() {
@@ -122,7 +167,8 @@ final class RecipientFieldStateTests: XCTestCase {
 
     func testRepeatsAreDroppedAndMisleadingNamesShown() {
         XCTAssertEqual(RecipientFieldState("a@b.co, A@B.co").recipients.count, 1)
-        let recipient = Recipient("boss@work.example <other@elsewhere.example>")
+        let recipient = Recipient("\"boss@work.example\" <other@elsewhere.example>")
+        XCTAssertTrue(recipient.isValid)
         XCTAssertEqual(recipient.displayName, recipient.raw)
     }
 
@@ -138,7 +184,8 @@ final class MessageBodyTests: XCTestCase {
     private let samples = [
         "", "Hi", "Hi\n\n", "-- \nSam", "\n\n-- \nSam", "Hi\n\n-- \nSam\n\nOn 3 June, a@b.co wrote:\n> x\n>\n> y\n",
         "Hi\r\n\r\n-- \r\nSam", "> only quote", "a\n> b\nc", "-- ", "Hi\n\n---------- Forwarded message ---------\nFrom: x",
-        "On Mon, Dana Reyes\nwrote:\n> hello",
+        "On Mon, Dana Reyes\nwrote:\n> hello", "Hi\n--\nSam", "Hi\r\n--\r\nSam\r\n\r\n> x\r\nanswer", "--",
+        "Hi\n\n-- \nSam\n\nOn 3 June, a@b.co wrote:\n> x\nanswer\n> y", "a\n-- \n> b\n-- \nc", "a\n--\nb\n\n-- \nSam",
     ]
 
     func testPartsAlwaysJoinBack() {
@@ -161,22 +208,67 @@ final class MessageBodyTests: XCTestCase {
         XCTAssertEqual(MessageBody("Hi\n\n-- \nSam" + quote).replacingSignature(with: nil), "Hi" + quote)
     }
 
-    func testChangingAccountNeverKeepsTheOtherSignature() {
-        let signatures = [
-            ComposerSignature(id: "1", accountId: "personal", name: "P", text: "Sammy"),
-            ComposerSignature(id: "2", accountId: "work", name: "W", text: "Sam, Ops", isDefault: true),
-        ]
-        var draft = ComposeDraft(id: "d", accountId: "personal", body: "Hi\n\n-- \nSammy")
-        XCTAssertTrue(draft.changeAccount(to: "work", signatures: signatures))
-        XCTAssertEqual(draft.body, "Hi\n\n-- \nSam, Ops")
+    func testChangingTheSignatureKeepsHistoryAndInlineAnswers() {
+        let history = "\n\nOn 3 June, a@b.co wrote:\n> Friday?"
+        for tail in [
+            history + "\nYes, Friday.", history + "\nYes.\n> And price?", history + "\nYes.\n> And price?\nUSD 650",
+            history + "\n\nYes.\n\n> And price?\n\n\n", "\n\nDana schreef:\n> Friday?\nYes",
+            "\nOn Mon, Dana Reyes\nwrote:\n\n> Friday?\nYes",
+        ] {
+            let body = MessageBody("Hi\n\n-- \nSam\n+1 555" + tail)
+            XCTAssertEqual(body.message, "Hi")
+            XCTAssertEqual(body.replacingSignature(with: nil), "Hi" + tail)
+            XCTAssertEqual(body.replacingSignature(with: "New"), "Hi\n\n-- \nNew" + tail)
+            XCTAssertEqual(body.replacingMessage(with: "Hello"), "Hello\n\n-- \nSam\n+1 555" + tail)
+        }
+    }
 
-        draft.body = "Hi\n\n-- \nSam, edited"
-        XCTAssertFalse(draft.changeAccount(to: "personal", signatures: signatures), "Edited text needs a look")
-        XCTAssertEqual(draft.body, "Hi\n\n-- \nSam, edited")
+    func testTextBelowTheSignatureIsKept() {
+        let body = MessageBody("Hi\n\n-- \nSam\n\nPS: call me")
+        XCTAssertEqual(body.replacingSignature(with: nil), "Hi\n\nPS: call me")
+        XCTAssertEqual(body.replacingSignature(with: "New"), "Hi\n\n-- \nNew\n\nPS: call me")
+        XCTAssertTrue(body.keepsTextBelowSeparator())
+        XCTAssertFalse(MessageBody("Hi\n\n-- \nSam").keepsTextBelowSeparator())
 
-        var reply = ComposeDraft(id: "r", accountId: "work", threadId: "t")
-        _ = reply.changeAccount(to: "personal", signatures: signatures)
-        XCTAssertEqual(reply.accountId, "work")
+        let unclear = "Hi\n\n-- \n\nIs this mine?"
+        XCTAssertEqual(MessageBody(unclear).replacingSignature(with: nil), unclear)
+    }
+
+    func testASavedSignatureIsRemovedInFull() {
+        let known = ["Sam", "Sam\n\nConfidential"]
+        for separator in ["-- ", "--", "\u{2014}"] {
+            let body = MessageBody("Hi\r\n\r\n\(separator)\r\nSam\r\n\r\nConfidential\r\n\r\nPS: mine")
+            XCTAssertEqual(body.replacingSignature(with: nil, known: known), "Hi\r\n\r\nPS: mine")
+        }
+        let body = MessageBody("Hi\n\n-- \nSam\n\nConfidential\n")
+        XCTAssertEqual(body.replacingSignature(with: nil, known: known), "Hi")
+        XCTAssertFalse(body.keepsTextBelowSeparator(known: known))
+    }
+
+    func testDashesWithoutTheSpaceEndTheMessageButAreNotDeleted() {
+        for separator in ["--", "--  ", " --", "\u{2014}"] {
+            let text = "Hi\n\n\(separator)\nSam\n+1 555"
+            let body = MessageBody(text)
+            XCTAssertEqual(body.message, "Hi")
+            XCTAssertEqual(body.signatureText, "Sam\n+1 555")
+            XCTAssertEqual(body.replacingSignature(with: nil), text)
+            XCTAssertEqual(body.replacingSignature(with: "New"), text + "\n\n-- \nNew")
+            XCTAssertTrue(body.keepsTextBelowSeparator())
+        }
+        XCTAssertEqual(MessageBody("Well -- yes\n--force\n---").message, "Well -- yes\n--force\n---")
+
+        let options = MessageBody("A\n--\nB\n\n-- \nSam")
+        XCTAssertEqual(options.message, "A")
+        XCTAssertEqual(options.replacingSignature(with: "New"), "A\n--\nB\n\n-- \nNew")
+    }
+
+    func testASecondSignatureChangeReplacesTheFirst() {
+        let quote = "\n\nOn 3 June, a@b.co wrote:\n> x"
+        for start in ["Hi", "Hi\n--\nmaybe mine", "Hi\n> old\nanswer"] {
+            let first = MessageBody(start + quote).replacingSignature(with: "One")
+            XCTAssertEqual(first, start + "\n\n-- \nOne" + quote)
+            XCTAssertEqual(MessageBody(first).replacingSignature(with: "Two"), start + "\n\n-- \nTwo" + quote)
+        }
     }
 
     func testTextEditReproducesTheNewText() {

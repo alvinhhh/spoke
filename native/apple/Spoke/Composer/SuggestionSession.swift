@@ -60,6 +60,8 @@ final class SuggestionSession {
         request = newRequest
         phase = .streaming
         task = Task { [weak self] in
+            // The task starts after this method returns, and it may have been cleared by then.
+            guard !Task.isCancelled, self?.isCurrent(newRequest) == true else { return }
             do {
                 let stream = try await handler(newRequest)
                 for try await event in stream {
@@ -97,7 +99,7 @@ final class SuggestionSession {
             return .outdated("This suggestion was written for a different message.")
         }
         guard request.accountId == draft.accountId else {
-            return .outdated("You changed the sending account. Ask for a new suggestion.")
+            return .outdated("This suggestion was written for a different account. Ask for a new one.")
         }
         guard request.threadVersion == threadVersion else {
             return .outdated("This thread has a newer message. Ask for a new suggestion.")

@@ -103,7 +103,7 @@ struct RecipientField: View {
         .padding(.trailing, isEditable ? 4 : 8)
         .padding(.vertical, 3)
         .background(ComposerStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
-        .help(recipient.isValid ? recipient.address : "Not a complete email address")
+        .help(recipient.isValid ? recipient.address : "Not one complete email address")
         .contextMenu {
             if isEditable {
                 Button("Edit") { edit(recipient) }
@@ -123,7 +123,7 @@ struct RecipientField: View {
     }
 
     private func label(for recipient: Recipient) -> String {
-        guard recipient.isValid else { return "\(recipient.raw), not a complete email address" }
+        guard recipient.isValid else { return "\(recipient.raw), not one complete email address" }
         return recipient.name.isEmpty ? recipient.address : "\(recipient.name), \(recipient.address)"
     }
 

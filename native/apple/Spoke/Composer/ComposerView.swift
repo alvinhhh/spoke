@@ -18,9 +18,11 @@ import UniformTypeIdentifiers
 ///             discard: { store.delete($0) },
 ///             openSource: { reader.show($0.messageId) }))
 ///
-/// - `draft` must update synchronously. Autosave runs after the binding is set. If saving
-///   assigns a new revision, write back only `revision`, never the whole saved draft, because
-///   the user may have typed more by then.
+/// - `draft` must update synchronously. Each edit raises `revision` by one, sets the binding
+///   and then autosaves that same value. Never write a saved draft or its revision back,
+///   because the user may have typed more by then.
+/// - The account is chosen before the composer opens and cannot be changed in it. To send from
+///   another account, open a new draft with a new ID.
 /// - `undoSendSeconds` is the outbox delay the host applies. It is only used for wording.
 /// - Suggestions are off unless `assistance` turns them on.
 struct ComposerView: View {
@@ -58,12 +60,15 @@ struct ComposerView: View {
 
     var body: some View {
         // A different draft gets fresh view state, so nothing carries over between messages.
-        ComposerContent(host: self).id(draft.id)
+        let identity = DraftIdentity(draft)
+        ComposerContent(host: self, identity: identity).id(identity)
     }
 }
 
 private struct ComposerContent: View {
     let host: ComposerView
+    /// The draft this view was made for. The binding may already hold the next one.
+    let identity: DraftIdentity
 
     @State private var suggestion = SuggestionSession()
     @State private var showsSuggestion = false
@@ -73,11 +78,11 @@ private struct ComposerContent: View {
     @State private var showsIssues = false
     @State private var sheet: ComposerSheet?
     @State private var isPickingFiles = false
-    @State private var loadingFiles = 0
+    @State private var imports = AttachmentImport()
     @State private var isSubmitting = false
     @State private var isCanceling = false
     @State private var problem: String?
-    @State private var hasLeftoverSignature = false
+    @State private var hasUnclearSignature = false
     @State private var asksAboutSubject = false
     @State private var asksToDiscard = false
     @State private var bodyHandle = BodyEditorHandle()
@@ -90,6 +95,9 @@ private struct ComposerContent: View {
     @ScaledMetric(relativeTo: .body) private var labelWidth: CGFloat = 58
 
     private var draft: ComposeDraft { host.draft }
+    private var editor: DraftEditor {
+        DraftEditor(identity: identity, draft: host.$draft, autosave: host.actions.autosave)
+    }
     private var outbox: ComposerOutboxState { host.status.outbox }
     private var canEdit: Bool { outbox.allowsEditing && !isSubmitting }
     private var snippets: [ComposerSnippet] {
@@ -144,7 +152,15 @@ private struct ComposerContent: View {
         .tint(ComposerStyle.accent)
         .background { shortcuts }
         .onAppear(perform: placeInitialFocus)
-        .onDisappear { suggestion.stop() }
+        .onDisappear {
+            suggestion.stop()
+            imports.cancel()
+        }
+        .onChange(of: canEdit) {
+            guard !canEdit, imports.isLoading else { return }
+            imports.cancel()
+            problem = "Files that were still being added were not attached."
+        }
         .onChange(of: host.assistance.threadVersion) { suggestion.stop() }
         .onChange(of: host.assistance.access) { _, access in
             if !access.isAllowed { suggestion.clear() }
@@ -159,10 +175,7 @@ private struct ComposerContent: View {
             Button("Add a subject", role: .cancel) { focus = .subject }
         }
         .confirmationDialog("Discard this draft?", isPresented: $asksToDiscard, titleVisibility: .visible) {
-            Button("Discard draft", role: .destructive) {
-                suggestion.clear()
-                host.actions.discard(draft)
-            }
+            Button("Discard draft", role: .destructive) { discard() }
             Button("Keep draft", role: .cancel) {}
         } message: {
             Text("The text and attachments will be deleted.")
@@ -175,11 +188,19 @@ private struct ComposerContent: View {
     /// while the message is in the outbox.
     private func edit(_ change: (inout ComposeDraft) -> Void) {
         guard canEdit else { return }
-        var next = draft
-        change(&next)
-        guard next != draft else { return }
-        host.draft = next
-        host.actions.autosave(next)
+        editor.apply(change)
+    }
+
+    private func close() {
+        imports.cancel()
+        host.actions.close()
+    }
+
+    private func discard() {
+        guard canEdit, let discarded = editor.current else { return }
+        suggestion.clear()
+        imports.cancel()
+        host.actions.discard(discarded)
     }
 
     private func placeInitialFocus() {
@@ -198,9 +219,9 @@ private struct ComposerContent: View {
 
     private var topBar: some View {
         HStack(spacing: 12) {
-            Button("Close") { host.actions.close() }
+            Button("Close") { close() }
                 .help(ComposerCommand.close.help)
-            Text(draft.isIdentityLocked ? "Reply" : "New message")
+            Text(draft.threadId == nil ? "New message" : "Reply")
                 .font(.headline)
                 .lineLimit(1)
                 .accessibilityAddTraits(.isHeader)
@@ -313,40 +334,18 @@ private struct ComposerContent: View {
         }
     }
 
-    @ViewBuilder private var sender: some View {
+    /// The account is fixed before the composer opens, so this only shows it.
+    private var sender: some View {
         let current = host.identities.first { $0.accountId == draft.accountId }
         let title = current.map { "\($0.label): \($0.address)" }
-        if draft.isIdentityLocked {
-            Label(title ?? "Account not available", systemImage: "lock")
-                .padding(.vertical, 4)
-                .help("Replies are sent from the account that received the message.")
-                .accessibilityLabel("From \(title ?? "an account that is not available")")
-                .accessibilityHint("Replies are sent from the account that received the message.")
-        } else {
-            Menu {
-                ForEach(host.identities) { identity in
-                    Button { changeAccount(to: identity.accountId) } label: {
-                        if identity.accountId == draft.accountId {
-                            Label("\(identity.label): \(identity.address)", systemImage: "checkmark")
-                        } else {
-                            Text("\(identity.label): \(identity.address)")
-                        }
-                    }
-                }
-            } label: {
-                Text(title ?? "Choose an account")
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize(horizontal: false, vertical: true)
+        let reason = draft.threadId == nil
+            ? "To send from another account, start a new message there."
+            : "Replies are sent from the account that received the message."
+        return Label(title ?? "Account not available", systemImage: "lock")
             .padding(.vertical, 4)
-            .disabled(!canEdit)
-            .accessibilityLabel("Send from")
-            .accessibilityValue(title ?? "No account chosen")
-        }
-    }
-
-    private func changeAccount(to accountId: String) {
-        edit { hasLeftoverSignature = !$0.changeAccount(to: accountId, signatures: host.signatures) }
+            .help(reason)
+            .accessibilityLabel("From \(title ?? "an account that is not available")")
+            .accessibilityHint(reason)
     }
 
     // MARK: Notices
@@ -369,13 +368,13 @@ private struct ComposerContent: View {
             ForEach(issues, id: \.self) {
                 ComposerNotice(symbol: "exclamationmark.triangle", text: $0.message, isProblem: true)
             }
-            if hasLeftoverSignature {
+            if hasUnclearSignature {
                 ComposerNotice(
                     symbol: "signature",
-                    text: "You edited the signature, so it was kept. Check that it suits this account.",
+                    text: "Some text below the signature line was kept, because it may be yours. Check it before sending.",
                     isProblem: true
                 ) {
-                    Button("Dismiss") { hasLeftoverSignature = false }
+                    Button("Dismiss") { hasUnclearSignature = false }
                 }
             }
             if suggestion.canUndoAcceptance(in: draft), canEdit {
@@ -395,7 +394,7 @@ private struct ComposerContent: View {
     private func hasNotices(_ issues: [DraftIssue]) -> Bool {
         var hasSaveProblem = false
         if case .failed = host.status.save { hasSaveProblem = true }
-        return outbox != .editing || hasSaveProblem || problem != nil || !issues.isEmpty || hasLeftoverSignature
+        return outbox != .editing || hasSaveProblem || problem != nil || !issues.isEmpty || hasUnclearSignature
             || suggestion.canUndoAcceptance(in: draft) || draft.sendAt != nil || draft.remindAt != nil
     }
 
@@ -480,13 +479,13 @@ private struct ComposerContent: View {
     // MARK: Attachments
 
     @ViewBuilder private var attachments: some View {
-        if !draft.attachments.isEmpty || loadingFiles > 0 {
+        if !draft.attachments.isEmpty || imports.isLoading {
             Divider()
             WrappingLayout(spacing: 8) {
                 ForEach(Array(draft.attachments.enumerated()), id: \.offset) { index, attachment in
                     attachmentItem(attachment, at: index)
                 }
-                if loadingFiles > 0 {
+                if imports.isLoading {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text("Adding files…")
@@ -530,24 +529,8 @@ private struct ComposerContent: View {
         case .failure(let error):
             problem = "No files were attached. \(error.localizedDescription)"
         case .success(let urls):
-            let limit = host.attachmentLimit
-            loadingFiles += 1
-            Task {
-                var failures: [String] = []
-                for url in urls {
-                    let remaining = limit - draft.attachments.reduce(0) { $0 + $1.byteCount }
-                    do {
-                        let attachment = try await Task.detached {
-                            try AttachmentLoader.load(url, remaining: remaining, limit: limit)
-                        }.value
-                        edit { $0.attachments.append(attachment) }
-                    } catch {
-                        failures.append(error.localizedDescription)
-                    }
-                }
-                loadingFiles -= 1
-                if !failures.isEmpty { problem = failures.joined(separator: " ") }
-            }
+            guard canEdit else { return }
+            imports.start(urls, into: editor, limit: host.attachmentLimit) { problem = $0 }
         }
     }
 
@@ -594,7 +577,7 @@ private struct ComposerContent: View {
         Button(draft.sendAt == nil ? "Send" : "Schedule", systemImage: "paperplane") { send() }
             .buttonStyle(.borderedProminent)
             .tint(ComposerStyle.accentFill)
-            .disabled(loadingFiles > 0)
+            .disabled(imports.isLoading)
             .help("\(ComposerCommand.send.help). \(sendExplanation)")
             .accessibilityHint(sendExplanation)
     }
@@ -622,22 +605,29 @@ private struct ComposerContent: View {
     @ViewBuilder private var signatureItems: some View {
         ForEach(signatures) { signature in
             Button(signature.name) {
-                edit { $0.body = MessageBody($0.body).replacingSignature(with: signature.text) }
-                hasLeftoverSignature = false
+                changeSignature(to: signature.text)
             }
         }
         if signatures.isEmpty { Text("No signatures for this account") }
         Divider()
         Button("No signature") {
-            edit { $0.body = MessageBody($0.body).replacingSignature(with: nil) }
-            hasLeftoverSignature = false
+            changeSignature(to: nil)
+        }
+    }
+
+    private func changeSignature(to text: String?) {
+        let known = host.signatures.map(\.text)
+        edit {
+            let body = MessageBody($0.body)
+            hasUnclearSignature = body.keepsTextBelowSeparator(known: known)
+            $0.body = body.replacingSignature(with: text, known: known)
         }
     }
 
     /// Shortcuts live here once, because the visible buttons change with the width.
     private var shortcuts: some View {
         ZStack {
-            shortcut(.close) { host.actions.close() }
+            shortcut(.close) { close() }
             Group {
                 shortcut(.send) { send() }
                 shortcut(.sendLater) { sheet = .sendLater }
@@ -701,7 +691,7 @@ private struct ComposerContent: View {
     // MARK: Sending
 
     private func send() {
-        guard canEdit, loadingFiles == 0 else { return }
+        guard canEdit, !imports.isLoading else { return }
         let issues = draft.issues(identities: host.identities, attachmentLimit: host.attachmentLimit)
         showsIssues = !issues.isEmpty
         if let first = issues.first {
@@ -714,11 +704,11 @@ private struct ComposerContent: View {
     }
 
     private func submit() {
-        guard canEdit else { return }
+        // An empty edit still rewrites recipients the host filled in as bare addresses.
+        guard canEdit, !imports.isLoading, let submitted = editor.apply({ _ in }) else { return }
         suggestion.stop()
         problem = nil
         isSubmitting = true
-        let submitted = draft
         Task {
             do {
                 try await host.actions.queueSend(submitted)

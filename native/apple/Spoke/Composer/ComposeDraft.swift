@@ -2,11 +2,15 @@ import Foundation
 
 /// The draft exchanged with the host and stored by the engine.
 /// Times are Unix seconds. `threadId` is nil for a new message.
+///
+/// A draft keeps its `id` and `accountId` for life. The host picks the account before it opens
+/// the composer. Sending from another account takes a new draft with a new ID.
 struct ComposeDraft: Codable, Equatable, Sendable, Identifiable {
-    var id: String
-    var accountId: String
+    let id: String
+    let accountId: String
     var threadId: String?
-    /// Comma-separated addresses, as they would appear in the message header.
+    /// Comma-separated. The composer writes complete recipients as bare addresses, without
+    /// names. Anything incomplete stays as typed, and `issues` reports it.
     var to: String
     var cc: String
     var bcc: String
@@ -15,7 +19,8 @@ struct ComposeDraft: Codable, Equatable, Sendable, Identifiable {
     var attachments: [ComposeAttachment]
     var sendAt: Int64?
     var remindAt: Int64?
-    /// Owned by the host. The composer passes it through and never changes it.
+    /// Goes up by one with every edit in the composer. The host must not change it while the
+    /// draft is open.
     var revision: Int64
 
     init(
@@ -46,8 +51,8 @@ struct ComposeDraft: Codable, Equatable, Sendable, Identifiable {
         self.revision = revision
     }
 
-    /// Replies stay on the account that received the thread.
-    var isIdentityLocked: Bool { threadId != nil }
+    /// Always true. A new message is as fixed to its account as a reply is.
+    var isIdentityLocked: Bool { true }
 }
 
 struct ComposeAttachment: Codable, Equatable, Sendable {

@@ -80,6 +80,7 @@ private struct ComposerContent: View {
     @State private var isPickingFiles = false
     @State private var imports = AttachmentImport()
     @State private var isSubmitting = false
+    @State private var checking: Task<Void, Never>?
     @State private var isCanceling = false
     @State private var problem: String?
     @State private var hasUnclearSignature = false
@@ -153,6 +154,8 @@ private struct ComposerContent: View {
         .background { shortcuts }
         .onAppear(perform: placeInitialFocus)
         .onDisappear {
+            checking?.cancel()
+            host.assistance.dismiss?()
             suggestion.stop()
             imports.cancel()
         }
@@ -735,9 +738,11 @@ private struct ComposerContent: View {
             onAccept: acceptSuggestion,
             onOpenSource: host.actions.openSource,
             onClose: {
+                host.assistance.dismiss?()
                 suggestion.clear()
                 showsSuggestion = false
             })
+            .disabled(checking != nil)
     }
 
     private func requestSuggestion() {
@@ -750,17 +755,35 @@ private struct ComposerContent: View {
     }
 
     private func acceptSuggestion(_ placement: SuggestionPlacement, _ reviewedMessage: String) {
-        guard canEdit, host.assistance.access.isAllowed else { return }
-        let body = suggestion.accept(
-            placement, into: draft, reviewedMessage: reviewedMessage,
-            threadVersion: host.assistance.threadVersion)
-        guard let body else {
-            problem = "Your message changed, so the suggestion was not added. Review it again."
+        guard canEdit, checking == nil, host.assistance.access.isAllowed,
+              let requestId = suggestion.request?.id else { return }
+        let snapshot = draft
+        let version = host.assistance.threadVersion
+        guard let body = suggestion.preview(placement, into: snapshot, reviewedMessage: reviewedMessage, threadVersion: version) else {
+            problem = "The message changed. Review it again."
             return
         }
-        edit { $0.body = body }
-        showsSuggestion = false
-        bodyHandle.focus()
+        checking = Task { @MainActor in
+            defer { checking = nil }
+            do {
+                try await host.assistance.check?(requestId, snapshot, body)
+                try Task.checkCancellation()
+                guard canEdit, editor.current == snapshot, suggestion.request?.id == requestId,
+                      host.assistance.access.isAllowed,
+                      suggestion.accept(placement, into: snapshot, reviewedMessage: reviewedMessage, threadVersion: version) == body else {
+                    problem = "The draft changed. Review it again."
+                    return
+                }
+                edit { $0.body = body }
+                host.assistance.dismiss?()
+                showsSuggestion = false
+                bodyHandle.focus()
+            } catch is CancellationError {
+                return
+            } catch {
+                problem = "Couldn’t verify this suggestion. Request a new one."
+            }
+        }
     }
 
     private func announce(_ phase: SuggestionSession.Phase) {

@@ -1,0 +1,23 @@
+include:
+  - project.yml
+packages:
+  MSAL:
+    url: https://github.com/AzureAD/microsoft-authentication-library-for-objc.git
+    exactVersion: 2.19.2
+  GoogleSignIn:
+    url: https://github.com/google/GoogleSignIn-iOS.git
+    exactVersion: 10.1.0
+settings:
+  base:
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited)"
+targets:
+  SpokeMac:
+    dependencies:
+      - package: MSAL
+        product: MSAL
+  SpokeMobile:
+    dependencies:
+      - package: MSAL
+        product: MSAL
+      - package: GoogleSignIn
+        product: GoogleSignIn

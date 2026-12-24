@@ -110,7 +110,7 @@ final class SuggestionSession {
     /// Returns the new body, or nil if it is not safe to apply. `reviewedMessage` is the text
     /// the user was shown next to the suggestion. If the draft has moved on since, nothing
     /// happens. The signature and quoted history are always kept.
-    func accept(
+    func preview(
         _ placement: SuggestionPlacement,
         into draft: ComposeDraft,
         reviewedMessage: String,
@@ -126,6 +126,16 @@ final class SuggestionSession {
         case .replaceMessage: body = parts.replacingMessage(with: trimmedText)
         case .addBelowMessage: body = parts.appendingToMessage(trimmedText)
         }
+        return body
+    }
+
+    func accept(
+        _ placement: SuggestionPlacement,
+        into draft: ComposeDraft,
+        reviewedMessage: String,
+        threadVersion: String?
+    ) -> String? {
+        guard let body = preview(placement, into: draft, reviewedMessage: reviewedMessage, threadVersion: threadVersion) else { return nil }
         clear()
         acceptance = Acceptance(draftId: draft.id, before: draft.body, after: body)
         return body

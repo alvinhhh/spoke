@@ -265,16 +265,22 @@ struct ComposerAssistance {
     /// Must check consent again before anything leaves the device. The stream's
     /// `onTermination` runs when the user stops the suggestion.
     var request: SuggestionHandler?
+    var check: (@MainActor (UUID, ComposeDraft, String) async throws -> Void)?
+    var dismiss: (@MainActor () -> Void)?
 
     static var off: ComposerAssistance { ComposerAssistance() }
 
     init(
         access: ComposerAIAccess = .off,
         threadVersion: String? = nil,
-        request: SuggestionHandler? = nil
+        request: SuggestionHandler? = nil,
+        check: (@MainActor (UUID, ComposeDraft, String) async throws -> Void)? = nil,
+        dismiss: (@MainActor () -> Void)? = nil
     ) {
         self.access = access
         self.threadVersion = threadVersion
         self.request = request
+        self.check = check
+        self.dismiss = dismiss
     }
 }

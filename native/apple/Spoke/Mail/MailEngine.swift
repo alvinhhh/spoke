@@ -1,0 +1,94 @@
+import Foundation
+import SpokeRust
+
+private struct Reply<T: Decodable>: Decodable {
+    let ok: Bool
+    let data: T?
+    let error: String?
+}
+
+private struct Empty: Decodable, Sendable {}
+private final class Cancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var cancelled: Bool { lock.withLock { flag } }
+    func cancel() { lock.withLock { flag = true } }
+}
+
+/// All native calls and JSON conversion run on bounded worker queues. The engine
+/// stays alive until the last outstanding continuation has returned.
+final class MailEngine: @unchecked Sendable {
+    enum Lane { case read, write, sync }
+    private let handle: UInt64
+    private let reads = DispatchQueue(label: "org.spoke.read", qos: .userInitiated)
+    private let writes = DispatchQueue(label: "org.spoke.edit", qos: .userInitiated)
+    private let network = DispatchQueue(label: "org.spoke.refresh", qos: .utility, attributes: .concurrent)
+    private let lock = NSLock()
+    private var next: UInt64 = 1
+
+    private init(handle: UInt64) { self.handle = handle }
+    deinit { let h = handle; DispatchQueue.global(qos: .utility).async { spoke_close(h) } }
+
+    // The caller must stop dispatching new work before closing. A second
+    // close is harmless, and already running calls retain the Rust instance.
+    func shutdown() async {
+        let h = handle
+        await Task.detached(priority: .utility) { spoke_close(h) }.value
+    }
+
+    static func open(directory: URL, key: String) async throws -> MailEngine {
+        try await Task.detached(priority: .userInitiated) {
+            let h = directory.path.withCString { path in key.withCString { spoke_open(path, $0) } }
+            guard h != 0 else { throw MailFailure(code: "storage") }
+            return MailEngine(handle: h)
+        }.value
+    }
+
+    func perform(_ command: MailRequest, lane: Lane = .write) async throws {
+        let _: Empty? = try await send(command, lane: lane)
+    }
+
+    func call<T: Decodable & Sendable>(_ command: MailRequest, lane: Lane = .read) async throws -> T {
+        guard let response: T = try await send(command, lane: lane) else { throw MailFailure(code: "invalid") }
+        return response
+    }
+
+    private func send<T: Decodable & Sendable>(_ command: MailRequest, lane: Lane) async throws -> T? {
+        let queue: DispatchQueue
+        switch lane { case .read: queue = reads; case .write: queue = writes; case .sync: queue = network }
+        let requestId = lock.withLock { let id = next; next &+= 1; return id }
+        let token = Cancellation()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let result: T? = try await withCheckedThrowingContinuation { continuation in
+                queue.async { [self] in
+                    do {
+                        if token.cancelled { throw CancellationError() }
+                        var input = try JSONEncoder().encode(command)
+                        input.append(0)
+                        defer { input.resetBytes(in: input.startIndex..<input.endIndex) }
+                        if token.cancelled { throw CancellationError() }
+                        let ptr = input.withUnsafeBytes { bytes in
+                            spoke_call(handle, requestId, bytes.bindMemory(to: CChar.self).baseAddress)
+                        }
+                        guard let ptr else { throw MailFailure(code: "internal") }
+                        defer { spoke_free(ptr) }
+                        if token.cancelled { throw CancellationError() }
+                        let response = Data(bytesNoCopy: ptr, count: strlen(ptr), deallocator: .none)
+                        let envelope = try JSONDecoder().decode(Reply<T>.self, from: response)
+                        guard envelope.ok else {
+                            if envelope.error == "cancelled" { throw CancellationError() }
+                            throw MailFailure(code: envelope.error ?? "internal")
+                        }
+                        continuation.resume(returning: envelope.data)
+                    } catch { continuation.resume(throwing: error) }
+                }
+            }
+            try Task.checkCancellation()
+            return result
+        } onCancel: { [handle] in
+            token.cancel()
+            spoke_cancel(handle, requestId)
+        }
+    }
+}

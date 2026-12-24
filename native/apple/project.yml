@@ -1,0 +1,81 @@
+name: Spoke
+options:
+  createIntermediateGroups: true
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+  groupSortPosition: top
+  generateEmptyDirectories: true
+settings:
+  base:
+    ARCHS: arm64
+    SWIFT_VERSION: "5.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    PRODUCT_MODULE_NAME: Spoke
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_HARDENED_RUNTIME: YES
+    SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../crates/bridge/include"
+    OTHER_LDFLAGS: ["$(inherited)", "$(SPOKE_LIB)/libspoke.a", "-framework", Security, "-framework", SystemConfiguration, "-framework", CoreFoundation, "-lz", "-liconv"]
+    SPOKE_RUST_PROFILE: release
+    "SPOKE_LIB[sdk=macosx*]": "$(SRCROOT)/../../target/$(SPOKE_RUST_PROFILE)"
+    "SPOKE_LIB[sdk=iphoneos*]": "$(SRCROOT)/../../target/aarch64-apple-ios/$(SPOKE_RUST_PROFILE)"
+    "SPOKE_LIB[sdk=iphonesimulator*]": "$(SRCROOT)/../../target/aarch64-apple-ios-sim/$(SPOKE_RUST_PROFILE)"
+    SPOKE_GOOGLE_CLIENT_ID: ""
+    SPOKE_MICROSOFT_CLIENT_ID: ""
+    SPOKE_GOOGLE_REVERSE_ID: org.spoke.mail.unregistered
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SPOKE_DEVELOPMENT"
+targetTemplates:
+  MailClient:
+    type: application
+    sources: [Spoke]
+    settings:
+      base:
+        PRODUCT_NAME: Spoke
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    scheme:
+      gatherCoverageData: false
+targets:
+  SpokeMac:
+    templates: [MailClient]
+    platform: macOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.spoke.mail.mac
+        CODE_SIGN_IDENTITY: "-"
+        COMBINE_HIDPI_IMAGES: YES
+  SpokeMobile:
+    templates: [MailClient]
+    platform: iOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.spoke.mail
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+  SpokeTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [ComposerTests, MailTests]
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: SpokeTests
+        PRODUCT_BUNDLE_IDENTIFIER: org.spoke.mail.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_IDENTITY: "-"
+        OTHER_LDFLAGS: ""
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Spoke.app/Contents/MacOS/Spoke"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: SpokeMac
+schemes:
+  SpokeTest:
+    build:
+      targets:
+        SpokeMac: all
+        SpokeTests: [test]
+    test:
+      targets: [SpokeTests]
+      config: Debug

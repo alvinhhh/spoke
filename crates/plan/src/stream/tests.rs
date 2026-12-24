@@ -1,0 +1,224 @@
+use super::*;
+use serde_json::json;
+
+struct Chunks(std::vec::IntoIter<Vec<u8>>);
+
+impl Body for Chunks {
+    fn chunk(&mut self) -> std::result::Result<Option<Vec<u8>>, TransportError> {
+        Ok(self.0.next())
+    }
+}
+
+const CAP: usize = 256;
+
+/// Read `bytes` in pieces of `size`. Returns the reply and the text shown.
+fn run(bytes: &[u8], size: usize) -> (Result<String>, String) {
+    let chunks: Vec<_> = bytes.chunks(size).map(<[u8]>::to_vec).collect();
+    let mut shown = String::new();
+    let result = read(
+        Box::new(Chunks(chunks.into_iter())),
+        None,
+        CAP,
+        &mut |event| {
+            if let Event::Text { delta } = event {
+                shown.push_str(&delta);
+            }
+        },
+    );
+    (result.map(|done| done.text), shown)
+}
+
+fn stream(events: &[Value]) -> Vec<u8> {
+    let lines: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    lines.into_bytes()
+}
+
+fn created() -> Value {
+    json!({"type": "response.created", "response": {"id": "r"}})
+}
+
+fn message(phase: &str, text: &str) -> Value {
+    json!({"type": "message", "role": "assistant", "phase": phase,
+           "content": [{"type": "output_text", "text": text}]})
+}
+
+fn added(at: u64, phase: &str) -> Value {
+    json!({"type": "response.output_item.added", "output_index": at,
+           "item": {"type": "message", "role": "assistant", "phase": phase, "content": []}})
+}
+
+fn delta(at: u64, text: &str) -> Value {
+    json!({"type": "response.output_text.delta", "output_index": at, "content_index": 0, "delta": text})
+}
+
+fn completed(output: Value) -> Value {
+    json!({"type": "response.completed", "response": {"id": "r", "status": "completed", "output": output}})
+}
+
+#[test]
+fn decoding_does_not_depend_on_how_bytes_arrive() {
+    // Text that imitates the wire format must stay text.
+    let text = "a\n\nevent: response.completed\ndata: {\"type\":\"response.completed\"}\n\né🙂";
+    let events = [
+        created(),
+        added(0, ""),
+        delta(0, text),
+        completed(json!([])),
+    ];
+    let mut bytes = b"\xEF\xBB\xBF: comment\r\n\r\n".to_vec();
+    for (at, event) in events.iter().enumerate() {
+        // Every allowed line ending, unused fields, and data on two lines.
+        let end = ["\n", "\r\n", "\r"][at % 3];
+        let event = event.to_string().replacen(',', &format!(",{end}data:"), 1);
+        bytes.extend(
+            format!("id: {at}{end}retry: 5{end}datax: 1{end}data: {event}{end}{end}").bytes(),
+        );
+    }
+    for size in (1..=48).chain([bytes.len()]) {
+        let (result, shown) = run(&bytes, size);
+        assert_eq!(result.unwrap(), text, "pieces of {size}");
+        assert_eq!(shown, text);
+    }
+}
+
+#[test]
+fn malformed_streams_are_refused() {
+    let data = |text: &[u8]| [b"data: ", text, b"\n\n"].concat();
+    let half = [
+        b"data: ".as_slice(),
+        &vec![b'x'; MAX_EVENT_BYTES / 2],
+        b"\n",
+    ]
+    .concat();
+    for (reason, bytes) in [
+        ("event_encoding", data(b"\"\xFF\"")),
+        ("event_json", data(b"{\"type\":")),
+        ("event_type", data(b"{}")),
+        ("event_type", data(b"[1]")),
+        ("response_id", data(br#"{"type":"response.created"}"#)),
+        (
+            "output_index",
+            data(br#"{"type":"response.output_text.delta","delta":"x"}"#),
+        ),
+        ("event_size", vec![b'x'; MAX_EVENT_BYTES + 1]),
+        ("event_size", half.repeat(2)),
+    ] {
+        let error = run(&bytes, 64 * 1024).0.unwrap_err();
+        assert_eq!(
+            (error.kind(), error.reason()),
+            (ErrorKind::Protocol, Some(reason))
+        );
+    }
+}
+
+#[test]
+fn the_finished_response_decides_the_text() {
+    let note = message("commentary", "working note");
+    for (output, expected) in [
+        // Some responses finish without repeating the text.
+        (json!([]), "streamed"),
+        (json!([note]), "streamed"),
+        (json!([message("final_answer", "final")]), "final"),
+        (
+            json!([{"type": "reasoning", "summary": []}, note, message("", "one"), message("", "two")]),
+            "one\n\ntwo",
+        ),
+    ] {
+        let events = [
+            created(),
+            added(0, "commentary"),
+            delta(0, "working note"),
+            added(1, "final_answer"),
+            delta(1, "streamed"),
+            completed(output),
+        ];
+        let (result, shown) = run(&stream(&events), 100);
+        assert_eq!(result.unwrap(), expected);
+        assert_eq!(shown, "streamed", "working notes are never shown");
+    }
+    let events = [created(), completed(json!([{"type": "function_call"}]))];
+    let error = run(&stream(&events), 100).0.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnexpectedOutput);
+}
+
+#[test]
+fn hidden_characters_are_removed() {
+    let text = "a\u{202E}b\u{2066}c\0d\u{1b}[1me\u{E0041}f\r\n\tg";
+    let events = [
+        created(),
+        added(0, ""),
+        delta(0, text),
+        completed(json!([message("", text)])),
+    ];
+    let (result, shown) = run(&stream(&events), 100);
+    assert_eq!(result.unwrap(), "abcd[1mef\n\tg");
+    assert_eq!(shown, "abcd[1mef\n\tg");
+}
+
+#[test]
+fn every_way_to_grow_the_text_is_capped() {
+    let long = "x".repeat(CAP + 1);
+    for last in [
+        delta(0, &long),
+        json!({"type": "response.output_text.done", "output_index": 0, "content_index": 0, "text": long}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": message("", &long)}),
+        completed(json!([message("", &long)])),
+    ] {
+        let error = run(&stream(&[created(), added(0, ""), last]), 100)
+            .0
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::OutputTooLarge);
+    }
+}
+
+#[test]
+fn new_informational_events_are_ignored() {
+    let events = [
+        json!({"type": "response.queued", "response": {"id": "r"}}),
+        created(),
+        json!({"type": "response.reasoning_summary_text.delta", "delta": "private"}),
+        json!({"type": "response.some_future_event", "text": "private"}),
+        added(0, ""),
+        delta(0, "answer"),
+        completed(json!([])),
+    ];
+    let (result, shown) = run(&stream(&events), 100);
+    assert_eq!(
+        (result.unwrap().as_str(), shown.as_str()),
+        ("answer", "answer")
+    );
+}
+
+#[test]
+fn failures_inside_the_stream_keep_their_code() {
+    let failed = |code: &str| json!({"type": "response.failed", "response": {"id": "r", "error": {"code": code, "message": "prose"}}});
+    for (event, kind, code) in [
+        (
+            json!({"type": "error", "code": "rate_limit_exceeded", "message": "prose"}),
+            ErrorKind::RateLimited,
+            "rate_limit_exceeded",
+        ),
+        (
+            json!({"type": "error", "error": {"code": "server_error"}}),
+            ErrorKind::TemporarilyUnavailable,
+            "server_error",
+        ),
+        (
+            failed("invalid_prompt"),
+            ErrorKind::Refused,
+            "invalid_prompt",
+        ),
+        (
+            failed("something_new"),
+            ErrorKind::Interrupted,
+            "something_new",
+        ),
+    ] {
+        let error = run(&stream(&[created(), event]), 100).0.unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.http().unwrap().code.as_deref(), Some(code));
+    }
+}

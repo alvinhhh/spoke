@@ -1,0 +1,26 @@
+[package]
+name = "spoke-plan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Direct ChatGPT plan sign-in and gated synthetic inference for Spoke"
+
+[dependencies]
+base64.workspace = true
+http = "1"
+httparse = "1.10"
+openidconnect = { version = "4.1", default-features = false, features = ["timing-resistant-secret-traits"] }
+rand.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+url.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+# Signs synthetic ID tokens. Same major version openidconnect uses, so no
+# second RSA implementation is built.
+rsa = { version = "0.9", features = ["sha2"] }

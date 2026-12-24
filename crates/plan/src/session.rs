@@ -1,0 +1,1107 @@
+//! One stored ChatGPT connection: its credentials, models, and requests.
+
+use crate::{
+    AccountKind, ApprovedSample, CancelToken, ConnectionId, Draft, Error, ErrorKind, Event, HostId,
+    LocalAccount, Result, SampleGoal, SamplePreview, SampleThread, SecretBytes, UsageControls,
+    UsageSnapshot,
+    client::Core,
+    endpoints,
+    error::{HttpDetail, api_error},
+    host::random_id,
+    lock,
+    oidc::{Caller, Identity, Issued, grants_plan_use},
+    sample::{DRAFT_OUTPUT_BYTES, PROBE_OUTPUT_BYTES, probe_body, sample_body},
+    secret::Secret,
+    stream::{self, Completed},
+    transport::{Limits, Request, Response, read_all},
+    usage::{TokenUsage, Usage},
+};
+use http::{
+    HeaderMap, HeaderValue, Method,
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+};
+use zeroize::Zeroizing;
+
+const RECORD_VERSION: u32 = 1;
+/// Renew this long before an access token expires.
+const RENEW_EARLY_SECS: i64 = 5 * 60;
+/// How long an unapproved preview stays valid.
+const APPROVAL_SECS: i64 = 5 * 60;
+const MAX_PREVIEWS: usize = 16;
+
+/// What the secret store holds for one connection.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Record {
+    version: u32,
+    connection: ConnectionId,
+    account: LocalAccount,
+    host_id: HostId,
+    pub(crate) client_id: String,
+    /// Set by the first verified sign-in and never replaced by another account.
+    pub(crate) identity: Option<Identity>,
+    pub(crate) session: Option<Tokens>,
+    /// The one-time "You're using your ChatGPT plan" message was due.
+    plan_welcomed: bool,
+}
+
+/// One token set. Always replaced as a whole.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Tokens {
+    access: Secret,
+    refresh: Option<Secret>,
+    /// The verified ID token, kept only as a later sign-in hint.
+    pub(crate) id_token: Secret,
+    scopes: Vec<String>,
+    saved_at: i64,
+    expires_at: i64,
+    earliest_refresh_at: Option<i64>,
+}
+
+impl Tokens {
+    pub(crate) fn new(issued: Issued, id_token: Secret, now: i64) -> Self {
+        let expires_at = now.saturating_add(issued.expires_in);
+        Self {
+            access: issued.access,
+            refresh: issued.refresh,
+            id_token,
+            // Missing scopes mean no plan use. Never assume a grant.
+            scopes: issued.scopes.unwrap_or_default(),
+            saved_at: now,
+            expires_at,
+            // The format is undocumented, so use it only when it can be a
+            // Unix time inside this token's life.
+            earliest_refresh_at: issued
+                .earliest_refresh_at
+                .filter(|at| (now..=expires_at).contains(at)),
+        }
+    }
+
+    /// Replace everything a renewal returns. RFC 6749 says an omitted scope or
+    /// refresh token is unchanged.
+    fn rotated(&self, issued: Issued, now: i64) -> Self {
+        let next = Issued {
+            refresh: issued.refresh.or_else(|| self.refresh.clone()),
+            scopes: issued.scopes.or_else(|| Some(self.scopes.clone())),
+            ..issued
+        };
+        Self::new(next, self.id_token.clone(), now)
+    }
+
+    fn may_renew(&self, now: i64) -> bool {
+        self.earliest_refresh_at.is_none_or(|at| now >= at)
+    }
+
+    fn should_renew(&self, now: i64) -> bool {
+        now >= self.expires_at || (now >= self.expires_at - RENEW_EARLY_SECS && self.may_renew(now))
+    }
+
+    fn plan_use(&self) -> bool {
+        grants_plan_use(&self.scopes)
+    }
+}
+
+impl Record {
+    pub(crate) fn new(
+        connection: ConnectionId,
+        account: LocalAccount,
+        host_id: HostId,
+        client_id: String,
+    ) -> Self {
+        Self {
+            version: RECORD_VERSION,
+            connection,
+            account,
+            host_id,
+            client_id,
+            identity: None,
+            session: None,
+            plan_welcomed: false,
+        }
+    }
+
+    fn seal(&self) -> Result<SecretBytes> {
+        serde_json::to_vec(self)
+            .map(SecretBytes::new)
+            .map_err(|_| Error::because(ErrorKind::SecretStore, "encode"))
+    }
+
+    /// Open a stored record for exactly this connection and account.
+    pub(crate) fn open(
+        bytes: &SecretBytes,
+        connection: &ConnectionId,
+        account: &LocalAccount,
+        host_id: &HostId,
+    ) -> Result<Self> {
+        let mut record: Self = serde_json::from_slice(bytes.expose())
+            .map_err(|_| Error::because(ErrorKind::SecretStore, "decode"))?;
+        if record.version != RECORD_VERSION {
+            return Err(Error::because(ErrorKind::SecretStore, "version"));
+        }
+        if record.connection != *connection || record.account != *account {
+            return Err(Error::new(ErrorKind::BindingMismatch));
+        }
+        if record.host_id != *host_id {
+            // The record was copied from another device. That device owns the
+            // rotating session, so keep only the reusable registration.
+            record.session = None;
+            record.host_id = host_id.clone();
+        }
+        Ok(record)
+    }
+}
+
+/// What a connection can do right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionStatus {
+    /// Registered, without a usable session.
+    SignedOut,
+    /// Signed in, but plan use was not granted.
+    PlanAccessMissing,
+    /// Signed in with plan use granted. Model access still needs a check.
+    Ready,
+}
+
+/// Display facts about a connection. Contains no credentials.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct ConnectionInfo {
+    /// Save this with the Spoke account.
+    pub id: ConnectionId,
+    /// Owning Spoke account.
+    pub account: LocalAccount,
+    /// Email, name, or a generic label.
+    pub label: String,
+    /// Four characters that tell apart registrations sharing one email, such
+    /// as two workspaces.
+    pub tag: String,
+    /// Email from the verified ID token.
+    pub email: Option<String>,
+    /// Whether OpenAI verified that email.
+    pub email_verified: bool,
+    /// Display name from the verified ID token.
+    pub name: Option<String>,
+    /// What is possible now.
+    pub status: ConnectionStatus,
+}
+
+impl std::fmt::Debug for ConnectionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionInfo")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A model offered to this account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Model {
+    /// Value to pass back to this crate.
+    pub slug: String,
+    /// Name to show.
+    pub display_name: String,
+}
+
+/// Result of a successful access check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedModel {
+    /// The model that was requested.
+    pub slug: String,
+    /// The model the service reported, which may be a dated version.
+    pub served_model: Option<String>,
+    /// Unix time of the check.
+    pub verified_at: i64,
+    /// Reported token counts.
+    pub tokens: Option<TokenUsage>,
+}
+
+pub(crate) fn is_slug(text: &str) -> bool {
+    (1..=128).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+}
+
+/// Read the catalog, keeping the service's order.
+fn read_models(body: &[u8]) -> Result<Vec<Model>> {
+    let invalid = || Error::because(ErrorKind::Protocol, "models");
+    let body: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let mut seen = HashSet::new();
+    let models = body["models"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .filter(|model| model["visibility"] == "list")
+        // One malformed entry should not hide the rest.
+        .filter_map(|model| {
+            let slug = model["slug"].as_str().filter(|slug| is_slug(slug))?;
+            let name = model["display_name"].as_str()?.trim();
+            let shown =
+                (1..=120).contains(&name.chars().count()) && !name.chars().any(char::is_control);
+            (shown && seen.insert(slug.to_owned())).then(|| Model {
+                slug: slug.to_owned(),
+                display_name: name.to_owned(),
+            })
+        })
+        .collect();
+    Ok(models)
+}
+
+pub(crate) struct State {
+    pub(crate) record: Record,
+    /// The store does not have the newest record yet.
+    unsaved: bool,
+    /// The user removed this connection. It can never be written again.
+    removed: bool,
+    /// Sign-out has started.
+    closing: bool,
+    /// A model request is running.
+    busy: bool,
+    /// Cancels everything running on this connection.
+    stop: CancelToken,
+    models: Vec<Model>,
+    verified: HashSet<String>,
+    previews: HashMap<String, SamplePreview>,
+    usage: Usage,
+}
+
+pub(crate) struct Connection {
+    pub(crate) id: ConnectionId,
+    pub(crate) state: Mutex<State>,
+    /// Held while tokens change, so two renewals cannot spend one refresh
+    /// token.
+    rotation: Mutex<()>,
+    /// Held from reading the record until the store has it, so an older copy
+    /// can never overwrite a newer one.
+    writing: Mutex<()>,
+}
+
+impl Connection {
+    pub(crate) fn new(record: Record) -> Self {
+        Self {
+            id: record.connection.clone(),
+            state: Mutex::new(State {
+                record,
+                unsaved: false,
+                removed: false,
+                closing: false,
+                busy: false,
+                stop: CancelToken::new(),
+                models: Vec::new(),
+                verified: HashSet::new(),
+                previews: HashMap::new(),
+                usage: Usage::default(),
+            }),
+            rotation: Mutex::new(()),
+            writing: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn belongs_to(&self, account: &LocalAccount) -> bool {
+        lock(&self.state).record.account == *account
+    }
+
+    pub(crate) fn info(&self) -> ConnectionInfo {
+        let state = lock(&self.state);
+        let record = &state.record;
+        let identity = record.identity.as_ref();
+        let email = identity.and_then(|identity| identity.email.clone());
+        let name = identity.and_then(|identity| identity.name.clone());
+        let skip = record.client_id.chars().count().saturating_sub(4);
+        ConnectionInfo {
+            id: self.id.clone(),
+            account: record.account.clone(),
+            label: email
+                .clone()
+                .or_else(|| name.clone())
+                .unwrap_or_else(|| "ChatGPT account".into()),
+            tag: record.client_id.chars().skip(skip).collect(),
+            email,
+            email_verified: identity.is_some_and(|identity| identity.email_verified),
+            name,
+            status: match &record.session {
+                _ if state.closing => ConnectionStatus::SignedOut,
+                None => ConnectionStatus::SignedOut,
+                Some(tokens) if tokens.plan_use() => ConnectionStatus::Ready,
+                Some(_) => ConnectionStatus::PlanAccessMissing,
+            },
+        }
+    }
+
+    fn sign_in_required(&self) -> Error {
+        Error::new(ErrorKind::SignInRequired).on(&self.id)
+    }
+
+    /// Drop everything that belonged to the previous session.
+    fn reset(state: &mut State) {
+        state.models.clear();
+        state.verified.clear();
+        state.previews.clear();
+        state.usage.resume();
+    }
+}
+
+/// Whether OpenAI confirmed that the session was revoked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Revocation {
+    /// OpenAI confirmed it.
+    Confirmed,
+    /// There was no renewable session to revoke.
+    NotNeeded,
+    /// Local tokens are gone, but OpenAI did not confirm. Tell the user, and
+    /// point them to the app list in ChatGPT settings.
+    Unconfirmed,
+}
+
+impl Core {
+    fn save(&self, connection: &Connection) -> Result<()> {
+        let _writing = lock(&connection.writing);
+        let sealed = {
+            let mut state = lock(&connection.state);
+            if state.removed {
+                return Err(Error::new(ErrorKind::UnknownConnection));
+            }
+            let sealed = state.record.seal()?;
+            state.unsaved = false;
+            sealed
+        };
+        self.store
+            .save(connection.id.as_str(), &sealed)
+            .map_err(|_| {
+                lock(&connection.state).unsaved = true;
+                Error::because(ErrorKind::SecretStore, "save")
+            })
+    }
+
+    /// Delete the stored record for good.
+    pub(crate) fn remove(&self, connection: &Connection) -> Result<()> {
+        let _writing = lock(&connection.writing);
+        self.store
+            .remove(connection.id.as_str())
+            .map_err(|_| Error::because(ErrorKind::SecretStore, "remove"))?;
+        lock(&connection.state).removed = true;
+        Ok(())
+    }
+
+    /// Finish a write that failed earlier before doing anything else.
+    fn flush(&self, connection: &Connection) -> Result<()> {
+        if lock(&connection.state).unsaved {
+            self.save(connection)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Put a verified sign-in into effect. Returns whether to show the
+    /// one-time plan message. The previous session stays if this fails.
+    pub(crate) fn install(
+        &self,
+        connection: &Connection,
+        identity: Identity,
+        tokens: Tokens,
+    ) -> Result<bool> {
+        let _rotation = lock(&connection.rotation);
+        let _writing = lock(&connection.writing);
+        let mut next = {
+            let state = lock(&connection.state);
+            if state.removed {
+                return Err(Error::new(ErrorKind::UnknownConnection));
+            }
+            state.record.clone()
+        };
+        if next
+            .identity
+            .as_ref()
+            .is_some_and(|known| !known.is_same_account(&identity))
+        {
+            return Err(Error::because(ErrorKind::AccountMismatch, "subject"));
+        }
+        let welcome = tokens.plan_use() && !next.plan_welcomed;
+        next.plan_welcomed |= welcome;
+        next.identity = Some(identity);
+        next.session = Some(tokens);
+        self.store
+            .save(connection.id.as_str(), &next.seal()?)
+            .map_err(|_| Error::because(ErrorKind::SecretStore, "save"))?;
+        let mut state = lock(&connection.state);
+        state.record = next;
+        state.unsaved = false;
+        Connection::reset(&mut state);
+        Ok(welcome)
+    }
+
+    /// A usable access token, renewed first if it is about to expire.
+    ///
+    /// Pass the token the API refused as `refused` to force a renewal.
+    /// Returns `None` if the service does not allow one yet.
+    fn access(
+        self: &Arc<Self>,
+        connection: &Arc<Connection>,
+        refused: Option<&Secret>,
+        cancel: &CancelToken,
+    ) -> Result<Option<Secret>> {
+        cancel.check()?;
+        self.flush(connection)?;
+        let now = self.clock.now();
+        let observed = {
+            let state = lock(&connection.state);
+            let tokens = state
+                .record
+                .session
+                .as_ref()
+                .filter(|_| !state.closing)
+                .ok_or_else(|| connection.sign_in_required())?;
+            let renew = match refused {
+                Some(refused) if refused.same(&tokens.access) => {
+                    if !tokens.may_renew(now) {
+                        return Ok(None);
+                    }
+                    true
+                }
+                Some(_) => false,
+                None => tokens.should_renew(now),
+            };
+            if !renew {
+                return Ok(Some(tokens.access.clone()));
+            }
+            tokens.access.clone()
+        };
+        // The service replaces the refresh token as soon as it answers.
+        // Abandoning that answer would sign the user out, so renewal runs to
+        // the end on its own thread even if the caller cancels.
+        let (done, outcome) = mpsc::channel();
+        let hook = {
+            let done = done.clone();
+            cancel.on_cancel(move || {
+                let _ = done.send(Err(Error::new(ErrorKind::Cancelled)));
+            })
+        };
+        let (core, target, forced) = (Arc::clone(self), Arc::clone(connection), refused.is_some());
+        thread::Builder::new()
+            .name("spoke-plan-renew".into())
+            .spawn(move || {
+                let _ = done.send(core.renew(&target, &observed, forced));
+            })
+            .map_err(|_| Error::because(ErrorKind::TemporarilyUnavailable, "thread"))?;
+        let result = outcome
+            .recv()
+            .unwrap_or_else(|_| Err(Error::because(ErrorKind::TemporarilyUnavailable, "renewal")));
+        drop(hook);
+        cancel.check()?;
+        result.map(Some)
+    }
+
+    fn renew(&self, connection: &Connection, observed: &Secret, forced: bool) -> Result<Secret> {
+        let _rotation = lock(&connection.rotation);
+        let now = self.clock.now();
+        // While the old token still works, a failed renewal can wait.
+        let fallback = |error: Error| {
+            let state = lock(&connection.state);
+            match &state.record.session {
+                Some(tokens) if !forced && now < tokens.expires_at => Ok(tokens.access.clone()),
+                _ => Err(error),
+            }
+        };
+        // Reading first also proves the store is reachable. Never rotate a
+        // token that could not be saved afterwards.
+        match self.newest(connection, observed, now) {
+            Ok(Some(current)) => return Ok(current),
+            Ok(None) => {}
+            Err(error) if error.kind() == ErrorKind::SecretStore => return fallback(error),
+            Err(error) => return Err(error),
+        }
+        let (client_id, tokens, identity) = {
+            let state = lock(&connection.state);
+            let record = &state.record;
+            let tokens = record.session.clone();
+            (
+                record.client_id.clone(),
+                tokens.ok_or_else(|| connection.sign_in_required())?,
+                record.identity.clone(),
+            )
+        };
+        let Some(refresh) = &tokens.refresh else {
+            return fallback(connection.sign_in_required());
+        };
+        // Not tied to the caller's token. The request limits still apply.
+        let unstoppable = CancelToken::new();
+        let caller = Caller {
+            transport: self.transport.as_ref(),
+            cancel: &unstoppable,
+        };
+        let issued = self.provider(caller).and_then(|provider| {
+            let issued = provider.refresh(caller, &client_id, refresh)?;
+            issued.check_registration(&client_id)?;
+            if let (Some(id_token), Some(known)) = (&issued.id_token, &identity) {
+                provider.check_same_account(id_token, &client_id, known)?;
+            }
+            Ok(issued)
+        });
+        match issued {
+            Ok(issued) => {
+                let next = tokens.rotated(issued, now);
+                let access = next.access.clone();
+                lock(&connection.state).record.session = Some(next);
+                // On failure the new tokens stay in memory, and `flush`
+                // retries before the next request.
+                self.save(connection)?;
+                Ok(access)
+            }
+            Err(error) => match error.kind() {
+                ErrorKind::SignInRequired => {
+                    // Another process may have rotated this token first.
+                    if let Some(current) = self.newest(connection, observed, now)? {
+                        return Ok(current);
+                    }
+                    self.drop_session(connection);
+                    Err(error.on(&connection.id))
+                }
+                ErrorKind::AccountMismatch => {
+                    self.drop_session(connection);
+                    Err(error.on(&connection.id))
+                }
+                _ => fallback(error),
+            },
+        }
+    }
+
+    /// Pick up tokens that another thread or process already renewed. Call
+    /// with `rotation` held.
+    fn newest(
+        &self,
+        connection: &Connection,
+        observed: &Secret,
+        now: i64,
+    ) -> Result<Option<Secret>> {
+        let usable = |tokens: &Tokens| !tokens.access.same(observed) && now < tokens.expires_at;
+        let (account, known) = {
+            let state = lock(&connection.state);
+            // Signed out while this waited its turn. The store may still hold
+            // the old tokens for a moment, so do not look there.
+            let known = state.record.session.clone();
+            let known = known.ok_or_else(|| connection.sign_in_required())?;
+            if usable(&known) {
+                return Ok(Some(known.access));
+            }
+            (state.record.account.clone(), known)
+        };
+        let stored = self
+            .store
+            .load(connection.id.as_str())
+            .map_err(|_| Error::because(ErrorKind::SecretStore, "load"))?;
+        let stored = stored
+            .map(|bytes| Record::open(&bytes, &connection.id, &account, &self.host_id))
+            .transpose()?;
+        let mut state = lock(&connection.state);
+        let Some(stored) = stored.and_then(|record| record.session) else {
+            // Removed or signed out elsewhere. Do not bring it back.
+            state.record.session = None;
+            return Err(connection.sign_in_required());
+        };
+        if stored.access.same(&known.access) || stored.saved_at < known.saved_at {
+            return Ok(None);
+        }
+        let current = usable(&stored).then(|| stored.access.clone());
+        state.record.session = Some(stored);
+        Ok(current)
+    }
+
+    /// Forget tokens that can no longer work. Keeps the registration.
+    fn drop_session(&self, connection: &Connection) {
+        {
+            let mut state = lock(&connection.state);
+            state.record.session = None;
+            Connection::reset(&mut state);
+        }
+        // `unsaved` is set if this fails, and the next call retries.
+        let _ = self.save(connection);
+    }
+
+    /// Stop requests, revoke the session, and clear tokens from memory.
+    pub(crate) fn end_session(&self, connection: &Connection, cancel: &CancelToken) -> Revocation {
+        let stop = {
+            let mut state = lock(&connection.state);
+            state.closing = true;
+            std::mem::take(&mut state.stop)
+        };
+        stop.cancel();
+        // Wait for a renewal in progress so the newest token is revoked.
+        let _rotation = lock(&connection.rotation);
+        let (client_id, refresh) = {
+            let state = lock(&connection.state);
+            let session = state.record.session.as_ref();
+            (
+                state.record.client_id.clone(),
+                session.and_then(|tokens| tokens.refresh.clone()),
+            )
+        };
+        let revocation = match refresh {
+            Some(refresh) => self.revoke(&client_id, &refresh, cancel),
+            None => Revocation::NotNeeded,
+        };
+        let mut state = lock(&connection.state);
+        state.record.session = None;
+        state.unsaved = true;
+        state.closing = false;
+        Connection::reset(&mut state);
+        revocation
+    }
+
+    pub(crate) fn sign_out(
+        &self,
+        connection: &Connection,
+        cancel: &CancelToken,
+    ) -> Result<Revocation> {
+        let revocation = self.end_session(connection, cancel);
+        self.save(connection)?;
+        Ok(revocation)
+    }
+
+    fn revoke(&self, client_id: &str, refresh: &Secret, cancel: &CancelToken) -> Revocation {
+        for wait_ms in [500, 1500, 0] {
+            let caller = Caller {
+                transport: self.transport.as_ref(),
+                cancel,
+            };
+            let result = self
+                .provider(caller)
+                .and_then(|provider| provider.revoke(caller, client_id, refresh));
+            match result.map_err(|error| error.kind()) {
+                Ok(()) => return Revocation::Confirmed,
+                Err(
+                    ErrorKind::Network
+                    | ErrorKind::Timeout
+                    | ErrorKind::TemporarilyUnavailable
+                    | ErrorKind::RateLimited,
+                ) if wait_ms > 0 && !cancelled_within(cancel, wait_ms) => {}
+                Err(_) => break,
+            }
+        }
+        Revocation::Unconfirmed
+    }
+
+    /// Send with the current token. A 401 means the request never started, so
+    /// renew once and try once more.
+    fn send_authorized(
+        self: &Arc<Self>,
+        connection: &Arc<Connection>,
+        cancel: &CancelToken,
+        build: &dyn Fn(&Secret) -> Result<Request>,
+    ) -> Result<Response> {
+        let access = self
+            .access(connection, None, cancel)?
+            .ok_or_else(|| connection.sign_in_required())?;
+        let refused = match accept(self.transport.send(build(&access)?, cancel)?) {
+            Err(error) if error.kind() == ErrorKind::CredentialRejected => error,
+            other => return other,
+        };
+        match self.access(connection, Some(&access), cancel)? {
+            Some(renewed) => accept(self.transport.send(build(&renewed)?, cancel)?),
+            None => Err(refused),
+        }
+        .map_err(|error| match error.kind() {
+            ErrorKind::CredentialRejected => error.on(&connection.id),
+            _ => error,
+        })
+    }
+}
+
+/// Wait, returning `true` early if cancelled.
+fn cancelled_within(cancel: &CancelToken, millis: u64) -> bool {
+    let (wake, woken) = mpsc::channel();
+    let _hook = cancel.on_cancel(move || {
+        let _ = wake.send(());
+    });
+    woken
+        .recv_timeout(std::time::Duration::from_millis(millis))
+        .is_ok()
+}
+
+/// Pass a 200 through and turn anything else into a classified error.
+fn accept(response: Response) -> Result<Response> {
+    if response.status == 200 {
+        return Ok(response);
+    }
+    // The status alone is enough if the body cannot be read.
+    let body = read_all(response.body, 64 * 1024).unwrap_or_default();
+    Err(api_error(HttpDetail::read(
+        response.status,
+        &response.headers,
+        &body,
+    )))
+}
+
+fn api_request(access: &Secret, method: Method, url: &str, body: Vec<u8>) -> Result<Request> {
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", access.expose()))
+        .map_err(|_| Error::because(ErrorKind::Protocol, "access_token"))?;
+    bearer.set_sensitive(true);
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, bearer);
+    let streaming = method == Method::POST;
+    if streaming {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    } else {
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    }
+    Ok(Request {
+        method,
+        url: url.to_owned(),
+        headers,
+        body: Zeroizing::new(body),
+        limits: if streaming {
+            Limits::STREAM
+        } else {
+            Limits::SHORT
+        },
+    })
+}
+
+/// A signed-in connection.
+///
+/// Calls block, so use a worker thread. Every request goes to OpenAI's public
+/// API with the user's own plan token. There is no API-key fallback.
+#[derive(Clone)]
+pub struct Session {
+    pub(crate) core: Arc<Core>,
+    pub(crate) connection: Arc<Connection>,
+}
+
+/// Clears the busy flag however the request ends.
+struct Slot<'a>(&'a Connection);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).busy = false;
+    }
+}
+
+impl Session {
+    /// Current display facts.
+    pub fn info(&self) -> ConnectionInfo {
+        self.connection.info()
+    }
+
+    /// Current usage state.
+    pub fn usage(&self) -> UsageSnapshot {
+        lock(&self.connection.state)
+            .usage
+            .snapshot(self.core.clock.now())
+    }
+
+    /// Apply the user's pause switch and request cap.
+    pub fn set_usage_controls(&self, controls: UsageControls) {
+        lock(&self.connection.state).usage.controls = controls;
+    }
+
+    /// Allow requests again after a limit or eligibility error. Call only when
+    /// the user asks to try again.
+    pub fn resume_after_limit(&self) {
+        lock(&self.connection.state).usage.resume();
+    }
+
+    /// Fetch the models this account can choose from, in the service's order.
+    ///
+    /// Appearing here does not prove access. Use
+    /// [`verify_model`](Self::verify_model).
+    pub fn models(&self, cancel: &CancelToken) -> Result<Vec<Model>> {
+        let stop = self.usable()?;
+        let running = CancelToken::new();
+        let _links = (cancel.link(&running), stop.link(&running));
+        let response = self
+            .core
+            .send_authorized(&self.connection, &running, &|access| {
+                api_request(access, Method::GET, endpoints::MODELS, Vec::new())
+            })?;
+        let models = read_models(&read_all(response.body, Limits::SHORT.body_bytes)?)?;
+        running.check()?;
+        let mut state = lock(&self.connection.state);
+        state.models.clone_from(&models);
+        let State {
+            models, verified, ..
+        } = &mut *state;
+        verified.retain(|slug| models.iter().any(|model| model.slug == *slug));
+        Ok(models.clone())
+    }
+
+    /// Check that this account can really use a listed model.
+    ///
+    /// Sends one fixed request that contains no user content. It uses a little
+    /// of the user's plan, so run it from a user action. Like every model
+    /// request, it works only for a [`LocalAccount::sample`] account.
+    pub fn verify_model(&self, slug: &str, cancel: &CancelToken) -> Result<VerifiedModel> {
+        if !lock(&self.connection.state)
+            .models
+            .iter()
+            .any(|model| model.slug == slug)
+        {
+            return Err(Error::new(ErrorKind::UnknownModel));
+        }
+        let done = self.infer(probe_body(slug), PROBE_OUTPUT_BYTES, cancel, &mut |_| {})?;
+        lock(&self.connection.state)
+            .verified
+            .insert(slug.to_owned());
+        Ok(VerifiedModel {
+            slug: slug.to_owned(),
+            served_model: done.served_model,
+            verified_at: self.core.clock.now(),
+            tokens: done.tokens,
+        })
+    }
+
+    /// Prepare the exact content the user must approve. Sends nothing.
+    ///
+    /// Works only for a [`LocalAccount::sample`] account and a verified model.
+    pub fn preview_sample(
+        &self,
+        thread: SampleThread,
+        goal: SampleGoal,
+        slug: &str,
+    ) -> Result<SamplePreview> {
+        self.usable()?;
+        let now = self.core.clock.now();
+        let mut state = lock(&self.connection.state);
+        if state.record.account.kind() != AccountKind::Sample {
+            return Err(Error::new(ErrorKind::RealMailDisabled));
+        }
+        if !state.verified.contains(slug) {
+            return Err(Error::new(ErrorKind::ModelNotVerified));
+        }
+        state.previews.retain(|_, preview| now < preview.expires_at);
+        if state.previews.len() >= MAX_PREVIEWS {
+            return Err(Error::because(ErrorKind::Busy, "previews"));
+        }
+        let preview = SamplePreview::new(
+            random_id("preview_"),
+            self.connection.id.clone(),
+            state.record.account.clone(),
+            slug.to_owned(),
+            thread,
+            goal,
+            now.saturating_add(APPROVAL_SECS),
+        );
+        state.previews.insert(preview.id.clone(), preview.clone());
+        Ok(preview)
+    }
+
+    /// Record that the user approved a preview.
+    ///
+    /// Call this only from the button that approves the text on screen. Each
+    /// preview can be approved once, within five minutes.
+    pub fn approve(&self, preview_id: &str) -> Result<ApprovedSample> {
+        let now = self.core.clock.now();
+        lock(&self.connection.state)
+            .previews
+            .remove(preview_id)
+            .filter(|preview| now < preview.expires_at)
+            .map(|preview| ApprovedSample { preview })
+            .ok_or_else(|| Error::new(ErrorKind::ApprovalInvalid))
+    }
+
+    /// Draft a reply to an approved sample.
+    ///
+    /// `on_event` runs on the calling thread. Text is provisional until this
+    /// returns `Ok`; on an error, discard it. The approval is spent either way.
+    pub fn draft(
+        &self,
+        approved: ApprovedSample,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<Draft> {
+        let preview = &approved.preview;
+        let valid = {
+            let state = lock(&self.connection.state);
+            preview.connection == self.connection.id
+                && preview.account == state.record.account
+                && preview.account.kind() == AccountKind::Sample
+                && self.core.clock.now() < preview.expires_at
+                && state.verified.contains(&preview.model)
+        };
+        if !valid {
+            return Err(Error::new(ErrorKind::ApprovalInvalid));
+        }
+        let done = self.infer(sample_body(&approved), DRAFT_OUTPUT_BYTES, cancel, on_event)?;
+        let preview = approved.preview;
+        Ok(Draft {
+            connection: preview.connection,
+            account: preview.account,
+            model: preview.model,
+            thread: preview.thread,
+            text: done.text,
+            tokens: done.tokens,
+        })
+    }
+
+    /// Confirm there is a session with plan use, and return its stop signal.
+    fn usable(&self) -> Result<CancelToken> {
+        let state = lock(&self.connection.state);
+        match &state.record.session {
+            Some(tokens) if !state.closing => {
+                if tokens.plan_use() {
+                    Ok(state.stop.clone())
+                } else {
+                    Err(Error::new(ErrorKind::PlanAccessNotGranted).on(&self.connection.id))
+                }
+            }
+            _ => Err(self.connection.sign_in_required()),
+        }
+    }
+
+    /// The only path to the responses endpoint. Private, so the two fixed body
+    /// builders above are the only callers, and closed to real accounts.
+    fn infer(
+        &self,
+        body: Vec<u8>,
+        cap: usize,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<Completed> {
+        cancel.check()?;
+        let stop = self.usable()?;
+        let _slot = {
+            let mut state = lock(&self.connection.state);
+            if state.record.account.kind() != AccountKind::Sample {
+                return Err(Error::new(ErrorKind::RealMailDisabled));
+            }
+            if state.busy {
+                return Err(Error::new(ErrorKind::Busy));
+            }
+            state.usage.admit(self.core.clock.now())?;
+            state.busy = true;
+            Slot(&self.connection)
+        };
+        let running = CancelToken::new();
+        let _links = (cancel.link(&running), stop.link(&running));
+        let result = self
+            .core
+            .send_authorized(&self.connection, &running, &|access| {
+                api_request(access, Method::POST, endpoints::RESPONSES, body.clone())
+            })
+            .and_then(|response| {
+                let detail = HttpDetail::read(response.status, &response.headers, b"");
+                let streaming = response
+                    .headers
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| {
+                        value.to_ascii_lowercase().starts_with("text/event-stream")
+                    });
+                if !streaming {
+                    return Err(Error::because(ErrorKind::Protocol, "content_type"));
+                }
+                stream::read(response.body, detail.request_id, cap, on_event)
+            })
+            // Cancelling wins over whatever the closing socket reported.
+            .and_then(|done| running.check().map(|()| done))
+            .map_err(|error| running.check().err().unwrap_or(error));
+        let mut state = lock(&self.connection.state);
+        match &result {
+            Ok(done) => state.usage.succeeded(done.tokens),
+            Err(error) => state.usage.failed(self.core.clock.now(), error),
+        }
+        drop(state);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PlanClient, SecretStore, StoreError, SystemClock, Transport, TransportError};
+
+    /// Holds one record and fails the test on any network use.
+    struct Offline(SecretBytes);
+
+    impl SecretStore for Offline {
+        fn load(&self, _: &str) -> std::result::Result<Option<SecretBytes>, StoreError> {
+            Ok(Some(self.0.clone()))
+        }
+        fn save(&self, _: &str, _: &SecretBytes) -> std::result::Result<(), StoreError> {
+            Ok(())
+        }
+        fn remove(&self, _: &str) -> std::result::Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    impl Transport for Offline {
+        fn send(
+            &self,
+            request: Request,
+            _: &CancelToken,
+        ) -> std::result::Result<Response, TransportError> {
+            panic!("unexpected {request:?}");
+        }
+    }
+
+    #[test]
+    fn a_renewal_scheduled_before_sign_out_does_not_reload_old_tokens() {
+        let host = HostId::parse("urn:uuid:3f2b8c1e-9a4d-4f6b-8c2d-1e5a7b9c0d3f").unwrap();
+        let account = LocalAccount::sample("sample").unwrap();
+        let mut record = Record::new(
+            ConnectionId::random(),
+            account,
+            host.clone(),
+            "oaiapp_a".into(),
+        );
+        let observed = Secret::new("old-access");
+        record.session = Some(Tokens {
+            access: observed.clone(),
+            refresh: Some(Secret::new("old-refresh")),
+            id_token: Secret::new("id"),
+            scopes: Vec::new(),
+            saved_at: 0,
+            expires_at: 0,
+            earliest_refresh_at: None,
+        });
+        // Sign-out has cleared memory, but its write has not landed yet.
+        let stored = Arc::new(Offline(record.seal().unwrap()));
+        record.session = None;
+        let connection = Connection::new(record);
+        let client =
+            PlanClient::with_transport(host, stored.clone(), stored, Arc::new(SystemClock))
+                .unwrap();
+
+        let error = client
+            .core()
+            .renew(&connection, &observed, false)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::SignInRequired);
+        assert!(lock(&connection.state).record.session.is_none());
+    }
+
+    #[test]
+    fn catalog_keeps_order_and_skips_hidden_or_malformed_entries() {
+        let body = br#"{"models":[
+            {"slug":"model-b","display_name":"Model B","visibility":"list","extra":1},
+            {"slug":"hidden","display_name":"Hidden","visibility":"hide"},
+            {"slug":"bad slug\r\nX: 1","display_name":"Bad","visibility":"list"},
+            {"slug":"nameless","visibility":"list"},
+            {"slug":"model-a","display_name":"Model A","visibility":"list"},
+            {"slug":"model-b","display_name":"Repeat","visibility":"list"}]}"#;
+        let slugs: Vec<_> = read_models(body)
+            .unwrap()
+            .into_iter()
+            .map(|model| (model.slug, model.display_name))
+            .collect();
+        assert_eq!(
+            slugs,
+            [
+                ("model-b".into(), "Model B".into()),
+                ("model-a".into(), "Model A".into())
+            ]
+        );
+        // The ordinary API list has `data`, not `models`.
+        for wrong in [&br#"{"data":[]}"#[..], b"[]", b"<html>"] {
+            assert_eq!(read_models(wrong).unwrap_err().kind(), ErrorKind::Protocol);
+        }
+    }
+}

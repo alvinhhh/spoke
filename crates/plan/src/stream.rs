@@ -1,0 +1,409 @@
+//! Server-sent events, and the rules for turning them into text.
+//!
+//! Text is provisional until `response.completed`. Anything that is not
+//! assistant text ends the request.
+
+use crate::{
+    Error, ErrorKind, Result, TokenUsage,
+    error::{HttpDetail, api_error},
+    transport::{Body, TransportError},
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Largest single event. The final event repeats the whole response.
+const MAX_EVENT_BYTES: usize = 1024 * 1024;
+
+/// Progress reported while a request runs.
+///
+/// Discard everything shown so far if the call returns an error.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Event {
+    /// The service accepted the request.
+    Started,
+    /// More provisional text.
+    Text {
+        /// Text to append to the preview.
+        delta: String,
+    },
+}
+
+impl std::fmt::Debug for Event {
+    // Generated text stays out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Started => f.write_str("Started"),
+            Self::Text { delta } => write!(f, "Text({} bytes)", delta.len()),
+        }
+    }
+}
+
+/// Splits bytes into event data, following the server-sent events format.
+#[derive(Default)]
+struct Decoder {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    has_data: bool,
+    after_cr: bool,
+    past_first_line: bool,
+}
+
+impl Decoder {
+    fn push(&mut self, chunk: &[u8], events: &mut Vec<String>) -> Result<()> {
+        for &byte in chunk {
+            if std::mem::take(&mut self.after_cr) && byte == b'\n' {
+                continue;
+            }
+            match byte {
+                b'\n' | b'\r' => {
+                    self.after_cr = byte == b'\r';
+                    self.end_line(events)?;
+                }
+                _ if self.line.len() >= MAX_EVENT_BYTES => return Err(protocol("event_size")),
+                _ => self.line.push(byte),
+            }
+        }
+        Ok(())
+    }
+
+    fn end_line(&mut self, events: &mut Vec<String>) -> Result<()> {
+        let line = std::mem::take(&mut self.line);
+        let mut line = line.as_slice();
+        if !std::mem::replace(&mut self.past_first_line, true) {
+            line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
+        }
+        if line.is_empty() {
+            let mut data = std::mem::take(&mut self.data);
+            if std::mem::take(&mut self.has_data) {
+                data.pop();
+                events.push(String::from_utf8(data).map_err(|_| protocol("event_encoding"))?);
+            }
+            return Ok(());
+        }
+        // The event name is ignored: the JSON `type` is authoritative.
+        let Some(value) = line.strip_prefix(b"data") else {
+            return Ok(());
+        };
+        let value = match value.strip_prefix(b":") {
+            Some(value) => value.strip_prefix(b" ").unwrap_or(value),
+            None if value.is_empty() => value,
+            None => return Ok(()),
+        };
+        if self.data.len() + value.len() >= MAX_EVENT_BYTES {
+            return Err(protocol("event_size"));
+        }
+        self.data.extend_from_slice(value);
+        self.data.push(b'\n');
+        self.has_data = true;
+        Ok(())
+    }
+}
+
+fn protocol(reason: &'static str) -> Error {
+    Error::because(ErrorKind::Protocol, reason)
+}
+
+fn unexpected(reason: &'static str) -> Error {
+    Error::because(ErrorKind::UnexpectedOutput, reason)
+}
+
+#[derive(Default)]
+struct Item {
+    message: bool,
+    /// Working notes some models send before the answer.
+    commentary: bool,
+    parts: BTreeMap<u64, String>,
+}
+
+pub(crate) struct Completed {
+    pub(crate) text: String,
+    pub(crate) served_model: Option<String>,
+    pub(crate) tokens: Option<TokenUsage>,
+}
+
+enum Step {
+    Quiet,
+    Started,
+    Text(String),
+    Done(Completed),
+}
+
+/// Builds the reply from events.
+struct Assembly {
+    cap: usize,
+    request_id: Option<String>,
+    response_id: Option<String>,
+    items: BTreeMap<u64, Item>,
+}
+
+impl Assembly {
+    fn event(&mut self, event: &Value) -> Result<Step> {
+        let kind = event["type"]
+            .as_str()
+            .ok_or_else(|| protocol("event_type"))?;
+        match kind {
+            "response.created" => {
+                let first = self.response_id.is_none();
+                self.envelope(&event["response"])?;
+                if first {
+                    return Ok(Step::Started);
+                }
+            }
+            "response.in_progress" | "response.queued" => self.envelope(&event["response"])?,
+            "response.output_item.added" => self.item(event, false)?,
+            "response.output_item.done" => self.item(event, true)?,
+            "response.content_part.added" | "response.content_part.done" => {
+                match event["part"]["type"].as_str() {
+                    Some("refusal") => return Err(Error::new(ErrorKind::Refused)),
+                    Some("output_text" | "reasoning_text" | "summary_text") => {}
+                    _ => return Err(unexpected("content_part")),
+                }
+            }
+            "response.output_text.delta" => {
+                let delta = event["delta"].as_str().ok_or_else(|| protocol("delta"))?;
+                let item = self.message(event)?;
+                let commentary = item.commentary;
+                item.parts
+                    .entry(index(event, "content_index")?)
+                    .or_default()
+                    .push_str(delta);
+                self.check_size()?;
+                let delta = clean(delta);
+                if !commentary && !delta.is_empty() {
+                    return Ok(Step::Text(delta));
+                }
+            }
+            "response.output_text.done" => {
+                if let Some(text) = event["text"].as_str() {
+                    let part = index(event, "content_index")?;
+                    self.message(event)?.parts.insert(part, text.to_owned());
+                    self.check_size()?;
+                }
+            }
+            "response.refusal.delta" | "response.refusal.done" => {
+                return Err(Error::new(ErrorKind::Refused));
+            }
+            "response.completed" => return self.complete(&event["response"]).map(Step::Done),
+            "response.incomplete" => {
+                return Err(
+                    match event["response"]["incomplete_details"]["reason"].as_str() {
+                        Some("content_filter") => {
+                            Error::because(ErrorKind::Refused, "content_filter")
+                        }
+                        Some("max_output_tokens") => {
+                            Error::because(ErrorKind::Incomplete, "max_output_tokens")
+                        }
+                        _ => Error::new(ErrorKind::Incomplete),
+                    },
+                );
+            }
+            "response.failed" => return Err(self.failure(&event["response"]["error"])),
+            // Top-level errors put the fields on the event itself.
+            "error" if event["error"].is_object() => return Err(self.failure(&event["error"])),
+            "error" => return Err(self.failure(event)),
+            // Covers function, tool, search, shell, computer, and MCP calls.
+            _ if kind.contains("_call") || kind.contains("mcp") || kind.contains(".audio") => {
+                return Err(unexpected("tool_event"));
+            }
+            // New informational events must not break a request.
+            _ => {}
+        }
+        Ok(Step::Quiet)
+    }
+
+    fn failure(&self, error: &Value) -> Error {
+        api_error(HttpDetail::in_stream(
+            error["code"].as_str(),
+            error["param"].as_str(),
+            self.request_id.clone(),
+        ))
+    }
+
+    /// Check that every envelope describes the request that was sent.
+    fn envelope(&mut self, response: &Value) -> Result<()> {
+        let id = response["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| protocol("response_id"))?;
+        if *self.response_id.get_or_insert_with(|| id.to_owned()) != id {
+            return Err(protocol("response_id"));
+        }
+        if response["store"] == true {
+            return Err(protocol("stored"));
+        }
+        if response["tools"].as_array().is_some_and(|t| !t.is_empty()) {
+            return Err(unexpected("tools"));
+        }
+        Ok(())
+    }
+
+    fn item(&mut self, event: &Value, done: bool) -> Result<()> {
+        let at = index(event, "output_index")?;
+        let item = read_item(&event["item"])?;
+        let known = self.items.entry(at).or_default();
+        known.message = item.message;
+        known.commentary = item.commentary;
+        // The finished item is authoritative when it repeats the text.
+        if done && item.parts.values().any(|text| !text.is_empty()) {
+            known.parts = item.parts;
+        }
+        self.check_size()
+    }
+
+    fn message(&mut self, event: &Value) -> Result<&mut Item> {
+        let at = index(event, "output_index")?;
+        self.items
+            .get_mut(&at)
+            .filter(|item| item.message)
+            .ok_or_else(|| protocol("output_index"))
+    }
+
+    fn check_size(&self) -> Result<()> {
+        let size: usize = self
+            .items
+            .values()
+            .flat_map(|item| item.parts.values())
+            .map(String::len)
+            .sum();
+        if size > self.cap {
+            return Err(Error::new(ErrorKind::OutputTooLarge));
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, response: &Value) -> Result<Completed> {
+        self.envelope(response)?;
+        if response["status"].as_str() != Some("completed") {
+            return Err(protocol("status"));
+        }
+        if let Some(output) = response["output"].as_array() {
+            let mut items = BTreeMap::new();
+            for (at, item) in (0u64..).zip(output) {
+                items.insert(at, read_item(item)?);
+            }
+            // Some responses finish with an empty `output`, so keep the
+            // streamed items unless this list has text of its own.
+            if !answer(&items).trim().is_empty() {
+                self.items = items;
+                self.check_size()?;
+            }
+        }
+        let text = clean(&answer(&self.items)).trim().to_owned();
+        if text.is_empty() {
+            return Err(Error::because(ErrorKind::Incomplete, "empty"));
+        }
+        let usage = &response["usage"];
+        Ok(Completed {
+            text,
+            served_model: response["model"]
+                .as_str()
+                .filter(|model| crate::session::is_slug(model))
+                .map(str::to_owned),
+            tokens: usage["input_tokens"]
+                .as_u64()
+                .zip(usage["output_tokens"].as_u64())
+                .map(|(input_tokens, output_tokens)| TokenUsage {
+                    input_tokens,
+                    output_tokens,
+                }),
+        })
+    }
+}
+
+fn index(event: &Value, name: &'static str) -> Result<u64> {
+    event[name].as_u64().ok_or_else(|| protocol(name))
+}
+
+fn read_item(item: &Value) -> Result<Item> {
+    let mut found = Item::default();
+    match item["type"].as_str() {
+        Some("message") => found.message = true,
+        Some("reasoning") => return Ok(found),
+        _ => return Err(unexpected("output_item")),
+    }
+    if item["role"]
+        .as_str()
+        .is_some_and(|role| role != "assistant")
+    {
+        return Err(unexpected("role"));
+    }
+    found.commentary = item["phase"] == "commentary";
+    for (at, part) in (0u64..).zip(item["content"].as_array().into_iter().flatten()) {
+        match (part["type"].as_str(), part["text"].as_str()) {
+            (Some("output_text"), Some(text)) => {
+                found.parts.insert(at, text.to_owned());
+            }
+            (Some("refusal"), _) => return Err(Error::new(ErrorKind::Refused)),
+            _ => return Err(unexpected("content_part")),
+        }
+    }
+    Ok(found)
+}
+
+/// Join answer messages, leaving out working notes.
+fn answer(items: &BTreeMap<u64, Item>) -> String {
+    let messages: Vec<String> = items
+        .values()
+        .filter(|item| item.message && !item.commentary)
+        .map(|item| item.parts.values().map(String::as_str).collect::<String>())
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    messages.join("\n\n")
+}
+
+/// Remove characters that could make displayed text differ from its content:
+/// control codes, marks that reorder text, and invisible "tag" letters.
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| match c {
+            '\n' | '\t' => true,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{E0000}'..='\u{E007F}' => false,
+            c => !c.is_control(),
+        })
+        .collect()
+}
+
+/// Read a stream until the model finishes.
+pub(crate) fn read(
+    mut body: Box<dyn Body>,
+    request_id: Option<String>,
+    cap: usize,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Completed> {
+    let mut decoder = Decoder::default();
+    let mut assembly = Assembly {
+        cap,
+        request_id,
+        response_id: None,
+        items: BTreeMap::new(),
+    };
+    loop {
+        let chunk = body.chunk().map_err(|error| match error {
+            TransportError::Interrupted => Error::new(ErrorKind::Interrupted),
+            other => other.into(),
+        })?;
+        let Some(chunk) = chunk else {
+            return Err(Error::new(ErrorKind::Interrupted));
+        };
+        let mut events = Vec::new();
+        decoder.push(&chunk, &mut events)?;
+        for event in events {
+            if event == "[DONE]" {
+                return Err(Error::new(ErrorKind::Interrupted));
+            }
+            let event = serde_json::from_str(&event).map_err(|_| protocol("event_json"))?;
+            match assembly.event(&event)? {
+                Step::Quiet => {}
+                Step::Started => on_event(Event::Started),
+                Step::Text(delta) => on_event(Event::Text { delta }),
+                Step::Done(completed) => return Ok(completed),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

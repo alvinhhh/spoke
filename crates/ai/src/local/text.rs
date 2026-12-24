@@ -1,0 +1,160 @@
+//! Separates what a sender wrote from the history and signatures around it.
+
+/// One message, split by who the words belong to.
+#[derive(Default)]
+pub(crate) struct Written<'a> {
+    /// New text in order. Empty entries are paragraph breaks.
+    pub lines: Vec<&'a str>,
+    /// Quoted history, signatures and everything below an unmarked boundary.
+    pub rest: Vec<&'a str>,
+}
+
+/// Characters that hide text or change the order in which it appears.
+fn hidden(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{feff}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}')
+        || (c.is_control() && !c.is_whitespace())
+}
+
+/// Lowercase text for matching. Look-alike punctuation becomes ASCII.
+pub(crate) fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().filter(|c| !hidden(*c)) {
+        let c = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{2018}' | '\u{2019}' | '\u{2bc}' => '\'',
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '→' | '⇒' => {
+                out.push_str("->");
+                continue;
+            }
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        out.extend(c.to_lowercase());
+    }
+    out
+}
+
+/// Text for review. Cuts at a word so that a shortened line never ends in a
+/// shortened number.
+pub(crate) fn display(text: &str, limit: usize) -> String {
+    let clean: String = text.chars().filter(|c| !hidden(*c)).collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let Some((end, _)) = clean.char_indices().nth(limit) else {
+        return clean;
+    };
+    let end = clean[..end].rfind(' ').unwrap_or(end);
+    format!("{} …", &clean[..end])
+}
+
+/// A line such as "Kind regards," that ends the message above it.
+pub(crate) fn signoff(line: &str) -> bool {
+    const PHRASES: &str = "best|best regards|best wishes|all the best|regards|kind regards|\
+        warm regards|warmest regards|many thanks|thanks|thanks again|thanks so much|thank you|\
+        cheers|sincerely|yours sincerely|yours truly|yours|warmly|respectfully|take care|talk soon";
+    let line = plain(line);
+    let line = line.trim_matches([' ', ',', '.', '!', '-']);
+    PHRASES.split('|').any(|phrase| phrase == line)
+}
+
+pub(crate) fn quoted(line: &str) -> bool {
+    line.trim_start().starts_with(['>', '|', '<'])
+}
+
+/// A line of dashes or similar. Writers use these inside their own text.
+pub(crate) fn divider(line: &str) -> bool {
+    let line = line.trim();
+    line.chars().count() > 2
+        && line
+            .chars()
+            .all(|c| matches!(c, '-' | '_' | '=' | '*' | '~' | '#' | '–' | '—' | '•' | '·'))
+}
+
+/// How many lines introduce quoted text here, such as "On Monday, Maya wrote:".
+pub(crate) fn attribution(lines: &[&str]) -> Option<usize> {
+    let first = lines.first()?.trim();
+    let lower = first.to_ascii_lowercase();
+    if lower.ends_with("wrote:") || lower.starts_with("on ") && lower.contains(" wrote:") {
+        return Some(1);
+    }
+    let dated = first.contains(|c: char| c.is_ascii_digit() || c == '@');
+    if lower.starts_with("on ") && dated && !lower.ends_with(['.', '!', '?']) {
+        for (index, line) in lines.iter().enumerate().take(3).skip(1) {
+            if line.trim().is_empty() {
+                break;
+            }
+            if line.trim().to_ascii_lowercase().ends_with("wrote:") {
+                return Some(index + 1);
+            }
+        }
+    }
+    let quotes = || {
+        let next = lines[1..].iter().find(|s| !s.trim().is_empty());
+        next.is_some_and(|s| s.trim_start().starts_with('>'))
+    };
+    (lower.ends_with(':') && dated && quotes()).then_some(1)
+}
+
+/// The header block that some clients put above unmarked history.
+pub(crate) fn header(lines: &[&str]) -> bool {
+    let starts = |line: &str, names: &[&str]| {
+        let lower = line.trim().trim_start_matches('*').to_ascii_lowercase();
+        names.iter().any(|name| lower.starts_with(name))
+    };
+    lines.first().is_some_and(|s| starts(s, &["from:"]))
+        && lines[1..]
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .take(5)
+            .any(|s| starts(s, &["sent:", "date:", "to:", "cc:", "subject:"]))
+}
+
+fn boundary(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    (line.starts_with("--") || line.starts_with("___")) && !divider(line)
+        || lower.starts_with("begin forwarded message")
+        || lower.starts_with("get outlook for")
+        || lower.starts_with("sent from ") && lower.split_whitespace().count() <= 8
+}
+
+/// Marked quotes are skipped, since a reply can continue below them. Unmarked
+/// history cannot be told apart from new text, so nothing after it counts.
+pub(crate) fn written<'a>(text: &'a str, signature: &str, own: bool) -> Written<'a> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let block: Vec<&str> = signature
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Other people share common sign-offs, so only our whole signature counts.
+    let signed = |from: &[&str]| {
+        let filled = from.iter().filter(|s| !s.is_empty());
+        block.first() == Some(&from[0])
+            && (own || block.len() > 1 && filled.take(block.len()).eq(block.iter()))
+    };
+    let mut out = Written::default();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        if quoted(line) {
+            out.rest.push(line);
+        } else if let Some(count) = attribution(&lines[at..]) {
+            let below = lines[at + count..].iter().find(|s| !s.is_empty());
+            if !below.is_some_and(|s| quoted(s)) {
+                break;
+            }
+            out.rest.extend(&lines[at..at + count]);
+            at += count;
+            continue;
+        } else if header(&lines[at..]) || boundary(line) || signed(&lines[at..]) {
+            break;
+        } else if !divider(line) {
+            out.lines.push(line);
+        }
+        at += 1;
+    }
+    out.rest
+        .extend(lines[at..].iter().filter(|s| !s.is_empty()));
+    out
+}

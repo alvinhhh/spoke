@@ -1,0 +1,35 @@
+[package]
+name = "spoke-handoff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Lets a test use its own channel and time limit. Only this package's tests and examples turn it on.
+test-endpoint = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+spoke-ai.workspace = true
+spoke-model.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+]
+
+[dev-dependencies]
+spoke-handoff = { path = ".", features = ["test-endpoint"] }

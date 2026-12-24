@@ -1,7 +1,7 @@
 use super::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mail_builder::{MessageBuilder, encoders::base64::base64_encode_mime, mime::MimePart};
-use mail_parser::Address;
+use mail_parser::{Addr, Address};
 use spoke_model::{Account, Attachment, Draft, Message};
 
 mod html;
@@ -76,7 +76,7 @@ fn header_text(text: &str) -> String {
 /// Joins an ID that was folded onto several lines.
 fn header_id(id: &str) -> String {
     let id: String = id.split(['\r', '\n']).map(str::trim).collect();
-    id.replace(char::is_control, "")
+    id.replace(breaks_line, "")
 }
 
 pub fn parse_mime(raw: &[u8]) -> Result<Message> {
@@ -89,22 +89,15 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
     let mail = parts::Entity::message(raw)?;
     let (body, attachments) = mail.content()?;
     let mail = &mail.headers;
-    let first = |list: Option<&Address<'_>>| {
-        let addr = list.and_then(|a| a.first());
-        let text = |s: Option<&str>| header_text(s.unwrap_or_default());
-        (
-            text(addr.and_then(|a| a.address())),
-            text(addr.and_then(|a| a.name())),
-        )
-    };
-    let (from, sender_name) = first(mail.from());
+    let from = mail.from().and_then(|a| a.first());
+    let reply_to = mail.reply_to().and_then(|a| a.first());
     Ok(Message {
-        from,
-        sender_name,
+        from: from.and_then(header_address).unwrap_or_default(),
+        sender_name: header_text(from.and_then(|a| a.name()).unwrap_or_default()),
         to: addresses(mail.all_to()),
         cc: addresses(mail.all_cc()),
         bcc: addresses(mail.all_bcc()),
-        reply_to: first(mail.reply_to()).0,
+        reply_to: reply_to.and_then(header_address).unwrap_or_default(),
         at: mail.date().map(|d| d.to_timestamp()).unwrap_or_default(),
         subject: header_text(mail.subject().unwrap_or_default()),
         internet_id: header_id(mail.message_id().unwrap_or_default()),
@@ -130,9 +123,15 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
 fn addresses<'a>(lists: impl Iterator<Item = &'a Address<'a>>) -> Vec<String> {
     lists
         .flat_map(|a| a.iter())
-        .filter_map(|a| a.address())
-        .map(header_text)
+        .filter_map(header_address)
         .collect()
+}
+
+/// A removed character could turn one address into another, so a space takes its
+/// place and the address cannot be used.
+fn header_address(addr: &Addr<'_>) -> Option<String> {
+    addr.address()
+        .map(|s| header_text(&s.replace(reorders, " ")))
 }
 
 fn header(s: &str) -> Result<()> {
@@ -256,7 +255,7 @@ fn file(attachment: &Attachment) -> Result<MimePart<'_>> {
     let data = STANDARD
         .decode(&attachment.data)
         .map_err(|_| Error::Invalid)?;
-    // RFC 2046 does not allow base64 for a nested message that can do without.
+    // RFC 2046 does not allow base64 for nested messages, so it is a last resort.
     let mime = attachment.mime.as_str();
     let (encoding, data) = if mime.eq_ignore_ascii_case("message/rfc822") && seven_bit(&data) {
         ("7bit", data)

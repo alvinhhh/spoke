@@ -7,7 +7,9 @@ use base64::{
 };
 use serde_json::{Value, json};
 use spoke_model::{Draft, Message, Provider, Provider::Gmail, Provider::Graph};
-use spoke_sync::{Client, Error, Method, RemoteDraft, Response, Result, parse_mime, same_draft};
+use spoke_sync::{
+    Client, Error, Method, RemoteDraft, Response, Result, outgoing, parse_mime, same_draft,
+};
 use support::{
     BOTH, Fault, ID, Mailbox, Script, account, body, draft, file, ok, queries, reply, writes,
 };
@@ -34,7 +36,7 @@ fn current(provider: Provider) -> Value {
 fn checks(provider: Provider) -> Vec<Result<Response>> {
     let mut replies = vec![ok(current(provider))];
     if provider == Graph {
-        let source = spoke_sync::outgoing(&account(Graph), &draft(), None, ID).unwrap();
+        let source = outgoing(&account(Graph), &draft(), None, ID).unwrap();
         replies.push(reply(200, source));
     }
     replies
@@ -306,6 +308,61 @@ fn deleted_drafts_are_gone_and_deleting_can_be_repeated() {
 }
 
 #[test]
+fn a_draft_is_followed_until_it_is_sent_or_deleted() {
+    let folders = |last: Vec<Result<Response>>| {
+        let known = ["Dra", "In", "Arc", "Del", "Sent", "Junk"];
+        let mut replies: Vec<_> = known.map(|id| ok(json!({"id":id}))).into();
+        replies.extend(last);
+        replies
+    };
+    let recoverable = || ok(json!({"id":"Deletions","parentFolderId":"Dumpster"}));
+    let at = |folder: &str, is_draft: bool| {
+        ok(json!({"id":"d1","isDraft":is_draft,"@odata.etag":TAG,"parentFolderId":folder}))
+    };
+    let moved = vec![
+        recoverable(),
+        ok(json!({"id":"Work","parentFolderId":"Root"})),
+    ];
+    for (current, lookups, exists) in [
+        (at("Dra", true), vec![ok(json!({"id":"Dra"}))], true),
+        (at("Work", true), folders(moved), true),
+        (
+            at("Del", true),
+            ["Dra", "In", "Arc", "Del"]
+                .map(|id| ok(json!({"id":id})))
+                .into(),
+            false,
+        ),
+        (at("Deletions", true), folders(vec![recoverable()]), false),
+        // A sent message keeps the ID of its draft.
+        (at("Sent", false), vec![], false),
+        (reply(404, ""), vec![], false),
+        (reply(410, ""), vec![], false),
+    ] {
+        let mut replies = vec![current];
+        replies.extend(lookups);
+        let (client, script) = Script::client(Graph, replies);
+        let found = client.refresh_draft(&known(Graph)).unwrap();
+        assert_eq!(found.is_some(), exists);
+        script.done();
+    }
+    for status in [404, 410] {
+        let (client, script) = Script::client(Gmail, vec![reply(status, "")]);
+        assert!(client.refresh_draft(&known(Gmail)).unwrap().is_none());
+        script.done();
+    }
+    for provider in BOTH {
+        let mut other = current(provider);
+        other["id"] = json!("d2");
+        let (client, script) = Script::client(provider, vec![ok(other), reply(503, "")]);
+        let refresh = || client.refresh_draft(&known(provider)).err();
+        assert_eq!(refresh(), Some(Error::Protocol));
+        assert_eq!(refresh(), Some(Error::Server));
+        script.done();
+    }
+}
+
+#[test]
 fn duplicate_drafts_are_listed_for_the_caller_to_resolve() {
     for provider in BOTH {
         let remote = Mailbox::new(provider);
@@ -404,14 +461,14 @@ fn a_mime_draft_is_copied_exactly_or_refused() {
     let read = gmail_draft(&with_file(quoted, "a=3Db=\r\n=00=FF")).unwrap();
     assert_eq!(read.attachments[0].data, STANDARD.encode(b"a=b\x00\xff"));
     // Missing padding is common and leaves no doubt about the bytes.
-    if let Ok(read) = gmail_draft(&with_file(base64, "AP8B/w")) {
-        assert_eq!(read.attachments[0].data, STANDARD.encode([0, 255, 1, 255]));
-    }
+    let read = gmail_draft(&with_file(base64, "AP8B/w")).unwrap();
+    assert_eq!(read.attachments[0].data, STANDARD.encode([0, 255, 1, 255]));
     for (headers, data) in [
         (base64, "AP8N*Cj0="),
         (base64, "AP8NC"),
         (base64, "AP8NCj0=\r\nfooter"),
         (quoted, "a=ZZb"),
+        ("Content-Transfer-Encoding: x-uuencode\r\n", "begin 644 a"),
     ] {
         let refused = gmail_draft(&with_file(headers, data));
         assert_eq!(refused.err(), Some(Error::Unsupported), "{data}");
@@ -420,6 +477,57 @@ fn a_mime_draft_is_copied_exactly_or_refused() {
     let whole = with_file(base64, "AP8NCj0=");
     let refused = gmail_draft(whole.trim_end().trim_end_matches("--B--"));
     assert_eq!(refused.err(), Some(Error::Unsupported));
+    // Readers disagree about parts without a boundary or after the end.
+    let late = "--B\r\nContent-Disposition: attachment\r\n\r\nlate\r\n--B--\r\n";
+    let bare = "Content-Type: multipart/mixed\r\n\r\n--\r\n\r\nText\r\n----\r\n";
+    let damaged = "Content-Transfer-Encoding: base64\r\n\r\nVGV4*dA==";
+    for unclear in [whole + late, bare.into(), damaged.into()] {
+        assert_eq!(gmail_draft(&unclear).err(), Some(Error::Unsupported));
+    }
+}
+
+#[test]
+fn attached_messages_are_copied_without_being_opened() {
+    let inner = "Subject: inner\r\nContent-Type: multipart/mixed; boundary=q\r\n\r\n--q\r\n\r\none\r\n--q\r\nContent-Transfer-Encoding: base64\r\n\r\n*damaged*\r\n--q--\r\n";
+    // Forwarded mail can be nested far deeper than any reader can follow.
+    let deep = "Content-Type: message/rfc822\r\n\r\n".repeat(20_000) + "Subject: x\r\n\r\nx";
+    let slow = format!("Subject: {}\r\n\r\nx", "=?".repeat(256 * 1024));
+    let eight_bit = inner.replace("one", "\u{e9}");
+    for message in [inner, &deep, &slow, &eight_bit, ""] {
+        let mut sent = draft();
+        sent.attachments = vec![file("mail.eml", "message/rfc822", message.as_bytes())];
+        let raw = outgoing(&account(Gmail), &sent, None, ID).unwrap();
+        let read = gmail_draft(std::str::from_utf8(&raw).unwrap()).unwrap();
+        assert!(read.attachments == sent.attachments && same_draft(&read, &sent));
+    }
+}
+
+#[test]
+fn a_mime_draft_beyond_the_limits_is_refused() {
+    let nested = |depth: usize| {
+        let mut raw = String::from("To: pat@example.test\r\n");
+        for n in 0..depth {
+            raw += &format!("Content-Type: multipart/mixed; boundary=b{n}\r\n\r\n--b{n}\r\n");
+        }
+        raw += "\r\nText";
+        for n in (0..depth).rev() {
+            raw += &format!("\r\n--b{n}--");
+        }
+        raw
+    };
+    assert_eq!(gmail_draft(&nested(16)).unwrap().body, "Text");
+    let padded = |size: usize| {
+        format!(
+            "To: pat@example.test\r\nX-Pad: {}\r\n\r\nText",
+            "x".repeat(size)
+        )
+    };
+    assert!(gmail_draft(&padded(100 * 1024)).is_ok());
+    // Display shortens such a subject. A copy must not.
+    let titled = format!("Subject: {}\r\n\r\nText", "x".repeat(9000));
+    for raw in [nested(17), nested(200), padded(200 * 1024), titled] {
+        assert_eq!(gmail_draft(&raw).err(), Some(Error::Unsupported));
+    }
 }
 
 #[test]
@@ -448,6 +556,8 @@ fn replies_keep_their_thread_and_new_drafts_have_none() {
     let read = gmail_draft(reply).unwrap();
     assert_eq!(read.thread_id.as_deref(), Some("thread"));
     assert_eq!(read.body, "Yes & no");
+    let read = gmail_draft("References: <old@example.test>\r\n\r\nText").unwrap();
+    assert_eq!(read.thread_id.as_deref(), Some("thread"));
     let parent = Message {
         account_id: "work".into(),
         internet_id: "old@example.test".into(),
@@ -462,6 +572,18 @@ fn replies_keep_their_thread_and_new_drafts_have_none() {
         assert_eq!(read.thread_id.as_deref(), thread);
         client.delete_draft(&saved).unwrap();
     }
+    // Every later version needs the same parent, or the reply would lose its thread.
+    let saved = client
+        .save_draft(&draft(), Some(&parent), ID, None)
+        .unwrap();
+    let mut other = parent.clone();
+    other.internet_id = "other@example.test".into();
+    for wrong in [None, Some(&other)] {
+        let result = client.save_draft(&draft(), wrong, ID, Some(&saved));
+        assert_eq!(result.err(), Some(Error::Unsupported));
+    }
+    let result = client.save_draft(&draft(), Some(&parent), ID, Some(&saved));
+    assert!(result.is_ok());
 }
 
 /// A complete Graph draft, as returned with its attachments.
@@ -471,7 +593,7 @@ fn graph_item() -> Value {
         "toRecipients":[{"emailAddress":{"name":"Pat","address":"pat@example.test"}}],
         "ccRecipients":[],
         "bccRecipients":[{"emailAddress":{"address":"audit@example.test"}}],
-        "attachments":[{"@odata.type":"#microsoft.graph.fileAttachment","name":"q\"1/2:a.bin","contentType":"odd type","contentBytes":"AP8="}]})
+        "attachments":[{"@odata.type":"#microsoft.graph.fileAttachment","name":"q\"1/2:a\u{7}\u{202e}.bin","contentType":"odd type","contentBytes":"AP8="}]})
 }
 
 fn graph_draft(item: Value) -> Result<Draft> {
@@ -514,7 +636,8 @@ fn a_graph_draft_is_copied_exactly_or_refused() {
     };
     let html = change(&|i| i["body"] = json!({"contentType":"html","content":"<p>A &lt; B</p>"}));
     assert_eq!(html.unwrap().body, "A < B");
-    let refused: [(&dyn Fn(&mut Value), Error); 13] = [
+    type Edit<'a> = &'a dyn Fn(&mut Value);
+    let refused: [(Edit, Error); 15] = [
         // Bytes that are missing, damaged or stored elsewhere.
         (
             &|i| i["attachments"][0]["contentBytes"] = Value::Null,
@@ -550,7 +673,18 @@ fn a_graph_draft_is_copied_exactly_or_refused() {
             &|i| i["toRecipients"][0]["emailAddress"]["address"] = json!("/O=ORG/CN=PAT"),
             Error::Unsupported,
         ),
+        (
+            &|i| {
+                i["bccRecipients"][0]["emailAddress"]["address"] =
+                    json!("a@example.test,b@example.test")
+            },
+            Error::Unsupported,
+        ),
         (&|i| i["bccRecipients"] = Value::Null, Error::Protocol),
+        (
+            &|i| i["body"]["contentType"] = json!("rtf"),
+            Error::Protocol,
+        ),
         (&|i| i["body"] = Value::Null, Error::Protocol),
         // The draft was sent or changed after it was found.
         (&|i| i["isDraft"] = json!(false), Error::Conflict),
@@ -568,8 +702,8 @@ fn a_graph_draft_is_copied_exactly_or_refused() {
 fn drafts_compare_by_what_recipients_receive() {
     let a = draft();
     let mut b = a.clone();
-    b.to = "LEE@example.test, pat@example.test".into();
-    b.body = a.body.replace('\n', "\r\n") + " \r\n\r\n";
+    b.to = "LEE@example.test, pat@example.test, lee@example.test".into();
+    b.body = a.body.replacen('\n', "\r", 1).replace('\n', "\r\n") + "\0 \r\n\r\n";
     b.attachments.reverse();
     b.attachments[0].mime = "text/x-other".into();
     (b.id, b.revision, b.send_at) = ("other".into(), 90, Some(5));
@@ -580,6 +714,7 @@ fn drafts_compare_by_what_recipients_receive() {
         edit(&mut b);
         !same_draft(&a, &b) && !same_draft(&b, &a)
     };
+    assert!(differs(&|d| d.cc.clear()));
     assert!(differs(&|d| d.bcc.clear()));
     assert!(differs(&|d| (d.cc, d.bcc) = (d.bcc.clone(), d.cc.clone())));
     assert!(differs(&|d| d.subject.push('!')));
@@ -644,6 +779,12 @@ fn gmail_reconciliation_covers_trash_index_delay_and_replaced_ids() {
     }
     let (client, script) = Script::client(Gmail, vec![none(), reply(503, "")]);
     assert_eq!(client.reconcile(ID), Err(Error::Server));
+    script.done();
+    // One message can disappear between the listing and the check.
+    let two = ok(json!({"messages":[{"id":"gone"},{"id":"m1"}]}));
+    let replies = vec![two, reply(404, ""), sent(json!(["SENT"]), own)];
+    let (client, script) = Script::client(Gmail, replies);
+    assert_eq!(client.reconcile(ID), Ok(Some("m1".into())));
     script.done();
 }
 

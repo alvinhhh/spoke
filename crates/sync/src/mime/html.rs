@@ -157,23 +157,21 @@ impl<'a> Reader<'a> {
             .rest
             .find(|c: char| space(c) || matches!(c, '/' | '>'))?;
         let name = self.take(end).chars().take(MAX_NAME).collect::<String>();
-        let mut tag = Tag {
-            name: name.to_ascii_lowercase(),
-            values: [None; ATTRIBUTES.len()],
-            closed: false,
-        };
-        // These behave the same here, so later rules name only one of them.
-        let same = match tag.name.as_str() {
+        // Elements that behave the same here share a name.
+        let name = match name.to_ascii_lowercase().as_str() {
             "h2" | "h3" | "h4" | "h5" | "h6" => "h1",
             "listing" => "pre",
             "dt" => "dd",
             "th" => "td",
             "thead" | "tfoot" => "tbody",
-            _ => "",
-        };
-        if !same.is_empty() {
-            tag.name = same.into();
+            other => other,
         }
+        .to_owned();
+        let mut tag = Tag {
+            name,
+            values: [None; ATTRIBUTES.len()],
+            closed: false,
+        };
         loop {
             let gap = self.rest.find(|c: char| !space(c) && c != '/')?;
             tag.closed = self.take(gap).ends_with('/');
@@ -281,13 +279,12 @@ struct Page {
 impl Page {
     fn start(&mut self, tag: &Tag) {
         let name = tag.name.as_str();
-        if let Some(n) = self.foreign() {
-            if (special(name) || format(name) || matches!(name, "br" | "img" | "span"))
-                && !matches!(name, "a" | "font")
-            {
-                // The first HTML element ends a drawing that was left open.
-                self.truncate(n);
-            }
+        // The first HTML element ends a drawing that was left open.
+        if let Some(n) = self.foreign()
+            && (special(name) || format(name) || matches!(name, "br" | "img" | "span"))
+            && !matches!(name, "a" | "font")
+        {
+            self.truncate(n);
         }
         self.imply(name);
         let hidden = tag.hidden();
@@ -499,6 +496,7 @@ impl Page {
         if self.out[link.start..].trim().is_empty()
             && let Some(label) = link.label
         {
+            self.space(Gap::Space);
             self.text(&label);
         }
         self.hidden = hidden;
@@ -690,7 +688,7 @@ fn table(e: &Element) -> bool {
     matches!(e.name.as_str(), "table" | "template")
 }
 
-/// Reads inline styles only. The last valid rule wins unless one is important.
+/// Reads inline styles only. The last rule wins unless an earlier one is important.
 fn conceals(style: &str) -> bool {
     let (mut display, mut visibility) = ((false, false), (false, false));
     for rule in style.split(';') {

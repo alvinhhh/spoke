@@ -317,10 +317,11 @@ impl<T: Transport> Client<T> {
 
     /// Loads one message. A placeholder means that its content is still unavailable.
     pub fn message(&self, id: &str) -> Result<Message> {
-        match self.account.provider {
+        let message = match self.account.provider {
             Provider::Gmail => self.gmail_message(id),
             Provider::Graph => self.graph_message(id),
-        }
+        }?;
+        Ok(coverage::Budget::default().admit(message))
     }
 
     pub fn mutate(&self, id: &str, op: &Mutation) -> Result<()> {

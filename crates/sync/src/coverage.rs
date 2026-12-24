@@ -1,9 +1,10 @@
 //! Mail whose content cannot be loaded, and what a result leaves out.
+use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use spoke_model::{Message, Page};
 
 /// Marks a message that has headers and state but no body or attachments.
-/// A provider label or category with this name is ignored.
+/// A Graph category with this name is ignored.
 pub const BODY_UNAVAILABLE: &str = "spoke:body-unavailable";
 
 /// Content kept per page. A few large attachments can reach it.
@@ -59,8 +60,22 @@ impl Default for Budget {
 }
 
 impl Budget {
-    pub fn admit(&mut self, mut message: Message) -> Message {
-        if size(&message) > self.0 {
+    /// Adds a message to its page. A missing one is listed as removed. Any other
+    /// failure can pass, so it fails the page.
+    pub fn add(&mut self, page: &mut Page, id: &str, loaded: Result<Message>) -> Result<()> {
+        match loaded {
+            Ok(message) => page.messages.push(self.admit(message)),
+            Err(Error::NotFound) => page.removed.push(id.into()),
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit(&mut self, mut message: Message) -> Message {
+        if message.body.len() > spoke_model::MAX_BODY_BYTES
+            || message.attachments.len() > spoke_model::MAX_ATTACHMENT_COUNT
+            || size(&message) > self.0
+        {
             message = placeholder(message);
         }
         self.0 = self.0.saturating_sub(size(&message));
@@ -122,6 +137,32 @@ mod tests {
         let coverage = Coverage::of(&page);
         assert_eq!((coverage.unavailable, coverage.limited), (1, false));
         assert!(!coverage.is_complete());
+    }
+
+    #[test]
+    fn a_message_beyond_the_cache_limits_cannot_block_the_next_one() {
+        let mut budget = Budget::default();
+        let mut too_many = mail("files", 4, 6);
+        too_many.attachments.resize(
+            spoke_model::MAX_ATTACHMENT_COUNT + 1,
+            too_many.attachments[0].clone(),
+        );
+        let mut page = Page::default();
+        for item in [
+            too_many,
+            mail("huge", spoke_model::MAX_BODY_BYTES + 1, 0),
+            mail("small", 5, 1),
+        ] {
+            let id = item.id.clone();
+            budget.add(&mut page, &id, Ok(item)).unwrap();
+        }
+        assert_eq!(Coverage::of(&page).unavailable, 2);
+        assert!(
+            page.messages[..2]
+                .iter()
+                .all(|m| m.body.is_empty() && m.attachments.is_empty() && m.subject == "Plan")
+        );
+        assert_eq!(page.messages[2], mail("small", 5, 1));
     }
 
     #[test]

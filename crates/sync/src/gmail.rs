@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    coverage::{BODY_UNAVAILABLE, Budget, placeholder},
+    coverage::{Budget, placeholder},
     transport::gone,
 };
 use base64::{
@@ -78,7 +78,7 @@ fn labelled(message: &Value, label: &str) -> Result<bool> {
 }
 
 fn source(message: &Value) -> Option<Vec<u8>> {
-    let encoded = message["raw"].as_str().filter(|s| !s.is_empty())?;
+    let encoded = message["raw"].as_str()?;
     let engine = if encoded.ends_with('=') {
         URL_SAFE
     } else {
@@ -214,7 +214,6 @@ impl<T: Transport> Client<T> {
                 / 1000;
         }
         m.labels = labels(item)?;
-        m.labels.retain(|l| l != BODY_UNAVAILABLE);
         let has = |name: &str| m.labels.iter().any(|s| s == name);
         m.folder = FOLDERS
             .iter()
@@ -231,11 +230,7 @@ impl<T: Transport> Client<T> {
         let mut budget = Budget::default();
         for id in ids {
             if seen.insert(id) {
-                match self.gmail_message(id) {
-                    Ok(m) => page.messages.push(budget.admit(m)),
-                    Err(Error::NotFound) => page.removed.push(id.into()),
-                    Err(e) => return Err(e),
-                }
+                budget.add(page, id, self.gmail_message(id))?;
             }
         }
         Ok(())
@@ -477,8 +472,7 @@ impl<T: Transport> Client<T> {
                     Err(Error::NotFound) => continue,
                     other => other?,
                 };
-                let message = &draft["message"];
-                if !labelled(message, "TRASH")? && identified(message, id)? {
+                if identified(&draft["message"], id)? {
                     found.push(gmail_draft(&draft)?);
                 }
             }

@@ -85,15 +85,17 @@ fn field(text: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// Separates the header from the body. If the blank line is missing or follows
-/// text that is not a header, the body starts after the last header field.
+/// text that is not a header, the body starts after the last header field. A
+/// delimiter is never part of a header.
 fn split(raw: &[u8]) -> (&[u8], &[u8]) {
     let (mut at, mut last) = (0, 0);
     while at < raw.len() {
         let start = at;
         at += line(&raw[at..]);
         let text = &raw[start..at];
-        if matches!(text, b"\r\n" | b"\n") {
-            let body = if last == start { at } else { last };
+        let blank = matches!(text, b"\r\n" | b"\n");
+        if blank || text.starts_with(b"--") {
+            let body = if blank && last == start { at } else { last };
             return (&raw[..last], &raw[body..]);
         }
         let continues = folded(text) && start > 0 && last == start;
@@ -419,15 +421,16 @@ impl Transfer {
     fn decode<'a>(&self, data: &'a [u8]) -> Cow<'a, [u8]> {
         match self {
             Self::Identity => data.into(),
-            Self::Base64 => base64(data).into(),
+            Self::Base64 => base64(data),
             Self::QuotedPrintable => quoted_printable(data).into(),
         }
     }
 }
 
-/// Ignores characters outside the alphabet, as RFC 2045 requires.
-fn base64(data: &[u8]) -> Vec<u8> {
-    let value = |b: u8| match b {
+/// Skips characters outside the alphabet, as RFC 2045 requires. If there are many
+/// of them, the data was never base64 and stays as it is.
+fn base64(data: &[u8]) -> Cow<'_, [u8]> {
+    let value = |b: &u8| match b {
         b'A'..=b'Z' => Some(b - b'A'),
         b'a'..=b'z' => Some(b - b'a' + 26),
         b'0'..=b'9' => Some(b - b'0' + 52),
@@ -435,29 +438,28 @@ fn base64(data: &[u8]) -> Vec<u8> {
         b'/' => Some(63),
         _ => None,
     };
-    // Padding can separate runs that were encoded one by one. Anything else
-    // after it, such as a footer added in transit, is not part of the file.
-    let foreign = data
-        .iter()
-        .rposition(|&b| value(b).is_none() && b != b'=' && !b.is_ascii_whitespace());
+    let foreign = |b: &&u8| value(b).is_none() && !matches!(b, b'\r' | b'\n');
+    let mut runs = data.split(|&b| b == b'=');
+    let first = runs.next().unwrap_or_default();
+    if first.iter().filter(foreign).count() > first.len() / 16 {
+        return data.into();
+    }
+    // Some senders pad every line. Other text after padding, such as a footer
+    // that was added in transit, is not part of the data.
+    let later = runs.take_while(|run| run.iter().find(foreign).is_none());
     let mut out = Vec::with_capacity(data.len() / 4 * 3 + 2);
-    let (mut chunk, mut bits) = (0u32, 0);
-    for (i, &b) in data.iter().enumerate() {
-        if let Some(value) = value(b) {
+    for run in std::iter::once(first).chain(later) {
+        let (mut chunk, mut bits) = (0u32, 0);
+        for value in run.iter().filter_map(value) {
             chunk = chunk << 6 | u32::from(value);
             bits += 6;
             if bits >= 8 {
                 bits -= 8;
                 out.push((chunk >> bits) as u8);
             }
-        } else if b == b'=' {
-            if foreign.is_some_and(|n| n > i) {
-                break;
-            }
-            bits = 0;
         }
     }
-    out
+    out.into()
 }
 
 fn quoted_printable(data: &[u8]) -> Vec<u8> {

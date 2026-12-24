@@ -413,13 +413,14 @@ impl<T: Transport> Client<T> {
         self.hydrate(&item, folder)
     }
 
+    /// Also returns the number of entries that the provider sent, with repeated ones.
     fn graph_page(
         &self,
         base: Request,
         next: Option<&str>,
         delta: bool,
         limit: u16,
-    ) -> Result<Page> {
+    ) -> Result<(Page, usize)> {
         let expected = base.url.clone();
         let req = match next {
             None => base,
@@ -446,7 +447,8 @@ impl<T: Transport> Client<T> {
         };
         let mut seen = HashSet::new();
         let mut budget = Budget::default();
-        for item in values(&v)?.iter().rev() {
+        let items = values(&v)?;
+        for item in items.iter().rev() {
             let id = required(item, "id")?;
             if !seen.insert(id) {
                 continue;
@@ -455,20 +457,16 @@ impl<T: Transport> Client<T> {
             // arrived via its destination. Never erase it on the old folder's word.
             let complete = item.get("@removed").is_none()
                 && STATE.iter().all(|field| item.get(field).is_some());
-            let result = if complete {
+            let loaded = if complete {
                 self.folder_key(required(item, "parentFolderId")?)
                     .and_then(|folder| self.hydrate(item, folder))
             } else {
                 self.graph_message(id)
             };
-            match result {
-                Ok(m) => page.messages.push(budget.admit(m)),
-                Err(Error::NotFound) => page.removed.push(id.into()),
-                Err(e) => return Err(e),
-            }
+            budget.add(&mut page, id, loaded)?;
         }
         page.messages.reverse();
-        Ok(page)
+        Ok((page, items.len()))
     }
 
     pub(super) fn graph_delta(&self, folder: &str, next: Option<&str>, limit: u16) -> Result<Page> {
@@ -478,7 +476,7 @@ impl<T: Transport> Client<T> {
             .request(Method::GET, &["mailFolders", &id, "messages", "delta"])?
             .query("$select", FIELDS)
             .query("$orderby", "receivedDateTime desc");
-        self.graph_page(req, next, true, limit)
+        Ok(self.graph_page(req, next, true, limit)?.0)
     }
 
     /// Also reports whether the search ended at the provider's limit. The count of
@@ -500,8 +498,8 @@ impl<T: Transport> Client<T> {
             // A bare link has no count. Assume the limit was reached.
             Some((link, Err(_))) => (SEARCH_LIMIT, Some(link.to_owned())),
         };
-        let mut page = self.graph_page(req, link.as_deref(), false, limit)?;
-        let seen = seen.saturating_add(page.messages.len() + page.removed.len());
+        let (mut page, count) = self.graph_page(req, link.as_deref(), false, limit)?;
+        let seen = seen.saturating_add(count);
         page.next = page.next.map(|link| json!([seen, link]).to_string());
         let limited = page.next.is_none() && seen >= SEARCH_LIMIT;
         Ok((page, limited))

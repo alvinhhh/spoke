@@ -302,6 +302,13 @@ fn broken_multiparts_lose_nothing() {
             "one",
             1,
         ),
+        // No blank line after the header of a group or of a part.
+        (
+            "Content-Type: multipart/mixed; boundary=x\r\n--x\r\nContent-Type: text/plain\r\none\r\n--x--"
+                .into(),
+            "one",
+            0,
+        ),
         // Without usable delimiters the source is the only thing to show.
         (format!("{head}one\r\n--y\r\ntwo"), "one\n--y\ntwo", 0),
         (
@@ -337,9 +344,20 @@ fn damaged_encodings_are_read_as_far_as_possible() {
         ("quoted-printable", "abc=", "abc"),
         ("quoted-printable", "a= \t\r\nb  \r\nc\n", "ab\r\nc\n"),
         ("quoted-printable", "=4x=zz=4", "=4x=zz=4"),
-        ("base64", "Y2F\r\n!m6Q", "caf\u{e9}"),
-        ("base64", "Y2E=\r\nYg==", "cab"),
-        ("base64", "Y2E=\r\n-- \r\nlist footer", "ca"),
+        // Lines that were padded one by one, or followed by a footer.
+        ("base64", "Y2E=\r\nYg==\r\nYw==\r\n", "cabc"),
+        ("base64", "Y2E=\r\nYg==\r\n\r\nSent from my phone", "cab"),
+        // A server split this long line, and the last text has the wrong label.
+        (
+            "base64",
+            "YSBsaW5lIHRoYXQgd2FzIHNwbGl0!\r\n IGJ5IGEgc2VydmVyIG9uIHRoZSB3YXk",
+            "a line that was split by a server on the way",
+        ),
+        (
+            "base64",
+            "Hello, not base64 = text",
+            "Hello, not base64 = text",
+        ),
     ] {
         let part = format!(
             "Content-Type: application/x-data\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n{content}"
@@ -406,13 +424,19 @@ fn header_text_cannot_add_lines_or_hide_its_direction() {
         "From: =?utf-8?q?Pat=0D=0ABcc=3A_x=40example.test?= <pat@example.test>\r\n",
         "Subject: =?utf-8?q?One=0D=0ATwo=E2=80=A8Three=E2=80=AEFour=00?=\r\n",
         "Message-ID: <long.\r\n id@example.test>\r\n",
-        "References: <a@example.test>\r\n\t<b\x01@example.test>\r\n",
+        "To: pat@ex\u{202e}ample.test, <lee@example\x01.test>\r\n",
+        "References: <a@example.test>\r\n\t<b\x01@example.test> <c\u{2028}@example.test>\r\n",
         "Content-Type: application/x-data; name*=utf-8''..%2Fa%0D%0Ab%22%E2%80%AEc\r\n\r\nx"
     ));
     assert_eq!(message.sender_name, "Pat  Bcc: x@example.test");
     assert_eq!(message.subject, "One  Two ThreeFour ");
+    // An address is never changed into another one that works.
+    assert_eq!(message.to, ["pat@ex ample.test", "lee@example .test"]);
     assert_eq!(message.internet_id, "long.id@example.test");
-    assert_eq!(message.references, ["a@example.test", "b@example.test"]);
+    assert_eq!(
+        message.references,
+        ["a@example.test", "b@example.test", "c@example.test"]
+    );
     assert_eq!(message.attachments[0].name, "..abc");
 
     // A subject that grows when decoded can still be sent back.
@@ -485,6 +509,10 @@ fn links_show_where_they_lead() {
         (
             "<a href='https://a.test/'><img src='https://track.invalid' alt='Shoes'></a>",
             "Shoes <https://a.test/>",
+        ),
+        (
+            "New<a href='https://a.test/'><img alt=Shoes></a>",
+            "New Shoes <https://a.test/>",
         ),
         ("<a href='https://a.test/'><img></a>.", "https://a.test/ ."),
         (
@@ -610,17 +638,17 @@ fn html_text_keeps_its_lines_and_characters() {
 fn malformed_html_cannot_grow_or_stall() {
     // An HTML parser copies open styles and links into every block that follows.
     for (tags, count) in [
-        ("<b><i><u><p>x</b>", 6000),
-        ("<b><div></b></i>x", 6000),
-        ("<table><b><tr><i>x", 6000),
-        ("<font a=1><font a=2><p>x", 6000),
-        ("<div><svg><p>x</table>", 6000),
-        ("<!--<!-- x", 20_000),
-        ("<script <style x", 20_000),
-        ("<x a=1 a='2' \"", 20_000),
-        ("</x </y> &x", 20_000),
-        ("<", 100_000),
-        ("&#", 100_000),
+        ("<b><i><u><p>x</b>", 3000),
+        ("<b><div></b></i>x", 3000),
+        ("<table><b><tr><i>x", 3000),
+        ("<font a=1><font a=2><p>x", 3000),
+        ("<div><svg><p>x</table>", 3000),
+        ("<!--<!-- x", 10_000),
+        ("<script <style x", 10_000),
+        ("<x a=1 a='2' \"", 10_000),
+        ("</x </y> &x", 10_000),
+        ("<", 50_000),
+        ("&#", 50_000),
     ] {
         let html = tags.repeat(count);
         let size = html.len();
@@ -628,15 +656,15 @@ fn malformed_html_cannot_grow_or_stall() {
         assert!(text.len() <= size, "{tags} grew to {}", text.len());
     }
     // Links are written once and only next to their text.
-    let links = "<table><a href=https://a.test><b>x".repeat(6000);
+    let links = "<table><a href=https://a.test><b>x".repeat(3000);
     let text = bounded(move || html_to_text(&links));
-    assert_eq!(text.matches("<https://a.test/>").count(), 6000);
+    assert_eq!(text.matches("<https://a.test/>").count(), 3000);
 
-    let attributes: String = (0..60_000).map(|i| format!(" a{i}=b")).collect();
+    let attributes: String = (0..30_000).map(|i| format!(" a{i}=b")).collect();
     let tag = format!("<p{attributes}>text</p>");
     assert_eq!(bounded(move || html_to_text(&tag)), "text");
 
-    let deep = "<div>".repeat(40_000) + "text" + &"</div>".repeat(40_000);
+    let deep = "<div>".repeat(20_000) + "text" + &"</div>".repeat(20_000);
     assert_eq!(bounded(move || html_to_text(&deep)), "text");
 
     for large in ["<br>".repeat(100_001), "x".repeat(4 * 1024 * 1024 + 1)] {

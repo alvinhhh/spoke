@@ -2,6 +2,10 @@
 //! Identifiers are opaque and unique only within a mailbox. Dates are UTC Unix seconds.
 use serde::{Deserialize, Serialize};
 
+/// A larger message can still be indexed by envelope and fetched on demand.
+pub const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_ATTACHMENT_COUNT: usize = 256;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Provider {

@@ -6,7 +6,7 @@ use base64::{
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig, general_purpose::STANDARD},
 };
 use mail_parser::{
-    Encoding, HeaderName, HeaderValue, MessageParser, MessagePart, MimeHeaders, PartType,
+    HeaderName, HeaderValue, MessageParser, MimeHeaders,
     decoders::quoted_printable::quoted_printable_decode,
 };
 use serde_json::Value;
@@ -21,12 +21,22 @@ const WIRE: GeneralPurpose = GeneralPurpose::new(
         .with_decode_allow_trailing_bits(true),
 );
 
+/// More than the headers of any draft that could be saved again. Malformed ones are
+/// slow to read, so their size has to be limited.
+const MAX_HEAD: usize = 128 * 1024;
+const MAX_DEPTH: usize = 16;
+
 type Source<'a> = mail_parser::Message<'a>;
 
 /// Compares what the recipients would get: addresses, subject, text and files.
 /// IDs, thread, schedule, file types and trailing space are not compared.
 pub fn same_draft(a: &Draft, b: &Draft) -> bool {
     let text = |s: &str| {
+        // `outgoing` makes the same changes to line endings and NUL.
+        let s = s
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\0', "");
         let lines: Vec<&str> = s.lines().map(str::trim_end).collect();
         lines.join("\n").trim_end().to_owned()
     };
@@ -81,14 +91,11 @@ pub(crate) fn is_reply(message: &Message) -> bool {
 /// Reads a MIME draft and reports whether it is a reply.
 pub(crate) fn from_mime(raw: &[u8]) -> Result<(Draft, bool)> {
     let message = parse_mime(raw)?;
+    let mut parts = Vec::new();
+    decode(raw, MAX_DEPTH, &mut parts)?;
     let source = MessageParser::default()
-        .parse(raw)
+        .parse_headers(split(raw).0)
         .ok_or(Error::Unsupported)?;
-    let parts = source
-        .parts
-        .iter()
-        .filter_map(|p| exact(&source, p).transpose())
-        .collect::<Result<Vec<_>>>()?;
     let mut attachments = Vec::new();
     for file in &message.attachments {
         let bytes = STANDARD
@@ -114,35 +121,90 @@ pub(crate) fn from_mime(raw: &[u8]) -> Result<(Draft, bool)> {
     Ok((draft, reply))
 }
 
-/// Decodes a part without tolerance for damage. Containers have no bytes themselves.
-fn exact<'a>(source: &'a Source<'_>, part: &MessagePart<'_>) -> Result<Option<Cow<'a, [u8]>>> {
-    if matches!(part.body, PartType::Multipart(_)) {
-        return Ok(None);
-    }
-    let raw = source
-        .raw_message
-        .get(part.offset_body as usize..part.offset_end as usize)
-        .ok_or(Error::Unsupported)?;
-    let container = part
-        .content_type()
-        .is_some_and(|c| c.ctype().eq_ignore_ascii_case("multipart"));
-    if container || (part.is_encoding_problem && !raw.is_empty()) {
+/// Decodes every part without tolerance, so that damaged or missing bytes are
+/// noticed. Attached messages are files and stay closed, because their nesting is
+/// up to whoever wrote them.
+fn decode<'a>(raw: &'a [u8], depth: usize, out: &mut Vec<Cow<'a, [u8]>>) -> Result<()> {
+    let (head, body) = split(raw);
+    if head.len() > MAX_HEAD {
         return Err(Error::Unsupported);
     }
-    Ok(Some(match part.encoding {
-        Encoding::None => raw.into(),
-        Encoding::QuotedPrintable => quoted_printable_decode(raw)
+    let headers = MessageParser::default().parse_headers(head);
+    let kind = headers.as_ref().and_then(|h| h.content_type());
+    if let Some(kind) = kind.filter(|k| k.ctype().eq_ignore_ascii_case("multipart")) {
+        let boundary = kind.attribute("boundary").unwrap_or_default().trim_end();
+        if depth == 0 || boundary.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        return delimited(body, boundary)?
+            .into_iter()
+            .try_for_each(|part| decode(part, depth - 1, out));
+    }
+    let encoding = headers
+        .as_ref()
+        .and_then(|h| h.content_transfer_encoding())
+        .unwrap_or_default();
+    out.push(match encoding.trim().to_ascii_lowercase().as_str() {
+        "" | "7bit" | "8bit" | "binary" => body.into(),
+        "quoted-printable" => quoted_printable_decode(body)
             .ok_or(Error::Unsupported)?
             .into(),
-        Encoding::Base64 => {
-            let text: Vec<u8> = raw
+        "base64" => {
+            let text: Vec<u8> = body
                 .iter()
                 .copied()
                 .filter(|b| !b.is_ascii_whitespace())
                 .collect();
             WIRE.decode(text).map_err(|_| Error::Unsupported)?.into()
         }
-    }))
+        _ => return Err(Error::Unsupported),
+    });
+    Ok(())
+}
+
+/// Separates the header from the body at the first empty line.
+fn split(raw: &[u8]) -> (&[u8], &[u8]) {
+    let mut at = 0;
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        if matches!(line, b"\r\n" | b"\n") {
+            return (&raw[..at], &raw[at + line.len()..]);
+        }
+        at += line.len();
+    }
+    (raw, &[])
+}
+
+/// Returns the parts of a group. If it is not closed, its end was cut off.
+fn delimited<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<&'a [u8]>> {
+    let mut parts = Vec::new();
+    let mut start = None;
+    let mut at = 0;
+    for line in body.split_inclusive(|&b| b == b'\n') {
+        let next = at + line.len();
+        if let Some(rest) = line
+            .strip_prefix(b"--")
+            .and_then(|l| l.strip_prefix(boundary.as_bytes()))
+        {
+            let (closing, rest) = match rest.strip_prefix(b"--") {
+                Some(rest) => (true, rest),
+                None => (false, rest),
+            };
+            if rest.trim_ascii().is_empty() {
+                if let Some(start) = start {
+                    // The line ending before a delimiter belongs to the delimiter.
+                    let part = &body[start..at];
+                    let part = part.strip_suffix(b"\n").unwrap_or(part);
+                    parts.push(part.strip_suffix(b"\r").unwrap_or(part));
+                }
+                if closing {
+                    return Ok(parts);
+                }
+                start = Some(next);
+            }
+        }
+        at = next;
+    }
+    Err(Error::Unsupported)
 }
 
 /// Collects every recipient of a header, which may be repeated. An entry without
@@ -154,12 +216,6 @@ fn listed(source: &Source<'_>, name: HeaderName<'_>) -> Result<String> {
             for entry in list.iter() {
                 all.push(entry.address().ok_or(Error::Unsupported)?);
             }
-        } else if source
-            .raw_message
-            .get(header.offset_start as usize..header.offset_end as usize)
-            .is_none_or(|raw| !raw.trim_ascii().is_empty())
-        {
-            return Err(Error::Unsupported);
         }
     }
     joined(all)

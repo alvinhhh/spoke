@@ -46,12 +46,14 @@ fn person(name: &str, address: &str) -> Value {
     json!({"emailAddress":{"name":name,"address":address}})
 }
 
-fn graph_metadata(id: &str) -> Result<Response> {
-    ok(
-        json!({"id":id,"subject":"Résumé ✓","from":person("Zoë Last","zoe@example.test"),
+fn graph_headers(id: &str) -> Value {
+    json!({"id":id,"subject":"Résumé ✓","from":person("Zoë Last","zoe@example.test"),
         "toRecipients":[person("Me","me@example.test"),person("Lee","lee@example.test")],
-        "ccRecipients":[person("Ops","ops@example.test")],"replyTo":[person("Desk","desk@example.test")]}),
-    )
+        "ccRecipients":[person("Ops","ops@example.test")],"replyTo":[person("Desk","desk@example.test")]})
+}
+
+fn graph_metadata(id: &str) -> Result<Response> {
+    ok(graph_headers(id))
 }
 
 /// Answers the lookups of all system folders.
@@ -139,8 +141,12 @@ fn an_unreadable_graph_message_does_not_stop_sync_or_search() {
     for (n, bad) in cases.into_iter().enumerate() {
         // Results are read from the end of the page.
         let mut page = json!({"value":[item("bad","In"),item("good","In")]});
+        let mut headers = graph_headers("bad");
         if n % 2 == 0 {
             page["@odata.deltaLink"] = json!(DELTA);
+            headers["sender"] = person("Assistant", "assistant@example.test");
+        } else {
+            headers["sender"] = headers["from"].take();
         }
         let (client, script) = Script::client(
             Graph,
@@ -149,7 +155,7 @@ fn an_unreadable_graph_message_does_not_stop_sync_or_search() {
                 ok(json!({"id":"In"})),
                 reply(200, GOOD),
                 bad,
-                graph_metadata("bad"),
+                ok(headers),
             ],
         );
         let page = if n % 2 == 0 {
@@ -306,6 +312,11 @@ fn only_a_missing_message_is_removed() {
             (vec!["gone".into()], 0)
         );
         script.done();
+        // It can also disappear between the two requests.
+        let replies = vec![Err(Error::TooLarge), reply(status, "")];
+        let (client, script) = Script::client(Gmail, replies);
+        assert_eq!(client.message("gone"), Err(Error::NotFound));
+        script.done();
         let page = json!({"value":[item("gone","In"),item("bad","In")],"@odata.deltaLink":DELTA});
         let (client, script) = Script::client(
             Graph,
@@ -327,8 +338,11 @@ fn only_a_missing_message_is_removed() {
     }
 }
 
+/// The state in such an entry, if there is any, belongs to the old folder.
 fn removed_item() -> Result<Response> {
-    ok(json!({"value":[{"id":"m","@removed":{"reason":"deleted"}}],"@odata.deltaLink":DELTA}))
+    let mut entry = item("m", "In");
+    entry["@removed"] = json!({"reason":"deleted"});
+    ok(json!({"value":[entry],"@odata.deltaLink":DELTA}))
 }
 
 #[test]
@@ -376,6 +390,8 @@ fn moved_graph_mail_stays_when_its_folder_is_visible_or_unknown() {
     ];
     let cases = [
         visible,
+        // Unknown parents are not the same parent.
+        vec![ok(json!({"id":"Deletions"})), ok(json!({"id":"Projects"}))],
         vec![
             ok(json!({"id":"Deletions","parentFolderId":"Dumpster"})),
             reply(403, ""),
@@ -431,13 +447,14 @@ fn unset_graph_properties_and_reserved_labels_are_harmless() {
             ok(json!({"value":[unset,labelled]})),
             ok(json!({"id":"In"})),
             reply(200, GOOD),
-            reply(200, GOOD),
+            reply(200, format!("Bcc: kept@example.test\r\n{GOOD}")),
         ],
     );
     let page = client.search("subject", None, 10).unwrap();
     let m = &page.messages[0];
     assert_eq!((m.thread_id.as_str(), m.at), ("m", 0));
     assert!(!m.unread && !m.starred && m.labels.is_empty());
+    assert_eq!(m.bcc, ["kept@example.test"]);
     let m = &page.messages[1];
     assert_eq!(m.labels, ["Work"]);
     assert_eq!(m.bcc, ["audit@example.test"]);
@@ -523,7 +540,8 @@ fn results(total: usize) -> impl Fn(&Request) -> Result<Response> + Send + Sync 
             return ok(json!({"id":"In"}));
         }
         let skip = queries(r, "$skip").pop().map_or(0, |n| n.parse().unwrap());
-        let ids = skip..total.min(skip + 100);
+        // The first message is listed twice.
+        let ids = (skip..total.min(skip + 100)).map(|n| n.max(1));
         let value: Vec<_> = ids.map(|n| item(&format!("m{n}"), "In")).collect();
         let mut page = json!({"value":value});
         if skip + 100 < total {
@@ -553,11 +571,19 @@ fn search_all(client: &Client<impl Transport>, mut next: Option<String>) -> (usi
 
 #[test]
 fn a_search_that_ends_at_the_graph_limit_is_not_complete() {
-    for (total, limited) in [(0, false), (250, false), (999, false), (1000, true)] {
+    for (total, limited) in [
+        (0, false),
+        (250, false),
+        (999, false),
+        (1000, true),
+        // More than documented. Nothing is known about the end of such a search.
+        (1200, true),
+    ] {
         let transport = Respond(results(total));
         let client = Client::with_transport(account(Graph), transport).unwrap();
         let (seen, coverage) = search_all(&client, None);
-        assert_eq!((seen, coverage.limited), (total, limited));
+        let distinct = total - usize::from(total > 1);
+        assert_eq!((seen, coverage.limited), (distinct, limited));
         assert_eq!(coverage.is_complete(), !limited);
         // A stored link from before counting began cannot prove completeness.
         let link = "https://graph.microsoft.com/v1.0/me/messages?$search=x&$skip=900";
@@ -680,6 +706,53 @@ fn gmail_labels_decide_the_folder_and_sent_mail_can_leave_the_trash() {
         body(&requests[1]),
         json!({"addLabelIds":[],"removeLabelIds":["TRASH","SPAM","INBOX"]})
     );
+}
+
+#[test]
+fn replies_about_another_message_are_refused() {
+    let listed = || vec![ok(item("m", "In")), ok(json!({"id":"In"}))];
+    let mut headers = listed();
+    headers.extend([Err(Error::TooLarge), graph_metadata("other")]);
+    for (provider, replies) in [
+        (Gmail, vec![gmail("other", GOOD)]),
+        (Gmail, vec![Err(Error::TooLarge), gmail_metadata("other")]),
+        (Graph, vec![ok(item("other", "In"))]),
+        (Graph, headers),
+    ] {
+        let (client, script) = Script::client(provider, replies);
+        assert_eq!(client.message("m"), Err(Error::Protocol));
+        script.done();
+    }
+}
+
+#[test]
+fn a_page_with_too_much_content_keeps_every_message() {
+    // Each body is admissible individually. Four together exceed a page.
+    let full = spoke_model::MAX_BODY_BYTES;
+    let large = format!("Subject: Large\r\n\r\n{}", "x".repeat(full));
+    let ids = ["a", "b", "c", "d", "e"];
+    let page = json!({"value":ids.map(|id| item(id, "In")),"@odata.deltaLink":DELTA});
+    let mut replies = vec![ok(page), ok(json!({"id":"In"}))];
+    // The last entry is read first.
+    replies.extend([GOOD, &large, &large, &large, &large].map(|mail| reply(200, mail)));
+    let (client, script) = Script::client(Graph, replies);
+    let page = client.changes("Work=", None, None, 10).unwrap();
+    script.done();
+    let shown: Vec<_> = page
+        .messages
+        .iter()
+        .map(|m| (m.id.as_str(), m.subject.as_str(), m.body.len()))
+        .collect();
+    let expected = [
+        ("a", "Large", 0),
+        ("b", "Large", full),
+        ("c", "Large", full),
+        ("d", "Large", full),
+        ("e", "Good", 8),
+    ];
+    assert_eq!(shown, expected);
+    assert_eq!(Coverage::of(&page).unavailable, 1);
+    assert_eq!(page.cursor.as_deref(), Some(DELTA));
 }
 
 #[test]

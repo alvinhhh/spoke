@@ -1,0 +1,819 @@
+//! Reads HTML as plain text in one pass. No document is built, so broken markup
+//! cannot grow, and nothing is loaded or run.
+use super::{newlines, reorders};
+use crate::{Error, Result};
+use mail_parser::decoders::{charsets::map::charset_decoder, html::add_html_token};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use std::borrow::Cow;
+use url::Url;
+
+const MAX_HTML: usize = 4 * 1024 * 1024;
+const MAX_TAGS: usize = 100_000;
+const MAX_DEPTH: usize = 256;
+const MAX_NAME: usize = 32;
+const MAX_LINK: usize = 8192;
+
+/// Characters that could end or disguise a link in plain text.
+const LINK: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>');
+
+const ATTRIBUTES: [&str; 9] = [
+    "alt",
+    "aria-hidden",
+    "aria-label",
+    "hidden",
+    "href",
+    "style",
+    "title",
+    "type",
+    "value",
+];
+
+pub(super) fn to_text(html: &str) -> Result<String> {
+    if html.len() > MAX_HTML || html.bytes().filter(|&b| b == b'<').nth(MAX_TAGS).is_some() {
+        return Err(Error::TooLarge);
+    }
+    let html = newlines(html);
+    let mut reader = Reader { rest: &html };
+    let mut page = Page::default();
+    while let Some(token) = reader.next() {
+        match token {
+            Token::Text(text) => page.text(&decode(text, true)),
+            Token::End(name) => page.end(&name),
+            Token::Start(tag) => {
+                let name = tag.name.as_str();
+                // SVG and MathML have no elements that hold only text.
+                let raw = page.foreign().is_none();
+                if raw && unseen(name) {
+                    reader.raw(name);
+                    continue;
+                }
+                page.start(&tag);
+                if matches!(name, "pre" | "textarea") {
+                    reader.rest = reader.rest.strip_prefix('\n').unwrap_or(reader.rest);
+                }
+                match name {
+                    "textarea" if raw => page.text(&decode(reader.raw(name), true)),
+                    "xmp" if raw => page.text(reader.raw(name)),
+                    "plaintext" if raw => page.text(reader.take(reader.rest.len())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    page.end_link();
+    Ok(page.out.trim().to_owned())
+}
+
+enum Token<'a> {
+    Text(&'a str),
+    Start(Tag<'a>),
+    End(String),
+}
+
+struct Tag<'a> {
+    name: String,
+    values: [Option<&'a str>; ATTRIBUTES.len()],
+    /// Written as `<name/>`, which only SVG and MathML treat as complete.
+    closed: bool,
+}
+
+impl<'a> Tag<'a> {
+    fn get(&self, name: &str) -> Option<Cow<'a, str>> {
+        let index = ATTRIBUTES.iter().position(|a| *a == name)?;
+        self.values[index].map(|value| decode(value, false))
+    }
+
+    fn hidden(&self) -> bool {
+        unseen(&self.name)
+            || matches!(
+                self.name.as_str(),
+                "annotation" | "annotation-xml" | "datalist" | "svg" | "template"
+            )
+            || self.get("hidden").is_some()
+            || self
+                .get("aria-hidden")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            || self.get("style").is_some_and(|style| conceals(&style))
+    }
+}
+
+/// Splits HTML into tags and text. Every step moves forward, so the work is
+/// proportional to the input even when quotes, comments or tags never end.
+struct Reader<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> &'a str {
+        let (taken, rest) = self.rest.split_at(len);
+        self.rest = rest;
+        taken
+    }
+
+    fn skip(&mut self, len: Option<usize>) {
+        self.take(len.unwrap_or(self.rest.len()));
+    }
+
+    fn next(&mut self) -> Option<Token<'a>> {
+        loop {
+            let markup = self.rest.as_bytes().windows(2).position(|w| {
+                w[0] == b'<' && (w[1].is_ascii_alphabetic() || matches!(w[1], b'/' | b'!' | b'?'))
+            });
+            if markup != Some(0) {
+                let text = self.take(markup.unwrap_or(self.rest.len()));
+                return (!text.is_empty()).then_some(Token::Text(text));
+            }
+            let end = self.rest.starts_with("</");
+            let body = &self.rest[if end { 2 } else { 1 }..];
+            if body.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                self.rest = body;
+                // Browsers also drop a tag that never ends, with all that follows.
+                let Some(tag) = self.tag() else {
+                    self.rest = "";
+                    return None;
+                };
+                return Some(if end {
+                    Token::End(tag.name)
+                } else {
+                    Token::Start(tag)
+                });
+            }
+            if let Some(comment) = body.strip_prefix("!--") {
+                self.rest = comment;
+                let end = comment.match_indices('>').find(|&(n, _)| {
+                    let before = &comment[..n];
+                    matches!(before, "" | "-") || before.ends_with("--") || before.ends_with("--!")
+                });
+                self.skip(end.map(|(n, _)| n + 1));
+            } else {
+                self.skip(self.rest.find('>').map(|n| n + 1));
+            }
+        }
+    }
+
+    fn tag(&mut self) -> Option<Tag<'a>> {
+        let space = |c: char| c.is_ascii_whitespace();
+        let end = self
+            .rest
+            .find(|c: char| space(c) || matches!(c, '/' | '>'))?;
+        let name = self.take(end).chars().take(MAX_NAME).collect::<String>();
+        let mut tag = Tag {
+            name: name.to_ascii_lowercase(),
+            values: [None; ATTRIBUTES.len()],
+            closed: false,
+        };
+        // These behave the same here, so later rules name only one of them.
+        let same = match tag.name.as_str() {
+            "h2" | "h3" | "h4" | "h5" | "h6" => "h1",
+            "listing" => "pre",
+            "dt" => "dd",
+            "th" => "td",
+            "thead" | "tfoot" => "tbody",
+            _ => "",
+        };
+        if !same.is_empty() {
+            tag.name = same.into();
+        }
+        loop {
+            let gap = self.rest.find(|c: char| !space(c) && c != '/')?;
+            tag.closed = self.take(gap).ends_with('/');
+            if self.rest.starts_with('>') {
+                self.take(1);
+                return Some(tag);
+            }
+            // An equals sign in first place is part of the name.
+            let first = self.rest.chars().next()?.len_utf8();
+            let len = self.rest[first..].find(|c: char| space(c) || matches!(c, '/' | '>' | '='));
+            let name = self.take(first + len?);
+            self.take(self.rest.find(|c: char| !space(c))?);
+            let mut value = "";
+            if self.rest.starts_with('=') {
+                self.take(1);
+                self.take(self.rest.find(|c: char| !space(c))?);
+                if let quote @ ('"' | '\'') = self.rest.chars().next()? {
+                    self.take(1);
+                    value = self.take(self.rest.find(quote)?);
+                    self.take(1);
+                } else {
+                    value = self.take(self.rest.find(|c: char| space(c) || c == '>')?);
+                }
+            }
+            let known = ATTRIBUTES.iter().position(|a| a.eq_ignore_ascii_case(name));
+            if let Some(n) = known {
+                tag.values[n].get_or_insert(value);
+            }
+        }
+    }
+
+    /// Takes the contents of an element that holds only text. In a script, an
+    /// end tag that follows both `<!--` and `<script` does not close it.
+    fn raw(&mut self, name: &str) -> &'a str {
+        let opens = |text: &str| {
+            text.get(..name.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(name))
+                && text[name.len()..]
+                    .starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+        };
+        let (mut comment, mut nested) = (false, false);
+        let end = self.rest.match_indices(['<', '>']).find(|&(n, c)| {
+            let (before, after) = (&self.rest[..n], &self.rest[n + 1..]);
+            if c == ">" {
+                if before.ends_with("--") {
+                    (comment, nested) = (false, false);
+                }
+            } else if after.starts_with("!--") {
+                comment = name == "script";
+            } else if after.strip_prefix('/').is_some_and(opens) {
+                return !std::mem::take(&mut nested);
+            } else if comment && opens(after) {
+                nested = true;
+            }
+            false
+        });
+        self.take(end.map_or(self.rest.len(), |(n, _)| n))
+    }
+}
+
+/// White space owed before the next character. The largest one asked for wins.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Gap {
+    #[default]
+    None,
+    Space,
+    Line,
+    Blank,
+}
+
+struct Element {
+    name: String,
+    hidden: bool,
+    pre: bool,
+    foreign: bool,
+    scope: bool,
+    special: bool,
+}
+
+struct Link {
+    url: String,
+    /// Where the text of the link starts.
+    start: usize,
+    /// The link ends with the table cell around it, even without an end tag.
+    depth: usize,
+    /// Used if the link has no text.
+    label: Option<String>,
+    image: bool,
+}
+
+#[derive(Default)]
+struct Page {
+    out: String,
+    gap: Gap,
+    open: Vec<Element>,
+    /// How many open elements hide their contents, keep white space or are foreign.
+    hidden: usize,
+    pre: usize,
+    foreign: usize,
+    link: Option<Link>,
+    /// Where the last link destination ended.
+    linked: usize,
+}
+
+impl Page {
+    fn start(&mut self, tag: &Tag) {
+        let name = tag.name.as_str();
+        if let Some(n) = self.foreign() {
+            if (special(name) || format(name) || matches!(name, "br" | "img" | "span"))
+                && !matches!(name, "a" | "font")
+            {
+                // The first HTML element ends a drawing that was left open.
+                self.truncate(n);
+            }
+        }
+        self.imply(name);
+        let hidden = tag.hidden();
+        let shown = !hidden && self.hidden == 0;
+        if shown {
+            self.surround(name);
+        }
+        match name {
+            "html" | "head" | "body" => return,
+            // Browsers ignore these outside a table.
+            "caption" | "colgroup" | "tbody" | "td" | "tr" if !self.open.iter().any(table) => {
+                return;
+            }
+            "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
+            | "param" | "source" | "track" | "wbr" => {
+                if shown {
+                    self.empty(tag);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let foreign = matches!(name, "svg" | "math");
+        if tag.closed && (foreign || self.foreign().is_some()) {
+            return;
+        }
+        if self.open.len() < MAX_DEPTH {
+            let pre = matches!(name, "plaintext" | "pre" | "textarea" | "xmp");
+            self.hidden += usize::from(hidden);
+            self.pre += usize::from(pre);
+            self.foreign += usize::from(foreign);
+            self.open.push(Element {
+                name: name.into(),
+                hidden,
+                pre,
+                foreign,
+                scope: scope(name),
+                special: special(name),
+            });
+        }
+        if name == "a" {
+            self.end_link();
+            if shown {
+                self.start_link(tag);
+            }
+        }
+    }
+
+    fn end(&mut self, name: &str) {
+        if name == "a" {
+            self.end_link();
+        }
+        if name == "br" && self.hidden == 0 {
+            self.line();
+        }
+        let closed = match name {
+            "caption" | "colgroup" | "table" | "tbody" | "td" | "tr" => self.close(name, table),
+            // Nothing inside keeps these open.
+            "datalist" | "math" | "svg" | "template" => self.close(name, |_| false),
+            "li" => self.close(name, |e| e.scope || matches!(e.name.as_str(), "ol" | "ul")),
+            "p" => self.close(name, |e| e.scope || e.name == "button"),
+            _ if format(name) => self.close_format(name),
+            _ if special(name) => self.close(name, |e| e.scope),
+            _ => self.close(name, |e| e.special),
+        };
+        if !closed {
+            self.surround(name);
+        }
+    }
+
+    /// Closes elements whose end tag may be left out before this one.
+    fn imply(&mut self, name: &str) {
+        let list = |e: &Element| e.special && !matches!(e.name.as_str(), "address" | "div" | "p");
+        let parts = ["caption", "colgroup", "td", "tr", "tbody"];
+        let ended = match name {
+            "td" => 3,
+            "tr" => 4,
+            "caption" | "colgroup" | "tbody" => 5,
+            _ => 0,
+        };
+        for part in &parts[..ended] {
+            self.close(part, table);
+        }
+        match name {
+            "a" => _ = self.close_format(name),
+            "button" => _ = self.close(name, |e| e.scope),
+            "dd" | "li" => _ = self.close(name, list),
+            "option" => _ = self.close(name, |e| e.special),
+            "optgroup" => {
+                self.close("option", |e| e.special);
+                self.close(name, |e| e.special);
+            }
+            _ => {}
+        }
+        if paragraph(name) {
+            self.close("p", |e| e.scope || e.name == "button");
+        }
+        if name == "h1" {
+            self.close(name, |_| true);
+        }
+    }
+
+    /// Closes the nearest element with this name and all inside it, unless `stop`
+    /// finds an element first.
+    fn close(&mut self, name: &str, stop: impl Fn(&Element) -> bool) -> bool {
+        let found = |e: &Element| e.name == name || stop(e);
+        match self.open.iter().rposition(found) {
+            Some(n) if self.open[n].name == name => self.truncate(n),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Text styles may end inside a block that was opened later and stays open.
+    fn close_format(&mut self, name: &str) -> bool {
+        let found = |e: &Element| e.name == name || e.scope;
+        match self.open.iter().rposition(found) {
+            Some(n) if self.open[n].name != name => return false,
+            Some(n) if self.open[n + 1..].iter().any(|e| e.special) => self.remove(n),
+            Some(n) => self.truncate(n),
+            None => return false,
+        }
+        true
+    }
+
+    fn truncate(&mut self, len: usize) {
+        while self.open.len() > len {
+            self.remove(self.open.len() - 1);
+        }
+    }
+
+    fn remove(&mut self, n: usize) {
+        let e = self.open.remove(n);
+        self.hidden -= usize::from(e.hidden);
+        self.pre -= usize::from(e.pre);
+        self.foreign -= usize::from(e.foreign);
+        if !e.hidden {
+            self.surround(&e.name);
+        }
+        let ended = |link: &Link| self.open.len() < link.depth;
+        if self.link.as_ref().is_some_and(ended) {
+            self.end_link();
+        }
+    }
+
+    /// Finds an open drawing or formula, where HTML rules do not apply.
+    fn foreign(&self) -> Option<usize> {
+        if self.foreign == 0 {
+            return None;
+        }
+        let inner = |e: &Element| e.foreign || e.name == "foreignobject";
+        self.open
+            .iter()
+            .rposition(inner)
+            .filter(|&n| self.open[n].foreign)
+    }
+
+    fn empty(&mut self, tag: &Tag) {
+        match tag.name.as_str() {
+            "br" => self.line(),
+            "img" => {
+                if let Some(link) = &mut self.link {
+                    link.image = true;
+                    let alt = tag.get("alt").filter(|alt| !alt.trim().is_empty());
+                    link.label = link.label.take().or(alt.map(Cow::into_owned));
+                }
+            }
+            "area" => {
+                self.end_link();
+                self.start_link(tag);
+                self.end_link();
+            }
+            "input" => {
+                let kind = tag.get("type").unwrap_or_default();
+                let kind = kind.trim().to_ascii_lowercase();
+                if !matches!(
+                    kind.as_str(),
+                    "checkbox" | "color" | "file" | "hidden" | "image" | "password" | "radio"
+                ) {
+                    self.text(&tag.get("value").unwrap_or_default());
+                    self.space(Gap::Space);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn start_link(&mut self, tag: &Tag) {
+        let Some(url) = tag.get("href").and_then(|href| destination(&href)) else {
+            return;
+        };
+        let label = ["alt", "aria-label", "title"]
+            .iter()
+            .filter_map(|name| tag.get(name))
+            .find(|label| !label.trim().is_empty());
+        self.link = Some(Link {
+            url,
+            start: self.out.len(),
+            depth: self.open.iter().rposition(|e| e.scope).map_or(0, |n| n + 1),
+            label: label.map(Cow::into_owned),
+            image: false,
+        });
+    }
+
+    /// Writes the destination after the text of the link, on the same line.
+    fn end_link(&mut self) {
+        let Some(link) = self.link.take() else { return };
+        let hidden = std::mem::take(&mut self.hidden);
+        if self.out[link.start..].trim().is_empty()
+            && let Some(label) = link.label
+        {
+            self.text(&label);
+        }
+        self.hidden = hidden;
+        let label = self.out[link.start..].trim();
+        if !label.is_empty() {
+            if !repeats(label, &link.url) {
+                self.out.push_str(" <");
+                self.out.push_str(&link.url);
+                self.out.push('>');
+                self.linked = self.out.len();
+            }
+        } else if link.image {
+            self.space(Gap::Space);
+            for c in link.url.chars() {
+                self.write(c);
+            }
+            self.space(Gap::Space);
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        if self.hidden > 0 {
+            return;
+        }
+        for c in text.chars() {
+            match c {
+                '\n' if self.pre > 0 => self.line(),
+                ' ' | '\t' if self.pre > 0 => self.write(c),
+                _ if c.is_whitespace() => self.space(Gap::Space),
+                // Joiners shape the letters around them and mean nothing alone.
+                '\u{200c}' | '\u{200d}' if self.gap != Gap::None || self.out.is_empty() => {}
+                '\u{ad}'
+                | '\u{34f}'
+                | '\u{180e}'
+                | '\u{200b}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{feff}' => {}
+                _ if c.is_control() || reorders(c) => {}
+                _ => self.write(c),
+            }
+        }
+    }
+
+    fn write(&mut self, c: char) {
+        if !self.out.is_empty() {
+            match std::mem::take(&mut self.gap) {
+                Gap::None if self.linked == self.out.len() && c.is_alphanumeric() => {
+                    self.out.push(' ');
+                }
+                Gap::None => {}
+                Gap::Space => self.out.push(' '),
+                Gap::Line => self.out.push('\n'),
+                Gap::Blank => self.out.push_str("\n\n"),
+            }
+        }
+        self.gap = Gap::None;
+        self.out.push(c);
+    }
+
+    fn space(&mut self, gap: Gap) {
+        self.gap = self.gap.max(gap);
+    }
+
+    /// Ends the line, or leaves one line blank if it is empty.
+    fn line(&mut self) {
+        self.gap = if self.gap < Gap::Line {
+            Gap::Line
+        } else {
+            Gap::Blank
+        };
+    }
+
+    /// Separates blocks and form controls from what is around them.
+    fn surround(&mut self, name: &str) {
+        if self.hidden > 0 {
+            return;
+        }
+        if block(name) {
+            self.space(Gap::Line);
+        } else if matches!(name, "button" | "input" | "select" | "textarea") {
+            self.space(Gap::Space);
+        }
+    }
+}
+
+/// Elements that browsers never show and that hold only text.
+fn unseen(name: &str) -> bool {
+    matches!(
+        name,
+        "iframe" | "noembed" | "noframes" | "script" | "style" | "title"
+    )
+}
+
+fn format(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "b"
+            | "big"
+            | "code"
+            | "em"
+            | "font"
+            | "i"
+            | "nobr"
+            | "s"
+            | "small"
+            | "strike"
+            | "strong"
+            | "tt"
+            | "u"
+    )
+}
+
+/// Blocks that end an open paragraph.
+fn paragraph(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "center"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "li"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "plaintext"
+            | "pre"
+            | "search"
+            | "section"
+            | "summary"
+            | "table"
+            | "ul"
+            | "xmp"
+    )
+}
+
+fn block(name: &str) -> bool {
+    paragraph(name)
+        || matches!(
+            name,
+            "body"
+                | "caption"
+                | "html"
+                | "legend"
+                | "marquee"
+                | "optgroup"
+                | "option"
+                | "tbody"
+                | "td"
+                | "tr"
+        )
+}
+
+/// Elements that end tags of blocks inside cannot close.
+fn scope(name: &str) -> bool {
+    matches!(
+        name,
+        "applet" | "caption" | "marquee" | "object" | "table" | "td" | "template"
+    )
+}
+
+/// Elements that end tags of inline elements inside cannot close.
+fn special(name: &str) -> bool {
+    match name {
+        "button" | "select" => true,
+        "dialog" | "legend" | "optgroup" | "option" => false,
+        _ => block(name) || scope(name),
+    }
+}
+
+fn table(e: &Element) -> bool {
+    matches!(e.name.as_str(), "table" | "template")
+}
+
+/// Reads inline styles only. The last valid rule wins unless one is important.
+fn conceals(style: &str) -> bool {
+    let (mut display, mut visibility) = ((false, false), (false, false));
+    for rule in style.split(';') {
+        let Some((name, value)) = rule.split_once(':') else {
+            continue;
+        };
+        let (value, flag) = value.split_once('!').unwrap_or((value, ""));
+        let is = |s: &str| value.trim().eq_ignore_ascii_case(s);
+        let (rule, hides) = match name.trim().to_ascii_lowercase().as_str() {
+            "display" => (&mut display, is("none")),
+            "visibility" => (&mut visibility, is("hidden") || is("collapse")),
+            _ => continue,
+        };
+        let important = flag.trim().eq_ignore_ascii_case("important");
+        if important || !rule.0 {
+            *rule = (important, hides);
+        }
+    }
+    display.1 || visibility.1
+}
+
+/// Returns a link only if it works outside the message and shows where it leads.
+fn destination(href: &str) -> Option<String> {
+    if href.len() > MAX_LINK {
+        return None;
+    }
+    let mut url = Url::parse(href).ok()?;
+    match url.scheme() {
+        "http" | "https" => {
+            // Sign-in details can make a link look like it leads somewhere else.
+            url.set_username("").ok()?;
+            url.set_password(None).ok()?;
+        }
+        "mailto" | "tel" if !url.path().is_empty() => {}
+        _ => return None,
+    }
+    let url = utf8_percent_encode(url.as_str(), LINK).to_string();
+    (url.len() <= MAX_LINK).then_some(url)
+}
+
+/// True if the text of a link already says where it leads.
+fn repeats(label: &str, url: &str) -> bool {
+    match url.split_once(':') {
+        Some(("mailto", address)) => label.eq_ignore_ascii_case(address),
+        Some(("tel", number)) => {
+            let digits = |s: &str| {
+                s.chars()
+                    .filter(|c| !" ()-./".contains(*c))
+                    .collect::<String>()
+            };
+            digits(label) == digits(number)
+        }
+        _ => label.trim_end_matches('/') == url.trim_end_matches('/'),
+    }
+}
+
+/// Decodes character references. Plain text may leave out some semicolons, but
+/// in attributes `&copy=1` is part of a link.
+fn decode(text: &str, plain: bool) -> Cow<'_, str> {
+    if !text.contains('&') {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut parts = text.split('&');
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        match reference(part, plain) {
+            Some((c, len)) => {
+                out.push(c);
+                out.push_str(&part[len..]);
+            }
+            None => {
+                out.push('&');
+                out.push_str(part);
+            }
+        }
+    }
+    out.into()
+}
+
+/// Reads the reference after `&` and returns its length.
+fn reference(text: &str, plain: bool) -> Option<(char, usize)> {
+    if let Some(number) = text.strip_prefix('#') {
+        let hex = number.strip_prefix(['x', 'X']);
+        let (digits, radix) = hex.map_or((number, 10), |digits| (digits, 16));
+        let len = digits
+            .find(|c: char| !c.is_digit(radix))
+            .unwrap_or(digits.len());
+        if len == 0 {
+            return None;
+        }
+        let c = match u32::from_str_radix(&digits[..len], radix) {
+            // Old pages use Windows-1252 numbers here.
+            Ok(code @ 0x80..=0x9f) => charset_decoder(b"windows-1252")?(&[code as u8])
+                .chars()
+                .next()?,
+            Ok(code) if code > 0 => char::from_u32(code).unwrap_or('\u{fffd}'),
+            _ => '\u{fffd}',
+        };
+        let used = text.len() - digits.len() + len;
+        return Some((c, used + usize::from(text[used..].starts_with(';'))));
+    }
+    let len = text
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(text.len());
+    if text[len..].starts_with(';') {
+        // An unknown name comes back unchanged, which is always longer.
+        let mut found = String::new();
+        add_html_token(&mut found, format!("&{};", &text[..len]).as_bytes(), false);
+        let mut chars = found.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return Some((c, len + 1));
+        }
+    }
+    let common = [
+        ("nbsp", '\u{a0}'),
+        ("amp", '&'),
+        ("lt", '<'),
+        ("gt", '>'),
+        ("quot", '"'),
+        ("copy", '©'),
+        ("reg", '®'),
+    ];
+    let found = common.iter().find(|(name, _)| text.starts_with(name));
+    found.filter(|_| plain).map(|&(name, c)| (c, name.len()))
+}

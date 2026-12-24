@@ -1,0 +1,349 @@
+use super::{Error, Result};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use mail_builder::{MessageBuilder, encoders::base64::base64_encode_mime, mime::MimePart};
+use mail_parser::Address;
+use spoke_model::{Account, Attachment, Draft, Message};
+
+mod html;
+mod parts;
+
+const MAX_MIME: usize = 36 * 1024 * 1024;
+const MAX_ATTACHMENTS: usize = 512;
+const MAX_HEADER: usize = 8192;
+const MAX_ID: usize = 900;
+const MAX_REFERENCES: usize = 16 * 1024;
+
+/// Text output for native plain-text controls. Never pass it to an HTML renderer.
+pub fn html_to_text(html: &str) -> String {
+    html::to_text(html).unwrap_or_else(|_| "HTML message too large to display".into())
+}
+
+/// Uses one kind of line ending and drops NUL, where some native text would end.
+fn newlines(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\0', "")
+}
+
+/// Controls that change the order of the text around them.
+fn reorders(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn breaks_line(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+fn filename(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .filter(|&c| !breaks_line(c) && !reorders(c) && !matches!(c, '/' | '\\' | ':' | '"'))
+        .take(240)
+        .collect();
+    if s.trim_matches([' ', '.']).is_empty() {
+        "attachment".into()
+    } else {
+        s
+    }
+}
+
+fn media_type(mime: &str) -> bool {
+    mime.len() <= 127
+        && mime.split_once('/').is_some_and(|(kind, subtype)| {
+            [kind, subtype].iter().all(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+            })
+        })
+}
+
+/// Leaves room for a prefix such as `Re: ` within the limit for sent headers.
+fn header_text(text: &str) -> String {
+    let mut s: String = text
+        .chars()
+        .filter(|&c| !reorders(c))
+        .map(|c| if breaks_line(c) { ' ' } else { c })
+        .collect();
+    let mut end = s.len().min(MAX_HEADER - 192);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
+}
+
+/// Joins an ID that was folded onto several lines.
+fn header_id(id: &str) -> String {
+    let id: String = id.split(['\r', '\n']).map(str::trim).collect();
+    id.replace(char::is_control, "")
+}
+
+pub fn parse_mime(raw: &[u8]) -> Result<Message> {
+    if raw.len() > MAX_MIME {
+        return Err(Error::TooLarge);
+    }
+    if raw.trim_ascii().is_empty() {
+        return Err(Error::Protocol);
+    }
+    let mail = parts::Entity::message(raw)?;
+    let (body, attachments) = mail.content()?;
+    let mail = &mail.headers;
+    let first = |list: Option<&Address<'_>>| {
+        let addr = list.and_then(|a| a.first());
+        let text = |s: Option<&str>| header_text(s.unwrap_or_default());
+        (
+            text(addr.and_then(|a| a.address())),
+            text(addr.and_then(|a| a.name())),
+        )
+    };
+    let (from, sender_name) = first(mail.from());
+    Ok(Message {
+        from,
+        sender_name,
+        to: addresses(mail.all_to()),
+        cc: addresses(mail.all_cc()),
+        bcc: addresses(mail.all_bcc()),
+        reply_to: first(mail.reply_to()).0,
+        at: mail.date().map(|d| d.to_timestamp()).unwrap_or_default(),
+        subject: header_text(mail.subject().unwrap_or_default()),
+        internet_id: header_id(mail.message_id().unwrap_or_default()),
+        in_reply_to: mail
+            .in_reply_to()
+            .as_text_list()
+            .and_then(|ids| ids.last())
+            .map(|id| header_id(id))
+            .unwrap_or_default(),
+        references: mail
+            .references()
+            .as_text_list()
+            .unwrap_or_default()
+            .iter()
+            .map(|id| header_id(id))
+            .collect(),
+        body,
+        attachments,
+        ..Default::default()
+    })
+}
+
+fn addresses<'a>(lists: impl Iterator<Item = &'a Address<'a>>) -> Vec<String> {
+    lists
+        .flat_map(|a| a.iter())
+        .filter_map(|a| a.address())
+        .map(header_text)
+        .collect()
+}
+
+fn header(s: &str) -> Result<()> {
+    if s.len() > MAX_HEADER || s.contains(breaks_line) {
+        Err(Error::Invalid)
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn address(addr: &str) -> Result<()> {
+    header(addr)?;
+    if !addr.is_ascii()
+        || addr.contains([' ', '<', '>', '"', ',', ';', ':', '(', ')', '\\'])
+        || !email_address::EmailAddress::is_valid(addr)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+pub(crate) fn recipients(s: &str) -> Result<Vec<&str>> {
+    header(s)?;
+    if s.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let mut out = vec![];
+    let mut quoted = false;
+    for item in s.split(|c| {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        !quoted && matches!(c, ',' | ';')
+    }) {
+        let item = item.trim();
+        let addr = if let Some((name, rest)) = item.split_once('<') {
+            if name.contains(['>', '@']) {
+                return Err(Error::Invalid);
+            }
+            rest.strip_suffix('>').ok_or(Error::Invalid)?.trim()
+        } else {
+            item
+        };
+        address(addr)?;
+        out.push(addr);
+    }
+    if quoted {
+        return Err(Error::Invalid);
+    }
+    Ok(out)
+}
+
+fn bare_id(id: &str) -> &str {
+    id.strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(id)
+}
+
+pub(crate) fn message_id(id: &str) -> Result<&str> {
+    let id = bare_id(id);
+    if id.is_empty()
+        || id.len() > MAX_ID
+        || id.matches('@').count() != 1
+        || id.starts_with('@')
+        || id.ends_with('@')
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~@".contains(&c))
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(id)
+}
+
+/// Checks an ID from received mail, where many senders ignore the grammar. An ID
+/// that cannot be repeated is left out, but one with controls fails the reply.
+fn parent_id(id: &str) -> Result<Option<&str>> {
+    if id.contains(breaks_line) {
+        return Err(Error::Invalid);
+    }
+    let id = bare_id(id);
+    let usable = id.len() <= MAX_ID
+        && id
+            .split_once('@')
+            .is_some_and(|(left, right)| !left.is_empty() && !right.is_empty())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>'));
+    Ok(usable.then_some(id))
+}
+
+/// Returns the IDs that link a reply to its thread, oldest first.
+fn references(parent: &Message) -> Result<Vec<&str>> {
+    let mut ids = Vec::new();
+    for id in &parent.references {
+        ids.extend(parent_id(id)?);
+    }
+    let earlier = parent_id(&parent.in_reply_to)?;
+    if ids.is_empty() {
+        ids.extend(earlier);
+    }
+    let last = parent_id(&parent.internet_id)?;
+    if ids.last() != last.as_ref() {
+        ids.extend(last);
+    }
+    // A long thread keeps its first message and the newest ones.
+    let mut room = MAX_REFERENCES;
+    let newest = ids.iter().rev().take_while(|id| {
+        room = room.saturating_sub(id.len());
+        room > 0
+    });
+    let start = ids.len() - newest.count();
+    if start > 1 {
+        ids.drain(1..start);
+    }
+    Ok(ids)
+}
+
+/// Builds a part whose bytes arrive unchanged.
+fn file(attachment: &Attachment) -> Result<MimePart<'_>> {
+    let data = STANDARD
+        .decode(&attachment.data)
+        .map_err(|_| Error::Invalid)?;
+    // RFC 2046 does not allow base64 for a nested message that can do without.
+    let mime = attachment.mime.as_str();
+    let (encoding, data) = if mime.eq_ignore_ascii_case("message/rfc822") && seven_bit(&data) {
+        ("7bit", data)
+    } else {
+        let mut lines = Vec::with_capacity(data.len() / 57 * 78 + 80);
+        base64_encode_mime(&data, &mut lines, false).map_err(|_| Error::Invalid)?;
+        ("base64", lines)
+    };
+    Ok(MimePart::new(mime, data)
+        .transfer_encoding(encoding)
+        .attachment(attachment.name.as_str()))
+}
+
+/// True for ASCII text in lines that mail servers pass on as they are.
+fn seven_bit(data: &[u8]) -> bool {
+    let mut lines = data.split(|&b| b == b'\n');
+    let last = lines.next_back().unwrap_or_default();
+    let clean = |line: &[u8]| {
+        line.len() <= 998
+            && line
+                .iter()
+                .all(|&b| b.is_ascii() && !matches!(b, 0 | b'\r'))
+    };
+    clean(last) && lines.all(|line| line.strip_suffix(b"\r").is_some_and(clean))
+}
+
+pub fn outgoing(
+    account: &Account,
+    draft: &Draft,
+    parent: Option<&Message>,
+    internet_id: &str,
+) -> Result<Vec<u8>> {
+    if account.id.is_empty()
+        || draft.account_id != account.id
+        || parent.is_some_and(|p| {
+            p.account_id != account.id
+                || draft.thread_id.as_ref().is_some_and(|t| t != &p.thread_id)
+        })
+    {
+        return Err(Error::AccountMismatch);
+    }
+    if draft.body.len() > MAX_MIME || draft.attachments.len() > MAX_ATTACHMENTS {
+        return Err(Error::TooLarge);
+    }
+    address(&account.email)?;
+    header(&account.name)?;
+    header(&draft.subject)?;
+    let mut builder = MessageBuilder::new()
+        .from((account.name.as_str(), account.email.as_str()))
+        .message_id(message_id(internet_id)?)
+        .subject(draft.subject.as_str())
+        .text_body(newlines(&draft.body));
+    let to = recipients(&draft.to)?;
+    let cc = recipients(&draft.cc)?;
+    let bcc = recipients(&draft.bcc)?;
+    if !to.is_empty() {
+        builder = builder.to(to);
+    }
+    if !cc.is_empty() {
+        builder = builder.cc(cc);
+    }
+    if !bcc.is_empty() {
+        builder = builder.bcc(bcc);
+    }
+    if let Some(p) = parent {
+        let ids = references(p)?;
+        if let Some(id) = parent_id(&p.internet_id)? {
+            builder = builder.in_reply_to(id);
+        }
+        if !ids.is_empty() {
+            builder = builder.references(ids);
+        }
+    }
+    let mut bytes = draft.body.len();
+    for a in &draft.attachments {
+        if a.name != filename(&a.name) || !media_type(&a.mime) {
+            return Err(Error::Invalid);
+        }
+        bytes = bytes.checked_add(a.data.len()).ok_or(Error::TooLarge)?;
+        if bytes > MAX_MIME {
+            return Err(Error::TooLarge);
+        }
+        builder.attachments.get_or_insert_default().push(file(a)?);
+    }
+    let raw = builder.write_to_vec().map_err(|_| Error::Invalid)?;
+    if raw.len() > MAX_MIME {
+        return Err(Error::TooLarge);
+    }
+    Ok(raw)
+}

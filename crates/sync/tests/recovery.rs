@@ -1,0 +1,706 @@
+//! Bad records, transient failures, removals and coverage while reading mail.
+mod support;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use spoke_model::{Message, Mutation, Page, Provider, Provider::Gmail, Provider::Graph};
+use spoke_sync::{
+    BODY_UNAVAILABLE, Client, Coverage, Error, Method, Request, Response, Result, Transport,
+    body_unavailable,
+};
+use support::{BOTH, Respond, Script, account, body, ok, queries, reply};
+
+const GOOD: &str = "From: Pat <pat@example.test>\r\nTo: me@example.test\r\nSubject: Good\r\nMessage-ID: <good@example.test>\r\n\r\nReadable";
+const DELTA: &str =
+    "https://graph.microsoft.com/v1.0/me/mailFolders/Work=/messages/delta?$deltatoken=1";
+const NEXT: &str =
+    "https://graph.microsoft.com/v1.0/me/mailFolders/Work=/messages/delta?$skiptoken=1";
+
+fn gmail(id: &str, raw: &str) -> Result<Response> {
+    ok(
+        json!({"id":id,"threadId":"thread","historyId":"9","internalDate":"5000","labelIds":["INBOX","UNREAD"],"raw":URL_SAFE_NO_PAD.encode(raw)}),
+    )
+}
+
+fn gmail_metadata(id: &str) -> Result<Response> {
+    ok(
+        json!({"id":id,"threadId":"thread","historyId":"9","internalDate":"5000","labelIds":["INBOX","STARRED","Label_4"],"snippet":"not the whole text",
+        "payload":{"headers":[
+            {"name":"From","value":"Zoë Last <zoe@example.test>"},
+            {"name":"to","value":"me@example.test, lee@example.test"},
+            {"name":"CC","value":"ops@example.test"},
+            {"name":"Bcc","value":"audit@example.test"},
+            {"name":"Reply-To","value":"desk@example.test"},
+            {"name":"Subject","value":"Résumé ✓\r\nBcc: injected@example.test"},
+            {"name":"Message-Id","value":"<bad@example.test>"},
+            {"name":"In-Reply-To","value":"<first@example.test>"},
+            {"name":"References","value":"<first@example.test>"}]}}),
+    )
+}
+
+fn item(id: &str, folder: &str) -> Value {
+    json!({"id":id,"conversationId":"thread","parentFolderId":folder,"isRead":true,"flag":{"flagStatus":"flagged"},"categories":["Label_4"],"changeKey":"9","bccRecipients":[],"receivedDateTime":"1970-01-01T00:00:05Z","internetMessageId":"<bad@example.test>"})
+}
+
+fn person(name: &str, address: &str) -> Value {
+    json!({"emailAddress":{"name":name,"address":address}})
+}
+
+fn graph_metadata(id: &str) -> Result<Response> {
+    ok(
+        json!({"id":id,"subject":"Résumé ✓","from":person("Zoë Last","zoe@example.test"),
+        "toRecipients":[person("Me","me@example.test"),person("Lee","lee@example.test")],
+        "ccRecipients":[person("Ops","ops@example.test")],"replyTo":[person("Desk","desk@example.test")]}),
+    )
+}
+
+/// Answers the lookups of all system folders.
+fn known_folders() -> Vec<Result<Response>> {
+    ["In", "Arc", "Del", "Sent", "Dra", "Junk"]
+        .map(|id| ok(json!({"id":id})))
+        .into()
+}
+
+fn assert_placeholder(m: &Message) {
+    assert!(body_unavailable(m));
+    assert_eq!((m.body.as_str(), m.attachments.len()), ("", 0));
+    assert_eq!(m.account_id, "work");
+    assert_eq!((m.thread_id.as_str(), m.revision.as_str()), ("thread", "9"));
+    assert_eq!((m.at, m.starred, m.unread), (5, true, false));
+    assert_eq!(m.labels.last().unwrap(), BODY_UNAVAILABLE);
+    assert!(m.labels.iter().any(|l| l == "Label_4"));
+    assert_eq!(
+        (m.from.as_str(), m.sender_name.as_str()),
+        ("zoe@example.test", "Zoë Last")
+    );
+    assert_eq!(m.to, ["me@example.test", "lee@example.test"]);
+    assert_eq!(m.cc, ["ops@example.test"]);
+    assert_eq!(m.reply_to, "desk@example.test");
+    assert!(m.subject.starts_with("Résumé ✓"));
+    assert_eq!(m.internet_id, "bad@example.test");
+}
+
+/// Replies that no repetition of the request can improve.
+fn unreadable() -> Vec<Result<Response>> {
+    let coded = |code: &str| {
+        json!({"error":{"code":"ErrorInternalServerError","innerError":{"code":code}}}).to_string()
+    };
+    vec![
+        Err(Error::TooLarge),
+        reply(400, ""),
+        reply(413, ""),
+        reply(500, coded("ErrorItemCorrupt")),
+        reply(500, coded("ErrorMimeContentConversionFailed")),
+    ]
+}
+
+#[test]
+fn an_unreadable_gmail_message_does_not_stop_sync_or_search() {
+    let mut cases = unreadable();
+    for raw in [json!("%bad"), json!(""), Value::Null] {
+        cases.push(ok(json!({"id":"bad","threadId":"thread","raw":raw})));
+    }
+    for (n, bad) in cases.into_iter().enumerate() {
+        let list = json!({"messages":[{"id":"bad"},{"id":"good"}],"nextPageToken":"2"});
+        let history = json!({"historyId":"12","history":[{"messagesAdded":[{"message":{"id":"bad"}},{"message":{"id":"good"}}]}]});
+        let mut replies = match n % 3 {
+            0 => vec![ok(json!({"historyId":"7"})), ok(list)],
+            1 => vec![ok(history)],
+            _ => vec![ok(list)],
+        };
+        replies.extend([bad, gmail_metadata("bad"), gmail("good", GOOD)]);
+        let (client, script) = Script::client(Gmail, replies);
+        let page = match n % 3 {
+            0 => client.backfill("all", None, 10).unwrap(),
+            1 => client.changes("all", Some("8"), None, 10).unwrap(),
+            _ => client.search("subject", None, 10).unwrap(),
+        };
+        let expected = [Some("7"), Some("12"), None][n % 3];
+        assert_eq!(page.cursor.as_deref(), expected);
+        assert_eq!(page.next.is_some(), n % 3 != 1);
+        assert_placeholder(&page.messages[0]);
+        assert_eq!(page.messages[0].folder, "inbox");
+        assert_eq!(page.messages[0].bcc, ["audit@example.test"]);
+        assert_eq!(page.messages[0].in_reply_to, "first@example.test");
+        assert_eq!(page.messages[1].body, "Readable");
+        assert!(page.removed.is_empty());
+        assert_eq!(Coverage::of(&page).unavailable, 1);
+        let requests = script.done();
+        let metadata = &requests[requests.len() - 2];
+        assert_eq!(queries(metadata, "format"), ["metadata"]);
+        assert!(queries(metadata, "metadataHeaders").contains(&"Subject".into()));
+    }
+}
+
+#[test]
+fn an_unreadable_graph_message_does_not_stop_sync_or_search() {
+    let mut cases = unreadable();
+    cases.push(reply(200, ""));
+    for (n, bad) in cases.into_iter().enumerate() {
+        // Results are read from the end of the page.
+        let mut page = json!({"value":[item("bad","In"),item("good","In")]});
+        if n % 2 == 0 {
+            page["@odata.deltaLink"] = json!(DELTA);
+        }
+        let (client, script) = Script::client(
+            Graph,
+            vec![
+                ok(page),
+                ok(json!({"id":"In"})),
+                reply(200, GOOD),
+                bad,
+                graph_metadata("bad"),
+            ],
+        );
+        let page = if n % 2 == 0 {
+            client.backfill("Work=", None, 10).unwrap()
+        } else {
+            client.search("subject", None, 10).unwrap()
+        };
+        assert_placeholder(&page.messages[0]);
+        assert_eq!(page.messages[0].folder, "inbox");
+        assert_eq!(page.messages[1].body, "Readable");
+        assert!(page.removed.is_empty());
+        assert_eq!(page.cursor.as_deref(), (n % 2 == 0).then_some(DELTA));
+        script.done();
+    }
+}
+
+#[test]
+fn a_message_that_refuses_even_its_headers_keeps_its_listed_state() {
+    let damaged = || reply(500, r#"{"error":{"code":"ErrorItemCorrupt"}}"#);
+    let (client, script) = Script::client(
+        Graph,
+        vec![
+            ok(json!({"value":[item("bad","In")]})),
+            ok(json!({"id":"In"})),
+            damaged(),
+            damaged(),
+        ],
+    );
+    let page = client.search("subject", None, 10).unwrap();
+    let m = &page.messages[0];
+    assert!(body_unavailable(m) && m.subject.is_empty());
+    assert_eq!((m.id.as_str(), m.thread_id.as_str()), ("bad", "thread"));
+    assert_eq!(m.internet_id, "bad@example.test");
+    script.done();
+}
+
+#[test]
+fn transient_failures_fail_the_page_without_a_placeholder() {
+    let failures = || {
+        vec![
+            (Err(Error::Offline), Error::Offline),
+            (reply(401, ""), Error::Unauthorized),
+            (reply(403, ""), Error::Forbidden),
+            (reply(408, ""), Error::Server),
+            (reply(409, ""), Error::Conflict),
+            (reply(429, ""), Error::RateLimited { retry_after: 60 }),
+            (reply(500, "not a document"), Error::Server),
+            (
+                reply(
+                    500,
+                    r#"{"error":{"code":"ErrorInternalServerTransientError"}}"#,
+                ),
+                Error::Server,
+            ),
+            (reply(503, ""), Error::Server),
+        ]
+    };
+    for (failure, error) in failures() {
+        let list = ok(json!({"messages":[{"id":"good"},{"id":"late"}]}));
+        let (client, script) = Script::client(Gmail, vec![list, gmail("good", GOOD), failure]);
+        assert_eq!(client.search("subject", None, 10), Err(error));
+        script.done();
+    }
+    // A reply that was cut off says nothing about the message.
+    let (client, script) = Script::client(Gmail, vec![reply(200, r#"{"id":"late","raw":"AA"#)]);
+    assert_eq!(client.message("late"), Err(Error::Protocol));
+    script.done();
+    for (failure, error) in failures() {
+        let page = ok(json!({"value":[item("late","In")],"@odata.deltaLink":DELTA}));
+        let (client, script) = Script::client(Graph, vec![page, ok(json!({"id":"In"})), failure]);
+        assert_eq!(client.changes("Work=", None, None, 10), Err(error));
+        script.done();
+    }
+    // The same holds when only the metadata of a placeholder fails.
+    for (failure, error) in failures() {
+        let (client, script) = Script::client(Gmail, vec![Err(Error::TooLarge), failure]);
+        assert_eq!(client.message("late"), Err(error));
+        script.done();
+    }
+    for (failure, error) in failures() {
+        let page = ok(json!({"value":[item("late","In")]}));
+        let (client, script) = Script::client(
+            Graph,
+            vec![page, ok(json!({"id":"In"})), Err(Error::TooLarge), failure],
+        );
+        assert_eq!(client.search("subject", None, 10), Err(error));
+        script.done();
+    }
+}
+
+#[test]
+fn failing_content_is_skipped_only_on_request_and_while_metadata_loads() {
+    let failing = [
+        Err(Error::Offline),
+        reply(403, ""),
+        reply(423, ""),
+        reply(503, ""),
+    ];
+    for failure in failing {
+        let list = ok(json!({"messages":[{"id":"bad"},{"id":"good"}]}));
+        let (client, script) = Script::client(
+            Gmail,
+            vec![list, failure, gmail_metadata("bad"), gmail("good", GOOD)],
+        );
+        let page = client
+            .skip_failing_content()
+            .search("subject", None, 10)
+            .unwrap();
+        assert_placeholder(&page.messages[0]);
+        assert_eq!(page.messages[1].body, "Readable");
+        script.done();
+    }
+    let (client, script) = Script::client(
+        Gmail,
+        vec![
+            Err(Error::Offline),
+            Err(Error::Offline),
+            reply(401, ""),
+            reply(429, ""),
+            reply(404, ""),
+        ],
+    );
+    let client = client.skip_failing_content();
+    for error in [
+        Error::Offline,
+        Error::Unauthorized,
+        Error::RateLimited { retry_after: 60 },
+        Error::NotFound,
+    ] {
+        assert_eq!(client.message("bad"), Err(error));
+    }
+    script.done();
+    // Headers that fail as well leave the page failed.
+    let page = ok(json!({"value":[item("bad","In")]}));
+    let (client, script) = Script::client(
+        Graph,
+        vec![page, ok(json!({"id":"In"})), reply(503, ""), reply(503, "")],
+    );
+    let client = client.skip_failing_content();
+    assert_eq!(client.search("subject", None, 10), Err(Error::Server));
+    script.done();
+}
+
+#[test]
+fn only_a_missing_message_is_removed() {
+    // `Expired` would make the caller restart the whole stream.
+    for status in [404, 410] {
+        let history =
+            json!({"historyId":"12","history":[{"messagesDeleted":[{"message":{"id":"gone"}}]}]});
+        let (client, script) = Script::client(Gmail, vec![ok(history), reply(status, "")]);
+        let page = client.changes("all", Some("8"), None, 10).unwrap();
+        assert_eq!(
+            (page.removed, page.messages.len()),
+            (vec!["gone".into()], 0)
+        );
+        script.done();
+        let page = json!({"value":[item("gone","In"),item("bad","In")],"@odata.deltaLink":DELTA});
+        let (client, script) = Script::client(
+            Graph,
+            vec![
+                ok(page),
+                ok(json!({"id":"In"})),
+                // Missing content while the message itself can still be read.
+                reply(status, ""),
+                graph_metadata("bad"),
+                reply(status, ""),
+                reply(status, ""),
+            ],
+        );
+        let page = client.changes("Work=", None, None, 10).unwrap();
+        assert_eq!(page.removed, ["gone"]);
+        assert_eq!(page.messages.len(), 1);
+        assert_placeholder(&page.messages[0]);
+        script.done();
+    }
+}
+
+fn removed_item() -> Result<Response> {
+    ok(json!({"value":[{"id":"m","@removed":{"reason":"deleted"}}],"@odata.deltaLink":DELTA}))
+}
+
+#[test]
+fn deleted_graph_mail_is_removed_although_its_id_still_works() {
+    let recoverable = || ok(json!({"id":"Deletions","parentFolderId":"Dumpster"}));
+    // Emptied from Deleted Items, purged beside it, and in a folder that is gone.
+    let cases = [
+        ("Deletions", vec![recoverable()]),
+        (
+            "Purges",
+            vec![
+                recoverable(),
+                ok(json!({"id":"Purges","parentFolderId":"Dumpster"})),
+            ],
+        ),
+        ("Lost", vec![recoverable(), reply(404, "")]),
+    ];
+    for (folder, lookups) in cases {
+        let mut replies = vec![removed_item(), ok(item("m", folder))];
+        replies.extend(known_folders());
+        replies.extend(lookups);
+        // The answer is remembered for the next message.
+        replies.extend([removed_item(), ok(item("m", folder))]);
+        let (client, script) = Script::client(Graph, replies);
+        for _ in 0..2 {
+            let page = client.changes("Work=", None, None, 10).unwrap();
+            assert_eq!((page.removed, page.messages.len()), (vec!["m".into()], 0));
+        }
+        // No content is downloaded for deleted mail.
+        let requests = script.done();
+        assert!(!requests.iter().any(|r| r.url().path().contains("$value")));
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.url().path().ends_with("/recoverableitemsdeletions"))
+        );
+    }
+}
+
+#[test]
+fn moved_graph_mail_stays_when_its_folder_is_visible_or_unknown() {
+    let visible = vec![
+        ok(json!({"id":"Deletions","parentFolderId":"Dumpster"})),
+        ok(json!({"id":"Projects","parentFolderId":"Root"})),
+    ];
+    let cases = [
+        visible,
+        vec![
+            ok(json!({"id":"Deletions","parentFolderId":"Dumpster"})),
+            reply(403, ""),
+        ],
+        vec![reply(403, "")],
+        vec![reply(404, "")],
+        vec![reply(400, "")],
+    ];
+    for lookups in cases {
+        let mut replies = vec![removed_item(), ok(item("m", "Projects"))];
+        replies.extend(known_folders());
+        replies.extend(lookups);
+        replies.push(reply(200, GOOD));
+        let (client, script) = Script::client(Graph, replies);
+        let page = client.changes("Work=", None, None, 10).unwrap();
+        assert!(page.removed.is_empty());
+        assert_eq!(page.messages[0].folder, "Projects");
+        script.done();
+    }
+    // An interrupted lookup decides nothing.
+    let mut replies = vec![removed_item(), ok(item("m", "Projects"))];
+    replies.extend(known_folders());
+    replies.push(Err(Error::Offline));
+    let (client, script) = Script::client(Graph, replies);
+    assert_eq!(client.changes("Work=", None, None, 10), Err(Error::Offline));
+    script.done();
+}
+
+#[test]
+fn a_message_moved_back_into_the_synced_folder_needs_no_lookup() {
+    let mut replies = vec![removed_item(), ok(item("m", "Work="))];
+    replies.extend(known_folders());
+    replies.push(reply(200, GOOD));
+    let (client, script) = Script::client(Graph, replies);
+    let page = client.changes("Work=", None, None, 10).unwrap();
+    assert_eq!(page.messages[0].folder, "Work=");
+    script.done();
+}
+
+#[test]
+fn unset_graph_properties_and_reserved_labels_are_harmless() {
+    let mut unset = item("m", "In");
+    for key in ["conversationId", "isRead", "flag", "categories"] {
+        unset[key] = Value::Null;
+    }
+    unset["receivedDateTime"] = json!("0001-01-01T00:00:00Z");
+    let mut labelled = item("n", "In");
+    labelled["categories"] = json!([BODY_UNAVAILABLE, "Work"]);
+    labelled["bccRecipients"] = json!([person("Audit", "audit@example.test")]);
+    let (client, script) = Script::client(
+        Graph,
+        vec![
+            ok(json!({"value":[unset,labelled]})),
+            ok(json!({"id":"In"})),
+            reply(200, GOOD),
+            reply(200, GOOD),
+        ],
+    );
+    let page = client.search("subject", None, 10).unwrap();
+    let m = &page.messages[0];
+    assert_eq!((m.thread_id.as_str(), m.at), ("m", 0));
+    assert!(!m.unread && !m.starred && m.labels.is_empty());
+    let m = &page.messages[1];
+    assert_eq!(m.labels, ["Work"]);
+    assert_eq!(m.bcc, ["audit@example.test"]);
+    assert!(Coverage::of(&page).is_complete());
+    for provider in BOTH {
+        let (client, script) = Script::client(provider, vec![]);
+        let label = Mutation::Label {
+            label: BODY_UNAVAILABLE.into(),
+            value: true,
+        };
+        assert_eq!(client.mutate("m", &label), Err(Error::Invalid));
+        script.done();
+    }
+    script.done();
+}
+
+#[test]
+fn odd_folders_do_not_stop_discovery() {
+    let list = json!({"value":[
+        {"id":"In","displayName":"Inbox","childFolderCount":0},
+        {"id":"Found","displayName":"Unread","childFolderCount":0,"@odata.type":"#microsoft.graph.mailSearchFolder"},
+        {"id":"Nameless","displayName":null,"childFolderCount":null}]});
+    let mut replies = vec![ok(list)];
+    replies.extend(known_folders());
+    replies.push(ok(json!({"value":[]})));
+    // A label can also be set on mail that has no categories yet.
+    replies.push(ok(
+        json!({"id":"m","categories":null,"@odata.etag":"W/\"v1\""}),
+    ));
+    replies.push(reply(200, "{}"));
+    let (client, script) = Script::client(Graph, replies);
+    let folders = client.folders().unwrap();
+    let shown: Vec<_> = folders
+        .iter()
+        .map(|f| (f.id.as_str(), f.name.as_str()))
+        .collect();
+    assert_eq!(shown, [("inbox", "Inbox"), ("Nameless", "Nameless")]);
+    let label = Mutation::Label {
+        label: "Work".into(),
+        value: true,
+    };
+    client.mutate("m", &label).unwrap();
+    let requests = script.done();
+    assert_eq!(body(&requests[9]), json!({"categories":["Work"]}));
+}
+
+#[test]
+fn a_partial_graph_item_is_loaded_again_before_use() {
+    let mut partial = item("m", "In");
+    partial.as_object_mut().unwrap().remove("bccRecipients");
+    let mut current = item("m", "In");
+    current["bccRecipients"] = json!([person("Audit", "audit@example.test")]);
+    let (client, script) = Script::client(
+        Graph,
+        vec![
+            ok(json!({"value":[partial]})),
+            ok(current),
+            ok(json!({"id":"In"})),
+            reply(200, GOOD),
+            // Nothing sensible can be built from a reply without the state.
+            ok(json!({"value":[{"id":"m"}]})),
+            ok(json!({"id":"m","parentFolderId":"In"})),
+            reply(200, GOOD),
+        ],
+    );
+    let page = client.search("subject", None, 10).unwrap();
+    assert_eq!(page.messages[0].bcc, ["audit@example.test"]);
+    assert_eq!(client.search("subject", None, 10), Err(Error::Protocol));
+    assert!(queries(&script.done()[1], "$select")[0].contains("bccRecipients"));
+}
+
+/// A mailbox where every search page holds `size` results and `total` are returned.
+fn results(total: usize) -> impl Fn(&Request) -> Result<Response> + Send + Sync {
+    move |r| {
+        let path = r.url().path();
+        if path.ends_with("/me") {
+            return ok(json!({"id":"subject","mail":"me@example.test"}));
+        }
+        if path.ends_with("$value") {
+            return reply(200, GOOD);
+        }
+        if path.contains("mailFolders") {
+            return ok(json!({"id":"In"}));
+        }
+        let skip = queries(r, "$skip").pop().map_or(0, |n| n.parse().unwrap());
+        let ids = skip..total.min(skip + 100);
+        let value: Vec<_> = ids.map(|n| item(&format!("m{n}"), "In")).collect();
+        let mut page = json!({"value":value});
+        if skip + 100 < total {
+            page["@odata.nextLink"] = json!(format!(
+                "https://graph.microsoft.com/v1.0/me/messages?$search=x&$skip={}",
+                skip + 100
+            ));
+        }
+        ok(page)
+    }
+}
+
+fn search_all(client: &Client<impl Transport>, mut next: Option<String>) -> (usize, Coverage) {
+    let mut seen = 0;
+    loop {
+        let (page, coverage) = client
+            .search_with_coverage("subject", next.as_deref(), 100)
+            .unwrap();
+        seen += page.messages.len();
+        next = page.next;
+        if next.is_none() {
+            return (seen, coverage);
+        }
+        assert!(!coverage.limited, "decided before the last page");
+    }
+}
+
+#[test]
+fn a_search_that_ends_at_the_graph_limit_is_not_complete() {
+    for (total, limited) in [(0, false), (250, false), (999, false), (1000, true)] {
+        let transport = Respond(results(total));
+        let client = Client::with_transport(account(Graph), transport).unwrap();
+        let (seen, coverage) = search_all(&client, None);
+        assert_eq!((seen, coverage.limited), (total, limited));
+        assert_eq!(coverage.is_complete(), !limited);
+        // A stored link from before counting began cannot prove completeness.
+        let link = "https://graph.microsoft.com/v1.0/me/messages?$search=x&$skip=900";
+        let (_, coverage) = search_all(&client, Some(link.into()));
+        assert!(coverage.limited);
+    }
+}
+
+#[test]
+fn search_coverage_counts_placeholders_and_gmail_has_no_fixed_limit() {
+    let list = json!({"messages":[{"id":"bad"},{"id":"good"}]});
+    let (client, script) = Script::client(
+        Gmail,
+        vec![
+            ok(list),
+            Err(Error::TooLarge),
+            gmail_metadata("bad"),
+            gmail("good", GOOD),
+        ],
+    );
+    let (page, coverage) = client.search_with_coverage("subject", None, 10).unwrap();
+    assert_eq!(page.messages.len(), 2);
+    assert_eq!((coverage.unavailable, coverage.limited), (1, false));
+    assert!(!coverage.is_complete());
+    script.done();
+}
+
+#[test]
+fn pages_that_lead_to_themselves_are_refused() {
+    let search = "https://graph.microsoft.com/v1.0/me/messages?$skip=20";
+    let repeated = json!({"value":[],"@odata.nextLink":search});
+    let (client, script) = Script::client(Graph, vec![ok(repeated.clone()), ok(repeated)]);
+    let next = client.search("subject", None, 10).unwrap().next;
+    assert_eq!(
+        client.search("subject", next.as_deref(), 10),
+        Err(Error::Protocol)
+    );
+    script.done();
+    let repeated = || ok(json!({"value":[],"@odata.nextLink":NEXT}));
+    let (client, script) = Script::client(Graph, vec![repeated(), repeated()]);
+    let next = client.changes("Work=", None, None, 10).unwrap().next;
+    assert_eq!(
+        client.changes("Work=", None, next.as_deref(), 10),
+        Err(Error::Protocol)
+    );
+    script.done();
+    let folders = "https://graph.microsoft.com/v1.0/me/mailFolders?$skip=1";
+    let repeated = || ok(json!({"value":[],"@odata.nextLink":folders}));
+    let (client, script) = Script::client(Graph, vec![repeated(), repeated()]);
+    assert!(client.folders().is_err());
+    script.done();
+
+    let repeated = || ok(json!({"nextPageToken":"same"}));
+    let anchored = || ok(json!({"historyId":"7","nextPageToken":"same"}));
+    type Read = fn(&Client<Script>, Option<&str>) -> Result<Page>;
+    let reads: [(Read, Vec<Result<Response>>); 3] = [
+        (
+            |c, next| c.backfill("all", next, 10),
+            vec![ok(json!({"historyId":"7"})), repeated(), repeated()],
+        ),
+        (
+            |c, next| c.changes("all", Some("7"), next, 10),
+            vec![anchored(), anchored()],
+        ),
+        (
+            |c, next| c.search("subject", next, 10),
+            vec![repeated(), repeated()],
+        ),
+    ];
+    for (read, replies) in reads {
+        let (client, script) = Script::client(Gmail, replies);
+        let next = read(&client, None).unwrap().next;
+        assert_eq!(read(&client, next.as_deref()), Err(Error::Protocol));
+        script.done();
+    }
+}
+
+#[test]
+fn gmail_labels_decide_the_folder_and_sent_mail_can_leave_the_trash() {
+    let with = |labels: Value| {
+        let mut message = json!({"id":"m","threadId":"thread","historyId":"9","raw":URL_SAFE_NO_PAD.encode(GOOD)});
+        if !labels.is_null() {
+            message["labelIds"] = labels;
+        }
+        ok(message)
+    };
+    let cases = [
+        (Value::Null, "archive"),
+        (json!([]), "archive"),
+        (json!(["Label_1", "UNREAD"]), "archive"),
+        (json!(["SENT"]), "sent"),
+        (json!(["SENT", "INBOX"]), "inbox"),
+        (json!(["SENT", "TRASH"]), "trash"),
+        (json!(["DRAFT"]), "drafts"),
+        (json!(["SPAM", "UNREAD"]), "spam"),
+    ];
+    for (labels, folder) in cases {
+        let (client, script) = Script::client(Gmail, vec![with(labels)]);
+        assert_eq!(client.message("m").unwrap().folder, folder);
+        script.done();
+    }
+    // Undoing a deletion moves a user's own replies back to Sent.
+    let (client, script) = Script::client(
+        Gmail,
+        vec![
+            ok(json!({"id":"m","labelIds":["SENT","TRASH"]})),
+            reply(200, "{}"),
+            ok(json!({"id":"m","labelIds":["INBOX"]})),
+        ],
+    );
+    let to = |folder: &str| Mutation::Move {
+        folder: folder.into(),
+    };
+    client.mutate("m", &to("sent")).unwrap();
+    assert_eq!(client.mutate("m", &to("sent")), Err(Error::Unsupported));
+    assert_eq!(client.mutate("m", &to("drafts")), Err(Error::Unsupported));
+    let requests = script.done();
+    assert_eq!(requests[1].method(), Method::POST);
+    assert_eq!(
+        body(&requests[1]),
+        json!({"addLabelIds":[],"removeLabelIds":["TRASH","SPAM","INBOX"]})
+    );
+}
+
+#[test]
+fn placeholders_can_be_completed_later() {
+    for provider in BOTH {
+        let replies = match provider {
+            Provider::Gmail => vec![Err(Error::TooLarge), gmail_metadata("m"), gmail("m", GOOD)],
+            Provider::Graph => vec![
+                ok(item("m", "In")),
+                ok(json!({"id":"In"})),
+                Err(Error::TooLarge),
+                graph_metadata("m"),
+                ok(item("m", "In")),
+                reply(200, GOOD),
+            ],
+        };
+        let (client, script) = Script::client(provider, replies);
+        assert_placeholder(&client.message("m").unwrap());
+        let complete = client.message("m").unwrap();
+        assert!(!body_unavailable(&complete));
+        assert_eq!(complete.body, "Readable");
+        script.done();
+    }
+}

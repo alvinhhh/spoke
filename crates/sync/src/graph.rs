@@ -1,0 +1,767 @@
+use super::*;
+use crate::{
+    coverage::{BODY_UNAVAILABLE, Budget, placeholder},
+    transport::gone,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use percent_encoding::percent_decode_str;
+use serde_json::json;
+use std::collections::{HashSet, VecDeque};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use url::Url;
+
+const WELL_KNOWN: [(&str, &str); 6] = [
+    ("inbox", "inbox"),
+    ("archive", "archive"),
+    ("trash", "deleteditems"),
+    ("sent", "sentitems"),
+    ("drafts", "drafts"),
+    ("spam", "junkemail"),
+];
+const FIELDS: &str = "id,conversationId,parentFolderId,internetMessageId,receivedDateTime,isRead,flag,categories,changeKey,bccRecipients";
+/// Delta items can be partial. Without all of these an item is loaded by its ID.
+const STATE: [&str; 7] = [
+    "conversationId",
+    "parentFolderId",
+    "isRead",
+    "flag",
+    "categories",
+    "changeKey",
+    "bccRecipients",
+];
+/// Loaded only for a message whose content is unavailable.
+const ENVELOPE: &str = "id,subject,from,sender,toRecipients,ccRecipients,replyTo";
+const DRAFT: &str = "id,isDraft,changeKey,parentFolderId";
+const DRAFT_CONTENT: &str = "id,isDraft,changeKey,parentFolderId,conversationId,subject,body,toRecipients,ccRecipients,bccRecipients";
+/// Mail emptied from Deleted Items stays readable by ID in this hidden folder.
+const RECOVERABLE: &str = "recoverableitemsdeletions";
+/// Message searches end here without telling that there are more matches.
+/// https://learn.microsoft.com/en-us/graph/search-query-parameter
+const SEARCH_LIMIT: usize = 1000;
+const MAX_GRAPH: usize = 4 * 1024 * 1024;
+
+fn values(v: &Value) -> Result<&[Value]> {
+    v["value"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or(Error::Protocol)
+}
+
+// Graph can return mailFolders('id') or mailFolders/id for the same collection.
+// Compare only structural segments without case, preserving the case of IDs.
+fn continuation(s: &str, expected: &Url) -> Result<Url> {
+    if s.len() > 32768
+        || s.contains(char::is_control)
+        || !s.starts_with("https://graph.microsoft.com/v1.0/me/")
+    {
+        return Err(Error::Protocol);
+    }
+    let url = Url::parse(s).map_err(|_| Error::Protocol)?;
+    if url.origin() != expected.origin()
+        || url.fragment().is_some()
+        || url.query().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(Error::Protocol);
+    }
+    fn segments(url: &Url) -> Result<Vec<String>> {
+        let mut out = vec![];
+        for (index, s) in url.path_segments().ok_or(Error::Protocol)?.enumerate() {
+            let s = percent_decode_str(s)
+                .decode_utf8()
+                .map_err(|_| Error::Protocol)?;
+            if index == 2
+                && s.to_ascii_lowercase().starts_with("mailfolders('")
+                && s.ends_with("')")
+            {
+                out.push("mailfolders".into());
+                out.push(s.get(13..s.len() - 2).ok_or(Error::Protocol)?.to_string());
+            } else if index == 3 && out.last().is_some_and(|s| s == "mailfolders") {
+                out.push(s.into_owned());
+            } else {
+                out.push(s.to_ascii_lowercase());
+            }
+        }
+        Ok(out)
+    }
+    if segments(&url)? != segments(expected)? {
+        return Err(Error::Protocol);
+    }
+    Ok(url)
+}
+
+fn page_link(v: &Value, key: &str, expected: &Url) -> Result<Option<Url>> {
+    v.get(key)
+        .map(|_| continuation(required(v, key)?, expected))
+        .transpose()
+}
+
+fn next_link(v: &Value, current: &Url, expected: &Url) -> Result<Option<Url>> {
+    let next = page_link(v, "@odata.nextLink", expected)?;
+    // A page that leads to itself would never end.
+    if next.as_ref() == Some(current) {
+        return Err(Error::Protocol);
+    }
+    Ok(next)
+}
+
+/// Selected properties can be null, but a reply without them is not usable.
+fn present<'a>(item: &'a Value, key: &str) -> Result<&'a Value> {
+    item.get(key).ok_or(Error::Protocol)
+}
+
+fn categories(item: &Value) -> Result<Vec<String>> {
+    match present(item, "categories")? {
+        Value::Null => Ok(vec![]),
+        list => strings(list),
+    }
+}
+
+fn mailboxes(list: &Value) -> Vec<String> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["emailAddress"]["address"].as_str())
+        .filter(|address| !address.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn etag(v: &Value) -> Result<&str> {
+    required(v, "@odata.etag")
+}
+
+fn graph_draft(v: &Value) -> Result<RemoteDraft> {
+    if v["isDraft"] != true {
+        return Err(Error::Conflict);
+    }
+    Ok(RemoteDraft {
+        id: required(v, "id")?.into(),
+        revision: etag(v)?.into(),
+    })
+}
+
+fn graph_mime(req: Request, raw: Vec<u8>) -> Result<Request> {
+    let encoded = STANDARD.encode(raw);
+    if encoded.len() > MAX_GRAPH {
+        return Err(Error::TooLarge);
+    }
+    Ok(req.mime(encoded))
+}
+
+fn addresses(s: &str) -> Result<Value> {
+    Ok(Value::Array(
+        mime::recipients(s)?
+            .into_iter()
+            .map(|a| json!({"emailAddress":{"address":a}}))
+            .collect(),
+    ))
+}
+
+impl<T: Transport> Client<T> {
+    /// Returns a remembered folder. An empty ID stands for a missing one.
+    fn cached_folder(&self, key: &str) -> Result<Option<String>> {
+        let ids = self.folder_ids.lock().map_err(|_| Error::Protocol)?;
+        Ok(ids.get(key).cloned())
+    }
+
+    fn cache_folder(&self, key: &str, id: &str) -> Result<()> {
+        let mut ids = self.folder_ids.lock().map_err(|_| Error::Protocol)?;
+        ids.insert(key.into(), id.into());
+        Ok(())
+    }
+
+    fn resolve_folder(&self, key: &str) -> Result<String> {
+        let Some((_, name)) = WELL_KNOWN.iter().find(|(k, _)| *k == key) else {
+            // Apply the same segment validation even for destinations in JSON.
+            self.request(Method::GET, &["mailFolders", key])?;
+            return Ok(key.to_string());
+        };
+        let id = match self.cached_folder(key)? {
+            Some(id) => id,
+            None => {
+                let id = match self.folder_item(name) {
+                    Ok(v) => required(&v, "id")?.to_string(),
+                    Err(Error::NotFound) => String::new(),
+                    Err(e) => return Err(e),
+                };
+                self.cache_folder(key, &id)?;
+                id
+            }
+        };
+        if id.is_empty() {
+            Err(Error::NotFound)
+        } else {
+            Ok(id)
+        }
+    }
+
+    fn folder_item(&self, id: &str) -> Result<Value> {
+        self.json(
+            self.request(Method::GET, &["mailFolders", id])?
+                .query("$select", "id,parentFolderId"),
+        )
+        .map_err(gone)
+    }
+
+    fn folder_key(&self, id: &str) -> Result<String> {
+        for (key, _) in WELL_KNOWN {
+            match self.resolve_folder(key) {
+                Ok(value) if value == id => return Ok(key.into()),
+                Ok(_) | Err(Error::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(id.into())
+    }
+
+    /// Maps the folder of a message that was loaded by ID, which also works for
+    /// deleted mail. Returns `NotFound` for folders that users cannot open.
+    fn visible_folder(&self, id: &str) -> Result<String> {
+        let key = self.folder_key(id)?;
+        if key != id {
+            return Ok(key);
+        }
+        let visible = match self.cached_folder(id)? {
+            Some(known) => !known.is_empty(),
+            None => {
+                let visible = !self.hidden_folder(id)?;
+                self.cache_folder(id, if visible { id } else { "" })?;
+                visible
+            }
+        };
+        if visible {
+            Ok(key)
+        } else {
+            Err(Error::NotFound)
+        }
+    }
+
+    fn hidden_folder(&self, id: &str) -> Result<bool> {
+        let deletions = match self.folder_item(RECOVERABLE) {
+            Ok(v) => v,
+            // Without this folder there is nothing to compare. Keep the message.
+            Err(Error::NotFound | Error::Forbidden | Error::Invalid) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if required(&deletions, "id")? == id {
+            return Ok(true);
+        }
+        match self.folder_item(id) {
+            // Purged mail is kept beside it, under the same hidden parent.
+            Ok(v) => {
+                let parent = &v["parentFolderId"];
+                Ok(parent.is_string() && *parent == deletions["parentFolderId"])
+            }
+            Err(Error::NotFound) => Ok(true),
+            Err(Error::Forbidden | Error::Invalid) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn graph_folders(&self) -> Result<Vec<Folder>> {
+        let mut queue = VecDeque::from([None::<String>]);
+        let mut seen = HashSet::new();
+        let mut out = vec![];
+        let mut pages = 0;
+        while let Some(parent) = queue.pop_front() {
+            let mut req = match &parent {
+                None => self.request(Method::GET, &["mailFolders"])?,
+                Some(id) => self.request(Method::GET, &["mailFolders", id, "childFolders"])?,
+            }
+            .query("$select", "id,displayName,childFolderCount")
+            .query("$top", "100");
+            let expected = req.url.clone();
+            loop {
+                pages += 1;
+                if pages > 10000 {
+                    return Err(Error::Protocol);
+                }
+                let current = req.url.clone();
+                let v = self.json(req)?;
+                for item in values(&v)? {
+                    let id = required(item, "id")?;
+                    if !seen.insert(id.to_string()) {
+                        continue;
+                    }
+                    // Search folders repeat mail that is stored in other folders.
+                    if item["@odata.type"] == "#microsoft.graph.mailSearchFolder" {
+                        continue;
+                    }
+                    if item["childFolderCount"].as_u64() != Some(0) {
+                        queue.push_back(Some(id.into()));
+                    }
+                    self.cache_folder(id, id)?;
+                    out.push(Folder {
+                        id: self.folder_key(id)?,
+                        name: item["displayName"].as_str().unwrap_or(id).into(),
+                    });
+                }
+                let Some(link) = next_link(&v, &current, &expected)? else {
+                    break;
+                };
+                req = Request::from_url(Method::GET, link);
+            }
+        }
+        Ok(out)
+    }
+
+    fn graph_meta(&self, id: &str, fields: &str) -> Result<Value> {
+        let v = self
+            .json(
+                self.request(Method::GET, &["messages", id])?
+                    .query("$select", fields),
+            )
+            .map_err(gone)?;
+        if required(&v, "id")? != id {
+            return Err(Error::Protocol);
+        }
+        Ok(v)
+    }
+
+    fn graph_source(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        self.content(self.request(Method::GET, &["messages", id, "$value"])?)
+    }
+
+    /// Loads headers from JSON for a message whose content is unavailable.
+    /// `NotFound` here is what confirms that the message itself is gone.
+    fn graph_envelope(&self, id: &str) -> Result<Message> {
+        let req = self
+            .request(Method::GET, &["messages", id])?
+            .query("$select", ENVELOPE);
+        // A damaged item can refuse even this. Its state was already listed.
+        let Some(reply) = transport::content(self.transport.execute(req))? else {
+            return Ok(Message::default());
+        };
+        let v: Value = serde_json::from_slice(&reply).map_err(|_| Error::Protocol)?;
+        if required(&v, "id")? != id {
+            return Err(Error::Protocol);
+        }
+        let from = if v["from"].is_null() {
+            &v["sender"]
+        } else {
+            &v["from"]
+        };
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        Ok(Message {
+            from: text(&from["emailAddress"]["address"]),
+            sender_name: text(&from["emailAddress"]["name"]),
+            to: mailboxes(&v["toRecipients"]),
+            cc: mailboxes(&v["ccRecipients"]),
+            reply_to: mailboxes(&v["replyTo"])
+                .into_iter()
+                .next()
+                .unwrap_or_default(),
+            subject: text(&v["subject"]),
+            ..Default::default()
+        })
+    }
+
+    fn hydrate(&self, item: &Value, folder: String) -> Result<Message> {
+        let id = required(item, "id")?;
+        let loaded = match self.graph_source(id) {
+            Ok(raw) => raw.and_then(|raw| parse_mime(&raw).ok()),
+            // Missing content alone is no proof that the message was deleted.
+            Err(Error::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let complete = loaded.is_some();
+        let mut msg = match loaded {
+            Some(msg) => msg,
+            None => self.graph_envelope(id)?,
+        };
+        msg.id = id.into();
+        msg.account_id = self.account.id.clone();
+        // Mail outside any conversation is a thread of its own.
+        msg.thread_id = present(item, "conversationId")?
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .into();
+        msg.revision = required(item, "changeKey")?.into();
+        msg.folder = folder;
+        msg.unread = present(item, "isRead")? == false;
+        msg.starred = item["flag"]["flagStatus"] == "flagged";
+        msg.labels = categories(item)?;
+        msg.labels.retain(|l| l != BODY_UNAVAILABLE);
+        if let Some(at) = item["receivedDateTime"]
+            .as_str()
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+            .map(OffsetDateTime::unix_timestamp)
+            // Graph shows an unset date as the year 1.
+            .filter(|&at| at > 0)
+        {
+            msg.at = at;
+        }
+        if msg.internet_id.is_empty()
+            && let Some(mid) = item["internetMessageId"].as_str()
+        {
+            msg.internet_id = mid.trim_matches(['<', '>']).into();
+        }
+        // Generated MIME need not include hidden recipients.
+        let bcc = mailboxes(&item["bccRecipients"]);
+        if !bcc.is_empty() {
+            msg.bcc = bcc;
+        }
+        Ok(if complete { msg } else { placeholder(msg) })
+    }
+
+    pub(super) fn graph_message(&self, id: &str) -> Result<Message> {
+        let item = self.graph_meta(id, FIELDS)?;
+        let folder = self.visible_folder(required(&item, "parentFolderId")?)?;
+        self.hydrate(&item, folder)
+    }
+
+    fn graph_page(
+        &self,
+        base: Request,
+        next: Option<&str>,
+        delta: bool,
+        limit: u16,
+    ) -> Result<Page> {
+        let expected = base.url.clone();
+        let req = match next {
+            None => base,
+            Some(link) => Request::from_url(Method::GET, continuation(link, &expected)?),
+        }
+        .page_size(limit);
+        let current = req.url.clone();
+        let v = self.json(req).map_err(|e| {
+            if next.is_some() && matches!(e, Error::Invalid | Error::NotFound) {
+                Error::Expired
+            } else {
+                e
+            }
+        })?;
+        let next = next_link(&v, &current, &expected)?.map(String::from);
+        let cursor = page_link(&v, "@odata.deltaLink", &expected)?.map(String::from);
+        if (delta && next.is_some() == cursor.is_some()) || (!delta && cursor.is_some()) {
+            return Err(Error::Protocol);
+        }
+        let mut page = Page {
+            next,
+            cursor,
+            ..Default::default()
+        };
+        let mut seen = HashSet::new();
+        let mut budget = Budget::default();
+        for item in values(&v)?.iter().rev() {
+            let id = required(item, "id")?;
+            if !seen.insert(id) {
+                continue;
+            }
+            // A delta removal is scoped to a folder. A move may already have
+            // arrived via its destination. Never erase it on the old folder's word.
+            let complete = item.get("@removed").is_none()
+                && STATE.iter().all(|field| item.get(field).is_some());
+            let result = if complete {
+                self.folder_key(required(item, "parentFolderId")?)
+                    .and_then(|folder| self.hydrate(item, folder))
+            } else {
+                self.graph_message(id)
+            };
+            match result {
+                Ok(m) => page.messages.push(budget.admit(m)),
+                Err(Error::NotFound) => page.removed.push(id.into()),
+                Err(e) => return Err(e),
+            }
+        }
+        page.messages.reverse();
+        Ok(page)
+    }
+
+    pub(super) fn graph_delta(&self, folder: &str, next: Option<&str>, limit: u16) -> Result<Page> {
+        let id = self.resolve_folder(folder)?;
+        self.cache_folder(&id, &id)?;
+        let req = self
+            .request(Method::GET, &["mailFolders", &id, "messages", "delta"])?
+            .query("$select", FIELDS)
+            .query("$orderby", "receivedDateTime desc");
+        self.graph_page(req, next, true, limit)
+    }
+
+    /// Also reports whether the search ended at the provider's limit. The count of
+    /// results travels in `next`, because a page does not reveal its position.
+    pub(super) fn graph_search(
+        &self,
+        query: &str,
+        next: Option<&str>,
+        limit: u16,
+    ) -> Result<(Page, bool)> {
+        let req = self
+            .request(Method::GET, &["messages"])?
+            .query("$select", FIELDS)
+            .query("$search", &json!(query).to_string())
+            .query("$top", &limit.to_string());
+        let (seen, link) = match next.map(|s| (s, serde_json::from_str::<(usize, String)>(s))) {
+            None => (0, None),
+            Some((_, Ok((seen, link)))) => (seen, Some(link)),
+            // A bare link has no count. Assume the limit was reached.
+            Some((link, Err(_))) => (SEARCH_LIMIT, Some(link.to_owned())),
+        };
+        let mut page = self.graph_page(req, link.as_deref(), false, limit)?;
+        let seen = seen.saturating_add(page.messages.len() + page.removed.len());
+        page.next = page.next.map(|link| json!([seen, link]).to_string());
+        let limited = page.next.is_none() && seen >= SEARCH_LIMIT;
+        Ok((page, limited))
+    }
+
+    pub(super) fn graph_mutate(&self, id: &str, op: &Mutation) -> Result<()> {
+        let patch = self.request(Method::PATCH, &["messages", id])?;
+        let req = match op {
+            Mutation::Read { value } => patch.json(json!({"isRead":value})),
+            Mutation::Star { value } => {
+                patch.json(json!({"flag":{"flagStatus":if *value {"flagged"} else {"notFlagged"}}}))
+            }
+            Mutation::Label { label, value } => {
+                if label.trim().is_empty()
+                    || label.len() > 255
+                    || label.contains(char::is_control)
+                    || label == BODY_UNAVAILABLE
+                {
+                    return Err(Error::Invalid);
+                }
+                let meta = self.graph_meta(id, "id,categories")?;
+                let mut categories = categories(&meta)?;
+                if categories.contains(label) == *value {
+                    return Ok(());
+                }
+                if *value {
+                    categories.push(label.clone());
+                } else {
+                    categories.retain(|x| x != label);
+                }
+                patch
+                    .condition(etag(&meta)?)?
+                    .json(json!({"categories":categories}))
+            }
+            Mutation::Archive | Mutation::Trash | Mutation::Move { .. } => {
+                let key = match op {
+                    Mutation::Archive => "archive",
+                    Mutation::Trash => "trash",
+                    Mutation::Move { folder } => folder,
+                    _ => unreachable!(),
+                };
+                let target = self.resolve_folder(key)?;
+                let meta = self.graph_meta(id, "id,parentFolderId")?;
+                if required(&meta, "parentFolderId")? == target {
+                    return Ok(());
+                }
+                self.request(Method::POST, &["messages", id, "move"])?
+                    .condition(etag(&meta)?)?
+                    .json(json!({"destinationId":target}))
+            }
+        };
+        self.bytes(req)?;
+        Ok(())
+    }
+
+    /// Reports whether a draft was deleted. It stays readable by ID until purged.
+    fn discarded(&self, item: &Value) -> Result<bool> {
+        let Some(folder) = item["parentFolderId"].as_str() else {
+            return Ok(false);
+        };
+        match self.resolve_folder("drafts") {
+            Ok(id) if id == folder => return Ok(false),
+            Ok(_) | Err(Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        match self.visible_folder(folder) {
+            Ok(key) => Ok(key == "trash"),
+            Err(Error::NotFound) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn graph_refresh(&self, id: &str) -> Result<Option<RemoteDraft>> {
+        let item = match self.graph_meta(id, DRAFT) {
+            Err(Error::NotFound) => return Ok(None),
+            other => other?,
+        };
+        // A sent message keeps the ID of its draft.
+        if item["isDraft"] == false || self.discarded(&item)? {
+            return Ok(None);
+        }
+        graph_draft(&item).map(Some)
+    }
+
+    fn graph_check(&self, prev: &RemoteDraft) -> Result<()> {
+        let item = self.graph_meta(&prev.id, DRAFT)?;
+        let current = graph_draft(&item)?;
+        if self.discarded(&item)? {
+            return Err(Error::NotFound);
+        }
+        if &current != prev {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    pub(super) fn graph_save(
+        &self,
+        draft: &Draft,
+        internet_id: &str,
+        raw: Vec<u8>,
+        previous: Option<&RemoteDraft>,
+    ) -> Result<RemoteDraft> {
+        let internet_id = format!("<{}>", mime::message_id(internet_id)?);
+        let Some(prev) = previous else {
+            return self.graph_create(draft, &internet_id, raw);
+        };
+        self.graph_check(prev).map_err(vanished)?;
+        // PATCH cannot replace MIME parts. Never silently discard local edits
+        // or send stale attachments by treating a text-only update as complete.
+        let remote = self.graph_source(&prev.id).map_err(vanished)?;
+        let remote = remote
+            .and_then(|raw| parse_mime(&raw).ok())
+            .ok_or(Error::Unsupported)?;
+        let local = parse_mime(&raw)?;
+        if !drafts::same_files(&remote.attachments, &local.attachments)
+            || remote.in_reply_to != local.in_reply_to
+            || remote.references != local.references
+        {
+            return Err(Error::Unsupported);
+        }
+        let patch = json!({
+            "subject": draft.subject,
+            "body": {"contentType": "Text", "content": draft.body},
+            "toRecipients": addresses(&draft.to)?,
+            "ccRecipients": addresses(&draft.cc)?,
+            "bccRecipients": addresses(&draft.bcc)?,
+            "internetMessageId": internet_id
+        });
+        self.graph_patch(prev, patch).map_err(vanished)
+    }
+
+    fn graph_patch(&self, prev: &RemoteDraft, patch: Value) -> Result<RemoteDraft> {
+        let req = self
+            .request(Method::PATCH, &["messages", &prev.id])?
+            .condition(&prev.revision)?
+            .json(patch);
+        if req.body.len() > MAX_GRAPH {
+            return Err(Error::TooLarge);
+        }
+        Ok(written(&self.submit(req)?, Some(prev), graph_draft)?.0)
+    }
+
+    fn graph_create(&self, draft: &Draft, internet_id: &str, raw: Vec<u8>) -> Result<RemoteDraft> {
+        let bcc = drafts::folded(mime::recipients(&draft.bcc)?);
+        let req = graph_mime(self.request(Method::POST, &["messages"])?, raw)?;
+        let reply = self.submit(req).map_err(undecided)?;
+        let (saved, item) = written(&reply, None, graph_draft)?;
+        let complete = drafts::folded(mailboxes(&item["bccRecipients"])) == bcc;
+        let renamed = item["internetMessageId"]
+            .as_str()
+            .is_some_and(|id| id != internet_id);
+        if complete && !renamed {
+            return Ok(saved);
+        }
+        // Exchange stores properties, not the MIME it was given. Hidden recipients
+        // must not be lost, and `find_draft` needs the ID that the caller chose.
+        let patch = json!({
+            "bccRecipients": addresses(&draft.bcc)?,
+            "internetMessageId": internet_id
+        });
+        match self.graph_patch(&saved, patch) {
+            Ok(repaired) => Ok(repaired),
+            Err(_) if complete => Ok(saved),
+            Err(_) => Err(Error::Ambiguous),
+        }
+    }
+
+    pub(super) fn graph_delete(&self, prev: &RemoteDraft) -> Result<()> {
+        self.graph_check(prev)?;
+        self.submit(
+            self.request(Method::DELETE, &["messages", &prev.id])?
+                .condition(&prev.revision)?,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn graph_get(&self, reference: &RemoteDraft) -> Result<Draft> {
+        // Revision and content come from the same reply and cannot diverge.
+        let req = self
+            .request(Method::GET, &["messages", &reference.id])?
+            .query("$select", DRAFT_CONTENT)
+            .query("$expand", "attachments")
+            .text_body();
+        let item = self.json(req).map_err(gone)?;
+        let current = graph_draft(&item)?;
+        if self.discarded(&item)? {
+            return Err(Error::NotFound);
+        }
+        if &current != reference {
+            return Err(Error::Conflict);
+        }
+        let mut draft = drafts::from_graph(&item)?;
+        // Only the MIME form shows reply headers. Edits do not change them.
+        let source = self.graph_source(&reference.id)?;
+        let source = source
+            .and_then(|raw| parse_mime(&raw).ok())
+            .ok_or(Error::Unsupported)?;
+        if drafts::is_reply(&source) {
+            draft.thread_id = Some(required(&item, "conversationId")?.into());
+        }
+        Ok(draft)
+    }
+
+    pub(super) fn graph_find(&self, id: &str) -> Result<Vec<RemoteDraft>> {
+        self.graph_matches(&["mailFolders", "drafts", "messages"], id, true)?
+            .iter()
+            .map(graph_draft)
+            .collect()
+    }
+
+    pub(super) fn graph_send_request(&self, raw: Vec<u8>) -> Result<Request> {
+        graph_mime(self.request(Method::POST, &["sendMail"])?, raw)
+    }
+
+    pub(super) fn graph_reconcile(&self, id: &str) -> Result<Option<String>> {
+        // Rules and other clients move sent mail, so then look in every folder.
+        for path in [&["mailFolders", "sentitems", "messages"][..], &["messages"]] {
+            let found = match self.graph_matches(path, id, false) {
+                // A mailbox that refuses the wider query must stay usable.
+                Err(Error::Invalid) if path.len() == 1 => return Ok(None),
+                other => other?,
+            };
+            if let Some(item) = found.first() {
+                return required(item, "id").map(|id| Some(id.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Lists drafts or other messages whose Message-ID matches exactly. The result
+    /// is evidence of what exists, so an unfinished search counts like an empty one.
+    fn graph_matches(&self, path: &[&str], id: &str, draft: bool) -> Result<Vec<Value>> {
+        let expected = format!("<{id}>");
+        let mut req = self
+            .request(Method::GET, path)?
+            .query(
+                "$filter",
+                &format!("internetMessageId eq '{}'", expected.replace('\'', "''")),
+            )
+            .query("$select", "id,internetMessageId,isDraft");
+        let base = req.url.clone();
+        let mut found = Vec::new();
+        for _ in 0..10 {
+            let current = req.url.clone();
+            let v = match self.json(req) {
+                // The mailbox has no such folder.
+                Err(Error::NotFound) => return Ok(found),
+                other => other?,
+            };
+            for item in values(&v)? {
+                if item["isDraft"] == draft && item["internetMessageId"] == expected {
+                    found.push(item.clone());
+                }
+            }
+            let Some(link) = next_link(&v, &current, &base)? else {
+                break;
+            };
+            req = Request::from_url(Method::GET, link);
+        }
+        Ok(found)
+    }
+}

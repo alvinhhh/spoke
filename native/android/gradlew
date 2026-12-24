@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+cache="${GRADLE_USER_HOME:-$HOME/.gradle}/spoke"
+mkdir -p "$cache"
+if [ ! -x "$cache/gradle-8.13/bin/gradle" ]; then
+    tmp=$(mktemp -d "$cache/download.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    curl -fLsS --retry 3 https://services.gradle.org/distributions/gradle-8.13-bin.zip -o "$tmp/gradle.zip"
+    echo "20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78  $tmp/gradle.zip" | shasum -a 256 -c -
+    unzip -qo "$tmp/gradle.zip" -d "$cache"
+    rm -rf "$tmp"
+    trap - EXIT
+fi
+exec "$cache/gradle-8.13/bin/gradle" "$@"

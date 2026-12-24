@@ -1,0 +1,81 @@
+package org.spoke.mail
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** What the last sync of a mailbox left to show. [problem] is an error code. */
+internal data class Health(val problem: String? = null, val status: Status? = null)
+
+/** Keeps connected mailboxes current while a window is visible. WorkManager covers the rest of the time. */
+internal class Sync(
+    private val host: Host, private val engine: Engine,
+    private val accounts: () -> List<Account>, private val changed: () -> Unit,
+) {
+    companion object {
+        const val IDLE = 60L
+        const val MORE = 5L
+        const val LONGEST = 300L
+        const val PAGES = 3
+    }
+    private class Turn(var due: Long = 0, var failures: Int = 0)
+    private val turns = mutableMapOf<String, Turn>()
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private fun turn(id: String) = turns.getOrPut(id) { Turn() }
+    private val connected get() = accounts().filterNot { it.sample }
+
+    /** Only true for a refresh that a person asked for. Routine syncs stay quiet. */
+    var refreshing by mutableStateOf(false); private set
+    var health by mutableStateOf(emptyMap<String, Health>()); private set
+
+    fun refresh() {
+        if (connected.isEmpty()) return
+        turns.clear(); refreshing = true; wake.trySend(Unit)
+    }
+    /** Brings a mailbox's next sync forward to when its queued mail goes out. */
+    fun expect(id: String, at: Long) {
+        val turn = turn(id)
+        if (turn.failures == 0) turn.due = minOf(turn.due, host.elapsed() + (at - host.now()).coerceAtLeast(0) + 1)
+        wake.trySend(Unit)
+    }
+
+    suspend fun run() {
+        turns.values.forEach { if (it.failures == 0) it.due = 0 }
+        try {
+            while (true) {
+                for (account in connected) if (turn(account.id).due <= host.elapsed()) pass(account)
+                refreshing = false
+                val next = connected.minOfOrNull { turn(it.id).due - host.elapsed() } ?: IDLE
+                withTimeoutOrNull(next.coerceIn(1, LONGEST) * 1000) { wake.receive() }
+            }
+        } finally { refreshing = false }
+    }
+
+    private suspend fun pass(account: Account) {
+        var problem: String? = null
+        var more = false
+        try {
+            for (page in 1..PAGES) {
+                val result = host.auth.refresh(engine, account)
+                if (result.changed > 0) changed()
+                more = result.more
+                if (!more) break
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { problem = e.code }
+        if (connected.none { it.id == account.id }) return
+        val status = try { engine.status(account.id) } catch (_: MailError) { null }
+        val turn = turn(account.id)
+        turn.failures = if (problem == null) 0 else turn.failures + 1
+        val pause = when {
+            problem != null -> (IDLE shl (turn.failures - 1).coerceAtMost(4)).coerceAtMost(LONGEST)
+            more -> MORE
+            else -> IDLE
+        }
+        turn.due = host.elapsed() + maxOf(pause, (status?.retryAfter ?: 0) - host.now())
+        health = health + (account.id to Health(problem, status))
+    }
+}

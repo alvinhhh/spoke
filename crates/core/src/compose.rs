@@ -1,0 +1,172 @@
+use super::*;
+use spoke_model::{Account, Draft, Message};
+use spoke_store::Mailbox;
+
+fn canonical<'a>(account: &'a Account, email: &str) -> Option<&'a str> {
+    std::iter::once(&account.email)
+        .chain(&account.aliases)
+        .find(|address| address.eq_ignore_ascii_case(email))
+        .map(String::as_str)
+}
+fn mine(account: &Account, email: &str) -> bool {
+    canonical(account, email).is_some()
+}
+
+fn choose(account: &Account, mail: &Message, chosen: Option<&str>) -> Result<String> {
+    let mut options = Vec::new();
+    for addr in mail.to.iter().chain(&mail.cc).chain(&mail.bcc) {
+        if let Some(address) = canonical(account, addr)
+            && !options.contains(&address)
+        {
+            options.push(address);
+        }
+    }
+    if options.is_empty() {
+        if let Some(from) = canonical(account, &mail.from) {
+            options.push(from)
+        } else {
+            options.push(account.email.as_str());
+            options.extend(account.aliases.iter().map(String::as_str))
+        }
+    }
+    let selected = chosen
+        .map(|addr| canonical(account, addr).ok_or(Error::WrongAccount))
+        .transpose()?;
+    // Until a provider has verified send-as access and the outgoing MIME path
+    // honors it, require explicit selection of the primary address.
+    if !account.sample && !options.contains(&account.email.as_str()) {
+        return match selected {
+            Some(addr) if addr == account.email => Ok(account.email.clone()),
+            Some(_) => Err(Error::Unavailable),
+            None => Err(Error::ChooseSender),
+        };
+    }
+    match selected {
+        Some(addr) if !options.contains(&addr) => Err(Error::WrongAccount),
+        Some(addr) if !account.sample && addr != account.email => Err(Error::Unavailable),
+        Some(addr) => Ok(addr.to_owned()),
+        None if options.len() == 1 => Ok(options[0].to_owned()),
+        None => Err(Error::ChooseSender),
+    }
+}
+fn prefix(p: &str, s: &str) -> String {
+    if s.to_ascii_lowercase()
+        .starts_with(&format!("{}:", p.to_ascii_lowercase()))
+    {
+        s.into()
+    } else {
+        format!("{p}: {s}")
+    }
+}
+pub fn compose(
+    m: &Mailbox,
+    thread_id: Option<String>,
+    mode: Mode,
+    explicit: Option<&str>,
+    now: i64,
+) -> Result<Draft> {
+    let account = &m.account;
+    let mut d = Draft {
+        id: spoke_store::random_id(),
+        account_id: account.id.clone(),
+        thread_id: thread_id.clone(),
+        ..Default::default()
+    };
+    let mut sender = account.email.clone();
+    let mut parent = None;
+    if mode == Mode::New {
+        if thread_id.is_some() {
+            return Err(Error::Invalid);
+        }
+        if let Some(chosen) = explicit {
+            sender = canonical(account, chosen)
+                .ok_or(Error::WrongAccount)?
+                .to_owned();
+            if !account.sample && sender != account.email {
+                return Err(Error::Unavailable);
+            }
+        }
+    } else {
+        let thread = m.thread(thread_id.as_deref().ok_or(Error::Invalid)?)?;
+        let mail = thread
+            .iter()
+            .rev()
+            .find(|x| x.folder != "drafts")
+            .ok_or(Error::Invalid)?;
+        sender = choose(account, mail, explicit)?;
+        if mode == Mode::Forward {
+            d.subject = prefix("Fwd", &mail.subject);
+            d.body = format!(
+                "\n\n---------- Forwarded message ----------\nFrom: {}\nSubject: {}\n\n{}",
+                mail.from, mail.subject, mail.body
+            );
+            for idx in 0..mail.attachments.len() {
+                d.attachments.push(m.attachment(&mail.id, idx)?)
+            }
+            d.thread_id = None;
+        } else {
+            parent = Some(mail.id.clone());
+            d.subject = prefix("Re", &mail.subject);
+            d.to = if mine(account, &mail.from) {
+                mail.to
+                    .iter()
+                    .filter(|a| !mine(account, a))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else if mail.reply_to.is_empty() {
+                mail.from.clone()
+            } else {
+                mail.reply_to.clone()
+            };
+            if mode == Mode::ReplyAll {
+                let mut cc = Vec::new();
+                for addr in mail.to.iter().chain(&mail.cc) {
+                    if !mine(account, addr)
+                        && !d
+                            .to
+                            .split(',')
+                            .any(|to| to.trim().eq_ignore_ascii_case(addr))
+                        && !cc
+                            .iter()
+                            .any(|other: &String| other.eq_ignore_ascii_case(addr))
+                    {
+                        cc.push(addr.clone())
+                    }
+                }
+                d.cc = cc.join(", ");
+            }
+        }
+    }
+    if !account.signature.is_empty() {
+        d.body = format!("\n\n-- \n{}{}", account.signature, d.body)
+    }
+    m.origin(&d, &sender, parent.as_deref(), now)?;
+    Ok(d)
+}
+pub fn parent(m: &Mailbox, item: &spoke_store::Delivery) -> Result<Option<Message>> {
+    if let (Some(tid), Some(pid)) = (&item.draft.thread_id, &item.parent) {
+        let message = m
+            .thread(tid)?
+            .into_iter()
+            .find(|x| &x.id == pid)
+            .ok_or(Error::Conflict)?;
+        return Ok(Some(message));
+    }
+    Ok(None)
+}
+pub fn validate(m: &Mailbox, d: &Draft) -> Result<()> {
+    let sender = m.sender(d)?;
+    if !mine(&m.account, &sender) {
+        return Err(Error::WrongAccount);
+    }
+    if !m.account.sample && !sender.eq_ignore_ascii_case(&m.account.email) {
+        return Err(Error::Unavailable);
+    }
+    if d.to.trim().is_empty() || d.to.split([',', ';']).any(|a| a.trim().is_empty()) {
+        return Err(Error::Invalid);
+    }
+    spoke_sync::outgoing(&m.account, d, None, &format!("{}@spoke.invalid", d.id))
+        .map_err(Error::from)?;
+    Ok(())
+}

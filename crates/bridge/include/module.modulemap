@@ -1,0 +1,4 @@
+module SpokeRust {
+    header "spoke.h"
+    export *
+}

@@ -1,0 +1,18 @@
+#ifndef SPOKE_H_INCLUDED
+#define SPOKE_H_INCLUDED
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* UTF-8, NUL-terminated input strings are borrowed for the duration of the
+ * call. Use a worker thread. Callers own non-null results and must release
+ * each once with spoke_free. A failed open returns zero. IDs are per handle. */
+uint64_t spoke_open(const char *directory, const char *key_base64);
+char *spoke_call(uint64_t handle, uint64_t request_id, const char *json);
+void spoke_cancel(uint64_t handle, uint64_t request_id);
+void spoke_close(uint64_t handle);
+void spoke_free(char *result);
+#ifdef __cplusplus
+}
+#endif
+#endif

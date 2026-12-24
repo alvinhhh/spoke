@@ -1,0 +1,264 @@
+//! Native command contract over the two synthetic mailboxes.
+use serde_json::{Value, json};
+use spoke_core::{Engine, Error, Request};
+use std::sync::{Arc, atomic::AtomicBool};
+
+const KEY: [u8; 32] = [57; 32];
+
+fn sample(dir: &tempfile::TempDir) -> Engine {
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_eq!(
+        run(&app, json!({"op":"sample"})).as_array().unwrap().len(),
+        2
+    );
+    app
+}
+
+fn request(input: Value) -> Request {
+    serde_json::from_value::<Request>(input).unwrap()
+}
+
+fn run(app: &Engine, input: Value) -> Value {
+    app.execute(request(input)).unwrap()
+}
+
+fn reply(app: &Engine, account: &str, thread: &str) -> Value {
+    run(
+        app,
+        json!({"op":"compose","mode":"reply","accountId":account,"threadId":thread}),
+    )
+}
+
+fn cancelled(app: &Engine, input: Value) {
+    let token = Arc::new(AtomicBool::new(true));
+    assert_eq!(app.run(request(input), token), Err(Error::Cancelled));
+}
+
+#[test]
+fn cancelled_search_then_account_switch_preserves_scope_order_and_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(sample(&dir));
+    {
+        // Simulate a disconnected mailbox partway through backfill.
+        let store = spoke_store::Store::open(dir.path(), &KEY).unwrap();
+        let personal = store.mailbox("personal").unwrap();
+        personal.set("incomplete", &true).unwrap();
+        personal.set("offline", &true).unwrap();
+    }
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let first = run(&app, json!({"op":"list","limit":3}));
+    let keys: Vec<_> = first["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["accountId"].as_str().unwrap(),
+                r["threadId"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("work", "quote"),
+            ("personal", "weekend"),
+            ("work", "launch")
+        ]
+    );
+    assert_eq!(first["more"], true);
+    let query =
+        json!({"op":"list","accountId":"personal","view":"important","query":"filing renewal"});
+    cancelled(&app, query.clone());
+    let work = run(
+        &app,
+        json!({"op":"list","accountId":"work","query":"filing renewal"}),
+    );
+    assert_eq!(work["rows"], json!([]));
+    assert_eq!(work["incomplete"], false);
+    assert_eq!(work["offline"], false);
+
+    let personal = run(&app, query.clone());
+    assert_eq!(personal["incomplete"], true);
+    assert_eq!(personal["offline"], true);
+    assert_eq!(personal["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(personal["rows"][0]["threadId"], "renewal");
+    assert_eq!(personal["rows"][0]["category"], "newsletters");
+    let receipt = run(
+        &app,
+        json!({"op":"mutate","keys":[{"accountId":"personal","threadId":"renewal"}],"action":{"kind":"archive"}}),
+    );
+    run(
+        &app,
+        json!({"op":"classify","accountId":"personal","threadId":"renewal","category":"other"}),
+    );
+    let hit = run(&app, query);
+    assert_eq!(hit["rows"][0]["threadId"], "renewal");
+    assert_eq!(hit["rows"][0]["accountId"], "personal");
+    assert_eq!(hit["rows"][0]["folder"], "archive");
+    assert_eq!(hit["rows"][0]["category"], "other");
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    run(&app, json!({"op":"undo","receipt":receipt["receipt"]}));
+    assert_eq!(
+        run(&app, json!({"op":"list","limit":3,"offset":3}))["rows"][0]["threadId"],
+        "renewal"
+    );
+}
+
+#[test]
+fn same_correspondent_does_not_allow_switching_sender_or_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    let work = reply(&app, "work", "quote");
+    let personal = reply(&app, "personal", "weekend");
+    assert_eq!(work["to"], "maya@paper.example");
+    assert_eq!(personal["to"], work["to"]);
+    for (d, id, sender, signature, foreign) in [
+        (
+            &work,
+            "work",
+            "alex@northwind.example",
+            "Northwind Studio",
+            "Cheers,",
+        ),
+        (
+            &personal,
+            "personal",
+            "alex@harbor.example",
+            "Cheers,",
+            "Northwind Studio",
+        ),
+    ] {
+        assert_eq!(d["accountId"], id);
+        let body = d["body"].as_str().unwrap();
+        assert!(body.contains(signature));
+        assert!(!body.contains(foreign));
+        assert_eq!(
+            run(&app, json!({"op":"identity","accountId":id,"draft":d})),
+            sender
+        );
+    }
+    for invalid in [
+        json!({"op":"compose","accountId":"work","threadId":"quote","mode":"reply","sender":"alex@harbor.example"}),
+        json!({"op":"thread","accountId":"personal","threadId":"quote"}),
+        json!({"op":"attachment","accountId":"personal","messageId":"q2","index":0}),
+        json!({"op":"identity","accountId":"personal","draft":work}),
+    ] {
+        assert!(app.execute(request(invalid)).is_err());
+    }
+    let mut changed = work.clone();
+    changed["accountId"] = json!("personal");
+    changed["revision"] = json!(1);
+    for op in ["save", "queue"] {
+        assert!(
+            app.execute(request(json!({"op":op,"draft":changed})))
+                .is_err()
+        );
+    }
+    assert_eq!(run(&app, json!({"op":"drafts"})), json!([]));
+    assert_eq!(run(&app, json!({"op":"outbox"})), json!([]));
+}
+
+#[test]
+fn disabled_assistance_does_not_block_edit_queue_or_cancel_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    run(
+        &app,
+        json!({"op":"setLocalAI","accountId":"work","enabled":false}),
+    );
+    let mut draft = reply(&app, "work", "quote");
+    draft["revision"] = json!(1);
+    draft["body"] = json!("Can you hold that price?");
+    let older = run(&app, json!({"op":"save","draft":draft}));
+    assert!(app.execute(request(json!({"op":"suggest","accountId":"work","threadId":"quote","instruction":"Ask about timing","draft":older}))).is_err());
+    draft["revision"] = json!(2);
+    draft["body"] = json!("Can you hold USD 650 through Friday?");
+    run(&app, json!({"op":"save","draft":draft}));
+    for op in ["save", "queue"] {
+        let error = app
+            .execute(request(json!({"op":op,"draft":older})))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "conflict");
+    }
+    assert_eq!(run(&app, json!({"op":"drafts"})), json!([draft]));
+    let queued = run(&app, json!({"op":"queue","draft":draft}));
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["draftId"], draft["id"]);
+    assert_eq!(queued["accountId"], "work");
+    drop(app);
+
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert!(
+        app.execute(request(
+            json!({"op":"cancelSend","accountId":"personal","draftId":draft["id"]})
+        ))
+        .is_err()
+    );
+    assert_eq!(run(&app, json!({"op":"outbox"})), json!([queued]));
+    assert_eq!(
+        run(
+            &app,
+            json!({"op":"cancelSend","accountId":"work","draftId":draft["id"]})
+        ),
+        draft
+    );
+    assert_eq!(run(&app, json!({"op":"outbox"})), json!([]));
+    assert_eq!(
+        run(&app, json!({"op":"drafts","accountId":"work"})),
+        json!([draft])
+    );
+}
+
+#[test]
+fn local_suggestion_cites_the_correction_and_never_overwrites_a_saved_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    run(
+        &app,
+        json!({"op":"setLocalAI","accountId":"work","enabled":true}),
+    );
+    let mut draft = reply(&app, "work", "quote");
+    draft["revision"] = json!(1);
+    draft["body"] = json!("Still reviewing the estimate.");
+    run(&app, json!({"op":"save","draft":draft}));
+    let suggestion = run(
+        &app,
+        json!({"op":"suggest","accountId":"work","threadId":"quote","instruction":"Reply asking whether they can hold the corrected quote through Friday.","draft":draft}),
+    );
+    let text = suggestion["text"].as_str().unwrap();
+    assert!(text.contains("USD 650"));
+    assert!(!text.contains("800"));
+    assert!(!text.contains("Cheers,"));
+    assert!(!text.to_lowercase().contains("i accept"));
+    assert!(
+        suggestion["sourceIds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("q2"))
+    );
+    assert_eq!(suggestion["revision"], 1);
+    assert_eq!(run(&app, json!({"op":"drafts"})), json!([draft]));
+}
+
+#[test]
+fn cancelling_a_suggestion_for_untrusted_mail_preserves_the_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    run(
+        &app,
+        json!({"op":"setLocalAI","accountId":"work","enabled":true}),
+    );
+    let mut untrusted = reply(&app, "work", "untrusted");
+    untrusted["revision"] = json!(1);
+    untrusted["body"] = json!("Leave this text unchanged.");
+    run(&app, json!({"op":"save","draft":untrusted}));
+    let before = run(&app, json!({"op":"drafts"}));
+    cancelled(
+        &app,
+        json!({"op":"suggest","accountId":"work","threadId":"untrusted","instruction":"Draft a response","draft":untrusted}),
+    );
+    assert_eq!(run(&app, json!({"op":"drafts"})), before);
+    assert_eq!(run(&app, json!({"op":"outbox"})), json!([]));
+}

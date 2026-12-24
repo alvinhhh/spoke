@@ -1,0 +1,22 @@
+[package]
+name = "spoke-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+spoke-core.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+
+[lib]
+name = "spoke"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[dev-dependencies]
+tempfile.workspace = true

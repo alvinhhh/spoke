@@ -1,0 +1,228 @@
+//! Small C and JNI entry points. Handle IDs are never dereferenced as pointers.
+//! An in-flight operation retains the engine until both execution and cleanup finish.
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::json;
+use spoke_core::{Cancel, Engine, Error, Request};
+use std::{
+    collections::HashMap,
+    ffi::{CStr, CString, c_char},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(target_os = "android")]
+mod android;
+
+struct Instance {
+    engine: Engine,
+    closed: AtomicBool,
+    active: Mutex<HashMap<u64, Cancel>>,
+}
+static REGISTRY: LazyLock<Mutex<HashMap<u64, Arc<Instance>>>> = LazyLock::new(Mutex::default);
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn open(path: &str, base64: &str) -> Option<u64> {
+    if !Path::new(path).is_absolute() || base64.len() != 44 {
+        return None;
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    if STANDARD.decode_slice(base64, &mut key[..]).ok()? != 32 {
+        return None;
+    }
+    let engine = Engine::open(Path::new(path), &key).ok()?;
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {return None;}
+    let instance = Arc::new(Instance {
+        engine,
+        closed: false.into(),
+        active: Mutex::default(),
+    });
+    REGISTRY.lock().ok()?.insert(id, instance);
+    Some(id)
+}
+fn get(id: u64) -> Option<Arc<Instance>> {
+    REGISTRY.lock().ok()?.get(&id).cloned()
+}
+struct Guard(Arc<Instance>, u64);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Ok(mut a) = self.0.active.lock() {
+            a.remove(&self.1);
+        }
+    }
+}
+fn call(handle: u64, id: u64, payload: &str) -> Result<String, Error> {
+    if id == 0 || payload.len() > 48 * 1024 * 1024 {
+        return Err(Error::Invalid);
+    }
+    let app = get(handle).ok_or(Error::Unavailable)?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = app.active.lock().map_err(|_| Error::Internal)?;
+        if app.closed.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if active.contains_key(&id) {
+            return Err(Error::Conflict);
+        }
+        if active.len() >= 64 {
+            return Err(Error::RateLimited);
+        }
+        active.insert(id, cancelled.clone());
+    }
+    let guard = Guard(app, id);
+    let request: Request = serde_json::from_str(payload)?;
+    let result = guard.0.engine.run(request, cancelled)?;
+    if guard.0.closed.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    Ok(serde_json::to_string(&json!({"ok":true,"data":result}))?)
+}
+fn boundary(f: impl FnOnce() -> Result<String, Error>) -> String {
+    match catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Error::Internal)) {
+        Ok(v) => v,
+        Err(e) => json!({"ok":false,"error":e.to_string()}).to_string(),
+    }
+}
+
+/// # Safety
+/// Both pointers must be null or refer to readable, NUL-terminated strings for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spoke_open(directory: *const c_char, key: *const c_char) -> u64 {
+    catch_unwind(|| {
+        if directory.is_null() || key.is_null() {
+            return None;
+        }
+        // SAFETY: checked non-null and the caller guarantees valid strings.
+        let path = unsafe { CStr::from_ptr(directory) }.to_str().ok()?;
+        let secret = unsafe { CStr::from_ptr(key) }.to_str().ok()?;
+        open(path, secret)
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+/// # Safety
+/// payload must be null or a valid NUL-terminated byte string. The caller
+/// owns the returned string and releases it exactly once with spoke_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spoke_call(handle: u64, id: u64, payload: *const c_char) -> *mut c_char {
+    catch_unwind(|| {
+        let response = boundary(|| {
+            if payload.is_null() {
+                return Err(Error::Invalid);
+            }
+            // SAFETY: the pointer is non-null and valid for the duration of this call.
+            let input = unsafe { CStr::from_ptr(payload) }
+                .to_str()
+                .map_err(|_| Error::Invalid)?;
+            call(handle, id, input)
+        });
+        CString::new(response)
+            .map(CString::into_raw)
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn spoke_cancel(handle: u64, id: u64) {
+    let _ = catch_unwind(|| {
+        if let Some(a) = get(handle)
+            && let Ok(active) = a.active.lock()
+            && let Some(c) = active.get(&id)
+        {
+            c.store(true, Ordering::Release)
+        }
+    });
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn spoke_close(handle: u64) {
+    let _ = catch_unwind(|| {
+        let app = REGISTRY.lock().ok().and_then(|mut r| r.remove(&handle));
+        if let Some(a) = app {
+            a.closed.store(true, Ordering::Release);
+            if let Ok(active) = a.active.lock() {
+                for c in active.values() {
+                    c.store(true, Ordering::Release)
+                }
+            }
+        }
+    });
+}
+/// # Safety
+/// result must be null or an unmodified, still-owned return from spoke_call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spoke_free(result: *mut c_char) {
+    if !result.is_null() {
+        let _ = catch_unwind(|| {
+            // SAFETY: only a pointer from CString::into_raw is accepted.
+            let mut bytes = unsafe { CString::from_raw(result) }.into_bytes_with_nul();
+            bytes.zeroize();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    fn send(h: u64, id: u64, v: Value) -> Value {
+        let input = CString::new(v.to_string()).unwrap();
+        unsafe {
+            let output = spoke_call(h, id, input.as_ptr());
+            assert!(!output.is_null());
+            let value = serde_json::from_slice(CStr::from_ptr(output).to_bytes()).unwrap();
+            spoke_free(output);
+            value
+        }
+    }
+    #[test]
+    fn api_handles_pages_and_stale_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().to_str().unwrap()).unwrap();
+        let key = CString::new(STANDARD.encode([77; 32])).unwrap();
+        let h = unsafe { spoke_open(path.as_ptr(), key.as_ptr()) };
+        assert_ne!(h, 0);
+        assert_eq!(send(h, 1, json!({"op":"sample"}))["ok"], true);
+        let first = send(h, 2, json!({"op":"list","limit":2}));
+        assert_eq!(first["data"]["rows"].as_array().unwrap().len(), 2);
+        let receipt = send(
+            h,
+            3,
+            json!({"op":"mutate","keys":[{"accountId":"work","threadId":"quote"}],"action":{"kind":"archive"}}),
+        );
+        assert_eq!(
+            send(
+                h,
+                4,
+                json!({"op":"undo","receipt":receipt["data"]["receipt"]})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            send(h, 5, json!({"op":"unknown","secret":"private"})),
+            json!({"ok":false,"error":"invalid"})
+        );
+        spoke_cancel(h, 1);
+        spoke_close(h);
+        spoke_close(h);
+        assert_eq!(send(h, 6, json!({"op":"accounts"}))["ok"], false);
+    }
+    #[test]
+    fn no_unwind_or_sensitive_response() {
+        let s = boundary(|| panic!("synthetic"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&s).unwrap(),
+            json!({"ok":false,"error":"internal"})
+        );
+        unsafe {
+            assert_eq!(spoke_open(std::ptr::null(), std::ptr::null()), 0);
+            spoke_free(std::ptr::null_mut());
+        }
+    }
+}

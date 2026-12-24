@@ -1,0 +1,145 @@
+//! Provider headers cannot choose the wrong account or silently change the sender.
+use serde_json::{Value, json};
+use spoke_core::{
+    Engine, Error, Request,
+    model::{Message, Page},
+};
+use spoke_store::Store;
+const KEY: [u8; 32] = [0x9d; 32];
+
+fn call(app: &Engine, input: Value) -> Result<Value, Error> {
+    app.execute(serde_json::from_value(input).unwrap())
+}
+fn fixture(to: &[&str], bcc: &[&str]) -> (tempfile::TempDir, Engine) {
+    let tmp = tempfile::tempdir().unwrap();
+    Engine::open(tmp.path(), &KEY)
+        .unwrap()
+        .execute(Request::Sample)
+        .unwrap();
+    let mut db = Store::open(tmp.path(), &KEY).unwrap();
+    let msg = Message {
+        account_id: "work".into(),
+        id: "alias".into(),
+        thread_id: "alias".into(),
+        subject: "Demo".into(),
+        body: "Attached".into(),
+        folder: "inbox".into(),
+        from: "maya@paper.example".into(),
+        to: to.iter().copied().map(String::from).collect(),
+        bcc: bcc.iter().copied().map(String::from).collect(),
+        ..Default::default()
+    };
+    db.mailbox_mut("work")
+        .unwrap()
+        .apply(
+            &Page {
+                messages: vec![msg],
+                ..Page::default()
+            },
+            None,
+        )
+        .unwrap();
+    drop(db);
+    let app = Engine::open(tmp.path(), &KEY).unwrap();
+    (tmp, app)
+}
+#[test]
+fn mixed_case_headers_and_forward_resolve_to_the_registered_address() {
+    for (to, bcc, expected) in [
+        (
+            vec!["aLeX@Northwind.example"],
+            vec![],
+            "alex@northwind.example",
+        ),
+        (
+            vec!["STUDIO@northwind.EXAMPLE"],
+            vec![],
+            "studio@northwind.example",
+        ),
+        (
+            vec!["list@paper.example"],
+            vec!["Studio@northwind.example"],
+            "studio@northwind.example",
+        ),
+    ] {
+        let (_tmp, app) = fixture(&to, &bcc);
+        for mode in ["reply", "replyAll", "forward"] {
+            let mut args =
+                json!({"op":"compose","mode":mode,"accountId":"work","threadId":"alias"});
+            let d = call(&app, args.clone()).unwrap();
+            assert_eq!(
+                call(&app, json!({"op":"identity","accountId":"work","draft":d})).unwrap(),
+                expected
+            );
+            args["sender"] = json!("alex@harbor.example");
+            assert_eq!(call(&app, args), Err(Error::WrongAccount));
+            assert!(d["bcc"].as_str().unwrap().is_empty());
+        }
+    }
+}
+#[test]
+fn ambiguous_address_requires_explicit_selection_even_when_forwarding() {
+    let (_tmp, app) = fixture(&["alex@northwind.example", "studio@northwind.example"], &[]);
+    for mode in ["reply", "replyAll", "forward"] {
+        let mut args = json!({"op":"compose","mode":mode,"accountId":"work","threadId":"alias"});
+        assert_eq!(call(&app, args.clone()), Err(Error::ChooseSender));
+        args["sender"] = json!("Studio@Northwind.example");
+        let d = call(&app, args).unwrap();
+        assert_eq!(
+            call(&app, json!({"op":"identity","accountId":"work","draft":d})).unwrap(),
+            "studio@northwind.example"
+        );
+    }
+}
+#[test]
+fn signature_changes_are_persistent_and_preserve_existing_drafts() {
+    let (tmp, app) = fixture(&["alex@northwind.example"], &[]);
+    let input = json!({"op":"compose","mode":"reply","accountId":"work","threadId":"alias"});
+    let draft = call(&app, input.clone()).unwrap();
+    call(&app, json!({"op":"save","draft":draft})).unwrap();
+    call(
+        &app,
+        json!({"op":"signature","accountId":"work","text":"Regards,\r\nNorthwind"}),
+    )
+    .unwrap();
+    drop(app);
+    let app = Engine::open(tmp.path(), &KEY).unwrap();
+    assert_eq!(call(&app, json!({"op":"drafts"})).unwrap(), json!([draft]));
+    let next = call(&app, input).unwrap();
+    assert!(
+        next["body"]
+            .as_str()
+            .unwrap()
+            .contains("Regards,\nNorthwind")
+    );
+    let personal = call(
+        &app,
+        json!({"op":"compose","accountId":"personal","mode":"new"}),
+    )
+    .unwrap();
+    assert!(!personal["body"].as_str().unwrap().contains("Northwind"));
+}
+
+#[test]
+fn draft_pages_omit_body_and_files_and_refuse_queued_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = spoke_core::Engine::open(dir.path(), &[18; 32]).unwrap();
+    let call = |input| app.execute(serde_json::from_value(input).unwrap());
+    call(json!({"op":"sample"})).unwrap();
+    let mut draft =
+        call(json!({"op":"compose","mode":"reply","accountId":"work","threadId":"quote"})).unwrap();
+    draft["body"] = json!("private draft contents");
+    draft["attachments"] = json!([{"name":"test.txt","mime":"text/plain","data":"YWJjMTIz"}]);
+    draft["revision"] = json!(1);
+    call(json!({"op":"save","draft":draft})).unwrap();
+    let rows = call(json!({"op":"draftRows","limit":1})).unwrap();
+    assert_eq!(rows["rows"][0]["hasAttachments"], true);
+    assert!(!rows.to_string().contains("YWJjMTIz"));
+    assert!(!rows.to_string().contains("private draft contents"));
+    let open = json!({"op":"openDraft","accountId":"work","draftId":draft["id"]});
+    assert_eq!(call(open.clone()).unwrap(), draft);
+    assert!(call(json!({"op":"openDraft","accountId":"personal","draftId":draft["id"]})).is_err());
+    call(json!({"op":"queue","draft":draft})).unwrap();
+    assert!(call(open).is_err());
+    assert_eq!(call(json!({"op":"draftRows"})).unwrap()["rows"], json!([]));
+}

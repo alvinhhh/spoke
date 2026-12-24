@@ -1,0 +1,142 @@
+import SwiftUI
+
+enum ComposerField: Hashable {
+    case to, cc, bcc, subject
+}
+
+struct RecipientField: View {
+    let title: String
+    let field: ComposerField
+    let text: String
+    let isEditable: Bool
+    var focus: FocusState<ComposerField?>.Binding
+    let onChange: (String) -> Void
+
+    @State private var state: RecipientFieldState
+    /// What the text field shows. Kept apart from the entry because AppKit ignores a field
+    /// value that changes while the field is still reporting a keystroke.
+    @State private var typed = ""
+
+    init(
+        title: String,
+        field: ComposerField,
+        text: String,
+        isEditable: Bool,
+        focus: FocusState<ComposerField?>.Binding,
+        onChange: @escaping (String) -> Void
+    ) {
+        self.title = title
+        self.field = field
+        self.text = text
+        self.isEditable = isEditable
+        self.focus = focus
+        self.onChange = onChange
+        _state = State(initialValue: RecipientFieldState(text))
+    }
+
+    var body: some View {
+        WrappingLayout(lastItemMinimum: 80) {
+            ForEach(Array(state.recipients.enumerated()), id: \.element.id) { index, recipient in
+                chip(recipient, position: index + 1)
+            }
+            entry
+        }
+        .onChange(of: text) { state.sync(from: text) }
+        .onChange(of: typed) { if typed != state.entry { typed = state.entry } }
+        .onChange(of: state.entry) { if typed != state.entry { typed = state.entry } }
+        .onChange(of: focus.wrappedValue) { old, new in
+            if old == field, new != field { update { $0.commit() } }
+        }
+    }
+
+    private var entry: some View {
+        TextField("", text: Binding(
+            get: { typed },
+            set: { new in
+                guard new != typed else { return }
+                typed = new
+                update { $0.type(new) }
+            }))
+            .textFieldStyle(.plain)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .keyboardType(.emailAddress)
+            .textInputAutocapitalization(.never)
+            .textContentType(.emailAddress)
+            #endif
+            .focused(focus, equals: field)
+            .disabled(!isEditable)
+            .onSubmit {
+                update { $0.commit() }
+                focus.wrappedValue = field
+            }
+            // The Backspace key sends U+007F on a Mac, which .delete does not match.
+            .onKeyPress(keys: [.delete, KeyEquivalent("\u{7F}")]) { _ in
+                guard state.entry.isEmpty, !state.recipients.isEmpty else { return .ignored }
+                update { $0.removeLast() }
+                return .handled
+            }
+            .accessibilityLabel("Add \(title) recipient")
+            .accessibilityHint("Separate addresses with commas")
+            .padding(.vertical, 4)
+    }
+
+    private func chip(_ recipient: Recipient, position: Int) -> some View {
+        HStack(spacing: 4) {
+            if !recipient.isValid {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            Text(verbatim: recipient.displayName).lineLimit(1).truncationMode(.middle)
+            if isEditable {
+                Button {
+                    update { $0.remove(recipient.id) }
+                } label: {
+                    Image(systemName: "xmark").font(.caption2.weight(.semibold)).padding(4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Remove \(recipient.displayName)")
+            }
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, isEditable ? 4 : 8)
+        .padding(.vertical, 3)
+        .background(ComposerStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+        .help(recipient.isValid ? recipient.address : "Not a complete email address")
+        .contextMenu {
+            if isEditable {
+                Button("Edit") { edit(recipient) }
+                Button("Remove") { update { $0.remove(recipient.id) } }
+            }
+        }
+        .onTapGesture(count: 2) { edit(recipient) }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label(for: recipient))
+        .accessibilityValue("\(title) recipient \(position) of \(state.recipients.count)")
+        .accessibilityActions {
+            if isEditable {
+                Button("Edit") { edit(recipient) }
+                Button("Remove") { update { $0.remove(recipient.id) } }
+            }
+        }
+    }
+
+    private func label(for recipient: Recipient) -> String {
+        guard recipient.isValid else { return "\(recipient.raw), not a complete email address" }
+        return recipient.name.isEmpty ? recipient.address : "\(recipient.name), \(recipient.address)"
+    }
+
+    private func edit(_ recipient: Recipient) {
+        guard isEditable else { return }
+        update { $0.edit(recipient.id) }
+        focus.wrappedValue = field
+    }
+
+    private func update(_ change: (inout RecipientFieldState) -> Void) {
+        guard isEditable else { return }
+        change(&state)
+        let serialized = state.serialized
+        if serialized != text { onChange(serialized) }
+    }
+}

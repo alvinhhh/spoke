@@ -1,0 +1,88 @@
+import Foundation
+
+/// A reason the draft cannot go to the outbox yet.
+enum DraftIssue: Equatable, Hashable, Sendable {
+    case noAccount
+    case accountUnavailable
+    case noRecipients
+    case incompleteAddress(String)
+    case sendTimePassed
+    case reminderTooEarly
+    case attachmentsTooLarge(limit: Int)
+
+    var message: String {
+        switch self {
+        case .noAccount: return "Choose an account to send from."
+        case .accountUnavailable: return "The account for this message is not signed in on this device."
+        case .noRecipients: return "Add at least one recipient."
+        case .incompleteAddress(let text): return "“\(text)” is not a complete email address."
+        case .sendTimePassed: return "The scheduled time has passed. Choose another time, or remove it to send now."
+        case .reminderTooEarly: return "The follow-up reminder must be after the message is sent."
+        case .attachmentsTooLarge(let limit):
+            return "Attachments are over the \(limit.formatted(.byteCount(style: .file))) limit. Remove one to send."
+        }
+    }
+}
+
+extension ComposeDraft {
+    func issues(identities: [ComposerIdentity], attachmentLimit: Int, now: Date = Date()) -> [DraftIssue] {
+        var issues: [DraftIssue] = []
+        if !identities.contains(where: { $0.accountId == accountId }) {
+            issues.append(accountId.isEmpty ? .noAccount : .accountUnavailable)
+        }
+        let recipients = [to, cc, bcc].flatMap { RecipientFieldState($0).recipients }
+        if recipients.isEmpty { issues.append(.noRecipients) }
+        issues += recipients.filter { !$0.isValid }.map { .incompleteAddress($0.raw) }
+
+        let current = now.unixSeconds
+        if let sendAt, sendAt <= current { issues.append(.sendTimePassed) }
+        if let remindAt, remindAt <= max(current, sendAt ?? current) { issues.append(.reminderTooEarly) }
+        if attachments.reduce(0, { $0 + $1.byteCount }) > attachmentLimit {
+            issues.append(.attachmentsTooLarge(limit: attachmentLimit))
+        }
+        return issues
+    }
+}
+
+struct TimeOption: Equatable, Sendable, Identifiable {
+    var title: String
+    var date: Date
+
+    var id: String { title }
+
+    static func sending(now: Date, calendar: Calendar = .current) -> [TimeOption] {
+        var options: [TimeOption] = []
+        if calendar.component(.hour, from: now) < 16,
+           let evening = calendar.date(bySettingHour: 18, minute: 0, second: 0, of: now) {
+            options.append(TimeOption(title: "This evening", date: evening))
+        }
+        let morning = DateComponents(hour: 8, minute: 0)
+        guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)),
+              let tomorrowMorning = calendar.date(bySettingHour: 8, minute: 0, second: 0, of: tomorrow)
+        else { return options }
+        options.append(TimeOption(title: "Tomorrow morning", date: tomorrowMorning))
+
+        var monday = morning
+        monday.weekday = 2
+        if let next = calendar.nextDate(after: tomorrowMorning, matching: monday, matchingPolicy: .nextTime) {
+            options.append(TimeOption(title: "Monday morning", date: next))
+        }
+        return options
+    }
+
+    /// Reminder times counted from when the message goes out.
+    static func reminding(after sent: Date, calendar: Calendar = .current) -> [TimeOption] {
+        [("1 day", 1), ("3 days", 3), ("1 week", 7)].compactMap { title, days in
+            calendar.date(byAdding: .day, value: days, to: sent).map {
+                TimeOption(title: "\(title) after sending", date: $0)
+            }
+        }
+    }
+}
+
+extension Date {
+    var unixSeconds: Int64 { Int64(timeIntervalSince1970.rounded(.down)) }
+    init(unixSeconds: Int64) { self.init(timeIntervalSince1970: TimeInterval(unixSeconds)) }
+
+    var composerText: String { formatted(date: .abbreviated, time: .shortened) }
+}

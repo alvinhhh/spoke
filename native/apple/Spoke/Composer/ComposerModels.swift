@@ -1,0 +1,262 @@
+import Foundation
+
+/// An address the user can send from. One per account.
+struct ComposerIdentity: Equatable, Sendable, Identifiable {
+    var accountId: String
+    /// Short account label, such as "Work".
+    var label: String
+    var name: String
+    var address: String
+
+    var id: String { accountId }
+
+    init(accountId: String, label: String, name: String, address: String) {
+        self.accountId = accountId
+        self.label = label
+        self.name = name
+        self.address = address
+    }
+}
+
+struct ComposerSnippet: Equatable, Sendable, Identifiable {
+    var id: String
+    var name: String
+    var text: String
+    /// Nil makes the snippet available to every account.
+    var accountId: String?
+
+    init(id: String, name: String, text: String, accountId: String? = nil) {
+        self.id = id
+        self.name = name
+        self.text = text
+        self.accountId = accountId
+    }
+}
+
+/// Signatures always belong to one account, so a work message cannot offer a personal one.
+struct ComposerSignature: Equatable, Sendable, Identifiable {
+    var id: String
+    var accountId: String
+    var name: String
+    var text: String
+    var isDefault: Bool
+
+    init(id: String, accountId: String, name: String, text: String, isDefault: Bool = false) {
+        self.id = id
+        self.accountId = accountId
+        self.name = name
+        self.text = text
+        self.isDefault = isDefault
+    }
+}
+
+/// Whether the host has written the latest autosave to disk.
+enum ComposerSaveState: Equatable, Sendable {
+    case unknown
+    case saving
+    case saved
+    case failed(String)
+}
+
+/// Where the message is, as reported by the host. The composer never assumes a send succeeded.
+enum ComposerOutboxState: Equatable, Sendable {
+    /// Not in the outbox. The draft can be edited.
+    case editing
+    /// In the outbox and cancelable until the given time.
+    case queued(until: Date)
+    /// Held on this device for a later time, and cancelable.
+    case scheduled(for: Date)
+    /// Handed to the mail provider. Too late to cancel.
+    case sending
+    /// The provider did not confirm. The message may have been delivered.
+    case unconfirmed
+    /// Definitely not sent. The draft can be edited and queued again.
+    case failed(String)
+
+    var allowsEditing: Bool {
+        switch self {
+        case .editing, .failed: return true
+        case .queued, .scheduled, .sending, .unconfirmed: return false
+        }
+    }
+
+    func canCancel(at now: Date) -> Bool {
+        switch self {
+        case .queued(let until): return now < until
+        case .scheduled: return true
+        case .editing, .sending, .unconfirmed, .failed: return false
+        }
+    }
+}
+
+struct ComposerStatus: Equatable, Sendable {
+    var save: ComposerSaveState
+    var outbox: ComposerOutboxState
+
+    init(save: ComposerSaveState = .unknown, outbox: ComposerOutboxState = .editing) {
+        self.save = save
+        self.outbox = outbox
+    }
+}
+
+/// Callbacks to the host. All run on the main actor.
+struct ComposerActions {
+    /// Called synchronously with the full draft after every user edit, including the last
+    /// one before closing. The host orders and coalesces the writes.
+    var autosave: @MainActor (ComposeDraft) -> Void
+    /// Puts the draft in the outbox. Return once it is stored durably, and set
+    /// `ComposerStatus.outbox` before returning. Throw if it could not be queued.
+    var queueSend: @MainActor (ComposeDraft) async throws -> Void
+    /// Takes the message back out of the outbox. Throw if it was already handed over.
+    var cancelSend: @MainActor () async throws -> Void
+    /// Leaves the composer. The draft is kept.
+    var close: @MainActor () -> Void
+    /// Deletes the draft. The composer has already asked for confirmation.
+    var discard: @MainActor (ComposeDraft) -> Void
+    /// Shows a message that a suggestion refers to.
+    var openSource: @MainActor (SuggestionSource) -> Void
+
+    init(
+        autosave: @escaping @MainActor (ComposeDraft) -> Void,
+        queueSend: @escaping @MainActor (ComposeDraft) async throws -> Void,
+        cancelSend: @escaping @MainActor () async throws -> Void,
+        close: @escaping @MainActor () -> Void,
+        discard: @escaping @MainActor (ComposeDraft) -> Void,
+        openSource: @escaping @MainActor (SuggestionSource) -> Void = { _ in }
+    ) {
+        self.autosave = autosave
+        self.queueSend = queueSend
+        self.cancelSend = cancelSend
+        self.close = close
+        self.discard = discard
+        self.openSource = openSource
+    }
+}
+
+// MARK: - Suggestions
+
+enum ComposerAIAccess: Equatable, Sendable {
+    /// No suggestion controls are shown.
+    case off
+    /// The user turned suggestions on, but they cannot be used right now.
+    case unavailable(reason: String)
+    /// The user agreed to send draft text to `destination`, such as "Apple Intelligence on
+    /// this device". `sharedContext` names anything the host adds, such as "this thread".
+    case allowed(destination: String, sharedContext: String?)
+
+    var isAllowed: Bool {
+        if case .allowed = self { return true }
+        return false
+    }
+}
+
+enum SuggestionAction: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case write, shorten, expand, changeTone, translate
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .write: return "Write a draft"
+        case .shorten: return "Shorten"
+        case .expand: return "Expand"
+        case .changeTone: return "Change tone"
+        case .translate: return "Translate"
+        }
+    }
+
+    var instructionLabel: String {
+        switch self {
+        case .write: return "What should it say? (optional)"
+        case .shorten, .expand: return "Anything to keep or add? (optional)"
+        case .changeTone: return "Tone, such as warmer or more direct"
+        case .translate: return "Language"
+        }
+    }
+
+    var needsInstruction: Bool { self == .changeTone || self == .translate }
+    var needsText: Bool { self != .write }
+}
+
+/// Everything the composer hands over for a suggestion. Recipients, attachments, the
+/// signature and quoted history are left out on purpose.
+struct SuggestionRequest: Equatable, Sendable, Identifiable {
+    var id: UUID
+    var draftId: String
+    var accountId: String
+    var threadId: String?
+    var threadVersion: String?
+    var action: SuggestionAction
+    var instruction: String
+    var subject: String
+    /// The user's text when they asked. Later edits are compared against it.
+    var text: String
+
+    init(
+        id: UUID = UUID(),
+        draft: ComposeDraft,
+        threadVersion: String?,
+        action: SuggestionAction,
+        instruction: String
+    ) {
+        self.id = id
+        draftId = draft.id
+        accountId = draft.accountId
+        threadId = draft.threadId
+        self.threadVersion = threadVersion
+        self.action = action
+        self.instruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        subject = draft.subject
+        text = MessageBody(draft.body).message
+    }
+}
+
+/// A message that supports the suggestion. Refers to a stored message, never to a web address.
+struct SuggestionSource: Equatable, Hashable, Sendable, Identifiable {
+    var messageId: String
+    /// Such as "Dana Reyes, 3 June".
+    var label: String
+    var excerpt: String
+
+    var id: String { messageId + "\u{1F}" + excerpt }
+
+    init(messageId: String, label: String, excerpt: String) {
+        self.messageId = messageId
+        self.label = label
+        self.excerpt = excerpt
+    }
+}
+
+enum SuggestionEvent: Equatable, Sendable {
+    /// More text, added to the end of the suggestion.
+    case text(String)
+    case source(SuggestionSource)
+    /// Something the suggestion could not know, for the user to answer.
+    case question(String)
+}
+
+typealias SuggestionHandler =
+    @MainActor (SuggestionRequest) async throws -> AsyncThrowingStream<SuggestionEvent, Error>
+
+/// Suggestion settings from the host. Off unless the host says otherwise.
+struct ComposerAssistance {
+    var access: ComposerAIAccess
+    /// Changes whenever the thread gets a new message. Older suggestions can then no longer
+    /// be accepted.
+    var threadVersion: String?
+    /// Must check consent again before anything leaves the device. The stream's
+    /// `onTermination` runs when the user stops the suggestion.
+    var request: SuggestionHandler?
+
+    static var off: ComposerAssistance { ComposerAssistance() }
+
+    init(
+        access: ComposerAIAccess = .off,
+        threadVersion: String? = nil,
+        request: SuggestionHandler? = nil
+    ) {
+        self.access = access
+        self.threadVersion = threadVersion
+        self.request = request
+    }
+}

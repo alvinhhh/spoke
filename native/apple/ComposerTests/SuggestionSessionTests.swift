@@ -1,0 +1,199 @@
+import XCTest
+@testable import Spoke
+
+@MainActor
+final class SuggestionSessionTests: XCTestCase {
+    private typealias Stream = AsyncThrowingStream<SuggestionEvent, Error>
+
+    private var session: SuggestionSession!
+    private var stream: Stream!
+    private var feed: Stream.Continuation!
+
+    override func setUp() async throws {
+        session = SuggestionSession()
+        (stream, feed) = Stream.makeStream()
+    }
+
+    private func begin(_ draft: ComposeDraft, threadVersion: String? = "v1") {
+        let stream = stream!
+        session.start(
+            SuggestionRequest(draft: draft, threadVersion: threadVersion, action: .write, instruction: "")
+        ) { _ in stream }
+    }
+
+    private func wait(
+        until condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line
+    ) async {
+        let deadline = Date().addingTimeInterval(2)
+        while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertTrue(condition(), "Timed out", file: file, line: line)
+    }
+
+    private func reply(_ body: String) -> ComposeDraft {
+        ComposeDraft(id: "d1", accountId: "work", threadId: "t1", to: "dana@example.com", body: body)
+    }
+
+    func testEditingWhileSuggestionStreamsKeepsEveryEdit() async {
+        let tail = "\n\n-- \nSam\n\nOn 3 June, dana@example.com wrote:\n> USD 650?"
+        var draft = reply("Hi Dana," + tail)
+        begin(draft)
+
+        feed.yield(.text("Thanks for "))
+        await wait { self.session.text == "Thanks for " }
+        draft.body = "Hi Dana, I am away Friday." + tail
+        feed.yield(.text("the correction."))
+        feed.finish()
+        await wait { self.session.phase == .ready }
+
+        XCTAssertEqual(draft.body, "Hi Dana, I am away Friday." + tail)
+        XCTAssertEqual(session.fit(with: draft, threadVersion: "v1"), .draftEdited)
+
+        let before = draft.body
+        let accepted = session.accept(
+            .addBelowMessage, into: draft, reviewedMessage: "Hi Dana, I am away Friday.", threadVersion: "v1")
+        XCTAssertEqual(accepted, "Hi Dana, I am away Friday.\n\nThanks for the correction." + tail)
+
+        draft.body = accepted!
+        XCTAssertEqual(session.undoAcceptance(in: draft), before)
+    }
+
+    func testReplacingNeedsTheTextTheUserReviewed() async {
+        var draft = reply("First")
+        begin(draft)
+        feed.yield(.text("Suggested"))
+        feed.finish()
+        await wait { self.session.phase == .ready }
+
+        draft.body = "First, then more"
+        XCTAssertNil(session.accept(
+            .replaceMessage, into: draft, reviewedMessage: "First", threadVersion: "v1"))
+        XCTAssertEqual(session.text, "Suggested", "A refused suggestion stays available")
+        XCTAssertEqual(session.accept(
+            .replaceMessage, into: draft, reviewedMessage: "First, then more", threadVersion: "v1"), "Suggested")
+    }
+
+    func testCannotAcceptWhileStreaming() async {
+        let draft = reply("")
+        begin(draft)
+        feed.yield(.text("Half"))
+        await wait { self.session.text == "Half" }
+        XCTAssertNil(session.accept(
+            .replaceMessage, into: draft, reviewedMessage: "", threadVersion: "v1"))
+    }
+
+    func testNewerMessageAccountOrDraftMakesSuggestionUnusable() async {
+        let draft = reply("")
+        begin(draft)
+        feed.yield(.text("USD 800 works"))
+        feed.finish()
+        await wait { self.session.phase == .ready }
+
+        XCTAssertNil(session.accept(.replaceMessage, into: draft, reviewedMessage: "", threadVersion: "v2"))
+        var other = draft
+        other.accountId = "personal"
+        XCTAssertNil(session.accept(.replaceMessage, into: other, reviewedMessage: "", threadVersion: "v1"))
+        other = draft
+        other.id = "d2"
+        XCTAssertNil(session.accept(.replaceMessage, into: other, reviewedMessage: "", threadVersion: "v1"))
+        XCTAssertEqual(session.fit(with: draft, threadVersion: "v1"), .unchanged)
+    }
+
+    func testStoppingCancelsTheStreamAndIgnoresLateText() async {
+        let ended = expectation(description: "Host sees the cancellation")
+        feed.onTermination = { _ in ended.fulfill() }
+        begin(reply(""))
+        feed.yield(.text("Early"))
+        await wait { self.session.text == "Early" }
+        session.stop()
+        feed.yield(.text(" late"))
+        await fulfillment(of: [ended], timeout: 2)
+        XCTAssertEqual(session.text, "Early")
+        XCTAssertEqual(session.phase, .stopped)
+    }
+
+    func testNewRequestIgnoresTheOldHandler() async {
+        var release: CheckedContinuation<Void, Never>?
+        let draft = reply("")
+        session.start(SuggestionRequest(draft: draft, threadVersion: nil, action: .write, instruction: "")) { _ in
+            await withCheckedContinuation { release = $0 }
+            return Stream { $0.yield(.text("Old")); $0.finish() }
+        }
+        await wait { release != nil }
+        begin(draft)
+        release?.resume()
+        feed.yield(.text("New"))
+        feed.finish()
+        await wait { self.session.phase == .ready }
+        XCTAssertEqual(session.text, "New")
+    }
+
+    func testFailureIsShownAndCannotBeAccepted() async {
+        struct Refused: LocalizedError { var errorDescription: String? { "Consent was withdrawn." } }
+        let draft = reply("Mine")
+        session.start(SuggestionRequest(draft: draft, threadVersion: nil, action: .write, instruction: "")) { _ in
+            throw Refused()
+        }
+        await wait { self.session.phase == .failed("Consent was withdrawn.") }
+        XCTAssertFalse(session.isAcceptable)
+    }
+
+    func testEmptyAndOversizedSuggestionsFail() async {
+        begin(reply(""))
+        feed.finish()
+        await wait { self.session.phase == .failed("No suggestion came back.") }
+
+        (stream, feed) = Stream.makeStream()
+        begin(reply(""))
+        feed.yield(.text(String(repeating: "a", count: SuggestionSession.maximumBytes + 1)))
+        await wait { self.session.phase == .failed("The suggestion was too long to review.") }
+        XCTAssertFalse(session.isAcceptable)
+    }
+
+    func testHiddenDirectionCharactersAreRemoved() async {
+        begin(reply(""))
+        feed.yield(.text("pay\u{202E} 650\u{0}\nok"))
+        feed.finish()
+        await wait { self.session.phase == .ready }
+        XCTAssertEqual(session.text, "pay 650\nok")
+    }
+
+    func testUndoIsNotOfferedAfterMoreEditing() async {
+        var draft = reply("")
+        begin(draft)
+        feed.yield(.text("Suggested"))
+        feed.finish()
+        await wait { self.session.phase == .ready }
+        draft.body = session.accept(.replaceMessage, into: draft, reviewedMessage: "", threadVersion: "v1")!
+        XCTAssertTrue(session.canUndoAcceptance(in: draft))
+        draft.body += " and mine"
+        XCTAssertNil(session.undoAcceptance(in: draft))
+    }
+
+    func testRequestLeavesOutSignatureQuoteAndRecipients() {
+        let draft = reply("Can do.\n\n-- \nSam\n+1 555 0100\n\nOn 3 June, dana@example.com wrote:\n> private")
+        let request = SuggestionRequest(draft: draft, threadVersion: nil, action: .shorten, instruction: " ")
+        XCTAssertEqual(request.text, "Can do.")
+        let everything = String(describing: request)
+        for secret in ["555", "private", "dana@example.com"] { XCTAssertFalse(everything.contains(secret)) }
+    }
+
+    func testAssistanceIsOffByDefault() {
+        XCTAssertEqual(ComposerAssistance().access, .off)
+        XCTAssertNil(ComposerAssistance().request)
+    }
+}
+
+final class TextChangeTests: XCTestCase {
+    func testChangesRebuildBothTexts() {
+        let old = "We can pay USD 800 by Friday.\nThanks", new = "We could pay USD 650 by Friday.\n\nThanks, Sam"
+        let changes = TextChange.between(old, new)
+        XCTAssertEqual(changes.map { change -> String in
+            switch change { case .same(let text), .removed(let text): return text; case .added: return "" }
+        }.joined(), old)
+        XCTAssertEqual(changes.map { change -> String in
+            switch change { case .same(let text), .added(let text): return text; case .removed: return "" }
+        }.joined(), new)
+        XCTAssertTrue(changes.contains(.removed("800 ")))
+        XCTAssertTrue(changes.contains(.added("650 ")))
+    }
+}

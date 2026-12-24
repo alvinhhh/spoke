@@ -1,0 +1,51 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Markup;
+using Microsoft.UI.Xaml.XamlTypeInfo;
+
+namespace Spoke.Desktop;
+
+// WinUI asks the application about types outside its core, including its own control styles.
+// The XAML compiler normally writes this. The app has no XAML files, so it is written here.
+internal sealed partial class App : Application, IXamlMetadataProvider
+{
+    private Workspace? window;
+    // Created on first use, because WinUI can ask while the base constructor is still running.
+    private XamlControlsXamlMetaDataProvider? controls;
+    private XamlControlsXamlMetaDataProvider Controls => controls ??= new();
+
+    public IXamlType GetXamlType(Type type) => Controls.GetXamlType(type);
+    public IXamlType GetXamlType(string fullName) => Controls.GetXamlType(fullName);
+    public XmlnsDefinition[] GetXmlnsDefinitions() => Controls.GetXmlnsDefinitions();
+
+    [STAThread]
+    private static void Main()
+    {
+        using var mutex = new Mutex(true, @"Local\SpokeMail.Desktop", out bool first);
+        if (!first) return;
+        NativeLibrary.SetDllImportResolver(typeof(Mail).Assembly, (name, _, _) =>
+            name == "spoke" ? NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "spoke.dll")) : 0);
+        WinRT.ComWrappersSupport.InitializeComWrappers();
+        Start(context =>
+        {
+            SynchronizationContext.SetSynchronizationContext(
+                new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread()));
+            _ = new App();
+        });
+    }
+
+    protected override void OnLaunched(LaunchActivatedEventArgs args)
+    {
+        Theme.Apply(Resources);
+        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SpokeMail");
+        window = new Workspace(new Vault(root,
+            (data, purpose) => ProtectedData.Protect(data, purpose, DataProtectionScope.CurrentUser),
+            (data, purpose) => ProtectedData.Unprotect(data, purpose, DataProtectionScope.CurrentUser)));
+        if (AppWindowTitleBar.IsCustomizationSupported())
+            window.AppWindow.TitleBar.PreferredTheme = TitleBarTheme.UseDefaultAppMode;
+        window.Activate();
+    }
+}

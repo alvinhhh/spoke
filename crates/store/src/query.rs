@@ -1,0 +1,224 @@
+use super::*;
+use rusqlite::types::Value;
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum View {
+    #[default]
+    Inbox,
+    All,
+    Starred,
+    Sent,
+    Trash,
+    Snoozed,
+    Important,
+    NeedsReply,
+    Waiting,
+    Newsletters,
+    Reminders,
+    Archive,
+    Unread,
+    Spam,
+}
+#[derive(Debug, Default)]
+pub struct Filter {
+    text: Vec<String>,
+    after: Option<i64>,
+    before: Option<i64>,
+    files: bool,
+    unread: bool,
+    starred: bool,
+    folder: Option<String>,
+    label: Option<String>,
+}
+fn date(v: &str) -> Result<i64> {
+    let format = time::macros::format_description!("[year]-[month]-[day]");
+    Ok(time::Date::parse(v, &format)
+        .map_err(|_| Error::Invalid)?
+        .midnight()
+        .assume_utc()
+        .unix_timestamp())
+}
+fn tokens(input: &str) -> Vec<String> {
+    let mut quoted = false;
+    input
+        .split(|c: char| {
+            if c == '"' {
+                quoted = !quoted;
+            }
+            c.is_whitespace() && !quoted
+        })
+        .filter(|v| !v.is_empty())
+        .map(|s| s.replace('"', ""))
+        .collect()
+}
+impl Filter {
+    pub fn parse(input: &str) -> Result<Self> {
+        if input.len() > 2048 {
+            return Err(Error::Invalid);
+        }
+        let mut f = Self::default();
+        for part in tokens(input) {
+            let (prefix, word) = part.split_once(':').unwrap_or(("", &part));
+            let field = match prefix.to_ascii_lowercase().as_str() {
+                "from" | "sender" => "sender:",
+                "to" | "recipient" => "recipients:",
+                "subject" => "subject:",
+                "file" | "filename" => "filename:",
+                "after" | "since" => {
+                    f.after = Some(date(word)?);
+                    continue;
+                }
+                "before" => {
+                    f.before = Some(date(word)?);
+                    continue;
+                }
+                "date" => {
+                    let d = date(word)?;
+                    f.after = Some(d);
+                    f.before = Some(d + 86400);
+                    continue;
+                }
+                "has" if matches!(word, "attachment" | "attachments") => {
+                    f.files = true;
+                    continue;
+                }
+                "is" if word == "unread" => {
+                    f.unread = true;
+                    continue;
+                }
+                "is" if word == "starred" => {
+                    f.starred = true;
+                    continue;
+                }
+                "in" | "folder" => {
+                    f.folder = Some(word.to_owned());
+                    continue;
+                }
+                "label" => {
+                    f.label = Some(word.to_owned());
+                    continue;
+                }
+                _ => "",
+            };
+            let term = if field.is_empty() {
+                part.as_str()
+            } else {
+                word
+            };
+            if !term.chars().any(char::is_alphanumeric) {
+                return Err(Error::Invalid);
+            }
+            // Prefix on the final token gives incremental search without exposing FTS syntax.
+            f.text.push(format!("{field}\"{term}\"*"));
+        }
+        if f.text.len() > 48 {
+            return Err(Error::Invalid);
+        }
+        Ok(f)
+    }
+}
+impl Mailbox {
+    pub fn list(
+        &self,
+        view: View,
+        query: &str,
+        now: i64,
+        limit: usize,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<Row>> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        self.db
+            .progress_handler(1500, Some(move || cancel.load(Ordering::Acquire)))?;
+        let result = self.list_inner(view, query.trim(), now, limit);
+        self.db.progress_handler(0, None::<fn() -> bool>)?;
+        result
+    }
+    fn list_inner(&self, view: View, query: &str, now: i64, limit: usize) -> Result<Vec<Row>> {
+        let mut sql=String::from("SELECT t.tid,m.sender,m.subject,m.preview,t.sent_at,t.unread,t.starred,t.total,t.has_files,
+             coalesce(t.corrected,t.category),CASE WHEN t.corrected IS NULL THEN t.reason ELSE 'You chose this group' END,m.folder
+             FROM threads t JOIN messages m ON m.rowid=t.newest WHERE ");
+        let mut values: Vec<Value> = vec![];
+        let view = if query.is_empty() { view } else { View::All };
+        sql.push_str(match view {
+            View::Inbox=>{values.push(now.into());"t.inbox=1 AND t.snooze<=?"},
+            View::All=>"1",
+            View::Snoozed=>{values.push(now.into());"t.snooze>?"},
+            View::Starred=>"t.starred=1",
+            View::Unread=>"t.unread=1",
+            View::Sent=>"t.sent=1",
+            View::Trash=>"t.trash=1",
+            View::Spam=>"m.folder='spam'",
+            View::Archive=>"m.folder='archive'",
+            View::Reminders=>{values.push(now.into());"EXISTS(SELECT 1 FROM reminders r WHERE r.tid=t.tid AND r.state='active' AND r.due<=?)"},
+            View::Important=>"coalesce(t.corrected,t.category)='important'",
+            View::Newsletters=>"coalesce(t.corrected,t.category)='newsletters'",
+            View::NeedsReply=>"coalesce(t.corrected,t.category)='needsReply'",
+            View::Waiting=>"coalesce(t.corrected,t.category)='waiting'",
+        });
+        if !query.is_empty() {
+            let f = Filter::parse(query)?;
+            sql.push_str(" AND t.tid IN (SELECT tid FROM messages WHERE 1");
+            if !f.text.is_empty() {
+                sql.push_str(" AND rowid IN (SELECT rowid FROM search WHERE search MATCH ?)");
+                values.push(f.text.join(" AND ").into())
+            }
+            if let Some(d) = f.after {
+                sql.push_str(" AND sent_at>=?");
+                values.push(d.into())
+            }
+            if let Some(d) = f.before {
+                sql.push_str(" AND sent_at<?");
+                values.push(d.into())
+            }
+            if f.files {
+                sql.push_str(" AND has_files=1")
+            }
+            if f.unread {
+                sql.push_str(" AND unread=1")
+            }
+            if f.starred {
+                sql.push_str(" AND starred=1")
+            }
+            if let Some(v) = f.folder {
+                sql.push_str(" AND folder=?");
+                values.push(v.into())
+            }
+            if let Some(v) = f.label {
+                sql.push_str(
+                    " AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value=? COLLATE NOCASE)",
+                );
+                values.push(v.into())
+            }
+            sql.push(')');
+        }
+        sql.push_str(" ORDER BY t.sent_at DESC,t.tid ASC LIMIT ?");
+        values.push((limit as i64).into());
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+            Ok(Row {
+                account_id: self.account.id.clone(),
+                thread_id: r.get(0)?,
+                sender: r.get(1)?,
+                subject: r.get(2)?,
+                preview: r.get(3)?,
+                at: r.get(4)?,
+                unread: r.get(5)?,
+                starred: r.get(6)?,
+                count: r.get(7)?,
+                has_attachments: r.get(8)?,
+                category: r.get(9)?,
+                reason: r.get(10)?,
+                folder: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}

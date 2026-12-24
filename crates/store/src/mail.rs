@@ -1,0 +1,338 @@
+use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use spoke_model::{Attachment, Message, Page};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Row {
+    pub account_id: String,
+    pub thread_id: String,
+    pub sender: String,
+    pub subject: String,
+    pub preview: String,
+    pub at: i64,
+    pub unread: bool,
+    pub starred: bool,
+    pub count: u32,
+    pub has_attachments: bool,
+    pub category: String,
+    pub reason: String,
+    pub folder: String,
+}
+fn thread_id(db: &Connection, m: &Message) -> Result<String> {
+    if !m.thread_id.is_empty() {
+        return Ok(m.thread_id.clone());
+    }
+    // References stay inside this mailbox. Never merge on a subject alone.
+    for reference in std::iter::once(&m.in_reply_to).chain(m.references.iter().rev()) {
+        if reference.is_empty() {
+            continue;
+        }
+        let tid: Option<String> = db
+            .query_row(
+                "SELECT tid FROM messages WHERE internet_id=?1 LIMIT 1",
+                [reference],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(t) = tid {
+            return Ok(t);
+        }
+    }
+    Ok(m.references
+        .first()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(if m.internet_id.is_empty() {
+            &m.id
+        } else {
+            &m.internet_id
+        })
+        .clone())
+}
+fn classify(m: &Message) -> (&'static str, &'static str) {
+    if m.labels.iter().any(|v| {
+        matches!(
+            v.to_lowercase().as_str(),
+            "newsletter" | "category_promotions" | "newsletters"
+        )
+    }) || m.body.to_lowercase().contains("unsubscribe")
+    {
+        ("newsletters", "Newsletter label or unsubscribe link")
+    } else if m.folder == "sent" {
+        ("waiting", "You sent the latest message")
+    } else if m.starred || m.labels.iter().any(|x| x.eq_ignore_ascii_case("important")) {
+        ("important", "Flagged or marked important")
+    } else if m.body.contains('?') {
+        ("needsReply", "The latest message contains a question")
+    } else {
+        ("other", "No matching rule")
+    }
+}
+fn insert(
+    db: &Connection,
+    account: &Account,
+    m: &Message,
+    old: Option<&Message>,
+) -> Result<String> {
+    if m.account_id != account.id {
+        return Err(Error::WrongAccount);
+    }
+    if m.id.is_empty()
+        || m.id.len() > 4096
+        || m.thread_id.len() > 4096
+        || m.body.len() > 25 * 1024 * 1024
+        || m.attachments.len() > 256
+    {
+        return Err(Error::Invalid);
+    }
+    let mut mail = m.clone();
+    mail.thread_id = thread_id(db, m)?;
+    let placeholder = mail.labels.iter().any(|l| l == "spoke:body-unavailable");
+    // A metadata-only refresh is not evidence that an immutable received
+    // message lost its contents. Never restore bytes from a different part.
+    let prior = old.filter(|v| {
+        v.folder != "drafts"
+            && mail.folder != "drafts"
+            && (mail.internet_id.is_empty() || v.internet_id == mail.internet_id)
+    });
+    if let Some(prior) =
+        prior.filter(|v| !v.body.is_empty() && (placeholder || mail.body.is_empty()))
+    {
+        mail.body.clone_from(&prior.body);
+        if mail.attachments.is_empty() {
+            mail.attachments.clone_from(&prior.attachments);
+        }
+        if placeholder {
+            mail.from.clone_from(&prior.from);
+            mail.to.clone_from(&prior.to);
+            mail.cc.clone_from(&prior.cc);
+            mail.sender_name.clone_from(&prior.sender_name);
+            mail.reply_to.clone_from(&prior.reply_to);
+            mail.subject.clone_from(&prior.subject);
+            mail.internet_id.clone_from(&prior.internet_id);
+            mail.in_reply_to.clone_from(&prior.in_reply_to);
+            mail.references.clone_from(&prior.references);
+            mail.thread_id.clone_from(&prior.thread_id);
+            if mail.at <= 0 {
+                mail.at = prior.at;
+            }
+        }
+    }
+    operations::overlay(db, &mut mail)?;
+    let mut data = Vec::new();
+    for (index, item) in mail.attachments.iter_mut().enumerate() {
+        let bytes = if item.data.is_empty()
+            && prior
+                .and_then(|v| v.attachments.get(index))
+                .is_some_and(|a| a.name == item.name && a.mime == item.mime)
+        {
+            db.prepare_cached("SELECT data FROM files WHERE uid=?1 AND position=?2")?
+                .query_row(params![mail.id, index as i64], |r| r.get::<_, Vec<u8>>(0))?
+        } else {
+            STANDARD
+                .decode(std::mem::take(&mut item.data))
+                .map_err(|_| Error::Invalid)?
+        };
+        data.push(bytes);
+    }
+    let preview = mail
+        .body
+        .chars()
+        .take(260)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sender = if mail.sender_name.trim().is_empty() {
+        &mail.from
+    } else {
+        &mail.sender_name
+    };
+    let rid:i64=db.prepare_cached("INSERT INTO messages(uid,tid,sent_at,internet_id,sender,subject,preview,folder,unread,starred,has_files,labels,payload)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+        ON CONFLICT(uid) DO UPDATE SET tid=excluded.tid,sent_at=excluded.sent_at,internet_id=excluded.internet_id,
+        sender=excluded.sender,subject=excluded.subject,preview=excluded.preview,folder=excluded.folder,unread=excluded.unread,
+        starred=excluded.starred,has_files=excluded.has_files,labels=excluded.labels,payload=excluded.payload RETURNING rowid")?
+        .query_row(params![mail.id,mail.thread_id,mail.at,mail.internet_id,sender,mail.subject,preview,mail.folder,mail.unread,mail.starred,!data.is_empty(),json(&mail.labels)?,json(&mail)?],|r|r.get(0))?;
+    db.prepare_cached("DELETE FROM files WHERE uid=?1")?
+        .execute([&mail.id])?;
+    for (idx, bytes) in data.into_iter().enumerate() {
+        db.prepare_cached("INSERT INTO files VALUES(?1,?2,?3)")?
+            .execute(params![mail.id, idx as i64, bytes])?;
+    }
+    db.prepare_cached("INSERT OR REPLACE INTO search(rowid,sender,recipients,subject,body,filename) VALUES(?1,?2,?3,?4,?5,?6)")?
+        .execute(params![rid,format!("{} {}",mail.from,sender),format!("{} {}",mail.to.join(" "),mail.cc.join(" ")),mail.subject,mail.body,mail.attachments.iter().map(|a|a.name.as_str()).collect::<Vec<_>>().join(" ")])?;
+    if placeholder {
+        db.prepare_cached("INSERT OR IGNORE INTO missing_content(uid) VALUES(?1)")?
+            .execute([&mail.id])?;
+    } else if old.is_some() {
+        db.prepare_cached("DELETE FROM missing_content WHERE uid=?1")?
+            .execute([&mail.id])?;
+    }
+    if old.is_none()
+        && mail.folder == "inbox"
+        && !mail.from.eq_ignore_ascii_case(&account.email)
+        && !account
+            .aliases
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(&mail.from))
+        && db
+            .prepare_cached(
+                "UPDATE threads SET snooze=0 WHERE tid=?1 AND snooze<>0 AND sent_at<=?2",
+            )?
+            .execute(params![mail.thread_id, mail.at])?
+            > 0
+    {
+        db.prepare_cached("UPDATE changes SET undone=undone|1 WHERE uid IS NULL AND tid=?1")?
+            .execute([&mail.thread_id])?;
+    }
+    outbox::observe(db, account, &mail)?;
+    Ok(mail.thread_id)
+}
+pub(crate) fn rebuild(db: &Connection, tid: &str) -> Result<()> {
+    let latest:Option<(i64,String)>=db.prepare_cached("SELECT rowid,payload FROM messages WHERE tid=?1 ORDER BY sent_at DESC,uid DESC LIMIT 1")?
+        .query_row([tid],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let Some((rid, raw)) = latest else {
+        db.execute("DELETE FROM threads WHERE tid=?1", [tid])?;
+        return Ok(());
+    };
+    let m: Message = parse(&raw)?;
+    let (category, reason) = classify(&m);
+    db.prepare_cached("INSERT INTO threads(tid,newest,sent_at,total,unread,starred,has_files,inbox,sent,trash,category,reason)
+        SELECT ?1,?2,?3,count(*),max(unread),max(starred),max(has_files),max(folder='inbox'),max(folder='sent'),max(folder='trash'),?4,?5 FROM messages WHERE tid=?1
+        ON CONFLICT(tid) DO UPDATE SET newest=?2,sent_at=?3,total=excluded.total,unread=excluded.unread,starred=excluded.starred,
+        has_files=excluded.has_files,inbox=excluded.inbox,sent=excluded.sent,trash=excluded.trash,category=?4,reason=?5")?
+        .execute(params![tid,rid,m.at,category,reason])?;
+    Ok(())
+}
+impl Mailbox {
+    /// Commits a complete page and its continuation together. A crash before
+    /// commit replays only upserts, never a partially advanced checkpoint.
+    pub fn apply(&mut self, page: &Page, checkpoint: Option<(&str, &str)>) -> Result<Vec<String>> {
+        let tx = self.db.transaction()?;
+        let mut touched = BTreeSet::new();
+        for id in &page.removed {
+            let existing: Option<(i64, String)> = tx
+                .query_row("SELECT rowid,tid FROM messages WHERE uid=?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            if let Some((rid, tid)) = existing {
+                operations::removed(&tx, id)?;
+                tx.execute("DELETE FROM search WHERE rowid=?1", [rid])?;
+                tx.execute("DELETE FROM messages WHERE rowid=?1", [rid])?;
+                touched.insert(tid);
+            }
+        }
+        for m in &page.messages {
+            if m.account_id != self.account.id {
+                return Err(Error::WrongAccount);
+            }
+            let old = tx
+                .prepare_cached("SELECT payload FROM messages WHERE uid=?1")?
+                .query_row([&m.id], |r| r.get::<_, String>(0))
+                .optional()?
+                .map(|text| parse::<Message>(&text))
+                .transpose()?;
+            if let Some(prior) = &old {
+                // Gmail history IDs are monotonically increasing numbers.
+                // Graph changeKey is opaque. Graph sync is serialized per account.
+                if self.account.provider == spoke_model::Provider::Gmail
+                    && let (Ok(earlier), Ok(later)) =
+                        (m.revision.parse::<u64>(), prior.revision.parse::<u64>())
+                    && earlier < later
+                {
+                    continue;
+                }
+                touched.insert(prior.thread_id.clone());
+            }
+            touched.insert(insert(&tx, &self.account, m, old.as_ref())?);
+        }
+        for tid in &touched {
+            rebuild(&tx, tid)?;
+        }
+        if let Some((k, state)) = checkpoint {
+            if !matches!(k, "cursor" | "sync" | "remoteSearch" | "seeded") {
+                return Err(Error::Invalid);
+            }
+            let state = if serde_json::from_str::<serde_json::Value>(state).is_ok() {
+                state.to_owned()
+            } else if k == "cursor" {
+                json(&state)?
+            } else {
+                return Err(Error::Invalid);
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO settings VALUES(?1,?2)",
+                params![k, state],
+            )?;
+        }
+        tx.commit()?;
+        Ok(touched.into_iter().collect())
+    }
+    pub fn thread(&self, tid: &str) -> Result<Vec<Message>> {
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT payload FROM messages WHERE tid=?1 ORDER BY sent_at,uid")?;
+        let mut cursor = stmt.query([tid])?;
+        let mut result = vec![];
+        while let Some(row) = cursor.next()? {
+            result.push(parse(&row.get::<_, String>(0)?)?);
+        }
+        if result.is_empty() {
+            return Err(Error::Unavailable);
+        }
+        Ok(result)
+    }
+    pub fn attachment(&self, id: &str, index: usize) -> Result<Attachment> {
+        let (body,data):(String,Vec<u8>)=self.db.query_row("SELECT payload,data FROM messages JOIN files USING(uid) WHERE uid=?1 AND position=?2",params![id,index as i64],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::Unavailable)?;
+        let mut m: Message = parse(&body)?;
+        let a = m.attachments.get_mut(index).ok_or(Error::Storage)?;
+        a.data = STANDARD.encode(data);
+        Ok(a.clone())
+    }
+    pub fn correct(&self, tid: &str, category: Option<&str>) -> Result<()> {
+        if let Some(cat) = category
+            && !matches!(
+                cat,
+                "other" | "newsletters" | "waiting" | "important" | "needsReply"
+            )
+        {
+            return Err(Error::Invalid);
+        }
+        if self.db.execute(
+            "UPDATE threads SET corrected=?1 WHERE tid=?2",
+            params![category, tid],
+        )? == 0
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+    pub fn count(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))?)
+    }
+}
+impl Mailbox {
+    pub fn contains(&self, tid: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE tid=?1)",
+            [tid],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn message(&self, id: &str) -> Result<Message> {
+        let raw = self
+            .db
+            .query_row("SELECT payload FROM messages WHERE uid=?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .ok_or(Error::Unavailable)?;
+        parse(&raw)
+    }
+}

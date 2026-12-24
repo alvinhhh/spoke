@@ -1,0 +1,26 @@
+[package]
+name = "spoke-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+spoke-model.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+time.workspace = true
+base64.workspace = true
+sha2.workspace = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rusqlite = { version = "0.40", features = ["bundled-sqlcipher","hooks"] }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl","hooks"] }
+
+[dev-dependencies]
+tempfile.workspace = true

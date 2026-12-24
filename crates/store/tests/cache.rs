@@ -1,0 +1,226 @@
+//! Security, recovery and partial provider messages, all synthetic.
+use spoke_model::{Account, Message, Mutation, Page};
+use spoke_store::{Error, Store, View};
+use std::{fs, sync::Arc};
+
+const KEY: [u8; 32] = [67; 32];
+
+fn fixture() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), &KEY).unwrap();
+    for mut a in
+        serde_json::from_str::<Vec<Account>>(include_str!("../../../fixtures/accounts.json"))
+            .unwrap()
+    {
+        a.sample = false;
+        store.register(a).unwrap();
+    }
+    (dir, store)
+}
+fn message(id: &str) -> Message {
+    let mut mail =
+        serde_json::from_str::<Vec<Message>>(include_str!("../../../fixtures/messages.json"))
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == id)
+            .unwrap();
+    mail.internet_id = format!("{id}@test.invalid");
+    mail
+}
+fn page(m: Message) -> Page {
+    Page {
+        messages: vec![m],
+        ..Page::default()
+    }
+}
+
+#[test]
+fn one_owner_and_a_wrong_key_cannot_initialize_or_recover_a_live_store() {
+    let (dir, mut store) = fixture();
+    let work = store.mailbox_mut("work").unwrap();
+    work.apply(&page(message("q2")), None).unwrap();
+    work.mutate(&["quote".into()], &Mutation::Archive, "test")
+        .unwrap();
+    assert!(work.take_pending().unwrap().is_some());
+    assert!(matches!(
+        Store::open(dir.path(), &KEY),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(store.remove("work", false), Err(Error::Unsent));
+    drop(store);
+    assert!(matches!(
+        Store::open(dir.path(), &[1; 32]),
+        Err(Error::Storage)
+    ));
+    let mut store = Store::open(dir.path(), &KEY).unwrap();
+    assert!(
+        store
+            .mailbox_mut("work")
+            .unwrap()
+            .take_pending()
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn catalog_index_attachment_wal_and_profile_are_encrypted_and_removal_is_scoped() {
+    let (dir, mut store) = fixture();
+    let secret = "spokecachecanary19F7";
+    let alias = "alias@northwind.example";
+    let mut mail = message("q2");
+    mail.subject = "privatefixture29852".into();
+    mail.to = vec![alias.into()];
+    mail.body = secret.repeat(128);
+    store
+        .set_signature("work", "sensitive-signature-13579")
+        .unwrap();
+    let work = store.mailbox_mut("work").unwrap();
+    work.apply(&page(mail), None).unwrap();
+    assert_eq!(
+        work.list(View::All, secret, 0, 1, Arc::default())
+            .unwrap()
+            .len(),
+        1
+    );
+    let generation = work.generation.clone();
+    for entry in fs::read_dir(dir.path()).unwrap() {
+        let bytes = fs::read(entry.unwrap().path()).unwrap();
+        for marker in [
+            secret,
+            alias,
+            "alex@northwind.example",
+            "privatefixture29852",
+            "400 copies",
+            "USD 650",
+            "sensitive-signature-13579",
+            "SQLite format 3",
+        ] {
+            assert!(!bytes.windows(marker.len()).any(|v| v == marker.as_bytes()));
+        }
+    }
+    store.remove("work", true).unwrap();
+    assert!(!fs::read_dir(dir.path()).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&generation)
+    }));
+    drop(store);
+    let reopened = Store::open(dir.path(), &KEY).unwrap();
+    assert!(reopened.mailbox("work").is_err());
+    assert_eq!(
+        reopened.mailbox("personal").unwrap().account.email,
+        "alex@harbor.example"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_database_or_lock_never_touches_an_unrelated_file() {
+    use std::os::unix::fs::symlink;
+    for name in [
+        "mail.lock",
+        "accounts.db",
+        "accounts.db-wal",
+        "accounts.db-shm",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::NamedTempFile::new().unwrap();
+        fs::write(other.path(), b"unrelated").unwrap();
+        symlink(other.path(), dir.path().join(name)).unwrap();
+        assert!(matches!(Store::open(dir.path(), &KEY), Err(Error::Storage)));
+        assert_eq!(fs::read(other.path()).unwrap(), b"unrelated");
+    }
+}
+
+#[test]
+fn lower_gmail_history_id_cannot_revert_folder_or_content() {
+    let (_dir, mut store) = fixture();
+    let personal = store.mailbox_mut("personal").unwrap();
+    let mut current = message("p2");
+    current.revision = "101".into();
+    current.folder = "archive".into();
+    personal.apply(&page(current.clone()), None).unwrap();
+    let mut older = message("p2");
+    older.revision = "99".into();
+    older.subject = "stale".into();
+    assert!(personal.apply(&page(older), None).unwrap().is_empty());
+    assert_eq!(personal.message("p2").unwrap(), current);
+}
+
+#[test]
+fn only_a_new_incoming_message_wakes_snoozed_mail() {
+    let (_dir, mut store) = fixture();
+    let work = store.mailbox_mut("work").unwrap();
+    let mut first = message("q1");
+    first.at = 40;
+    work.apply(&page(first.clone()), None).unwrap();
+    work.snooze(&["quote".into()], 1000, "later").unwrap();
+    let mut history = first.clone();
+    history.id = "prior".into();
+    history.at = 23;
+    for m in [history, first] {
+        work.apply(&page(m), None).unwrap();
+        assert!(
+            work.list(View::Inbox, "", 100, 10, Arc::default())
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let mut next = message("q2");
+    next.at = 80;
+    work.apply(&page(next), None).unwrap();
+    assert_eq!(
+        work.list(View::Inbox, "", 100, 10, Arc::default())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(work.check_undo("later").unwrap().is_empty());
+}
+
+#[test]
+fn partial_fetch_is_visible_and_preserves_full_body_and_attachment() {
+    let (_dir, mut store) = fixture();
+    let work = store.mailbox_mut("work").unwrap();
+    work.set("incomplete", &false).unwrap();
+    let original = message("q2");
+    work.apply(&page(original.clone()), None).unwrap();
+    let mut metadata = original.clone();
+    metadata.attachments[0].data.clear();
+    work.apply(&page(metadata.clone()), None).unwrap();
+    assert_eq!(work.attachment("q2", 0).unwrap(), original.attachments[0]);
+    metadata.attachments.clear();
+    metadata.body.clear();
+    metadata.labels.push("spoke:body-unavailable".into());
+    work.apply(&page(metadata), None).unwrap();
+    assert_eq!(
+        work.list(View::All, "correction", 0, 1, Arc::default())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(work.attachment("q2", 0).unwrap(), original.attachments[0]);
+    assert!(work.status().unwrap().0);
+    work.apply(&page(original), None).unwrap();
+    assert!(!work.status().unwrap().0);
+}
+
+#[test]
+fn checkpoint_cannot_overwrite_settings_or_partially_commit_a_batch() {
+    let (_dir, mut store) = fixture();
+    let work = store.mailbox_mut("work").unwrap();
+    work.apply(&Page::default(), Some(("cursor", "opaque-token")))
+        .unwrap();
+    assert_eq!(
+        work.get::<String>("cursor").unwrap().as_deref(),
+        Some("opaque-token")
+    );
+    assert_eq!(
+        work.apply(&page(message("q1")), Some(("offline", "true"))),
+        Err(Error::Invalid)
+    );
+    assert!(!work.contains("quote").unwrap());
+    assert!(!work.status().unwrap().1);
+}

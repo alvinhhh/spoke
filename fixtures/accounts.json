@@ -1,0 +1,4 @@
+[
+ {"id":"work","email":"alex@northwind.example","name":"Alex Chen","provider":"graph","aliases":["studio@northwind.example"],"signature":"Best,\nAlex Chen\nNorthwind Studio","sample":true},
+ {"id":"personal","email":"alex@harbor.example","name":"Alex","provider":"gmail","aliases":[],"signature":"Cheers,\nAlex","sample":true}
+]

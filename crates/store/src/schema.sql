@@ -1,0 +1,68 @@
+CREATE TABLE IF NOT EXISTS messages (
+    rowid INTEGER PRIMARY KEY, uid TEXT NOT NULL UNIQUE, tid TEXT NOT NULL,
+    sent_at INTEGER NOT NULL, internet_id TEXT NOT NULL,
+    sender TEXT NOT NULL, subject TEXT NOT NULL, preview TEXT NOT NULL,
+    folder TEXT NOT NULL, unread INTEGER NOT NULL, starred INTEGER NOT NULL,
+    has_files INTEGER NOT NULL, labels TEXT NOT NULL, payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS conversation ON messages(tid,sent_at DESC,uid DESC);
+CREATE INDEX IF NOT EXISTS internet ON messages(internet_id);
+CREATE INDEX IF NOT EXISTS mail_folder ON messages(folder,uid);
+CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
+    sender, recipients, subject, body, filename, tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TABLE IF NOT EXISTS files (
+    uid TEXT NOT NULL REFERENCES messages(uid) ON DELETE CASCADE,
+    position INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(uid,position)
+);
+CREATE TABLE IF NOT EXISTS threads (
+    tid TEXT PRIMARY KEY, newest INTEGER NOT NULL, sent_at INTEGER NOT NULL,
+    total INTEGER NOT NULL, unread INTEGER NOT NULL, starred INTEGER NOT NULL,
+    has_files INTEGER NOT NULL, inbox INTEGER NOT NULL, sent INTEGER NOT NULL,
+    trash INTEGER NOT NULL, category TEXT NOT NULL, reason TEXT NOT NULL,
+    snooze INTEGER NOT NULL DEFAULT 0, corrected TEXT
+);
+CREATE INDEX IF NOT EXISTS chronological ON threads(sent_at DESC,tid);
+CREATE INDEX IF NOT EXISTS inbox_time ON threads(inbox,sent_at DESC,tid);
+CREATE TABLE IF NOT EXISTS drafts (
+    id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL, updated INTEGER NOT NULL,
+    remote TEXT, synced INTEGER DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT PRIMARY KEY, tid TEXT, subject TEXT NOT NULL, due INTEGER NOT NULL,
+    state TEXT NOT NULL, internet_id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,
+    created INTEGER NOT NULL, owner TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS due_outbox ON outbox(state,due);
+CREATE TABLE IF NOT EXISTS reminders (
+    draft TEXT PRIMARY KEY, tid TEXT NOT NULL, parent TEXT NOT NULL, sent_at INTEGER NOT NULL,
+    due INTEGER NOT NULL, participants TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS replies ON reminders(tid,state);
+CREATE TABLE IF NOT EXISTS changes (
+    seq INTEGER PRIMARY KEY, receipt TEXT NOT NULL, tid TEXT NOT NULL, uid TEXT,
+    operation TEXT, inverse TEXT NOT NULL, status TEXT NOT NULL, undone INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS pending_change ON changes(status,seq);
+CREATE INDEX IF NOT EXISTS receipt ON changes(receipt,undone);
+CREATE INDEX IF NOT EXISTS overlay ON changes(uid,status);
+CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+PRAGMA user_version=1;
+CREATE TABLE IF NOT EXISTS origins (
+    id TEXT PRIMARY KEY, tid TEXT, sender TEXT NOT NULL, parent TEXT, created INTEGER NOT NULL
+);
+-- Only append. This file runs at every open, and older builds insert into the tables above by position.
+CREATE TABLE IF NOT EXISTS attempts (
+    internet_id TEXT PRIMARY KEY, draft TEXT NOT NULL, revision INTEGER NOT NULL,
+    tid TEXT, participants TEXT NOT NULL, remind_at INTEGER,
+    claim TEXT, started INTEGER, retry_at INTEGER NOT NULL DEFAULT 0,
+    sent_at INTEGER, confirmed INTEGER NOT NULL DEFAULT 0, replied INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS draft_attempts ON attempts(draft,revision);
+CREATE TABLE IF NOT EXISTS draft_copies (
+    draft TEXT PRIMARY KEY, internet_id TEXT NOT NULL,
+    claim TEXT, busy INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL DEFAULT 0,
+    doubt INTEGER NOT NULL DEFAULT 0, written TEXT NOT NULL DEFAULT '[]',
+    tries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, rejected INTEGER
+);
+CREATE TABLE IF NOT EXISTS retired (draft TEXT PRIMARY KEY);

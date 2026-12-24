@@ -1,0 +1,395 @@
+//! One SQLCipher catalog under the OS-protected root key, one independently
+//! keyed SQLCipher database per account. No plaintext sidecar search index.
+mod mail;
+mod operations;
+mod outbox;
+mod overview;
+mod query;
+
+pub use mail::Row;
+pub use operations::Pending;
+pub use outbox::{
+    Delivery, DraftOutcome, DraftSync, DraftTrouble, EarlierSend, Outbox, Reminder, SendOutcome,
+    UncertainSend,
+};
+pub use overview::DraftRow;
+pub use query::{Filter, View};
+use rand::TryRngCore;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Serialize, de::DeserializeOwned};
+use spoke_model::Account;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+use zeroize::Zeroizing;
+
+#[derive(thiserror::Error, Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Error {
+    #[error("storage")]
+    Storage,
+    #[error("invalid")]
+    Invalid,
+    #[error("unavailable")]
+    Unavailable,
+    #[error("conflict")]
+    Conflict,
+    #[error("wrongAccount")]
+    WrongAccount,
+    #[error("unsent")]
+    Unsent,
+    #[error("uncertain")]
+    Uncertain,
+    #[error("cancelled")]
+    Cancelled,
+}
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+            Self::Cancelled
+        } else {
+            Self::Storage
+        }
+    }
+}
+impl From<serde_json::Error> for Error {
+    fn from(_: serde_json::Error) -> Self {
+        Self::Invalid
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+pub fn random_id() -> String {
+    let mut bytes = [0; 16];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS randomness unavailable");
+    hex(&bytes)
+}
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        write!(&mut s, "{b:02x}").unwrap();
+    }
+    s
+}
+fn json(v: &impl Serialize) -> Result<String> {
+    Ok(serde_json::to_string(v)?)
+}
+fn parse<T: DeserializeOwned>(s: &str) -> Result<T> {
+    Ok(serde_json::from_str(s)?)
+}
+fn open_db(path: &Path, key: &[u8]) -> Result<Connection> {
+    if key.len() != 32 {
+        return Err(Error::Invalid);
+    }
+    // SQLite may otherwise follow a substituted database path. Sidecars also
+    // live in the application-private directory and must not be symlinks.
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut component = path.as_os_str().to_owned();
+        component.push(suffix);
+        if let Ok(meta) = std::fs::symlink_metadata(component)
+            && !meta.file_type().is_file()
+        {
+            return Err(Error::Storage);
+        }
+    }
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let raw = Zeroizing::new(format!(
+        "PRAGMA key=\"x'{}'\";",
+        Zeroizing::new(hex(key)).as_str()
+    ));
+    db.execute_batch(&raw)?;
+    let _: String = db.query_row("PRAGMA cipher_version", [], |row| row.get(0))?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > 1 {
+        return Err(Error::Unavailable);
+    }
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;
+        PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-8192; PRAGMA trusted_schema=OFF;")?;
+    Ok(db)
+}
+
+fn apply_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("schema.sql"))?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS missing_content (
+         uid TEXT PRIMARY KEY REFERENCES messages(uid) ON DELETE CASCADE
+    );",
+    )?;
+    Ok(())
+}
+
+struct Owner(std::fs::File);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // Release explicitly. A concurrent child process can briefly
+        // hold a duplicate descriptor between fork and exec.
+        let _ = self.0.unlock();
+    }
+}
+
+pub struct Store {
+    dir: PathBuf,
+    catalog: Connection,
+    boxes: BTreeMap<String, Mailbox>,
+    // Drop this last. A concurrent opener must never run recovery against an active send.
+    _owner: Owner,
+}
+pub struct Mailbox {
+    pub account: Account,
+    pub generation: String,
+    db: Connection,
+}
+
+impl Store {
+    pub fn open(dir: &Path, root: &[u8; 32]) -> Result<Self> {
+        std::fs::create_dir_all(dir).map_err(|_| Error::Storage)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if dir
+                .symlink_metadata()
+                .map_err(|_| Error::Storage)?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(Error::Storage);
+            }
+            if dir
+                .metadata()
+                .map_err(|_| Error::Storage)?
+                .permissions()
+                .mode()
+                & 0o077
+                != 0
+            {
+                // Only an application-owned subdirectory should have its mode changed.
+                if !dir.join("accounts.db").exists()
+                    && dir.read_dir().map_err(|_| Error::Storage)?.next().is_none()
+                {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|_| Error::Storage)?;
+                }
+            }
+        }
+        // macOS exposes sandbox and temp directories through /var and /tmp
+        // aliases. Resolve that parent before SQLite enforces NOFOLLOW.
+        #[cfg(unix)]
+        let canonical = dir.canonicalize().map_err(|_| Error::Storage)?;
+        #[cfg(unix)]
+        let dir = canonical.as_path();
+        let lockfile = dir.join("mail.lock");
+        if let Ok(meta) = lockfile.symlink_metadata()
+            && !meta.file_type().is_file()
+        {
+            return Err(Error::Storage);
+        }
+        let owner = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lockfile)
+            .map_err(|_| Error::Storage)?;
+        owner.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => Error::Conflict,
+            std::fs::TryLockError::Error(_) => Error::Storage,
+        })?;
+        let catalog = open_db(&dir.join("accounts.db"), root)?;
+        catalog.execute_batch("CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, generation TEXT NOT NULL UNIQUE, profile TEXT NOT NULL, secret BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS cleanup (generation TEXT PRIMARY KEY); PRAGMA user_version=1;")?;
+        let mut store = Self {
+            dir: dir.to_owned(),
+            catalog,
+            boxes: BTreeMap::new(),
+            _owner: Owner(owner),
+        };
+        store.cleanup()?;
+        {
+            let mut stmt = store
+                .catalog
+                .prepare("SELECT id,generation,profile,secret FROM accounts ORDER BY id")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: String = r.get(0)?;
+                let generation: String = r.get(1)?;
+                let account: Account = parse(&r.get::<_, String>(2)?)?;
+                let key = Zeroizing::new(r.get::<_, Vec<u8>>(3)?);
+                if id != account.id {
+                    return Err(Error::Storage);
+                }
+                let path = store.path(&generation)?;
+                if !path.is_file() {
+                    return Err(Error::Storage);
+                }
+                let db = open_db(&path, &key)?;
+                apply_schema(&db)?;
+                outbox::migrate_and_recover(&db, account.sample)?;
+                db.execute_batch("UPDATE changes SET status='pending' WHERE status='applying';")?;
+                store.boxes.insert(
+                    id,
+                    Mailbox {
+                        account,
+                        generation,
+                        db,
+                    },
+                );
+            }
+        }
+        Ok(store)
+    }
+    fn path(&self, gen_id: &str) -> Result<PathBuf> {
+        if gen_id.len() != 32 || !gen_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Storage);
+        }
+        Ok(self.dir.join(format!("{gen_id}.db")))
+    }
+    pub fn register(&mut self, account: Account) -> Result<()> {
+        if account.id.is_empty() || account.email.is_empty() {
+            return Err(Error::Invalid);
+        }
+        if let Some(old) = self.boxes.get(&account.id) {
+            if old.account.provider != account.provider
+                || !old.account.email.eq_ignore_ascii_case(&account.email)
+                || old.account.sample != account.sample
+            {
+                return Err(Error::WrongAccount);
+            }
+            return Ok(());
+        }
+        let generation = random_id();
+        let mut key = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng
+            .try_fill_bytes(key.as_mut())
+            .map_err(|_| Error::Storage)?;
+        self.catalog
+            .execute("INSERT INTO cleanup VALUES(?1)", [&generation])?;
+        let db = open_db(&self.path(&generation)?, key.as_slice())?;
+        apply_schema(&db)?;
+        outbox::migrate_and_recover(&db, account.sample)?;
+        let tx = self.catalog.transaction()?;
+        tx.execute(
+            "INSERT INTO accounts VALUES(?1,?2,?3,?4)",
+            params![account.id, generation, json(&account)?, key.as_slice()],
+        )?;
+        tx.execute("DELETE FROM cleanup WHERE generation=?1", [&generation])?;
+        tx.commit()?;
+        self.boxes.insert(
+            account.id.clone(),
+            Mailbox {
+                account,
+                generation,
+                db,
+            },
+        );
+        Ok(())
+    }
+    pub fn set_signature(&mut self, id: &str, text: &str) -> Result<Account> {
+        if text.len() > 32_768 || text.contains('\0') {
+            return Err(Error::Invalid);
+        }
+        let mut account = self.mailbox(id)?.account.clone();
+        account.signature = text.replace("\r\n", "\n").replace('\r', "\n");
+        let changed = self.catalog.execute(
+            "UPDATE accounts SET profile=?1 WHERE id=?2",
+            params![json(&account)?, id],
+        )?;
+        if changed != 1 {
+            return Err(Error::Conflict);
+        }
+        self.mailbox_mut(id)?.account = account.clone();
+        Ok(account)
+    }
+    pub fn remove(&mut self, id: &str, discard_unsent: bool) -> Result<()> {
+        let m = self.mailbox(id)?;
+        if !discard_unsent && m.has_unsent()? {
+            return Err(Error::Unsent);
+        }
+        let tx = self.catalog.transaction()?;
+        tx.execute(
+            "INSERT INTO cleanup SELECT generation FROM accounts WHERE id=?1",
+            [id],
+        )?;
+        tx.execute("DELETE FROM accounts WHERE id=?1", [id])?;
+        tx.commit()?;
+        self.boxes.remove(id);
+        self.catalog
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        self.cleanup()
+    }
+    fn cleanup(&self) -> Result<()> {
+        let entries = self
+            .catalog
+            .prepare("SELECT generation FROM cleanup")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for generation in entries {
+            self.path(&generation)?;
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let path = self.dir.join(format!("{generation}.db{suffix}"));
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(Error::Storage),
+                }
+            }
+            self.catalog
+                .execute("DELETE FROM cleanup WHERE generation=?1", [generation])?;
+        }
+        Ok(())
+    }
+    pub fn mailbox(&self, id: &str) -> Result<&Mailbox> {
+        self.boxes.get(id).ok_or(Error::WrongAccount)
+    }
+    pub fn mailbox_mut(&mut self, id: &str) -> Result<&mut Mailbox> {
+        self.boxes.get_mut(id).ok_or(Error::WrongAccount)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Mailbox> {
+        self.boxes.values()
+    }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Mailbox> {
+        self.boxes.values_mut()
+    }
+    pub fn accounts(&self) -> Vec<Account> {
+        self.iter().map(|m| m.account.clone()).collect()
+    }
+}
+impl Mailbox {
+    pub fn set<T: Serialize>(&self, k: &str, v: &T) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO settings(k,v) VALUES(?1,?2)",
+            params![k, json(v)?],
+        )?;
+        Ok(())
+    }
+    pub fn get<T: DeserializeOwned>(&self, k: &str) -> Result<Option<T>> {
+        self.db
+            .query_row("SELECT v FROM settings WHERE k=?1", [k], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .map(|v| parse(&v))
+            .transpose()
+    }
+    pub fn clear(&self, k: &str) -> Result<()> {
+        self.db.execute("DELETE FROM settings WHERE k=?1", [k])?;
+        Ok(())
+    }
+    pub fn status(&self) -> Result<(bool, bool)> {
+        Ok((
+            self.get("incomplete")?.unwrap_or(!self.account.sample)
+                || self
+                    .db
+                    .query_row("SELECT EXISTS(SELECT 1 FROM missing_content)", [], |r| {
+                        r.get::<_, bool>(0)
+                    })?,
+            self.get("offline")?.unwrap_or(false),
+        ))
+    }
+}

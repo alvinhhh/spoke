@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+spoke-handoff = { path = "crates/handoff" }
+spoke-plan = { path = "crates/plan" }
+spoke-model = { path = "crates/model" }
+spoke-store = { path = "crates/store" }
+spoke-sync = { path = "crates/sync" }
+spoke-ai = { path = "crates/ai" }
+spoke-core = { path = "crates/core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.9"
+url = "2"
+time = { version = "0.3", features = ["formatting","parsing","macros"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 8
+strip = "debuginfo"

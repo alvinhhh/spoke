@@ -1,0 +1,447 @@
+//! Durability and mailbox isolation with synthetic provider pages and a logical clock.
+use spoke_model::{Account, Attachment, Draft, Message, Mutation, Page};
+use spoke_store::{Error, Mailbox, Store, View};
+use std::{path::Path, process, sync::Arc};
+
+const KEY: [u8; 32] = [42; 32];
+
+fn setup(path: &Path) -> Store {
+    let mut store = Store::open(path, &KEY).unwrap();
+    let accounts: Vec<Account> =
+        serde_json::from_str(include_str!("../../../fixtures/accounts.json")).unwrap();
+    for mut account in accounts {
+        // Exercise pending provider work locally. Sample accounts skip that queue.
+        account.sample = false;
+        store.register(account).unwrap();
+    }
+    store
+}
+
+fn fixture(id: &str) -> Message {
+    serde_json::from_str::<Vec<Message>>(include_str!("../../../fixtures/messages.json"))
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == id)
+        .unwrap()
+}
+
+fn page(messages: Vec<Message>) -> Page {
+    Page {
+        messages,
+        ..Page::default()
+    }
+}
+
+fn draft() -> Draft {
+    Draft {
+        id: "edit".into(),
+        account_id: "work".into(),
+        thread_id: Some("quote".into()),
+        to: "maya@paper.example".into(),
+        subject: "Re: Revised quote".into(),
+        body: "Can you hold the price — USD 650?".into(),
+        attachments: vec![Attachment {
+            name: "note.txt".into(),
+            mime: "text/plain".into(),
+            data: "YWJj".into(),
+        }],
+        revision: 2,
+        send_at: Some(120),
+        remind_at: Some(200),
+        ..Draft::default()
+    }
+}
+
+fn save(work: &Mailbox, d: &Draft) {
+    work.origin(d, "studio@northwind.example", Some("q2@paper.example"), 100)
+        .unwrap();
+    work.save(d, 101).unwrap();
+}
+
+// Re-enter only this test in a subprocess. Exit while the connections are still
+// live so no Rust destructors can close SQLite or checkpoint the WAL.
+fn after_exit(write: impl FnOnce(&mut Mailbox)) -> (tempfile::TempDir, Store) {
+    const CHILD: &str = "SPOKE_RECOVERY_CHILD_DIR";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let mut store = setup(Path::new(&dir));
+        write(store.mailbox_mut("work").unwrap());
+        process::exit(73);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let status = process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env(CHILD, dir.path())
+        .status()
+        .unwrap();
+    assert_eq!(
+        status.code(),
+        Some(73),
+        "child did not reach the crash point"
+    );
+    let store = Store::open(dir.path(), &KEY).unwrap();
+    (dir, store)
+}
+
+#[test]
+fn offline_edit_survives_exit_and_rejects_stale_save_and_send() {
+    let (_dir, mut store) = after_exit(|work| {
+        work.set("offline", &true).unwrap();
+        let mut earlier = draft();
+        earlier.body = "Older edit".into();
+        earlier.revision = 1;
+        save(work, &earlier);
+        work.save(&draft(), 102).unwrap();
+    });
+    assert_eq!(store.remove("work", false), Err(Error::Unsent));
+    let work = store.mailbox_mut("work").unwrap();
+    assert_eq!(work.status().unwrap(), (true, true));
+    assert_eq!(work.drafts().unwrap(), [draft()]);
+    for revision in [1, 2] {
+        let stale = Draft {
+            revision,
+            body: "Late autosave".into(),
+            ..draft()
+        };
+        assert_eq!(work.save(&stale, 103), Err(Error::Conflict));
+        assert_eq!(work.queue(&stale, 104), Err(Error::Conflict));
+    }
+    assert!(work.outbox().unwrap().is_empty());
+    assert_eq!(work.drafts().unwrap(), [draft()]);
+}
+
+fn claim(work: &mut Mailbox) -> String {
+    let d = draft();
+    save(work, &d);
+    let item = work.queue(&d, 102).unwrap();
+    assert_eq!(item.due, 120);
+    assert!(work.claim(119).unwrap().is_none());
+    let delivery = work.claim(120).unwrap().unwrap();
+    assert_eq!(delivery.sender, "studio@northwind.example");
+    assert_eq!(delivery.parent.as_deref(), Some("q2@paper.example"));
+    assert_eq!(delivery.draft, d);
+    delivery.internet_id
+}
+
+fn check_uncertain(store: &mut Store) -> String {
+    assert_eq!(store.remove("work", false), Err(Error::Unsent));
+    let work = store.mailbox_mut("work").unwrap();
+    let (id, mid) = work.uncertain().unwrap().unwrap();
+    assert_eq!(id, draft().id);
+    assert!(!mid.is_empty());
+    assert_eq!(work.draft(&id).unwrap(), Some(draft()));
+    assert_eq!(work.cancel(&id), Err(Error::Uncertain));
+    assert_eq!(work.discard(&id), Err(Error::Conflict));
+    assert_eq!(work.queue(&draft(), 130), Err(Error::Conflict));
+    assert!(work.claim(301).unwrap().is_none());
+    let items = work.outbox().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].state, "uncertain");
+    assert_eq!(items[0].draft_id, id);
+    mid
+}
+
+#[test]
+fn exit_during_pickup_never_requeues_an_ambiguous_send() {
+    let (dir, mut store) = after_exit(|work| {
+        claim(work);
+    });
+    let mid = check_uncertain(&mut store);
+    drop(store);
+    assert_eq!(
+        check_uncertain(&mut Store::open(dir.path(), &KEY).unwrap()),
+        mid
+    );
+}
+
+fn sent(mid: &str) -> Message {
+    Message {
+        account_id: "work".into(),
+        id: "remote-sent".into(),
+        thread_id: "quote".into(),
+        internet_id: mid.into(),
+        from: "studio@northwind.example".into(),
+        folder: "sent".into(),
+        at: 120,
+        ..Message::default()
+    }
+}
+
+#[test]
+fn timeout_survives_exit_until_matching_sent_copy_arrives() {
+    let (_dir, mut store) = after_exit(|work| {
+        claim(work);
+        work.finish("edit", "uncertain", 121).unwrap();
+    });
+    let mid = check_uncertain(&mut store);
+    let work = store.mailbox_mut("work").unwrap();
+    work.apply(&page(vec![sent("unrelated@example.org")]), None)
+        .unwrap();
+    assert!(work.uncertain().unwrap().is_some());
+    for _ in 0..2 {
+        work.apply(&page(vec![sent(&mid)]), None).unwrap();
+        assert!(work.uncertain().unwrap().is_none());
+        assert!(work.outbox().unwrap().is_empty());
+        assert!(work.draft("edit").unwrap().is_none());
+        assert!(work.claim(400).unwrap().is_none());
+        assert_eq!(work.reminders().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn pending_and_in_flight_changes_survive_exit_and_undo_once() {
+    let (dir, mut store) = after_exit(|work| {
+        work.apply(&page(vec![fixture("q1"), fixture("q2")]), None)
+            .unwrap();
+        assert_eq!(
+            work.mutate(&["quote".into()], &Mutation::Archive, "move")
+                .unwrap(),
+            2
+        );
+        assert!(work.take_pending().unwrap().is_some());
+    });
+    let work = store.mailbox_mut("work").unwrap();
+    assert_eq!(work.pending_counts().unwrap(), (2, 0));
+    // Replaying a stale provider page cannot undo the user's local archive.
+    work.apply(&page(vec![fixture("q1"), fixture("q2")]), None)
+        .unwrap();
+    assert!(
+        work.thread("quote")
+            .unwrap()
+            .iter()
+            .all(|m| m.folder == "archive")
+    );
+    let first = work.take_pending().unwrap().unwrap();
+    assert_eq!(first.action, Mutation::Archive);
+    work.complete_pending(first.seq, true, false).unwrap();
+    assert_eq!(work.undo("move").unwrap(), ["quote"]);
+    assert!(work.undo("move").unwrap().is_empty());
+    assert_eq!(work.pending_counts().unwrap(), (1, 0));
+    drop(store);
+    let mut store = Store::open(dir.path(), &KEY).unwrap();
+    let work = store.mailbox_mut("work").unwrap();
+    assert!(
+        work.thread("quote")
+            .unwrap()
+            .iter()
+            .all(|m| m.folder == "inbox")
+    );
+    let inverse = work.take_pending().unwrap().unwrap();
+    assert_eq!(inverse.uid, first.uid);
+    assert_eq!(
+        inverse.action,
+        Mutation::Move {
+            folder: "inbox".into()
+        }
+    );
+    work.complete_pending(inverse.seq, true, false).unwrap();
+    assert!(work.take_pending().unwrap().is_none());
+    assert_eq!(work.pending_counts().unwrap(), (0, 0));
+}
+
+#[test]
+fn misrouted_page_rolls_back_messages_search_and_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(dir.path());
+    let personal = store.mailbox_mut("personal").unwrap();
+    personal
+        .apply(&page(vec![fixture("p2")]), Some(("cursor", "1")))
+        .unwrap();
+    let mut mixed = page(vec![fixture("p1"), fixture("q2")]);
+    mixed.removed.push("p2".into());
+    assert_eq!(
+        personal.apply(&mixed, Some(("cursor", "2"))),
+        Err(Error::WrongAccount)
+    );
+    assert_eq!(personal.get::<i64>("cursor").unwrap(), Some(1));
+    assert_eq!(personal.count().unwrap(), 1);
+    assert_eq!(personal.thread("renewal").unwrap(), [fixture("p2")]);
+    assert!(
+        personal
+            .list(View::All, "ceramics", 100, 5, Arc::default())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        personal
+            .list(View::All, "renewal", 100, 5, Arc::default())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn draft_origin_binds_account_thread_and_sender_through_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(dir.path());
+    let d = draft();
+    let work = store.mailbox_mut("work").unwrap();
+    assert_eq!(
+        work.origin(&d, "alex@harbor.example", None, 100),
+        Err(Error::WrongAccount)
+    );
+    save(work, &d);
+    let mut forged = d.clone();
+    forged.thread_id = Some("launch".into());
+    assert_eq!(work.queue(&forged, 102), Err(Error::WrongAccount));
+    work.queue(&d, 102).unwrap();
+    let personal = store.mailbox_mut("personal").unwrap();
+    assert_eq!(personal.save(&d, 103), Err(Error::WrongAccount));
+    forged = d.clone();
+    forged.account_id = "personal".into();
+    assert_eq!(personal.queue(&forged, 103), Err(Error::WrongAccount));
+    assert!(personal.cancel(&d.id).is_err());
+    assert!(!personal.has_unsent().unwrap());
+    let work = store.mailbox_mut("work").unwrap();
+    assert_eq!(work.cancel(&d.id).unwrap(), d);
+    drop(store);
+    let mut store = Store::open(dir.path(), &KEY).unwrap();
+    let work = store.mailbox_mut("work").unwrap();
+    assert!(work.claim(500).unwrap().is_none());
+    assert_eq!(work.drafts().unwrap(), [d]);
+}
+
+#[test]
+fn cancelled_search_does_not_hide_reclassified_or_archived_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(dir.path());
+    let personal = store.mailbox_mut("personal").unwrap();
+    personal.set("offline", &true).unwrap();
+    personal.apply(&page(vec![fixture("p2")]), None).unwrap();
+    assert_eq!(personal.status().unwrap(), (true, true));
+    let query = "filing renewal";
+    assert_eq!(
+        personal.list(View::Important, query, 100, 10, Arc::new(true.into())),
+        Err(Error::Cancelled)
+    );
+    let rows = personal
+        .list(View::Important, query, 100, 10, Arc::default())
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].category, "newsletters");
+    personal.correct("renewal", Some("other")).unwrap();
+    personal
+        .mutate(&["renewal".into()], &Mutation::Archive, "archive")
+        .unwrap();
+    assert!(
+        personal
+            .list(View::Inbox, "", 100, 10, Arc::default())
+            .unwrap()
+            .is_empty()
+    );
+    let rows = personal
+        .list(View::Inbox, query, 100, 10, Arc::default())
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].category, "other");
+    assert_eq!(rows[0].thread_id, "renewal");
+    assert_eq!(rows[0].account_id, "personal");
+}
+
+fn reply(mid: &str) -> Message {
+    Message {
+        id: "reply".into(),
+        in_reply_to: mid.into(),
+        at: 150,
+        ..fixture("q1")
+    }
+}
+
+#[test]
+fn late_sync_clears_due_reminder_only_for_the_intended_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(dir.path());
+    let work = store.mailbox_mut("work").unwrap();
+    let mid = claim(work);
+    work.finish("edit", "submitted", 120).unwrap();
+    let mut unrelated = reply("different@example.org");
+    unrelated.id = "other".into();
+    let mut stranger = reply(&mid);
+    stranger.id = "stranger".into();
+    stranger.from = "other@example.org".into();
+    work.apply(&page(vec![sent(&mid), unrelated, stranger]), None)
+        .unwrap();
+    assert!(
+        work.list(View::Reminders, "", 199, 10, Arc::default())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        work.list(View::Reminders, "", 200, 10, Arc::default())
+            .unwrap()
+            .len(),
+        1
+    );
+    work.apply(&page(vec![reply(&mid)]), None).unwrap();
+    drop(store);
+    let store = Store::open(dir.path(), &KEY).unwrap();
+    let work = store.mailbox("work").unwrap();
+    assert_eq!(work.reminders().unwrap()[0].state, "answered");
+    assert!(
+        work.list(View::Reminders, "", 300, 10, Arc::default())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn reply_synced_before_timeout_reconciliation_prevents_a_false_reminder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(dir.path());
+    let work = store.mailbox_mut("work").unwrap();
+    let mid = claim(work);
+    work.finish("edit", "uncertain", 121).unwrap();
+    work.apply(&page(vec![reply(&mid)]), None).unwrap();
+    work.apply(&page(vec![sent(&mid)]), None).unwrap();
+    assert!(work.uncertain().unwrap().is_none());
+    assert!(
+        work.list(View::Reminders, "", 300, 10, Arc::default())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn sender_lookup_rejects_a_different_draft_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = setup(dir.path());
+    let work = store.mailbox("work").unwrap();
+    let mut d = draft();
+    save(work, &d);
+    d.account_id = "personal".into();
+    assert_eq!(work.sender(&d), Err(Error::WrongAccount));
+}
+
+#[test]
+fn late_draft_sync_cannot_mark_another_accounts_edit_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(dir.path());
+    let work = store.mailbox_mut("work").unwrap();
+    save(work, &draft());
+    let job = work.claim_draft(110).unwrap().unwrap();
+
+    // Opaque IDs may coincide in different accounts.
+    let personal = store.mailbox_mut("personal").unwrap();
+    let mut d = draft();
+    d.account_id = "personal".into();
+    d.thread_id = Some("weekend".into());
+    d.body = "See you on Saturday.".into();
+    personal
+        .origin(&d, "alex@harbor.example", None, 100)
+        .unwrap();
+    personal.save(&d, 101).unwrap();
+    let own_job = personal.claim_draft(110).unwrap().unwrap();
+    let misrouted = personal.finish_draft(&job, Some("work-remote"), false);
+    personal
+        .finish_draft(&own_job, Some("personal-remote"), false)
+        .unwrap();
+    d.revision += 1;
+    personal.save(&d, 120).unwrap();
+    let next = personal.claim_draft(130).unwrap().unwrap();
+    assert_eq!(next.remote.as_deref(), Some("personal-remote"));
+    assert_eq!(misrouted, Err(Error::WrongAccount));
+}

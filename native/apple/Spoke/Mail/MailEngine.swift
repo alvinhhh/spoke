@@ -66,7 +66,23 @@ final class MailEngine: @unchecked Sendable {
     /// diagnostics. Only delivery of the typed response needs the main actor.
     func read<T: Decodable & Sendable>(
         _ request: MailRequest,
-        after deadline: ContinuousClock.Instant? = nil,
+        completion: @escaping @MainActor @Sendable (Result<T, Error>) -> Void
+    ) -> Task<Void, Never> {
+        read(after: nil, operation: { try await self.call(request) }, completion: completion)
+    }
+
+    func read(
+        _ window: MailWindow, after deadline: ContinuousClock.Instant?,
+        completion: @escaping @MainActor @Sendable (Result<MailPage, Error>) -> Void
+    ) -> Task<Void, Never> {
+        read(after: deadline, operation: {
+            try await window.load { try await self.call($0) }
+        }, completion: completion)
+    }
+
+    private func read<T: Sendable>(
+        after deadline: ContinuousClock.Instant?,
+        operation: @escaping @Sendable () async throws -> T,
         completion: @escaping @MainActor @Sendable (Result<T, Error>) -> Void
     ) -> Task<Void, Never> {
         Task(priority: .userInitiated) {
@@ -74,7 +90,7 @@ final class MailEngine: @unchecked Sendable {
             do {
                 if let deadline, deadline > .now { try await Task.sleep(until: deadline, clock: .continuous) }
                 try Task.checkCancellation()
-                response = .success(try await call(request))
+                response = .success(try await operation())
             } catch { response = .failure(error) }
             await completion(response)
         }

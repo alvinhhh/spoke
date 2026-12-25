@@ -320,12 +320,8 @@ final class InboxBenchmark {
             while model.rows.count < 200 {
                 let count = model.rows.count
                 guard model.more else { throw Issue.missingRow }
-                model.reload(nextPage: true)
+                model.loadMore(min(60, 200 - count))
                 try await settled(model) { !model.fetching && model.rows.count > count }
-            }
-            if model.rows.count > 200 {
-                model.reload()
-                try await settled(model) { !model.fetching }
             }
             guard model.rows.count == 200, model.accountId == nil else { throw Issue.wrongPage }
         } else {
@@ -348,6 +344,28 @@ final class InboxBenchmark {
         try await measure(model, "undo" + suffix, target: .restored(victim.id)) { model.undoLast(receipt) }
         guard model.rows.map(\.id) == original, !model.undo.contains(receipt) else { throw Issue.noChange }
         model.benchmarkVictim = nil
+    }
+
+    /// Run after the timed actions. A background refresh or a change to
+    /// one row must not collapse a longer inbox to the first Rust page.
+    private func checkDeepSelection(_ model: Workspace) async throws {
+        current = "deepSelection"
+        try await settled(model) { !model.fetching && !model.rows.isEmpty }
+        while model.rows.count < 240 {
+            let count = model.rows.count
+            guard model.more else { throw Issue.missingRow }
+            model.loadMore()
+            try await settled(model) { !model.fetching && model.rows.count > count }
+        }
+        let expected = model.rows.prefix(240).map(\.id)
+        let key = expected[205]
+        model.open(key)
+        try await settled(model) { model.messages.first?.threadId == key.threadId }
+        model.reload()
+        try await settled(model) { !model.fetching }
+        guard model.selection == key, model.rows.prefix(240).map(\.id) == expected,
+              model.messages.first?.accountId == key.accountId,
+              model.messages.first?.threadId == key.threadId else { throw Issue.wrongPage }
     }
 
     private func exercise(_ model: Workspace) async throws {
@@ -514,6 +532,7 @@ final class InboxBenchmark {
             }
             try validatePage(model, query: "")
             try await exercise(model)
+            if !smoke { try await checkDeepSelection(model) }
             stopping = true
             await worker?.value
             try await settled(model) { !model.fetching && BenchmarkTiming.idle }

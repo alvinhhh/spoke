@@ -188,7 +188,7 @@ struct ConversationTable: View {
                                                 .id(row.id)
                                                 .onAppear {
                                                     if row.id == model.rows.last?.id && model.more && !model.fetching {
-                                                        model.reload(nextPage: true)
+                                                        model.loadMore()
                                                     }
                                                 }
                                         }

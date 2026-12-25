@@ -91,7 +91,7 @@ struct InboxActivity: View {
 struct LoadOlderMail: View {
     @Environment(Workspace.self) private var model
     var body: some View {
-        Button("Load more") { model.reload(nextPage: true) }.disabled(model.fetching)
+        Button("Load more") { model.loadMore() }.disabled(model.fetching)
     }
 }
 
@@ -214,7 +214,7 @@ struct MailList: View {
                             .listRowSeparator(.hidden)
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                             .onAppear {
-                                if row.id == model.rows.last?.id && model.more && !model.fetching { model.reload(nextPage: true) }
+                                if row.id == model.rows.last?.id && model.more && !model.fetching { model.loadMore() }
                             }
                     }
                 }

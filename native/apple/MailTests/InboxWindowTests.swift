@@ -617,6 +617,36 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testDeepInboxRefreshUsesBoundedPagesAndCombinesCoverageBeforeReplacingRows() async throws {
+        let rows = (0..<500).map { i in
+            MailRow(accountId: "work", threadId: "thread-\(i)", sender: "Maya", subject: "Estimate", preview: "",
+                    at: Int64(500 - i), unread: true, starred: false, count: 1, hasAttachments: false,
+                    category: "", reason: "", folder: "inbox")
+        }
+        let window = MailWindow(accountId: "work", view: .inbox, query: "estimate", visible: 421, adding: nil)
+        let refreshed = try await window.load { request in
+            XCTAssertEqual(request.accountId, "work")
+            XCTAssertEqual(request.query, "estimate")
+            XCTAssertEqual(request.view, .inbox)
+            let offset = try XCTUnwrap(request.offset)
+            let limit = try XCTUnwrap(request.limit)
+            XCTAssertTrue([0, 200, 400].contains(offset))
+            XCTAssertEqual(limit, min(421 - offset, 200))
+            return MailPage(rows: Array(rows[offset..<(offset + limit)]), more: true,
+                            incomplete: offset == 200, offline: offset == 400, version: UInt64(1 + offset))
+        }
+        XCTAssertEqual(refreshed.rows, Array(rows.prefix(421)))
+        XCTAssertTrue(refreshed.more && refreshed.incomplete && refreshed.offline)
+        XCTAssertEqual(refreshed.version, 1)
+        let next = MailWindow(accountId: nil, view: .inbox, query: "", visible: 421, adding: 60)
+        let added = try await next.load { request in
+            XCTAssertEqual(request.offset, 421)
+            XCTAssertEqual(request.limit, 60)
+            return MailPage(rows: Array(rows[421..<481]), more: true, incomplete: false, offline: false, version: 2)
+        }
+        XCTAssertEqual(added.rows.last?.id, rows[480].id)
+    }
+
     func testAListRefreshCannotConsumeTheChangeForAnOpenConversation() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

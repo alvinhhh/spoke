@@ -453,16 +453,20 @@ final class Workspace {
         reload(searchChange: true, focus: anchor)
     }
 
-    func reload(searchChange: Bool = false, nextPage: Bool = false, preferred: Int? = nil, focus: MailKey? = nil) {
+    func loadMore(_ count: Int = 60) {
+        guard more, !fetching, count > 0 else { return }
+        reload(adding: count)
+    }
+
+    func reload(searchChange: Bool = false, adding: Int? = nil, preferred: Int? = nil, focus: MailKey? = nil) {
         loadTask?.cancel()
         sequence += 1
         needsReload = false
         guard let engine, !accounts.isEmpty else { rows = []; fetching = false; return }
         let expected = sequence
         let focusVersion = selectionVersion
-        let offset = nextPage ? rows.count : 0
-        let limit = nextPage ? 60 : min(200, max(60, rows.count))
-        let request = MailRequest(op: "list", accountId: accountId, view: folder, query: query, limit: limit, offset: offset)
+        let request = MailWindow(accountId: accountId, view: folder, query: query,
+                                 visible: rows.count, adding: adding)
         let deadline: ContinuousClock.Instant? = searchChange && !query.isEmpty ? .now.advanced(by: .milliseconds(15)) : nil
         fetching = true
         loadTask = engine.read(request, after: deadline) { [weak self] (response: Result<MailPage, Error>) in
@@ -476,7 +480,7 @@ final class Workspace {
             do {
                 guard !Task.isCancelled && expected == sequence else { return }
                 let page = try response.get()
-                if nextPage {
+                if adding != nil {
                     let seen = Set(rows.map(\.id))
                     rows.append(contentsOf: page.rows.filter { !seen.contains($0.id) })
                 } else if rows != page.rows {
@@ -550,7 +554,7 @@ final class Workspace {
         let index = rows.firstIndex { $0.id == selection } ?? (delta > 0 ? -1 : 0)
         let target = min(rows.count - 1, max(0, index + delta))
         open(rows[target].id)
-        if more && target > rows.count - 5 && !fetching { reload(nextPage: true) }
+        if more && target > rows.count - 5 && !fetching { loadMore() }
     }
 
     func perform(_ action: MailAction, label: String, on keys: [MailKey]? = nil) {

@@ -33,6 +33,16 @@ public sealed class SearchSession
         await load();
     }
 
+    // Older mail starts at the end of the refreshed list. A write, including
+    // Undo, can change that offset and its final reload can replace a page.
+    public Task<bool> Older(ChangeQueue changes, Func<bool> active, Func<Task<bool>> append) =>
+        Pages.RefreshWhenIdle(active, async () =>
+        {
+            if (!changes.Busy) return await append();
+            await changes.WhenIdle;
+            return false;
+        });
+
     public bool Select(Mail store, Account[] accounts, string? accountId, string query, bool reset = false)
     {
         if (!reset && Matches(store, accounts, accountId, query)) return false;

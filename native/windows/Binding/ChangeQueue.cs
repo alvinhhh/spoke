@@ -90,10 +90,11 @@ public abstract class QueuedWrite
     private readonly int failures;
 
     private protected QueuedWrite(ChangeQueue queue, Mail store, bool reread) =>
-        (this.queue, Store, Reread, failures) = (queue, store, reread, queue.Failures);
+        (this.queue, Store, Reread, failures, Joined) = (queue, store, reread, queue.Failures, queue.Busy);
 
     // The store that was open at the key press. Another one can be open when the turn comes.
     public Mail Store { get; }
+    internal bool Joined { get; }
     internal bool Reread { get; }
     internal ThreadKey[]? Restore { get; private protected set; }
     private protected Task Turn => turn.Task;
@@ -167,16 +168,16 @@ public sealed class ConversationChange : QueuedWrite, IUndoStep
 
 public sealed class ConversationUndo : QueuedWrite
 {
-    private readonly ConversationChange change;
-    internal ConversationUndo(ChangeQueue queue, ConversationChange change) : base(queue, change.Store, reread: true) => this.change = change;
+    internal ConversationChange Change { get; }
+    internal ConversationUndo(ChangeQueue queue, ConversationChange change) : base(queue, change.Store, reread: true) => Change = change;
 
     // False if the change came to nothing. Its own notice has said so.
     public async Task<bool> Write()
     {
         await Turn;
-        if (change.Receipt is not string receipt) return false;
+        if (Change.Receipt is not string receipt) return false;
         await Store.Undo(receipt);
-        Restore = change.Keys;
+        Restore = Change.Keys;
         return true;
     }
 }

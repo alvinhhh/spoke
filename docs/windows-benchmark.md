@@ -2,6 +2,32 @@
 
 How to measure Spoke for Windows on 50,000 synthetic messages, and what the numbers mean. The mailbox, the names and the sync are those of the [core benchmark](benchmark.md).
 
+## Input to screen with background writes
+
+The [25 December Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/51817887406/job/160197745722) used `0224f3b`, build `780bf2dd` and fixture `2548eff2`. The virtual machine reported an AMD EPYC 9V45, four logical processors, 16 GB RAM and Hyper-V Video. The 960 × 670 window used 100% scaling at 64 Hz with animations off. This run records how long the screen copy itself takes and ties the displayed message to the exact read that supplied it.
+
+These are p95 milliseconds from input to the end of the first matching screen copy. The attempts column is per launch. The larger list starts with 200 rows loaded instead of 50.
+
+| Operation | Attempts | Idle | With sync |
+|---|---:|---:|---:|
+| One message | 24 | 111.2 | 122.6 |
+| Four messages | 24 | 106.8 | 138.4 |
+| Twelve messages | 24 | 112.3 | 121.4 |
+| Forty messages | 24 | 121.7 | 123.6 |
+| 120 messages | 24 | 119.4 | 132.7 |
+| Archive | 120 | 111.5 | 121.0 |
+| Archive, larger list | 120 | 117.9 | 130.4 |
+| Undo | 120 | 123.9 | 180.8 |
+| Undo, larger list | 120 | 146.2 | 207.8 |
+| Submitted search, slowest of six queries | 20 per query | 155.6 | 154.0 |
+| Typed search | 120 | 215.2 | 223.8 |
+
+The first inbox appeared in 1,590.3 ms idle and 692.0 ms with sync, with peak working sets of 239 and 267 MiB. Both launches followed a copy of the fixture. Neither measured startup after a reboot. No network was involved.
+
+Search met 250 ms in both launches. Every thread, archive and undo group exceeded 100 ms. Across 1,920 attempts, copying the matching image took 32.3 ms at the median and 60.4 ms at p95. For a four-message thread during sync the engine took 0.4 ms, the bridge and decoding each took 0.1 ms, applying the result took 26.3 ms and the screen phase took 121.3 ms at p95. Each percentile is independent. Subtracting the copy time would not establish when a user saw the result.
+
+Undo on the larger list spent 97.2 ms waiting for the store lock during sync at p95. The 2,909 page commits took 8.8 ms at the median and 153.7 ms at p95. This run predates the cached row restoration described below. The wait for the write matters even when the row returns immediately. Repeat on a physical PC with normal animations before drawing conclusions about desktop latency.
+
 ## First compact run
 
 [Windows Server 2025, 25 December](https://github.com/alvinhhh/spoke/actions/runs/51791565642/job/160113896699) ran the native client from `0bb7540`, fixture `596e0df4`. The machine reported an Intel Xeon Platinum 8573C with four logical processors, 16 GiB RAM, Hyper-V Video and a 64 Hz virtual display. The window measured 960 × 670 at 100% scale. The profile requests 960 × 640 for its content. Animations were off. This was one launch per scenario. It cannot qualify a release.
@@ -90,6 +116,10 @@ The list has 200 rows for `.paged` and 50 otherwise. Every attempt has these tim
 
 The targets apply to `visible`. For archive and undo, `stored` must meet the same limit.
 
+**Restoring a row.** In a single-pane inbox, pressing Z after one completed archive can put the row back from memory. This requires the same mailbox, query and neighbors, in order. The preview keeps any edits to the surviving rows. A pending write, changed list, open message or multiple selection uses the ordinary refresh. The write still goes through the queue. A failed write retracts the preview and reports the failure.
+
+Schema 4 records the instant the row was restored and a separate confirmation time. The benchmark checks selection and order through each redraw and refresh, then compares the final inbox with the actual page from a read issued after the write. It records `confirmed` only after the screen and the mailbox settle. That includes the deliberate wait for a stable image. The report counts how often each Undo path ran. Only a verified restoration may precede its database result. Older receipts keep the original check that the list arrived before the redraw.
+
 A sync may refresh the reader again while the screen settles. For a thread, the instrument records the latest message object at the first qualifying frame, then finds the engine call that supplied that object. An identical copy returned later cannot stand in for it. The report rejects a missing match or data decoded after the frame. An [earlier run](https://github.com/alvinhhh/spoke/actions/runs/51813787005/job/160184622487) failed this timing check because the instrument used the last read during the trial. No measurements from that run count.
 
 The report also shows `lockWait` and `active` for the complete engine calls that served each action. These diagnostics can extend past the first visible update. `lockWait` measures time waiting for the relevant store lock. List and thread calls now acquire separate read locks. `active` is elapsed engine time minus that wait, including database I/O and time off CPU. Undo adds the durations of its write and its list refresh. Archive includes its write even when it finishes after the row disappears. Keep these two columns separate from the visible phases below.
@@ -111,7 +141,7 @@ The sync table covers every backfill page, including warm-up. It gives sample co
 | `apply` | From the last reply to the frame: state, rows, layout, rendering |
 | `screen` | From the frame to the end of the first copy that shows it |
 
-An archived row leaves before the engine answers. An archive therefore has only `received`, `apply` and `screen`.
+When archive or Undo redraws from memory, the visible phases are `received`, `apply` and `screen`. The report still measures storage and both Undo calls in full.
 
 Spoke starts a local lookup after 40 ms without another edit. While an input method is composing characters, it waits 140 ms and searches only the local cache. It uses the text property directly. The delayed TextChanged event from WinUI still handles saved-search suggestions. The typed search clock starts at the last keypress, so it includes the 40 ms wait and any delay before WinUI delivers the edit.
 

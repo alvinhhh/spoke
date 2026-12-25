@@ -90,7 +90,7 @@ internal sealed partial class Workspace
         list.ItemContainerStyle = Get<Style>("RowStyle");
         list.ItemsPanel = Get<ItemsPanelTemplate>("RowsPanel");
         list.GroupStyle.Add(new() { HeaderTemplate = Get<DataTemplate>("DayTemplate"), HeaderContainerStyle = Get<Style>("DayStyle") });
-        more = Action("Older mail", () => Load(append: true), quiet: true);
+        more = Action("Older mail", Older, quiet: true);
         // Its text lines up with the senders above it.
         more.Margin = new(20, 8, 0, 0);
         list.Footer = more;
@@ -176,6 +176,8 @@ internal sealed partial class Workspace
     {
         bool mailboxChanged = !results.InMailbox(mail, accounts, AccountId);
         if (!results.Select(mail, accounts, AccountId, Query, reset)) return;
+        archived = null;
+        restoring = null;
         if (mailboxChanged) SetSearches([]);
         if (days.Count > 0) Clear();
         nextOffset = 0;
@@ -193,6 +195,15 @@ internal sealed partial class Workspace
         UpdateCommands();
     }
 
+    private Task<bool> Older()
+    {
+        var origin = days;
+        int offset = nextOffset;
+        return results.Older(changes,
+            () => !closing && days == origin && nextOffset == offset && more.Visibility == Visibility.Visible,
+            () => Load(append: true));
+    }
+
     private async Task<bool> Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null)
     {
         if (closing || mail == null) return false;
@@ -203,11 +214,19 @@ internal sealed partial class Workspace
         bool Current() => pages.Active(source) && results.Matches(mail, accounts, AccountId, Query);
         try
         {
+            // An explicit refresh can supersede the preview's page hold. It must
+            // not draw a page fetched before the undo reaches the store.
+            if (restoring != null)
+            {
+                await changes.WhenIdle;
+                if (!Current()) return false;
+            }
             var current = query == "" ? place : new("Search", View.All);
             heading.Text = current.Name;
             AutomationProperties.SetItemStatus(menu, current.Name);
             mailboxNote.Text = AccountId is string id ? Owner(id).Email : sample ? "Sample" : accounts.Length > 1 ? "All accounts" : "";
             if (MailShown) Title = current.Name + " - Spoke";
+            if (today != DateTime.Today) archived = null;
             today = DateTime.Today;
             int offset = append ? nextOffset : 0, count = append ? 50 : Math.Max(50, nextOffset);
             var (entries, older, page) = await Fetch(current, query, count, offset, source.Token);

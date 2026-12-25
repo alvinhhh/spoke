@@ -90,7 +90,8 @@ internal sealed partial class Workspace
         private sealed record Step(string Op, int? Limit, long IssuedNs, long StartedNs, long EncodedNs, long ReturnedNs, long DecodedNs,
             long EngineNs, long CommandWaitNs);
         private sealed record Sample(string Name, int Serial, int Trial, string Target, long StartNs, long ReceivedNs, long DrawnNs, long HiddenNs,
-            long HiddenEndNs, long VisibleStartNs, long VisibleNs, long SettledNs, int Copies, int Ink, double Alike, bool Returned, Step[] Calls);
+            long HiddenEndNs, long VisibleStartNs, long VisibleNs, long SettledNs, long RestoredNs, long ConfirmedNs,
+            int Copies, int Ink, double Alike, bool Returned, Step[] Calls);
 
         private const double Width = 1100, CompactWidth = 960, Height = 640, Column = 360, Slide = 12;
         private const int Warm = 10, Rounds = 120, SmokeWarm = 2, SmokeRounds = 3, Start = -100;
@@ -110,6 +111,8 @@ internal sealed partial class Workspace
         private (string Query, MailPage Page)? filled;
         // An archived conversation, which must stay away until Undo.
         private (string Account, string Id)? gone;
+        private Func<bool>? undoMatches;
+        private long restored;
         private int round = Start;
         private bool drawn, returned, filling, ended;
         private string? failed;
@@ -148,11 +151,29 @@ internal sealed partial class Workspace
         public void Filled(string query, MailPage? page)
         {
             filled = page == null ? null : (query, page);
+            CheckRestored();
             if (drawn && gone != null && app.Rows.Any(r => r.Key == gone)) returned = true;
+        }
+
+        // Merge can restore from memory. Check through the last refresh,
+        // even after a copy of the screen has already shown the right row.
+        public void Restored()
+        {
+            if (restored != 0 || undoMatches == null || trial is not { Received: > 0, Drawn: 0 })
+                failed ??= "A row was restored outside its Undo.";
+            restored = BenchmarkClock.Now;
+            CheckRestored();
+        }
+
+        private void CheckRestored()
+        {
+            if (restored != 0 && undoMatches?.Invoke() != true)
+                failed ??= "Undo lost the selected row or the order of the inbox.";
         }
 
         private void Drawn()
         {
+            CheckRestored();
             if (trial is not { Drawn: 0 } current) return;
             long now = BenchmarkClock.Now;
             try { if (!current.Goal()) return; }
@@ -199,7 +220,7 @@ internal sealed partial class Workspace
                 double all = end.All - work.All, others = end.Used - work.Used - (self.TotalProcessorTime - busy).Ticks;
                 var receipt = new
                 {
-                    schema = 3, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
+                    schema = 4, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
                     messages = 2 * (run.Smoke ? BenchmarkFixture.SmokePerAccount : BenchmarkFixture.PerAccount),
                     warmups = run.Smoke ? SmokeWarm : Warm, rounds = run.Smoke ? SmokeRounds : Rounds,
                     build = run.Build, fixture = BenchmarkRun.Fixture, managedDebug = ManagedDebug,
@@ -239,7 +260,7 @@ internal sealed partial class Workspace
                     while (app.Rows.Count() < BenchmarkFixture.LongInbox.Rows)
                     {
                         int count = app.Rows.Count();
-                        await Do(() => app.Load(append: true));
+                        await Do(app.Older);
                         if (app.Rows.Count() == count) throw new BenchmarkStop("The list did not get longer.");
                     }
                     Expect(BenchmarkFixture.LongInbox);
@@ -323,10 +344,11 @@ internal sealed partial class Workspace
             gone = null;
             if (archive[0].Data is not Receipt { Changed: 1 } || app.last == null || app.Rows.Any(r => r.Key == key))
                 throw new BenchmarkStop("The conversation was not archived.");
-            await Measure("undo" + suffix, key.Item2,
-                () => app.Rows.ToArray() is var back && back.Select(r => r.Key).SequenceEqual(all) && InPlace(back, at, 2),
+            undoMatches = () => app.Selected?.Key == key && app.Rows.Select(r => r.Key).SequenceEqual(all);
+            await Measure("undo" + suffix, key.Item2, () => undoMatches() && InPlace(app.Rows.ToArray(), at, 2),
                 place, t => screen.Press(t, VirtualKey.Z));
-            if (app.last != null || !app.Rows.Select(r => r.Key).SequenceEqual(all)) throw new BenchmarkStop("The conversation did not come back.");
+            if (app.last != null || !undoMatches()) throw new BenchmarkStop("The conversation did not come back.");
+            undoMatches = null;
         }
 
         private async Task<BenchmarkCall[]> Measure(string name, string target, Func<bool> goal, RectInt32 place, Action<BenchmarkTrial> input)
@@ -347,18 +369,29 @@ internal sealed partial class Workspace
             var view = await screen.Observe(current, pause, input, (int)(Slide * screen.Scale), keep);
             trial = null;
             await Settle();
+            long confirmed = 0;
+            if (restored != 0)
+            {
+                if (undoMatches?.Invoke() != true || filled is not ("", var page) ||
+                    !page.Rows.Select(r => r.Key).SequenceEqual(app.Rows.Select(r => r.Thread)))
+                    throw new BenchmarkStop("The inbox did not confirm the restored conversation.");
+                current.Page = page;
+                confirmed = BenchmarkClock.Now;
+            }
             var calls = BenchmarkCall.All();
             BenchmarkCall Found(BenchmarkCall? call, string what) => call ?? throw new BenchmarkStop($"{current.Name}: there is no time for {what}.");
             BenchmarkCall Last(string op) => Found(calls.LastOrDefault(c => c.Op == op), op);
-            BenchmarkCall Rows() => Found(calls.FirstOrDefault(c => ReferenceEquals(c.Data, current.Page)), "its rows");
+            BenchmarkCall Rows() => Found(calls.FirstOrDefault(c => c.Op == "list" && ReferenceEquals(c.Data, current.Page)), "its rows");
             BenchmarkCall[] needed = current.Name.Split('.')[0] switch
             {
                 "thread" => [Found(BenchmarkCall.ForReader(calls, current.Newest), "the displayed message")],
                 "archive" => [Last("mutate")], "undo" => [Last("undo"), Rows()], _ => [Rows()]
             };
             samples.Add(new(current.Name, samples.Count + 1, round, target, current.Start, current.Received, current.Drawn,
-                view.Hidden, view.HiddenEnd, view.VisibleStart, view.Visible, view.Settled, view.Copies, view.Ink, Math.Round(view.Alike, 3), returned,
+                view.Hidden, view.HiddenEnd, view.VisibleStart, view.Visible, view.Settled, restored, confirmed,
+                view.Copies, view.Ink, Math.Round(view.Alike, 3), returned,
                 [.. needed.Select(c => new Step(c.Op, c.Limit, c.Issued, c.Started, c.Encoded, c.Returned, c.Decoded, c.Engine, c.CommandWait))]));
+            restored = 0;
             if (view.Picture != null)
             {
                 var folder = Directory.CreateDirectory(Path.Combine(run.Root, "pictures")).FullName;

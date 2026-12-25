@@ -204,7 +204,7 @@ function Get-Commits($Run) {
 }
 
 # Checks one attempt and splits its time. Each part ends where the next one starts, so together they are the time until it was visible.
-function Split-Sample($Sample) {
+function Split-Sample($Sample, [int] $Schema) {
     $name, $start, $received, $drawn = $Sample.name, $Sample.startNs, $Sample.receivedNs, $Sample.drawnNs
     if ($start -le 0 -or $start -gt $received -or $received -gt $drawn -or $drawn -gt $Sample.hiddenNs -or
         $Sample.hiddenNs -ge $Sample.visibleNs -or $Sample.visibleNs -gt $Sample.settledNs) { throw "The times of $name contradict each other." }
@@ -212,6 +212,27 @@ function Split-Sample($Sample) {
     $calls = @($Sample.calls)
     $made = foreach ($call in $calls) { $call.op }
     if ("$made" -cne "$(Get-Needed $name)") { throw "$name lacks the engine calls it needs." }
+
+    # Only a restored Undo can show a row before the engine supplies it.
+    # The later page must come from a read made after the write finished.
+    $preview = $false
+    if ($Schema -ge 4) {
+        foreach ($stamp in 'restoredNs', 'confirmedNs') {
+            if (-not $Sample.PSObject.Properties[$stamp] -or
+                ($Sample.$stamp -isnot [long] -and $Sample.$stamp -isnot [int]) -or $Sample.$stamp -lt 0) {
+                throw "Invalid $stamp for $name."
+            }
+        }
+        $preview = $Sample.restoredNs -gt 0
+        if ($preview) {
+            if ($name -cnotin 'undo', 'undo.paged' -or $Sample.restoredNs -lt $received -or $Sample.restoredNs -gt $drawn -or
+                $Sample.returned -ne $false -or $calls[0].issuedNs -lt $received -or $calls[1].issuedNs -lt $calls[0].decodedNs -or
+                $Sample.confirmedNs -lt $Sample.settledNs -or $Sample.confirmedNs -lt $calls[1].decodedNs) {
+                throw "The restoration of $name was not confirmed."
+            }
+        }
+        elseif ($Sample.confirmedNs -ne 0) { throw "Unexpected confirmation for $name." }
+    }
 
     # The parts in order, each with the moment it ends.
     $ends = [Collections.Generic.List[object]]::new()
@@ -226,8 +247,8 @@ function Split-Sample($Sample) {
             if ($decoded -lt $start) { throw "A call in $name is older than its input." }
         }
         elseif ($issued -lt $start) { throw "A call in $name is older than its input." }
-        # An archived row goes before the engine answers.
-        if ($call.op -ceq 'mutate') { continue }
+        # The list can change from memory while a write is pending.
+        if ($call.op -ceq 'mutate' -or $preview) { continue }
         if ($decoded -gt $drawn) { throw "$name was drawn before its data arrived." }
         $ends.AddRange([object[]] (($ends.Count -eq 2 ? 'before' : 'between'), $issued, 'queue', $call.startedNs, 'encode', $encoded,
             'engine', ($encoded + $call.engineNs), 'bridge', $returned, 'decode', $decoded))
@@ -271,7 +292,7 @@ function Get-Copies($Sample, [int] $Schema) {
 
 # Refuses a receipt that is incomplete, contradicts itself or comes from another kind of build. Returns its attempts.
 function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Compact) {
-    Assert-That ($Run.schema -in 1, 2, 3 -and $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
+    Assert-That ($Run.schema -in 1, 2, 3, 4 -and $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
     Assert-That ($null -eq $Run.failure) "The launch failed. $($Run.failure)"
     Assert-That ($Run.scenario -cin 'idle', 'sync', 'start') 'The scenario is unknown.'
     Assert-That ($Run.smoke -eq $Small) ($Small ? 'It is not a smoke run.' : 'It is a smoke run. Read it with -Smoke.')
@@ -300,8 +321,9 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
         $sample = $Run.samples[$n]
         if ($sample.serial -ne $n + 1 -or "$($sample.trial) $($sample.name)" -cne $schedule[$n]) { throw "Attempt $($n + 1) is not the expected one." }
         if ($sample.startNs -lt $previous) { throw "Attempt $($n + 1) began before the one before it was over." }
-        $previous = $sample.settledNs
-        $parts = Split-Sample $sample
+        $parts = Split-Sample $sample $Run.schema
+        $preview = $Run.schema -ge 4 -and $sample.restoredNs -gt 0
+        $previous = $preview ? $sample.confirmedNs : $sample.settledNs
         $copies = Get-Copies $sample $Run.schema
         # Keep command durations separate from visible phases. A write can
         # finish after the screen changes, and Undo needs two calls.
@@ -320,7 +342,7 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
         $changes = $sample.name -cmatch '^(archive|undo)'
         $stored = $changes ? $sample.calls[0].decodedNs - $sample.startNs : $null
         # How long the engine was writing a page while the app waited for it.
-        $end = $sample.name -clike 'archive*' ? $sample.calls[0].decodedNs : $sample.drawnNs
+        $end = ($preview -or $sample.name -clike 'archive*') ? $sample.calls[0].decodedNs : $sample.drawnNs
         $met = 0L
         while ($next -lt $commits.Count -and $commits[$next][1] -le $sample.startNs) { $next++ }
         for ($c = $next; $c -lt $commits.Count -and $commits[$c][0] -lt $end; $c++) {
@@ -329,6 +351,8 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
         $row = [ordered]@{
             launch = $Launch; load = $Run.scenario; serial = $sample.serial; trial = $sample.trial; name = $sample.name; target = $sample.target
             visible = $sample.visibleNs - $sample.startNs; hidden = $copies.hidden; settled = $sample.settledNs - $sample.startNs
+            restored = $preview ? $sample.restoredNs - $sample.startNs : $null
+            confirmed = $preview ? $sample.confirmedNs - $sample.startNs : $null
             stored = $stored; returned = $sample.returned; writing = $clock ? $met : $null
         }
         foreach ($phase in $phases) { $row[$phase] = $parts[$phase] }
@@ -520,6 +544,16 @@ function Write-Report([object[]] $Items) {
         'Hidden is the start of the last copy without the result. It covers only the attempts under misses. In the others the first copy showed it.'
         if ($runs[0].schema -ge 3) { 'Capture is how long Windows took for the first copy with the result. Visible includes it.' }
         Format-Lines $summary
+        if ($runs[0].schema -ge 4) {
+            'Undo from memory. Restored ends at the list merge. Confirmed includes the write, the new page and the wait for the window to settle.'
+            foreach ($group in $rows | Where-Object { $_.trial -ge 0 -and $_.name -clike 'undo*' } | Group-Object load, name) {
+                $previews = @($group.Group.Where({ $null -ne $_.restored }))
+                $p95 = if ($previews.Count) {
+                    " p95 restored $(Format-Time (Get-P95 $previews.restored)) ms, confirmed $(Format-Time (Get-P95 $previews.confirmed)) ms."
+                }
+                "$($group.Name) restored $($previews.Count) of $($group.Count).$p95"
+            }
+        }
         $copyTimes = @(Get-CopyTimes $rows)
         if ($copyTimes.Count -gt 0) {
             'Copies of the screen in ms, all actions. MissCapture is the last copy without the result, gap the time until the next copy began.'
@@ -592,6 +626,22 @@ function New-Receipt([string] $Scenario) {
     } | ConvertTo-Json -Depth 6 | ConvertFrom-Json
 }
 
+# The first Undo displays from memory. Its write and refresh finish after the screen copy.
+function New-PreviewReceipt {
+    $run = New-Receipt sync
+    $run.schema = 4
+    foreach ($step in $run.samples) {
+        $step | Add-Member -NotePropertyMembers @{ restoredNs = 0L; confirmedNs = 0L }
+    }
+    $step = $run.samples[6]
+    $step.restoredNs = $step.receivedNs + 1000000L
+    foreach ($field in 'drawnNs', 'hiddenNs', 'hiddenEndNs', 'visibleStartNs', 'visibleNs', 'settledNs') {
+        $step.$field -= 25000000L
+    }
+    $step.confirmedNs = $step.calls[1].decodedNs + 1000000L
+    $run
+}
+
 function Test-Script {
     $script:made = 0L
     $idle = @(Test-Receipt (New-Receipt idle) $true)
@@ -619,6 +669,35 @@ function Test-Script {
     Assert-That ($archive.visible -eq 12000000 -and $archive.stored -eq 13000000 -and $archive.engine -eq 0) 'Self-test: archive.'
     Assert-That ($archive.writing -eq 3000000 -and $null -eq $idle[1].writing) 'Self-test: writing.'
     Assert-That ((Get-P95 (1..100)) -eq 95 -and (Get-P95 (1..20)) -eq 19 -and (Get-P95 7) -eq 7) 'Self-test: p95.'
+
+    $previewRun = New-PreviewReceipt
+    $preview = @(Test-Receipt $previewRun $true)
+    $seen = $preview[6]
+    Assert-That ($seen.name -ceq 'undo' -and $seen.restored -eq 2000000 -and $seen.visible -eq 12000000 -and
+        $seen.stored -eq 13000000 -and $seen.confirmed -eq 25000000 -and $seen.engine -eq 0 -and
+        $seen.lockWait -eq 4000000 -and $seen.active -eq 6000000 -and $seen.writing -eq $archive.writing -and
+        $null -eq $preview[12].confirmed -and $preview[12].engine -eq $undo.engine) 'Self-test: Undo preview.'
+    foreach ($case in @(
+        ('Invalid restoredNs', { $args[0].PSObject.Properties.Remove('restoredNs') }),
+        ('Invalid confirmedNs', { $args[0].confirmedNs = $null }),
+        ('Invalid confirmedNs', { $args[0].confirmedNs = '1' }),
+        ('not confirmed', { $args[0].restoredNs = $args[0].startNs }),
+        ('not confirmed', { $args[0].restoredNs = $args[0].drawnNs + 1 }),
+        ('not confirmed', { $args[0].confirmedNs = $args[0].calls[1].decodedNs - 1 }),
+        ('not confirmed', { $args[0].settledNs = $args[0].confirmedNs + 1 }),
+        ('not confirmed', { $args[0].calls[1].issuedNs = $args[0].calls[0].decodedNs - 1 }),
+        ('not confirmed', { $args[0].returned = $true }),
+        ('not confirmed', { $args[1].samples[3].restoredNs = $args[1].samples[3].receivedNs }),
+        ('Unexpected confirmation', { $args[0].restoredNs = 0L }),
+        ('before its data', { $args[0].restoredNs = $args[0].confirmedNs = 0L }),
+        ('before its data', { $args[1].schema = 3 }),
+        ('before the one before', { $args[0].confirmedNs = $args[1].samples[7].startNs + 1 })
+    )) {
+        $run = New-PreviewReceipt
+        & $case[1] $run.samples[6] $run
+        $reason = try { [void] @(Test-Receipt $run $true); 'none' } catch { $_.Exception.Message }
+        Assert-That ($reason.Contains($case[0])) "Self-test: expected '$($case[0])', got '$reason'."
+    }
 
     # As the app writes it when the first copy already shows the result.
     $firstTry = { $args[0].hiddenNs, $args[0].hiddenEndNs = $args[0].drawnNs, 0L }
@@ -772,6 +851,12 @@ function Test-Script {
         $lines = Write-Report @(@{ Name = 'made-up'; Run = $args[0]; Json = $args[0] | ConvertTo-Json -Depth 6 })
         ($lines -join "`n").Replace("`r", '')
     }
+    $measured = New-PreviewReceipt
+    foreach ($field in 'restoredNs', 'confirmedNs', 'drawnNs', 'hiddenNs', 'hiddenEndNs', 'visibleStartNs', 'visibleNs', 'settledNs') {
+        $measured.samples[18].$field = $measured.samples[18].startNs + ($measured.samples[6].$field - $measured.samples[6].startNs)
+    }
+    $text = & $report $measured
+    Assert-That ($text.Contains('restored 1 of 3. p95 restored 2.0 ms, confirmed 25.0 ms.')) 'Self-test: the Undo summary includes a warmup or misses a preview.'
     $text = & $report $late
     Assert-That ($text -cmatch '(?m)^sync +archive +all +3 +100 +5012\.0 ') 'Self-test: the report leaves out a slow attempt.'
     Assert-That ($text -cmatch '(?m)^load +action +attempts +n +limit +visible +hidden +misses +capture +stored ' -and

@@ -1,3 +1,4 @@
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
 namespace Spoke.Desktop;
@@ -9,13 +10,15 @@ internal sealed partial class Workspace
     private sealed record Reversal(Func<Task> Run, long? Until, Func<string>? Completion) : IUndoStep;
 
     private readonly ChangeQueue changes = new();
+    private ArchivedRow<Entry>? archived;
+    private ConversationUndo? restoring;
     // Work that nothing may join, such as sender cleanup or a reversal. Changes to conversations line up behind each other instead.
     private bool alone;
-    private IUndoStep? last { get => changes.Last; set => changes.Last = value; }
+    private IUndoStep? last { get => changes.Last; set { archived = null; changes.Last = value; } }
     private bool acting { get => alone || changes.Busy; set => alone = value; }
 
     private Task Archive() => Archive(Targets);
-    private Task Archive(Entry[] rows) => Change(rows, "archived", (store, keys) => store.Mutate(keys, Mutation.Archive), leaves: true);
+    private Task Archive(Entry[] rows) => Change(rows, "archived", (store, keys) => store.Mutate(keys, Mutation.Archive), leaves: true, archive: true);
     private Task Trash() => Trash(Targets);
     private Task Trash(Entry[] rows) => rows.Length > 0 && rows.All(r => r.Source is DraftRow) ? Discard([.. rows.Select(r => (DraftRow)r.Source)])
         : Change(rows, "moved to trash", (store, keys) => store.Mutate(keys, Mutation.Trash), leaves: true);
@@ -68,7 +71,7 @@ internal sealed partial class Workspace
     }
 
     // Rows that leave the list go at once, so the next key already finds the next row. If the change fails, the reload brings them back.
-    private async Task Change(Entry[] rows, string done, Func<Mail, ThreadKey[], Task<Receipt>> write, bool leaves = false)
+    private async Task Change(Entry[] rows, string done, Func<Mail, ThreadKey[], Task<Receipt>> write, bool leaves = false, bool archive = false)
     {
         var keys = rows.Select(r => r.Thread).OfType<ThreadKey>().Distinct().ToArray();
         if (keys.Length == 0) { Notify("Select a message first."); return; }
@@ -77,6 +80,7 @@ internal sealed partial class Workspace
         if (alone || (composer != null && !panes && !await Leave())) return;
         // Saving the draft takes time, in which other work can start or the store can change.
         if (closing || alone || store != mail || changes.Add(store, keys, done, reread: !leaves) is not ConversationChange change) return;
+        archived = null;
         await InTurn(change, async () =>
         {
             CancellationTokenSource? hold = null;
@@ -86,6 +90,8 @@ internal sealed partial class Workspace
                 {
                     // Don't let a waiting sync put the row back while the edit is queued.
                     hold = pages.Start();
+                    if (archive && rows is [{ Source: Row }] && results.Matches(mail, accounts, AccountId, Query))
+                        archived = ArchivedRow<Entry>.Capture(change, Rows.ToArray(), r => r.Thread, more.Visibility == Visibility.Visible);
                     var gone = rows.Select(r => r.Key).ToHashSet();
                     Merge(Rows.Where(r => !gone.Contains(r.Key)));
                     if (panes && composer == null) _ = Run(() => Read(Selected));
@@ -105,13 +111,17 @@ internal sealed partial class Workspace
     // Runs one write of the queue, and refreshes the list once no other waits.
     private async Task InTurn(QueuedWrite write, Func<Task> work)
     {
+        var origin = days;
         try
         {
             try { await work(); }
             finally
             {
+                // A preview has already selected the row. A later selection or new list takes precedence.
+                bool previewed = write == restoring;
+                if (previewed) restoring = null;
                 if (write.End() is not ListRefresh next) UpdateCommands();
-                else if (write.Store == mail) await Load(reread: next.Reread, restore: next.Restore);
+                else if (write.Store == mail) await Load(reread: next.Reread, restore: previewed || origin != days ? null : next.Restore);
             }
         }
         catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
@@ -185,9 +195,44 @@ internal sealed partial class Workspace
         bool undone = false;
         await InTurn(undo, async () =>
         {
-            var writing = undo.Write();
-            UpdateCommands();
-            undone = await writing;
+            var cached = archived;
+            archived = null;
+            Entry[] current = cached == null ? [] : Rows.ToArray();
+            if (cached == null || place != Inbox || Query != "" || !MailShown || panes || detail || composer != null ||
+                today != DateTime.Today || !results.Matches(mail, accounts, AccountId, Query) ||
+                list.SelectedItems.Count != 1 || Selected?.Thread is not ThreadKey prior ||
+                cached.Preview(undo, mail, current) is not Entry[] back)
+            {
+                var writing = undo.Write();
+                UpdateCommands();
+                undone = await writing;
+                return;
+            }
+
+            var hold = pages.Start();
+            restoring = undo;
+            var pending = undo.Write();
+            try
+            {
+                bool focused = FocusedRow != null;
+                Merge(back, [cached.Row.Thread!]);
+#if SPOKE_BENCHMARK
+                benchmark.Restored();
+#endif
+                if (focused) FocusList(cached.Row);
+                else list.ScrollIntoView(cached.Row);
+                UpdateCommands();
+            }
+            finally
+            {
+                try { undone = await pending; }
+                finally
+                {
+                    pages.Finish(hold);
+                    if (!undone && restoring == undo)
+                        Merge(cached.Rollback(current, Rows), Selected == cached.Row ? [prior] : null);
+                }
+            }
         });
         if (undone && undo.Store == mail && !undo.Overshadowed) Notify("Undone.");
     }

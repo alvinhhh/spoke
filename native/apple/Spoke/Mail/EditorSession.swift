@@ -7,6 +7,11 @@ final class EditorSession: Identifiable {
     let engine: MailEngine
     let account: MailAccount
     let sender: String
+    let deviceWriter: DeviceWriting
+    /// Only for sample accounts.
+    private(set) var endpointWriter: EndpointWriter?
+    /// Only for sample replies on a phone.
+    private(set) var pairedWriter: PairedWriter?
     var draft: ComposeDraft
     var status = ComposerStatus()
     var busy = false
@@ -16,18 +21,40 @@ final class EditorSession: Identifiable {
     var inOutbox: Bool { !status.outbox.allowsEditing }
     private var pending: ComposeDraft?
     private var lastSaved: Int64?
+    var prepared: MailProposal?
     private var proposalId: String?
     private var proposalSources = [MailMessage]()
+    private var proposalSplit: DraftSplit?
     @ObservationIgnored private var writer: Task<Void, Never>?
     @ObservationIgnored private var requestID: UUID?
 
-    init(engine: MailEngine, draft: ComposeDraft, account: MailAccount, sender: String, existing: Bool) {
+    init(engine: MailEngine, draft: ComposeDraft, account: MailAccount, sender: String, existing: Bool,
+         endpointKeys: EndpointKeys? = nil, pairing: PairingCenter? = nil) {
         id = draft.id
         self.engine = engine
+        deviceWriter = DeviceWriting(engine: engine, account: account.id)
         self.account = account
         self.sender = sender
         self.draft = draft
         if existing { lastSaved = draft.revision; status.save = .saved }
+        if account.sample, let endpointKeys {
+            let client = EndpointClient(account: account, engine: engine, keys: endpointKeys)
+            endpointWriter = EndpointWriter(client: client) { [weak self] in
+                guard let self, !self.busy, !self.inOutbox else { return nil }
+                return self.draft
+            }
+        }
+        #if os(iOS)
+        if account.sample, draft.threadId != nil, let pairing {
+            pairedWriter = PairedWriter(account: account, center: pairing, save: { [weak self] in
+                guard let self else { throw CancellationError() }
+                try await self.flush()
+            }, draft: { [weak self] in
+                guard let self, !self.busy, !self.inOutbox else { return nil }
+                return self.draft
+            })
+        }
+        #endif
     }
 
     func autosave(_ snapshot: ComposeDraft) {
@@ -67,7 +94,7 @@ final class EditorSession: Identifiable {
         defer { busy = false }
         try await flush()
         guard draft == snapshot else { throw MailFailure(code: "conflict") }
-        let result: MailQueue = try await engine.call(.init(op: "queue", draft: snapshot), lane: .write)
+        let result: MailQueue = try await engine.call(.init(op: "queue", draft: snapshot, sender: sender), lane: .write)
         guard result.draftId == id && result.accountId == account.id else { throw MailFailure(code: "uncertain") }
         if result.state == "submitted" {
             submitted = true
@@ -110,6 +137,8 @@ final class EditorSession: Identifiable {
         guard !busy else { return }
         busy = true
         cancelSuggestion()
+        endpointWriter?.close()
+        pairedWriter?.close()
         Task {
             defer { busy = false }
             do {
@@ -126,12 +155,14 @@ final class EditorSession: Identifiable {
     }
 
     func cancelSuggestion() {
+        deviceWriter.cancel()
         requestID = nil
         if let proposalId {
             Task { try? await engine.perform(.init(op: "cancelSuggestion", accountId: account.id, proposalId: proposalId)) }
         }
         proposalId = nil
         proposalSources = []
+        proposalSplit = nil
     }
 
     func propose(_ request: SuggestionRequest) async throws -> AsyncThrowingStream<SuggestionEvent, Error> {
@@ -149,8 +180,14 @@ final class EditorSession: Identifiable {
         requestID = request.id
         var snapshot = draft
         snapshot.attachments.removeAll()
-        let result: MailProposal = try await engine.call(.init(op: "suggest", accountId: account.id, threadId: snapshot.threadId,
-                                                            draft: snapshot, instruction: instruction))
+        let result: MailProposal
+        if let prepared, instruction.isEmpty, request.action == .write {
+            self.prepared = nil
+            result = prepared
+        } else {
+            result = try await engine.call(.init(op: "suggest", accountId: account.id, threadId: snapshot.threadId,
+                                                 draft: snapshot, instruction: instruction))
+        }
         guard !Task.isCancelled, requestID == request.id, result.revision == snapshot.revision else { throw CancellationError() }
         proposalId = result.proposalId
         var records = [MailMessage]()
@@ -161,9 +198,22 @@ final class EditorSession: Identifiable {
         guard requestID == request.id else { throw CancellationError() }
         let sources = records.filter { $0.accountId == account.id && $0.threadId == request.threadId && result.sourceIds.contains($0.id) }
         guard Set(sources.map(\.id)) == Set(result.sourceIds) else { throw MailFailure(code: "conflict") }
+        var split: DraftSplit?
+        if let message = result.message {
+            // A shortened text is the user's own, and can still have hidden characters in it.
+            split = DraftSplit(of: snapshot.body, message: message, text: result.text)?
+                .showing(SuggestionSession.plainText(message))
+            guard split != nil else { throw MailFailure(code: "conflict") }
+        }
         proposalSources = sources
-        return AsyncThrowingStream { continuation in
-            continuation.yield(.text(result.message ?? MessageBody(result.text).message))
+        proposalSplit = split
+        return AsyncThrowingStream { [split] continuation in
+            if let split {
+                continuation.yield(.reviewText(split.message))
+                continuation.yield(.split(split))
+            } else {
+                continuation.yield(.text(MessageBody(result.text).message))
+            }
             for mail in sources {
                 continuation.yield(.source(.init(messageId: mail.id, label: mail.sender + " · " + mail.date.formatted(date: .abbreviated, time: .shortened),
                                                   excerpt: String(mail.body.prefix(500)))))
@@ -175,6 +225,10 @@ final class EditorSession: Identifiable {
     func checkSuggestion(_ request: UUID, _ snapshot: ComposeDraft, _ body: String) async throws {
         guard let proposalId, requestID == request, draft == snapshot, !inOutbox, !busy,
               !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MailFailure(code: "conflict") }
+        // The engine checks the draft, but doesn't see the new body.
+        if let proposalSplit, !proposalSplit.fits(snapshot.body) || !proposalSplit.makes(body) {
+            throw MailFailure(code: "conflict")
+        }
         try await engine.perform(.init(op: "checkSuggestion", accountId: account.id, draft: snapshot, proposalId: proposalId))
         guard requestID == request, self.proposalId == proposalId, draft == snapshot, !inOutbox, !busy else {
             throw MailFailure(code: "conflict")
@@ -182,7 +236,7 @@ final class EditorSession: Identifiable {
     }
 
     func showSource(_ link: SuggestionSource) {
-        source = proposalSources.first { $0.id == link.messageId && $0.accountId == account.id && $0.threadId == draft.threadId }
+        source = (proposalSources + deviceWriter.sources).first { $0.id == link.messageId && $0.accountId == account.id && $0.threadId == draft.threadId }
     }
 }
 
@@ -190,35 +244,64 @@ struct ComposeHost: View {
     @Environment(Workspace.self) private var workspace
     @Bindable var session: EditorSession
     @State private var setup = false
+    #if os(macOS)
+    @State private var handoff = false
+    #endif
+    private var offerHandoff: (() -> Void)? {
+        #if os(macOS)
+        if session.account.sample, session.draft.threadId != nil, !session.busy, !session.inOutbox {
+            return { handoff = true }
+        }
+        #endif
+        return nil
+    }
+    @State private var deliveryOptions = false
+    @State private var selection: DeliveryTracking.Selection?
+    @State private var selectedTool: WritingTool?
+    @State private var snippets: [ComposerSnippet] = []
 
     var body: some View {
         let account = session.account
-        let enabled = workspace.enabledAI.contains(account.id)
+        let local = workspace.enabledAI.contains(account.id)
+        let device = workspace.deviceMailboxes.contains(account.id)
+        let tools: [WritingTool] = (local ? [.templates] : []) + (device ? [.device] : [])
+        let tool = selectedTool ?? tools.first ?? .templates
         let identity = ComposerIdentity(accountId: account.id, label: account.shortName, name: account.name, address: session.sender)
-        let snippets = [
-            ComposerSnippet(id: "thanks", name: "Thank you", text: "Thanks for the update."),
-            ComposerSnippet(id: "time", name: "Find a time", text: "What time works best for you?"),
-            ComposerSnippet(id: "follow", name: "Follow up", text: "Just checking in. Is there anything else you need from me?")
-        ]
         let signatures = account.signature.isEmpty ? [] : [
             ComposerSignature(id: account.id, accountId: account.id, name: account.shortName, text: account.signature, isDefault: true)
         ]
         let thread = workspace.messages.filter { $0.accountId == account.id && $0.threadId == session.draft.threadId }
         let version = thread.map { $0.id + "/" + $0.revision }.joined(separator: "|")
-        let assistance = ComposerAssistance(access: .allowed(destination: "local templates", sharedContext: session.draft.threadId == nil ? nil : "this conversation"),
-                                           threadVersion: version, request: session.propose,
-                                           check: session.checkSuggestion, dismiss: session.cancelSuggestion)
+        let access: ComposerAIAccess = tools.contains(tool)
+            ? .allowed(destination: tool == .device ? "Apple Intelligence on this device" : "local templates",
+                       sharedContext: session.draft.threadId == nil ? nil : "this conversation")
+            : .unavailable(reason: "This writing tool is off for this account.")
+        let assistance = ComposerAssistance(access: access, tool: tool, tools: tools,
+            select: { selectedTool = $0 }, threadVersion: version, prepared: tool == .templates && session.prepared != nil,
+            request: { request in
+                switch tool {
+                case .templates: return try await session.propose(request)
+                case .device:
+                    guard device, !session.inOutbox, !session.busy else { throw MailFailure(code: "denied") }
+                    session.cancelSuggestion()
+                    return try session.deviceWriter.propose(request) { [weak session] in
+                        guard let session, !session.inOutbox else { return nil }
+                        return session.draft
+                    }
+                }
+            }, check: { id, snapshot, body in
+                guard session.draft == snapshot, !session.busy, !session.inOutbox else { throw MailFailure(code: "conflict") }
+                switch tool {
+                case .templates: try await session.checkSuggestion(id, snapshot, body)
+                case .device: try await session.deviceWriter.check(id, snapshot: snapshot, reviewed: body)
+                }
+                guard session.draft == snapshot, !session.busy, !session.inOutbox else { throw MailFailure(code: "conflict") }
+            }, dismiss: session.cancelSuggestion)
         VStack(spacing: 0) {
-            if account.sample || !enabled {
-                HStack {
-                    if account.sample { Label("Sample outbox · No delivery", systemImage: "tray").font(.caption).foregroundStyle(.secondary) }
-                    Spacer()
-                    if !enabled { Button("Set up AI") { setup = true }.buttonStyle(.borderless) }
-                }.padding(.horizontal).padding(.vertical, 7)
-                Divider()
-            }
             ComposerView(draft: $session.draft, identities: [identity], snippets: snippets, signatures: signatures,
-                         status: session.status, assistance: enabled ? assistance : .off,
+                         status: session.status, assistance: tools.isEmpty ? .off : assistance,
+                         sample: account.sample, configureAssistance: { setup = true }, handoff: offerHandoff,
+                         endpoint: session.endpointWriter, paired: session.pairedWriter,
                          actions: ComposerActions(autosave: session.autosave,
                             queueSend: { draft in
                                 try await session.queue(draft)
@@ -232,17 +315,46 @@ struct ComposeHost: View {
                             discard: { _ in session.finish(discard: true, in: workspace) },
                             openSource: session.showSource))
         }
+        .environment(\.composeDelivery, ComposeDelivery(
+            summary: selection?.description ?? "Delivery options",
+            enabled: selection?.pixel == true || selection?.receipt == true,
+            show: { deliveryOptions = true }
+        ))
+        .sheet(isPresented: $deliveryOptions) {
+            DeliveryOptionsSheet(engine: session.engine, account: account, draft: session.id) { selection = $0 }
+        }
+        .task(id: session.id) {
+            selection = nil
+            let choice = try? await DeliveryTracking.status(session.engine, account: account, draft: session.id)
+            if !Task.isCancelled, selection == nil { selection = choice }
+        }
         .interactiveDismissDisabled()
         #if os(macOS)
         .frame(minWidth: 650, idealWidth: 860, minHeight: 540, idealHeight: 640)
         #endif
+        .task(id: session.id) {
+            snippets = []
+            let request = SnippetRequest(accountId: account.id, action: .list)
+            if let result = try? await request.run(session.engine), !Task.isCancelled {
+                snippets = result.map(\.insertion)
+            }
+        }
         .onChange(of: session.submitted) {
             if session.submitted {
                 workspace.announce(session.failure ?? (account.sample ? "Moved to sample Sent" : "Submitted to provider"))
                 workspace.closeEditor(session.id)
             }
         }
-        .sheet(isPresented: $setup) { AISettings(account: account) }
+        // The list can also be empty for a moment. The engine makes sure of its own copy in any case.
+        .onChange(of: version) { old, new in
+            guard !old.isEmpty, !new.isEmpty else { return }
+            session.endpointWriter?.conversationChanged()
+            session.pairedWriter?.conversationChanged()
+        }
+        .sheet(isPresented: $setup, onDismiss: { session.endpointWriter?.reload() }) { AISettings(account: account) }
+        #if os(macOS)
+        .sheet(isPresented: $handoff) { HandoffSheet(session: session) }
+        #endif
         .sheet(item: $session.source) { record in
             SheetFrame("Source", done: { session.source = nil }) {
                 ScrollView { MessageCard(record: record) }.padding()

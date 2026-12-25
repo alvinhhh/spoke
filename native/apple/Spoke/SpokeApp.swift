@@ -5,6 +5,9 @@ import BackgroundTasks
 
 @main
 struct SpokeApp: App {
+    #if SPOKE_BENCHMARK
+    private let started = DispatchTime.now().uptimeNanoseconds
+    #endif
     @State private var model = Workspace()
     @Environment(\.scenePhase) private var phase
 
@@ -12,33 +15,49 @@ struct SpokeApp: App {
         #if os(macOS)
         Window("Spoke", id: "main") { content.frame(minWidth: 916, minHeight: 570) }
             .defaultSize(width: 1280, height: 805)
+            .windowStyle(.hiddenTitleBar)
             .commands {
                 CommandGroup(replacing: .newItem) {
-                    Button("New message") { model.compose() }.keyboardShortcut("n").disabled(!model.connected || model.editor != nil)
-                    Button("Search mail") { model.searchFocus = true }.keyboardShortcut("f").disabled(!model.connected || model.editor != nil)
-                    Button("Commands") { model.sheet = .commands }.keyboardShortcut("k").disabled(!model.connected || model.editor != nil)
+                    Button("New message") { model.compose() }.keyboardShortcut("n").disabled(!model.connected || model.editor != nil || model.sheet != nil)
+                    Button("Search mail") { model.searchFocus = true }.keyboardShortcut("f").disabled(!model.connected || model.editor != nil || model.sheet != nil)
+                    Button("Commands") { model.sheet = model.sheet == .commands ? nil : .commands }
+                        .keyboardShortcut("k")
+                        .disabled(!model.connected || model.editor != nil || (model.sheet != nil && model.sheet != .commands))
                     Button("Refresh mail") { model.refresh(); model.reload() }.keyboardShortcut("r").disabled(!model.connected)
                 }
                 CommandGroup(replacing: .appSettings) {
-                    Button("Accounts and settings…") { model.sheet = .options }.keyboardShortcut(",").disabled(!model.connected || model.editor != nil)
+                    Button("Accounts and settings…") { model.sheet = .options }.keyboardShortcut(",").disabled(!model.connected || model.editor != nil || model.sheet != nil)
                 }
             }
+        #elseif SPOKE_CALLBACK_PROBE
+        WindowGroup { CallbackCheck() }
         #else
         WindowGroup { content }
+            #if !SPOKE_BENCHMARK
             .backgroundTask(.appRefresh("org.spoke.mail.refresh")) {
                 await model.backgroundRefresh()
             }
+            #endif
         #endif
     }
 
     private var content: some View {
         RootView()
             .environment(model)
-            .onOpenURL { _ = NativeIdentity.handle(url: $0) }
+            #if !SPOKE_BENCHMARK
+            .onOpenURL { if MailRun.usesCredentials { _ = NativeIdentity.handle(url: $0) } }
             .onChange(of: phase) {
+                guard !MailRun.testHost else { return }
                 if phase == .active {
-                    model.refresh()
-                    Task { await model.tick() }
+                    Task {
+                        if let engine = model.engine {
+                            model.refresh()
+                            if MailRun.usesCredentials { try? await model.access.reconcile(engine: engine) }
+                        } else {
+                            await model.start()
+                        }
+                        await model.tick()
+                    }
                 } else if phase == .background {
                     Task { try? await model.editor?.flush() }
                     #if os(iOS)
@@ -46,35 +65,53 @@ struct SpokeApp: App {
                     #endif
                 }
             }
+            #endif
             .task {
-                if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
-                await model.start()
+                guard !MailRun.testHost else { return }
+                #if SPOKE_BENCHMARK
+                await InboxBenchmark.shared.run(model, started: started)
+                return
+                #else
+                await model.start(background: phase == .background)
                 do {
                     while !Task.isCancelled {
                         let immediate = !model.outbox.isEmpty || model.editor?.inOutbox == true
                         try await Task.sleep(for: .seconds(immediate ? 1 : 5))
                         if phase == .active { await model.tick() }
+                        #if os(macOS)
+                        if phase != .active { model.checkAlerts() }
+                        #endif
                     }
                 } catch { }
+                #endif
             }
     }
 }
 
 #if os(iOS)
 extension Workspace {
-    func scheduleRefresh() {
-        guard accounts.contains(where: { !$0.sample }) else { return }
+    func scheduleRefresh(afterFailedStart: Bool = false) {
+        guard MailRun.usesCredentials else { return }
+        guard afterFailedStart || accounts.contains(where: { !$0.sample }) else { return }
         let request = BGAppRefreshTaskRequest(identifier: "org.spoke.mail.refresh")
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
         try? BGTaskScheduler.shared.submit(request)
     }
 
     func backgroundRefresh() async {
-        await start()
-        defer { scheduleRefresh() }
-        await tick()
-        refresh()
-        await waitForRefresh()
+        guard MailRun.usesCredentials else { return }
+        // A device may be locked. Keep the next refresh even if Keychain
+        // refuses this one, without changing the accessibility of its keys.
+        defer { scheduleRefresh(afterFailedStart: engine == nil) }
+        await start(background: true)
+        guard engine != nil, !Task.isCancelled else { return }
+        await tick(allowRefresh: false)
+        if !Task.isCancelled {
+            refresh(background: true)
+            await waitForRefresh()
+        }
+        // Last, because the refresh may have brought a reply. Runs even if time ran out.
+        await alerts?.reconcile()
     }
 }
 #endif

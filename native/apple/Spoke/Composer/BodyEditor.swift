@@ -5,6 +5,8 @@ import SwiftUI
 final class BodyEditorHandle {
     #if os(macOS)
     fileprivate weak var view: NSTextView?
+    /// Shift-Tab leaves the message for the field above it. Tab types a tab.
+    var onBacktab: (() -> Void)?
     #else
     fileprivate weak var view: UITextView?
     #endif
@@ -46,12 +48,15 @@ final class BodyEditorHandle {
 
 private final class MessageTextView: NSTextView {
     var onFocus: (() -> Void)?
+    var onBacktab: (() -> Void)?
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted { onFocus?() }
         return accepted
     }
+
+    override func insertBacktab(_ sender: Any?) { onBacktab?() }
 }
 
 /// A plain-text editor that keeps the caret and undo history when the text changes from outside.
@@ -60,6 +65,8 @@ struct BodyEditor: NSViewRepresentable {
     let isEditable: Bool
     let handle: BodyEditorHandle
     let onEdit: (String) -> Void
+
+    static let fontSize = max(15, NSFont.preferredFont(forTextStyle: .body).pointSize)
 
     func makeCoordinator() -> Coordinator { Coordinator(onEdit: onEdit) }
 
@@ -73,8 +80,11 @@ struct BodyEditor: NSViewRepresentable {
         view.isContinuousSpellCheckingEnabled = true
         view.isAutomaticDashSubstitutionEnabled = false
         view.isAutomaticQuoteSubstitutionEnabled = false
-        view.font = .preferredFont(forTextStyle: .body)
-        view.textColor = .textColor
+        view.font = .systemFont(ofSize: Self.fontSize)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+        view.defaultParagraphStyle = paragraph
+        view.textColor = ComposerStyle.native(MailColor.ink)
         view.drawsBackground = false
         view.textContainerInset = NSSize(width: 11, height: 10)
         view.isVerticallyResizable = true
@@ -83,9 +93,11 @@ struct BodyEditor: NSViewRepresentable {
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
         view.textContainer?.widthTracksTextView = true
         view.string = text
+        context.coordinator.markFooter(in: view)
         view.setSelectedRange(NSRange(location: 0, length: 0))
         view.setAccessibilityLabel("Message")
         view.onFocus = { [weak handle] in handle?.hasPlacedCaret = true }
+        view.onBacktab = { [weak handle] in handle?.onBacktab?() }
         handle.view = view
 
         let scroll = NSScrollView()
@@ -109,12 +121,28 @@ struct BodyEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var onEdit: (String) -> Void
         private var isApplying = false
+        private let footerColor = ComposerStyle.native(MailColor.secondary)
 
         init(onEdit: @escaping (String) -> Void) { self.onEdit = onEdit }
 
         func textDidChange(_ notification: Notification) {
             guard !isApplying, let view = notification.object as? NSTextView else { return }
+            markFooter(in: view)
             onEdit(view.string)
+        }
+
+        // Layout attributes never enter the draft or the undo manager.
+        func markFooter(in view: NSTextView) {
+            guard !view.hasMarkedText(), let layout = view.layoutManager else { return }
+            let body = view.string
+            let length = body.utf16.count
+            layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSRange(location: 0, length: length))
+            // Avoid a full message parse on every keystroke in large pasted drafts.
+            guard length > 0, length <= 32_768 else { return }
+            let start = MessageBody(body).message.utf16.count
+            guard start < length else { return }
+            layout.addTemporaryAttribute(.foregroundColor, value: footerColor,
+                                         forCharacterRange: NSRange(location: start, length: length - start))
         }
 
         func apply(_ text: String, to view: NSTextView) {
@@ -134,6 +162,7 @@ struct BodyEditor: NSViewRepresentable {
             if view.shouldChangeText(in: edit.range, replacementString: edit.replacement) {
                 view.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
                 view.didChangeText()
+                markFooter(in: view)
             }
         }
     }

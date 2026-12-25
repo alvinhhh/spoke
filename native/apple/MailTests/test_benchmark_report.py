@@ -1,0 +1,139 @@
+"""Offline tests for the Apple benchmark receipt reader. No mail store is used."""
+
+import contextlib
+from copy import deepcopy
+import importlib.util
+import io
+from pathlib import Path
+import unittest
+
+
+root = Path(__file__).resolve().parents[3]
+spec = importlib.util.spec_from_file_location("report", root / "tools/benchmark-report.py")
+report = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(report)
+
+
+def receipt(smoke=True, sync=False):
+    host = dict(platform="macOS", machine="test", processor="test", memoryBytes=16, cores=6,
+                thermalState=0, lowPower=False, load=[1, 1, 1],
+                window=dict(active=True, visible=True, width=1200, height=800, scale=2,
+                            compactList=False, readerBesideList=False))
+    run = dict(schema=2, endpoint="displayLinkTarget", scenario="sync" if sync else "idle",
+               build="a"*64, fixture="b"*64, os="Test", startHost=host, endHost=deepcopy(host),
+               peakRSSBytes=1024, swiftDebug=False, rustDebug=False, messages=800 if smoke else 50000,
+               rounds=3 if smoke else 120, storeOpenNs=1000, appStartNs=10, raw=[], backfill=[])
+    for serial, (trial, name) in enumerate(report.schedule(smoke), 1):
+        start = 1000 * serial
+        calls = []
+        kind = name.split(".")[0]
+        ops = {"thread": ["thread"], "archive": ["mutate", "list"], "undo": ["undo", "list"]}
+        for index, op in enumerate(ops.get(kind, ["list"])):
+            begin = start + 50 + 120 * index
+            calls.append(dict(beginNs=begin, endNs=begin+100, queuedNs=10, engineNs=70, bindingNs=20,
+                              op=op, own=True, lane="write" if op in ("mutate", "undo") else "read",
+                              limit=200 if name.endswith(".paged") else 60, offset=0))
+        run["raw"].append(dict(name=name, serial=serial, trial=trial, startNs=start,
+                               dispatchNs=15, drawNs=300, callbackNs=320, visibleNs=400,
+                               refreshNs=100, calls=calls))
+        if sync:
+            i = len(run["backfill"])
+            run["backfill"].append(dict(accountId=("work", "personal")[i % 2], messages=12,
+                                        debugAssertions=False, next=25000+12*(1+i//2),
+                                        startNs=start, endNs=start+500, commitStartNs=start+100,
+                                        commitEndNs=start+200, waitNs=5, holdNs=120))
+    return run
+
+
+class ReportTests(unittest.TestCase):
+    def test_full_schedule_and_warmup(self):
+        rows = report.validate(receipt(smoke=False))
+        self.assertEqual(len(rows), 1 + 8 * (120 + 10))
+        measured = [row["name"] for row in rows if row["trial"] >= 0]
+        self.assertEqual(measured.count("search.rare"), 20)
+        self.assertEqual(measured.count("thread.single"), 24)
+        self.assertEqual(measured.count("archive.paged"), 120)
+        self.assertEqual(rows[0]["name"], "storeToInbox")
+        self.assertEqual(report.p95(range(1, 21)), 19)
+        self.assertEqual(report.p95(range(1, 22)), 20)
+
+    def test_half_open_intervals(self):
+        run = receipt(sync=True)
+        pages = run["backfill"]
+        for i, (left, right) in enumerate([(-10, 0), (-10, 10), (300, 350), (400, 480)], 15):
+            start = run["raw"][i]["startNs"]
+            pages[i].update(startNs=start-50, commitStartNs=start+left, commitEndNs=start+right)
+        a, b, c, d = report.validate(run, True)[15:19]
+        self.assertEqual([r["commitOverlapNs"] for r in (a, b, c, d)], [0, 10, 50, 0])
+        self.assertTrue(b["busyAtInput"] and b["busyBeforeDraw"])
+        self.assertFalse(c["busyAtInput"] or c["busyBeforeDraw"])
+
+    def test_phase_accounting(self):
+        run = receipt()
+        sample = next(s for s in run["raw"] if s["name"] == "archive")
+        sample["calls"].append(dict(sample["calls"][-1], op="thread"))
+        phases = report.phases(sample)
+        self.assertEqual([phases[k] for k in report.PHASES], [400, 15, 35, 20, 140, 40, 20, 30, 100, 100])
+        sample["calls"][1]["own"] = False
+        with self.assertRaises(ValueError):
+            report.phases(sample)
+
+    def test_reject_missing_wrong_and_stale(self):
+        for mutate in (
+            lambda r: r.update(failure="timeout"),
+            lambda r: r.update(rustDebug=True),
+            lambda r: r["endHost"]["window"].update(visible=False),
+            lambda r: r["raw"].pop(),
+            lambda r: r["raw"][1].update(startNs=1000),
+            lambda r: r["raw"][1].update(visibleNs=320),
+            lambda r: r["raw"][1]["calls"][0].update(own=False),
+            lambda r: r["raw"][1]["calls"][0].update(endNs=2301, engineNs=221),
+            lambda r: r["raw"][2]["calls"][0].update(limit=200),
+            lambda r: r["raw"][2]["calls"][0].update(bindingNs=-1),
+            lambda r: r["backfill"][1].update(messages=0),
+            lambda r: r["backfill"][1].update(commitStartNs=5000),
+            lambda r: r["backfill"].__delitem__(slice(2, None)),
+        ):
+            run = receipt(sync=True)
+            mutate(run)
+            with self.assertRaises(ValueError):
+                report.validate(run, True)
+        with self.assertRaises(ValueError):
+            report.validate(receipt())
+
+    def test_no_pooled_mismatched_or_duplicate_runs(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            first, second = receipt(), receipt(sync=True)
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                report.report([first, second], True, False)
+            second["appStartNs"] += 1
+            self.assertEqual(len(report.report([first, second], True, False)), 62)
+            with self.assertRaisesRegex(ValueError, "five full"):
+                report.report([first, second], True, True)
+            second["build"] = "f"*64
+            with self.assertRaisesRegex(ValueError, "mixed"):
+                report.report([first, second], True, False)
+
+    def test_strict_targets_require_both_scenarios_and_use_unrounded_values(self):
+        runs = [receipt(smoke=False, sync=i % 2 == 0) for i in range(10)]
+        for i, run in enumerate(runs):
+            run["appStartNs"] += i
+        with contextlib.redirect_stdout(io.StringIO()):
+            report.report(runs, False, True)
+            with self.assertRaisesRegex(ValueError, "five full"):
+                report.report(runs[::2], False, True)
+            # Scale the complete timeline so every visible sample is exactly 100 ms.
+            for run in runs:
+                for record in [run, *run["raw"], *run["backfill"],
+                               *(call for sample in run["raw"] for call in sample["calls"])]:
+                    for key in record:
+                        if key.endswith("Ns"):
+                            record[key] *= 250000
+            with self.assertRaisesRegex(ValueError, "at/above target") as raised:
+                report.report(runs, False, True)
+            self.assertIn("thread.single", str(raised.exception))
+            self.assertNotIn("search.rare", str(raised.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

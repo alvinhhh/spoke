@@ -1,0 +1,179 @@
+import XCTest
+@testable import Spoke
+
+/// A reply in the sample conversation, divided as the engine does it.
+struct DraftShape {
+    static let answer = "Could you hold the price until Friday?"
+    private static let signature = "Best,\nAlex Chen\nNorthwind Studio"
+    private static let quote = "> The new quote is USD 650."
+    private static let history = "On 3 June, maya@paper.example wrote:\n" + quote
+
+    static let originalQuote = Self(name: "original quote", own: "Mine.",
+                                    below: "\n\n-- \n" + signature + "\n\n" + history)
+    static let inlineReply = Self(name: "inline reply", own: "Hi Maya,", shared: "\n\n" + quote + "\nThat is above our budget.",
+                                  below: "\n\n-- \n" + signature)
+    static let unmarkedSignature = Self(name: "unmarked signature", own: "Mine.", shared: "\n\n" + signature)
+    static let replyBelowQuote = Self(name: "reply below a quote", own: "", shared: history + "\n\nThat works for me.")
+    static let all = [originalQuote, inlineReply, unmarkedSignature, replyBelowQuote]
+    static let quoting = [originalQuote, inlineReply, replyBelowQuote]
+
+    let name: String
+    /// What an answer can replace.
+    let own: String
+    /// Stays, although the composer counts it as the user's text.
+    var shared = ""
+    /// Stays, and the composer knows that.
+    var below = ""
+
+    var body: String { own + shared + below }
+    private var gap: String { own.isEmpty ? "\n\n" : "" }
+    var replaced: String { Self.answer + gap + shared + below }
+    var added: String { (own.isEmpty ? "" : own + "\n\n") + replaced }
+
+    static func withAnotherQuote(_ text: String) -> String { text.replacingOccurrences(of: "650", with: "560") }
+}
+
+final class DraftSplitTests: XCTestCase {
+    func testAMessageReplacesOnlyTheUsersOwnText() throws {
+        for shape in DraftShape.all {
+            let parts = MessageBody(shape.body)
+            XCTAssertEqual(parts.message, shape.own + shape.shared, shape.name)
+            let split = try XCTUnwrap(DraftSplit(of: shape.body, message: DraftShape.answer, text: shape.replaced))
+            XCTAssertEqual(split.ownText, shape.own, shape.name)
+            XCTAssertEqual(split.body(.replaceMessage), shape.replaced, shape.name)
+            XCTAssertEqual(split.body(.addBelowMessage), shape.added, shape.name)
+        }
+    }
+
+    func testSpaceBelowTheUsersTextBelongsToNobody() throws {
+        let drafts: [(body: String, text: String, own: String, added: String)] = [
+            ("", "Hi", "", "Hi"),
+            (" \n", "Hi", "", "Hi"),
+            ("\n\n> Yes?", "Hi\n\n> Yes?", "", "Hi\n\n> Yes?"),
+            ("Mine. \n", "Hi", "Mine.", "Mine.\n\nHi"),
+            ("Mine. \n\n> Yes?\nNo.\n", "Hi\n\n> Yes?\nNo.\n", "Mine.", "Mine.\n\nHi\n\n> Yes?\nNo.\n"),
+            ("Mine.\r\n\r\n> Yes?\r\nNo.", "Hi\r\n\r\n> Yes?\r\nNo.", "Mine.", "Mine.\n\nHi\r\n\r\n> Yes?\r\nNo."),
+        ]
+        for (body, text, own, added) in drafts {
+            let split = try XCTUnwrap(DraftSplit(of: body, message: "Hi", text: text), body)
+            XCTAssertEqual(split.ownText, own, body)
+            XCTAssertEqual(split.body(.replaceMessage), text, body)
+            XCTAssertEqual(split.body(.addBelowMessage), added, body)
+        }
+    }
+
+    func testASplitIsGoodForOneBodyAndItsTwoResults() throws {
+        for shape in DraftShape.all {
+            let split = try XCTUnwrap(DraftSplit(of: shape.body, message: DraftShape.answer, text: shape.replaced))
+            XCTAssertTrue(split.fits(shape.body), shape.name)
+            for other in [shape.body + " ", shape.body + "\u{200B}", shape.body.replacingOccurrences(of: "\n", with: "\r\n")] {
+                XCTAssertFalse(split.fits(other), shape.name)
+            }
+            for body in [shape.replaced, shape.added] { XCTAssertTrue(split.makes(body), shape.name) }
+            for body in [shape.body, DraftShape.answer, shape.replaced + " ", shape.replaced + "\nMore"] {
+                XCTAssertFalse(split.makes(body), shape.name + ": " + body)
+            }
+        }
+    }
+
+    /// These look the same, but the engine compares bytes.
+    func testAnotherSpellingOfALetterIsAnotherBody() throws {
+        let split = try XCTUnwrap(DraftSplit(of: "Caf\u{E9}", message: "Hi", text: "Hi"))
+        XCTAssertTrue(split.fits("Caf\u{E9}"))
+        XCTAssertFalse(split.fits("Cafe\u{301}"))
+    }
+
+    func testATextForAnotherDraftFitsNothing() {
+        for shape in DraftShape.quoting {
+            let another = DraftShape.withAnotherQuote(shape.replaced)
+            for text in [another, "No. " + shape.replaced, shape.replaced + "\n> More", shape.body] {
+                XCTAssertNil(DraftSplit(of: shape.body, message: DraftShape.answer, text: text), shape.name + ": " + text)
+            }
+        }
+    }
+}
+
+/// How the review uses the engine's division. The tests in ComposerTests cover it without one.
+@MainActor
+final class SplitReviewTests: XCTestCase {
+    private var session: SuggestionSession!
+
+    override func setUp() async throws { session = SuggestionSession() }
+
+    private func reply(_ body: String) -> ComposeDraft {
+        ComposeDraft(id: "d1", accountId: "work", threadId: "t1", to: "maya@paper.example", body: body)
+    }
+
+    private func review(_ draft: ComposeDraft, _ events: [SuggestionEvent]) async {
+        session.start(SuggestionRequest(draft: draft, threadVersion: "v1", action: .write, instruction: "")) { _ in
+            AsyncThrowingStream { feed in
+                for event in events { feed.yield(event) }
+                feed.finish()
+            }
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while session.phase == .streaming, Date() < deadline { try? await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertNotEqual(session.phase, .streaming)
+    }
+
+    private func split(_ shape: DraftShape) throws -> DraftSplit {
+        try XCTUnwrap(DraftSplit(of: shape.body, message: DraftShape.answer, text: shape.replaced))
+    }
+
+    func testBothPlacementsUseTheEnginesBoundaries() async throws {
+        for shape in DraftShape.all {
+            for (placement, body) in [(SuggestionPlacement.replaceMessage, shape.replaced), (.addBelowMessage, shape.added)] {
+                var draft = reply(shape.body)
+                await review(draft, [.text("Could you"), .reviewText(DraftShape.answer), .split(try split(shape))])
+                XCTAssertEqual(session.text, DraftShape.answer, shape.name)
+                XCTAssertEqual(session.fit(with: draft, threadVersion: "v1"), .unchanged, shape.name)
+                XCTAssertEqual(session.accept(placement, into: draft, reviewedMessage: shape.own, threadVersion: "v1"), body, shape.name)
+                XCTAssertNil(session.split)
+                draft.body = body
+                XCTAssertEqual(session.undoAcceptance(in: draft), shape.body, shape.name)
+            }
+        }
+    }
+
+    func testStaleFactsAreRefused() async throws {
+        let shape = DraftShape.inlineReply, draft = reply(shape.body)
+        await review(draft, [.split(try split(shape))])
+        func isOffered(_ draft: ComposeDraft, shown: String? = nil, version: String = "v1") -> Bool {
+            session.preview(.replaceMessage, into: draft, reviewedMessage: shown ?? shape.own, threadVersion: version) != nil
+        }
+        XCTAssertTrue(isOffered(draft))
+        XCTAssertFalse(isOffered(draft, version: "v2"))
+        XCTAssertFalse(isOffered(draft, shown: MessageBody(shape.body).message), "The user was shown other text")
+        XCTAssertFalse(isOffered(ComposeDraft(id: "d1", accountId: "personal", threadId: "t1", body: shape.body)))
+        XCTAssertFalse(isOffered(ComposeDraft(id: "d2", accountId: "work", threadId: "t1", body: shape.body)))
+        XCTAssertFalse(isOffered(ComposeDraft(id: "d1", accountId: "work", threadId: "t2", body: shape.body)))
+
+        let edited = reply(shape.body + " ")
+        XCTAssertFalse(isOffered(edited))
+        XCTAssertEqual(session.fit(with: edited, threadVersion: "v1"),
+                       .outdated("Your message changed. Ask for a new suggestion."))
+        XCTAssertTrue(isOffered(draft), "Taking the edit back is enough")
+    }
+
+    func testOnlyVisibleTextGoesIntoTheDraft() async throws {
+        let split = try XCTUnwrap(DraftSplit(of: "Mine.\n\n> a\u{202E}b", message: "pay\u{202E} 650", text: "pay\u{202E} 650\n\n> a\u{202E}b"))
+        await review(reply("Mine.\n\n> a\u{202E}b"), [.split(split)])
+        XCTAssertEqual(session.text, "pay 650")
+        XCTAssertEqual(session.split?.body(.replaceMessage), "pay 650\n\n> a\u{202E}b")
+    }
+
+    func testTextAfterASplitNeedsAnotherOne() async throws {
+        let shape = DraftShape.inlineReply
+        await review(reply(shape.body), [.split(try split(shape)), .text(" More")])
+        XCTAssertNil(session.split)
+        await review(reply(shape.body), [.split(try split(shape)), .reviewText("Other")])
+        XCTAssertNil(session.split)
+    }
+
+    func testATextThatIsTooLongIsRefused() async throws {
+        let long = String(repeating: "a", count: SuggestionSession.maximumBytes + 1)
+        await review(reply(""), [.split(try XCTUnwrap(DraftSplit(of: "", message: long, text: long)))])
+        XCTAssertEqual(session.phase, .failed("The suggestion was too long to review."))
+        XCTAssertFalse(session.isAcceptable)
+    }
+}

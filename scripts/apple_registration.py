@@ -1,0 +1,98 @@
+"""Check the public OAuth settings before passing them to Xcode and in the resulting bundle."""
+
+import os
+import plistlib
+import re
+import sys
+from pathlib import Path
+from uuid import UUID
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def check(platform, configuration, env, app=None):
+    ios = platform in ("ios", "simulator")
+    distribution = env.get("SPOKE_DISTRIBUTION", "0")
+    registered = env.get("SPOKE_APPLE_SPEC", "project.yml") == "registered.yml"
+    google = env.get("SPOKE_GOOGLE_CLIENT_ID", "")
+    microsoft = env.get("SPOKE_MICROSOFT_CLIENT_ID", "")
+    reverse = env.get("SPOKE_GOOGLE_REVERSE_ID", "")
+    team = env.get("DEVELOPMENT_TEAM", "")
+    require(distribution in ("0", "1"), "SPOKE_DISTRIBUTION must be 0 or 1.")
+    probe = env.get("SPOKE_CALLBACK_PROBE", "0")
+    require(probe in ("0", "1"), "SPOKE_CALLBACK_PROBE must be 0 or 1.")
+    if probe == "1":
+        require(ios and not registered and distribution == "0"
+                and env.get("SPOKE_BENCHMARK", "0") == "0" and env.get("SPOKE_SAMPLE", "0") == "0",
+                "The callback check needs a separate development build for iOS.")
+    if distribution == "1":
+        require(env.get("SPOKE_SAMPLE", "0") == "0", "A sample-only build cannot be distributed.")
+        require(registered, "Use SPOKE_APPLE_SPEC=registered.yml for distribution.")
+        require(configuration == "Release" and platform in ("macos", "ios"),
+                "Distribution requires a Release build for macOS or iOS hardware.")
+        require(env.get("SPOKE_BENCHMARK", "0") == "0"
+                and env.get("SPOKE_RUST_PROFILE", "release") == "release",
+                "Distribution requires a release engine without benchmarks.")
+        require(google and microsoft, "Both public OAuth client IDs are required for distribution.")
+        require(team, "Provide the signing team's public DEVELOPMENT_TEAM identifier.")
+    if env.get("SPOKE_SAMPLE", "0") == "1":
+        require(not registered, "The standalone sample cannot use sign-in SDKs.")
+    if not registered:
+        require(not (google or microsoft or reverse), "OAuth settings require SPOKE_APPLE_SPEC=registered.yml.")
+        return
+    if team:
+        require(re.fullmatch(r"[A-Z0-9]{10}", team), "Invalid DEVELOPMENT_TEAM identifier.")
+    if microsoft:
+        require(re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", microsoft)
+                and UUID(microsoft).int, "Invalid public Microsoft application ID.")
+    if google:
+        require(len(google) <= 256 and re.fullmatch(r"[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com", google),
+                "Invalid public Google client ID.")
+    if ios and (google or reverse):
+        require(google and reverse == ".".join(reversed(google.split("."))),
+                "The iOS callback scheme must be the Google client ID with its components reversed.")
+    if not ios:
+        require(not reverse, "Only iOS builds use a reversed Google client ID.")
+    if app is None:
+        return
+    bundle = Path(app) if ios else Path(app) / "Contents"
+    with (bundle / "Info.plist").open("rb") as file:
+        info = plistlib.load(file)
+    identifier = "org.spoke.mail" if ios else "org.spoke.mail.mac"
+    require(info.get("CFBundleIdentifier") == identifier, "Unexpected application identifier.")
+    require(info.get("SpokeMicrosoftClientID") == microsoft and info.get("SpokeGoogleClientID") == google,
+            "The built application did not receive the expected public client IDs.")
+    schemes = [s for item in info.get("CFBundleURLTypes", []) for s in item.get("CFBundleURLSchemes", [])]
+    require(schemes.count("msauth." + identifier) == 1, "Missing or repeated Microsoft callback scheme.")
+    if ios and google:
+        require(schemes.count(reverse) == 1, "Missing or repeated iOS Google callback scheme.")
+    require((bundle / "Frameworks/MSAL.framework/MSAL").is_file(), "The MSAL framework is missing.")
+    if distribution == "1":
+        require(not info.get("SpokeBenchmarkBuild") and not info.get("SpokeBenchmarkFixture"),
+                "Benchmark configuration in distribution app.")
+        executable = bundle / "Spoke" if ios else bundle / "MacOS/Spoke"
+        require(info.get("CFBundleExecutable") == executable.name and executable.is_file(),
+                "Missing Spoke executable.")
+        binary = executable.read_bytes()
+        require(b"spoke.v1.mail" in binary and not any(marker in binary for marker in (
+            b"spoke.v1.benchmark", b"spoke.v1.callback", b"benchmarkSeed", b"synthetic-probe-client"
+        )), "Distribution requires the mail engine without test commands.")
+        resources = bundle if ios else bundle / "Resources"
+        for name in ("PrivacyInfo.xcprivacy", "ThirdPartyNotices.txt"):
+            path = resources / name
+            require(path.is_file() and path.stat().st_size > 0, f"Missing {name}.")
+        with (resources / "PrivacyInfo.xcprivacy").open("rb") as file:
+            privacy = plistlib.load(file)
+        require(privacy.get("NSPrivacyAccessedAPITypes"), "Missing required API declarations.")
+        if not ios:
+            require((bundle / "MacOS/spoke-handoff").is_file(), "Missing Mac handoff helper.")
+
+
+if __name__ == "__main__":
+    try:
+        check(sys.argv[1], sys.argv[2], os.environ, sys.argv[3] if len(sys.argv) == 4 else None)
+    except (ValueError, OSError, plistlib.InvalidFileException) as error:
+        sys.exit(f"Apple registration check failed. {error}")

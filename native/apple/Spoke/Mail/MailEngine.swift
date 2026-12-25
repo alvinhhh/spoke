@@ -5,6 +5,9 @@ private struct Reply<T: Decodable>: Decodable {
     let ok: Bool
     let data: T?
     let error: String?
+    #if SPOKE_BENCHMARK
+    let engineNs: UInt64?
+    #endif
 }
 
 private struct Empty: Decodable, Sendable {}
@@ -38,10 +41,39 @@ final class MailEngine: @unchecked Sendable {
 
     static func open(directory: URL, key: String) async throws -> MailEngine {
         try await Task.detached(priority: .userInitiated) {
+            #if SPOKE_CALLBACK_PROBE
+            let expected = "spoke.v1.callback"
+            #elseif SPOKE_BENCHMARK
+            let expected = "spoke.v1.benchmark"
+            #else
+            let expected = "spoke.v1.mail"
+            #endif
+            guard let kind = spoke_build(), String(cString: kind) == expected else {
+                throw MailFailure(code: "native")
+            }
             let h = directory.path.withCString { path in key.withCString { spoke_open(path, $0) } }
             guard h != 0 else { throw MailFailure(code: "storage") }
             return MailEngine(handle: h)
         }.value
+    }
+
+    /// Schedule a read before the main actor starts rendering the selection.
+    /// This task inherits cancellation through its handle and keeps task-local
+    /// diagnostics. Only delivery of the typed response needs the main actor.
+    func read<T: Decodable & Sendable>(
+        _ request: MailRequest,
+        after deadline: ContinuousClock.Instant? = nil,
+        completion: @escaping @MainActor @Sendable (Result<T, Error>) -> Void
+    ) -> Task<Void, Never> {
+        Task(priority: .userInitiated) {
+            let response: Result<T, Error>
+            do {
+                if let deadline, deadline > .now { try await Task.sleep(until: deadline, clock: .continuous) }
+                try Task.checkCancellation()
+                response = .success(try await call(request))
+            } catch { response = .failure(error) }
+            await completion(response)
+        }
     }
 
     func perform(_ command: MailRequest, lane: Lane = .write) async throws {
@@ -53,16 +85,36 @@ final class MailEngine: @unchecked Sendable {
         return response
     }
 
-    private func send<T: Decodable & Sendable>(_ command: MailRequest, lane: Lane) async throws -> T? {
+    func extensionCall<Q: Encodable & Sendable, T: Decodable & Sendable>(_ command: Q, lane: Lane = .read) async throws -> T {
+        guard let response: T = try await send(command, lane: lane) else { throw MailFailure(code: "invalid") }
+        return response
+    }
+
+    func extensionOptionalCall<Q: Encodable & Sendable, T: Decodable & Sendable>(_ command: Q, lane: Lane = .read) async throws -> T? {
+        try await send(command, lane: lane)
+    }
+
+    func extensionPerform<Q: Encodable & Sendable>(_ command: Q, lane: Lane = .write) async throws {
+        let _: Empty? = try await send(command, lane: lane)
+    }
+
+    private func send<Q: Encodable & Sendable, T: Decodable & Sendable>(_ command: Q, lane: Lane) async throws -> T? {
         let queue: DispatchQueue
         switch lane { case .read: queue = reads; case .write: queue = writes; case .sync: queue = network }
         let requestId = lock.withLock { let id = next; next &+= 1; return id }
         let token = Cancellation()
+        #if SPOKE_BENCHMARK
+        let sample = BenchmarkTiming.begin(command, lane: lane)
+        defer { sample.leave() }
+        #endif
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             let result: T? = try await withCheckedThrowingContinuation { continuation in
                 queue.async { [self] in
                     do {
+                        #if SPOKE_BENCHMARK
+                        let awake = DispatchTime.now().uptimeNanoseconds
+                        #endif
                         if token.cancelled { throw CancellationError() }
                         var input = try JSONEncoder().encode(command)
                         input.append(0)
@@ -76,6 +128,9 @@ final class MailEngine: @unchecked Sendable {
                         if token.cancelled { throw CancellationError() }
                         let response = Data(bytesNoCopy: ptr, count: strlen(ptr), deallocator: .none)
                         let envelope = try JSONDecoder().decode(Reply<T>.self, from: response)
+                        #if SPOKE_BENCHMARK
+                        if envelope.ok { sample.finish(awake: awake, engine: envelope.engineNs) }
+                        #endif
                         guard envelope.ok else {
                             if envelope.error == "cancelled" { throw CancellationError() }
                             throw MailFailure(code: envelope.error ?? "internal")

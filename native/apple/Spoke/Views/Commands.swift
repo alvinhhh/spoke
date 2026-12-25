@@ -27,6 +27,23 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .help: return ("Commands and shortcuts", "command", "?")
         }
     }
+    @MainActor private func targets(_ model: Workspace) -> [MailRow] {
+        if model.marked.isEmpty { return model.selectedRow.map { [$0] } ?? [] }
+        return model.rows.filter { model.marked.contains($0.id) }
+    }
+
+    @MainActor func label(in model: Workspace) -> String {
+        switch self {
+        case .star:
+            let rows = targets(model)
+            return rows.isEmpty || rows.contains(where: { !$0.starred }) ? "Star" : "Remove star"
+        case .read:
+            let rows = targets(model)
+            return rows.isEmpty || rows.contains(where: { $0.unread }) ? "Mark as read" : "Mark as unread"
+        default: return spec.0
+        }
+    }
+
     @MainActor func available(in model: Workspace) -> Bool {
         switch self {
         case .reply, .replyAll, .forward, .summarize: return model.selection != nil && !model.messages.isEmpty
@@ -45,10 +62,10 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .forward: model.compose(.forward)
         case .archive: model.perform(.archive, label: "Archived")
         case .star:
-            let star = !(model.selectedRow?.starred ?? false)
+            let star = targets(model).contains { !$0.starred }
             model.perform(.star(star), label: star ? "Starred" : "Star removed")
         case .read:
-            let read = model.selectedRow?.unread ?? true
+            let read = targets(model).contains { $0.unread }
             model.perform(.read(read), label: read ? "Marked read" : "Marked unread")
         case .snooze: model.snoozeKeys = model.activeKeys; model.sheet = .snooze
         case .trash: model.perform(.trash, label: "Moved to Trash")
@@ -85,6 +102,24 @@ struct KeyMonitor: NSViewRepresentable {
                       !(window.firstResponder is NSText), !(window.firstResponder is NSTextField),
                       !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control),
                       !event.modifierFlags.contains(.option), let raw = event.characters, !raw.isEmpty else { return event }
+                switch event.keyCode {
+                case 36, 76:
+                    model.readSelection()
+                    return nil
+                case 53:
+                    if model.selecting || !model.marked.isEmpty { model.selecting = false; model.marked.removeAll() }
+                    else if model.readerPresented { model.readerPresented = false }
+                    else { return event }
+                    return nil
+                case 125, 126:
+                    model.step(event.keyCode == 125 ? 1 : -1)
+                    return nil
+                case 49:
+                    guard !model.readerPresented, let key = model.selection else { return event }
+                    if !event.isARepeat, !model.marked.insert(key).inserted { model.marked.remove(key) }
+                    return nil
+                default: break
+                }
                 let match = event.modifierFlags.contains(.shift) && raw.lowercased() == "r" ? "⇧R" : raw.uppercased()
                 guard let command = MailCommand.allCases.first(where: { $0.spec.2 == match }) else { return event }
                 if !event.isARepeat || [.next, .previous].contains(command) { command.run(in: model) }
@@ -109,68 +144,134 @@ struct Palette: View {
     @Environment(Workspace.self) private var model
     @State private var search = ""
     @State private var selected = 0
+    #if os(macOS)
+    @State private var hover: MailCommand?
+    #else
     @FocusState private var focused: Bool
+    #endif
     private var filtered: [MailCommand] {
-        MailCommand.allCases.filter { search.isEmpty || $0.spec.0.localizedCaseInsensitiveContains(search) }
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return MailCommand.allCases.filter {
+            $0 != .help && (term.isEmpty || $0.label(in: model).localizedCaseInsensitiveContains(term)
+                || $0.spec.0.localizedCaseInsensitiveContains(term))
+        }
     }
+
     var body: some View {
+        let matches = filtered
+        let active = matches.indices.contains(selected) ? matches[selected] : nil
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Image(systemName: "command").foregroundStyle(.secondary)
-                TextField("Find a command", text: $search).textFieldStyle(.plain).focused($focused).font(.title3)
-                    .onSubmit { if filtered.indices.contains(selected) { run(filtered[selected]) } }
-                    #if os(macOS)
-                    .onMoveCommand { direction in
-                        if direction == .down { advance(1) }
-                        if direction == .up { advance(-1) }
-                    }
-                    #else
+            HStack(spacing: 10) {
+                Image(systemName: "command").frame(width: 20).foregroundStyle(MailColor.secondary)
+                #if os(macOS)
+                PaletteInput(search: $search, advance: advance, submit: {
+                    let current = filtered
+                    if current.indices.contains(selected) { run(current[selected]) }
+                }, close: { model.sheet = nil })
+                .frame(minHeight: 24)
+                #else
+                TextField("Search commands", text: $search).textFieldStyle(.plain)
+                    .focused($focused).font(.title3).accessibilityIdentifier("commands.search")
+                    .onSubmit { if let active { run(active) } }
                     .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    #endif
-                Button("Close") { model.sheet = nil }.buttonStyle(.plain).foregroundStyle(.secondary)
-            }.padding(17)
-            Divider()
+                #endif
+                #if os(macOS)
+                Button("esc") { model.sheet = nil }
+                    .font(.system(size: 12, design: .monospaced)).foregroundStyle(MailColor.secondary)
+                    .buttonStyle(.plain).keyboardShortcut(.cancelAction)
+                    .accessibilityLabel("Close commands")
+                #else
+                Button("Close") { model.sheet = nil }.frame(minHeight: 44)
+                #endif
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 46)
+            Rectangle().fill(MailColor.line).frame(height: 0.5)
             ScrollViewReader { scroll in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(filtered.enumerated()), id: \.element.id) { index, command in
-                            let (name, icon, hint) = command.spec
-                            Button { run(command) } label: {
-                                HStack {
-                                    Image(systemName: icon).frame(width: 26)
-                                    Text(name)
-                                    Spacer()
-                                    #if os(macOS)
-                                    Text(hint).monospaced().foregroundStyle(.secondary)
-                                    #endif
-                                }.padding(10).contentShape(Rectangle())
-                                    .background(index == selected ? ComposerStyle.accent.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 8))
-                            }.buttonStyle(.plain).disabled(!command.available(in: model)).id(index)
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(matches) { command in
+                            row(command, active: active == command)
                         }
-                        if filtered.isEmpty { Text("No matching commands").foregroundStyle(.secondary).padding() }
-                    }.padding(9)
-                }.onChange(of: selected) { scroll.scrollTo(selected) }
+                        if matches.isEmpty {
+                            Text("No matching commands").foregroundStyle(MailColor.secondary)
+                                .frame(maxWidth: .infinity, minHeight: 53)
+                        }
+                    }.padding(6)
+                }
+                .onChange(of: active) { if let active { scroll.scrollTo(active.id) } }
             }
         }
+        #if os(iOS)
         .onAppear { focused = true }
-        .onChange(of: search) { selected = filtered.firstIndex { $0.available(in: model) } ?? 0 }
+        #endif
+        .onChange(of: search) { selected = matches.firstIndex { $0.available(in: model) } ?? 0 }
         #if os(macOS)
         .onExitCommand { model.sheet = nil }
-        .frame(width: 460, height: 460)
+        .frame(width: 492, height: min(409, max(112, 59 + CGFloat(matches.count) * 35)))
+        .foregroundStyle(MailColor.ink)
+        .background(MailColor.paper, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(MailColor.line, lineWidth: 1))
+        .shadow(color: .black.opacity(0.19), radius: 26, y: 12)
+        #endif
+    }
+
+    private func row(_ command: MailCommand, active: Bool) -> some View {
+        let name = command.label(in: model)
+        let (_, icon, hint) = command.spec
+        let enabled = command.available(in: model)
+        return Button { run(command) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon).frame(width: 20)
+                    .foregroundStyle(enabled && active ? MailColor.focus : MailColor.secondary)
+                Text(name).foregroundStyle(enabled ? MailColor.ink : MailColor.secondary)
+                Spacer(minLength: 6)
+                #if os(macOS)
+                Text(hint).font(.system(size: 12, design: .monospaced)).foregroundStyle(MailColor.secondary)
+                #endif
+            }
+            .padding(.horizontal, 10)
+            #if os(macOS)
+            .frame(height: 35)
+            #else
+            .frame(minHeight: 46)
+            #endif
+            .contentShape(Rectangle())
+            .background(active && enabled ? MailColor.selected : .clear, in: RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain).disabled(!enabled)
+        .id(command.id)
+        .accessibilityLabel(name).accessibilityIdentifier("commands." + command.id)
+        .accessibilityAddTraits(active && enabled ? .isSelected : [])
+        #if os(macOS)
+        // Scrolling new rows under a stationary pointer must never change Return's target.
+        .background(hover == command && enabled && !active ? MailColor.secondary.opacity(0.07) : .clear,
+                    in: RoundedRectangle(cornerRadius: 5))
+        .onHover { inside in
+            if inside { hover = command }
+            else if hover == command { hover = nil }
+        }
         #endif
     }
 
     private func advance(_ delta: Int) {
-        guard !filtered.isEmpty else { return }
-        for n in 1...filtered.count {
-            let i = (selected + n * delta + filtered.count) % filtered.count
-            if filtered[i].available(in: model) { selected = i; return }
+        let commands = filtered
+        guard !commands.isEmpty else { return }
+        for n in 1...commands.count {
+            let i = (selected + n * delta + commands.count) % commands.count
+            if commands[i].available(in: model) { selected = i; return }
         }
     }
+
     private func run(_ command: MailCommand) {
         guard command.available(in: model) else { return }
-        if command == .help { search = ""; selected = 0; return }
+        #if os(macOS)
+        model.sheet = nil
+        command.run(in: model)
+        #else
         model.afterSheet = command
         model.sheet = nil
+        #endif
     }
 }

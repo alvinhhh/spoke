@@ -107,6 +107,8 @@ final class SuggestionSessionTests: XCTestCase {
         await fulfillment(of: [ended], timeout: 2)
         XCTAssertEqual(session.text, "Early")
         XCTAssertEqual(session.phase, .stopped)
+        XCTAssertFalse(session.isAcceptable)
+        XCTAssertNil(session.accept(.replaceMessage, into: reply(""), reviewedMessage: "", threadVersion: "v1"))
     }
 
     func testClearingOrStoppingRightAwayNeverCallsTheHandler() async {

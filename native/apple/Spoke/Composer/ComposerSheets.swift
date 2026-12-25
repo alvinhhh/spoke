@@ -42,7 +42,7 @@ struct TimeSheet: View {
         ComposerSheetFrame(title: title) {
             Text(explanation)
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(MailColor.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(options) { option in
                 Button { choose(option.date) } label: {
@@ -50,11 +50,11 @@ struct TimeSheet: View {
                         HStack {
                             Text(option.title)
                             Spacer(minLength: 16)
-                            Text(option.date.composerText).foregroundStyle(.secondary)
+                            Text(option.date.composerText).foregroundStyle(MailColor.secondary)
                         }
                         VStack(alignment: .leading) {
                             Text(option.title)
-                            Text(option.date.composerText).foregroundStyle(.secondary)
+                            Text(option.date.composerText).foregroundStyle(MailColor.secondary)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -105,7 +105,7 @@ struct SnippetSheet: View {
     var body: some View {
         ComposerSheetFrame(title: "Insert snippet") {
             if snippets.isEmpty {
-                Text("There are no snippets for this account yet.").foregroundStyle(.secondary)
+                Text("There are no snippets for this account yet.").foregroundStyle(MailColor.secondary)
             } else {
                 TextField("Search snippets", text: $query)
                     .textFieldStyle(.roundedBorder)
@@ -114,13 +114,13 @@ struct SnippetSheet: View {
                     .onKeyPress(.downArrow) { move(1) }
                     .onKeyPress(.upArrow) { move(-1) }
                 if matches.isEmpty {
-                    Text("No snippets match “\(query)”.").foregroundStyle(.secondary)
+                    Text("No snippets match “\(query)”.").foregroundStyle(MailColor.secondary)
                 }
                 ForEach(matches) { snippet in
                     Button { insert(snippet) } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: snippet.name).font(.headline)
-                            Text(verbatim: snippet.text).lineLimit(2).foregroundStyle(.secondary)
+                            Text(verbatim: snippet.text).lineLimit(2).foregroundStyle(MailColor.secondary)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(8)

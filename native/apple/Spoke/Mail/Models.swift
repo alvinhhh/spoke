@@ -1,6 +1,33 @@
 import Foundation
 
-enum MailProvider: String, Codable, Sendable { case gmail, graph }
+enum MailProvider: String, Codable, Sendable {
+    case gmail, graph, imap, pop3
+    var title: String {
+        switch self {
+        case .gmail: "Google"
+        case .graph: "Microsoft"
+        case .imap: "IMAP"
+        case .pop3: "POP3"
+        }
+    }
+
+    var isStandard: Bool { self == .imap || self == .pop3 }
+}
+
+struct MailServerSettings: Codable, Sendable, Equatable {
+    var provider: MailProvider
+    var email, username, incomingHost: String
+    var incomingPort: Int
+    var smtpUsername, smtpHost: String
+    var smtpPort: Int
+    var startTls: Bool
+}
+
+struct MailSettingsResult: Decodable, Sendable {
+    let provider: MailProvider?
+    let settings: MailServerSettings?
+    let restriction: String?
+}
 
 struct MailAccount: Codable, Identifiable, Hashable, Sendable {
     let id: String
@@ -28,6 +55,10 @@ struct MailRow: Codable, Hashable, Identifiable, Sendable {
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
 }
 
+struct BodyRun: Codable, Equatable, Sendable {
+    let start, length, style: Int
+}
+
 struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     let id, accountId, threadId, internetId, inReplyTo: String
     let references: [String]
@@ -37,6 +68,10 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     let attachments: [ComposeAttachment]
     let labels: [String]
     let unread, starred: Bool
+    var bodyRuns: [BodyRun]? = nil
+    var remoteImages: Int? = nil
+    var suspectedTrackers: Int? = nil
+    var receiptRequested: Bool? = nil
     let folder: String
     var sender: String { senderName.isEmpty ? from : senderName }
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
@@ -83,9 +118,31 @@ struct DeliveryIssues: Decodable, Sendable {
     let uncertain: [Unconfirmed]
     let earlier: [Earlier]
 }
+struct AddressChange: Decodable, Equatable, Sendable {
+    let accountId, previousAddress, newAddress, challenge: String
+    let expiresAt: Int64
+
+    func matches(_ account: MailAccount, at time: Date = Date()) -> Bool {
+        !account.sample && !account.provider.isStandard && account.id == accountId
+            && account.email == previousAddress && !newAddress.isEmpty && !challenge.isEmpty
+            && previousAddress.caseInsensitiveCompare(newAddress) != .orderedSame
+            && Double(expiresAt) > time.timeIntervalSince1970
+    }
+
+    var request: MailRequest {
+        .init(op: "confirmAddress", accountId: accountId, previousAddress: previousAddress,
+              newAddress: newAddress, challenge: challenge)
+    }
+}
+
 struct MailStatus: Decodable, Sendable {
+    var addressChange: AddressChange?
     let incomplete, offline, localAI: Bool
+    let deviceModel: Bool?
     let pending, failed: Int
+    var lostEdits: Int?
+    var outgoingError: String?
+    var retryableChanges: Int { max(0, failed - (lostEdits ?? 0)) }
     let conflicts: [String]
     let retryAfter: Int64?
 }
@@ -97,7 +154,12 @@ struct MailProposal: Decodable, Sendable {
     let proposalId: String?
     let expiresAt: Int64?
 }
-struct ProviderResult: Decodable, Sendable { let more: Bool; let changed: Int; let incomplete: Bool? }
+struct ProviderResult: Decodable, Sendable {
+    let more: Bool
+    let changed: Int
+    let incomplete: Bool?
+    var outgoingError: String?
+}
 struct AuthorizationStart: Decodable, Sendable { let url: URL; let session: String }
 struct AuthorizationTokens: Codable, Sendable { let accessToken, refreshToken: String; let expiresAt: Int64 }
 struct MailFilters: Decodable, Sendable {
@@ -171,19 +233,31 @@ struct MailRequest: Encodable, Sendable {
     var token, expectedId, session, clientId, refreshToken, instruction, category, name, text: String?
     var sender, proposalId, editedBody, internetId: String?
     var confirmed: Bool?
+    var settings: MailServerSettings?
+    var appPassword: String?
+    var background: Bool?
+    var email: String?
+    var previousAddress, newAddress, challenge: String?
 }
 struct MailFailure: LocalizedError, Equatable, Sendable {
     let code: String
     var errorDescription: String? {
         switch code {
         case "invalid": return "Check the address, dates and attachment size."
+        case "native": return "This version of Spoke needs a matching mail engine. Reinstall the app."
         case "storage": return "Couldn’t unlock the mail cache. Unlock this device and try again."
+        case "certificate": return "Can’t verify the mail server certificate. Check the server name and device clock."
         case "offline": return "Offline. Showing cached mail."
+        case "smtpLogin": return "Sending paused. Sign in again to the outgoing server."
+        case "smtpUnavailable": return "Outgoing server unavailable. Queued messages will retry."
         case "unauthorized": return "Sign in again to refresh this account."
         case "denied": return "Access wasn’t granted."
+        case "syncBusy": return "Sync is in progress. Try again when it finishes."
+        case "addressChanged": return "Your mail address changed. Sign in again in Settings to review it."
         case "wrongAccount": return "The account changed. Reopen the original account."
         case "chooseSender": return "Choose the receiving address before replying."
         case "conflict": return "This item changed. Refresh and review it before continuing."
+        case "cleanup": return "The account was removed. Spoke will retry deleting its saved sign-in."
         case "unsent": return "This account has unsent drafts or queued mail."
         case "uncertain": return "Delivery is uncertain. Check Sent before trying again."
         case "rateLimited": return "The provider asked Spoke to wait. Refresh will resume later."

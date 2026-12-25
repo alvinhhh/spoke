@@ -4,7 +4,7 @@ A user with an eligible ChatGPT plan can sign in and have a model draft a reply 
 
 Spoke talks to OpenAI directly with the user's own plan. It never uses an API key, and it never calls a model by itself. Only `verify` and `approve` send a model request, each from one button.
 
-The op exists on macOS, Windows and Linux. Linux answers `unavailable`, because Spoke has no protected credential store there. iOS and Android have no such op.
+The op exists on macOS, Windows and Linux. Linux answers `unavailable`, because Spoke has no protected credential store there. iOS and Android have no such op. The separate [mobile browser test](mobile-authorization.md) checks local redirects without requesting a grant.
 
 ## Commands
 

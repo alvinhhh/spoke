@@ -248,6 +248,10 @@ struct SuggestionSource: Equatable, Hashable, Sendable, Identifiable {
 enum SuggestionEvent: Equatable, Sendable {
     /// More text, added to the end of the suggestion.
     case text(String)
+    /// Replaces the provisional stream with the body cleared for review.
+    case reviewText(String)
+    /// The same text with the engine's division of the draft, which decides where it goes.
+    case split(DraftSplit)
     case source(SuggestionSource)
     /// Something the suggestion could not know, for the user to answer.
     case question(String)
@@ -256,15 +260,25 @@ enum SuggestionEvent: Equatable, Sendable {
 typealias SuggestionHandler =
     @MainActor (SuggestionRequest) async throws -> AsyncThrowingStream<SuggestionEvent, Error>
 
+enum WritingTool: String, Identifiable, Sendable {
+    case templates = "Local templates"
+    case device = "Apple Intelligence"
+    var id: String { rawValue }
+}
+
 /// Suggestion settings from the host. Off unless the host says otherwise.
 struct ComposerAssistance {
     var access: ComposerAIAccess
+    var tool: WritingTool
+    var tools: [WritingTool]
+    var select: (@MainActor (WritingTool) -> Void)?
     /// Changes whenever the thread gets a new message. Older suggestions can then no longer
     /// be accepted.
     var threadVersion: String?
     /// Must check consent again before anything leaves the device. The stream's
     /// `onTermination` runs when the user stops the suggestion.
     var request: SuggestionHandler?
+    var prepared: Bool
     var check: (@MainActor (UUID, ComposeDraft, String) async throws -> Void)?
     var dismiss: (@MainActor () -> Void)?
 
@@ -272,13 +286,21 @@ struct ComposerAssistance {
 
     init(
         access: ComposerAIAccess = .off,
+        tool: WritingTool = .templates,
+        tools: [WritingTool] = [],
+        select: (@MainActor (WritingTool) -> Void)? = nil,
         threadVersion: String? = nil,
+        prepared: Bool = false,
         request: SuggestionHandler? = nil,
         check: (@MainActor (UUID, ComposeDraft, String) async throws -> Void)? = nil,
         dismiss: (@MainActor () -> Void)? = nil
     ) {
         self.access = access
+        self.tool = tool
+        self.tools = tools
+        self.select = select
         self.threadVersion = threadVersion
+        self.prepared = prepared
         self.request = request
         self.check = check
         self.dismiss = dismiss

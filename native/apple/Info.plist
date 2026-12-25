@@ -12,11 +12,17 @@
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Spoke connects to your paired device to exchange draft suggestions you approve.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Scan the pairing code shown in Spoke on your Mac.</string>
     <key>UILaunchScreen</key><dict/>
     <key>UISupportedInterfaceOrientations</key>
     <array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationPortraitUpsideDown</string></array>
     <key>UIBackgroundModes</key><array><string>fetch</string></array>
     <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>org.spoke.mail.refresh</string></array>
+    <key>SpokeBenchmarkBuild</key><string>$(SPOKE_BENCHMARK_BUILD)</string>
+    <key>SpokeBenchmarkFixture</key><string>$(SPOKE_BENCHMARK_FIXTURE)</string>
     <key>SpokeGoogleClientID</key><string>$(SPOKE_GOOGLE_CLIENT_ID)</string>
     <key>SpokeMicrosoftClientID</key><string>$(SPOKE_MICROSOFT_CLIENT_ID)</string>
     <key>CFBundleURLTypes</key>

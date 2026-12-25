@@ -4,8 +4,53 @@ cd "$(dirname "$0")/../native/apple"
 platform="${1:-macos}"
 config="${2:-Release}"
 spec="${SPOKE_APPLE_SPEC:-project.yml}"
+python3 ../../scripts/apple_registration.py "$platform" "$config"
 xcodegen generate --spec "$spec"
-args=(-project Spoke.xcodeproj -derivedDataPath "../../target/apple-$config" -configuration "$config" -quiet)
+derived="../../target/apple-$config"
+if [ "${SPOKE_BENCHMARK:-0}" = 1 ]; then
+  derived="../../target/apple-benchmark-$config"
+fi
+if [ "${SPOKE_CALLBACK_PROBE:-0}" = 1 ]; then
+  derived="../../target/apple-probe-$config"
+fi
+args=(-project Spoke.xcodeproj -derivedDataPath "$derived" -configuration "$config" -quiet -jobs "${SPOKE_BUILD_JOBS:-2}" SPOKE_RUST_PROFILE="${SPOKE_RUST_PROFILE:-release}")
+if [ "${SPOKE_BENCHMARK:-0}" = 1 ]; then
+  lib="../../target/benchmark-rust"
+  case "$platform" in
+    simulator) lib="$lib/aarch64-apple-ios-sim" ;;
+    ios) lib="$lib/aarch64-apple-ios" ;;
+  esac
+  lib="$lib/${SPOKE_RUST_PROFILE:-release}/libspoke.a"
+  test -s "$lib" || { echo "Build the benchmark Rust library first" >&2; exit 1; }
+  fixture=$(cd ../.. && shasum -a 256 crates/{mail-fixture/src/lib.rs,core/src/benchmark.rs,store/src/{schema.sql,mail.rs}} | shasum -a 256 | cut -d' ' -f1)
+  build=$({ find Spoke -name '*.swift' -print | LC_ALL=C sort | while read -r file; do shasum -a 256 "$file"; done
+            shasum -a 256 "$lib" "$spec" Info.plist; } | shasum -a 256 | cut -d' ' -f1)
+  args+=("SPOKE_BENCHMARK_BUILD=$build" "SPOKE_BENCHMARK_FIXTURE=$fixture")
+  args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_DEVELOPMENT SPOKE_BENCHMARK" PRODUCT_BUNDLE_IDENTIFIER=org.spoke.benchmark "SPOKE_RUST_ROOT=\$(SRCROOT)/../../target/benchmark-rust")
+fi
+if [ "${SPOKE_CALLBACK_PROBE:-0}" = 1 ]; then
+  args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_CALLBACK_PROBE"
+         PRODUCT_BUNDLE_IDENTIFIER=org.spoke.mail.probe INFOPLIST_FILE=CallbackInfo.plist "SPOKE_RUST_ROOT=\$(SRCROOT)/../../target/probe-rust")
+fi
+if [ "${SPOKE_SAMPLE:-0}" = 1 ]; then
+  if [ "$platform" != macos ] || [ "$spec" != project.yml ] || [ "${SPOKE_BENCHMARK:-0}" != 0 ]; then
+    echo "The standalone sample uses the macOS development project without benchmarks." >&2
+    exit 2
+  fi
+  args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_DEVELOPMENT SPOKE_SAMPLE" PRODUCT_BUNDLE_IDENTIFIER=org.spoke.mail.sample)
+fi
+if [ "$platform" = test ]; then
+  args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_TEST_HOST")
+fi
+if [ "$spec" = registered.yml ]; then
+  resolved=Spoke.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+  mkdir -p "$resolved"
+  cp Package.resolved "$resolved/"
+  args+=(-disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile)
+  for setting in SPOKE_GOOGLE_CLIENT_ID SPOKE_GOOGLE_REVERSE_ID SPOKE_MICROSOFT_CLIENT_ID DEVELOPMENT_TEAM; do
+    if [ -n "${!setting:-}" ]; then args+=("$setting=${!setting}"); fi
+  done
+fi
 case "$platform" in
   macos) xcodebuild "${args[@]}" -scheme SpokeMac -destination 'platform=macOS,arch=arm64' build ;;
   simulator) xcodebuild "${args[@]}" -scheme SpokeMobile -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' build ;;
@@ -13,3 +58,12 @@ case "$platform" in
   test) xcodebuild "${args[@]}" -scheme SpokeTest -destination 'platform=macOS,arch=arm64' test ;;
   *) echo "Expected macos, simulator, ios or test" >&2; exit 2 ;;
 esac
+
+if [ "$spec" = registered.yml ] && [ "$platform" != test ]; then
+  case "$platform" in
+    macos) suffix= ;;
+    simulator) suffix=-iphonesimulator ;;
+    ios) suffix=-iphoneos ;;
+  esac
+  python3 ../../scripts/apple_registration.py "$platform" "$config" "$derived/Build/Products/$config$suffix/Spoke.app"
+fi

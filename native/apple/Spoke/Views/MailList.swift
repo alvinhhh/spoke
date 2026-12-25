@@ -45,20 +45,22 @@ struct MailList: View {
     @AppStorage("leadingAction") var leadingAction = SwipeCommand.read
     @AppStorage("trailingAction") var trailingAction = SwipeCommand.archive
     @FocusState private var search: Bool
+    @State private var searchOpen = false
     @Environment(\.dynamicTypeSize) var typeSize
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var size
     #endif
 
     var body: some View {
-        @Bindable var model = model
         VStack(spacing: 0) {
+            #if os(iOS)
             header
-            if model.incomplete || model.offline || model.remoteLimited || !model.syncIssues.isEmpty {
-                syncStatus
-            }
-            Divider()
-            if model.rows.isEmpty && !model.fetching {
+            #endif
+            CoverageNotice()
+            if model.rows.isEmpty && !model.fetching && !model.offline && !model.incomplete
+                && model.folder == .inbox && model.query.isEmpty && !model.remoteLimited {
+                ClearedInbox()
+            } else if model.rows.isEmpty && !model.fetching {
                 ContentUnavailableView {
                     Label(model.query.isEmpty ? "No conversations" : "No local matches", systemImage: model.query.isEmpty ? "tray" : "magnifyingglass")
                 } description: {
@@ -71,122 +73,94 @@ struct MailList: View {
             } else {
                 conversations
             }
-            if model.selecting || !model.marked.isEmpty { bulkBar }
+            if model.selecting || !model.marked.isEmpty { SelectionTools() }
             #if os(iOS)
             if !model.selecting && model.marked.isEmpty { mobileBar }
             #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ComposerStyle.surface)
+        #if os(iOS)
         .onChange(of: model.searchFocus) {
-            if model.searchFocus { search = true; model.searchFocus = false }
+            if model.searchFocus { searchOpen = true; model.searchFocus = false }
         }
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
     }
 
+    #if os(iOS)
     private var header: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 11) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(model.heading).font(.title2.bold()).lineLimit(1).accessibilityAddTraits(.isHeader)
-                    #if os(macOS)
-                    if model.accountId != nil {
-                        Text(model.searchScope).font(.caption).foregroundStyle(MailColor.secondary).lineLimit(1)
+        HStack(spacing: 6) {
+            if searchOpen || !model.query.isEmpty {
+                HStack(spacing: 9) {
+                    SearchFilterIcon { search = true }
+                    TextField("Search " + model.searchScope, text: Binding(get: { model.query }, set: { model.search($0) }))
+                        .textFieldStyle(.plain).focused($search).onAppear { search = true }
+                        .accessibilityIdentifier("mail.search")
+                        .autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.search)
+                        .onSubmit { search = false }
+                    if !model.query.isEmpty && model.accountId != nil {
+                        Button { model.sheet = .saved } label: { Image(systemName: "bookmark").touchTarget() }
+                            .buttonStyle(.plain).accessibilityLabel("Save search")
                     }
-                    #endif
-                }
-                #if os(iOS)
-                Button { model.sheet = .folders } label: {
-                    HStack(spacing: 5) {
-                        Text(model.searchScope).lineLimit(1).truncationMode(.middle)
-                        Image(systemName: "chevron.down").font(.caption.weight(.semibold))
-                    }.font(.subheadline.weight(.medium)).touchTarget()
-                }.accessibilityLabel("Mailboxes, " + model.searchScope)
-                #endif
-                Spacer()
-                if model.fetching || model.syncing { ProgressView().controlSize(.small) }
-                #if os(macOS)
-                Button { model.sheet = .commands } label: {
-                    Text("⌘K").font(.callout.weight(.medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 7).padding(.vertical, 4)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(.secondary.opacity(0.25)))
-                }.buttonStyle(.plain).accessibilityLabel("Commands").help("Commands and shortcuts")
-                #endif
+                }.padding(.leading, 12).frame(minHeight: 44)
+                    .background(MailColor.field, in: RoundedRectangle(cornerRadius: 11))
+                Button("Cancel") { model.search(""); search = false; searchOpen = false }.touchTarget().fixedSize()
+            } else {
                 Menu {
-                    Button(model.selecting ? "Cancel selection" : "Select messages") {
+                    Button("All accounts") { model.navigate(model.folder, account: nil) }
+                    Divider()
+                    ForEach(model.accounts) { account in
+                        Button(account.email) { model.navigate(model.folder, account: account.id) }
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        Text(model.heading).font(.title2.weight(.semibold)).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                        if let account = model.selectedAccount {
+                            Text(account.shortName).font(.footnote).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                        }
+                    }.touchTarget()
+                }.buttonStyle(.plain).accessibilityLabel(model.heading + ", " + model.searchScope + ", switch account")
+                Spacer(minLength: 0)
+                if model.fetching || model.syncing { ProgressView().controlSize(.small) }
+                Button { searchOpen = true } label: { Image(systemName: "magnifyingglass").touchTarget() }
+                    .accessibilityLabel("Search").accessibilityIdentifier("search")
+                Menu {
+                    Button(model.selecting ? "Cancel selection" : "Select conversations") {
                         model.marked.removeAll()
                         model.selecting.toggle()
                     }
                     Button("Refresh") { model.reload(); model.refresh() }
                     Button(compact ? "Comfortable rows" : "Compact rows") { compact.toggle() }
-                    if model.accountId != nil {
-                        Button("Saved searches") { model.sheet = .saved }
-                    }
+                    Button("Commands") { model.sheet = .commands }
+                    if model.accountId != nil { Button("Saved searches") { model.sheet = .saved } }
                     Button("Settings") { model.sheet = .options }
-                } label: { Image(systemName: "ellipsis.circle").font(.title3).touchTarget() }
-                    .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Inbox options")
+                } label: { Image(systemName: "ellipsis").touchTarget() }.accessibilityLabel("Inbox options")
             }
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search mail", text: Binding(get: { model.query }, set: { model.search($0) }), prompt: Text("Search mail").foregroundColor(MailColor.fieldHint))
-                    .textFieldStyle(.plain).focused($search)
-                    .accessibilityIdentifier("mail.search")
-                    .onSubmit { search = false }
-                    #if os(iOS)
-                    .autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.search)
-                    #else
-                    .onExitCommand { search = false; if !model.query.isEmpty { model.search("") } }
-                    #endif
-                if model.query.isEmpty {
-                    #if os(macOS)
-                    Text("/").font(.callout.monospaced()).foregroundStyle(.secondary)
-                    #endif
-                } else {
-                    if model.accountId != nil {
-                        Button { model.sheet = .saved } label: { Image(systemName: "bookmark") }
-                            .buttonStyle(.plain).accessibilityLabel("Save search")
-                    }
-                    Button { model.search(""); search = false } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Clear search")
-                }
-            }
-            .padding(.horizontal, 11)
-            #if os(macOS)
-            .frame(minHeight: 33)
-            #else
-            .frame(minHeight: 44)
-            #endif
-            .background(MailColor.field, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(search ? ComposerStyle.accent : .clear, lineWidth: 1.5))
-            .contentShape(Rectangle())
-            .onTapGesture { search = true }
-            if search && model.query.isEmpty {
-                Text("from:  to:  subject:  after:  before:  has:attachment")
-                    .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }.padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 12)
+        }
+        .foregroundStyle(.primary)
+        .padding(.leading, 21).padding(.trailing, 13).padding(.top, 5).padding(.bottom, 6)
     }
-
-    private var syncStatus: some View {
-        let warning = model.syncIssues.first(where: { model.accountId == nil || model.accountId == $0.key })?.value
-        let status = warning ?? (model.offline ? "Offline · Cached mail only" :
-            (model.remoteLimited ? "More results may be available online" : "Syncing older mail · Partial results"))
-        return HStack {
-            Image(systemName: model.offline ? "wifi.slash" : "arrow.triangle.2.circlepath")
-            Text(status)
-            Spacer()
-            if warning != nil { Button("Accounts") { model.sheet = .options }.buttonStyle(.borderless) }
-        }.font(.caption).padding(.horizontal, 16).padding(.bottom, 10)
-    }
+    #endif
 
     private var conversations: some View {
         ScrollViewReader { scroll in
             List {
-                ForEach(model.rows) { row in
+                ForEach(Array(model.rows.enumerated()), id: \.element.id) { i, row in
+                    if i == 0 || model.rows[i - 1].day != row.day {
+                        InboxDay(row: row, first: i == 0)
+                            .listRowBackground(Color.clear).listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 22))
+                    }
                     messageRow(row)
+                        #if SPOKE_BENCHMARK
+                        .background { if i == 0 || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, model.query, first: i == 0)) } }
+                        #endif
                         .id(row.id)
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 0, leading: 7, bottom: 0, trailing: 7))
+                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                         .onAppear {
                             if row.id == model.rows.last?.id && model.more && !model.fetching { model.reload(nextPage: true) }
                         }
@@ -201,6 +175,11 @@ struct MailList: View {
                 if let key = model.selection { scroll.scrollTo(key) }
                 #endif
             }
+            #if SPOKE_BENCHMARK
+            .onChange(of: model.benchmarkVictim) {
+                if let key = model.benchmarkVictim { scroll.scrollTo(key, anchor: .center) }
+            }
+            #endif
             .onChange(of: model.query) { if let key = model.rows.first?.id { scroll.scrollTo(key, anchor: .top) } }
             #if os(iOS)
             .refreshable { model.refresh(); await model.waitForRefresh(); model.reload() }
@@ -210,9 +189,13 @@ struct MailList: View {
     }
 
     private func messageRow(_ row: MailRow) -> some View {
-        let account = model.accounts.first { $0.id == row.accountId }
+        let account = model.accountId != nil ? nil : model.accounts.first { $0.id == row.accountId }
         let checked = model.marked.contains(row.id)
+        #if os(macOS)
         let selected = row.id == model.selection && !model.selecting
+        #else
+        let selected = size == .regular && row.id == model.selection && !model.selecting
+        #endif
         return HStack(alignment: .top, spacing: 6) {
             if model.selecting {
                 Button { mark(row) } label: {
@@ -235,9 +218,9 @@ struct MailList: View {
             .accessibilityIdentifier("thread." + row.accountId + "." + row.threadId)
             .accessibilityAddTraits(checked || selected ? .isSelected : [])
         }
-        .padding(.horizontal, 8).padding(.vertical, compact ? 7 : 10)
-        .background((selected || checked) ? MailColor.selected : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(alignment: .bottom) { if !selected && !checked { Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.leading, 22) } }
+        .padding(.leading, 8).padding(.trailing, 22).padding(.vertical, compact ? 9 : 12)
+        .background((selected || checked) ? MailColor.selected : Color.clear)
+        .overlay(alignment: .bottom) { if !selected && !checked { Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.horizontal, 22) } }
         .contextMenu {
             Button(checked ? "Deselect" : "Select") { mark(row) }
             ForEach(SwipeCommand.allCases) { item in
@@ -259,35 +242,26 @@ struct MailList: View {
         Button { item.run(row, in: model) } label: { Label(item.title, systemImage: item.icon(row)) }.tint(item.color)
     }
 
-    private var bulkBar: some View {
-        HStack(spacing: 17) {
-            Button("Done") { model.marked.removeAll(); model.selecting = false }
-            Text("\(model.marked.count)").monospacedDigit()
-            Spacer()
-            Group {
-                Button { model.perform(.archive, label: "Archived") } label: { Image(systemName: "archivebox") }.accessibilityLabel("Archive")
-                Button { model.perform(.read(true), label: "Marked read") } label: { Image(systemName: "envelope.open") }.accessibilityLabel("Mark read")
-                Button { model.perform(.trash, label: "Moved to Trash") } label: { Image(systemName: "trash") }.accessibilityLabel("Move to Trash")
-            }.disabled(model.marked.isEmpty)
-        }.buttonStyle(.borderless).padding(15).background(.bar)
-    }
-
+    #if os(iOS)
     private var mobileBar: some View {
-        HStack {
-            Button { model.sheet = .folders } label: { Label("Mailboxes", systemImage: "tray.full").touchTarget() }
-            Spacer()
-            Button { model.sheet = .commands } label: { Image(systemName: "command").touchTarget() }.accessibilityLabel("Commands")
-            Spacer()
+        HStack(spacing: 12) {
+            Button { model.sheet = .folders } label: { Image(systemName: "tray.full").touchTarget() }
+                .accessibilityLabel("Mailboxes")
             if !model.outbox.isEmpty {
-                Button { model.sheet = .outbox } label: { Label("\(model.outbox.count)", systemImage: "tray.and.arrow.up") }
-                Spacer()
+                Button { model.sheet = .outbox } label: {
+                    Label("\(model.outbox.count)", systemImage: "tray.and.arrow.up").touchTarget()
+                }.accessibilityLabel("Outbox, \(model.outbox.count)")
             }
-            Button { model.compose() } label: { Label("Compose", systemImage: "square.and.pencil").touchTarget() }
-                .fontWeight(.semibold).accessibilityIdentifier("compose")
-        }.padding(.horizontal, 20).frame(minHeight: 52).background(.bar)
-            .labelStyle(.automatic)
-            .font(.callout.weight(.medium))
+            Spacer()
+            if model.isSample { Text("Sample inbox").font(.footnote).foregroundStyle(MailColor.secondary) }
+            Spacer()
+            Button { model.compose() } label: { Image(systemName: "square.and.pencil").touchTarget() }
+                .accessibilityLabel("Compose").accessibilityIdentifier("compose")
+        }.padding(.horizontal, 14).frame(minHeight: 52)
+            .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
+            .font(.title3).foregroundStyle(.primary)
     }
+    #endif
 }
 
 struct ConversationLabel: View {
@@ -298,7 +272,7 @@ struct ConversationLabel: View {
     private var large: Bool { textSize.isAccessibilitySize }
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Circle().fill(row.unread ? ComposerStyle.accent : .clear).frame(width: 7, height: 7)
+            Circle().fill(row.unread ? MailColor.focus : .clear).frame(width: 7, height: 7)
                 .alignmentGuide(.firstTextBaseline) { d in d[.bottom] + 1.5 }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -308,22 +282,21 @@ struct ConversationLabel: View {
                         Text("\(row.count)").monospacedDigit().font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
                     }
                     Spacer(minLength: 3)
-                    if !large { indicators }
+                    if !large { identity; indicators }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(row.subject.isEmpty ? "(No subject)" : row.subject)
                         .font(.subheadline.weight(row.unread ? .medium : .regular))
                         .lineLimit(large ? nil : 1)
-                    if compact { Spacer(minLength: 4); identity }
+
                 }
                 if !compact {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        identity
-                        Text(row.preview).lineLimit(large ? 3 : 1).font(.subheadline).foregroundStyle(MailColor.secondary)
+                        Text(verbatim: row.preview).lineLimit(large ? 3 : 1).font(.subheadline).foregroundStyle(MailColor.secondary)
                             .layoutPriority(-1)
                     }
                 }
-                if large { HStack { indicators } }
+                if large { HStack { identity; indicators } }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -331,7 +304,7 @@ struct ConversationLabel: View {
     }
     @ViewBuilder private var identity: some View {
         if let account {
-            Text(account.shortName).font(.caption.weight(.semibold)).foregroundStyle(account.color)
+            Text(account.shortName).font(.caption).foregroundStyle(MailColor.secondary)
                 .lineLimit(1).truncationMode(.middle).frame(maxWidth: account.sample ? nil : 105, alignment: .leading)
                 .layoutPriority(1)
         }
@@ -339,7 +312,7 @@ struct ConversationLabel: View {
     @ViewBuilder private var indicators: some View {
         if row.hasAttachments { Image(systemName: "paperclip").font(.caption).foregroundStyle(MailColor.secondary) }
         if row.starred { Image(systemName: "star.fill").font(.caption).foregroundStyle(MailColor.flag) }
-        Text(row.date, format: Calendar.current.isDateInToday(row.date) ? .dateTime.hour().minute() : .dateTime.month(.abbreviated).day())
+        Text(row.date, format: .dateTime.hour().minute())
             .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary)
     }
 }

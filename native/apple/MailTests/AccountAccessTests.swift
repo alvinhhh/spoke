@@ -1,0 +1,1303 @@
+#if os(macOS)
+import AppKit
+import XCTest
+@testable import Spoke
+
+private final class FakeKeychain: Keychain, @unchecked Sendable {
+    enum Action { case add, copy, update, delete }
+    struct Entry: Equatable {
+        let service, account, group: String
+        var value: Data
+    }
+
+    private let usesDataProtection: Bool
+    private let lock = NSLock()
+    private var stored = [Entry]()
+    private var log = [Action]()
+    private var defaultGroup = "group.first"
+    private var refusal: (Action, String) -> OSStatus? = { _, _ in nil }
+
+    init(usesDataProtection: Bool = true) { self.usesDataProtection = usesDataProtection }
+
+    var entries: [Entry] { lock.withLock { stored } }
+    var actions: [Action] { lock.withLock { log } }
+    var writes: Int { actions.filter { $0 != .copy }.count }
+
+    func names(_ prefix: String) -> [String] { entries.map(\.account).filter { $0.hasPrefix(prefix) } }
+    func clear() { lock.withLock { stored = [] } }
+    func plant(_ service: String, _ account: String) {
+        lock.withLock { stored.append(Entry(service: service, account: account, group: defaultGroup, value: Data([1]))) }
+    }
+    func moveDefaultGroup(to group: String) { lock.withLock { defaultGroup = group } }
+    func refuse(_ rule: @escaping (Action, String) -> OSStatus?) { lock.withLock { refusal = rule } }
+    func allow() { refuse { _, _ in nil } }
+
+    private func begin(_ action: Action, _ request: [CFString: Any]) -> OSStatus? {
+        XCTAssertEqual(request[kSecClass] as? String, kSecClassGenericPassword as String)
+        XCTAssertEqual(request[kSecUseDataProtectionKeychain] as? Bool, usesDataProtection ? true : nil)
+        XCTAssertEqual(request[kSecAttrSynchronizable] as? Bool, usesDataProtection ? false : nil)
+        log.append(action)
+        return refusal(action, request[kSecAttrAccount] as? String ?? "")
+    }
+
+    private func matches(_ request: [CFString: Any]) -> [Int] {
+        stored.indices.filter { index in
+            [(kSecAttrService, stored[index].service), (kSecAttrAccount, stored[index].account), (kSecAttrAccessGroup, stored[index].group)]
+                .allSatisfy { key, value in request[key].map { $0 as? String == value } ?? true }
+        }
+    }
+
+    func add(_ item: [CFString: Any]) -> OSStatus {
+        lock.withLock {
+            if let status = begin(.add, item) { return status }
+            XCTAssertEqual(item[kSecAttrAccessible] as? String, usesDataProtection ? kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String : nil)
+            let entry = Entry(service: item[kSecAttrService] as! String, account: item[kSecAttrAccount] as! String,
+                              group: item[kSecAttrAccessGroup] as? String ?? defaultGroup, value: item[kSecValueData] as! Data)
+            let isTaken = stored.contains { $0.service == entry.service && $0.account == entry.account && $0.group == entry.group }
+            if !isTaken { stored.append(entry) }
+            return isTaken ? errSecDuplicateItem : errSecSuccess
+        }
+    }
+
+    func copy(_ query: [CFString: Any], _ result: inout CFTypeRef?) -> OSStatus {
+        lock.withLock {
+            if let status = begin(.copy, query) { return status }
+            let found = matches(query).map { stored[$0] }
+            guard let first = found.first else { return errSecItemNotFound }
+            if query[kSecReturnData] as? Bool == true {
+                result = first.value as CFData
+                return errSecSuccess
+            }
+            let attributes = found.map { [kSecAttrService: $0.service, kSecAttrAccount: $0.account, kSecAttrAccessGroup: $0.group] }
+            let isAll = query[kSecMatchLimit] as? String == kSecMatchLimitAll as String
+            result = isAll ? attributes as CFArray : attributes[0] as CFDictionary
+            return errSecSuccess
+        }
+    }
+
+    func update(_ query: [CFString: Any], _ change: [CFString: Any]) -> OSStatus {
+        lock.withLock {
+            if let status = begin(.update, query) { return status }
+            let found = matches(query)
+            for index in found { stored[index].value = change[kSecValueData] as! Data }
+            return found.isEmpty ? errSecItemNotFound : errSecSuccess
+        }
+    }
+
+    func delete(_ query: [CFString: Any]) -> OSStatus {
+        lock.withLock {
+            if let status = begin(.delete, query) { return status }
+            let found = Set(matches(query))
+            stored = stored.indices.filter { !found.contains($0) }.map { stored[$0] }
+            return found.isEmpty ? errSecItemNotFound : errSecSuccess
+        }
+    }
+}
+
+@MainActor
+private final class Desk: IdentityProviding, AccountEngine {
+    private struct Done: Codable {}
+    private struct Page: Codable { var more = false, changed = 1 }
+
+    static let people = [
+        "ana": person("graph-ana", .graph, "ana@example.test"),
+        "ben": person("graph-ben", .graph, "ben@example.test"),
+        "eve": person("graph-ana", .graph, "ana@example.test"),
+        "gus": person("gmail-gus", .gmail, "gus@example.test"),
+        "hal": person("gmail-hal", .gmail, "hal@example.test"),
+    ]
+
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    var pick = "ana"
+    var cached = [String]()
+    var mailboxes = [MailAccount]()
+    var rejected = Set<String>()
+    var canForce = true
+    var address = "https://accounts.google.com/o/oauth2/v2/auth"
+    var password = "app-password"
+    var servers = [String: MailServerSettings]()
+    var refusals = [String: Error]()
+    var held = Set<String>()
+    var registered: () -> Void = {}
+    private var log = [(op: String, detail: String)]()
+    private var sent = [[String: Any]]()
+    private var tokens = [String: NativeToken]()
+    private var issued = 0
+
+    private static func person(_ id: String, _ provider: MailProvider, _ email: String) -> MailAccount {
+        MailAccount(id: id, provider: provider, email: email, name: "", aliases: [], signature: "", sample: false)
+    }
+
+    func calls(_ op: String) -> [String] { log.filter { $0.op == op }.map(\.detail) }
+    func requests(_ op: String) -> [NSDictionary] { sent.filter { $0["op"] as? String == op }.map { $0 as NSDictionary } }
+
+    private func refuse(_ op: String) throws { if let error = refusals[op] { throw error } }
+
+    private func perform(_ op: String, _ detail: String = "") async throws {
+        log.append((op, detail))
+        let deadline = Date().addingTimeInterval(5)
+        while held.contains(op) {
+            guard Date() < deadline else { throw MailFailure(code: "stuck") }
+            if op != "renew" { try Task.checkCancellation() }
+            await Task { try? await Task.sleep(for: .milliseconds(1)) }.value
+        }
+        try Task.checkCancellation()
+        try refuse(op)
+    }
+
+    private func issue(_ subject: String) -> NativeToken {
+        issued += 1
+        let token = NativeToken(accessToken: "\(subject).\(issued)", subject: subject,
+                                expiresAt: Int64(now.timeIntervalSince1970) + 3600, credential: nil)
+        tokens[subject] = token
+        return token
+    }
+
+    private func grant(_ subject: String) -> AuthorizationTokens {
+        let token = issue(subject)
+        return AuthorizationTokens(accessToken: token.accessToken, refreshToken: "\(subject).refresh.\(issued)", expiresAt: token.expiresAt)
+    }
+
+    func signInMicrosoft(clientId: String, hint: String?, presenting: IdentityPresenter) async throws -> NativeToken {
+        do {
+            try await perform("signIn", hint ?? "")
+            if !cached.contains(pick) { cached.append(pick) }
+            try refuse("signedIn")
+            return issue(pick)
+        } catch { throw NativeIdentity.category(of: error) }
+    }
+
+    func renewMicrosoft(clientId: String, subject: String, forceRefresh: Bool) async throws -> NativeToken {
+        do {
+            try await perform("renew", forceRefresh ? subject + " forced" : subject)
+            guard cached.contains(subject) else { throw NativeIdentityError.interactionRequired }
+            let isFresh = tokens[subject].map { $0.expiresAt > Int64(now.timeIntervalSince1970) } ?? false
+            return isFresh && !(forceRefresh && canForce) ? tokens[subject]! : issue(subject)
+        } catch { throw NativeIdentity.category(of: error) }
+    }
+
+    func microsoftSubjects(clientId: String) throws -> [String] {
+        try refuse("subjects")
+        return cached
+    }
+
+    func disconnectMicrosoft(clientId: String, subject: String) throws {
+        log.append(("disconnect", subject))
+        try refuse("disconnect")
+        cached.removeAll { $0 == subject }
+    }
+
+    func discardGoogleSession() { log.append(("discard", "")) }
+
+    func extensionCall<Q: Encodable & Sendable, T: Decodable & Sendable>(_ command: Q, lane: MailEngine.Lane) async throws -> T {
+        let answer = try await reply(to: command)
+        try Task.checkCancellation()
+        return try JSONDecoder().decode(T.self, from: JSONEncoder().encode(answer))
+    }
+
+    func extensionPerform<Q: Encodable & Sendable>(_ command: Q, lane: MailEngine.Lane) async throws {
+        _ = try await reply(to: command)
+        try Task.checkCancellation()
+    }
+
+    private func reply(to command: any Encodable) async throws -> any Encodable {
+        let request = try JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as! [String: Any]
+        let op = request["op"] as! String
+        let detail = ["token", "accountId", "session", "refreshToken", "loginHint"].compactMap { request[$0] as? String }.first ?? ""
+        sent.append(request)
+        try await perform(op, detail)
+        switch op {
+        case "accounts": return mailboxes
+        case "connect":
+            guard !rejected.contains(detail) else { throw MailFailure(code: "unauthorized") }
+            let account = Self.people[String(detail.prefix { $0 != "." })]!
+            guard request["expectedId"] as? String ?? account.id == account.id else { throw MailFailure(code: "wrongAccount") }
+            if !mailboxes.contains(account) { mailboxes.append(account) }
+            registered()
+            return account
+        case "remove":
+            guard mailboxes.contains(where: { $0.id == detail }) else { throw MailFailure(code: "wrongAccount") }
+            mailboxes.removeAll { $0.id == detail }
+            try refuse("removed")
+            return Done()
+        case "googleStart": return ["url": address, "session": "session-\(calls(op).count)"]
+        case "googleFinish": return grant(pick)
+        case "googleRefresh": return grant(String(detail.prefix { $0 != "." }))
+        case "googleCancel": return Done()
+        case "connectStandard":
+            var settings = try JSONDecoder().decode(MailServerSettings.self, from: JSONSerialization.data(withJSONObject: request["settings"]!))
+            settings.incomingHost = settings.incomingHost.lowercased()
+            guard request["appPassword"] as? String == password else { throw MailFailure(code: "unauthorized") }
+            let account = Self.person("\(settings.provider)-\(settings.incomingHost)", settings.provider, settings.email)
+            guard request["expectedId"] as? String ?? account.id == account.id else { throw MailFailure(code: "wrongAccount") }
+            servers[account.id] = settings
+            if !mailboxes.contains(account) { mailboxes.append(account) }
+            registered()
+            return account
+        case "serverSettings":
+            guard let settings = servers[detail] else { throw MailFailure(code: "wrongAccount") }
+            return settings
+        case "sync", "backgroundSync", "syncStandard":
+            guard !rejected.contains(detail), op != "syncStandard" || request["appPassword"] as? String == password else {
+                throw MailFailure(code: "unauthorized")
+            }
+            return Page()
+        default: throw MailFailure(code: "invalid")
+        }
+    }
+}
+
+@MainActor
+final class AccountAccessTests: XCTestCase {
+    private let keychain = FakeKeychain()
+    private let desk = Desk()
+    private let folder = FileManager.default.temporaryDirectory
+        .appendingPathComponent("spoke-accounts-" + UUID().uuidString, isDirectory: true)
+    private let server = MailServerSettings(
+        provider: .imap, email: "ida@example.test", username: "ida", incomingHost: "IMAP.example.test", incomingPort: 993,
+        smtpUsername: "ida", smtpHost: "smtp.example.test", smtpPort: 465, startTls: false)
+    private let sample = MailAccount(
+        id: "work", provider: .graph, email: "alex@example.test", name: "", aliases: [], signature: "", sample: true)
+    private var opened = [URL]()
+    private var canOpen = true
+
+    override func tearDown() async throws { try? FileManager.default.removeItem(at: folder) }
+
+    private func vault(_ installation: String = "first", mailFolder: String? = nil, isOnlyInstallation: Bool = false) -> KeyVault {
+        let support = folder.appendingPathComponent(installation, isDirectory: true)
+        return KeyVault(bundle: "org.spoke.test", folder: mailFolder, keychain: keychain, usesDataProtection: true,
+                        isOnlyInstallation: isOnlyInstallation) { _ in support }
+    }
+
+    private func launch(_ vault: KeyVault? = nil) throws -> AccountAccess {
+        let vault = vault ?? self.vault()
+        _ = try vault.rootKey(createIfMissing: true)
+        return AccountAccess(host: AccountHost(
+            identity: desk, vault: vault,
+            client: { $0 == .gmail ? "google-client" : "microsoft-client" }, presenter: { NSViewController() }, now: { self.desk.now },
+            open: { self.opened.append($0); return self.canOpen }))
+    }
+
+    @discardableResult
+    private func signIn(_ access: AccountAccess, _ subject: String, existing: MailAccount? = nil) async throws -> MailAccount {
+        desk.pick = subject
+        return try await access.connect(Desk.people[subject]!.provider, engine: desk, existing: existing)
+    }
+
+    private func code<T>(_ work: () async throws -> T) async -> String {
+        do {
+            _ = try await work()
+            return "ok"
+        } catch let error as MailFailure { return error.code } catch is CancellationError { return "cancelled" } catch { return "\(error)" }
+    }
+
+    private func wait(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        let deadline = Date().addingTimeInterval(5)
+        while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertTrue(condition(), "Timed out", file: file, line: line)
+    }
+
+    private func settle() async { try? await Task.sleep(for: .milliseconds(25)) }
+
+    private func connect(_ access: AccountAccess, _ settings: MailServerSettings? = nil, password: String = "app-password",
+                         existing: MailAccount? = nil) async throws -> MailAccount {
+        try await access.connect(settings ?? server, password: password, engine: desk, existing: existing)
+    }
+
+    private func record(_ account: MailAccount) throws -> [String: Any]? {
+        try vault().load(accountId: account.id).map { try JSONSerialization.jsonObject(with: $0) as! [String: Any] }
+    }
+
+    private func subject(_ account: MailAccount) throws -> String? { try record(account)?["subject"] as? String }
+
+    private func secret(_ account: MailAccount) throws -> String? {
+        try (record(account)?["credential"] as? String).flatMap { Data(base64Encoded: $0) }.map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    private func expireTokens() { desk.now += 4000 }
+
+    // MARK: Removing an account
+
+    func testARemovalThatFailsHalfwayCanBeFinished() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        let ben = try await signIn(access, "ben")
+        desk.refusals["disconnect"] = NativeIdentityError.locked
+
+        let first = await code { try await access.remove(ana, discard: true, engine: desk) }
+        XCTAssertEqual(first, "cleanup")
+        XCTAssertEqual(desk.mailboxes, [ben])
+        XCTAssertEqual(try subject(ana), "ana", "The record names what is left to remove")
+
+        desk.refusals = [:]
+        let second = await code { try await access.remove(ana, discard: true, engine: desk) }
+        XCTAssertEqual(second, "ok", "The engine no longer knows the account")
+        XCTAssertNil(try record(ana))
+        XCTAssertNotNil(try record(ben))
+        XCTAssertEqual(desk.cached, ["ben"])
+    }
+
+    func testAnInterruptedRemovalIsFinishedAtTheNextLaunch() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        let ben = try await signIn(access, "ben")
+        let gus = try await signIn(access, "gus")
+        desk.mailboxes = [ben]
+
+        let next = try launch()
+        try await next.reconcile(engine: desk)
+        XCTAssertNil(try record(ana))
+        XCTAssertNil(try record(gus))
+        XCTAssertEqual(desk.cached, ["ben"])
+        let token = try await next.access(ben, engine: desk)
+        XCTAssertTrue(token.hasPrefix("ben."))
+    }
+
+    func testALockedVaultStopsARemovalBeforeAnyMailIsDeleted() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        keychain.refuse { action, _ in action == .copy ? errSecInteractionNotAllowed : nil }
+        let locked = await code { try await access.remove(ana, discard: true, engine: desk) }
+        XCTAssertEqual(locked, "storage")
+        XCTAssertEqual(desk.calls("remove"), [])
+        XCTAssertEqual(desk.cached, ["ana"])
+
+        keychain.allow()
+        try await access.remove(ana, discard: true, engine: desk)
+        XCTAssertNil(try record(ana))
+        XCTAssertEqual(desk.cached, [])
+    }
+
+    func testRemovalContinuesWhenTheEngineFailsAfterDeleting() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        desk.refusals["removed"] = MailFailure(code: "storage")
+        try await access.remove(ana, discard: true, engine: desk)
+        XCTAssertNil(try record(ana))
+        XCTAssertEqual(desk.cached, [])
+    }
+
+    func testARefusedRemovalKeepsTheSignIn() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        desk.refusals["remove"] = MailFailure(code: "unsent")
+        let refused = await code { try await access.remove(ana, discard: false, engine: desk) }
+        XCTAssertEqual(refused, "unsent")
+        desk.refusals["accounts"] = MailFailure(code: "internal")
+        let unknown = await code { try await access.remove(ana, discard: false, engine: desk) }
+        XCTAssertEqual(unknown, "unsent", "Not knowing is not the same as removed")
+        XCTAssertNotNil(try record(ana))
+        XCTAssertEqual(desk.cached, ["ana"])
+        let token = try await access.access(ana, engine: desk)
+        XCTAssertEqual(token, "ana.1")
+    }
+
+    func testRemovingADamagedRecordPreservesOtherMicrosoftAccounts() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        let ben = try await signIn(access, "ben")
+        let gus = try await signIn(access, "gus")
+        for account in [ana, gus] { try vault().store(accountId: account.id, value: Data("damaged".utf8)) }
+
+        try await access.remove(ana, discard: true, engine: desk)
+        XCTAssertNil(try vault().load(accountId: ana.id))
+        XCTAssertEqual(try subject(ben), "ben")
+        XCTAssertEqual(desk.cached, ["ben"])
+        try await access.remove(gus, discard: true, engine: desk)
+        XCTAssertNil(try vault().load(accountId: gus.id))
+        XCTAssertEqual(desk.calls("disconnect"), ["ana"])
+    }
+
+    func testDamagedRecordCleanupLeavesNewSubjectsToThePendingAttempt() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        try vault().store(accountId: ana.id, value: Data("damaged".utf8))
+        let pending: [String: Any] = [
+            "client": "MICROSOFT-CLIENT", "before": ["ANA"], "started": desk.now.timeIntervalSinceReferenceDate
+        ]
+        let attempt = try vault().add(attempt: JSONSerialization.data(withJSONObject: pending))
+        desk.cached.append("ben")
+
+        keychain.refuse { action, item in action == .copy && item == attempt.name ? errSecInteractionNotAllowed : nil }
+        let locked = await code { try await access.remove(ana, discard: true, engine: desk) }
+        XCTAssertEqual(locked, "cleanup")
+        XCTAssertEqual(desk.calls("disconnect"), [])
+        XCTAssertNotNil(try vault().load(accountId: ana.id))
+
+        keychain.allow()
+        try await access.remove(ana, discard: true, engine: desk)
+        XCTAssertEqual(desk.calls("disconnect"), ["ana"])
+        XCTAssertEqual(desk.cached, ["ben"])
+        XCTAssertNil(try vault().load(accountId: ana.id))
+        XCTAssertNotNil(try vault().read(attempt))
+
+        try await launch().reconcile(engine: desk)
+        XCTAssertEqual(desk.cached, [])
+        XCTAssertNil(try vault().read(attempt))
+    }
+
+    func testDamagedRecordCleanupNeedsEveryRemainingBinding() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        let ben = try await signIn(access, "ben")
+        let saved = try XCTUnwrap(vault().load(accountId: ben.id))
+        let damaged = Data("damaged".utf8)
+        try vault().store(accountId: ana.id, value: damaged)
+        let name = try XCTUnwrap(keychain.entries.first { $0.value == saved }?.account)
+        keychain.refuse { action, item in action == .copy && item == name ? errSecInteractionNotAllowed : nil }
+
+        let locked = await code { try await access.remove(ana, discard: true, engine: desk) }
+        XCTAssertEqual(locked, "cleanup")
+        XCTAssertEqual(desk.mailboxes, [ben])
+        keychain.allow()
+        try vault().remove(accountId: ben.id)
+        let missing = await code { try await access.reconcile(engine: desk) }
+        XCTAssertEqual(missing, "storage")
+        try vault().store(accountId: ben.id, value: damaged)
+        let unreadable = await code { try await access.reconcile(engine: desk) }
+        XCTAssertEqual(unreadable, "storage")
+        var otherClient = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        otherClient["client"] = "different-client"
+        try vault().store(accountId: ben.id, value: JSONSerialization.data(withJSONObject: otherClient))
+        let ambiguous = await code { try await access.reconcile(engine: desk) }
+        XCTAssertEqual(ambiguous, "storage")
+        XCTAssertEqual(desk.calls("disconnect"), [])
+        XCTAssertEqual(try vault().load(accountId: ana.id), damaged)
+
+        try vault().store(accountId: ben.id, value: saved)
+        try await launch().reconcile(engine: desk)
+        XCTAssertEqual(desk.cached, ["ben"])
+        XCTAssertNil(try vault().load(accountId: ana.id))
+    }
+
+    func testDamagedRecordSurvivesUntilMicrosoftCleanupSucceeds() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        let damaged = Data("damaged".utf8)
+        try vault().store(accountId: ana.id, value: damaged)
+        desk.refusals["subjects"] = NativeIdentityError.locked
+        let failed = await code { try await access.remove(ana, discard: true, engine: desk) }
+        XCTAssertEqual(failed, "cleanup")
+        XCTAssertEqual(desk.calls("disconnect"), [])
+        XCTAssertEqual(try vault().load(accountId: ana.id), damaged)
+
+        desk.refusals = ["disconnect": NativeIdentityError.locked]
+        let blocked = await code { try await launch().reconcile(engine: desk) }
+        XCTAssertEqual(blocked, "storage")
+        XCTAssertEqual(desk.cached, ["ana"])
+        XCTAssertEqual(try vault().load(accountId: ana.id), damaged)
+
+        desk.refusals = [:]
+        keychain.refuse { action, item in action == .delete && item.hasPrefix("account.") ? errSecNotAvailable : nil }
+        let interrupted = await code { try await launch().reconcile(engine: desk) }
+        XCTAssertEqual(interrupted, "storage")
+        XCTAssertEqual(desk.cached, [])
+        XCTAssertEqual(try vault().load(accountId: ana.id), damaged)
+
+        keychain.allow()
+        try await launch().reconcile(engine: desk)
+        XCTAssertEqual(desk.calls("disconnect"), ["ana", "ana"], "Retrying the deletion does not disconnect again")
+        XCTAssertNil(try vault().load(accountId: ana.id))
+    }
+
+    func testASampleAccountNeedsNoVault() async throws {
+        let access = try launch()
+        desk.mailboxes = [sample]
+        keychain.refuse { _, _ in errSecInteractionNotAllowed }
+        let token = await code { try await access.access(sample, engine: desk) }
+        XCTAssertEqual(token, "wrongAccount")
+        try await access.remove(sample, discard: true, engine: desk)
+        XCTAssertEqual(desk.mailboxes, [])
+    }
+
+    // MARK: Signing in
+
+    func testReconnectingAsSomeoneElseChangesNothing() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        let new = await code { try await signIn(access, "ben", existing: ana) }
+        XCTAssertEqual(new, "wrongAccount")
+        XCTAssertEqual(desk.mailboxes, [ana])
+        XCTAssertEqual(desk.cached, ["ana"], "The account picked by mistake is not left behind")
+
+        let ben = try await signIn(access, "ben")
+        let connected = await code { try await signIn(access, "ben", existing: ana) }
+        XCTAssertEqual(connected, "wrongAccount")
+        XCTAssertEqual(desk.cached, ["ana", "ben"], "An account in use stays")
+        XCTAssertEqual(try subject(ana), "ana")
+        XCTAssertEqual(try subject(ben), "ben")
+        XCTAssertEqual(desk.calls("signIn"), ["", ana.email, "", ana.email])
+        XCTAssertEqual(keychain.names("attempt."), [])
+    }
+
+    func testAFailedSignInLeavesNothingBehind() async throws {
+        let access = try launch()
+        desk.cached = ["zoe"]
+        let steps: [(String, Error, String)] = [
+            ("signedIn", NativeIdentityError.missingConsent, "denied"),
+            ("connect", MailFailure(code: "offline"), "offline"),
+        ]
+        for (op, error, expected) in steps {
+            desk.refusals = [op: error]
+            let result = await code { try await signIn(access, "ana") }
+            XCTAssertEqual(result, expected)
+            XCTAssertEqual(desk.cached, ["zoe"], expected)
+            XCTAssertEqual(keychain.names("a"), [], expected)
+        }
+
+        desk.refusals = [:]
+        for step in ["signIn", "connect"] {
+            desk.held = [step]
+            let count = desk.calls(step).count
+            let attempt = Task { try await signIn(access, "ana") }
+            await wait { desk.calls(step).count > count }
+            access.cancelSignIn()
+            let cancelled = await code { try await attempt.value }
+            XCTAssertEqual(cancelled, "cancelled")
+            XCTAssertEqual(desk.cached, ["zoe"], step)
+            XCTAssertEqual(keychain.names("a"), [], step)
+        }
+
+        desk.held = []
+        keychain.refuse { action, name in action == .add && name.hasPrefix("account.") ? errSecNotAvailable : nil }
+        for subject in ["ana", "gus"] {
+            let unsaved = await code { try await signIn(access, subject) }
+            XCTAssertEqual(unsaved, "storage")
+        }
+        let server = await code { try await connect(access) }
+        XCTAssertEqual(server, "storage")
+        XCTAssertEqual(desk.cached, ["zoe"])
+        XCTAssertEqual(desk.mailboxes, [])
+        XCTAssertEqual(desk.requests("remove").first, ["op": "remove", "accountId": "graph-ana", "discardUnsent": false])
+
+        desk.refusals["remove"] = MailFailure(code: "internal")
+        let kept = await code { try await connect(access) }
+        XCTAssertEqual(kept, "storage")
+        let ida = try XCTUnwrap(desk.mailboxes.first)
+        let next = await code { try await access.sync(ida, engine: desk) }
+        XCTAssertEqual(next, "unauthorized")
+        keychain.allow()
+        _ = try await connect(access, existing: ida)
+        _ = try await access.sync(ida, engine: desk)
+    }
+
+    func testACrashDuringSignInIsCleanedUpAtTheNextLaunch() async throws {
+        let crashed = try launch()
+        desk.cached = ["zoe"]
+        desk.held = ["connect"]
+        let attempt = Task { try await signIn(crashed, "ana") }
+        await wait { !desk.calls("connect").isEmpty }
+        XCTAssertEqual(desk.cached, ["zoe", "ana"])
+
+        try await launch().reconcile(engine: desk)
+        XCTAssertEqual(desk.cached, ["zoe"], "Only the interrupted sign-in is undone")
+        XCTAssertEqual(keychain.names("attempt."), [])
+        crashed.cancelSignIn()
+        _ = await attempt.result
+    }
+
+    func testAFailedCleanupKeepsTheFirstErrorAndIsRetried() async throws {
+        let access = try launch()
+        desk.refusals = ["connect": MailFailure(code: "offline"), "disconnect": NativeIdentityError.locked]
+        let result = await code { try await signIn(access, "ana") }
+        XCTAssertEqual(result, "offline")
+        let early = await code { try await access.reconcile(engine: desk) }
+        XCTAssertEqual(early, "storage")
+        XCTAssertEqual(desk.cached, ["ana"])
+        XCTAssertEqual(keychain.names("attempt.").count, 1)
+
+        desk.refusals = [:]
+        try await access.reconcile(engine: desk)
+        XCTAssertEqual(desk.cached, [])
+        XCTAssertEqual(keychain.names("attempt."), [])
+    }
+
+    func testAResultThatArrivesAfterARelaunchIsCleanedUp() async throws {
+        for isLate in [true, false] {
+            let crashed = try launch()
+            desk.held = ["signIn"]
+            let attempt = Task { try await signIn(crashed, "ana") }
+            await wait { keychain.names("attempt.").count == 1 }
+
+            let next = try launch()
+            try await next.reconcile(engine: desk)
+            XCTAssertEqual(keychain.names("attempt.").count, 1, "Microsoft Authenticator may still answer")
+            if isLate { desk.cached = ["ana"] } else { desk.now += 3601 }
+            try await next.reconcile(engine: desk)
+            XCTAssertEqual(desk.cached, [])
+            XCTAssertEqual(keychain.names("attempt."), [])
+            crashed.cancelSignIn()
+            _ = await attempt.result
+        }
+    }
+
+    func testNothingIsRemovedWhileAConnectedAccountCannotBeRead() async throws {
+        let access = try launch()
+        try await signIn(access, "ana")
+        let name = try XCTUnwrap(keychain.names("account.").first)
+        desk.refusals = ["connect": MailFailure(code: "offline")]
+        keychain.refuse { action, item in action == .copy && item == name ? errSecInteractionNotAllowed : nil }
+        _ = await code { try await signIn(access, "ben") }
+        XCTAssertEqual(desk.cached, ["ana", "ben"])
+        let result = await code { try await access.reconcile(engine: desk) }
+        XCTAssertEqual(result, "storage")
+        XCTAssertEqual(desk.calls("disconnect"), [])
+
+        keychain.allow()
+        try await access.reconcile(engine: desk)
+        XCTAssertEqual(desk.cached, ["ana"])
+        XCTAssertEqual(keychain.names("attempt."), [])
+    }
+
+    func testAMailboxNeverMovesToAnotherPerson() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        for existing in [nil, ana] {
+            let result = await code { try await signIn(access, "eve", existing: existing) }
+            XCTAssertEqual(result, "wrongAccount")
+            XCTAssertEqual(try subject(ana), "ana")
+            XCTAssertEqual(desk.cached, ["ana"])
+        }
+    }
+
+    func testReconnectingStopsWhenTheSavedAccountCannotBeRead() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        keychain.refuse { action, name in action == .copy && name.hasPrefix("account.") ? errSecInteractionNotAllowed : nil }
+        let result = await code { try await signIn(access, "ana", existing: ana) }
+        XCTAssertEqual(result, "storage")
+        XCTAssertEqual(desk.calls("connect"), ["ana.1"])
+        XCTAssertEqual(desk.cached, ["ana"])
+    }
+
+    // MARK: Signing in through the browser
+
+    func testCancellingABrowserSignInMakesRoomForTheNext() async throws {
+        let access = try launch()
+        for step in ["googleStart", "googleFinish"] {
+            desk.held = [step]
+            let attempt = Task { try await signIn(access, "gus") }
+            await wait { !desk.calls(step).isEmpty }
+            let busy = await code { try await signIn(access, "gus") }
+            XCTAssertEqual(busy, "conflict")
+            access.cancelSignIn()
+            await settle()
+            if step == "googleStart" { desk.held = [] }
+            let result = await code { try await attempt.value }
+            XCTAssertEqual(result, "cancelled")
+        }
+        XCTAssertEqual(opened.count, 1, "The first attempt ended before the browser opened")
+
+        desk.held = []
+        let gus = try await signIn(access, "gus")
+        XCTAssertEqual(try record(gus)?["client"] as? String, "google-client")
+        XCTAssertEqual(desk.calls("googleCancel"), ["session-1", "session-2"])
+    }
+
+    func testABrowserThatCannotOpenEndsTheAttempt() async throws {
+        let access = try launch()
+        let attempts = [("https://accounts.google.com/auth", false), ("https://accounts.google.test/auth", true), ("http://accounts.google.com/auth", true)]
+        for (address, opens) in attempts {
+            desk.address = address
+            canOpen = opens
+            let result = await code { try await signIn(access, "gus") }
+            XCTAssertEqual(result, "unavailable")
+        }
+        XCTAssertEqual(opened.map(\.absoluteString), ["https://accounts.google.com/auth"])
+        XCTAssertEqual(desk.calls("googleCancel"), ["session-1", "session-2", "session-3"])
+        XCTAssertEqual(desk.calls("googleFinish"), [])
+    }
+
+    func testReconnectingStaysWithTheSameGoogleAccount() async throws {
+        let access = try launch()
+        let gus = try await signIn(access, "gus")
+        let other = await code { try await signIn(access, "hal", existing: gus) }
+        XCTAssertEqual(other, "wrongAccount")
+        XCTAssertEqual(desk.mailboxes, [gus])
+        XCTAssertEqual(desk.calls("remove"), [], "The engine refused the other account before adding it")
+        XCTAssertEqual(try secret(gus), "gus.refresh.1")
+        try await signIn(access, "gus", existing: gus)
+        XCTAssertEqual(desk.calls("googleStart"), ["", gus.email, gus.email])
+        XCTAssertEqual(try secret(gus), "gus.refresh.3")
+    }
+
+    func testACancelWhileTheMailboxIsAddedLeavesNoMailbox() async throws {
+        let access = try launch()
+        let attempts = [{ try await self.signIn(access, "ana") }, { try await self.signIn(access, "gus") }, { try await self.connect(access) }]
+        desk.registered = {
+            self.desk.mailboxes.append(self.sample)
+            access.cancelSignIn()
+        }
+        for attempt in attempts {
+            desk.mailboxes = []
+            let result = await code(attempt)
+            XCTAssertEqual(result, "cancelled")
+            XCTAssertEqual(desk.mailboxes, [sample])
+            XCTAssertEqual(desk.cached, [])
+            XCTAssertEqual(keychain.names("a"), [])
+        }
+
+        desk.registered = {}
+        for attempt in attempts { _ = try await attempt() }
+        let mailboxes = desk.mailboxes, entries = keychain.entries
+        desk.registered = { access.cancelSignIn() }
+        for attempt in attempts {
+            let result = await code(attempt)
+            XCTAssertEqual(result, "cancelled")
+        }
+        XCTAssertEqual(desk.mailboxes, mailboxes, "Accounts that were already there stay")
+        XCTAssertEqual(keychain.entries, entries)
+        XCTAssertEqual(desk.cached, ["ana"])
+    }
+
+    func testACancelWhileTheSignInIsSavedIsTooLate() async throws {
+        let access = try launch()
+        keychain.refuse { action, name in
+            if action == .add, name.hasPrefix("account.") { DispatchQueue.main.sync { access.cancelSignIn() } }
+            return nil
+        }
+        for subject in ["ana", "gus"] {
+            let account = try await signIn(access, subject)
+            XCTAssertNotNil(try record(account))
+        }
+        let ida = try await connect(access)
+        XCTAssertEqual(try secret(ida), "app-password")
+        XCTAssertEqual(desk.mailboxes.count, 3)
+        XCTAssertEqual(desk.cached, ["ana"])
+        XCTAssertEqual(keychain.names("attempt."), [])
+    }
+
+    func testAFailedSaveKeepsWhatWorked() async throws {
+        let access = try launch()
+        let gus = try await signIn(access, "gus")
+        keychain.refuse { action, _ in action == .update ? errSecNotAvailable : nil }
+        let result = await code { try await signIn(access, "gus", existing: gus) }
+        XCTAssertEqual(result, "storage")
+        let token = try await access.access(gus, engine: desk)
+        XCTAssertEqual(token, "gus.1")
+    }
+
+    // MARK: Mail servers
+
+    func testAServerPasswordIsSentOnlyWithItsOwnRequests() async throws {
+        let access = try launch()
+        var pop = server
+        (pop.provider, pop.incomingPort, pop.smtpPort, pop.startTls) = (.pop3, 995, 587, true)
+        for settings in [server, pop] {
+            let account = try await connect(access, settings)
+            let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings))
+            XCTAssertEqual(desk.requests("connectStandard").last, ["op": "connectStandard", "settings": sent, "appPassword": "app-password"])
+            for isBackground in [false, true] {
+                let page = try await access.sync(account, background: isBackground, engine: desk)
+                XCTAssertEqual(page.changed, 1)
+                XCTAssertEqual(desk.requests("syncStandard").last,
+                               ["op": "syncStandard", "accountId": account.id, "appPassword": "app-password", "background": isBackground])
+            }
+            let token = await code { try await access.access(account, engine: desk) }
+            XCTAssertEqual(token, "unavailable")
+            let browser = await code { try await access.connect(settings.provider, engine: desk) }
+            XCTAssertEqual(browser, "unavailable")
+        }
+        var google = server
+        google.provider = .gmail
+        for (settings, password) in [(google, "app-password"), (server, "")] {
+            let result = await code { try await connect(access, settings, password: password) }
+            XCTAssertEqual(result, "invalid")
+        }
+        XCTAssertEqual(desk.requests("connectStandard").count, 2)
+        for op in ["signIn", "renew", "connect", "googleStart", "googleRefresh", "sync", "backgroundSync"] { XCTAssertEqual(desk.calls(op), [], op) }
+    }
+
+    func testAPasswordStaysWithTheServersItWasEnteredFor() async throws {
+        let access = try launch()
+        let ida = try await connect(access)
+        let gus = try await signIn(access, "gus")
+        let google = try XCTUnwrap(vault().load(accountId: gus.id))
+        let saved = try XCTUnwrap(vault().load(accountId: ida.id))
+        desk.servers[ida.id]?.smtpHost = "smtp.example.net"
+        let moved = await code { try await access.sync(ida, engine: desk) }
+        XCTAssertEqual(moved, "unauthorized")
+
+        desk.servers[ida.id]?.smtpHost = server.smtpHost
+        try vault().store(accountId: ida.id, value: google)
+        let borrowed = await code { try await access.sync(ida, engine: desk) }
+        XCTAssertEqual(borrowed, "unauthorized")
+        XCTAssertEqual(desk.requests("syncStandard"), [])
+
+        try vault().store(accountId: ida.id, value: saved)
+        _ = try await access.sync(ida, engine: desk)
+        XCTAssertEqual(desk.requests("syncStandard").count, 1)
+    }
+
+    func testAFailedServerSignInKeepsTheSavedPassword() async throws {
+        let access = try launch()
+        let ida = try await connect(access)
+        let typo = await code { try await connect(access, password: "typo", existing: ida) }
+        XCTAssertEqual(typo, "unauthorized")
+        var other = server
+        other.incomingHost = "imap.example.net"
+        let elsewhere = await code { try await connect(access, other, existing: ida) }
+        XCTAssertEqual(elsewhere, "wrongAccount")
+        XCTAssertEqual(desk.mailboxes, [ida])
+        XCTAssertEqual(desk.calls("remove"), [])
+        desk.held = ["connectStandard"]
+        let attempt = Task { try await connect(access, existing: ida) }
+        await wait { desk.calls("connectStandard").count == 4 }
+        access.cancelSignIn()
+        let cancelled = await code { try await attempt.value }
+        XCTAssertEqual(cancelled, "cancelled")
+        desk.held = []
+        _ = try await access.sync(ida, engine: desk)
+
+        desk.password = "new-password"
+        keychain.refuse { action, _ in action == .update ? errSecNotAvailable : nil }
+        let unsaved = await code { try await connect(access, password: "new-password", existing: ida) }
+        XCTAssertEqual(unsaved, "storage")
+        XCTAssertEqual(try secret(ida), "app-password")
+        keychain.allow()
+        let refused = await code { try await access.sync(ida, engine: desk) }
+        XCTAssertEqual(refused, "unauthorized")
+        _ = try await connect(access, password: "new-password", existing: ida)
+        XCTAssertEqual(try secret(ida), "new-password")
+        _ = try await access.sync(ida, engine: desk)
+    }
+
+    func testALockedVaultSendsNoServerPassword() async throws {
+        let access = try launch()
+        let ida = try await connect(access)
+        keychain.refuse { action, _ in action == .copy ? errSecInteractionNotAllowed : nil }
+        let sync = await code { try await access.sync(ida, engine: desk) }
+        let reconnect = await code { try await connect(access, existing: ida) }
+        XCTAssertEqual([sync, reconnect], ["storage", "storage"])
+        XCTAssertEqual(desk.requests("syncStandard"), [])
+        XCTAssertEqual(desk.requests("connectStandard").count, 1)
+    }
+
+    func testRemovingAServerAccountDeletesItsPassword() async throws {
+        let access = try launch()
+        let ida = try await connect(access)
+        try await access.remove(ida, discard: true, engine: desk)
+        XCTAssertEqual(keychain.names("account."), [])
+        let removed = await code { try await access.sync(ida, engine: desk) }
+        XCTAssertEqual(removed, "unauthorized")
+
+        _ = try await connect(access)
+        desk.mailboxes = []
+        try await launch().reconcile(engine: desk)
+        XCTAssertEqual(keychain.names("account."), [])
+    }
+
+    func testRequestsNeverPrintTheirSecrets() {
+        let request = MailRequest(op: "syncStandard", token: "secret", refreshToken: "secret", appPassword: "secret")
+        var dumped = ""
+        dump(request, to: &dumped)
+        for text in ["\(request)", String(reflecting: request), dumped] {
+            XCTAssertTrue(text.contains("syncStandard"))
+            XCTAssertFalse(text.contains("secret"), text)
+        }
+    }
+
+    // MARK: Renewing
+
+    func testMailRefreshesWhileTheBrowserIsOpen() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        desk.held = ["googleFinish"]
+        let attempt = Task { try await signIn(access, "gus") }
+        await wait { !desk.calls("googleFinish").isEmpty }
+        expireTokens()
+        let token = try await access.access(ana, engine: desk)
+        XCTAssertEqual(token, "ana.2")
+        let removal = await code { try await access.remove(ana, discard: true, engine: desk) }
+        XCTAssertEqual(removal, "conflict")
+        XCTAssertEqual(desk.calls("remove"), [])
+        desk.held = []
+        _ = try await attempt.value
+    }
+
+    func testCallersShareOneRenewal() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        expireTokens()
+        async let first = access.access(ana, engine: desk)
+        async let second = access.access(ana, engine: desk)
+        let tokens = try await [first, second]
+        XCTAssertEqual(tokens, ["ana.2", "ana.2"])
+        XCTAssertEqual(desk.calls("renew"), ["ana"])
+    }
+
+    func testARenewalStopsOnlyWhenNobodyWaitsForIt() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        expireTokens()
+        desk.held = ["renew"]
+        let callers = (0..<3).map { _ in Task { try await access.access(ana, engine: desk) } }
+        await wait { !desk.calls("renew").isEmpty }
+        callers[0].cancel()
+        callers[1].cancel()
+        await settle()
+        desk.held = []
+        let token = try await callers[2].value
+        XCTAssertEqual(token, "ana.2")
+        XCTAssertEqual(desk.calls("renew").count, 1)
+
+        expireTokens()
+        desk.held = ["renew"]
+        let only = Task { try await access.access(ana, engine: desk) }
+        await wait { desk.calls("renew").count == 2 }
+        only.cancel()
+        await settle()
+        let next = Task { try await access.access(ana, engine: desk) }
+        await settle()
+        desk.held = []
+        let result = await code { try await only.value }
+        XCTAssertEqual(result, "cancelled")
+        let fresh = try await next.value
+        XCTAssertEqual(fresh, "ana.3", "A new caller does not inherit the cancellation")
+    }
+
+    func testRemovalWaitsForARenewalAndNothingComesBack() async throws {
+        let access = try launch()
+        let gus = try await signIn(access, "gus")
+        expireTokens()
+        desk.held = ["googleRefresh"]
+        let renewal = Task { try await access.access(gus, engine: desk) }
+        await wait { !desk.calls("googleRefresh").isEmpty }
+        let removal = Task { try await access.remove(gus, discard: true, engine: desk) }
+        await settle()
+        XCTAssertEqual(desk.calls("remove"), [])
+        let connecting = await code { try await signIn(access, "gus") }
+        XCTAssertEqual(connecting, "conflict")
+        try await access.reconcile(engine: desk)
+        XCTAssertEqual(desk.calls("discard"), [])
+        desk.held = []
+        _ = try await renewal.value
+        try await removal.value
+        XCTAssertNil(try record(gus))
+        let result = await code { try await access.access(gus, engine: desk) }
+        XCTAssertEqual(result, "unauthorized")
+    }
+
+    func testARefusedTokenIsRefreshedOnce() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        access.invalidate(ana.id)
+        let forced = try await access.access(ana, engine: desk)
+        XCTAssertEqual(forced, "ana.2")
+        expireTokens()
+        _ = try await access.access(ana, engine: desk)
+        XCTAssertEqual(desk.calls("renew"), ["ana forced", "ana"])
+
+        desk.rejected = ["ana.3"]
+        let next = try launch()
+        let refused = await code { try await next.access(ana, engine: desk) }
+        XCTAssertEqual(refused, "unauthorized", "The provider refused what the SDK still had")
+        let token = try await next.access(ana, engine: desk)
+        XCTAssertEqual(token, "ana.4")
+    }
+
+    func testSyncSendsTheRightRequestAndRefreshesARefusedToken() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        _ = try await access.sync(ana, engine: desk)
+        _ = try await access.sync(ana, background: true, engine: desk)
+        XCTAssertEqual(desk.requests("sync"), [["op": "sync", "accountId": ana.id, "token": "ana.1"]])
+        XCTAssertEqual(desk.requests("backgroundSync"), [["op": "backgroundSync", "accountId": ana.id, "token": "ana.1"]])
+
+        desk.refusals["sync"] = MailFailure(code: "offline")
+        let offline = await code { try await access.sync(ana, engine: desk) }
+        XCTAssertEqual(offline, "offline")
+        desk.refusals = [:]
+        desk.rejected = ["ana.1"]
+        let refused = await code { try await access.sync(ana, engine: desk) }
+        XCTAssertEqual(refused, "unauthorized")
+        XCTAssertEqual(desk.calls("renew"), [])
+        _ = try await access.sync(ana, engine: desk)
+        XCTAssertEqual(desk.calls("renew"), ["ana forced"])
+        XCTAssertEqual(desk.calls("sync"), ["ana.1", "ana.1", "ana.1", "ana.2"])
+    }
+
+    func testATokenTheSDKCannotReplaceIsCheckedAgain() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        desk.canForce = false
+        access.invalidate(ana.id)
+        let token = try await access.access(ana, engine: desk)
+        XCTAssertEqual(token, "ana.1", "Only an older token was refused")
+        XCTAssertEqual(desk.calls("connect"), ["ana.1", "ana.1"])
+
+        desk.rejected = ["ana.1"]
+        access.invalidate(ana.id)
+        for _ in 0..<2 {
+            let refused = await code { try await access.access(ana, engine: desk) }
+            XCTAssertEqual(refused, "unauthorized")
+        }
+    }
+
+    func testRenewalFailuresKeepTheirMeaning() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        let gus = try await signIn(access, "gus")
+        expireTokens()
+        let failures: [(NativeIdentityError, String)] = [
+            (.interactionRequired, "unauthorized"), (.missingConsent, "denied"), (.wrongAccount, "wrongAccount"), (.offline, "offline"),
+            (.rateLimited, "rateLimited"), (.locked, "storage"), (.unavailable, "unavailable"), (.configuration, "registration"),
+            (.authenticationFailed, "internal"),
+        ]
+        for (error, expected) in failures {
+            desk.refusals = ["renew": error]
+            let result = await code { try await access.access(ana, engine: desk) }
+            XCTAssertEqual(result, expected)
+        }
+        for reason in ["offline", "rateLimited", "unauthorized"] {
+            desk.refusals = ["googleRefresh": MailFailure(code: reason)]
+            let result = await code { try await access.access(gus, engine: desk) }
+            XCTAssertEqual(result, reason)
+        }
+
+        desk.refusals = [:]
+        for status in [errSecInteractionNotAllowed, errSecNotAvailable] {
+            keychain.refuse { action, _ in action == .copy ? status : nil }
+            let result = await code { try await access.access(ana, engine: desk) }
+            XCTAssertEqual(result, "storage", "A locked device does not need a new sign-in")
+        }
+        keychain.allow()
+        let token = try await access.access(ana, engine: desk)
+        XCTAssertEqual(token, "ana.3")
+    }
+
+    func testProviderErrorsAreSortedByWhatHelps() {
+        func error(_ domain: String, _ code: Int, _ cause: Error? = nil) -> NSError {
+            NSError(domain: domain, code: code, userInfo: cause.map { [NSUnderlyingErrorKey: $0] } ?? [:])
+        }
+        let http = "org.openid.appauth.remote-http", grant = "org.openid.appauth.oauth_token"
+        let cases: [(Error, NativeIdentityError)] = [
+            (CancellationError(), .cancelled),
+            (NativeIdentityError.missingConsent, .missingConsent),
+            (URLError(.cancelled), .cancelled),
+            (URLError(.notConnectedToInternet), .offline),
+            (URLError(.timedOut), .offline),
+            (error(NSOSStatusErrorDomain, Int(errSecInteractionNotAllowed)), .locked),
+            (error(NSOSStatusErrorDomain, Int(errSecDecode)), .authenticationFailed),
+            (error(grant, -10), .interactionRequired),
+            (error(grant, -2), .authenticationFailed),
+            (error("org.openid.appauth.general", -5, URLError(.networkConnectionLost)), .offline),
+            (error("org.openid.appauth.general", -6, error(http, 503)), .offline),
+            (error(http, 408), .offline),
+            (error(http, 429), .rateLimited),
+            (error(http, 400), .authenticationFailed),
+            (error("unknown", 1, error("unknown", 2)), .authenticationFailed),
+        ]
+        for (input, expected) in cases { XCTAssertEqual(NativeIdentity.category(of: input), expected, "\(input)") }
+    }
+
+    func testOnlyChangedCredentialsAreSaved() async throws {
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        let gus = try await signIn(access, "gus")
+        expireTokens()
+        let writes = keychain.writes
+        _ = try await access.access(ana, engine: desk)
+        XCTAssertEqual(keychain.writes, writes)
+
+        keychain.refuse { action, _ in action == .update ? errSecNotAvailable : nil }
+        _ = try await access.access(gus, engine: desk)
+        XCTAssertEqual(try secret(gus), "gus.refresh.2", "The failed write did not fail the renewal")
+        keychain.allow()
+        expireTokens()
+        _ = try await access.access(gus, engine: desk)
+        XCTAssertEqual(desk.calls("googleRefresh"), ["gus.refresh.2", "gus.refresh.4"])
+        XCTAssertEqual(try secret(gus), "gus.refresh.5")
+    }
+
+    // MARK: Cleaning up at launch
+
+    func testAReinstallClearsTheOldInstallationOnly() async throws {
+        let old = try launch()
+        for subject in ["ana", "ben", "gus"] { try await signIn(old, subject) }
+        _ = try await launch(vault(mailFolder: "development")).connect(server, password: "app-password", engine: desk)
+        desk.mailboxes = []
+        let next = try launch(vault("second", isOnlyInstallation: true))
+        try await signIn(next, "ana")
+        let service = "org.spoke.test.vault.v1."
+        let kept = [("org.other.app", "account.x"), (service + "other", "account.x"), (service + UUID().uuidString, "unknown")]
+        for (service, account) in kept { keychain.plant(service, account) }
+
+        desk.refusals["disconnect"] = NativeIdentityError.locked
+        let blocked = await code { try await next.reconcile(engine: desk) }
+        XCTAssertEqual(blocked, "storage")
+        XCTAssertEqual(desk.cached, ["ana", "ben"])
+        XCTAssertEqual(keychain.names("account.").count, 4, "Ben’s old record stays until the SDK account is gone")
+
+        desk.refusals = [:]
+        try await next.reconcile(engine: desk)
+        XCTAssertEqual(desk.cached, ["ana"], "Ana is in use again")
+        XCTAssertEqual(keychain.names("sqlcipher.root").count, 1)
+        XCTAssertEqual(keychain.entries.count, 2 + kept.count)
+        XCTAssertEqual(try vault("second").rootKey(createIfMissing: false), try vault("second").rootKey(createIfMissing: true))
+        XCTAssertNotNil(try vault("second").load(accountId: "graph-ana"))
+        XCTAssertEqual(desk.calls("discard").count, 2)
+    }
+
+    func testNothingIsClearedWithoutProof() async throws {
+        let old = try launch()
+        for subject in ["ana", "gus"] { try await signIn(old, subject) }
+        let before = keychain.entries
+
+        desk.mailboxes = []
+        desk.refusals["accounts"] = MailFailure(code: "internal")
+        let failed = await code { try await old.reconcile(engine: desk) }
+        XCTAssertEqual(failed, "internal")
+        XCTAssertEqual(keychain.entries, before)
+
+        desk.refusals = [:]
+        try await launch(vault("second")).reconcile(engine: desk)
+        XCTAssertEqual(Array(keychain.entries.prefix(before.count)), before, "On a Mac, another copy may own them")
+        XCTAssertEqual(desk.cached, ["ana"])
+    }
+
+    func testEachMailFolderCleansUpOnlyItsOwnRecords() async throws {
+        let registered = try launch(), development = try launch(vault(mailFolder: "development", isOnlyInstallation: true)), other = Desk()
+        let ida = try await connect(registered)
+        _ = try await development.connect(server, password: "app-password", engine: other)
+        XCTAssertEqual(keychain.names("account.").count, 2)
+        XCTAssertEqual(keychain.names("sqlcipher.root").count, 1)
+
+        other.mailboxes = []
+        try await development.reconcile(engine: other)
+        XCTAssertEqual(keychain.names("account.").count, 1)
+        _ = try await registered.sync(ida, engine: desk)
+        let removed = await code { try await development.sync(ida, engine: other) }
+        XCTAssertEqual(removed, "unauthorized")
+    }
+
+    func testCleanupAndSignInTakeTurns() async throws {
+        let access = try launch()
+        desk.held = ["connect"]
+        let attempt = Task { try await signIn(access, "ana") }
+        await wait { !desk.calls("connect").isEmpty }
+        try await access.reconcile(engine: desk)
+        XCTAssertEqual(desk.cached, ["ana"])
+        desk.held = []
+        let ana = try await attempt.value
+
+        desk.held = ["accounts"]
+        let cleanup = Task { try await access.reconcile(engine: desk) }
+        await wait { desk.calls("discard").count == 1 }
+        let next = Task { try await signIn(access, "ben") }
+        await settle()
+        XCTAssertEqual(desk.calls("signIn").count, 1)
+        desk.held = []
+        try await cleanup.value
+        let ben = try await next.value
+        XCTAssertNotNil(try record(ana))
+        XCTAssertNotNil(try record(ben))
+
+        desk.held = ["accounts"]
+        let another = Task { try await access.reconcile(engine: desk) }
+        await wait { desk.calls("discard").count == 2 }
+        let removal = Task { try await access.remove(ana, discard: true, engine: desk) }
+        await settle()
+        XCTAssertEqual(desk.calls("remove"), [])
+        desk.held = []
+        try await another.value
+        try await removal.value
+        XCTAssertEqual(desk.cached, ["ben"])
+    }
+
+    // MARK: The vault
+
+    func testCompetingLaunchesShareOneInstallation() async throws {
+        let vault = vault()
+        let keys = try await withThrowingTaskGroup(of: String.self) { group in
+            for _ in 0..<16 { group.addTask { try vault.rootKey(createIfMissing: true) } }
+            return try await group.reduce(into: Set()) { $0.insert($1) }
+        }
+        XCTAssertEqual(keys.count, 1)
+        XCTAssertEqual(keychain.names("sqlcipher.root").count, 1)
+        let directory = folder.appendingPathComponent("first/org.spoke.test")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["org.spoke.test.vault.v1.installation"])
+    }
+
+    func testADamagedOrMissingInstallationIsNeverReplaced() throws {
+        XCTAssertThrowsError(try vault().rootKey(createIfMissing: false)) { error in
+            guard case KeyVault.Failure.missingRoot = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("first").path))
+
+        let directory = folder.appendingPathComponent("first/org.spoke.test")
+        let marker = directory.appendingPathComponent("org.spoke.test.vault.v1.installation")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("half".utf8).write(to: marker)
+        XCTAssertThrowsError(try vault().rootKey(createIfMissing: true)) { error in
+            guard case KeyVault.Failure.invalidItem = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertEqual(try Data(contentsOf: marker), Data("half".utf8))
+        XCTAssertEqual(keychain.actions, [])
+
+        let other = vault("second")
+        _ = try other.rootKey(createIfMissing: true)
+        keychain.clear()
+        XCTAssertThrowsError(try other.rootKey(createIfMissing: false)) { error in
+            guard case KeyVault.Failure.missingRoot = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertThrowsError(try other.store(accountId: "a", value: Data([1])))
+        XCTAssertEqual(keychain.entries, [])
+    }
+
+    func testSavingNeverReadsTheSecretAndKeepsItsAccessGroup() throws {
+        let vault = vault()
+        _ = try vault.rootKey(createIfMissing: true)
+        keychain.moveDefaultGroup(to: "group.second")
+        try vault.store(accountId: "a", value: Data([1]))
+        XCTAssertEqual(Set(keychain.entries.map(\.group)), ["group.first"])
+
+        let count = keychain.actions.count
+        try vault.store(accountId: "a", value: Data([2]))
+        XCTAssertEqual(Array(keychain.actions.dropFirst(count)), [.update])
+    }
+
+    func testTheFileBasedKeychainWorksTheSameWay() throws {
+        let files = FakeKeychain(usesDataProtection: false), support = folder
+        let vault = KeyVault(bundle: "org.spoke.test", folder: "development", keychain: files, usesDataProtection: false,
+                             isOnlyInstallation: false) { _ in support }
+        let key = try vault.rootKey(createIfMissing: true)
+        for id in ["a", "b"] { try vault.store(accountId: id, value: Data(id.utf8)) }
+        try vault.store(accountId: "a", value: Data([2]))
+        XCTAssertEqual(try vault.load(accountId: "a"), Data([2]))
+        for item in try vault.leftovers(keeping: ["a"]) { try vault.delete(item) }
+        XCTAssertNil(try vault.load(accountId: "b"))
+        XCTAssertEqual(files.entries.count, 2)
+        XCTAssertTrue(files.entries.allSatisfy { $0.service.hasPrefix("org.spoke.test.debug.vault.v1.") })
+        XCTAssertEqual(try vault.rootKey(createIfMissing: false), key)
+    }
+
+    func testLosingARaceKeepsWhatTheOtherLaunchCreated() throws {
+        func miss(_ missed: FakeKeychain.Action) {
+            var isFirst = true
+            keychain.refuse { action, _ in
+                guard action == missed, isFirst else { return nil }
+                isFirst = false
+                return errSecItemNotFound
+            }
+        }
+        let first = vault()
+        let key = try first.rootKey(createIfMissing: true)
+        miss(.copy)
+        XCTAssertEqual(try first.rootKey(createIfMissing: true), key)
+        try first.store(accountId: "a", value: Data([1]))
+        miss(.update)
+        try first.store(accountId: "a", value: Data([2]))
+        XCTAssertEqual(try first.load(accountId: "a"), Data([2]))
+        XCTAssertEqual(keychain.entries.count, 2)
+
+        let directory = folder.appendingPathComponent("second/org.spoke.test"), missing = folder.appendingPathComponent("missing")
+        let marker = directory.appendingPathComponent("org.spoke.test.vault.v1.installation")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: marker, withDestinationURL: missing)
+        XCTAssertThrowsError(try vault("second").rootKey(createIfMissing: true))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: marker.path), missing.path)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [marker.lastPathComponent])
+    }
+}
+#endif

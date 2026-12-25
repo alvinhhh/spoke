@@ -1,4 +1,5 @@
 import Foundation
+import Security
 #if os(iOS)
 import UIKit
 typealias IdentityPresenter = UIViewController
@@ -28,11 +29,25 @@ struct NativeToken: Sendable, CustomStringConvertible, CustomDebugStringConverti
 enum NativeIdentityError: Error {
     case unavailable, configuration, busy, cancelled, interactionRequired
     case missingConsent, wrongAccount, authenticationFailed
+    case offline, rateLimited, locked
 }
 
 @MainActor
-final class NativeIdentity {
-    private static var interactive = false
+protocol IdentityProviding {
+    func signInMicrosoft(clientId: String, hint: String?, presenting: IdentityPresenter) async throws -> NativeToken
+    func renewMicrosoft(clientId: String, subject: String, forceRefresh: Bool) async throws -> NativeToken
+    func microsoftSubjects(clientId: String) throws -> [String]
+    func disconnectMicrosoft(clientId: String, subject: String) throws
+    func discardGoogleSession()
+    #if os(iOS)
+    func signInGoogle(clientId: String, hint: String?, presenting: UIViewController) async throws -> NativeToken
+    func renewGoogle(clientId: String, subject: String, credential: Data) async throws -> NativeToken
+    #endif
+}
+
+@MainActor
+final class NativeIdentity: IdentityProviding {
+    private static var interactive: UUID?
 
     static func handle(url: URL, sourceApplication: String? = nil) -> Bool {
         #if os(iOS) && canImport(MSAL)
@@ -60,7 +75,7 @@ final class NativeIdentity {
     }
 
     // SDK errors can include request details. Expose only actionable categories.
-    private func sanitized(_ error: Error) -> NativeIdentityError {
+    static func category(of error: Error) -> NativeIdentityError {
         if let known = error as? NativeIdentityError { return known }
         if error is CancellationError { return .cancelled }
         let failure = error as NSError
@@ -70,7 +85,9 @@ final class NativeIdentity {
             case MSALError.userCanceled.rawValue: return .cancelled
             case MSALError.interactionRequired.rawValue: return .interactionRequired
             case MSALError.serverDeclinedScopes.rawValue: return .missingConsent
-            default: break
+            default:
+                let status = failure.userInfo[MSALHTTPResponseCodeKey].flatMap { Int("\($0)") }
+                if let known = status.flatMap(category(ofStatus:)) { return known }
             }
         }
         #endif
@@ -83,7 +100,30 @@ final class NativeIdentity {
             }
         }
         #endif
+        switch (failure.domain, failure.code) {
+        case (NSURLErrorDomain, NSURLErrorCancelled): return .cancelled
+        case (NSURLErrorDomain, _): return .offline
+        case (NSOSStatusErrorDomain, Int(errSecInteractionNotAllowed)): return .locked
+        case (AppAuthError.token, AppAuthError.invalidGrant): return .interactionRequired
+        case (AppAuthError.http, let status): if let known = category(ofStatus: status) { return known }
+        default: break
+        }
+        if let cause = failure.userInfo[NSUnderlyingErrorKey] as? Error { return category(of: cause) }
         return .authenticationFailed
+    }
+
+    private static func category(ofStatus status: Int) -> NativeIdentityError? {
+        switch status {
+        case 429: return .rateLimited
+        case 408, 500...599: return .offline
+        default: return nil
+        }
+    }
+
+    private enum AppAuthError {
+        static let token = "org.openid.appauth.oauth_token"
+        static let http = "org.openid.appauth.remote-http"
+        static let invalidGrant = -10
     }
 
     // MARK: Microsoft
@@ -126,22 +166,32 @@ final class NativeIdentity {
     }
     #endif
 
-    func signInMicrosoft(clientId: String, presenting: IdentityPresenter) async throws -> NativeToken {
+    func signInMicrosoft(clientId: String, hint: String? = nil, presenting: IdentityPresenter) async throws -> NativeToken {
         #if canImport(MSAL)
-        guard !Self.interactive else { throw NativeIdentityError.busy }
-        Self.interactive = true
-        defer { Self.interactive = false }
+        guard Self.interactive == nil else { throw NativeIdentityError.busy }
+        let attempt = UUID()
+        Self.interactive = attempt
+        defer { Self.interactive = nil }
         do {
             try Task.checkCancellation()
             let app = try microsoft(clientId)
             let web = MSALWebviewParameters(authPresentationViewController: presenting)
             web.webviewType = .authenticationSession
             let request = MSALInteractiveTokenParameters(scopes: Self.graphScopes, webviewParameters: web)
-            request.promptType = .selectAccount
-            let result = try await app.acquireToken(with: request)
+            request.promptType = hint == nil ? .selectAccount : .promptIfNecessary
+            request.loginHint = hint
+            let result = try await withTaskCancellationHandler {
+                try await app.acquireToken(with: request)
+            } onCancel: {
+                Task { @MainActor in
+                    while Self.interactive == attempt, !MSALPublicClientApplication.cancelCurrentWebAuthSession() {
+                        try? await Task.sleep(for: .milliseconds(100))
+                    }
+                }
+            }
             try Task.checkCancellation()
             return try microsoftToken(result)
-        } catch { throw sanitized(error) }
+        } catch { throw Self.category(of: error) }
         #else
         throw NativeIdentityError.unavailable
         #endif
@@ -162,7 +212,15 @@ final class NativeIdentity {
             let result = try await app.acquireTokenSilent(with: request)
             try Task.checkCancellation()
             return try microsoftToken(result, expected: subject)
-        } catch { throw sanitized(error) }
+        } catch { throw Self.category(of: error) }
+        #else
+        throw NativeIdentityError.unavailable
+        #endif
+    }
+
+    func microsoftSubjects(clientId: String) throws -> [String] {
+        #if canImport(MSAL)
+        do { return try microsoft(clientId).allAccounts().compactMap(\.identifier) } catch { throw Self.category(of: error) }
         #else
         throw NativeIdentityError.unavailable
         #endif
@@ -176,13 +234,19 @@ final class NativeIdentity {
             if let account = try app.allAccounts().first(where: { $0.identifier == subject }) {
                 try app.remove(account)
             }
-        } catch { throw sanitized(error) }
+        } catch { throw Self.category(of: error) }
         #else
         throw NativeIdentityError.unavailable
         #endif
     }
 
     // MARK: Google on iOS
+
+    func discardGoogleSession() {
+        #if os(iOS) && canImport(GoogleSignIn)
+        if Self.interactive == nil { GIDSignIn.sharedInstance.signOut() }
+        #endif
+    }
 
     #if os(iOS)
     #if canImport(GoogleSignIn)
@@ -210,31 +274,31 @@ final class NativeIdentity {
     }
     #endif
 
-    func signInGoogle(clientId: String, presenting: UIViewController) async throws -> NativeToken {
+    func signInGoogle(clientId: String, hint: String? = nil, presenting: UIViewController) async throws -> NativeToken {
         #if canImport(GoogleSignIn)
-        guard !Self.interactive else { throw NativeIdentityError.busy }
+        guard Self.interactive == nil else { throw NativeIdentityError.busy }
         let scheme = clientId.split(separator: ".").reversed().joined(separator: ".").lowercased()
         guard clientId.hasSuffix(".apps.googleusercontent.com"), Self.registered(scheme) else {
             throw NativeIdentityError.configuration
         }
-        Self.interactive = true
+        Self.interactive = UUID()
         Self.googleCallbackScheme = scheme
         defer {
             Self.googleCallbackScheme = nil
-            Self.interactive = false
+            Self.interactive = nil
         }
         do {
             try Task.checkCancellation()
             let sdk = GIDSignIn.sharedInstance
             sdk.configuration = GIDConfiguration(clientID: clientId)
-            let result = try await sdk.signIn(withPresenting: presenting, hint: nil,
-                                              additionalScopes: [Self.gmailScope])
             // Google saves a single last user. Never restore it for another mailbox.
             defer { sdk.signOut() }
+            let result = try await sdk.signIn(withPresenting: presenting, hint: hint,
+                                              additionalScopes: ["openid", Self.gmailScope])
             try Task.checkCancellation()
             guard let subject = result.user.userID else { throw NativeIdentityError.wrongAccount }
             return try googleToken(result.user, clientId: clientId, subject: subject)
-        } catch { throw sanitized(error) }
+        } catch { throw Self.category(of: error) }
         #else
         throw NativeIdentityError.unavailable
         #endif
@@ -251,7 +315,7 @@ final class NativeIdentity {
             let refreshed = try await user.refreshTokensIfNeeded()
             try Task.checkCancellation()
             return try googleToken(refreshed, clientId: clientId, subject: subject)
-        } catch { throw sanitized(error) }
+        } catch { throw Self.category(of: error) }
         #else
         throw NativeIdentityError.unavailable
         #endif

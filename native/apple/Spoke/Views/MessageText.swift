@@ -1,0 +1,76 @@
+import SwiftUI
+
+/// Render only inert text and the five styles allowed by the mail parser.
+struct MessageText: View {
+    let bodyText: String
+    let runs: [BodyRun]
+    @State private var styled: Styled?
+
+    private struct Content: Equatable, Sendable {
+        let text: String
+        let runs: [BodyRun]
+    }
+    private struct Styled {
+        let source: Content
+        let value: AttributedString
+    }
+
+    nonisolated static var regular: Font {
+        #if os(macOS)
+        .system(size: 15)
+        #else
+        .body
+        #endif
+    }
+
+    var body: some View {
+        let input = Content(text: bodyText, runs: runs)
+        Group {
+            if let styled, styled.source == input {
+                Text(styled.value)
+            } else {
+                Text(verbatim: bodyText)
+            }
+        }
+        .font(Self.regular)
+        .task(id: input) {
+            styled = nil
+            guard !input.runs.isEmpty else { return }
+            let work = Task.detached(priority: .userInitiated) {
+                Self.formatted(input.text, input.runs)
+            }
+            let value = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            if let value, !Task.isCancelled { styled = Styled(source: input, value: value) }
+        }
+    }
+
+    nonisolated static func formatted(_ text: String, _ runs: [BodyRun]) -> AttributedString? {
+        guard !runs.isEmpty, runs.count <= 1024 else { return nil }
+        let source = text as NSString
+        func boundary(_ position: Int) -> Bool {
+            position == 0 || position == source.length ||
+                !UTF16.isTrailSurrogate(source.character(at: position))
+        }
+        var result = AttributedString()
+        var previous = 0
+        for run in runs {
+            guard !Task.isCancelled, run.start >= previous, run.length > 0,
+                  run.length <= source.length - run.start, (1 ... 31).contains(run.style),
+                  boundary(run.start), boundary(run.start + run.length)
+            else { return nil }
+            if previous < run.start {
+                result.append(AttributedString(source.substring(with: NSRange(location: previous, length: run.start - previous))))
+            }
+            var part = AttributedString(source.substring(with: NSRange(location: run.start, length: run.length)))
+            var font = run.style & 8 != 0 ? Font.headline : regular
+            if run.style & 1 != 0 { font = font.bold() }
+            if run.style & (2 | 16) != 0 { font = font.italic() }
+            if run.style & 4 != 0 { font = font.monospaced() }
+            part.font = font
+            result.append(part)
+            previous = run.start + run.length
+        }
+        if previous < source.length { result.append(AttributedString(source.substring(from: previous))) }
+        return result
+    }
+}

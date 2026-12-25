@@ -3,7 +3,8 @@ import SwiftUI
 /// Asks for a suggestion and reviews it beside the draft. Nothing here edits the draft.
 struct SuggestionReviewView: View {
     let session: SuggestionSession
-    let access: ComposerAIAccess
+    let assistance: ComposerAssistance
+    private var access: ComposerAIAccess { assistance.access }
     let fit: SuggestionFit
     /// The user's current text, up to the signature line or a quote at the end.
     let message: String
@@ -21,6 +22,15 @@ struct SuggestionReviewView: View {
     @State private var showsChanges = true
     @State private var messageToReplace: String?
 
+    /// The text that the suggestion can replace. The engine can count less than the composer does.
+    private var ownText: String { session.split?.ownText ?? message }
+    private var hasOwnText: Bool { !ownText.allSatisfy(\.isWhitespace) }
+    private var showsComparison: Bool {
+        // Text that has changed since is not what the suggestion was made for.
+        if session.split != nil, fit != .unchanged { return false }
+        return session.isAcceptable && hasOwnText
+    }
+
     private var hasText: Bool { !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
@@ -28,8 +38,6 @@ struct SuggestionReviewView: View {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Suggested draft").font(.headline).accessibilityAddTraits(.isHeader)
-                    Text("Your message stays as it is until you accept.")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Close suggestion", systemImage: "xmark", action: onClose)
@@ -38,7 +46,7 @@ struct SuggestionReviewView: View {
                     .help("Close suggestion. Your message is not changed.")
             }
             .padding(12)
-            Divider()
+            ComposerRule()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) { content }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -64,6 +72,20 @@ struct SuggestionReviewView: View {
     }
 
     @ViewBuilder private var content: some View {
+        if assistance.tools.count > 1, let select = assistance.select {
+            Picker("Write with", selection: Binding(get: { assistance.tool }, set: { tool in
+                guard tool != assistance.tool else { return }
+                session.clear()
+                assistance.dismiss?()
+                select(tool)
+            })) {
+                ForEach(assistance.tools) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(session.phase == .streaming)
+        }
         switch access {
         case .off:
             EmptyView()
@@ -92,10 +114,10 @@ struct SuggestionReviewView: View {
                 .accessibilityLabel(action.instructionLabel)
         }
         Text(access.disclosure(for: message) ?? "")
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.caption).foregroundStyle(MailColor.secondary)
             .fixedSize(horizontal: false, vertical: true)
         if action.needsText, !hasText {
-            Text("Write some text first.").font(.callout).foregroundStyle(.secondary)
+            Text("Write some text first.").font(.callout).foregroundStyle(MailColor.secondary)
         }
         Button(session.phase == .idle ? "Get suggestion" : "Get another suggestion") {
             onRequest()
@@ -115,12 +137,12 @@ struct SuggestionReviewView: View {
         phaseStatus
 
         if !session.text.isEmpty {
-            if session.isAcceptable, hasText {
+            if showsComparison {
                 Toggle("Show changes to my text", isOn: $showsChanges).font(.callout)
             }
             SuggestionText(
                 text: session.text.trimmingCharacters(in: .newlines),
-                original: session.isAcceptable && hasText && showsChanges ? message : nil)
+                original: showsComparison && showsChanges ? ownText : nil)
         }
         if !session.questions.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
@@ -139,7 +161,7 @@ struct SuggestionReviewView: View {
                             Text(verbatim: source.label).underline().foregroundStyle(ComposerStyle.accent)
                             if !source.excerpt.isEmpty {
                                 Text(verbatim: "“\(source.excerpt)”")
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                                    .font(.caption).foregroundStyle(MailColor.secondary).lineLimit(3)
                             }
                         }
                         .multilineTextAlignment(.leading)
@@ -165,7 +187,7 @@ struct SuggestionReviewView: View {
                 Button("Stop") { session.stop() }
             }
         case .stopped:
-            ComposerNotice(symbol: "stop.circle", text: "Stopped early. This suggestion may be incomplete.")
+            ComposerNotice(symbol: "stop.circle", text: "Stopped. Request a new suggestion to continue.")
         case .failed(let reason):
             ComposerNotice(
                 symbol: "exclamationmark.triangle",
@@ -180,17 +202,17 @@ struct SuggestionReviewView: View {
             ComposerNotice(symbol: "clock.arrow.circlepath", text: reason, isProblem: true)
         case .unchanged:
             decisionButtons(
-                primary: hasText ? "Replace my text" : "Use this draft", .replaceMessage,
-                secondary: hasText ? "Add below my text" : nil
-            ) { onAccept(.addBelowMessage, message) }
+                primary: hasOwnText ? "Replace my text" : "Use this draft", .replaceMessage,
+                secondary: hasOwnText ? "Add below my text" : nil
+            ) { onAccept(.addBelowMessage, ownText) }
         case .draftEdited:
             ComposerNotice(
                 symbol: "pencil.line",
                 text: "You edited your message after asking for this. Your edits are still there.")
             decisionButtons(
-                primary: hasText ? "Add below my text" : "Use this draft", .addBelowMessage,
-                secondary: hasText ? "Replace my text…" : nil
-            ) { messageToReplace = message }
+                primary: hasOwnText ? "Add below my text" : "Use this draft", .addBelowMessage,
+                secondary: hasOwnText ? "Replace my text…" : nil
+            ) { messageToReplace = ownText }
         }
     }
 
@@ -201,7 +223,7 @@ struct SuggestionReviewView: View {
         onSecondary: @escaping () -> Void
     ) -> some View {
         WrappingLayout(spacing: 8) {
-            Button(primary) { onAccept(placement, message) }
+            Button(primary) { onAccept(placement, ownText) }
                 .buttonStyle(.borderedProminent)
                 .tint(ComposerStyle.accentFill)
                 .keyboardShortcut(
@@ -218,7 +240,7 @@ struct SuggestionReviewView: View {
 
 /// Shows a suggestion, optionally as changes to the original. Removed words are struck through
 /// and added words underlined, so the difference does not rely on color.
-private struct SuggestionText: View {
+struct SuggestionText: View {
     let text: String
     let original: String?
 
@@ -238,7 +260,7 @@ private struct SuggestionText: View {
             case .removed(let text):
                 var part = AttributedString(text)
                 part.strikethroughStyle = .single
-                part.foregroundColor = .secondary
+                part.foregroundColor = MailColor.secondary
                 result += part
             case .added(let text):
                 var part = AttributedString(text)

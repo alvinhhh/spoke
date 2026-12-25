@@ -5,26 +5,39 @@ import AppKit
 import UIKit
 #endif
 
-/// The OS store holds SDK account identifiers and refresh material. Only short
-/// lived access tokens enter individual Rust provider requests.
-@MainActor
-final class AccountAccess {
-    private let native = NativeIdentity()
-    private var renewing = Set<String>()
-    private var connecting = false
-    private var active = [String: NativeToken]()
-    private struct Credential: Codable, Sendable {
-        let provider: MailProvider
-        let client: String
-        let subject: String
-        let credential: Data?
-    }
+protocol AccountEngine: Sendable {
+    func extensionCall<Q: Encodable & Sendable, T: Decodable & Sendable>(_ command: Q, lane: MailEngine.Lane) async throws -> T
+    func extensionPerform<Q: Encodable & Sendable>(_ command: Q, lane: MailEngine.Lane) async throws
+}
+extension MailEngine: AccountEngine {}
 
-    private func configuration(_ provider: MailProvider) throws -> String {
+extension MailRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    var description: String { "MailRequest(\(op))" }
+    var debugDescription: String { description }
+    var customMirror: Mirror { Mirror(self, children: ["op": op]) }
+}
+
+@MainActor
+struct AccountHost {
+    var identity: any IdentityProviding = NativeIdentity()
+    var vault = KeyVault.system
+    var client: @MainActor (MailProvider) throws -> String = { try AccountHost.registeredClient($0) }
+    var presenter: @MainActor () throws -> IdentityPresenter = { try AccountHost.visibleController() }
+    var now: @MainActor () -> Date = { Date() }
+    #if os(macOS)
+    var open: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    #endif
+
+    private static func registeredClient(_ provider: MailProvider) throws -> String {
         #if SPOKE_DEVELOPMENT
         throw MailFailure(code: "registration")
         #else
-        let key = provider == .gmail ? "SpokeGoogleClientID" : "SpokeMicrosoftClientID"
+        let key: String
+        switch provider {
+        case .gmail: key = "SpokeGoogleClientID"
+        case .graph: key = "SpokeMicrosoftClientID"
+        case .imap, .pop3: throw MailFailure(code: "unavailable")
+        }
         guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String, !value.isEmpty else {
             throw MailFailure(code: "registration")
         }
@@ -32,7 +45,7 @@ final class AccountAccess {
         #endif
     }
 
-    private func presenter() throws -> IdentityPresenter {
+    private static func visibleController() throws -> IdentityPresenter {
         #if os(macOS)
         guard let view = NSApp.keyWindow?.contentViewController else { throw MailFailure(code: "unavailable") }
         #else
@@ -44,96 +57,526 @@ final class AccountAccess {
         #endif
         return view
     }
+}
 
-    private func load(_ id: String) async throws -> Credential {
-        try await Task.detached {
-            guard let data = try KeyVault.load(accountId: id) else { throw MailFailure(code: "unauthorized") }
-            return try JSONDecoder().decode(Credential.self, from: data)
-        }.value
+/// The OS store holds SDK account identifiers and refresh material. Only short
+/// lived access tokens enter individual Rust provider requests.
+@MainActor
+final class AccountAccess {
+    private struct Credential: Codable, Equatable, Sendable {
+        let provider: MailProvider
+        let client: String
+        let subject: String
+        let credential: Data?
+        var server: MailServerSettings?
     }
 
-    private func persist(_ account: MailAccount, _ client: String, _ token: NativeToken) async throws {
-        let record = Credential(provider: account.provider, client: client, subject: token.subject, credential: token.credential)
-        try await Task.detached {
-            let bytes = try JSONEncoder().encode(record)
-            try KeyVault.store(accountId: account.id, value: bytes)
-        }.value
-        active[account.id] = token
+    private struct Attempt: Codable, Sendable {
+        let client: String
+        let before: [String]
+        let started: Date
     }
 
-    func connect(_ provider: MailProvider, engine: MailEngine, existing: MailAccount? = nil) async throws -> MailAccount {
-        guard !connecting, renewing.isEmpty else { throw MailFailure(code: "conflict") }
-        let client = try configuration(provider)
-        connecting = true
-        defer { connecting = false }
-        let token: NativeToken
+    private struct Binding: Hashable {
+        let client, subject: String
+
+        init(_ client: String, _ subject: String) {
+            self.client = client.lowercased()
+            self.subject = subject.lowercased()
+        }
+    }
+
+    private struct GoogleStart: Encodable, Sendable {
+        let op = "googleStart"
+        let clientId: String
+        let loginHint: String?
+    }
+
+    @MainActor
+    private final class Renewal {
+        let task: Task<String, Error>
+        private var callers = 0
+
+        init(_ task: Task<String, Error>) { self.task = task }
+
+        func token() async throws -> String {
+            callers += 1
+            return try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                Task { @MainActor in
+                    self.callers -= 1
+                    if self.callers == 0 { self.task.cancel() }
+                }
+            }
+        }
+    }
+
+    private static let lateResultWindow: TimeInterval = 3600
+
+    /// The only thing a sample account can have in the vault.
+    let endpointKeys: EndpointKeys
+    private let host: AccountHost
+    private var active = [String: NativeToken]()
+    private var refused = Set<String>()
+    private var unsaved = [String: Credential]()
+    private var renewals = [String: Renewal]()
+    private var queues = [String: Task<Void, Never>]()
+    private var signIn: Task<MailAccount, Error>?
+    private var cleanup: Task<Void, Error>?
+    private var removals = 0
+
+    init(host: AccountHost) {
+        self.host = host
+        endpointKeys = EndpointKeys(vault: host.vault)
+    }
+    convenience init() { self.init(host: AccountHost()) }
+
+    func offersSignIn(_ provider: MailProvider) -> Bool {
         switch provider {
-        case .graph:
-            token = try await native.signInMicrosoft(clientId: client, presenting: presenter())
-        case .gmail:
-            #if os(macOS)
-            let start: AuthorizationStart = try await engine.call(.init(op: "googleStart", clientId: client), lane: .sync)
-            guard start.url.scheme == "https", start.url.host == "accounts.google.com", NSWorkspace.shared.open(start.url)
-            else { throw MailFailure(code: "unavailable") }
-            let fresh: AuthorizationTokens = try await engine.call(.init(op: "googleFinish", session: start.session), lane: .sync)
-            token = NativeToken(accessToken: fresh.accessToken, subject: "", expiresAt: fresh.expiresAt, credential: Data(fresh.refreshToken.utf8))
-            #else
-            token = try await native.signInGoogle(clientId: client, presenting: presenter())
-            #endif
+        case .imap, .pop3: return true
+        case .gmail, .graph: return (try? host.client(provider).isEmpty) == false
         }
-        if let existing, let previous = try? await load(existing.id), previous.subject != token.subject {
-            throw MailFailure(code: "wrongAccount")
-        }
-        let request = MailRequest(op: "connect", provider: provider, token: token.accessToken, expectedId: existing?.id)
-        let result: MailAccount = try await engine.call(request, lane: .sync)
-        guard result.provider == provider, !result.sample, existing == nil || result.id == existing?.id else {
-            throw MailFailure(code: "wrongAccount")
-        }
-        try await persist(result, client, token)
-        return result
     }
 
-    func access(_ account: MailAccount, engine: MailEngine) async throws -> String {
+    func connect(_ provider: MailProvider, engine: any AccountEngine, existing: MailAccount? = nil) async throws -> MailAccount {
+        try await exclusively {
+            switch provider {
+            case .graph:
+                return try await self.connectMicrosoft(self.host.client(provider), existing, engine)
+            case .gmail:
+                let client = try self.host.client(provider)
+                let token = try await self.signInGoogle(client, hint: existing?.email, engine)
+                return try await self.bind(token, provider, client, existing, engine)
+            case .imap, .pop3:
+                throw MailFailure(code: "unavailable")
+            }
+        }
+    }
+
+    func connect(_ settings: MailServerSettings, password: String, engine: any AccountEngine,
+                 existing: MailAccount? = nil) async throws -> MailAccount {
+        guard settings.provider.isStandard, !password.isEmpty else { throw MailFailure(code: "invalid") }
+        return try await exclusively {
+            let request = MailRequest(op: "connectStandard", expectedId: existing?.id, settings: settings, appPassword: password)
+            return try await self.register(request, settings.provider, nil, existing, engine) { id in
+                let server = try await self.server(of: id, engine)
+                return Credential(provider: settings.provider, client: "", subject: "", credential: Data(password.utf8), server: server)
+            }
+        }
+    }
+
+    func cancelSignIn() { signIn?.cancel() }
+
+    func access(_ account: MailAccount, engine: any AccountEngine) async throws -> String {
         let id = account.id
         guard !account.sample else { throw MailFailure(code: "wrongAccount") }
-        if let token = active[id], token.expiresAt > Int64(Date().timeIntervalSince1970) + 90 { return token.accessToken }
-        guard !connecting, renewing.insert(id).inserted else { throw MailFailure(code: "conflict") }
-        defer { renewing.remove(id) }
-        let record = try await load(id)
-        guard record.provider == account.provider, record.client == (try configuration(account.provider)) else { throw MailFailure(code: "wrongAccount") }
-        let token: NativeToken
-        if record.provider == .graph {
-            token = try await native.renewMicrosoft(clientId: record.client, subject: record.subject)
+        guard !account.provider.isStandard else { throw MailFailure(code: "unavailable") }
+        if let token = current(id) { return token }
+        try Task.checkCancellation()
+        let renewal: Renewal
+        if let shared = renewals[id], !shared.task.isCancelled {
+            renewal = shared
         } else {
-            guard let secret = record.credential else { throw MailFailure(code: "unauthorized") }
-            #if os(macOS)
-            let request = MailRequest(op: "googleRefresh", clientId: record.client, refreshToken: String(decoding: secret, as: UTF8.self))
-            let fresh: AuthorizationTokens = try await engine.call(request, lane: .sync)
-            token = NativeToken(accessToken: fresh.accessToken, subject: record.subject, expiresAt: fresh.expiresAt, credential: Data(fresh.refreshToken.utf8))
-            #else
-            token = try await native.renewGoogle(clientId: record.client, subject: record.subject, credential: secret)
-            #endif
+            renewal = Renewal(queue(id) { try await self.renew(account, engine) })
+            renewals[id] = renewal
         }
-        guard token.subject == record.subject else { throw MailFailure(code: "wrongAccount") }
-        let verified: MailAccount = try await engine.call(.init(op: "connect", provider: record.provider, token: token.accessToken, expectedId: id), lane: .sync)
-        guard verified.id == id else { throw MailFailure(code: "wrongAccount") }
-        try await persist(verified, record.client, token)
+        defer { if renewals[id] === renewal { renewals[id] = nil } }
+        do { return try await renewal.token() } catch { throw Self.failure(for: error) ?? MailFailure(code: "internal") }
+    }
+
+    func invalidate(_ id: String) {
+        active[id] = nil
+        refused.insert(id)
+    }
+
+    func sync(_ account: MailAccount, background: Bool = false, engine: any AccountEngine) async throws -> ProviderResult {
+        if account.provider.isStandard {
+            let password = try await password(for: account, engine)
+            let request = MailRequest(op: "syncStandard", accountId: account.id, appPassword: password, background: background)
+            return try await engine.extensionCall(request, lane: .sync)
+        }
+        let token = try await access(account, engine: engine)
+        do {
+            let request = MailRequest(op: background ? "backgroundSync" : "sync", accountId: account.id, token: token)
+            return try await engine.extensionCall(request, lane: .sync)
+        } catch let error as MailFailure where error.code == "unauthorized" {
+            invalidate(account.id)
+            throw error
+        }
+    }
+
+    func remove(_ account: MailAccount, discard: Bool, engine: any AccountEngine) async throws {
+        guard signIn == nil else { throw MailFailure(code: "conflict") }
+        removals += 1
+        defer { removals -= 1 }
+        let cleanup = cleanup
+        do {
+            try await queue(account.id) {
+                _ = await cleanup?.result
+                try await self.erase(account, discard: discard, engine)
+            }.value
+        } catch { throw Self.failure(for: error) ?? MailFailure(code: "internal") }
+    }
+
+    func reconcile(engine: any AccountEngine) async throws {
+        guard signIn == nil, removals == 0 else { return }
+        let task = cleanup ?? Task {
+            // Neither cleanup waits for the other one to succeed.
+            let endpoints = await Task { try await self.endpointKeys.reconcile(engine: engine) }.result
+            try await self.clearLeftovers(engine)
+            try endpoints.get()
+        }
+        cleanup = task
+        defer { if cleanup == task { cleanup = nil } }
+        do { try await task.value } catch { throw Self.failure(for: error) ?? MailFailure(code: "internal") }
+    }
+
+    // MARK: Signing in
+
+    private func exclusively(_ work: @escaping @MainActor () async throws -> MailAccount) async throws -> MailAccount {
+        guard signIn == nil, removals == 0 else { throw MailFailure(code: "conflict") }
+        let cleanup = cleanup
+        let task = Task {
+            _ = await cleanup?.result
+            try Task.checkCancellation()
+            return try await work()
+        }
+        signIn = task
+        defer { signIn = nil }
+        do {
+            return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        } catch { throw Self.failure(for: error) ?? error }
+    }
+
+    private func connectMicrosoft(_ client: String, _ existing: MailAccount?, _ engine: any AccountEngine) async throws -> MailAccount {
+        let presenter = try host.presenter()
+        let attempt = Attempt(client: client, before: try host.identity.microsoftSubjects(clientId: client), started: host.now())
+        let entry = try await vault { try $0.add(attempt: JSONEncoder().encode(attempt)) }
+        do {
+            let token = try await host.identity.signInMicrosoft(clientId: client, hint: existing?.email, presenting: presenter)
+            let account = try await bind(token, .graph, client, existing, engine)
+            try? await vault { try $0.delete(entry) }
+            return account
+        } catch {
+            await Task { try? await self.abandon(attempt, entry, engine) }.value
+            throw error
+        }
+    }
+
+    private func abandon(_ attempt: Attempt, _ entry: KeyVault.Item, _ engine: any AccountEngine) async throws {
+        let added = try added(by: attempt)
+        if !added.isEmpty {
+            try release(added, of: attempt.client, keeping: try await bindings(of: try await accounts(engine)))
+        }
+        try await vault { try $0.delete(entry) }
+    }
+
+    #if os(macOS)
+    private func signInGoogle(_ client: String, hint: String?, _ engine: any AccountEngine) async throws -> NativeToken {
+        let start: AuthorizationStart = try await Task {
+            try await engine.extensionCall(GoogleStart(clientId: client, loginHint: hint), lane: .sync) as AuthorizationStart
+        }.value
+        do {
+            try Task.checkCancellation()
+            guard start.url.scheme == "https", start.url.host == "accounts.google.com", host.open(start.url) else {
+                throw MailFailure(code: "unavailable")
+            }
+            let fresh: AuthorizationTokens = try await engine.extensionCall(MailRequest(op: "googleFinish", session: start.session), lane: .sync)
+            return NativeToken(accessToken: fresh.accessToken, subject: "", expiresAt: fresh.expiresAt, credential: Data(fresh.refreshToken.utf8))
+        } catch {
+            await Task { try? await engine.extensionPerform(MailRequest(op: "googleCancel", session: start.session), lane: .sync) }.value
+            throw error
+        }
+    }
+    #else
+    private func signInGoogle(_ client: String, hint: String?, _ engine: any AccountEngine) async throws -> NativeToken {
+        try await host.identity.signInGoogle(clientId: client, hint: hint, presenting: host.presenter())
+    }
+    #endif
+
+    private func bind(_ token: NativeToken, _ provider: MailProvider, _ client: String, _ existing: MailAccount?,
+                      _ engine: any AccountEngine) async throws -> MailAccount {
+        let request = MailRequest(op: "connect", provider: provider, token: token.accessToken, expectedId: existing?.id)
+        return try await register(request, provider, token, existing, engine) { _ in
+            Credential(provider: provider, client: client, subject: token.subject, credential: token.credential)
+        }
+    }
+
+    private func register(_ request: MailRequest, _ provider: MailProvider, _ token: NativeToken?, _ existing: MailAccount?,
+                          _ engine: any AccountEngine, _ record: @escaping @MainActor (String) async throws -> Credential) async throws -> MailAccount {
+        let subject = token?.subject ?? ""
+        if let existing { try await check(subject, for: existing.id) }
+        let before = Set(try await accounts(engine).map(\.id))
+        do {
+            let account: MailAccount = try await engine.extensionCall(request, lane: .sync)
+            guard account.provider == provider, !account.sample, existing == nil || account.id == existing?.id else {
+                throw MailFailure(code: "wrongAccount")
+            }
+            try await queue(account.id) {
+                try await self.check(subject, for: account.id)
+                try await self.save(record(account.id), for: account.id)
+                self.forget(account.id)
+                self.active[account.id] = token
+            }.value
+            return account
+        } catch {
+            await Task { try? await self.undo(keeping: before, engine) }.value
+            throw error
+        }
+    }
+
+    private func undo(keeping before: Set<String>, _ engine: any AccountEngine) async throws {
+        for account in try await accounts(engine) where !account.sample && !before.contains(account.id) {
+            try await engine.extensionPerform(MailRequest(op: "remove", accountId: account.id, discardUnsent: false), lane: .sync)
+        }
+    }
+
+    private func check(_ subject: String, for id: String) async throws {
+        guard let record = try await load(id), !record.subject.isEmpty, record.subject != subject else { return }
+        throw MailFailure(code: "wrongAccount")
+    }
+
+    private func server(of id: String, _ engine: any AccountEngine) async throws -> MailServerSettings {
+        try await engine.extensionCall(MailRequest(op: "serverSettings", accountId: id), lane: .read)
+    }
+
+    // MARK: Renewal
+
+    private func password(for account: MailAccount, _ engine: any AccountEngine) async throws -> String {
+        guard !account.sample else { throw MailFailure(code: "wrongAccount") }
+        do {
+            return try await queue(account.id) {
+                guard let record = try await self.load(account.id), let secret = record.credential,
+                      record.server == (try await self.server(of: account.id, engine)) else { throw MailFailure(code: "unauthorized") }
+                return String(decoding: secret, as: UTF8.self)
+            }.value
+        } catch { throw Self.failure(for: error) ?? MailFailure(code: "internal") }
+    }
+
+    private func current(_ id: String) -> String? {
+        guard let token = active[id], token.expiresAt > Int64(host.now().timeIntervalSince1970) + 90 else { return nil }
         return token.accessToken
     }
 
-    func invalidate(_ id: String) { active.removeValue(forKey: id) }
+    private func renew(_ account: MailAccount, _ engine: any AccountEngine) async throws -> String {
+        let id = account.id
+        try Task.checkCancellation()
+        if let token = current(id) { return token }
+        let stored = try await load(id)
+        guard let record = unsaved[id] ?? stored else { throw MailFailure(code: "unauthorized") }
+        guard record.provider == account.provider, record.client == (try host.client(account.provider)) else { throw MailFailure(code: "wrongAccount") }
+        let token = try await renewed(record, force: refused.contains(id), engine)
+        guard token.subject == record.subject else { throw MailFailure(code: "wrongAccount") }
+        let request = MailRequest(op: "connect", provider: record.provider, token: token.accessToken, expectedId: id)
+        do {
+            let verified: MailAccount = try await engine.extensionCall(request, lane: .sync)
+            guard verified.id == id else { throw MailFailure(code: "wrongAccount") }
+        } catch let error as MailFailure where error.code == "unauthorized" {
+            refused.insert(id)
+            throw error
+        }
+        let update = Credential(provider: record.provider, client: record.client, subject: record.subject, credential: token.credential)
+        forget(id)
+        if update != stored {
+            do { try await save(update, for: id) } catch { unsaved[id] = update }
+        }
+        active[id] = token
+        return token.accessToken
+    }
 
-    func remove(_ account: MailAccount, discard: Bool, engine: MailEngine) async throws {
-        guard !connecting, !renewing.contains(account.id) else { throw MailFailure(code: "conflict") }
-        renewing.insert(account.id)
-        defer { renewing.remove(account.id) }
-        try await engine.perform(.init(op: "remove", accountId: account.id, discardUnsent: discard))
-        active.removeValue(forKey: account.id)
-        if !account.sample {
-            if let credential = try? await load(account.id), credential.provider == .graph {
-                try native.disconnectMicrosoft(clientId: credential.client, subject: credential.subject)
+    private func renewed(_ record: Credential, force: Bool, _ engine: any AccountEngine) async throws -> NativeToken {
+        if record.provider == .graph {
+            return try await host.identity.renewMicrosoft(clientId: record.client, subject: record.subject, forceRefresh: force)
+        }
+        guard record.provider == .gmail else { throw MailFailure(code: "unavailable") }
+        guard let secret = record.credential else { throw MailFailure(code: "unauthorized") }
+        #if os(macOS)
+        let request = MailRequest(op: "googleRefresh", clientId: record.client, refreshToken: String(decoding: secret, as: UTF8.self))
+        let fresh: AuthorizationTokens = try await engine.extensionCall(request, lane: .sync)
+        return NativeToken(accessToken: fresh.accessToken, subject: record.subject, expiresAt: fresh.expiresAt, credential: Data(fresh.refreshToken.utf8))
+        #else
+        return try await host.identity.renewGoogle(clientId: record.client, subject: record.subject, credential: secret)
+        #endif
+    }
+
+    // MARK: Removal and cleanup
+
+    private func erase(_ account: MailAccount, discard: Bool, _ engine: any AccountEngine) async throws {
+        let id = account.id
+        var record: Credential?
+        var isUnreadable = false
+        var hasEndpoint = false
+        if account.sample {
+            hasEndpoint = (try? await EndpointClient(account: account, engine: engine, keys: endpointKeys).current()) != nil
+        } else if let data = try await vault({ try $0.load(accountId: id) }) {
+            record = try? Self.decode(data)
+            isUnreadable = record == nil && account.provider == .graph
+        }
+        do {
+            try await engine.extensionPerform(MailRequest(op: "remove", accountId: id, discardUnsent: discard), lane: .sync)
+        } catch {
+            guard let remaining = try? await accounts(engine), !remaining.contains(where: { $0.id == id }) else { throw error }
+        }
+        forget(id)
+        guard !account.sample else {
+            do { try await endpointKeys.forget(id) } catch { if hasEndpoint { throw MailFailure(code: "cleanup") } }
+            return
+        }
+        do {
+            if isUnreadable {
+                let remaining = try await accounts(engine)
+                let bound = try await bindings(of: remaining)
+                try await releaseUnbound(keeping: bound, among: leftovers(keeping: remaining))
+            } else if let record, record.provider == .graph {
+                try host.identity.disconnectMicrosoft(clientId: record.client, subject: record.subject)
             }
-            try await Task.detached { try KeyVault.remove(accountId: account.id) }.value
+            try await vault { try $0.remove(accountId: id) }
+        } catch { throw MailFailure(code: "cleanup") }
+    }
+
+    private func leftovers(keeping accounts: [MailAccount]) async throws -> [KeyVault.Item] {
+        let ids = accounts.map(\.id)
+        return try await vault { try $0.leftovers(keeping: ids) }
+    }
+
+    private func clearLeftovers(_ engine: any AccountEngine) async throws {
+        host.identity.discardGoogleSession()
+        let accounts = try await accounts(engine)
+        let leftovers = try await leftovers(keeping: accounts)
+        guard !leftovers.isEmpty else { return }
+        let bound = try await bindings(of: accounts)
+        var failure: Error?
+        for item in leftovers {
+            do { try await clear(item, keeping: bound, among: leftovers) } catch { failure = failure ?? error }
+        }
+        if let failure { throw failure }
+    }
+
+    private func clear(_ item: KeyVault.Item, keeping bound: Set<Binding>, among leftovers: [KeyVault.Item]) async throws {
+        switch item.kind {
+        case .root, .endpoint:
+            break
+        case .account:
+            guard let data = try await vault({ try $0.read(item) }) else { return }
+            if let record: Credential = try? Self.decode(data) {
+                if record.provider == .graph { try release([record.subject], of: record.client, keeping: bound) }
+            } else {
+                try await releaseUnbound(keeping: bound, among: leftovers)
+            }
+        case .attempt:
+            guard let attempt: Attempt = try await read(item) else { return }
+            let added = try added(by: attempt)
+            guard !added.isEmpty || host.now().timeIntervalSince(attempt.started) >= Self.lateResultWindow else { return }
+            try release(added, of: attempt.client, keeping: bound)
+        }
+        try await vault { try $0.delete(item) }
+    }
+
+    private func added(by attempt: Attempt) throws -> [String] {
+        let before = Set(attempt.before.map { $0.lowercased() })
+        return try host.identity.microsoftSubjects(clientId: attempt.client).filter { !before.contains($0.lowercased()) }
+    }
+
+    // A damaged record cannot name its subject. Leave any additions since a
+    // pending sign-in to that attempt's own cleanup, including late results.
+    private func releaseUnbound(keeping bound: Set<Binding>, among leftovers: [KeyVault.Item]) async throws {
+        let client = try host.client(.graph)
+        guard !client.isEmpty, bound.allSatisfy({ $0.client == client.lowercased() }) else { throw KeyVault.Failure.invalidItem }
+        var eligible: Set<String>?
+        for item in leftovers where item.kind == .attempt {
+            guard let attempt: Attempt = try await read(item) else { continue }
+            guard !attempt.client.isEmpty else { throw KeyVault.Failure.invalidItem }
+            guard attempt.client.lowercased() == client.lowercased() else { continue }
+            let before = Set(attempt.before.map { $0.lowercased() })
+            eligible = eligible?.intersection(before) ?? before
+        }
+        let subjects = try host.identity.microsoftSubjects(clientId: client).filter { eligible?.contains($0.lowercased()) ?? true }
+        try release(subjects, of: client, keeping: bound)
+    }
+
+    private func release(_ subjects: [String], of client: String, keeping bound: Set<Binding>) throws {
+        for subject in subjects where !bound.contains(Binding(client, subject)) {
+            try host.identity.disconnectMicrosoft(clientId: client, subject: subject)
+        }
+    }
+
+    private func bindings(of accounts: [MailAccount]) async throws -> Set<Binding> {
+        var bound = Set<Binding>()
+        for account in accounts where account.provider == .graph && !account.sample {
+            guard let record = try await load(account.id), record.provider == .graph,
+                  !record.client.isEmpty, !record.subject.isEmpty else { throw KeyVault.Failure.invalidItem }
+            bound.insert(Binding(record.client, record.subject))
+        }
+        return bound
+    }
+
+    // MARK: Shared state
+
+    private func queue<T: Sendable>(_ id: String, _ work: @escaping @MainActor () async throws -> T) -> Task<T, Error> {
+        let previous = queues[id]
+        let task = Task {
+            await previous?.value
+            return try await work()
+        }
+        queues[id] = Task { _ = await task.result }
+        return task
+    }
+
+    private func forget(_ id: String) {
+        active[id] = nil
+        refused.remove(id)
+        unsaved[id] = nil
+    }
+
+    private func accounts(_ engine: any AccountEngine) async throws -> [MailAccount] {
+        try await engine.extensionCall(MailRequest(op: "accounts"), lane: .read)
+    }
+
+    private func vault<T: Sendable>(_ work: @escaping @Sendable (KeyVault) throws -> T) async throws -> T {
+        let vault = host.vault
+        return try await Task.detached { try work(vault) }.value
+    }
+
+    private func load(_ id: String) async throws -> Credential? {
+        try await vault { try $0.load(accountId: id).map(Self.decode) }
+    }
+
+    private func read<T: Decodable & Sendable>(_ item: KeyVault.Item) async throws -> T? {
+        try await vault { try $0.read(item).map(Self.decode) }
+    }
+
+    private func save(_ record: Credential, for id: String) async throws {
+        try await vault { try $0.store(accountId: id, value: JSONEncoder().encode(record)) }
+    }
+
+    private nonisolated static func decode<T: Decodable>(_ data: Data) throws -> T {
+        do { return try JSONDecoder().decode(T.self, from: data) } catch { throw KeyVault.Failure.invalidItem }
+    }
+
+    private static func failure(for error: Error) -> Error? {
+        switch error {
+        case is CancellationError, is MailFailure: return error
+        case is KeyVault.Failure: return MailFailure(code: "storage")
+        case let error as NativeIdentityError: return error.failure
+        default: return nil
+        }
+    }
+}
+
+private extension NativeIdentityError {
+    var failure: Error? {
+        switch self {
+        case .cancelled: return CancellationError()
+        case .interactionRequired: return MailFailure(code: "unauthorized")
+        case .missingConsent: return MailFailure(code: "denied")
+        case .wrongAccount: return MailFailure(code: "wrongAccount")
+        case .offline: return MailFailure(code: "offline")
+        case .rateLimited: return MailFailure(code: "rateLimited")
+        case .locked: return MailFailure(code: "storage")
+        case .configuration: return MailFailure(code: "registration")
+        case .unavailable: return MailFailure(code: "unavailable")
+        case .busy, .authenticationFailed: return nil
         }
     }
 }

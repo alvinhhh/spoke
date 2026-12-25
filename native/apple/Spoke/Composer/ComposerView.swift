@@ -32,6 +32,13 @@ struct ComposerView: View {
     let signatures: [ComposerSignature]
     let status: ComposerStatus
     let assistance: ComposerAssistance
+    let sample: Bool
+    let configureAssistance: (() -> Void)?
+    let handoff: (() -> Void)?
+    /// Only for sample accounts.
+    let endpoint: EndpointWriter?
+    /// Only for sample replies on a phone.
+    let paired: PairedWriter?
     let attachmentLimit: Int
     let undoSendSeconds: Int
     let actions: ComposerActions
@@ -43,6 +50,11 @@ struct ComposerView: View {
         signatures: [ComposerSignature] = [],
         status: ComposerStatus = ComposerStatus(),
         assistance: ComposerAssistance = .off,
+        sample: Bool = false,
+        configureAssistance: (() -> Void)? = nil,
+        handoff: (() -> Void)? = nil,
+        endpoint: EndpointWriter? = nil,
+        paired: PairedWriter? = nil,
         attachmentLimit: Int = 18_000_000,
         undoSendSeconds: Int = 10,
         actions: ComposerActions
@@ -53,6 +65,11 @@ struct ComposerView: View {
         self.signatures = signatures
         self.status = status
         self.assistance = assistance
+        self.sample = sample
+        self.configureAssistance = configureAssistance
+        self.handoff = handoff
+        self.endpoint = endpoint
+        self.paired = paired
         self.attachmentLimit = attachmentLimit
         self.undoSendSeconds = undoSendSeconds
         self.actions = actions
@@ -65,7 +82,18 @@ struct ComposerView: View {
     }
 }
 
+struct ComposeDelivery: Sendable {
+    let summary: String
+    let enabled: Bool
+    let show: @MainActor @Sendable () -> Void
+}
+
+extension EnvironmentValues {
+    @Entry var composeDelivery: ComposeDelivery?
+}
+
 private struct ComposerContent: View {
+    @Environment(\.composeDelivery) private var delivery
     let host: ComposerView
     /// The draft this view was made for. The binding may already hold the next one.
     let identity: DraftIdentity
@@ -108,13 +136,16 @@ private struct ComposerContent: View {
         host.signatures.filter { $0.accountId == draft.accountId }
     }
     private var suggestionsVisible: Bool { showsSuggestion && host.assistance.access != .off }
+    private var openEndpoint: EndpointWriter? { host.endpoint.flatMap { $0.isOpen ? $0 : nil } }
+    private var openPaired: PairedWriter? { host.paired.flatMap { $0.isOpen ? $0 : nil } }
+    private var panelVisible: Bool { suggestionsVisible || openEndpoint != nil || openPaired != nil }
 
     var body: some View {
         GeometryReader { area in
             let isWide = area.size.width >= 780 && !typeSize.isAccessibilitySize
             VStack(spacing: 0) {
-                topBar
-                Divider()
+                topBar(titleBar: area.safeAreaInsets.top)
+                ComposerRule()
                 HStack(spacing: 0) {
                     // Scrolls as a whole only when the fields leave too little room to write.
                     GeometryReader { column in
@@ -123,9 +154,9 @@ private struct ComposerContent: View {
                                 FillingLayout(minHeight: column.size.height) {
                                     VStack(spacing: 0) {
                                         message
-                                        if suggestionsVisible, !isWide {
-                                            Divider()
-                                            review
+                                        if panelVisible, !isWide {
+                                            ComposerRule()
+                                            panel
                                                 .frame(height: max(280, column.size.height * 0.5))
                                                 .id(Self.reviewAnchor)
                                                 .onAppear { scroll.scrollTo(Self.reviewAnchor, anchor: .bottom) }
@@ -140,22 +171,35 @@ private struct ComposerContent: View {
                             }
                         }
                     }
-                    if suggestionsVisible, isWide {
-                        Divider()
-                        review.frame(width: min(400, area.size.width * 0.4))
+                    if panelVisible, isWide {
+                        ComposerRule(axis: .vertical)
+                        panel.frame(width: min(400, area.size.width * 0.4))
                     }
                 }
-                Divider()
+                ComposerRule()
                 bottomBar
             }
+            #if os(macOS)
+            .ignoresSafeArea(.container, edges: .top)
+            #endif
         }
         .background(ComposerStyle.surface)
         .tint(ComposerStyle.accent)
         .background { shortcuts }
-        .onAppear(perform: placeInitialFocus)
+        .onAppear {
+            #if os(macOS)
+            bodyHandle.onBacktab = { [focus = $focus] in focus.wrappedValue = .subject }
+            #endif
+            placeInitialFocus()
+            if host.assistance.prepared && suggestion.phase == .idle {
+                showsSuggestion = true
+                requestSuggestion()
+            }
+        }
         .onDisappear {
             checking?.cancel()
             host.assistance.dismiss?()
+            closeWriters()
             suggestion.stop()
             imports.cancel()
         }
@@ -165,10 +209,13 @@ private struct ComposerContent: View {
             problem = "Files that were still being added were not attached."
         }
         .onChange(of: host.assistance.threadVersion) { suggestion.stop() }
-        .onChange(of: host.assistance.access) { _, access in
-            if !access.isAllowed { suggestion.clear() }
+        .onChange(of: host.assistance.access) {
+            checking?.cancel()
+            suggestion.clear()
+            host.assistance.dismiss?()
         }
         .onChange(of: suggestion.phase) { _, phase in announce(phase) }
+        .onChange(of: showsSuggestion) { if showsSuggestion { closeWriters() } }
         .fileImporter(isPresented: $isPickingFiles, allowedContentTypes: [.data], allowsMultipleSelection: true) {
             attach($0)
         }
@@ -220,35 +267,93 @@ private struct ComposerContent: View {
 
     // MARK: Top bar
 
-    private var topBar: some View {
-        HStack(spacing: 12) {
-            Button("Close") { close() }
-                .help(ComposerCommand.close.help)
-            Text(draft.threadId == nil ? "New message" : "Reply")
-                .font(.headline)
-                .lineLimit(1)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 8)
-            saveStatus
-            Button("Discard draft", systemImage: "trash") { asksToDiscard = true }
-                .labelStyle(.iconOnly)
-                .help("Discard draft")
-                .disabled(!canEdit)
+    private var heading: String {
+        #if os(iOS)
+        // A phone has no room for both, and this is the one that must be seen.
+        if host.sample { return "Sample · No delivery" }
+        #endif
+        return draft.threadId == nil ? "New message" : "Reply"
+    }
+
+    /// `titleBar` is the height of the window's title bar, or zero in a sheet. The header takes
+    /// that row over instead of adding one below it. Its close button stays even beside the
+    /// window's own, which does not go through `ComposerActions.close`.
+    private func topBar(titleBar: CGFloat) -> some View {
+        HStack(spacing: 6) {
+            iconButton("Close and keep draft", "xmark", help: ComposerCommand.close.help) { close() }
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(heading).font(.body.weight(.semibold)).foregroundStyle(MailColor.ink)
+                    .lineLimit(1).accessibilityAddTraits(.isHeader)
+                #if os(macOS)
+                if host.sample { Text("Sample · No delivery").fixedSize() }
+                #endif
+                Spacer(minLength: 4)
+                saveStatus
+            }
+            .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+            iconButton("Discard draft", "trash") { asksToDiscard = true }.disabled(!canEdit)
         }
-        .buttonStyle(.borderless)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        #if os(macOS)
+        // 78 clears the window's buttons, as in the inbox. 8 puts the glyphs on the 16 pt text margin.
+        .padding(.leading, titleBar > 0 ? 78 : 8).padding(.trailing, 8)
+        .frame(height: titleBar > 0 ? titleBar : 40)
+        #else
+        .padding(.horizontal, 8).frame(minHeight: 54)
+        #endif
     }
 
     @ViewBuilder private var saveStatus: some View {
         switch host.status.save {
         case .unknown: EmptyView()
-        case .saving: Text("Saving…").font(.caption).foregroundStyle(.secondary)
-        case .saved: Text("Draft saved").font(.caption).foregroundStyle(.secondary)
+        case .saving: Text("Saving…")
+        case .saved: Text("Saved").accessibilityLabel("Draft saved")
         case .failed:
-            Label("Draft not saved", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption).foregroundStyle(.orange)
+            Label {
+                Text("Draft not saved").foregroundStyle(MailColor.ink)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MailColor.flag)
+            }
         }
+    }
+
+    // MARK: Buttons
+
+    private func icon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .foregroundStyle(MailColor.secondary)
+            .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
+            .contentShape(Rectangle())
+    }
+
+    private func iconButton(
+        _ name: String, _ symbol: String, help: String? = nil, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) { icon(symbol) }
+            .buttonStyle(ComposerToolStyle())
+            .help(help ?? name)
+            .accessibilityLabel(name)
+    }
+
+    private func iconMenu(_ name: String, _ symbol: String, @ViewBuilder items: () -> some View) -> some View {
+        Menu { items() } label: { icon(symbol) }
+            .menuIndicator(.hidden).fixedSize()
+            // AppKit shrinks a borderless menu to its glyph, whatever the frame inside the label.
+            .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
+            .help(name)
+            .accessibilityLabel(name)
+    }
+
+    private func titledButton(
+        _ title: String, _ symbol: String, help: String, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol).lineLimit(1)
+                .padding(.horizontal, 8)
+                .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(ComposerToolStyle())
+        .help(help)
     }
 
     // MARK: Message
@@ -290,7 +395,10 @@ private struct ComposerContent: View {
             .overlay(alignment: .topLeading) {
                 if draft.body.isEmpty {
                     Text("Write your message")
-                        .foregroundStyle(.secondary)
+                        #if os(macOS)
+                        .font(.system(size: BodyEditor.fontSize))
+                        #endif
+                        .foregroundStyle(MailColor.fieldHint)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
                         .allowsHitTesting(false)
@@ -316,14 +424,18 @@ private struct ComposerContent: View {
         return VStack(spacing: 0) {
             layout {
                 Text(title)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(MailColor.secondary)
                     .frame(width: typeSize.isAccessibilitySize ? nil : labelWidth, alignment: .leading)
                     .accessibilityHidden(true)
                 content().frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 5)
-            Divider().padding(.leading, 16)
+            #if os(macOS)
+            .padding(.vertical, 5).frame(minHeight: 36)
+            #else
+            .padding(.vertical, 4).frame(minHeight: 46)
+            #endif
+            ComposerRule().padding(.horizontal, 16)
         }
     }
 
@@ -340,11 +452,20 @@ private struct ComposerContent: View {
     /// The account is fixed before the composer opens, so this only shows it.
     private var sender: some View {
         let current = host.identities.first { $0.accountId == draft.accountId }
-        let title = current.map { "\($0.label): \($0.address)" }
+        let title = current?.address
         let reason = draft.threadId == nil
             ? "To send from another account, start a new message there."
             : "Replies are sent from the account that received the message."
-        return Label(title ?? "Account not available", systemImage: "lock")
+        return HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Text(verbatim: title ?? "Account not available")
+                .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+            #if os(macOS)
+            if let current, current.label != current.address {
+                Text(verbatim: current.label).foregroundStyle(MailColor.secondary).font(ComposerStyle.detail)
+            }
+            #endif
+        }
+            .accessibilityElement(children: .ignore)
             .padding(.vertical, 4)
             .help(reason)
             .accessibilityLabel("From \(title ?? "an account that is not available")")
@@ -483,7 +604,7 @@ private struct ComposerContent: View {
 
     @ViewBuilder private var attachments: some View {
         if !draft.attachments.isEmpty || imports.isLoading {
-            Divider()
+            ComposerRule().padding(.horizontal, 16)
             WrappingLayout(spacing: 8) {
                 ForEach(Array(draft.attachments.enumerated()), id: \.offset) { index, attachment in
                     attachmentItem(attachment, at: index)
@@ -505,9 +626,9 @@ private struct ComposerContent: View {
     private func attachmentItem(_ attachment: ComposeAttachment, at index: Int) -> some View {
         let size = attachment.byteCount.formatted(.byteCount(style: .file))
         return HStack(spacing: 6) {
-            Image(systemName: "doc").foregroundStyle(.secondary).accessibilityHidden(true)
+            Image(systemName: "doc").foregroundStyle(MailColor.secondary).accessibilityHidden(true)
             Text(verbatim: attachment.name).lineLimit(1).truncationMode(.middle)
-            Text(size).foregroundStyle(.secondary)
+            Text(size).foregroundStyle(MailColor.secondary)
             Button {
                 edit { draft in
                     guard draft.attachments.indices.contains(index), draft.attachments[index] == attachment
@@ -541,45 +662,56 @@ private struct ComposerContent: View {
 
     private var bottomBar: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 14) {
+            HStack(spacing: 8) {
                 sendButton
-                Button("Send later", systemImage: "clock") { sheet = .sendLater }
-                    .help(ComposerCommand.sendLater.help)
-                Button("Remind me", systemImage: "bell") { sheet = .remind }
-                    .help(ComposerCommand.remind.help)
-                Spacer(minLength: 12)
-                attachButton
-                Button("Snippets", systemImage: "text.badge.plus") { sheet = .snippets }
-                    .help(ComposerCommand.snippets.help)
-                Menu("Signature", systemImage: "signature") { signatureItems }.fixedSize()
+                HStack(spacing: 2) {
+                    titledButton("Send later", "clock", help: ComposerCommand.sendLater.help) { sheet = .sendLater }
+                    titledButton(
+                        "Remind me", "bell", help: "Remind me if nobody replies (\(ComposerCommand.remind.shortcutText))"
+                    ) { sheet = .remind }
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 2) {
+                    deliveryButton
+                    attachButton
+                    iconButton("Insert snippet", "text.badge.plus", help: ComposerCommand.snippets.help) { sheet = .snippets }
+                    iconMenu("Signature", "signature") { signatureItems }
+                }
                 suggestButton
             }
-            HStack(spacing: 18) {
+            HStack(spacing: 8) {
                 sendButton
                 Spacer(minLength: 8)
-                attachButton.labelStyle(.iconOnly)
+                attachButton
                 suggestButton.labelStyle(.iconOnly)
-                Menu("More", systemImage: "ellipsis.circle") {
+                iconMenu("More actions", "ellipsis.circle") {
                     Button("Send later", systemImage: "clock") { sheet = .sendLater }
                     Button("Remind me", systemImage: "bell") { sheet = .remind }
+                    if let delivery {
+                        Button("Delivery options…", systemImage: "checkmark.message") { delivery.show() }
+                    }
                     Button("Insert snippet", systemImage: "text.badge.plus") { sheet = .snippets }
                     Menu("Signature", systemImage: "signature") { signatureItems }
                 }
-                .labelStyle(.iconOnly)
-                .fixedSize()
             }
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.plain)
+        .foregroundStyle(MailColor.secondary)
+        .tint(MailColor.secondary)
         .menuStyle(.borderlessButton)
         .disabled(!canEdit)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.leading, 16)
+        #if os(macOS)
+        // The writing tools menu ends in 6 pt of its own space.
+        .padding(.trailing, 10).padding(.vertical, 8)
+        #else
+        .padding(.trailing, 8).padding(.vertical, 10)
+        #endif
     }
 
     private var sendButton: some View {
         Button(draft.sendAt == nil ? "Send" : "Schedule", systemImage: "paperplane") { send() }
-            .buttonStyle(.borderedProminent)
-            .tint(ComposerStyle.accentFill)
+            .buttonStyle(DeliveryButtonStyle())
             .disabled(imports.isLoading)
             .help("\(ComposerCommand.send.help). \(sendExplanation)")
             .accessibilityHint(sendExplanation)
@@ -592,16 +724,73 @@ private struct ComposerContent: View {
     }
 
     private var attachButton: some View {
-        Button("Attach", systemImage: "paperclip") { isPickingFiles = true }
-            .help(ComposerCommand.attach.help)
-            .accessibilityLabel("Attach files")
+        iconButton("Attach files", "paperclip", help: ComposerCommand.attach.help) { isPickingFiles = true }
+    }
+
+    @ViewBuilder private var deliveryButton: some View {
+        if let delivery {
+            let help = ComposerCommand.delivery.help
+            iconButton(
+                "Delivery options", delivery.enabled ? "checkmark.message.fill" : "checkmark.message",
+                help: delivery.enabled ? "\(help). On: \(delivery.summary)" : help
+            ) { delivery.show() }
+                .accessibilityValue(delivery.enabled ? delivery.summary : "Off")
+        }
     }
 
     @ViewBuilder private var suggestButton: some View {
-        if host.assistance.access != .off {
-            Button("Suggest", systemImage: "text.bubble") { showsSuggestion.toggle() }
-                .help(ComposerCommand.suggest.help)
-                .accessibilityLabel(showsSuggestion ? "Hide suggested draft" : "Suggest a draft")
+        if host.handoff != nil || host.endpoint != nil || host.paired != nil || host.assistance.access != .off {
+            Menu {
+                if host.assistance.access != .off {
+                    Button(showsSuggestion ? "Hide suggestion" : "Suggest a draft") {
+                        showsSuggestion.toggle()
+                    }
+                }
+                if let endpoint = host.endpoint {
+                    Button(endpoint.isOpen ? "Hide endpoint" : "Write with endpoint") {
+                        if endpoint.isOpen {
+                            endpoint.close()
+                        } else {
+                            closeSuggestion()
+                            closeWriters()
+                            endpoint.open()
+                        }
+                    }
+                }
+                if let paired = host.paired {
+                    Button(paired.isOpen ? "Hide paired Mac" : "Write with paired Mac") {
+                        if paired.isOpen {
+                            paired.close()
+                        } else {
+                            closeSuggestion()
+                            closeWriters()
+                            paired.open()
+                        }
+                    }
+                }
+                if let handoff = host.handoff {
+                    Button("Hand off reply…") {
+                        closeSuggestion()
+                        closeWriters()
+                        handoff()
+                    }
+                }
+                if let configure = host.configureAssistance {
+                    Divider()
+                    Button(host.assistance.access == .off ? "Set up AI…" : "Writing settings…", action: configure)
+                }
+            } label: {
+                Label("Writing tools", systemImage: "text.bubble")
+                    #if os(iOS)
+                    .padding(.horizontal, 8).touchTarget()
+                    #endif
+            }
+            .fixedSize()
+            // The shortcut only opens suggestions, so it is not promised while they are off.
+            .help(host.assistance.access == .off ? "Writing tools" : "Writing tools. \(ComposerCommand.suggest.help)")
+        } else if let configure = host.configureAssistance {
+            titledButton("Writing tools", "text.bubble", help: "Set up writing tools", action: configure)
+                .accessibilityLabel("Set up writing tools")
         }
     }
 
@@ -635,6 +824,7 @@ private struct ComposerContent: View {
                 shortcut(.send) { send() }
                 shortcut(.sendLater) { sheet = .sendLater }
                 shortcut(.remind) { sheet = .remind }
+                if let delivery { shortcut(.delivery) { delivery.show() } }
                 shortcut(.attach) { isPickingFiles = true }
                 shortcut(.snippets) { sheet = .snippets }
                 shortcut(.copyFields) { showCopyFields() }
@@ -710,6 +900,7 @@ private struct ComposerContent: View {
         // An empty edit still rewrites recipients the host filled in as bare addresses.
         guard canEdit, !imports.isLoading, let submitted = editor.apply({ _ in }) else { return }
         suggestion.stop()
+        closeWriters()
         problem = nil
         isSubmitting = true
         Task {
@@ -724,10 +915,40 @@ private struct ComposerContent: View {
 
     // MARK: Suggestions
 
+    @ViewBuilder private var panel: some View {
+        if let endpoint = openEndpoint {
+            EndpointPanel(writer: endpoint, draft: draft, canEdit: canEdit, isInstructionFocused: $isInstructing, onAccept: add)
+        } else if let paired = openPaired {
+            PairedWriterPanel(writer: paired, draft: draft, canEdit: canEdit, isInstructionFocused: $isInstructing, onAccept: add)
+        } else {
+            review
+        }
+    }
+
+    /// Puts in a body that was just checked against this draft.
+    private func add(_ body: String) {
+        guard canEdit else { return }
+        suggestion.accepted(body, into: draft)
+        edit { $0.body = body }
+        bodyHandle.focus()
+    }
+
+    private func closeWriters() {
+        host.endpoint?.close()
+        host.paired?.close()
+    }
+
+    private func closeSuggestion() {
+        checking?.cancel()
+        suggestion.clear()
+        showsSuggestion = false
+        host.assistance.dismiss?()
+    }
+
     private var review: some View {
         SuggestionReviewView(
             session: suggestion,
-            access: host.assistance.access,
+            assistance: host.assistance,
             fit: suggestion.fit(with: draft, threadVersion: host.assistance.threadVersion),
             message: MessageBody(draft.body).message,
             canAccept: canEdit,

@@ -5,9 +5,25 @@ struct SettingsPane: View {
     @AppStorage("compactList") private var compact = false
     @AppStorage("leadingAction") private var leading = SwipeCommand.read
     @AppStorage("trailingAction") private var trailing = SwipeCommand.archive
+    @State private var reviewing: AddressChange?
     @State private var removing: MailAccount?
     @State private var editingSignature: MailAccount?
+    @State private var editingSnippets: MailAccount?
+    @State private var labelAccount: MailAccount?
+    @State private var milestoneAccount: MailAccount?
+    @State private var trackingAccount: MailAccount?
+    @State private var presentingNotices = false
+    @State private var presentingPairing = false
     @State private var busy = false
+
+    private func resolve(_ account: MailAccount, missing: Bool) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do { try await model.resolveChanges(account, dismissMissing: missing) }
+            catch { model.show(error) }
+        }
+    }
 
     var body: some View {
         SheetFrame("Settings", done: { model.sheet = nil }) {
@@ -23,24 +39,76 @@ struct SettingsPane: View {
                     Section {
                         AccountMark(account: account)
                         if account.sample { Text(account.email).foregroundStyle(.secondary).textSelection(.enabled) }
-                        if let message = model.syncIssues[account.id] { Text(message).foregroundStyle(.orange) }
+                        if let offer = model.addressChanges[account.id], offer.matches(account) {
+                            Button("Review address change…") { reviewing = offer }
+                        } else if let message = model.syncIssues[account.id] {
+                            Text(message).foregroundStyle(.orange)
+                        }
+                        if let failures = model.mailFailures[account.id] {
+                            if let lost = failures.lostEdits, lost > 0 {
+                                Text(lost == 1 ? "One change couldn’t be verified. The message moved or disappeared." :
+                                        "\(lost) changes couldn’t be verified. Messages moved or disappeared.")
+                                Button("Dismiss notice") { resolve(account, missing: true) }
+                            }
+                            if failures.retryableChanges > 0 {
+                                Button("Retry failed changes") { resolve(account, missing: false) }
+                            }
+                        }
                         if !account.sample {
                             Button("Sign in again") { model.signIn(account.provider, existing: account) }
                         }
                         Button("Signature…") { editingSignature = account }
-                        Button(model.enabledAI.contains(account.id) ? "AI settings" : "Set up AI") {
+                        Button("Snippets…") { editingSnippets = account }
+                        Button("Auto-labels…") { labelAccount = account }
+                        Button("Achievements…") { milestoneAccount = account }
+                        Button("Tracking and receipts…") { trackingAccount = account }
+                        if let alerts = model.alerts { ReminderAlertSetting(alerts: alerts, account: account) }
+                        Button(model.enabledAI.contains(account.id) || model.deviceMailboxes.contains(account.id) ? "AI settings" : "Set up AI") {
                             model.setupAccount = account.id
                             model.sheet = .ai
                         }
                         Button("Remove account", role: .destructive) { removing = account }
-                    } header: { Text(account.sample ? "Sample account" : account.provider == .graph ? "Microsoft" : "Google") }
+                    } header: { Text(account.sample ? "Sample account" : account.provider.title) }
+                }
+                if !MailRun.sample {
+                    Section {
+                        Button("Add account") { model.sheet = .connect }
+                    }
+                }
+                if model.pairing != nil {
+                    Section { Button(PairingSettings.menuTitle) { presentingPairing = true } }
                 }
                 Section {
-                    Button("Add account") { model.sheet = .connect }
+                    Link("Privacy", destination: HelpPages.privacy)
+                    Link("Support", destination: HelpPages.support)
+                    Button("Third-party notices") { presentingNotices = true }
                 }
             }.formStyle(.grouped).disabled(busy || model.working)
+            if model.signingIn { Button("Cancel sign-in") { model.access.cancelSignIn() } }
         }
+        .sheet(isPresented: $presentingNotices) { Notices() }
+        .sheet(isPresented: $presentingPairing) {
+            if let pairing = model.pairing { PairingSettings(center: pairing, accounts: model.accounts) }
+        }
+        .sheet(item: $labelAccount) { AutoLabels(account: $0) }
+        .sheet(item: $trackingAccount) { account in
+            if let engine = model.engine { DeliveryOptionsSheet(engine: engine, account: account) }
+        }
+        .sheet(item: $milestoneAccount) { AchievementSettings(account: $0) }
+        .sheet(item: $editingSnippets) { account in SnippetSettings(account: account) }
         .sheet(item: $editingSignature) { account in SignatureSettings(account: account) }
+        .alert("Change the sending address?", isPresented: Binding(get: { reviewing != nil },
+                set: { if !$0 { reviewing = nil } }), presenting: reviewing) { offer in
+            Button("Use new address") {
+                Task {
+                    do { try await model.confirmAddress(offer) }
+                    catch { model.show(error) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+        } message: { offer in
+            Text("From \(offer.previousAddress)\nTo \(offer.newAddress)\n\nSaved drafts will use the new address. Queued messages will stay in Outbox for review. Sign in again to resume syncing.")
+        }
         .confirmationDialog("Remove this account?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible, presenting: removing) { selected in
             Button("Remove account and unsent mail", role: .destructive) {
@@ -53,7 +121,7 @@ struct SettingsPane: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { a in
-            Text("This deletes cached mail, local drafts, scheduled sends, search and style data for \(a.email) from this device. Check Drafts and Outbox before removing the account.")
+            Text("This deletes cached mail, local drafts, scheduled sends, search and style data for \(a.email) from this device. Check Drafts and Outbox first. To stop existing tracking links, revoke them in Image history before removal.")
         }
     }
 }
@@ -64,15 +132,23 @@ struct AISettings: View {
     let account: MailAccount
     @State private var busy = false
     @State private var failure: String?
+    @State private var style = false
+    @State private var availability: DeviceModelError?
+    @State private var checkedDevice = false
+    @State private var endpoint = false
+    private var device: Bool { model.deviceMailboxes.contains(account.id) }
+    #if os(macOS)
+    @State private var chatGPT = false
+    #endif
     private var enabled: Bool { model.enabledAI.contains(account.id) }
 
     var body: some View {
-        SheetFrame(enabled ? "AI settings" : "Set up AI", done: { dismiss() }) {
+        SheetFrame(enabled || device ? "AI settings" : "Set up AI", done: { dismiss() }) {
             Form {
                 Section("Account") { Text(account.email).textSelection(.enabled) }
                 Section {
                     Label("Local templates", systemImage: "internaldrive")
-                    Text("Drafts and summaries use this conversation and your instructions on this device. No cloud processing or usage charges.").font(.callout).foregroundStyle(.secondary)
+                    Text("Drafts and summaries use the open conversation on this device.").font(.callout).foregroundStyle(.secondary)
                     Button(enabled ? "Disable and erase style" : "Use local templates", role: enabled ? .destructive : nil) {
                         busy = true
                         Task {
@@ -82,10 +158,69 @@ struct AISettings: View {
                         }
                     }
                 }
-                if !enabled { Button("Skip") { dismiss() } }
+                if enabled {
+                    Section {
+                        Button("Writing style and prepared replies…") {
+                            model.forgetPrepared(for: account.id)
+                            style = true
+                        }
+                    }
+                }
+                Section {
+                    Label("Apple Intelligence", systemImage: "cpu")
+                    Text("Draft or rewrite text on this device. Replies can include this conversation. Attachments stay out of the request.")
+                        .font(.callout).foregroundStyle(MailColor.secondary)
+                    if let availability {
+                        Text(availability.localizedDescription).foregroundStyle(MailColor.secondary).font(.callout)
+                    }
+                    if !checkedDevice {
+                        ProgressView().controlSize(.small)
+                    } else if device || availability == nil {
+                        Button(device ? "Turn off Apple Intelligence" : "Use Apple Intelligence") {
+                            busy = true
+                            Task {
+                                defer { busy = false }
+                                do { try await model.allowDevice(!device, for: account.id); dismiss() }
+                                catch { failure = "Couldn’t update this account. Try again." }
+                            }
+                        }
+                    }
+                }
+                if account.sample {
+                    Section {
+                        Button("AI endpoint…") { endpoint = true }
+                    } footer: {
+                        Text("Write with your own API key or a local server. You review every request before it’s sent.")
+                    }
+                }
+                #if os(macOS)
+                if account.sample {
+                    Section {
+                        Button("ChatGPT…") { chatGPT = true }
+                    } footer: {
+                        Text("Try a preset conversation using a ChatGPT plan. Plan limits apply.")
+                    }
+                }
+                #endif
+                if !enabled && !device { Button("Skip") { dismiss() } }
                 if let failure { Text(failure).foregroundStyle(.red) }
             }.formStyle(.grouped).disabled(busy)
         }
+        .task(id: account.id) {
+            availability = await DeviceModel().unavailableReason
+            checkedDevice = true
+        }
+        .sheet(isPresented: $style, onDismiss: {
+            Task { await model.refreshPreparation(for: account.id) }
+        }) { StyleSettings(account: account) }
+        .sheet(isPresented: $endpoint) {
+            if let engine = model.engine {
+                EndpointSettings(client: EndpointClient(account: account, engine: engine, keys: model.access.endpointKeys))
+            }
+        }
+        #if os(macOS)
+        .sheet(isPresented: $chatGPT) { ChatGPTSettings(account: account) }
+        #endif
     }
 }
 

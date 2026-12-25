@@ -39,12 +39,19 @@ struct MailSheet: View {
         case .commands: Palette()
         case .folders: SheetFrame("Mailboxes", done: close) { Sidebar(isModal: true) }
         case .options: SettingsPane()
+        case .servers: ServerSetup(existing: model.serverAccount)
         case .connect: SheetFrame("Add account", done: close) { ConnectionPane() }
         case .drafts: drafts
         case .outbox: queue
         case .snooze: snooze
         case .chooseFrom: chooseFrom
         case .label: move
+        case .autoLabels:
+            if let context = model.labelContext, model.accounts.contains(where: { $0.id == context.account.id }) {
+                AutoLabels(account: context.account, context: context)
+            } else {
+                SheetFrame("Auto-labels", done: close) { Text("Open a conversation to review its labels.") }
+            }
         case .saved: SavedSearches()
         case .ai:
             if let account = model.accounts.first(where: { $0.id == model.setupAccount }) {
@@ -265,7 +272,7 @@ private struct DraftProblem: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if issue.state == "conflict" {
-                Text("This draft changed on another device. Keep both copies or discard this one.")
+                Text("The provider’s copy may have changed. Keep both copies or discard this one.")
                 HStack {
                     Button("Keep both") { update("keepLocal") }
                     Button("Discard local copy…", role: .destructive) { confirming = true }
@@ -274,10 +281,11 @@ private struct DraftProblem: View {
                     Button("Discard local copy", role: .destructive) { update("discard") }
                 } message: { Text("The provider’s copy will remain unchanged.") }
             } else {
-                Text(issue.state == "rejected" ? "Saved on this device. The provider rejected the draft." :
+                Text(issue.state == "missing" ? "Saved on this device. The draft may have been sent or deleted elsewhere. Check Sent before sending." :
+                     issue.state == "rejected" ? "Saved on this device. The provider couldn’t update this draft." :
                      issue.state == "unconfirmed" ? "Saved on this device. Upload unconfirmed." :
                      "Saved on this device. Waiting to retry.")
-                Button("Retry sync") { update("retryDraft") }
+                Button(issue.state == "missing" ? "Upload again" : "Retry sync") { update("retryDraft") }
             }
         }.font(.callout).buttonStyle(.borderless).disabled(busy).padding(.bottom, 6)
     }

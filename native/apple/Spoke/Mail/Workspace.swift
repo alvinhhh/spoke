@@ -10,13 +10,19 @@ struct Notice: Identifiable {
 @MainActor @Observable
 final class Workspace {
     enum Screen: String, Identifiable {
-        case folders, commands, options, drafts, outbox, chooseFrom, snooze, label, saved, ai, connect
+        case folders, commands, options, autoLabels, drafts, outbox, chooseFrom, snooze, label, saved, ai, connect, servers
         var id: String { rawValue }
     }
     var engine: MailEngine?
+    /// Lives and ends with the engine.
+    private(set) var pairing: PairingCenter?
+    private(set) var alerts: ReminderAlerts?
     var accounts: [MailAccount] = []
     var accountId: String?
     var folder: MailView = .inbox
+    #if SPOKE_BENCHMARK
+    var benchmarkVictim: MailKey?
+    #endif
     var rows: [MailRow] = []
     var query = ""
     var more = false
@@ -25,6 +31,7 @@ final class Workspace {
     var loading = true
     var fetching = false
     var working = false
+    var signingIn = false
     var connected = false
     var selection: MailKey?
     var marked = Set<MailKey>()
@@ -33,6 +40,18 @@ final class Workspace {
     var pendingEditor: EditorSession?
     var pendingMode = ComposeMode.new
     var syncIssues = [String: String]()
+    var mailFailures = [String: MailStatus]()
+    var addressChanges = [String: AddressChange]()
+
+    var visibleSyncIssue: String? {
+        for account in accounts where accountId == nil || accountId == account.id {
+            if let issue = syncIssues[account.id] { return issue }
+            if let status = mailFailures[account.id], status.failed > 0 {
+                return status.failed == 1 ? "One change needs attention." : "\(status.failed) changes need attention."
+            }
+        }
+        return nil
+    }
     var syncing = false
     var ticking = false
     var remoteLimited = false
@@ -48,10 +67,17 @@ final class Workspace {
     var sheet: Screen?
     var afterSheet: MailCommand?
     var mobileThread = false
+    var readerPresented = false
     var enabledAI = Set<String>()
+    var deviceMailboxes = Set<String>()
+    var preparingMailboxes = Set<String>()
+    var preparedReplies: [MailKey: MailProposal] = [:]
+    @ObservationIgnored var preparationTask: Task<Void, Never>?
     var summary: MailProposal?
     var summaryLoading = false
+    var serverAccount: MailAccount?
     var setupAccount: String?
+    var labelContext: LabelContext?
     var savedSearches: [String: String] = [:]
     var sourceID: String?
     var searchFocus = false
@@ -62,8 +88,22 @@ final class Workspace {
     var activeKeys: [MailKey] { marked.isEmpty ? selection.map { [$0] } ?? [] : Array(marked) }
     var searchScope: String { selectedAccount?.shortName ?? "All accounts" }
     var heading: String { query.isEmpty ? folder.title : "Search" }
-    var undo: [String] = []
-    @ObservationIgnored let access = AccountAccess()
+    private struct UndoEntry {
+        let id: String
+        let accounts: Set<String>
+        let anchor: MailKey?
+        func applies(to scope: String?) -> Bool {
+            guard let scope else { return true }
+            return accounts == [scope]
+        }
+    }
+    private var undoEntries = [UndoEntry]()
+    var undo: [String] { undoEntries.filter { $0.applies(to: accountId) }.map(\.id) }
+    @ObservationIgnored private var undoing = Set<String>()
+    @ObservationIgnored private var needsReload = false
+    @ObservationIgnored private var scopeGeneration: UInt64 = 0
+    @ObservationIgnored private var previousSearchFocus: MailKey?
+    @ObservationIgnored private(set) lazy var access = AccountAccess()
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var threadTask: Task<Void, Never>?
     @ObservationIgnored private var syncTask: Task<Void, Never>?
@@ -74,14 +114,35 @@ final class Workspace {
     @ObservationIgnored private var version: UInt64 = 0
     @ObservationIgnored private var lastRefresh = Date.distantPast
     @ObservationIgnored private var initializing = false
+    @ObservationIgnored private var removingAccount = false
+    @ObservationIgnored private var changingAddress = false
 
-    func start() async {
-        guard !initializing && engine == nil else { return }
+    @ObservationIgnored private var retryRequired = false
+
+    func chooseStore(sample: Bool) async {
+        guard MailRun.choose(sample: sample) else { return }
+        await start()
+    }
+
+    func start(background: Bool = false, retry: Bool = false) async {
+        guard !MailRun.testHost, !initializing && engine == nil else { return }
+        guard !MailRun.needsChoice else { loading = false; return }
+        // Dismissing an unlock alert can reactivate the window. Only an
+        // explicit retry may start another foreground attempt after failure.
+        guard !retryRequired || retry else { return }
+        retryRequired = false
         initializing = true
         loading = true
         defer { loading = false; initializing = false }
         do {
             let instance = try await Task.detached(priority: .userInitiated) {
+                #if SPOKE_DEVELOPMENT
+                if MailRun.sample {
+                    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SpokeSample-" + UUID().uuidString, isDirectory: true)
+                    let key = Data((0..<32).map { _ in UInt8.random(in: .min ... .max) }).base64EncodedString()
+                    return try await MailEngine.open(directory: folder, key: key)
+                }
+                #endif
                 let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
                 let root = base.appendingPathComponent(Bundle.main.bundleIdentifier ?? "org.spoke.mail", isDirectory: true)
                 #if SPOKE_DEVELOPMENT
@@ -99,12 +160,24 @@ final class Workspace {
                 return engine
             }.value
             engine = instance
+            pairing = PairingCenter(engine: instance)
+            alerts = ReminderAlerts.Store.current.map { ReminderAlerts(engine: instance, center: SystemAlertCenter(), store: $0) }
             try await loadAccounts()
-            if accounts.isEmpty && ProcessInfo.processInfo.arguments.contains("--sample") { try await installSample() }
-            if !accounts.isEmpty { reload(); refresh() }
+            if accounts.isEmpty && MailRun.sample { try await installSample() }
+            failure = nil
+            if !accounts.isEmpty { reload(); if !background { refresh() } }
+            // An inaccessible old token must not block offline access.
+            if MailRun.usesCredentials { Task { try? await access.reconcile(engine: instance) } }
         } catch {
+            await engine?.shutdown()
             engine = nil
-            show(error, fallback: "Couldn’t open the encrypted mail store. Unlock this device and try again.")
+            pairing = nil
+            alerts = nil
+            guard !background else { return }
+            retryRequired = true
+            failure = (error as? MailFailure)?.code == "storage"
+                ? "Couldn’t unlock the mail cache. Unlock this device and try again."
+                : "Couldn’t open the inbox. Try again. Existing mail and drafts have been left in place."
         }
     }
 
@@ -114,12 +187,29 @@ final class Workspace {
         accounts = values.sorted { $0.id == "work" && $1.id != "work" }
         connected = !accounts.isEmpty
         if !accounts.contains(where: { $0.id == accountId }) { accountId = nil }
+        var failures = [String: MailStatus]()
+        var changes = [String: AddressChange]()
         var consent = Set<String>()
+        var devices = Set<String>()
+        var optedIn = Set<String>()
         for a in values {
             let status: MailStatus = try await engine.call(.init(op: "status", accountId: a.id))
-            if status.localAI { consent.insert(a.id) }
+            if status.failed > 0 { failures[a.id] = status }
+            if let offer = status.addressChange, offer.matches(a) { changes[a.id] = offer }
+            if let issue = status.outgoingError { syncIssues[a.id] = MailFailure(code: issue).errorDescription }
+            if status.deviceModel == true { devices.insert(a.id) }
+            if status.localAI {
+                consent.insert(a.id)
+                if (try? await preparation(for: a.id).active) == true { optedIn.insert(a.id) }
+            }
         }
+        addressChanges = changes
+        mailFailures = failures
         enabledAI = consent
+        deviceMailboxes = devices
+        preparationTask?.cancel()
+        preparingMailboxes = optedIn
+        preparedReplies.removeAll()
         try await loadSideLists()
     }
 
@@ -131,33 +221,93 @@ final class Workspace {
     }
 
     func signIn(_ provider: MailProvider, existing: MailAccount? = nil) {
-        guard let engine, !working else { return }
+        guard let engine, !working, !MailRun.sample else { return }
+        if provider.isStandard {
+            serverAccount = existing
+            sheet = .servers
+            return
+        }
         working = true
+        signingIn = true
         Task {
-            defer { working = false }
+            defer { working = false; signingIn = false }
             do {
                 let account = try await access.connect(provider, engine: engine, existing: existing)
                 try await loadAccounts()
                 sheet = nil
                 navigate(.inbox, account: account.id)
                 refresh()
+            } catch let error as MailFailure where error.code == "addressChanged" {
+                do {
+                    try await loadAccounts()
+                    sheet = .options
+                    if addressChanges.isEmpty { show(error) }
+                } catch { show(error) }
+            } catch let error as MailFailure where error.code == "denied" {
+                failure = "Mail access was denied. Sign in again and allow access to mail, or contact your administrator."
             } catch { show(error, fallback: "Sign-in failed. Check that this account allows access to mail.") }
         }
     }
 
+    func confirmAddress(_ offer: AddressChange) async throws {
+        guard let engine, !working, !removingAccount, !changingAddress, editor == nil, pendingEditor == nil,
+              let account = accounts.first(where: { $0.id == offer.accountId }),
+              offer.matches(account), addressChanges[account.id] == offer else { throw MailFailure(code: "conflict") }
+        working = true
+        changingAddress = true
+        defer { working = false; changingAddress = false }
+        let running = [remoteTask, syncTask]
+        for task in running { task?.cancel() }
+        for task in running { await task?.value }
+        do {
+            let status: MailStatus = try await engine.call(.init(op: "status", accountId: account.id))
+            guard status.addressChange == offer, offer.matches(account), accounts.contains(account),
+                  editor == nil, pendingEditor == nil else { throw MailFailure(code: "conflict") }
+            let updated: MailAccount = try await engine.call(offer.request, lane: .write)
+            guard updated.id == account.id, updated.provider == account.provider, !updated.sample,
+                  updated.email == offer.newAddress else { throw MailFailure(code: "wrongAccount") }
+        } catch {
+            try? await loadAccounts()
+            throw error
+        }
+        try await loadAccounts()
+        try await loadSideLists()
+        syncIssues[account.id] = "Sign in again to resume syncing."
+        navigate(.inbox, account: account.id)
+    }
+
     func remove(_ account: MailAccount, discard: Bool) async throws {
         guard let engine else { return }
-        remoteTask?.cancel()
-        syncTask?.cancel()
-        try await access.remove(account, discard: discard, engine: engine)
-        undo.removeAll()
+        guard !removingAccount, !changingAddress else { throw MailFailure(code: "conflict") }
+        removingAccount = true
+        alerts?.beginRemoval(of: account.id)
+        defer {
+            removingAccount = false
+            Task { [alerts] in await alerts?.endRemoval(of: account.id) }
+        }
+        let running = [remoteTask, syncTask]
+        for task in running { task?.cancel() }
+        for task in running { await task?.value }
+        var cleanupFailure: MailFailure?
+        do { try await access.remove(account, discard: discard, engine: engine) }
+        catch let error as MailFailure where error.code == "cleanup" { cleanupFailure = error }
+        undoEntries.removeAll { $0.accounts.contains(account.id) }
+        syncIssues.removeValue(forKey: account.id)
+        mailFailures.removeValue(forKey: account.id)
+        previousSearchFocus = nil
         notice = nil
         try await loadAccounts()
         navigate(.inbox, account: nil)
         if accounts.isEmpty { sheet = nil }
+        if let cleanupFailure { throw cleanupFailure }
     }
 
     func navigate(_ view: MailView, account: String?, search: String = "") {
+        scopeGeneration &+= 1
+        if accountId != account { notice = nil; noticeTask?.cancel() }
+        preparationTask?.cancel()
+        preparedReplies.removeAll()
+        previousSearchFocus = nil
         folder = view
         accountId = account
         query = search
@@ -168,14 +318,20 @@ final class Workspace {
         rows = []
         messages = []
         mobileThread = false
+        readerPresented = false
         summary = nil
         remoteTask?.cancel()
         threadTask?.cancel()
-        reload()
+        reload(searchChange: !search.isEmpty)
         Task { try? await loadSideLists() }
     }
 
     func search(_ input: String) {
+        guard query != input else { return }
+        scopeGeneration &+= 1
+        if query.isEmpty { previousSearchFocus = selection }
+        readerPresented = false
+        preparationTask?.cancel()
         query = input
         remoteLimited = false
         summary = nil
@@ -185,36 +341,54 @@ final class Workspace {
         messages = []
         rows = []
         remoteTask?.cancel()
-        reload(searchChange: true)
+        let anchor = input.isEmpty ? previousSearchFocus : nil
+        if input.isEmpty { previousSearchFocus = nil }
+        reload(searchChange: true, focus: anchor)
     }
 
-    func reload(searchChange: Bool = false, nextPage: Bool = false, preferred: Int? = nil) {
-        guard let engine, !accounts.isEmpty else { rows = []; return }
+    func reload(searchChange: Bool = false, nextPage: Bool = false, preferred: Int? = nil, focus: MailKey? = nil) {
         loadTask?.cancel()
         sequence += 1
+        needsReload = false
+        guard let engine, !accounts.isEmpty else { rows = []; fetching = false; return }
         let expected = sequence
         let offset = nextPage ? rows.count : 0
         let limit = nextPage ? 60 : min(200, max(60, rows.count))
         let request = MailRequest(op: "list", accountId: accountId, view: folder, query: query, limit: limit, offset: offset)
+        let deadline: ContinuousClock.Instant? = searchChange && !query.isEmpty ? .now.advanced(by: .milliseconds(15)) : nil
         fetching = true
-        loadTask = Task {
-            defer { if expected == sequence { fetching = false } }
+        loadTask = engine.read(request, after: deadline) { [weak self] (response: Result<MailPage, Error>) in
+            guard let self else { return }
+            defer {
+                if expected == sequence {
+                    fetching = false
+                    if needsReload { reload() }
+                }
+            }
             do {
-                if searchChange && !query.isEmpty { try await Task.sleep(for: .milliseconds(35)) }
-                let page: MailPage = try await engine.call(request)
                 guard !Task.isCancelled && expected == sequence else { return }
-                let seen = Set(rows.map(\.id))
-                rows = nextPage ? rows + page.rows.filter { !seen.contains($0.id) } : page.rows
+                let page = try response.get()
+                if nextPage {
+                    let seen = Set(rows.map(\.id))
+                    rows.append(contentsOf: page.rows.filter { !seen.contains($0.id) })
+                } else if rows != page.rows {
+                    rows = page.rows
+                }
                 more = page.more
                 incomplete = page.incomplete
                 offline = page.offline
                 version = page.version
-                marked.formIntersection(rows.map(\.id))
+                if !marked.isEmpty { marked.formIntersection(rows.map(\.id)) }
                 if let key = selection, !rows.contains(where: { $0.id == key }) { selection = nil; messages = [] }
                 #if os(macOS)
-                if selection == nil, !rows.isEmpty { open(rows[min(preferred ?? 0, rows.count - 1)].id) }
+                if let focus, rows.contains(where: { $0.id == focus }) {
+                    open(focus)
+                } else if selection == nil, !rows.isEmpty {
+                    open(rows[min(preferred ?? 0, rows.count - 1)].id)
+                }
                 #endif
                 if searchChange && !query.isEmpty && !isSample { remoteSearch() }
+                prepareReplies()
             } catch { if expected == sequence { show(error) } }
         }
     }
@@ -224,17 +398,33 @@ final class Workspace {
         threadTask?.cancel()
         messageGeneration += 1
         let generation = messageGeneration
+        preparationTask?.cancel()
         if selection != key { messages = []; summary = nil; sourceID = nil }
         selection = key
         if showMobile { mobileThread = true }
-        threadTask = Task {
+        let request = MailRequest(op: "thread", accountId: key.accountId, threadId: key.threadId)
+        threadTask = engine.read(request) { [weak self] (response: Result<[MailMessage], Error>) in
+            guard let self else { return }
             do {
-                let result: [MailMessage] = try await engine.call(.init(op: "thread", accountId: key.accountId, threadId: key.threadId))
+                let result = try response.get()
                 guard !Task.isCancelled, generation == messageGeneration, key == selection, result.allSatisfy({ $0.accountId == key.accountId && $0.threadId == key.threadId }) else { return }
-                if messages != result { summary = nil }
-                messages = result
+                if messages != result {
+                    summary = nil
+                    preparedReplies[key] = nil
+                    messages = result
+                }
+                prepareReplies()
             } catch { if generation == messageGeneration { show(error) } }
         }
+    }
+
+    func readSelection() {
+        guard selectedRow != nil else { return }
+        #if os(macOS)
+        readerPresented = true
+        #else
+        mobileThread = true
+        #endif
     }
 
     func step(_ delta: Int) {
@@ -256,36 +446,66 @@ final class Workspace {
     private func change(_ request: MailRequest, label: String) {
         guard let engine, let keys = request.keys, !keys.isEmpty else { return }
         let index = rows.firstIndex { $0.id == selection }
-        let scope = accountId
+        let anchor = selection.flatMap { keys.contains($0) ? $0 : nil }
+        let scope = scopeGeneration
         Task {
             do {
                 let receipt: MailReceipt = try await engine.call(request, lane: .write)
                 guard receipt.changed > 0 else { return }
-                undo.append(receipt.receipt)
-                if undo.count > 50 { undo.removeFirst() }
-                if accountId == scope {
+                let affected = Set(keys.map(\.accountId))
+                guard affected.isSubset(of: accounts.map(\.id)) else { return }
+                undoEntries.append(UndoEntry(id: receipt.receipt, accounts: affected, anchor: anchor))
+                if undoEntries.count > 50 { undoEntries.removeFirst() }
+                if scopeGeneration == scope {
                     marked.removeAll()
                     if let selected = selection, keys.contains(selected), ["archive","trash","move"].contains(request.action?.kind ?? "") || request.op == "snooze" {
                         mobileThread = false
+                        readerPresented = false
                     }
                     reload(preferred: index)
-                    if let k = selection, keys.contains(k) { open(k) }
+                    if let k = selection, keys.contains(k), readerPresented || mobileThread { open(k) }
+                } else {
+                    refreshVisiblePage()
+                    return
                 }
                 announce(label + (receipt.changed > 1 ? " · \(receipt.changed) threads" : ""), receipt: receipt.receipt)
             } catch { show(error) }
         }
     }
 
+    func recordCleanup(_ receipt: MailReceipt, account: String) {
+        guard receipt.changed > 0, accounts.contains(where: { $0.id == account }) else { return }
+        let anchor = selection?.accountId == account ? selection : nil
+        undoEntries.append(UndoEntry(id: receipt.receipt, accounts: [account], anchor: anchor))
+        if undoEntries.count > 50 { undoEntries.removeFirst() }
+        guard accountId == nil || accountId == account else { return }
+        marked.removeAll()
+        refreshVisiblePage()
+        announce("Archived " + String(receipt.changed) + (receipt.changed == 1 ? " conversation" : " conversations"),
+                 receipt: receipt.receipt)
+    }
+
     func undoLast(_ id: String? = nil) {
-        guard let engine, let receipt = id ?? undo.last else { return }
+        guard let engine, let entry = undoEntries.last(where: {
+            $0.applies(to: accountId) && (id == nil || $0.id == id)
+        }), undoing.insert(entry.id).inserted else { return }
+        let scope = scopeGeneration
         Task {
+            defer { undoing.remove(entry.id) }
             do {
-                try await engine.perform(.init(op: "undo", receipt: receipt))
-                undo.removeAll { $0 == receipt }
-                notice = nil
-                reload()
-            } catch { show(error) }
+                try await engine.perform(.init(op: "undo", receipt: entry.id))
+                undoEntries.removeAll { $0.id == entry.id }
+                if notice?.receipt == entry.id { notice = nil }
+                if scope == scopeGeneration { reload(focus: entry.anchor) }
+                else { refreshVisiblePage() }
+            } catch { if scope == scopeGeneration { show(error) } }
         }
+    }
+
+    // A sync page must not cancel a user's active search, archive or undo.
+    private func refreshVisiblePage() {
+        if fetching { needsReload = true }
+        else { reload() }
     }
 
     func announce(_ text: String, receipt: String? = nil) {
@@ -355,14 +575,14 @@ extension Workspace {
         guard delta.version != v, v == version else { return }
         version = delta.version
         if delta.reset || accountId == nil || delta.keys.contains(where: { $0.accountId == accountId }) {
-            reload()
+            refreshVisiblePage()
             if let key = selection, delta.reset || delta.keys.contains(key) {
                 open(key)
             }
         }
     }
 
-    func tick() async {
+    func tick(allowRefresh: Bool = true) async {
         guard let engine, !accounts.isEmpty, !ticking else { return }
         ticking = true
         defer { ticking = false }
@@ -374,7 +594,7 @@ extension Workspace {
                 try await loadSideLists()
                 editor?.reconcile(outbox)
             }
-            if (due || Date().timeIntervalSince(lastRefresh) > 60) && syncTask == nil {
+            if allowRefresh && (due || Date().timeIntervalSince(lastRefresh) > 60) && syncTask == nil {
                 lastRefresh = Date()
                 refresh()
                 if folder == .reminders || folder == .snoozed || folder == .inbox {
@@ -382,10 +602,33 @@ extension Workspace {
                 }
             }
         } catch { show(error) }
+        // A running refresh may bring the reply that settles a follow-up. It checks when it ends.
+        if allowRefresh && syncTask == nil { checkAlerts() }
     }
 
-    func refresh() {
-        guard let engine, syncTask == nil else { return }
+    /// Doesn't wait, so a slow notification service can't hold up mail.
+    func checkAlerts() {
+        guard let alerts else { return }
+        Task { await alerts.reconcile() }
+    }
+
+    private func updateFailures(_ account: MailAccount) async throws {
+        guard let engine else { return }
+        let status: MailStatus = try await engine.call(.init(op: "status", accountId: account.id))
+        guard accounts.contains(where: { $0.id == account.id }) else { return }
+        mailFailures[account.id] = status.failed > 0 ? status : nil
+        addressChanges[account.id] = status.addressChange.flatMap { $0.matches(account) ? $0 : nil }
+    }
+
+    func resolveChanges(_ account: MailAccount, dismissMissing: Bool) async throws {
+        guard let engine else { return }
+        try await engine.perform(.init(op: dismissMissing ? "dismissLostEdits" : "retry", accountId: account.id))
+        try await updateFailures(account)
+        if !dismissMissing { refresh() }
+    }
+
+    func refresh(background: Bool = false) {
+        guard let engine, syncTask == nil, !removingAccount, !changingAddress else { return }
         let active = accounts.filter { !$0.sample }
         guard !active.isEmpty else { return }
         lastRefresh = Date()
@@ -393,26 +636,23 @@ extension Workspace {
         syncTask = Task {
             defer { syncTask = nil; syncing = false }
             var todo = active
-            for _ in 0..<12 {
+            for _ in 0..<(background ? 1 : 12) {
                 var next = [MailAccount]()
                 for account in todo {
                     if Task.isCancelled { return }
                     guard accounts.contains(where: { $0.id == account.id }) else { continue }
                     do {
-                        let token = try await access.access(account, engine: engine)
-                        try Task.checkCancellation()
-                        let command = MailRequest(op: "sync", accountId: account.id, token: token)
-                        let data: ProviderResult = try await engine.call(command, lane: .sync)
-                        if data.more { next.append(account) }
-                        syncIssues.removeValue(forKey: account.id)
+                        let data = try await access.sync(account, background: background, engine: engine)
+                        if data.more && !background { next.append(account) }
+                        syncIssues[account.id] = data.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
                         try await applyChanges()
-                        if !data.more || data.changed == 0 { reload() }
+                        if !data.more || data.changed == 0 { refreshVisiblePage() }
+                        try await updateFailures(account)
                     } catch {
                         if Task.isCancelled { return }
                         let failure = error as? MailFailure
-                        if failure?.code == "unauthorized" { access.invalidate(account.id) }
-                        syncIssues[account.id] = failure?.errorDescription ?? "Sign in again to refresh this account."
-                        reload()
+                        syncIssues[account.id] = failure?.errorDescription ?? "Couldn’t refresh this account. Try again."
+                        refreshVisiblePage()
                     }
                 }
                 guard !next.isEmpty else { break }
@@ -421,14 +661,15 @@ extension Workspace {
             }
             try? await loadSideLists()
             editor?.reconcile(outbox)
+            if !background { checkAlerts() }
         }
     }
 
     func remoteSearch() {
-        guard let engine else { return }
+        guard let engine, !removingAccount, !changingAddress else { return }
         let scope = accountId
         let filter = query
-        let targets = accounts.filter { !$0.sample && (scope == nil || scope == $0.id) }
+        let targets = accounts.filter { !$0.sample && !$0.provider.isStandard && (scope == nil || scope == $0.id) }
         remoteTask?.cancel()
         remoteTask = Task {
             do {
@@ -449,7 +690,7 @@ extension Workspace {
                         }
                         guard !Task.isCancelled && filter == query && scope == accountId else { return }
                         if result?.more == true || result?.incomplete == true { remoteLimited = true }
-                        if result?.changed ?? 0 > 0 { reload() }
+                        if result?.changed ?? 0 > 0 { refreshVisiblePage() }
                     } catch {
                         if !Task.isCancelled && filter == query && scope == accountId {
                             remoteLimited = true
@@ -481,13 +722,16 @@ extension Workspace {
         guard let engine else { throw MailFailure(code: "storage") }
         try await engine.perform(.init(op: "setLocalAI", accountId: id, enabled: enabled))
         if enabled { enabledAI.insert(id) }
-        else { enabledAI.remove(id); summary = nil }
+        else { enabledAI.remove(id); forgetPrepared(for: id); summary = nil }
     }
 
     func summarize() {
         guard let engine, let key = selection else { return }
         if !enabledAI.contains(key.accountId) { setupAccount = key.accountId; sheet = .ai; return }
         guard !summaryLoading else { return }
+        #if os(macOS)
+        readSelection()
+        #endif
         summaryLoading = true
         let version = messageGeneration
         Task {
@@ -501,6 +745,7 @@ extension Workspace {
 
     func compose(_ mode: ComposeMode = .new, from chosen: MailAccount? = nil, address: String? = nil) {
         guard let engine, editor == nil, !working else { return }
+        preparationTask?.cancel()
         let key = mode == .new ? nil : selection
         guard mode == .new || key != nil else { return }
         let available = accounts.first { $0.id == (key?.accountId ?? accountId) }
@@ -516,7 +761,8 @@ extension Workspace {
             do {
                 let d: ComposeDraft = try await engine.call(.init(op: "compose", accountId: account.id, threadId: key?.threadId, mode: mode, sender: address), lane: .write)
                 if let key, key != selection { return }
-                try await present(d, existing: false)
+                let prepared = mode == .reply ? key.flatMap { preparedReplies.removeValue(forKey: $0) } : nil
+                try await present(d, existing: false, prepared: prepared)
             } catch let failure as MailFailure where failure.code == "chooseSender" {
                 pendingMode = mode
                 sheet = .chooseFrom
@@ -524,7 +770,7 @@ extension Workspace {
         }
     }
 
-    func present(_ d: ComposeDraft, existing: Bool = true) async throws {
+    func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil) async throws {
         guard let engine, let account = accounts.first(where: { $0.id == d.accountId }), editor == nil else {
             throw MailFailure(code: "wrongAccount")
         }
@@ -532,7 +778,17 @@ extension Workspace {
         guard ([account.email] + account.aliases).contains(where: { $0.caseInsensitiveCompare(sender) == .orderedSame }) else {
             throw MailFailure(code: "wrongAccount")
         }
-        let session = EditorSession(engine: engine, draft: d, account: account, sender: sender, existing: existing)
+        let session = EditorSession(engine: engine, draft: d, account: account, sender: sender, existing: existing,
+                                    endpointKeys: access.endpointKeys, pairing: pairing)
+        if let prepared, let id = prepared.proposalId, preparingMailboxes.contains(d.accountId) {
+            let check = MailRequest(op: "checkSuggestion", accountId: d.accountId, draft: d, proposalId: id)
+            // The user can always reply even if a proposal went stale while opening.
+            if (try? await engine.perform(check, lane: .read)) != nil {
+                session.prepared = prepared
+            }
+        }
+        guard editor == nil, accounts.contains(where: { $0.id == account.id }),
+              existing || d.threadId == nil || (selection?.accountId == d.accountId && selection?.threadId == d.threadId) else { return }
         if sheet != nil {
             pendingEditor = session
             sheet = nil

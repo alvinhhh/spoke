@@ -1,17 +1,33 @@
 import SwiftUI
 
 enum ComposerStyle {
-    /// Teal for text and icons, dark enough to read on light surfaces and light enough on dark ones.
-    static let accent = adaptive(light: (0.00, 0.42, 0.45), dark: (0.38, 0.80, 0.80))
-    /// Teal behind white button text.
-    static let accentFill = adaptive(light: (0.00, 0.42, 0.45), dark: (0.00, 0.46, 0.49))
+    static let accent = MailColor.focus
+    static let accentFill = adaptive(light: (0.16, 0.16, 0.15), dark: (0.30, 0.29, 0.28))
+    static let surface = MailColor.paper
+    static let quietSurface = MailColor.field
 
     #if os(macOS)
-    static let surface = Color(nsColor: .textBackgroundColor)
-    static let quietSurface = Color(nsColor: .windowBackgroundColor)
+    /// Every icon gets a target of this size. Glyphs differ in width, so equal gaps alone look uneven.
+    static let target: CGFloat = 28
+    /// 12 pt, for small facts beside a title or an address.
+    static let detail = Font.callout
+
+    /// A color token for AppKit text. Resolved for each appearance it is drawn in, which converting
+    /// the `Color` once does not promise.
+    static func native(_ token: Color) -> NSColor {
+        NSColor(name: nil) { appearance in
+            var environment = EnvironmentValues()
+            environment.colorScheme = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
+            var color: NSColor?
+            appearance.performAsCurrentDrawingAppearance {
+                color = NSColor(cgColor: token.resolve(in: environment).cgColor)
+            }
+            return color ?? .textColor
+        }
+    }
     #else
-    static let surface = Color(uiColor: .systemBackground)
-    static let quietSurface = Color(uiColor: .secondarySystemBackground)
+    static let target: CGFloat = 44
+    static let detail = Font.caption
     #endif
 
     private static func adaptive(
@@ -32,9 +48,57 @@ enum ComposerStyle {
     }
 }
 
+/// The sheet can be visible behind a file picker or another window.
+/// Keep text and fill together when macOS de-emphasizes inactive controls.
+struct DeliveryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var scheme
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body.weight(.semibold))
+            .labelStyle(.titleAndIcon)
+            .lineLimit(1)
+            .padding(.horizontal, 15)
+            #if os(macOS)
+            .frame(minHeight: 32)
+            #else
+            .frame(minHeight: 44)
+            #endif
+            .foregroundStyle(scheme == .dark ? Color.black : .white)
+            .background(scheme == .dark ? Color(white: 0.90) : ComposerStyle.accentFill,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.48)
+            .fixedSize()
+    }
+}
+
+/// The quiet controls around the message. On a Mac they answer the pointer like the inbox toolbar.
+struct ComposerToolStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        #if os(macOS)
+        QuietButton().makeBody(configuration: configuration).opacity(isEnabled ? 1 : 0.48)
+        #else
+        configuration.label.opacity(isEnabled ? (configuration.isPressed ? 0.6 : 1) : 0.48)
+        #endif
+    }
+}
+
+/// The hairline that also separates the parts of the inbox.
+struct ComposerRule: View {
+    var axis = Axis.horizontal
+
+    var body: some View {
+        Rectangle().fill(MailColor.line)
+            .frame(width: axis == .vertical ? 0.5 : nil, height: axis == .horizontal ? 0.5 : nil)
+    }
+}
+
 /// Composer commands and their shortcuts. The host can list these in its shortcut help.
 enum ComposerCommand: CaseIterable, Identifiable {
-    case send, sendLater, remind, attach, snippets, copyFields, suggest, acceptSuggestion, close
+    case send, sendLater, remind, delivery, attach, snippets, copyFields, suggest, acceptSuggestion, close
 
     var id: Self { self }
 
@@ -43,6 +107,7 @@ enum ComposerCommand: CaseIterable, Identifiable {
         case .send: return "Send"
         case .sendLater: return "Send later"
         case .remind: return "Remind me"
+        case .delivery: return "Delivery options"
         case .attach: return "Attach files"
         case .snippets: return "Insert snippet"
         case .copyFields: return "Show Cc and Bcc"
@@ -57,6 +122,7 @@ enum ComposerCommand: CaseIterable, Identifiable {
         case .send, .acceptSuggestion: return .return
         case .sendLater: return "s"
         case .remind: return "r"
+        case .delivery: return "o"
         case .attach: return "a"
         case .snippets: return "k"
         case .copyFields: return "b"
@@ -117,7 +183,7 @@ struct ComposerNotice<Trailing: View>: View {
         Label {
             Text(verbatim: text).foregroundStyle(.primary)
         } icon: {
-            Image(systemName: symbol).foregroundStyle(isProblem ? Color.orange : ComposerStyle.accent)
+            Image(systemName: symbol).foregroundStyle(isProblem ? MailColor.flag : ComposerStyle.accent)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(isProblem ? "Problem: \(text)" : text)

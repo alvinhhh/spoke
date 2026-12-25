@@ -35,7 +35,7 @@ struct RecipientField: View {
     }
 
     var body: some View {
-        WrappingLayout(lastItemMinimum: 80) {
+        WrappingLayout(lastItemMinimum: focus.wrappedValue == field || !typed.isEmpty ? 80 : 24) {
             ForEach(Array(state.recipients.enumerated()), id: \.element.id) { index, recipient in
                 chip(recipient, position: index + 1)
             }
@@ -84,7 +84,8 @@ struct RecipientField: View {
     private func chip(_ recipient: Recipient, position: Int) -> some View {
         HStack(spacing: 4) {
             if !recipient.isValid {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MailColor.flag)
+                    .leavesBaselineToText()
             }
             Text(verbatim: recipient.displayName).lineLimit(1).truncationMode(.middle)
             if isEditable {
@@ -95,14 +96,15 @@ struct RecipientField: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(MailColor.secondary)
+                .leavesBaselineToText()
                 .accessibilityLabel("Remove \(recipient.displayName)")
             }
         }
         .padding(.leading, 8)
         .padding(.trailing, isEditable ? 4 : 8)
         .padding(.vertical, 3)
-        .background(ComposerStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+        .background(MailColor.field, in: RoundedRectangle(cornerRadius: 6))
         .help(recipient.isValid ? recipient.address : "Not one complete email address")
         .contextMenu {
             if isEditable {
@@ -139,4 +141,10 @@ struct RecipientField: View {
         let serialized = state.serialized
         if serialized != text { onChange(serialized) }
     }
+}
+
+private extension View {
+    /// A row lines its label up with the highest baseline inside it, and an icon beside the
+    /// address would be the highest.
+    func leavesBaselineToText() -> some View { alignmentGuide(.firstTextBaseline) { $0[.bottom] } }
 }

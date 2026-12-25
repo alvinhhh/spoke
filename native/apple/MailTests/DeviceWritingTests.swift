@@ -1,0 +1,266 @@
+#if os(macOS)
+import XCTest
+@testable import Spoke
+
+/// Goes from a request to the edited draft as the composer does. Uses the real library with sample
+/// mail in a folder of its own, and a stand-in for the model.
+@MainActor
+final class DeviceWritingTests: XCTestCase {
+    private struct Consent: Encodable, Sendable {
+        let op = "deviceModel", action = "consent", accountId = "work", enabled = true
+    }
+
+    private let folder = FileManager.default.temporaryDirectory.appendingPathComponent("spoke-device-" + UUID().uuidString, isDirectory: true)
+    private var engine: MailEngine!
+    private var writer: DeviceWriting!
+    private var suggestion: SuggestionSession!
+    private var draft: ComposeDraft!
+
+    override func setUp() async throws {
+        engine = try await MailEngine.open(directory: folder, key: Data(repeating: 39, count: 32).base64EncodedString())
+        let _: [MailAccount] = try await engine.call(.init(op: "sample"), lane: .write)
+        try await engine.extensionPerform(Consent())
+        draft = try await engine.call(.init(op: "compose", accountId: "work", threadId: "quote", mode: .reply), lane: .write)
+        writer = DeviceWriting(engine: engine, account: "work", model: DeviceModel(check: { nil }) { _, onText in
+            try onText(DraftShape.answer)
+        })
+        suggestion = SuggestionSession()
+    }
+
+    override func tearDown() async throws {
+        await engine?.shutdown()
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private func edit(_ body: String) {
+        draft.body = body
+        draft.revision += 1
+    }
+
+    /// Asks for a suggestion for this body, and waits until the user can review it.
+    private func review(_ body: String, file: StaticString = #filePath, line: UInt = #line) async {
+        edit(body)
+        let request = SuggestionRequest(draft: draft, threadVersion: nil, action: .write, instruction: "Ask to hold the price")
+        suggestion.start(request) { [self] request in try writer.propose(request) { [self] in draft } }
+        let deadline = Date().addingTimeInterval(20)
+        while suggestion.phase == .streaming, Date() < deadline { try? await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertEqual(suggestion.phase, .ready, file: file, line: line)
+    }
+
+    private func check(_ snapshot: ComposeDraft, _ reviewed: String) async -> String {
+        guard let id = suggestion.request?.id else { return "no suggestion" }
+        do {
+            try await writer.check(id, snapshot: snapshot, reviewed: reviewed)
+            return "accepted"
+        } catch { return (error as? MailFailure)?.code ?? "\(error)" }
+    }
+
+    /// Edits the draft only if the engine agrees.
+    private func accept(_ placement: SuggestionPlacement = .replaceMessage) async -> String {
+        let snapshot = draft!, shown = suggestion.split?.ownText ?? "nothing"
+        let body = suggestion.preview(placement, into: snapshot, reviewedMessage: shown, threadVersion: nil)
+        guard let body else { return "not offered" }
+        let result = await check(snapshot, body)
+        XCTAssertEqual(draft, snapshot, "Only the composer changes the draft")
+        guard result == "accepted" else { return result }
+        XCTAssertEqual(suggestion.accept(placement, into: snapshot, reviewedMessage: shown, threadVersion: nil), body)
+        edit(body)
+        return result
+    }
+
+    func testAcceptingKeepsWhatTheEngineKeeps() async {
+        for shape in DraftShape.all {
+            for (placement, body) in [(SuggestionPlacement.replaceMessage, shape.replaced), (.addBelowMessage, shape.added)] {
+                await review(shape.body)
+                XCTAssertEqual(suggestion.text, DraftShape.answer, "Only what is new is up for review")
+                XCTAssertEqual(suggestion.split?.ownText, shape.own, shape.name)
+                let result = await accept(placement)
+                XCTAssertEqual(result, "accepted", shape.name)
+                XCTAssertEqual(draft.body, body, shape.name)
+                XCTAssertEqual(suggestion.undoAcceptance(in: draft), shape.body, shape.name)
+            }
+        }
+    }
+
+    /// The engine leaves out only the spaces that end the user's last line.
+    func testSpacesLineBreaksAndHiddenCharactersInAQuoteStay() async {
+        let kept = "\r\n\r\n> Yes?\u{202E} \r\nNo.\u{200B}  \r\n\n"
+        for (placement, start) in [(SuggestionPlacement.replaceMessage, ""), (.addBelowMessage, " Mine.\n\n")] {
+            let body = " Mine. " + kept
+            await review(body)
+            let result = await accept(placement)
+            XCTAssertEqual(result, "accepted")
+            XCTAssertEqual(Array(draft.body.utf8), Array((start + DraftShape.answer + kept).utf8))
+            XCTAssertEqual(suggestion.undoAcceptance(in: draft), body)
+        }
+    }
+
+    func testAChangedQuoteIsRefused() async {
+        for shape in DraftShape.quoting {
+            await review(shape.body)
+            let changed = DraftShape.withAnotherQuote(shape.body)
+            edit(changed)
+            var result = await accept()
+            XCTAssertEqual(result, "not offered", shape.name)
+            for body in [shape.replaced, DraftShape.withAnotherQuote(shape.replaced)] {
+                result = await check(draft, body)
+                XCTAssertEqual(result, "conflict", shape.name)
+            }
+            XCTAssertEqual(draft.body, changed, shape.name)
+            edit(shape.body)
+            result = await accept()
+            XCTAssertEqual(result, "accepted", "Taking the edit back is enough")
+            XCTAssertEqual(draft.body, shape.replaced, shape.name)
+        }
+    }
+
+    func testABodyThatDoesNotFitTheDraftIsRefused() async {
+        for shape in DraftShape.quoting {
+            for body in [DraftShape.withAnotherQuote(shape.replaced), DraftShape.answer, shape.replaced + "\nMore"] {
+                await review(shape.body)
+                let result = await check(draft, body)
+                XCTAssertEqual(result, "conflict", shape.name + ": " + body)
+            }
+        }
+    }
+
+    func testAChangedConversationIsRefused() async throws {
+        await review(DraftShape.inlineReply.body)
+        let keys = [MailKey(accountId: "work", threadId: "quote")]
+        let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: keys, action: .trash), lane: .write)
+        let result = await accept()
+        XCTAssertEqual(result, "conflict")
+        XCTAssertEqual(draft.body, DraftShape.inlineReply.body)
+    }
+}
+
+/// The same for local templates, with the library's own rules in place of a model.
+@MainActor
+final class TemplateWritingTests: XCTestCase {
+    private let folder = FileManager.default.temporaryDirectory.appendingPathComponent("spoke-templates-" + UUID().uuidString, isDirectory: true)
+    private var engine: MailEngine!
+    private var editor: EditorSession!
+    private var suggestion: SuggestionSession!
+
+    override func setUp() async throws {
+        engine = try await MailEngine.open(directory: folder, key: Data(repeating: 41, count: 32).base64EncodedString())
+        let accounts: [MailAccount] = try await engine.call(.init(op: "sample"), lane: .write)
+        try await engine.perform(.init(op: "setLocalAI", accountId: "work", enabled: true))
+        let draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: "work", threadId: "quote", mode: .reply), lane: .write)
+        let work = try XCTUnwrap(accounts.first { $0.id == "work" })
+        editor = EditorSession(engine: engine, draft: draft, account: work, sender: work.email, existing: false)
+        suggestion = SuggestionSession()
+    }
+
+    override func tearDown() async throws {
+        await engine?.shutdown()
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private func edit(_ body: String) {
+        editor.draft.body = body
+        editor.draft.revision += 1
+    }
+
+    private func review(_ body: String, _ action: SuggestionAction = .write,
+                        _ instruction: String = "Reply asking whether they can hold the corrected quote through Friday.",
+                        file: StaticString = #filePath, line: UInt = #line) async {
+        edit(body)
+        let request = SuggestionRequest(draft: editor.draft, threadVersion: nil, action: action, instruction: instruction)
+        suggestion.start(request) { [editor] in try await editor!.propose($0) }
+        let deadline = Date().addingTimeInterval(20)
+        while suggestion.phase == .streaming, Date() < deadline { try? await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertEqual(suggestion.phase, .ready, file: file, line: line)
+        XCTAssertNotNil(suggestion.split, file: file, line: line)
+    }
+
+    private func check(_ snapshot: ComposeDraft, _ body: String) async -> String {
+        guard let id = suggestion.request?.id else { return "no suggestion" }
+        do {
+            try await editor.checkSuggestion(id, snapshot, body)
+            return "accepted"
+        } catch { return (error as? MailFailure)?.code ?? "\(error)" }
+    }
+
+    private func accept(_ placement: SuggestionPlacement) async -> String {
+        let snapshot = editor.draft, shown = suggestion.split?.ownText ?? "nothing"
+        let body = suggestion.preview(placement, into: snapshot, reviewedMessage: shown, threadVersion: nil)
+        guard let body else { return "not offered" }
+        let result = await check(snapshot, body)
+        XCTAssertEqual(editor.draft, snapshot, "Only the composer changes the draft")
+        guard result == "accepted" else { return result }
+        XCTAssertEqual(suggestion.accept(placement, into: snapshot, reviewedMessage: shown, threadVersion: nil), body)
+        edit(body)
+        editor.cancelSuggestion()
+        return result
+    }
+
+    func testAcceptingKeepsWhatTheEngineKeeps() async {
+        for shape in DraftShape.all {
+            for (placement, body) in [(SuggestionPlacement.replaceMessage, shape.replaced), (.addBelowMessage, shape.added)] {
+                await review(shape.body)
+                let text = suggestion.text
+                XCTAssertTrue(text.contains("650"), text)
+                XCTAssertFalse(text.contains("\n"), "Nothing that stays comes along: " + text)
+                XCTAssertEqual(suggestion.split?.ownText, shape.own, shape.name)
+                let result = await accept(placement)
+                XCTAssertEqual(result, "accepted", shape.name)
+                XCTAssertEqual(editor.draft.body, body.replacingOccurrences(of: DraftShape.answer, with: text), shape.name)
+                XCTAssertEqual(suggestion.undoAcceptance(in: editor.draft), shape.body, shape.name)
+                XCTAssertFalse(editor.inOutbox)
+            }
+        }
+    }
+
+    /// Unlike the device route, this one also keeps the spaces that end the user's last line.
+    func testSpacesLineBreaksAndHiddenCharactersInAQuoteStay() async {
+        let kept = " \r\n\r\n> Yes?\u{202E} \r\nNo.\u{200B}  \r\n\n"
+        for (placement, start) in [(SuggestionPlacement.replaceMessage, ""), (.addBelowMessage, " Mine.\n\n")] {
+            let body = " Mine." + kept
+            await review(body)
+            let text = suggestion.text
+            let result = await accept(placement)
+            XCTAssertEqual(result, "accepted")
+            XCTAssertEqual(Array(editor.draft.body.utf8), Array((start + text + kept).utf8))
+            XCTAssertEqual(suggestion.undoAcceptance(in: editor.draft), body)
+        }
+    }
+
+    /// The user's text keeps its line breaks. What nobody can see in it is not put back.
+    func testAShortenedTextIsWhatTheUserSees() async {
+        let own = "We need it\r\nin order to \u{2067}print\u{2069}.", shape = DraftShape.inlineReply
+        let body = own + shape.shared + shape.below
+        await review(body, .shorten, "")
+        XCTAssertEqual(Array(suggestion.text.utf8), Array("We need it\r\nto print.".utf8))
+        let result = await accept(.replaceMessage)
+        XCTAssertEqual(result, "accepted")
+        XCTAssertEqual(editor.draft.body, "We need it\r\nto print." + shape.shared + shape.below)
+        XCTAssertEqual(suggestion.undoAcceptance(in: editor.draft), body)
+    }
+
+    func testAnotherBodyOrDraftIsRefused() async {
+        for shape in DraftShape.quoting {
+            await review(shape.body)
+            for body in [suggestion.text, DraftShape.withAnotherQuote(shape.body), shape.body, ""] {
+                let result = await check(editor.draft, body)
+                XCTAssertEqual(result, "conflict", shape.name + ": " + body)
+            }
+            let changed = shape.body + " "
+            edit(changed)
+            let result = await accept(.replaceMessage)
+            XCTAssertEqual(result, "not offered", shape.name)
+            XCTAssertEqual(editor.draft.body, changed, shape.name)
+        }
+    }
+
+    func testAChangedConversationIsRefused() async throws {
+        let shape = DraftShape.inlineReply
+        await review(shape.body)
+        let keys = [MailKey(accountId: "work", threadId: "quote")]
+        let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: keys, action: .trash), lane: .write)
+        let result = await accept(.addBelowMessage)
+        XCTAssertNotEqual(result, "accepted")
+        XCTAssertEqual(editor.draft.body, shape.body)
+    }
+}
+#endif

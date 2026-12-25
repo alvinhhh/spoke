@@ -19,9 +19,10 @@ settings:
     SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../crates/bridge/include"
     OTHER_LDFLAGS: ["$(inherited)", "$(SPOKE_LIB)/libspoke.a", "-framework", Security, "-framework", SystemConfiguration, "-framework", CoreFoundation, "-lz", "-liconv"]
     SPOKE_RUST_PROFILE: release
-    "SPOKE_LIB[sdk=macosx*]": "$(SRCROOT)/../../target/$(SPOKE_RUST_PROFILE)"
-    "SPOKE_LIB[sdk=iphoneos*]": "$(SRCROOT)/../../target/aarch64-apple-ios/$(SPOKE_RUST_PROFILE)"
-    "SPOKE_LIB[sdk=iphonesimulator*]": "$(SRCROOT)/../../target/aarch64-apple-ios-sim/$(SPOKE_RUST_PROFILE)"
+    SPOKE_RUST_ROOT: "$(SRCROOT)/../../target"
+    "SPOKE_LIB[sdk=macosx*]": "$(SPOKE_RUST_ROOT)/$(SPOKE_RUST_PROFILE)"
+    "SPOKE_LIB[sdk=iphoneos*]": "$(SPOKE_RUST_ROOT)/aarch64-apple-ios/$(SPOKE_RUST_PROFILE)"
+    "SPOKE_LIB[sdk=iphonesimulator*]": "$(SPOKE_RUST_ROOT)/aarch64-apple-ios-sim/$(SPOKE_RUST_PROFILE)"
     SPOKE_GOOGLE_CLIENT_ID: ""
     SPOKE_MICROSOFT_CLIENT_ID: ""
     SPOKE_GOOGLE_REVERSE_ID: org.spoke.mail.unregistered
@@ -42,6 +43,26 @@ targets:
   SpokeMac:
     templates: [MailClient]
     platform: macOS
+    sources:
+      - path: ../../notices/macos/ThirdPartyNotices.txt
+        buildPhase: resources
+    postCompileScripts:
+      - name: Embed mail handoff
+        inputFiles: ["$(SPOKE_LIB)/spoke-handoff"]
+        outputFiles:
+          - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/spoke-handoff"
+          - "$(DERIVED_FILE_DIR)/spoke-handoff"
+          - "$(DERIVED_FILE_DIR)/spoke-handoff.cstemp"
+        script: |
+          set -eu
+          staged="$SCRIPT_OUTPUT_FILE_1"
+          /bin/rm -f "$SCRIPT_OUTPUT_FILE_2"
+          /bin/cp "$SCRIPT_INPUT_FILE_0" "$staged"
+          if [ "$CODE_SIGNING_ALLOWED" != NO ]; then
+            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --options runtime "$staged"
+          fi
+          /bin/cp "$staged" "$SCRIPT_OUTPUT_FILE_0"
+          /usr/bin/touch "$SCRIPT_OUTPUT_FILE_2"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.spoke.mail.mac
@@ -50,6 +71,9 @@ targets:
   SpokeMobile:
     templates: [MailClient]
     platform: iOS
+    sources:
+      - path: ../../notices/ios/ThirdPartyNotices.txt
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.spoke.mail

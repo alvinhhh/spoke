@@ -10,6 +10,7 @@ internal static class ChangeTests
     [
         ("undo before the change is stored", EarlyUndo), ("undo of a change that came to nothing", EmptyUndo),
         ("preview a stored archive", Preview), ("failed undo removes only its preview", Rollback),
+        ("undo selection stays in the original list", UndoSelection),
         ("older mail follows the confirmed undo", OlderMail),
         ("changes stored in the order of the keys", Order), ("undo between two changes", Between),
         ("the same change pressed twice", Twice), ("undo from the notice of an earlier change", EarlierNotice),
@@ -140,6 +141,42 @@ internal static class ChangeTests
         That(cached.Preview(later, desk.Mail, [a, other]) == null, "A later archive of the same row has a separate identity");
         await later.Write();
         later.End();
+    }
+
+    private static async Task UndoSelection()
+    {
+        await using var desk = new Desk();
+        var search = new SearchSession();
+        Account[] accounts = [new("w", "graph", "sam@work.example", "Sam", [], "", false),
+            new("h", "gmail", "sam@home.example", "Sam", [], "", false)];
+        search.Select(desk.Mail, accounts, "w", "");
+        async Task<ThreadKey[]?> Pending(Action change)
+        {
+            await desk.Archive("a");
+            desk.Hold();
+            var origin = search.Generation;
+            var pending = desk.Undo();
+            That(!pending.IsCompleted, "The Undo is still being written");
+            change();
+            desk.Release();
+            await pending;
+            var keys = desk.Refreshes[^1].Restore;
+            That(keys is [var key] && key == Thread("a"), "The store restored the original thread");
+            return search.RestoreSelection(origin, keys);
+        }
+        That(await Pending(() => search.Select(desk.Mail, accounts, "w", "")) is [var same] && same == Thread("a"),
+            "An ordinary refresh still selects the restored row");
+        That(await Pending(() =>
+        {
+            search.Select(desk.Mail, accounts, "w", "update");
+            search.Select(desk.Mail, accounts, "w", "");
+        }) == null, "Editing and clearing the query invalidates the old selection");
+        That(await Pending(() => search.Select(desk.Mail, accounts, "w", "", reset: true)) == null,
+            "Switching folders cannot restore the old selection");
+        That(await Pending(() => search.Select(desk.Mail, accounts, null, "")) == null,
+            "All mailboxes can contain the same row without inheriting selection");
+        That(await Pending(() => search.Select(desk.Mail, [accounts[0]], null, "")) == null,
+            "A mailbox removal can change scope while the selected account ID stays null");
     }
 
     private static async Task Rollback()

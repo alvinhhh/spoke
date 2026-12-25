@@ -35,11 +35,14 @@ internal sealed partial class Workspace
         }
         search.GotFocus += (_, e) =>
         {
-            if (e.OriginalSource is not TextBox box || box == input) return;
+            if (e.OriginalSource is not TextBox box) return;
+            results.CancelFocus();
+            if (box == input) return;
             input = box;
             box.TextCompositionStarted += (_, _) =>
             {
                 if (!searching || closing) return;
+                results.CancelFocus();
                 composing = true;
                 suggestOnCommit = false;
                 online.Cancel();
@@ -80,6 +83,7 @@ internal sealed partial class Workspace
     private void SearchEdited()
     {
         if (!searching || closing || mail == null || settingQuery) return;
+        results.CancelFocus();
         if (results.Matches(mail, accounts, AccountId, Query)) return;
         PrepareResults();
         _ = Run(() => results.AfterEdit(TimeSpan.FromMilliseconds(composing ? 140 : 35), () =>
@@ -89,6 +93,7 @@ internal sealed partial class Workspace
 
     private void Searching(bool on)
     {
+        results.CancelFocus();
         searching = on;
         if (!on)
         {
@@ -115,14 +120,17 @@ internal sealed partial class Workspace
 
     private async Task OpenSearch()
     {
-        if (await ShowSearch()) Enter(search);
+        if (await ShowSearch())
+        {
+            results.CancelFocus();
+            Enter(search);
+        }
     }
 
     private async Task CloseSearch()
     {
         Searching(false);
-        await Load(reset: true);
-        if (!searching) FocusList();
+        await Load(reset: true, focus: true);
     }
 
     private async Task Find(string query)
@@ -136,8 +144,7 @@ internal sealed partial class Workspace
         settingQuery = true;
         try { search.Text = query; }
         finally { settingQuery = false; }
-        await Load();
-        if (searching && Query == query.Trim() && scope == SearchMailbox) FocusList();
+        await Load(focus: true);
     }
 
     private void SuggestSearches()
@@ -259,9 +266,8 @@ internal sealed partial class Workspace
         var problems = new List<string>();
         try
         {
-            await Load();
+            await Load(focus: true);
             if (!Current()) return;
-            FocusList();
             if (query == "" || !scope.Any(a => a.SearchesOnline)) return;
             if (scope.Any(a => a.Standard)) problems.Add("IMAP and POP3 mailboxes are searched on this device only.");
             SetNote(providerNote, "Searching the server…");

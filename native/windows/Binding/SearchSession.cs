@@ -8,6 +8,36 @@ public sealed class SearchSession
     public QuerySlot Provider { get; } = new();
     public QuerySlot Saved { get; } = new();
 
+    // A refresh stays on the same list. Editing and then returning to the same
+    // text starts a new one, even if both lists were empty.
+    public long Generation { get; private set; }
+    public ThreadKey[]? RestoreSelection(long origin, ThreadKey[]? selection) =>
+        origin == Generation ? selection : null;
+
+    // A same-query refresh can replace the page that was supposed to focus
+    // the results. Carry that request until the first matching page arrives.
+    private bool? focusWhileSearching;
+    public long FocusVersion { get; private set; }
+
+    public void CancelFocus()
+    {
+        focusWhileSearching = null;
+        FocusVersion++;
+    }
+
+    public void RequestFocus(bool searching)
+    {
+        CancelFocus();
+        focusWhileSearching = searching;
+    }
+
+    public bool TakeFocus(bool searching)
+    {
+        bool requested = focusWhileSearching == searching;
+        focusWhileSearching = null;
+        return requested;
+    }
+
     // AccountId alone is null for both a single mailbox and all mailboxes.
     private (Mail? Store, Account[]? Accounts, string? AccountId) mailbox;
     private string text = "";
@@ -46,6 +76,8 @@ public sealed class SearchSession
     public bool Select(Mail store, Account[] accounts, string? accountId, string query, bool reset = false)
     {
         if (!reset && Matches(store, accounts, accountId, query)) return false;
+        Generation++;
+        CancelFocus();
         if (!InMailbox(store, accounts, accountId)) Saved.Cancel();
         mailbox = (store, accounts, accountId);
         text = query;

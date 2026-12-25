@@ -1,3 +1,6 @@
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Globalization;
 using System.Text;
 
@@ -92,6 +95,27 @@ public static class Mailboxes
             if (accounts.Select(a => part(a.Email)).Distinct(StringComparer.OrdinalIgnoreCase).Count() == accounts.Length)
                 return accounts.ToDictionary(a => a.Id, a => part(a.Email));
         return accounts.ToDictionary(a => a.Id, a => a.Email);
+    }
+}
+
+// Publish all headings of the first page together. Once rows are on screen,
+// retain the existing groups so a refresh can update just the changed rows.
+public sealed class ResultGroups<T> : ObservableCollection<T>
+{
+    public void Update(IReadOnlyList<T> next, Func<T, string> name)
+    {
+        if (Count != 0)
+        {
+            Listing.Update(this, next, name, (_, _) => true);
+            return;
+        }
+        if (next.Count == 0) return;
+        if (next.Count == 1) { Add(next[0]); return; }
+        CheckReentrancy();
+        foreach (var group in next) Items.Add(group);
+        OnPropertyChanged(new PropertyChangedEventArgs(nameof(Count)));
+        OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
+        OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
     }
 }
 

@@ -369,9 +369,10 @@ internal sealed partial class Workspace
         // Don't take focus back from a control the user has moved to since then.
         if (root.XamlRoot is not XamlRoot host) return;
         var oldFocus = FocusManager.GetFocusedElement(host);
+        var focusVersion = results.FocusVersion;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (closing || dialog != null || !MailShown || listPane.Visibility != Visibility.Visible ||
+            if (closing || focusVersion != results.FocusVersion || dialog != null || !MailShown || listPane.Visibility != Visibility.Visible ||
                 !Equals(root.XamlRoot, host) ||
                 !Equals(oldFocus, FocusManager.GetFocusedElement(host)) || FocusedRow != null) return;
             if (Rows.FirstOrDefault(r => r.Key == entry.Key) is not Entry rowToFocus) return;
@@ -412,8 +413,7 @@ internal sealed partial class Workspace
     {
         if (!await Leave()) return;
         Select(next);
-        await Load(reset: true);
-        FocusList();
+        await Load(reset: true, focus: true);
     }
 
     private Task Go(View view) => Go(Places.First(p => p.View == view && p.Kind == Kind.Mail));
@@ -424,8 +424,8 @@ internal sealed partial class Workspace
         if (!await Leave()) return;
         chosen = id;
         ShowDetail(false);
-        await Load(reset: true);
-        FocusList();
+        if (searching) Enter(search);
+        await Load(reset: true, focus: !searching);
     }
 
     private async Task CountOutbox()

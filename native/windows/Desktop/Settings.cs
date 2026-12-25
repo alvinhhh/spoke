@@ -60,9 +60,11 @@ internal sealed partial class Workspace
         split.Visibility = Visibility.Visible;
         if (shown == null) detail = false;
         Arrange();
-        await Load();
-        if (detail && !panes) Enter(reading);
-        else FocusList();
+        bool returnToMessage = detail && !panes;
+        var version = results.FocusVersion;
+        await Load(focus: !returnToMessage);
+        if (returnToMessage && version == results.FocusVersion && detail && !panes && MailShown)
+            Enter(reading);
     }
 
     private Task Restyle(Appearance next)

@@ -140,7 +140,7 @@ internal sealed partial class Workspace
     // Runs one write of the queue, and refreshes the list once no other waits.
     private async Task InTurn(QueuedWrite write, Func<Task> work)
     {
-        var origin = days;
+        var origin = results.Generation;
         try
         {
             try { await work(); }
@@ -150,7 +150,7 @@ internal sealed partial class Workspace
                 bool previewed = write == restoring;
                 if (previewed) restoring = null;
                 if (write.End() is not ListRefresh next) UpdateCommands();
-                else if (write.Store == mail) await Load(reread: next.Reread, restore: previewed || origin != days ? null : next.Restore);
+                else if (write.Store == mail) await Load(reread: next.Reread, restore: previewed ? null : results.RestoreSelection(origin, next.Restore));
             }
         }
         catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))

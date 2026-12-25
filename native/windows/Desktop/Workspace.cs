@@ -340,8 +340,7 @@ internal sealed partial class Workspace : Window
         ResetInbox();
         timer.Start();
         _ = Run(Sync);
-        await Load(reset: true);
-        FocusList();
+        await Load(reset: true, focus: true);
         await CountOutbox();
     }
 

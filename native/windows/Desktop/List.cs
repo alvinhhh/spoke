@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Microsoft.UI.Input;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -46,7 +47,7 @@ internal sealed partial class Workspace
     private readonly SearchSession results = new();
     private QuerySlot pages => results.Pages;
     private CollectionViewSource grouped = null!;
-    private ObservableCollection<Day> days = [];
+    private ResultGroups<Day> days = [];
     private Dictionary<string, string> labels = [];
     private Button more = null!, quickStar = null!, quickRead = null!;
     private (ListViewItem Item, Grid Slot, UIElement End, Entry Row)? hover;
@@ -96,7 +97,6 @@ internal sealed partial class Workspace
         more.Margin = new(20, 8, 0, 0);
         list.Footer = more;
         UseLines(true);
-        Clear();
 
         quickStar = Quick("\uE734", "Star", "S", ToggleStar);
         quickRead = Quick("\uE8C3", "Mark as read", "U", ToggleRead);
@@ -158,9 +158,31 @@ internal sealed partial class Workspace
         finally { rebuilding = before; }
     }
 
-    private void Clear() => Quietly(() =>
+    private static ScrollViewer? ListScroller(DependencyObject parent)
+    {
+        if (parent is ScrollViewer viewer) return viewer;
+        int children = VisualTreeHelper.GetChildrenCount(parent);
+        for (int i = 0; i < children; i++)
+            if (ListScroller(VisualTreeHelper.GetChild(parent, i)) is ScrollViewer child) return child;
+        return null;
+    }
+
+    private void Clear(bool newMailbox) => Quietly(() =>
     {
         Reveal(null);
+        // Never leave a previous result actionable while the next page loads.
+        // Keep the grouped view attached within a mailbox so WinUI can reuse
+        // its row containers and templates across successive edits.
+        if (list.SelectedItems.Count > 0) list.SelectedItems.Clear();
+        if (!newMailbox)
+        {
+            // Group reuse must not preserve an offset from a previous query.
+            if (ListScroller(list) is { VerticalOffset: > 0 } viewer)
+                viewer.ChangeView(null, 0, null, true);
+            days.Clear();
+            return;
+        }
+        rowParts.Clear();
         days = [];
         grouped = new() { IsSourceGrouped = true, Source = days };
         list.ItemsSource = grouped.View;
@@ -174,14 +196,14 @@ internal sealed partial class Workspace
     }
 
     // Invalidate immediately, including the interval before AutoSuggestBox delivers TextChanged.
-    private void PrepareResults(bool reset = false)
+    private bool PrepareResults(bool reset = false)
     {
         bool mailboxChanged = !results.InMailbox(mail, accounts, AccountId);
-        if (!results.Select(mail, accounts, AccountId, Query, reset)) return;
+        if (!results.Select(mail, accounts, AccountId, Query, reset)) return false;
         archived = null;
         restoring = null;
         if (mailboxChanged) SetSearches([]);
-        if (days.Count > 0) Clear();
+        if (mailboxChanged || days.Count > 0) Clear(mailboxChanged);
         nextOffset = 0;
         more.Visibility = Visibility.Collapsed;
         SetNote(coverage, "");
@@ -195,21 +217,23 @@ internal sealed partial class Workspace
             reader.Children.Clear();
         }
         UpdateCommands();
+        return true;
     }
 
     private Task<bool> Older()
     {
-        var origin = days;
+        var origin = results.Generation;
         int offset = nextOffset;
         return results.Older(changes,
-            () => !closing && days == origin && nextOffset == offset && more.Visibility == Visibility.Visible,
+            () => !closing && results.Generation == origin && nextOffset == offset && more.Visibility == Visibility.Visible,
             () => Load(append: true));
     }
 
-    private async Task<bool> Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null)
+    private async Task<bool> Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null, bool focus = false)
     {
         if (closing || mail == null) return false;
-        PrepareResults(reset);
+        if (PrepareResults(reset)) restore = null;
+        if (focus) results.RequestFocus(searching);
         if (reset) _ = Run(LoadSearches);
         var source = pages.Start();
         var query = Query;
@@ -236,7 +260,7 @@ internal sealed partial class Workspace
             nextOffset = offset + entries.Count;
             // Only Poll advances the change cursor. A new list page does not
             // refresh an open conversation or invalidate a prepared reply.
-            int known = Rows.Count();
+            int known = append ? Rows.Count() : 0;
             Merge(append ? [.. Rows, .. entries] : entries, restore);
 #if SPOKE_BENCHMARK
             benchmark.Filled(query, page);
@@ -244,7 +268,9 @@ internal sealed partial class Workspace
             more.Visibility = Shown(older);
             SetNote(coverage, Coverage(current.Kind, page));
             if (!append && query == "" && current == Inbox) _ = RecordInbox(mail, Scope.ToArray());
-            if (append) FocusList(Rows.ElementAtOrDefault(known));
+            bool requested = results.TakeFocus(searching);
+            if ((append || requested) && dialog == null && composer == null && MailShown && listPane.Visibility == Visibility.Visible)
+                FocusList(append ? Rows.ElementAtOrDefault(known) : null);
             if (restore != null && Selected is Entry restored) list.ScrollIntoView(restored);
             // An open message stays open when its row leaves the list. A delivery state moves on by itself.
             if (shown is Entry before && Rows.FirstOrDefault(r => r.Key == before.Key) is Entry now)
@@ -263,11 +289,13 @@ internal sealed partial class Workspace
         catch (MailException e) when (e.Code == "invalid" && Query != "")
         {
             online.Cancel();
+            results.CancelFocus();
             SetNote(coverage, "Finish the filter. Dates look like after:2026-12-24.");
             return true;
         }
         catch
         {
+            results.CancelFocus();
             SetNote(coverage, "Couldn’t load mail. Press F5 to try again.");
             throw;
         }
@@ -368,13 +396,20 @@ internal sealed partial class Workspace
     private void Merge(IEnumerable<Entry> entries, ThreadKey[]? restore = null)
     {
         var next = entries.DistinctBy(e => e.Key).GroupBy(e => e.Heading).Select(g => new Day(g.Key, g)).ToArray();
+        // A fresh single-pane result has no row to preserve or select.
+        if (days.Count == 0 && restore == null && !panes)
+        {
+            Quietly(() => days.Update(next, d => d.Name));
+            return;
+        }
         var keep = list.SelectedItems.OfType<Entry>().Select(e => e.Key).ToHashSet();
         var focus = FocusedRow;
         int position = list.SelectedIndex;
         Quietly(() =>
         {
-            Listing.Update(days, next, d => d.Name, (_, _) => true);
-            foreach (var (day, rows) in days.Zip(next)) Listing.Update(day, rows, e => e.Key, (a, b) => a == b);
+            days.Update(next, d => d.Name);
+            foreach (var (day, rows) in days.Zip(next))
+                if (day != rows) Listing.Update(day, rows, e => e.Key, (a, b) => a == b);
             var all = Rows.ToArray();
             var wanted = all.Where(e => restore != null ? e.Thread is ThreadKey key && restore.Contains(key) : keep.Contains(e.Key)).ToArray();
             // The next row takes the place of a selected one that left. A reading pane also starts with the first row. It opens what is
@@ -386,6 +421,77 @@ internal sealed partial class Workspace
             foreach (var entry in wanted) list.SelectedItems.Add(entry);
         });
         if (focus != null && FocusedRow?.Key != focus.Key) FocusList(Rows.FirstOrDefault(r => r.Key == focus.Key));
+    }
+
+    // A recycled container can switch between the wide and stacked templates.
+    // Cache the controls by template root, never by row or conversation.
+    private readonly ConditionalWeakTable<Grid, RowParts> rowParts = new();
+    private sealed class RowParts
+    {
+        private readonly TextBlock from, subject, mailbox, time, marks, star;
+        private readonly Ellipse unread;
+        private readonly TextBlock? preview;
+        private readonly TextRun? title, detail;
+        private double scale;
+        private bool? compact, bold, files, starred, showMailbox, showPreview;
+
+        public RowParts(Grid cell)
+        {
+            TextBlock Text(string name) => (TextBlock)cell.FindName(name);
+            from = Text("From");
+            subject = Text("Subject");
+            mailbox = Text("Mailbox");
+            time = Text("Time");
+            marks = Text("Marks");
+            star = Text("Star");
+            unread = (Ellipse)cell.FindName("Unread");
+            preview = cell.FindName("Preview") as TextBlock;
+            if (preview == null)
+            {
+                title = (TextRun)subject.Inlines[0];
+                detail = (TextRun)subject.Inlines[1];
+            }
+            else time.MinWidth = 0;
+        }
+
+        public void Bind(Grid cell, Entry entry, string label, bool multiple, bool dense, double textScale)
+        {
+            if (bold != entry.Unread)
+            {
+                unread.Visibility = Shown(entry.Unread);
+                from.FontWeight = subject.FontWeight = entry.Unread ? FontWeights.SemiBold : FontWeights.Normal;
+                bold = entry.Unread;
+            }
+            if (files != entry.Files) { marks.Visibility = Shown(entry.Files); files = entry.Files; }
+            if (starred != entry.Starred) { star.Visibility = Shown(entry.Starred); starred = entry.Starred; }
+            if (showMailbox != multiple) { mailbox.Visibility = Shown(multiple); showMailbox = multiple; }
+            from.Text = entry.From;
+            mailbox.Text = label;
+            time.Text = entry.Time;
+            if (preview != null)
+            {
+                if (compact != dense)
+                {
+                    double space = dense ? 6 : 10;
+                    cell.Padding = new(0, space, 0, space);
+                    compact = dense;
+                }
+                subject.Text = entry.Subject + entry.CountSuffix;
+                preview.Text = entry.Preview;
+                // A compact list still distinguishes two drafts replying to the same message.
+                bool show = (!dense || entry.Source is DraftRow) && entry.Preview.Length > 0;
+                if (showPreview != show) { preview.Visibility = Shown(show); showPreview = show; }
+                return;
+            }
+            if (scale != textScale)
+            {
+                time.MinWidth = 56 * textScale;
+                cell.ColumnDefinitions[1].Width = new(138 * textScale);
+                scale = textScale;
+            }
+            title!.Text = entry.Subject;
+            detail!.Text = entry.CountSuffix + (entry.Preview.Length > 0 ? "  " + entry.Preview : "");
+        }
     }
 
     private void Fill(ListViewItem item, Entry entry)
@@ -401,31 +507,9 @@ internal sealed partial class Workspace
         item.MinHeight = look.Compact ? 32 : 40;
         if (item.ContentTemplateRoot is not Grid cell) return;
 
-        TextBlock Text(string name) => (TextBlock)cell.FindName(name);
-        double scale = display.TextScaleFactor;
-        TextBlock from = Text("From"), subject = Text("Subject"), mailbox = Text("Mailbox"), time = Text("Time");
-        ((Ellipse)cell.FindName("Unread")).Visibility = Shown(entry.Unread);
-        from.FontWeight = subject.FontWeight = entry.Unread ? FontWeights.SemiBold : FontWeights.Normal;
-        from.Text = entry.From;
-        Text("Marks").Visibility = Shown(entry.Files);
-        Text("Star").Visibility = Shown(entry.Starred);
-        mailbox.Text = owner == null ? "" : labels.GetValueOrDefault(owner.Id, owner.Email);
-        mailbox.Visibility = Shown(accounts.Length > 1 && AccountId == null);
-        (time.Text, time.MinWidth) = (entry.Time, 56 * scale);
-        if (cell.FindName("Preview") is TextBlock preview)
-        {
-            double space = look.Compact ? 6 : 10;
-            cell.Padding = new(0, space, 0, space);
-            subject.Text = entry.Subject + entry.CountSuffix;
-            preview.Text = entry.Preview;
-            // Without this line two replies to one message look the same, so a compact list keeps it for drafts.
-            preview.Visibility = Shown((!look.Compact || entry.Source is DraftRow) && entry.Preview.Length > 0);
-            time.MinWidth = 0;
-            return;
-        }
-        cell.ColumnDefinitions[1].Width = new(138 * scale);
-        ((TextRun)subject.Inlines[0]).Text = entry.Subject;
-        ((TextRun)subject.Inlines[1]).Text = entry.CountSuffix + (entry.Preview.Length > 0 ? "  " + entry.Preview : "");
+        var parts = rowParts.GetValue(cell, static root => new RowParts(root));
+        parts.Bind(cell, entry, owner == null ? "" : labels.GetValueOrDefault(owner.Id, owner.Email),
+            accounts.Length > 1 && AccountId == null, look.Compact, display.TextScaleFactor);
     }
 
     private void Redraw()

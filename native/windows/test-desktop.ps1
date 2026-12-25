@@ -112,6 +112,21 @@ function Assert-SampleInbox([int] $Seconds) {
     Wait-Until 'the first-connect page to leave' $StepSeconds { $script:ui.Absent($text, 'Connect a mailbox') }
 }
 
+function Test-SearchAndReturn {
+    Wait-Until 'the Search button' $StepSeconds { $script:ui.Press('Search') }
+    Wait-Until 'keyboard focus in the empty search field' $StepSeconds { $script:ui.SearchQuote($false) }
+    Wait-Until 'local results while typing' $StepSeconds {
+        $script:ui.ShowsParts($row, $quote) -and $script:ui.RowAbsent($weekend)
+    }
+    Save-Screenshot 'search'
+    Wait-Until 'Enter in the search field' $StepSeconds { $script:ui.SearchQuote($true) }
+    Wait-Until 'the work result to receive Esc' $StepSeconds { $script:ui.FocusedQuote($true, $quote) }
+    Assert-SampleInbox $StepSeconds
+    Wait-Until 'the inbox to regain focus' $StepSeconds {
+        $script:ui.Absent($button, 'Close search') -and $script:ui.FocusedQuote($false, $quote)
+    }
+}
+
 function Open-Quote {
     $try = @{ Count = 0; Clock = $null }
     Wait-Until 'the work quote to open' $StepSeconds {
@@ -273,6 +288,8 @@ try {
     Wait-Until 'the control to hide the shortcuts' $StepSeconds { $script:ui.Press('Hide keyboard shortcuts') }
     Wait-Until 'the list to reclaim the shortcut row' $StepSeconds { $script:ui.Absent($button, 'Hide keyboard shortcuts') }
     Write-Output 'Passed: the sample inbox lists work and personal mail.'
+    Test-SearchAndReturn
+    Write-Output 'Passed: typing filters the inbox, Enter focuses the result and Esc returns focus to the inbox.'
 
     Open-Quote
     Save-Screenshot 'quote'

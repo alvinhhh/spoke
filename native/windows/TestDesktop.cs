@@ -166,6 +166,47 @@ public sealed class SpokeTestWindow
         return null;
     }
 
+    // Only type into the sample search box. The last key in "quote" is
+    // also the archive shortcut, so it must never go to a conversation.
+    public bool SearchQuote(bool submit)
+    {
+        return Try(delegate
+        {
+            if (Find(Button, n => n == "Close search", true) == null) return false;
+            var box = Focused();
+            if (box == null || !Visible(box) || !Equals(box.GetCurrentPropertyValue(ControlType), Edit)
+                || !Equals(box.GetCurrentPropertyValue(HasValue), true))
+            {
+                Problem = "The search field does not have keyboard focus.";
+                return false;
+            }
+            var query = box.GetCurrentPropertyValue(Value) as string;
+            if (!String.Equals(query, submit ? "quote" : "", StringComparison.OrdinalIgnoreCase))
+            {
+                Problem = "The search field does not have the expected query.";
+                return false;
+            }
+            return submit ? Key(box, 0x0D) : Key(box, 'Q', 'U', 'O', 'T', 'E');
+        });
+    }
+
+    public bool FocusedQuote(bool closeSearch, params string[] parts)
+    {
+        return Try(delegate
+        {
+            var row = Focused();
+            if (row == null) return false;
+            var name = row.GetCurrentPropertyValue(Name) as string;
+            if (!Equals(row.GetCurrentPropertyValue(ControlType), ListItem) || !Visible(row)
+                || name == null || !ContainsAll(name, parts))
+            {
+                Problem = FocusReport(row, parts[0]);
+                return false;
+            }
+            return !closeSearch || Key(row, 0x1B);
+        });
+    }
+
     // Send E Z or E E Z from the selected inbox row, with no wait for the archive to finish.
     public bool ArchiveAndUndo(bool twice, params string[] parts)
     {

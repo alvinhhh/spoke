@@ -15,7 +15,7 @@ internal static class ContractTests
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
         ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
-        ("list updates in place", InPlace), ("mailbox labels", Labels),
+        ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
         ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
         ("Google sign-in ends its session", GoogleSession), ("provider access pages", ProviderAccessPages),
@@ -114,6 +114,25 @@ internal static class ContractTests
         await enter.WaitAsync(limit);
         That(search.Pages.Active(explicitPage), "Delayed typing cannot replace the submitted page");
         search.Pages.Finish(explicitPage);
+
+        search.RequestFocus(searching: true);
+        var submittedPage = search.Pages.Start();
+        var update = search.Pages.Start();
+        search.Pages.Finish(submittedPage);
+        That(search.Pages.Active(update) && search.TakeFocus(searching: true) && !search.TakeFocus(searching: true),
+            "The replacement page can focus results once for the same search");
+        search.Pages.Finish(update);
+        search.RequestFocus(searching: false);
+        That(!search.TakeFocus(searching: true), "Opening search keeps the next key in the box");
+        search.RequestFocus(searching: true);
+        long previousFocus = search.FocusVersion;
+        search.CancelFocus();
+        That(!search.TakeFocus(searching: true) && previousFocus != search.FocusVersion,
+            "Returning to the field cancels both a pending page focus and a queued container focus");
+        search.RequestFocus(searching: true);
+        search.Select(store, accounts, Work.Id, "new quote");
+        search.Select(store, accounts, Work.Id, "quote");
+        That(!search.TakeFocus(searching: true), "Returning to the same text cannot resurrect the previous focus request");
 
         var first = search.Pages.Start();
         var refreshes = 0;
@@ -351,6 +370,30 @@ internal static class ContractTests
         await mail.Drafts("w", 20, 40, includePreview: true);
         That(asked is ["""{"op":"draftRows","accountId":"w","limit":20,"offset":40}""",
             """{"op":"draftRows","accountId":"w","limit":20,"offset":40,"includePreview":true}"""], "Text is read only on request");
+    }
+
+    private static Task GroupedPages()
+    {
+        var groups = new ResultGroups<(string Heading, int Version)>();
+        var events = new List<(NotifyCollectionChangedAction Action, int Count)>();
+        groups.CollectionChanged += (_, e) => events.Add((e.Action, groups.Count));
+        void Update(params (string Heading, int Version)[] page) => groups.Update(page, g => g.Heading);
+        Update();
+        Update(("Today", 1), ("Yesterday", 1), ("October", 1));
+        That(events is [(NotifyCollectionChangedAction.Reset, 3)] && groups.Select(g => g.Heading).SequenceEqual(["Today", "Yesterday", "October"]),
+            "The initial page publishes every group together, in order");
+        events.Clear();
+        Update(("Today", 2), ("Yesterday", 2), ("October", 2));
+        That(events.Count == 0 && groups.All(g => g.Version == 1), "A refresh keeps existing groups for row updates");
+        Update(("Today", 2), ("October", 2), ("September", 2));
+        That(events is [(NotifyCollectionChangedAction.Remove, 2), (NotifyCollectionChangedAction.Add, 3)] &&
+            groups[1] == ("October", 1), "Only the removed and appended groups change");
+        events.Clear();
+        groups.Clear();
+        That(groups.Count == 0 && events is [(NotifyCollectionChangedAction.Reset, 0)], "Editing immediately empties the bound view");
+        Update(("Today", 3));
+        That(groups is [("Today", 3)] && events.Count == 2, "A new query can reuse a heading without its old rows");
+        return Task.CompletedTask;
     }
 
     // The list keeps focus and scroll position only on rows that are not replaced.

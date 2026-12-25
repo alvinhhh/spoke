@@ -40,9 +40,10 @@ internal sealed partial class Workspace
         dismiss = Command("Dismiss reminder", "\uE711", "", DismissReminder);
         star = Command("Star", "\uE734", "S", ToggleStar);
         unread = Command("Mark as read", "\uE8C3", "U", ToggleRead);
-        var snooze = Choices("Snooze", "\uE708", SnoozeChoices());
-        var category = Choices("Category", "\uE8FD", CategoryChoices());
-        var label = Choices("Label", "\uE8EC", LabelChoices());
+        var snooze = Choices("Snooze", "\uE708", SnoozeChoices);
+        snooze.KeyboardAcceleratorTextOverride = "H";
+        var category = Choices("Category", "\uE8FD", CategoryChoices);
+        var label = Choices("Label", "\uE8EC", LabelChoices);
         var cleanup = Command("Sender cleanup…", "\uE8C6", "", CleanupSender);
         var inbox = Command("Move to inbox", "\uE715", "", ToInbox);
         var summarize = Command("Summarize", "\uE8D2", "", Summarize);
@@ -69,10 +70,15 @@ internal sealed partial class Workspace
         UpdateCommands();
     }
 
-    private static AppBarButton Choices(string label, string glyph, MenuFlyoutItem[] items)
+    private AppBarButton Choices(string label, string glyph, Func<MenuChoice, MenuFlyoutItem[]> choices)
     {
         var flyout = new MenuFlyout();
-        foreach (var item in items) flyout.Items.Add(item);
+        flyout.Opening += (_, _) =>
+        {
+            flyout.Items.Clear();
+            foreach (var item in choices(ForRows(Targets))) flyout.Items.Add(item);
+        };
+        flyout.Closed += (_, _) => flyout.Items.Clear();
         return new() { Label = label, Icon = Theme.Icon(glyph), Flyout = flyout };
     }
 

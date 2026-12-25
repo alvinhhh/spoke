@@ -496,8 +496,9 @@ internal static class LibraryTests
         catch (OperationCanceledException) { }
         await Fails("unauthorized", () => { vault.Load("../a"); return Task.CompletedTask; });
         That(vault.LoadAppearance() == new Appearance(), "One list is the default");
-        vault.SaveAppearance(new(ReadingPane: true, ListShare: 0.4, Compact: true));
-        That(vault.LoadAppearance() == new Appearance(true, 0.4, true), "The chosen look is kept");
+        That(vault.LoadAppearance().ShowShortcuts, "The inbox shows keyboard shortcuts by default");
+        vault.SaveAppearance(new(ReadingPane: true, ListShare: 0.4, Compact: true, ShowShortcuts: false));
+        That(vault.LoadAppearance() == new Appearance(true, 0.4, true, false), "Density, layout and shortcut preference survive reopening");
         That(!Directory.EnumerateFiles(root).Any(f => Path.GetFileName(f).Count(c => c == '.') > 1), "No temporary files are left");
         File.WriteAllBytes(Path.Combine(root, "appearance.dpapi"), new byte[64]);
         That(vault.LoadAppearance() == new Appearance(), "A damaged look file does not keep mail from opening");

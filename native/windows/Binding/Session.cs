@@ -204,7 +204,7 @@ public sealed class Vault(string root, Func<byte[], byte[], byte[]> protect, Fun
 }
 
 // One list is the default. The reading pane beside it is a choice.
-public sealed record Appearance(bool ReadingPane = false, double ListShare = 0.36, bool Compact = false);
+public sealed record Appearance(bool ReadingPane = false, double ListShare = 0.36, bool Compact = false, bool ShowShortcuts = true);
 
 public sealed record Session(Mail Mail, Account[] Accounts, bool Sample)
 {

@@ -27,7 +27,8 @@ internal sealed partial class Workspace
         page.Children.Add(Connections());
         page.Children.Add(Column(8, Theme.Text("View", Theme.Strong),
             Toggle("Reading pane beside the list", look.ReadingPane, on => Restyle(look with { ReadingPane = on }), "Shown when the window is wide enough."),
-            Toggle("Compact list", look.Compact, on => Restyle(look with { Compact = on }))));
+            Toggle("Compact list", look.Compact, on => Restyle(look with { Compact = on })),
+            Toggle("Keyboard shortcuts below the list", look.ShowShortcuts, on => Restyle(look with { ShowShortcuts = on }))));
         if (saved.Count > 0)
         {
             var section = Column(8, Theme.Text("Saved searches", Theme.Strong));

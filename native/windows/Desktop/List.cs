@@ -75,6 +75,7 @@ internal sealed partial class Workspace
         listPane.RowDefinitions.Add(new() { Height = GridLength.Auto });
         listPane.RowDefinitions.Add(new() { Height = GridLength.Auto });
         listPane.RowDefinitions.Add(new());
+        listPane.RowDefinitions.Add(new() { Height = GridLength.Auto });
         listPane.SizeChanged += (_, _) => ArrangeList();
         AutomationProperties.SetName(listPane, "Conversations");
         foreach (var note in new[] { coverage, providerNote, syncNote })
@@ -137,6 +138,7 @@ internal sealed partial class Workspace
         Place(listPane, toolbar, 0);
         Place(listPane, notes, 1);
         Place(listPane, list, 2);
+        Place(listPane, BuildShortcutGuide(), 3);
     }
 
     private void UseLines(bool on)
@@ -499,16 +501,17 @@ internal sealed partial class Workspace
             foreach (var item in items) flyout.Items.Add(item);
         }
         var rows = Targets;
-        if (rows.Length == 1) Add(Choice("Open", () => OpenEntry(row), "Enter"));
-        if (rows.All(r => r.Source is DraftRow)) Add(Choice(rows.Length == 1 ? "Discard draft" : "Discard drafts", Trash, "Delete"));
-        if (rows is [{ Source: Reminder }]) Add(Choice("Dismiss reminder", DismissReminder));
+        var item = ForRows(rows);
+        if (rows.Length == 1) Add(item("Open", () => OpenEntry(row), "Enter"));
+        if (rows.All(r => r.Source is DraftRow)) Add(item(rows.Length == 1 ? "Discard draft" : "Discard drafts", Trash, "Delete"));
+        if (rows is [{ Source: Reminder }]) Add(item("Dismiss reminder", DismissReminder));
         if (rows.All(r => r.Thread == null)) return flyout;
-        if (rows.Length == 1) Add(Choice("Reply", () => Compose(ComposeMode.Reply), "R"), Choice("Reply all", () => Compose(ComposeMode.ReplyAll), "A"),
-            Choice("Forward", () => Compose(ComposeMode.Forward), "F"));
-        Add(Choice("Archive", Archive, "E"), Choice(StarLabel(rows), ToggleStar, "S"), Choice(ReadLabel(rows), ToggleRead, "U"),
-            Submenu("Snooze", SnoozeChoices()), Submenu("Category", CategoryChoices()), Submenu("Label", LabelChoices()));
-        if (rows.Length == 1) Add(Choice("Sender cleanup…", CleanupSender));
-        Add(Choice("Move to inbox", ToInbox), Choice("Move to trash", Trash, "Delete"));
+        if (rows.Length == 1) Add(item("Reply", () => Compose(ComposeMode.Reply), "R"), item("Reply all", () => Compose(ComposeMode.ReplyAll), "A"),
+            item("Forward", () => Compose(ComposeMode.Forward), "F"));
+        Add(item("Archive", Archive, "E"), item(StarLabel(rows), ToggleStar, "S"), item(ReadLabel(rows), ToggleRead, "U"),
+            Submenu("Snooze", SnoozeChoices(item)), Submenu("Category", CategoryChoices(item)), Submenu("Label", LabelChoices(item)));
+        if (rows.Length == 1) Add(item("Sender cleanup…", CleanupSender));
+        Add(item("Move to inbox", ToInbox), item("Move to trash", Trash, "Delete"));
         return flyout;
     }
 }

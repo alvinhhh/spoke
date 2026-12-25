@@ -41,7 +41,7 @@ internal sealed partial class Workspace
             if (account == null || chooseSender || (mode == ComposeMode.New && account.LooksUpSenders))
             {
                 // A reply or forward stays in the mailbox that has the message, whatever address it is sent from.
-                var choices = await SenderChoice.For(store, key != null && account != null ? [account] : Scope);
+                var choices = await SenderChoice.For(store, key != null && account != null ? new[] { account } : Scope);
                 if (!SameScope() || choices.Length == 0) return;
                 var choice = choices.Length == 1 && !chooseSender ? choices[0]
                     : await Pick("Send from", choices, c => c.Label(choices), "Continue");
@@ -171,14 +171,39 @@ internal sealed partial class Workspace
         var senderNote = DialogNote();
         Place(form, Column(0, senderNote, trouble), 0, 0, 3);
         Caption("From", 1);
-        var from = Theme.Text(session.FromLine(account));
+        var address = Theme.Text(session.FromLine(account));
+        address.TextWrapping = TextWrapping.Wrap;
+        var from = Line(address);
+        if (SenderName(session, account) is { Length: > 0 } known)
+        {
+            var name = Theme.Text(known);
+            (name.FontWeight, name.TextWrapping) = (FontWeights.SemiBold, TextWrapping.Wrap);
+            from.Children.Insert(0, name);
+        }
+        if (accounts.Length > 1 && labels.TryGetValue(account.Id, out var label) &&
+            !string.IsNullOrWhiteSpace(label) && !label.Equals(account.Email, StringComparison.OrdinalIgnoreCase))
+        {
+            var mailbox = Theme.Text(label, Theme.Secondary);
+            mailbox.VerticalAlignment = VerticalAlignment.Center;
+            AutomationProperties.SetName(mailbox, "Mailbox " + label);
+            from.Children.Add(mailbox);
+        }
         from.Margin = new(0, 8, 0, 8);
-        from.TextWrapping = TextWrapping.Wrap;
+        from.VerticalAlignment = VerticalAlignment.Center;
+        // What the reply is about: the message it answers, and everything around it. A row of its own keeps the To field wide.
         var original = Action("Show original", ShowOriginal, quiet: true);
-        original.Visibility = Shown(draft.ThreadId != null);
         Name(original, "Show original", "Ctrl+Shift+O");
-        Place(form, from, 1, 1, draft.ThreadId == null ? 2 : 1);
-        Place(form, original, 1, 2);
+        var conversation = Action("Show conversation", ShowConversation, quiet: true);
+        Name(conversation, "Show conversation", "");
+        var sources = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Visibility = Shown(draft.ThreadId != null) };
+        sources.Children.Add(original);
+        sources.Children.Add(conversation);
+        var sending = new Grid { ColumnSpacing = 12 };
+        sending.ColumnDefinitions.Add(new());
+        sending.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        Place(sending, from, 0);
+        Place(sending, sources, 0, 1);
+        Place(form, sending, 1, 1, 2);
         Caption("To", 2);
         var to = Field("To", 2, d => d.To, (d, v) => d with { To = v });
         var copies = new Button { Content = "Cc, Bcc", Style = Theme.Get<Style>(Theme.Subtle) };
@@ -198,7 +223,7 @@ internal sealed partial class Workspace
         body.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
         foreach (var box in new[] { to, cc, bcc }) box.IsSpellCheckEnabled = false;
         copies.Click += (_, _) => { Copies(true); cc.Focus(FocusState.Programmatic); };
-        foreach (var button in new[] { original, copies })
+        foreach (var button in new[] { original, conversation, copies })
         {
             button.HorizontalAlignment = HorizontalAlignment.Right;
             button.Padding = new(8, 4, 8, 4);
@@ -211,13 +236,19 @@ internal sealed partial class Workspace
             Grid.SetColumnSpan(to, show ? 2 : 1);
         }
         Copies(draft.Cc.Length + draft.Bcc.Length > 0);
+        var sendKeys = new TextBlock { Text = "Ctrl+Enter", FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
         // Keep room for the addresses when composing in a narrow pane.
         form.SizeChanged += (_, e) =>
         {
-            bool small = e.NewSize.Width < 500 * display.TextScaleFactor;
-            if (small == (original.Content is FontIcon)) return;
-            original.Content = small ? Theme.Icon("\uE8A1") : "Show original";
-            copies.Content = small ? Theme.Icon("\uE8FA") : "Cc, Bcc";
+            double width = e.NewSize.Width / display.TextScaleFactor;
+            bool narrow = width < 620, small = width < 500;
+            sendKeys.Visibility = Shown(!narrow);
+            if (narrow != (original.Content is FontIcon))
+            {
+                original.Content = narrow ? Theme.Icon("\uE8A1") : "Show original";
+                conversation.Content = narrow ? Theme.Icon("\uE8F2") : "Show conversation";
+            }
+            if (small != (copies.Content is FontIcon)) copies.Content = small ? Theme.Icon("\uE8FA") : "Cc, Bcc";
         };
 
         var files = Column(4);
@@ -296,8 +327,7 @@ internal sealed partial class Workspace
             bool detached = draft.ThreadId != null && session.Current.ThreadId == null;
             if (detached)
             {
-                original.Visibility = Visibility.Collapsed;
-                Grid.SetColumnSpan(from, 2);
+                sources.Visibility = Visibility.Collapsed;
                 bar.SecondaryCommands.Remove(handoff);
                 ArrangeComposer();
             }
@@ -305,9 +335,19 @@ internal sealed partial class Workspace
                 : "Draft changed elsewhere. You’re editing a separate copy.", InfoBarSeverity.Warning);
         };
         var sendLabel = account.Sample ? "Simulate send" : "Send";
-        var send = Command(sendLabel, "\uE724", "Ctrl+Enter", Send);
-        ToolTipService.SetToolTip(send, Hint(sendLabel, "Ctrl+Enter"));
-        bar.PrimaryCommands.Add(send);
+        // The one accented button here. A command bar has none of its own, so it carries a standard one.
+        var send = Action(sendLabel, Send);
+        send.Style = Theme.Get<Style>("AccentButtonStyle");
+        send.Padding = new(12, 2, 12, 2);
+        Name(send, sendLabel, "Ctrl+Enter");
+        var face = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        foreach (var part in new FrameworkElement[]
+            { Theme.Icon("\uE724"), new TextBlock { Text = sendLabel, VerticalAlignment = VerticalAlignment.Center }, sendKeys }) face.Children.Add(part);
+        send.Content = face;
+        bar.PrimaryCommands.Add(new AppBarElementContainer
+        {
+            Content = send, IsTabStop = false, Margin = new(4, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center
+        });
         ShowDetails();
 
         // The message box takes the free height and scrolls itself. The pane scrolls only when the window is too small for the form.
@@ -336,6 +376,12 @@ internal sealed partial class Workspace
         if (draft.ThreadId is string thread) await ShowBehind(editing, new(draft.AccountId, thread));
         await ShowTrouble(editing);
     }
+
+    // The name that goes out with the message. Only the mailbox's own address has one. Any other address is sent without a name,
+    // so none may show here either.
+    private static string SenderName(DraftSession session, Account account) =>
+        session.Sender.Equals(account.Email, StringComparison.OrdinalIgnoreCase) && account.Name.Trim() is var name &&
+        !name.Equals(account.Email, StringComparison.OrdinalIgnoreCase) ? name : "";
 
     // The conversation being answered stays readable below the reply.
     private async Task ShowBehind(Editing open, ThreadKey key)

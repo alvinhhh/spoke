@@ -82,7 +82,7 @@ internal sealed partial class Workspace
         if (!searching || closing || mail == null || settingQuery) return;
         if (results.Matches(mail, accounts, AccountId, Query)) return;
         PrepareResults();
-        _ = Run(() => results.AfterEdit(TimeSpan.FromMilliseconds(composing ? 140 : 40), () =>
+        _ = Run(() => results.AfterEdit(TimeSpan.FromMilliseconds(composing ? 140 : 35), () =>
             searching && !closing && results.Matches(mail, accounts, AccountId, Query)
                 ? Load() : Task.CompletedTask));
     }
@@ -143,7 +143,11 @@ internal sealed partial class Workspace
     private void SuggestSearches()
     {
         var query = Query;
-        search.ItemsSource = query == "" ? null : saved.Keys.Where(n => n.Contains(query, StringComparison.CurrentCultureIgnoreCase)).ToArray();
+        // Attaching a new empty array still makes the suggestion popup lay
+        // itself out while the local results are appearing.
+        string[] matches = query == "" ? [] : saved.Keys.Where(n => n.Contains(query, StringComparison.CurrentCultureIgnoreCase)).ToArray();
+        if (matches.Length != 0) search.ItemsSource = matches;
+        else if (search.ItemsSource != null) search.ItemsSource = null;
     }
 
     private async Task LoadSearches()

@@ -203,6 +203,7 @@ internal sealed partial class Workspace
                 before = Host();
                 (work, busy) = (BenchmarkScreen.Processors(), self.TotalProcessorTime);
                 if (run.Scenario != "start") await Exercise();
+                if (run.Smoke && run.Scenario == "idle") CheckMenuSelection();
                 Remember("end");
                 after = Host();
             }
@@ -233,6 +234,20 @@ internal sealed partial class Workspace
                 Environment.ExitCode = failure == null ? 0 : 1;
             }
             finally { await app.Shut(); }
+        }
+
+        // A sync can replace the selection while the person is choosing
+        // a snooze time. Exercise the same guard the menus and chooser use.
+        private void CheckMenuSelection()
+        {
+            var rows = app.Rows.Take(2).ToArray();
+            if (rows.Length != 2) throw new BenchmarkStop("The sample inbox needs two rows.");
+            app.Choose(rows[0]);
+            var check = app.CheckSelection(app.Targets);
+            if (!check()) throw new BenchmarkStop("A menu rejected its own selection.");
+            app.Choose(rows[1]);
+            if (check()) throw new BenchmarkStop("A menu followed a different selection.");
+            app.notice.IsOpen = false;
         }
 
         private static bool ManagedDebug =>

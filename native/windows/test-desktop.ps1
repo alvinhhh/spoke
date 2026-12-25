@@ -70,7 +70,7 @@ function Wait-Until([string] $What, [int] $Seconds, [scriptblock] $Test) {
 
 function Save-Screenshot([string] $Name) {
     if (-not $ScreenshotFolder -or -not $script:ui) { return }
-    $previous = if ($Name -eq 'conversation') { Join-Path $ScreenshotFolder 'reply.png' } else { '' }
+    $previous = if ($Name -in 'original','conversation') { Join-Path $ScreenshotFolder 'reply.png' } else { '' }
     $tries = if ($previous) { 12 } else { 3 }
     for ($attempt = 1; $attempt -le $tries; $attempt++) {
         try {
@@ -158,8 +158,12 @@ function Open-Reply([switch] $Keyboard) {
     Wait-Until 'a reply from the work address to Maya' $StepSeconds { $script:ui.Writes($from, 'maya@paper.example', "Re: $subject") }
 
     Wait-Until 'the reply header actions' $StepSeconds {
-        $script:ui.Shows($button, 'Show original') -and $script:ui.Shows($button, 'Add Cc and Bcc')
+        $script:ui.Shows($button, 'Show original') -and $script:ui.Shows($button, 'Show conversation') -and
+            $script:ui.Shows($button, 'Add Cc and Bcc')
     }
+    # The signature has this name too, but only inside the message field.
+    Wait-Until 'the name beside the sending address' $StepSeconds { $script:ui.Shows($text, 'Alex Chen') }
+    Wait-Until 'the work mailbox beside the sending address' $StepSeconds { $script:ui.Shows($text, 'Mailbox Work') }
     Wait-Until 'the sample send action' $StepSeconds { $script:ui.Shows($button, 'Simulate send') }
 
     # The editor loads more after it opens, which can move its fields. The picture waits until they stay in place.
@@ -185,17 +189,33 @@ function Test-ReplySources {
     $conversation = 'Conversation, newest message first'
     $corrected = [string[]] ('Hi Alex,', 'The new quote is USD 650 for all 400 copies, including delivery.')
     $estimate = [string[]] ('Hi Alex,', 'The first estimate for 400 copies of Field Notes is USD 800.')
-    Wait-Until 'Ctrl+Shift+O in the reply' $StepSeconds { $script:ui.ShowOriginal() }
-    Wait-Until 'the corrected quote as the original' $StepSeconds { $script:ui.AreaHolds($original, $corrected) }
-    Wait-Until 'the button that reviews the conversation' $StepSeconds { $script:ui.Press('Review conversation') }
-    Wait-Until 'the conversation dialog' $StepSeconds { $script:ui.Shows($text, 'Cached conversation') }
+
+    # One step from the reply to both quotes.
+    Wait-Until 'the button that shows the conversation' $StepSeconds { $script:ui.Press('Show conversation') }
     Wait-Until 'the corrected quote in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $corrected) }
     Wait-Until 'the earlier message to unfold' $StepSeconds { $script:ui.UnfoldAll($conversation, 'Maya Patel <maya@paper.example>') }
     Wait-Until 'the first estimate in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $estimate) }
     Save-Screenshot 'conversation'
-    Wait-Until 'Esc in the conversation' $StepSeconds { $script:ui.Escape($conversation) }
-    Wait-Until 'the dialogs to close' $StepSeconds {
-        $script:ui.Absent($text, 'Cached conversation') -and $script:ui.Absent($text, $original)
+    Assert-BackInReply $conversation
+
+    # The original is the corrected quote alone.
+    Wait-Until 'Ctrl+Shift+O in the reply' $StepSeconds { $script:ui.ShowOriginal() }
+    Wait-Until 'the corrected quote as the original' $StepSeconds { $script:ui.AreaHolds($original, $corrected) }
+    if ($script:ui.AreaHolds($original, $estimate)) { throw 'The original also shows the first estimate.' }
+    Save-Screenshot 'original'
+
+    # Each view leads to the other in the same dialog, and one Esc still returns to the reply.
+    Wait-Until 'the button that reviews the conversation' $StepSeconds { $script:ui.Press('Review conversation') }
+    Wait-Until 'the conversation in place of the original' $StepSeconds { $script:ui.AreaHolds($conversation, $corrected) }
+    Wait-Until 'the button that returns to the original' $StepSeconds { $script:ui.Press('View original') }
+    Wait-Until 'the original in place of the conversation' $StepSeconds { $script:ui.AreaHolds($original, $corrected) }
+    Assert-BackInReply $original
+}
+
+function Assert-BackInReply([string] $Area) {
+    Wait-Until "Esc in $Area" $StepSeconds { $script:ui.Escape($Area) }
+    Wait-Until 'the dialog to close' $StepSeconds {
+        $script:ui.Absent($text, 'Conversation') -and $script:ui.Absent($text, 'Original message')
     }
     Wait-Until 'the focused reply from the work address' $StepSeconds {
         $script:ui.Writes('alex@northwind.example', 'maya@paper.example', "Re: $subject")
@@ -248,7 +268,10 @@ try {
 
     Wait-Until 'the sample inbox button' $StepSeconds { $script:ui.Press('Try sample inbox') }
     Assert-SampleInbox $StepSeconds
+    Wait-Until 'inbox keyboard shortcuts' $StepSeconds { $script:ui.Shows($button, 'Hide keyboard shortcuts') }
     Save-Screenshot 'inbox'
+    Wait-Until 'the control to hide the shortcuts' $StepSeconds { $script:ui.Press('Hide keyboard shortcuts') }
+    Wait-Until 'the list to reclaim the shortcut row' $StepSeconds { $script:ui.Absent($button, 'Hide keyboard shortcuts') }
     Write-Output 'Passed: the sample inbox lists work and personal mail.'
 
     Open-Quote
@@ -258,7 +281,7 @@ try {
     Open-Reply
     Write-Output 'Passed: Reply opens a message from the work address to Maya.'
     Test-ReplySources
-    Write-Output 'Passed: Ctrl+Shift+O opens the original, both quotes can be reviewed and Esc returns to the work reply.'
+    Write-Output 'Passed: the conversation opens straight from the reply with both quotes, Ctrl+Shift+O opens the original and Esc returns to the work reply.'
     Close-Reply
     Write-Output 'Passed: the untouched reply closes and the quote is back.'
     Test-ArchiveAndUndo
@@ -269,6 +292,7 @@ try {
 
     Start-Spoke $work
     Assert-SampleInbox $StartSeconds
+    Wait-Until 'the shortcut preference to survive restart' $StepSeconds { $script:ui.Absent($button, 'Hide keyboard shortcuts') }
     Open-Quote
     Save-Screenshot 'reopened'
     Write-Output 'Passed: after a restart, Spoke returns to the sample inbox and opens the quote again.'

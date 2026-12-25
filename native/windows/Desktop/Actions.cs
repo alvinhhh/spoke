@@ -40,35 +40,64 @@ internal sealed partial class Workspace
         return Change(rows, read ? "marked as read" : "marked as unread", (store, keys) => store.Mutate(keys, Mutation.Read(read)));
     }
 
+    // While a menu or time picker is open, sync can remove the highlighted
+    // conversation and move selection to its neighbor. Never apply an action
+    // chosen for the original row to that replacement.
+    private Func<bool> CheckSelection(Entry[] rows)
+    {
+        var origin = (mail, AccountId, place, Query);
+        var editor = composer;
+        static (string, string, ThreadKey?, long?) Id(Entry item) =>
+            (item.Key.Account, item.Key.Id, item.Thread, (item.Source as DraftRow)?.Revision);
+        var expected = rows.Select(Id).ToHashSet();
+        return () =>
+        {
+            if (closing) return false;
+            if (origin == (mail, AccountId, place, Query) && editor == composer && expected.SetEquals(Targets.Select(Id))) return true;
+            Notify("The selection changed. Choose the message again.");
+            return false;
+        };
+    }
+
+    private delegate MenuFlyoutItem MenuChoice(string name, Func<Task> run, string keys = "");
+
+    private MenuChoice ForRows(Entry[] rows)
+    {
+        var check = CheckSelection(rows);
+        return (name, run, keys) => Choice(name, () => check() ? run() : Task.CompletedTask, keys);
+    }
+
     // Menus cannot share their items, so each one gets its own.
-    private MenuFlyoutItem[] SnoozeChoices() =>
+    private MenuFlyoutItem[] SnoozeChoices(MenuChoice item) =>
     [
-        Choice("For an hour", () => Snooze(DateTime.Now.AddHours(1))),
-        Choice("Until tomorrow morning", () => Snooze(DateTime.Today.AddDays(1).AddHours(9))),
+        item("For an hour", () => Snooze(DateTime.Now.AddHours(1))),
+        item("Until tomorrow morning", () => Snooze(DateTime.Today.AddDays(1).AddHours(9))),
         // The Monday after today, which is a week away on a Monday.
-        Choice("Until next Monday", () => Snooze(DateTime.Today.AddDays(7 - ((int)DateTime.Today.DayOfWeek + 6) % 7).AddHours(9))),
-        Choice("Choose a time…", SnoozeUntil)
+        item("Until next Monday", () => Snooze(DateTime.Today.AddDays(7 - ((int)DateTime.Today.DayOfWeek + 6) % 7).AddHours(9))),
+        item("Choose a time…", SnoozeUntil)
     ];
 
-    private MenuFlyoutItem[] CategoryChoices() => [.. new (string Name, string? Category)[]
+    private MenuFlyoutItem[] CategoryChoices(MenuChoice item) => [.. new (string Name, string? Category)[]
     {
         ("Important", "important"), ("Needs reply", "needsReply"), ("Waiting", "waiting"), ("Newsletters", "newsletters"), ("Other", "other"),
         ("Choose automatically", null)
-    }.Select(c => Choice(c.Name, () => Classify(c.Category)))];
+    }.Select(c => item(c.Name, () => Classify(c.Category)))];
 
-    private MenuFlyoutItem[] LabelChoices() => [Choice("Add a label…", () => Label(true)), Choice("Remove a label…", () => Label(false)),
-        Choice("Local labels and exceptions…", LocalLabels)];
+    private MenuFlyoutItem[] LabelChoices(MenuChoice item) => [item("Add a label…", () => Label(true)), item("Remove a label…", () => Label(false)),
+        item("Local labels and exceptions…", LocalLabels)];
 
     private async Task SnoozeUntil()
     {
-        if (await ChooseTime("Snooze until") is long at) await Snooze(DateTimeOffset.FromUnixTimeSeconds(at).LocalDateTime);
+        var rows = Targets;
+        if (!rows.Any(row => row.Thread != null)) { Notify("Select a message first."); return; }
+        var check = CheckSelection(rows);
+        if (await ChooseTime("Snooze until") is long at && check()) await Snooze(rows, at);
     }
 
-    private Task Snooze(DateTime until)
-    {
-        long at = new DateTimeOffset(until).ToUnixTimeSeconds();
-        return Change(Targets, "snoozed until " + When(at), (store, keys) => store.Snooze(keys, at), leaves: true);
-    }
+    private Task Snooze(DateTime until) => Snooze(Targets, new DateTimeOffset(until).ToUnixTimeSeconds());
+
+    private Task Snooze(Entry[] rows, long at) =>
+        Change(rows, "snoozed until " + When(at), (store, keys) => store.Snooze(keys, at), leaves: true);
 
     // Rows that leave the list go at once, so the next key already finds the next row. If the change fails, the reload brings them back.
     private async Task Change(Entry[] rows, string done, Func<Mail, ThreadKey[], Task<Receipt>> write, bool leaves = false, bool archive = false)
@@ -288,8 +317,9 @@ internal sealed partial class Workspace
     private async Task Label(bool apply)
     {
         var rows = Targets;
+        var check = CheckSelection(rows);
         var box = Input("Label");
-        if (await Ask(apply ? "Add a label" : "Remove a label", box, apply ? "Add" : "Remove") && box.Text.Trim() is { Length: > 0 } name)
+        if (await Ask(apply ? "Add a label" : "Remove a label", box, apply ? "Add" : "Remove") && box.Text.Trim() is { Length: > 0 } name && check())
             await Change(rows, apply ? $"labeled {name}" : $"no longer labeled {name}", (store, keys) => store.Mutate(keys, Mutation.SetLabel(name, apply)));
     }
 

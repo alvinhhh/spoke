@@ -150,7 +150,7 @@ internal static class Theme
                        AutomationProperties.HeadingLevel="Level2" />
           </DataTemplate>
           <ItemsPanelTemplate x:Key="RowsPanel">
-            <ItemsStackPanel AreStickyGroupHeadersEnabled="False" />
+            <ItemsStackPanel AreStickyGroupHeadersEnabled="False" CacheLength="2" />
           </ItemsPanelTemplate>
           <DataTemplate x:Key="LineTemplate">
             <Grid ColumnSpacing="10">

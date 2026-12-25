@@ -98,6 +98,7 @@ internal sealed partial class Workspace
             VirtualKey.J => () => Navigate(1),
             VirtualKey.K => () => Navigate(-1),
             VirtualKey.E => Archive,
+            VirtualKey.H => SnoozeUntil,
             VirtualKey.S => ToggleStar,
             VirtualKey.U => ToggleRead,
             VirtualKey.Z => Undo,
@@ -154,6 +155,8 @@ internal sealed partial class Workspace
     private async Task Palette()
     {
         var rows = Targets;
+        var check = CheckSelection(rows);
+        var undoStep = last;
         var commands = new List<(string Name, string Keys, Func<Task> Run)>
         {
             ("New message", "C", () => Compose(ComposeMode.New)), ("New message from another address", "", () => Compose(ComposeMode.New, true)),
@@ -163,7 +166,7 @@ internal sealed partial class Workspace
             ("Reply all from another address…", "", () => Compose(ComposeMode.ReplyAll, true)),
             ("Forward from another address…", "", () => Compose(ComposeMode.Forward, true)),
             ("Archive", "E", Archive), ("Move to trash", "Delete", Trash), (StarLabel(rows), "S", ToggleStar), (ReadLabel(rows), "U", ToggleRead),
-            ("Undo", "Z", Undo), ("Snooze…", "", SnoozeUntil), ("Add a label…", "", () => Label(true)), ("Remove a label…", "", () => Label(false)),
+            ("Undo", "Z", () => Undo(undoStep)), ("Snooze…", "H", SnoozeUntil), ("Add a label…", "", () => Label(true)), ("Remove a label…", "", () => Label(false)),
             ("Auto-label rules…", "", () => OpenTool(ShowRules)), ("Local labels and exceptions…", "", LocalLabels),
             ("Sender cleanup…", "", CleanupSender), ("Inbox achievements…", "", () => OpenTool(ShowAchievements)),
             ("Image loads and read receipts…", "", () => OpenTool(ShowTracking)), ("Tracked images…", "", () => OpenTool(ShowImages)),
@@ -178,7 +181,11 @@ internal sealed partial class Workspace
         {
             commands.Insert(0, ("Send this draft", "Ctrl+Enter", Send));
             commands.Insert(1, ("Insert a snippet…", "Ctrl+Shift+K", InsertSnippet));
-            if (composer.Session.Current.ThreadId != null) commands.Insert(1, ("Show original", "Ctrl+Shift+O", ShowOriginal));
+            if (composer.Session.Current.ThreadId != null)
+            {
+                commands.Insert(1, ("Show original", "Ctrl+Shift+O", ShowOriginal));
+                commands.Insert(2, ("Show conversation", "", ShowConversation));
+            }
             if (WindowsWriter.Packaged) commands.Insert(2, ("Write on this PC…", "Ctrl+Shift+L", WriteOnDevice));
             if (composer.Account.Sample) commands.Insert(2, ("Ask a model…", "Ctrl+Shift+M", AskModel));
             commands.Insert(2, ("Read receipt and tracked image", "", Do(composer.ShowChoices)));
@@ -197,7 +204,7 @@ internal sealed partial class Workspace
         filter.TextChanged += (_, _) => Filter();
         Filter();
         Steer(filter, choices);
-        if (await Ask("Commands", Column(8, filter, choices), "Run", "Close") && choices.SelectedIndex >= 0 && choices.SelectedIndex < matches.Count)
+        if (await Ask("Commands", Column(8, filter, choices), "Run", "Close") && choices.SelectedIndex >= 0 && choices.SelectedIndex < matches.Count && check())
             await matches[choices.SelectedIndex].Run();
     }
 

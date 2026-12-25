@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Shapes;
 using Windows.System;
 
 namespace Spoke.Desktop;
@@ -178,6 +179,46 @@ internal sealed partial class Workspace
         Place(toolbar, tools, 0, 2);
     }
 
+    private readonly Grid guide = new() { Visibility = Visibility.Collapsed };
+    private readonly StackPanel moreKeys = new() { Orientation = Orientation.Horizontal, Spacing = 20 };
+
+    private Grid BuildShortcutGuide()
+    {
+        static StackPanel KeyHint(string key, string action)
+        {
+            var pair = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+            var letter = Theme.Text(key, Theme.Secondary);
+            letter.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+            pair.Children.Add(letter);
+            pair.Children.Add(Theme.Text(action, Theme.Secondary));
+            return pair;
+        }
+        var keys = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 20, Margin = new(40, 4, 40, 4),
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+        };
+        keys.Children.Add(KeyHint("J", "Next"));
+        keys.Children.Add(KeyHint("K", "Previous"));
+        keys.Children.Add(KeyHint("Enter", "Open"));
+        keys.Children.Add(KeyHint("R", "Reply"));
+        keys.Children.Add(KeyHint("E", "Archive"));
+        moreKeys.Children.Add(KeyHint("H", "Snooze"));
+        moreKeys.Children.Add(KeyHint("Z", "Undo"));
+        keys.Children.Add(moreKeys);
+        var hide = IconButton("\uE711", "Hide keyboard shortcuts");
+        hide.HorizontalAlignment = HorizontalAlignment.Right;
+        hide.Click += async (_, _) =>
+        {
+            FocusList();
+            await Run(() => Restyle(look with { ShowShortcuts = false }));
+        };
+        guide.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle"), VerticalAlignment = VerticalAlignment.Top });
+        guide.Children.Add(keys);
+        guide.Children.Add(hide);
+        return guide;
+    }
+
     private void FillFolders()
     {
         MenuFlyoutItem Folder(Location next) => Radio(next.Kind == Kind.Outbox && unsent > 0 ? $"{next.Name} ({unsent})" : next.Name,
@@ -282,6 +323,9 @@ internal sealed partial class Workspace
         // Align the folder with the first sender. Keep the menu reachable while searching.
         toolbar.Margin = new(side + (searching ? 4 : 20), 0, side, 0);
         shortcuts.Visibility = Shown(width - 2 * side >= 760 * scale);
+        guide.Margin = new(side, 0, side, 0);
+        guide.Visibility = Shown(look.ShowShortcuts && !searching && place == Inbox && width - 2 * side >= 480 * scale);
+        moreKeys.Visibility = Shown(width - 2 * side >= 650 * scale);
         notes.Margin = new(side + 32, 0, side + 16, 0);
         list.Padding = new(side, 0, side, 24);
         UseLines(width - 2 * side >= 720 * scale);

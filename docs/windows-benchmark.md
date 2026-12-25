@@ -167,7 +167,7 @@ The sync table covers every backfill page, including warm-up. It gives sample co
 
 When archive or Undo redraws from memory, the visible phases are `received`, `apply` and `screen`. The report still measures storage and both Undo calls in full.
 
-Spoke starts a local lookup after 40 ms without another edit. While an input method is composing characters, it waits 140 ms and searches only the local cache. It uses the text property directly. The delayed TextChanged event from WinUI still handles saved-search suggestions. The typed search clock starts at the last keypress, so it includes the 40 ms wait and any delay before WinUI delivers the edit.
+Spoke starts a local lookup after 35 ms without another edit. While an input method is composing characters, it waits 140 ms and searches only the local cache. It uses the text property directly. The delayed TextChanged event from WinUI still handles saved-search suggestions. The typed search clock starts at the last keypress, so it includes the 40 ms wait and any delay before WinUI delivers the edit.
 
 When there are at least three older messages, the reader initially shows the latest message and a control for the earlier ones. The test checks the full ordered message list, the count behind the closed control, the latest body text and its position in the viewport. The smoke run also opens both pages of a 40-message conversation using UI Automation, reads the oldest body and closes the history. Those interactions are outside the timing sample.
 

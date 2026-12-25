@@ -62,6 +62,7 @@ You can press E several times in a row. The selection advances after each archiv
 |---|---|
 | J, K | Next, previous |
 | E, Delete | Archive, trash |
+| H | Snooze until a chosen time |
 | S, U | Star, read or unread |
 | R, A, F, C | Reply, reply all, forward, new message |
 | Z | Undo |
@@ -75,7 +76,7 @@ You can press E several times in a row. The selection advances after each archiv
 | F5, F6 | Refresh, next area of the window |
 | Ctrl+K or ? | All commands with their keys |
 
-Opening a message does not mark it as read.
+Hide the shortcuts below the inbox with the close button. To restore them, open **Settings → View → Keyboard shortcuts below the list**. Opening a message does not mark it as read.
 
 ## Rules worth knowing
 

@@ -294,7 +294,16 @@ impl Engine {
                             m.mark_gap(None)?;
                         }
                         m.set("incomplete", &true)?;
-                        m.clear("sync")?;
+                        // Only the start of the wait outlives the old position.
+                        let start =
+                            relist_start(saved.change_started, saved.anchor.is_some(), now());
+                        m.set(
+                            "sync",
+                            &Checkpoint {
+                                change_started: start,
+                                ..Default::default()
+                            },
+                        )?;
                         return Ok(
                             json!({"more":true,"changed":changed,"incomplete":true,"recovering":true}),
                         );
@@ -322,7 +331,8 @@ impl Engine {
                 saved.incomplete = coverage.limited || (saved.next.is_some() && saved.incomplete);
                 saved.change_started = change_start(
                     saved.change_started,
-                    saved.anchor.is_some() && page.next.is_some(),
+                    saved.anchor.is_some(),
+                    page.next.is_some(),
                     now(),
                 );
                 saved.next.clone_from(&page.next);

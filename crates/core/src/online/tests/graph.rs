@@ -10,6 +10,9 @@ use spoke_sync::{Method, Request as WireRequest, Response, parse_mime};
 use tempfile::TempDir;
 use url::Url;
 
+#[path = "recovery.rs"]
+mod recovery;
+
 type Reply = spoke_sync::Result<Response>;
 /// ID, well-known name, display name and parent.
 type Folder = (&'static str, &'static str, &'static str, &'static str);
@@ -538,15 +541,18 @@ impl Fixture {
         result
     }
     fn wake(&self, cancel: &Cancel, deadline: Instant) -> Result<Value> {
+        self.background(SyncMode::Background, cancel, deadline)
+    }
+    /// A whole background check, with time for all of its pages.
+    fn check(&self, mode: SyncMode) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        self.background(mode, &Arc::default(), deadline)
+    }
+    fn background(&self, mode: SyncMode, cancel: &Cancel, deadline: Instant) -> Result<Value> {
         let mut client =
             Client::with_transport_bound(self.account.clone(), Wire(self.server.clone()), SUBJECT)?;
-        self.engine().background(
-            &self.account,
-            &mut client,
-            cancel,
-            deadline,
-            SyncMode::Background,
-        )
+        self.engine()
+            .background(&self.account, &mut client, cancel, deadline, mode)
     }
 
     fn sync(&self) -> Result<Value> {
@@ -588,6 +594,26 @@ impl Fixture {
         let state = self.mailbox(|m| m.get::<SyncState>("sync")).unwrap();
         let mut streams = state.unwrap_or_default().streams.into_iter();
         streams.find(|s| s.folder == folder)?.cursor
+    }
+
+    /// Every change feed page requested since the given call.
+    fn feeds(&self, start: usize) -> Vec<String> {
+        let server = self.server();
+        let urls = server.calls[start..].iter().map(|c| c.url.to_string());
+        urls.filter(|url| url.contains("token=")).collect()
+    }
+    fn tune(&self, change: impl FnOnce(&mut SyncState)) {
+        self.mailbox(|m| {
+            let mut state = m.get::<SyncState>("sync").unwrap().unwrap();
+            change(&mut state);
+            m.set("sync", &state).unwrap();
+        });
+    }
+    /// What a native client is told about the reminders that are due.
+    fn alert(&self) -> Value {
+        let command = request::ReminderAlertsCommand::List {};
+        let answer = self.engine().execute(Request::ReminderAlerts { command });
+        answer.unwrap()["mailboxes"][0].clone()
     }
 
     /// A draft to the filing desk, old enough for autosave.
@@ -2026,9 +2052,10 @@ fn a_routine_folder_rotation_does_not_look_like_backfill() {
     f.done();
 }
 
-#[test]
-fn a_reply_on_a_later_delta_page_cancels_an_unannounced_follow_up() {
-    let mut f = Fixture::new(&[INBOX, SENT], &[]);
+/// A mailbox at rest with a reminder that is due, and the answer that would end it. The inbox has
+/// to be the first folder. The others follow in the order of `FOLDERS`, subfolders last.
+fn awaited(folders: &[&str]) -> (Fixture, Mail) {
+    let f = Fixture::new(folders, &[]);
     let mut draft = f.draft("Can you confirm our slot?");
     draft.remind_at = Some(now() - 5);
     draft.revision += 1;
@@ -2055,19 +2082,23 @@ fn a_reply_on_a_later_delta_page_cancels_an_unannounced_follow_up() {
     .answering(&submitted.message().internet_id);
     f.know(&copy);
     f.know(&answer);
-    f.expect([holds(SENT, &[&copy])]);
+    f.expect(folders[1..].iter().map(|&folder| {
+        if folder == SENT {
+            holds(SENT, &[&copy])
+        } else {
+            holds(folder, &[])
+        }
+    }));
     f.settle();
     f.done();
     f.mailbox(|m| m.set_reminder_alerts(true)).unwrap();
-    let list = |f: &Fixture| {
-        f.engine()
-            .execute(Request::ReminderAlerts {
-                command: request::ReminderAlertsCommand::List {},
-            })
-            .unwrap()["mailboxes"][0]
-            .clone()
-    };
-    let ready = list(&f);
+    (f, answer)
+}
+
+#[test]
+fn a_reply_on_a_later_delta_page_cancels_an_unannounced_follow_up() {
+    let (mut f, answer) = awaited(&[INBOX, SENT]);
+    let ready = f.alert();
     assert_eq!(ready["notify"], true);
     f.expect([
         get(delta(INBOX, "1"), partial(&[], skip(INBOX, "later"))),
@@ -2078,7 +2109,7 @@ fn a_reply_on_a_later_delta_page_cancels_an_unannounced_follow_up() {
     ]);
     assert_eq!(f.sync().unwrap()["more"], true);
     f.restart();
-    let waiting = list(&f);
+    let waiting = f.alert();
     assert_eq!(waiting["id"], ready["id"]);
     assert_eq!(waiting["revision"], ready["revision"]);
     assert_eq!(waiting["notify"], false);
@@ -2090,9 +2121,216 @@ fn a_reply_on_a_later_delta_page_cancels_an_unannounced_follow_up() {
     });
     f.settle();
     f.done();
-    assert!(list(&f)["id"].is_null());
+    assert!(f.alert()["id"].is_null());
     assert_eq!(
         f.ask(json!({"op":"reminders"})).unwrap()[0]["state"],
         "answered"
     );
+}
+
+#[test]
+fn one_check_follows_the_inbox_to_a_reply_many_pages_later() {
+    for mode in [SyncMode::ReceiveOnly, SyncMode::Background] {
+        let quiet = mode == SyncMode::ReceiveOnly;
+        let (mut f, answer) = awaited(&[INBOX, ARCHIVE, SENT, TRASH, FILINGS]);
+        assert_eq!(f.alert()["notify"], true);
+        // Two approved messages wait as well. One push sends one of them.
+        for text in ["First note.", "Second note."] {
+            f.queue(&f.draft(text));
+        }
+        if !quiet {
+            f.expect([
+                nothing(SENT_LOOKUP),
+                nothing("messages"),
+                step(Method::POST, "sendMail", raw(202, "")),
+            ]);
+        }
+        f.expect([
+            get(delta(INBOX, "1"), partial(&[], skip(INBOX, "a"))),
+            get(skip(INBOX, "a"), partial(&[], skip(INBOX, "b"))),
+            get(skip(INBOX, "b"), partial(&[], skip(INBOX, "c"))),
+            get(skip(INBOX, "c"), partial(&[], skip(INBOX, "d"))),
+            get(
+                skip(INBOX, "d"),
+                complete(&[answer.state()], delta(INBOX, "2")),
+            ),
+        ]);
+        let start = f.server().calls.len();
+        let result = f.check(mode).unwrap();
+        f.done();
+        // Eight pages. The rotation gets the third and the sixth, and what the inbox leaves over.
+        assert_eq!(
+            f.feeds(start),
+            [
+                delta(INBOX, "1"),
+                skip(INBOX, "a"),
+                delta(ARCHIVE, "1"),
+                skip(INBOX, "b"),
+                skip(INBOX, "c"),
+                delta(SENT, "1"),
+                skip(INBOX, "d"),
+                delta(TRASH, "1"),
+            ]
+        );
+        assert_eq!(result["more"], true);
+        assert!(f.alert()["id"].is_null());
+        let reminders = f.ask(json!({"op":"reminders"})).unwrap();
+        assert_eq!(reminders[0]["state"], "answered");
+        // The first write belongs to the message that was answered.
+        let sent: &[&str] = if quiet { &[] } else { &["POST sendMail"] };
+        assert_eq!(names(&f.writes()[1..]), sent);
+        let outbox = f.mailbox(|m| m.outbox()).unwrap();
+        let queued = outbox.iter().filter(|item| item.state == "queued");
+        assert_eq!(queued.count(), 2 - sent.len());
+        if quiet {
+            // The next check resumes the rotation where this one left it.
+            f.restart();
+            let start = f.server().calls.len();
+            assert_eq!(f.check(mode).unwrap()["more"], false);
+            assert_eq!(f.feeds(start), [delta(INBOX, "2"), delta(FILINGS, "1")]);
+        }
+    }
+}
+
+#[test]
+fn an_inbox_that_never_finishes_leaves_pages_for_every_other_folder() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT, TRASH, FILINGS], &[]);
+    f.expect([INBOX, ARCHIVE, SENT, TRASH, FILINGS].map(|folder| holds(folder, &[])));
+    f.settle();
+    f.done();
+    f.expect((0..12).map(|page| {
+        let target = match page {
+            0 => delta(INBOX, "1"),
+            _ => skip(INBOX, &format!("page{page}")),
+        };
+        let next = skip(INBOX, &format!("page{}", page + 1));
+        get(target, partial(&[], next))
+    }));
+    let start = f.server().calls.len();
+    for check in 1..=2 {
+        assert_eq!(f.check(SyncMode::ReceiveOnly).unwrap()["more"], true);
+        assert_eq!(f.feeds(start).len(), 8 * check);
+        f.restart();
+    }
+    f.done();
+    let mut others = f.feeds(start);
+    others.retain(|url| url.contains("deltatoken=") && *url != delta(INBOX, "1"));
+    let expected = [ARCHIVE, SENT, TRASH, FILINGS].map(|folder| delta(folder, "1"));
+    assert_eq!(others, expected);
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_live_folder_is_followed_while_the_inbox_is_failing() {
+    let f = Fixture::new(&[INBOX, ARCHIVE, SENT, TRASH], &[]);
+    f.expect([INBOX, ARCHIVE, SENT, TRASH].map(|folder| holds(folder, &[])));
+    f.settle();
+    f.expect([
+        get(delta(ARCHIVE, "1"), partial(&[], skip(ARCHIVE, "a"))),
+        get(skip(ARCHIVE, "a"), partial(&[], skip(ARCHIVE, "b"))),
+        get(skip(ARCHIVE, "b"), complete(&[], delta(ARCHIVE, "2"))),
+    ]);
+    f.sync().unwrap();
+    f.sync().unwrap();
+    f.server().broken = Some((INBOX, 500, "ErrorInternalServerError"));
+    let start = f.server().calls.len();
+    let result = f.check(SyncMode::ReceiveOnly).unwrap();
+    f.done();
+    assert_eq!(
+        f.feeds(start),
+        [
+            delta(INBOX, "1"),
+            skip(ARCHIVE, "a"),
+            delta(SENT, "1"),
+            skip(ARCHIVE, "b"),
+            delta(TRASH, "1"),
+        ]
+    );
+    assert_eq!(result["more"], false);
+    assert_eq!(result["incomplete"], true);
+}
+
+#[test]
+fn a_fresh_feed_holds_an_alert_once_whatever_an_older_feed_does() {
+    let (mut f, _) = awaited(&[INBOX, ARCHIVE, SENT]);
+    let ready = f.alert();
+    f.expect([get(
+        delta(ARCHIVE, "1"),
+        partial(&[], skip(ARCHIVE, "busy")),
+    )]);
+    f.tune(|sync| sync.turn = 1);
+    f.sync().unwrap();
+    // The archive has been at it for a minute and holds nothing back any more.
+    f.tune(|sync| sync.streams[1].change_started = Some(now() - 60));
+    assert_eq!(f.alert()["notify"], true);
+    f.expect([get(delta(INBOX, "1"), partial(&[], skip(INBOX, "new")))]);
+    f.tune(|sync| sync.turn = 0);
+    f.sync().unwrap();
+    f.done();
+    let waiting = f.alert();
+    assert_eq!(waiting["notify"], false);
+    assert_eq!(waiting["id"], ready["id"]);
+    assert_eq!(waiting["revision"], ready["revision"]);
+    f.restart();
+    assert_eq!(f.alert()["notify"], false);
+
+    // The inbox finishes and starts again, as it would all day in a busy mailbox.
+    let hold = f.mailbox(|m| m.get::<Hold>(ALERT_HOLD)).unwrap().unwrap();
+    assert_eq!(json!(hold.id), ready["id"]);
+    f.tune(|sync| sync.streams[0].change_started = Some(hold.since + 40));
+    let notify = |f: &Fixture, after: i64| {
+        f.mailbox(|m| alert_for_mailbox(m, hold.since + after).unwrap().notify)
+    };
+    assert!(!notify(&f, 44));
+    f.restart();
+    assert!(notify(&f, 45));
+    assert!(notify(&f, 60));
+    // Another alert has a wait of its own, for the same feed.
+    f.mailbox(|m| {
+        m.set_reminder_alerts(false).unwrap();
+        m.set_reminder_alerts(true).unwrap();
+    });
+    assert!(!notify(&f, 60));
+    assert!(notify(&f, 85));
+}
+
+#[test]
+fn only_a_healthy_feed_of_new_mail_holds_an_alert() {
+    let (f, _) = awaited(&[INBOX, ARCHIVE, SENT]);
+    // Older mail of a folder that is listed again.
+    f.expect([get(listing(ARCHIVE), partial(&[], skip(ARCHIVE, "years")))]);
+    f.tune(|sync| {
+        sync.turn = 1;
+        sync.streams[1].cursor = None;
+    });
+    f.sync().unwrap();
+    assert_eq!(f.alert()["notify"], true);
+
+    let inbox = |step: Option<Step>| {
+        f.expect(step);
+        f.tune(|sync| sync.turn = 0);
+        f.sync()
+    };
+    let page = |from, next| get(from, partial(&[], skip(INBOX, next)));
+    inbox(Some(page(delta(INBOX, "1"), "a"))).unwrap();
+    assert_eq!(f.alert()["notify"], false);
+
+    f.server().broken = Some((INBOX, 500, "ErrorInternalServerError"));
+    assert_eq!(inbox(None).unwrap()["partial"], true);
+    assert_eq!(f.alert()["notify"], true);
+
+    f.server().broken = None;
+    inbox(Some(page(skip(INBOX, "a"), "b"))).unwrap();
+    assert_eq!(f.alert()["notify"], false);
+
+    let limited = inbox(Some(throttled(Method::GET, skip(INBOX, "b"))));
+    assert_eq!(limited, Err(Error::RateLimited));
+    assert_eq!(f.alert()["notify"], true);
+
+    f.mailbox(|m| m.clear("retryAfter")).unwrap();
+    assert_eq!(f.alert()["notify"], false);
+    f.server().online = false;
+    assert_eq!(inbox(None), Err(Error::Offline));
+    assert_eq!(f.alert()["notify"], true);
+    f.done();
 }

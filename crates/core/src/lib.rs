@@ -357,8 +357,55 @@ impl Engine {
         self.run(r, Arc::new(AtomicBool::new(false)))
     }
     pub fn run(&self, r: Request, cancel: Cancel) -> Result<Value> {
+        self.dispatch(r, cancel, |id, access, mode, cancel| match access {
+            ReplyAccess::Provider { token } => self.online(id, token, None, mode, cancel),
+            ReplyAccess::Standard { app_password } => {
+                self.sync_servers(id, app_password, mode, cancel)
+            }
+        })
+    }
+
+    // Choose the write policy once, before selecting a transport. A reminder
+    // check must remain read-only even when a regular refresh would flush mail.
+    fn dispatch(
+        &self,
+        r: Request,
+        cancel: Cancel,
+        refresh: impl FnOnce(&str, ReplyAccess, SyncMode, &Cancel) -> Result<Value>,
+    ) -> Result<Value> {
         use Request::*;
         check(&cancel)?;
+        let (id, access, mode) = match r {
+            CheckReplies { account_id, access } => (account_id, access, SyncMode::ReceiveOnly),
+            Sync { account_id, token } => (
+                account_id,
+                ReplyAccess::Provider { token },
+                SyncMode::Foreground,
+            ),
+            BackgroundSync { account_id, token } => (
+                account_id,
+                ReplyAccess::Provider { token },
+                SyncMode::Background,
+            ),
+            SyncStandard {
+                account_id,
+                app_password,
+                background,
+            } => {
+                let mode = if background {
+                    SyncMode::Background
+                } else {
+                    SyncMode::Foreground
+                };
+                (account_id, ReplyAccess::Standard { app_password }, mode)
+            }
+            other => return self.command(other, cancel),
+        };
+        refresh(&id, access, mode, &cancel)
+    }
+
+    fn command(&self, r: Request, cancel: Cancel) -> Result<Value> {
+        use Request::*;
         match r {
             Tracking {
                 account_id,
@@ -392,28 +439,6 @@ impl Engine {
                 )?;
                 return self.connect_servers(&server, expected_id.as_deref(), &cancel);
             }
-            SyncStandard {
-                account_id,
-                app_password,
-                background,
-            } => {
-                let mode = if background {
-                    SyncMode::Background
-                } else {
-                    SyncMode::Foreground
-                };
-                return self.sync_servers(&account_id, app_password, mode, &cancel);
-            }
-            CheckReplies { account_id, access } => {
-                return match access {
-                    ReplyAccess::Provider { token } => {
-                        self.online(&account_id, token, None, SyncMode::ReceiveOnly, &cancel)
-                    }
-                    ReplyAccess::Standard { app_password } => {
-                        self.sync_servers(&account_id, app_password, SyncMode::ReceiveOnly, &cancel)
-                    }
-                };
-            }
             ConfirmAddress {
                 account_id,
                 previous_address,
@@ -433,12 +458,6 @@ impl Engine {
                 token,
                 expected_id,
             } => return self.connect(provider, token, expected_id, &cancel),
-            Sync { account_id, token } => {
-                return self.online(&account_id, token, None, SyncMode::Foreground, &cancel);
-            }
-            BackgroundSync { account_id, token } => {
-                return self.online(&account_id, token, None, SyncMode::Background, &cancel);
-            }
             #[cfg(feature = "benchmark")]
             BenchmarkSeed { per_account } => return self.seed_benchmark(per_account, &cancel),
             #[cfg(feature = "benchmark")]

@@ -229,6 +229,35 @@ fn expired_history_keeps_cache_restores_checkpoint_and_honors_retry_after() {
 }
 
 #[test]
+fn only_reply_checks_are_read_only_on_both_transports() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &[35; 32]).unwrap();
+    for (op, standard, background, expected) in [
+        ("checkReplies", false, None, SyncMode::ReceiveOnly),
+        ("checkReplies", true, None, SyncMode::ReceiveOnly),
+        ("sync", false, None, SyncMode::Foreground),
+        ("backgroundSync", false, None, SyncMode::Background),
+        ("syncStandard", true, None, SyncMode::Foreground),
+        ("syncStandard", true, Some(false), SyncMode::Foreground),
+        ("syncStandard", true, Some(true), SyncMode::Background),
+    ] {
+        let mut request = json!({"op":op,"accountId":"work"});
+        request[if standard { "appPassword" } else { "token" }] = json!("fixture");
+        if let Some(background) = background {
+            request["background"] = json!(background);
+        }
+        let parsed = serde_json::from_value(request).unwrap();
+        let result = app.dispatch(parsed, Arc::default(), |id, access, mode, _| {
+            assert_eq!(id, "work");
+            assert_eq!(matches!(access, ReplyAccess::Standard { .. }), standard);
+            assert!(mode == expected, "{op}");
+            Ok(json!("refreshed"))
+        });
+        assert_eq!(result, Ok(json!("refreshed")));
+    }
+}
+
+#[test]
 fn reply_check_requires_exactly_one_credential_and_the_right_mailbox_kind() {
     let f = Fixture::gmail();
     let request = |fields: Value| {
@@ -277,15 +306,24 @@ fn reply_check_gets_gmail_without_flushing_a_due_send_or_a_local_draft() {
         get("messages", json!({"messages":[{"id":"reply"}]})),
         get("messages/reply", raw("reply", "Corrected estimate")),
     ]);
+    let request = serde_json::from_value(json!({
+        "op":"checkReplies", "accountId": f.account.id, "token": "fixture"
+    }))
+    .unwrap();
     let result = f
         .engine
-        .background(
-            &f.account,
-            &mut f.client,
-            &Arc::default(),
-            Instant::now() + Duration::from_secs(20),
-            SyncMode::ReceiveOnly,
-        )
+        .dispatch(request, Arc::default(), |id, access, mode, cancel| {
+            assert_eq!(id, f.account.id);
+            assert!(matches!(access, ReplyAccess::Provider { token } if token == "fixture"));
+            assert!(mode == SyncMode::ReceiveOnly);
+            f.engine.background(
+                &f.account,
+                &mut f.client,
+                cancel,
+                Instant::now() + Duration::from_secs(20),
+                mode,
+            )
+        })
         .unwrap();
     f.wire.done();
     assert_eq!(result["changed"], 1);

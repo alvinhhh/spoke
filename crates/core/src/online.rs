@@ -9,6 +9,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use spoke_model::{Account, Provider};
 use spoke_sync::{Client, Error as Remote, RemoteDraft, Transport};
+use std::cmp::Reverse;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -24,6 +25,18 @@ struct Stream {
     change_started: Option<i64>,
     #[serde(default)]
     failures: u8,
+}
+impl Stream {
+    /// New mail is still arriving page by page. A first listing also has a
+    /// continuation, but it leads to older mail. A failing feed waits its turn.
+    fn live(&self) -> bool {
+        self.failures == 0 && self.cursor.is_some() && self.next.is_some()
+    }
+    /// The provider dropped the cursor, so the feed is listed again from its
+    /// newest mail. A first listing has no start time.
+    fn relisting(&self) -> bool {
+        self.failures == 0 && self.cursor.is_none() && self.change_started.is_some()
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 struct SyncState {
@@ -44,34 +57,73 @@ pub(super) enum SyncMode {
     ReceiveOnly,
 }
 
+/// Which folder a page is spent on. Anything but `Rotation` borrows the page
+/// and falls back to the saved rotation when it has no folder to offer.
+#[derive(Clone, Copy)]
+enum Slot {
+    Inbox,
+    Live,
+    Rotation,
+}
+impl Slot {
+    /// One check has eight pages. Two always go to the rotation, so that a feed
+    /// without an end cannot keep the other folders from being read.
+    fn of(page: usize) -> Self {
+        match page {
+            0 => Self::Inbox,
+            _ if page % 3 == 2 => Self::Rotation,
+            _ => Self::Live,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Poll {
     Foreground(i64),
+    /// The only page of a background check that also pushes local changes.
     Wake,
-    ReceiveOnly { first: bool },
-    Continue,
+    Continue(Slot),
+    ReceiveOnly(Slot),
 }
 
 impl SyncState {
     fn index(&self, poll: Poll) -> usize {
         let turn = self.turn % self.streams.len().max(1);
-        let priority = match poll {
-            Poll::Wake => true,
-            Poll::ReceiveOnly { first } => first,
-            Poll::Foreground(time) => {
-                time.saturating_sub(self.last_inbox_check) >= 30 || self.last_inbox_check > time
+        let slot = match poll {
+            Poll::Wake => Slot::Inbox,
+            Poll::Continue(slot) | Poll::ReceiveOnly(slot) => slot,
+            Poll::Foreground(time)
+                if time.saturating_sub(self.last_inbox_check) >= 30
+                    || self.last_inbox_check > time =>
+            {
+                Slot::Inbox
             }
-            Poll::Continue => false,
+            Poll::Foreground(_) => Slot::Rotation,
         };
-        if priority
-            && let Some(inbox) = self
-                .streams
-                .iter()
-                .position(|stream| stream.folder == "inbox")
-        {
-            return inbox;
+        match slot {
+            Slot::Inbox => self.streams.iter().position(|s| s.folder == "inbox"),
+            Slot::Live => self.live(turn),
+            Slot::Rotation => None,
         }
-        turn
+        .unwrap_or(turn)
+    }
+
+    /// The inbox first, then the feed that started last. An older one may be
+    /// endless. Equal feeds follow the rotation.
+    fn live(&self, turn: usize) -> Option<usize> {
+        let count = self.streams.len();
+        (0..count)
+            .map(|step| (turn + step) % count)
+            .filter(|&i| {
+                let stream = &self.streams[i];
+                // Read the newest page immediately after a cursor expires.
+                // Older pages can go back to the normal folder rotation.
+                stream.live() || (stream.relisting() && stream.next.is_none())
+            })
+            .min_by_key(|&i| {
+                let stream = &self.streams[i];
+                (stream.folder != "inbox", Reverse(stream.change_started))
+            })
     }
 
     fn more(&self, graph: bool) -> bool {
@@ -155,14 +207,44 @@ pub(super) fn record_result(
 }
 
 // More work may mean years of older mail or just another outgoing edit. Only
-// a live change feed with a continuation suggests a reply may be on its way.
-fn change_start(previous: Option<i64>, pending: bool, clock: i64) -> Option<i64> {
-    pending.then(|| previous.unwrap_or(clock))
+// a live change feed with a continuation suggests a reply may be on its way,
+// or a new listing that replaces an expired one and still carries its start.
+fn change_start(previous: Option<i64>, live: bool, more: bool, clock: i64) -> Option<i64> {
+    (more && (live || previous.is_some())).then(|| previous.unwrap_or(clock))
+}
+
+/// Losing a cursor starts a listing with the newest mail, where a reply may be.
+/// If that listing expires in turn, its wait goes on and does not start over.
+/// A first sync had no cursor to lose and never gets a start.
+fn relist_start(previous: Option<i64>, had_cursor: bool, clock: i64) -> Option<i64> {
+    if had_cursor { Some(clock) } else { previous }
+}
+
+/// How long an alert may wait for a feed that is still delivering changes.
+const SETTLE_SECONDS: i64 = 45;
+const ALERT_HOLD: &str = "reminderAlertHold.v1";
+
+/// When an alert was first held back. The ID stands for a group of reminders
+/// and changes when another one joins. The revision also changes when one is
+/// answered, which must not restart the wait for the rest.
+#[derive(Serialize, Deserialize)]
+struct Hold {
+    id: String,
+    since: i64,
+}
+
+fn settle_window(start: i64, clock: i64) -> bool {
+    (0..SETTLE_SECONDS).contains(&clock.saturating_sub(start))
 }
 
 pub(super) fn alert_for_mailbox(m: &Mailbox, clock: i64) -> Result<spoke_store::alerts::Alert> {
     let mut alert = m.reminder_alert(clock)?;
-    if alert.notify && !m.account.sample && settling(m, clock)? {
+    if alert.notify
+        && !m.account.sample
+        && let Some(id) = alert.id.as_deref()
+        && settling(m, clock)?
+        && may_hold(m, id, clock)?
+    {
         // Keep the same ID and revision. A following page can cancel this
         // reminder, and a completed feed should release it immediately.
         alert.notify = false;
@@ -170,24 +252,36 @@ pub(super) fn alert_for_mailbox(m: &Mailbox, clock: i64) -> Result<spoke_store::
     Ok(alert)
 }
 
+/// One feed after another can settle for hours. Every alert has a single wait,
+/// saved with the mailbox so that a restart does not begin another.
+fn may_hold(m: &Mailbox, id: &str, clock: i64) -> Result<bool> {
+    let since = match m.get::<Hold>(ALERT_HOLD)? {
+        Some(hold) if hold.id == id => hold.since,
+        _ => {
+            let id = id.to_owned();
+            m.set(ALERT_HOLD, &Hold { id, since: clock })?;
+            clock
+        }
+    };
+    Ok(settle_window(since, clock))
+}
+
 fn settling(m: &Mailbox, clock: i64) -> Result<bool> {
     if m.status()?.1 || m.get::<i64>("retryAfter")?.is_some_and(|at| at > clock) {
         return Ok(false);
     }
-    let started = if m.account.provider.is_standard() {
-        standard::change_started(m)?
-    } else {
-        // A reply can have been moved by another client before we see it.
-        m.get::<SyncState>("sync")?.and_then(|sync| {
-            sync.streams
-                .into_iter()
-                .filter(|s| s.failures == 0)
-                .filter_map(|s| s.change_started)
-                .min()
-        })
-    };
     // Don't silence a reminder indefinitely on a broken or very busy feed.
-    Ok(started.is_some_and(|start| (0..45).contains(&clock.saturating_sub(start))))
+    let recent = |start: Option<i64>| start.is_some_and(|start| settle_window(start, clock));
+    if m.account.provider.is_standard() {
+        return Ok(recent(standard::change_started(m)?));
+    }
+    // A reply can have been moved by another client before we see it. Any fresh
+    // feed may bring it, whatever an older one is still doing.
+    Ok(m.get::<SyncState>("sync")?.is_some_and(|sync| {
+        sync.streams
+            .iter()
+            .any(|s| (s.live() || s.relisting()) && recent(s.change_started))
+    }))
 }
 
 fn record_refresh(m: &Mailbox, result: &Result<Value>) -> Result<()> {
@@ -393,7 +487,8 @@ impl Engine {
         result
     }
 
-    /// Give recent mail one turn before continuing the saved folder rotation.
+    /// Read the inbox first, then follow feeds that are still delivering new
+    /// mail, while the saved folder rotation keeps its share of the pages.
     /// Reuse the verified connection, but never resubmit writes for each page.
     fn background<T: Transport>(
         &self,
@@ -411,9 +506,9 @@ impl Engine {
                 break;
             }
             let poll = match (page, mode) {
-                (_, SyncMode::ReceiveOnly) => Poll::ReceiveOnly { first: page == 0 },
+                (_, SyncMode::ReceiveOnly) => Poll::ReceiveOnly(Slot::of(page)),
                 (0, _) => Poll::Wake,
-                _ => Poll::Continue,
+                _ => Poll::Continue(Slot::of(page)),
             };
             let failures = content_failures(self.lock()?.store.mailbox(&a.id)?, poll)?;
             client.set_content_retry(failures >= 2);
@@ -587,10 +682,11 @@ impl Engine {
             Ok(p) => p,
             Err(Remote::Expired) => {
                 let scope = graph.then(|| stream.folder.clone());
+                stream.change_started =
+                    relist_start(stream.change_started, stream.cursor.is_some(), now());
                 stream.cursor = None;
                 stream.next = None;
                 stream.rounds = 0;
-                stream.change_started = None;
                 stream.failures = 0;
                 let s = self.lock()?;
                 let m = s.store.mailbox(id)?;
@@ -655,7 +751,8 @@ impl Engine {
         stream.failures = 0;
         stream.change_started = change_start(
             stream.change_started,
-            stream.cursor.is_some() && page.next.is_some(),
+            stream.cursor.is_some(),
+            page.next.is_some(),
             now(),
         );
         stream.next = page.next.clone();
@@ -691,7 +788,7 @@ impl Engine {
             self.recover_one(id, client, cancel)?
         };
         let incomplete = incomplete || remains || self.lock()?.store.mailbox(id)?.status()?.0;
-        let writes = pending > 0 && !matches!(poll, Poll::ReceiveOnly { .. });
+        let writes = pending > 0 && !matches!(poll, Poll::ReceiveOnly(_));
         Ok(json!({"more":more||writes||remains,"changed":n+repaired,"incomplete":incomplete}))
     }
 

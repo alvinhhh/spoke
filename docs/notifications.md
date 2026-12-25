@@ -36,7 +36,7 @@ Spoke checks for due reminders while it can run. On iOS a background refresh is 
 
 A [local decision](bindings.md#follow-up-alerts) groups due reminders by mailbox and uses an opaque notification ID. A banner says “Follow-up due” without a name, address or subject. It means the local mailbox has a due reminder. A reply can already be at the provider when the device is offline. Once a qualifying reply syncs, the next check removes that reminder from the group and withdraws an empty group. Turning alerts off does not dismiss reminders.
 
-Each platform waits for a recent sync attempt before showing a new alert for a connected mailbox. Offline checks rely on cached mail. When a live update spans several pages, Rust can hold an alert for up to 45 seconds from the start of that change feed. Reading years of older mail does not cause this delay. The next check may be later if the app is suspended.
+Each platform waits for a recent sync attempt before showing a new alert for a connected mailbox. Offline checks rely on cached mail. A reply can be on the next page or in a new listing after the provider dropped its sync cursor. Spoke gives those updates up to 45 seconds before showing the reminder. Restarts and other busy folders cannot extend the same alert’s wait. Initial backfill, a failed connection and a provider retry delay do not hold an alert. The next check may be later if the app is suspended.
 
 A reminder can request a receive-only check. This honors the provider's retry time. It never submits drafts, sends queued messages or applies mailbox actions.
 

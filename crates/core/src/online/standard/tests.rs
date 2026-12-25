@@ -465,11 +465,16 @@ fn reply_check_reads_imap_and_pop3_without_smtp_or_imap_edits() {
         }
         queue_delivery(&app, &id);
         let pages = server.pages.load(Ordering::Relaxed);
-        let page = app
-            .refresh_servers(&id, SyncMode::ReceiveOnly, &Arc::default(), |_, _| {
-                Ok(server.clone())
-            })
-            .unwrap();
+        let request = serde_json::from_value(json!({
+            "op":"checkReplies", "accountId": id, "appPassword":"fixture"
+        }))
+        .unwrap();
+        let page = app.dispatch(request, Arc::default(), |account, access, mode, cancel| {
+            assert_eq!(account, id);
+            assert!(matches!(access, ReplyAccess::Standard { app_password } if app_password == "fixture"));
+            assert!(mode == SyncMode::ReceiveOnly);
+            app.refresh_servers(account, mode, cancel, |_, _| Ok(server.clone()))
+        }).unwrap();
         assert_eq!(page["more"], false);
         assert!(server.pages.load(Ordering::Relaxed) > pages);
         assert_eq!(server.sent.load(Ordering::Relaxed), 0);
@@ -567,5 +572,71 @@ fn only_a_multi_page_refresh_can_defer_an_alert_on_standard_accounts() {
         assert!(waiting());
         server.refresh(&app, &id).unwrap();
         assert!(!waiting());
+    }
+}
+
+#[test]
+fn an_expired_position_defers_an_alert_once_and_a_first_sync_never_does() {
+    for kind in [Provider::Imap, Provider::Pop3] {
+        let root = tempfile::tempdir().unwrap();
+        let key = [78; 32];
+        let mut app = Engine::open(root.path(), &key).unwrap();
+        let mut server = fake(kind);
+        let id = server.register(&app);
+        let save = |app: &Engine, point: Checkpoint| {
+            let state = app.lock().unwrap();
+            state.store.mailbox(&id).unwrap().set("sync", &point)
+        };
+        let started = |app: &Engine| {
+            let state = app.lock().unwrap();
+            change_started(state.store.mailbox(&id).unwrap()).unwrap()
+        };
+        let waiting = |app: &Engine, clock: i64| {
+            let state = app.lock().unwrap();
+            settling(state.store.mailbox(&id).unwrap(), clock).unwrap()
+        };
+        let lost = || Some("expired".to_owned());
+
+        // The page of a first sync has no newer mail to wait for.
+        let first = Checkpoint {
+            next: lost(),
+            ..Default::default()
+        };
+        save(&app, first).unwrap();
+        assert_eq!(server.refresh(&app, &id).unwrap()["recovering"], true);
+        assert!(!waiting(&app, now()));
+        server.refresh(&app, &id).unwrap();
+        assert!(!waiting(&app, now()));
+
+        let known = || Checkpoint {
+            anchor: lost(),
+            ..Default::default()
+        };
+        save(&app, known()).unwrap();
+        server.interrupt = Some(Arc::default());
+        assert_eq!(server.refresh(&app, &id), Err(Error::Cancelled));
+        assert!(!waiting(&app, now()), "a cancelled check found nothing");
+        server.interrupt = None;
+        assert_eq!(server.refresh(&app, &id).unwrap()["recovering"], true);
+        let start = started(&app).unwrap();
+        assert!(waiting(&app, start + 44));
+        assert!(!waiting(&app, start + 45));
+
+        // Neither a restart nor an expired page of the new listing begins another wait.
+        drop(app);
+        app = Engine::open(root.path(), &key).unwrap();
+        assert!(waiting(&app, start));
+        let again = Checkpoint {
+            next: lost(),
+            change_started: Some(start - 20),
+            ..Default::default()
+        };
+        save(&app, again).unwrap();
+        assert_eq!(server.refresh(&app, &id).unwrap()["recovering"], true);
+        assert_eq!(started(&app), Some(start - 20));
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+        assert_eq!(started(&app), Some(start - 20));
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], false);
+        assert_eq!(started(&app), None);
     }
 }

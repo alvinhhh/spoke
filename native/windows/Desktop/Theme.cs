@@ -158,7 +158,8 @@ internal static class Theme
                 <ColumnDefinition Width="6" />
                 <ColumnDefinition Width="138" />
                 <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" MinWidth="148" />
+                <ColumnDefinition Width="Auto" MinWidth="100" />
+                <ColumnDefinition Width="Auto" />
               </Grid.ColumnDefinitions>
               <Ellipse x:Name="Unread" Width="6" Height="6" VerticalAlignment="Center" Fill="{ThemeResource UnreadBrush}" />
               <TextBlock x:Name="From" Grid.Column="1" Style="{StaticResource RowTextStyle}" />
@@ -166,9 +167,10 @@ internal static class Theme
               <StackPanel x:Name="End" Grid.Column="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
                 <TextBlock x:Name="Marks" Style="{StaticResource RowMarkStyle}" Text="&#xE723;" />
                 <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
-                <TextBlock x:Name="Mailbox" Style="{StaticResource RowNoteStyle}" />
                 <TextBlock x:Name="Time" Style="{StaticResource RowNoteStyle}" TextAlignment="Right" Typography.NumeralAlignment="Tabular" />
               </StackPanel>
+              <TextBlock x:Name="Mailbox" Grid.Column="4" MinWidth="52" MaxWidth="120" TextAlignment="Right"
+                         Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
               <Grid x:Name="Slot" Grid.Column="3" HorizontalAlignment="Right" VerticalAlignment="Center" />
             </Grid>
           </DataTemplate>
@@ -177,6 +179,7 @@ internal static class Theme
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="6" />
                 <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
               </Grid.ColumnDefinitions>
               <Grid.RowDefinitions>
@@ -189,12 +192,13 @@ internal static class Theme
               <StackPanel x:Name="End" Grid.Column="2" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
                 <TextBlock x:Name="Marks" Style="{StaticResource RowMarkStyle}" Text="&#xE723;" />
                 <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
-                <TextBlock x:Name="Mailbox" Style="{StaticResource RowNoteStyle}" />
                 <TextBlock x:Name="Time" Style="{StaticResource RowNoteStyle}" TextAlignment="Right" Typography.NumeralAlignment="Tabular" />
               </StackPanel>
-              <TextBlock x:Name="Subject" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Style="{StaticResource RowTextStyle}" />
-              <TextBlock x:Name="Preview" Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Style="{StaticResource RowNoteStyle}" />
-              <Grid x:Name="Slot" Grid.Column="2" Grid.RowSpan="3" HorizontalAlignment="Right" VerticalAlignment="Center" />
+              <TextBlock x:Name="Mailbox" Grid.Column="3" MinWidth="52" MaxWidth="96" TextAlignment="Right"
+                         Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
+              <TextBlock x:Name="Subject" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowTextStyle}" />
+              <TextBlock x:Name="Preview" Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowNoteStyle}" />
+              <Grid x:Name="Slot" Grid.Column="2" Margin="0,-5,0,-5" HorizontalAlignment="Right" VerticalAlignment="Center" />
             </Grid>
           </DataTemplate>
         </ResourceDictionary>

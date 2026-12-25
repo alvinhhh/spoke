@@ -140,7 +140,8 @@ internal sealed partial class Workspace
             };
             // Raised on this thread right after a frame has gone to the compositor. What the controls hold then is what that frame shows.
             CompositionTarget.Rendered += (_, _) => Drawn();
-            trial = new("start", () => Listed(BenchmarkFixture.Inbox)) { Start = run.Requested, Received = BenchmarkRun.Entered };
+            trial = new("start", () => Listed(BenchmarkFixture.Inbox))
+                { Start = run.Requested, Received = BenchmarkRun.Entered, Expected = BenchmarkFixture.Inbox };
             _ = Go();
         }
 
@@ -151,6 +152,11 @@ internal sealed partial class Workspace
         public void Filled(string query, MailPage? page)
         {
             filled = page == null ? null : (query, page);
+            if (trial is { Expected: not null, Received: > 0, Drawn: 0 } current)
+            {
+                current.Fills++;
+                current.FramesSinceFill = 0;
+            }
             CheckRestored();
             if (drawn && gone != null && app.Rows.Any(r => r.Key == gone)) returned = true;
         }
@@ -176,6 +182,11 @@ internal sealed partial class Workspace
             CheckRestored();
             if (trial is not { Drawn: 0 } current) return;
             long now = BenchmarkClock.Now;
+            if (current.Expected != null && current.Received > 0)
+            {
+                current.Frames++;
+                if (current.Fills > 0) current.FramesSinceFill++;
+            }
             try { if (!current.Goal()) return; }
             catch (Exception e) { Failed(e); return; }
             current.Page = filled?.Page;
@@ -211,8 +222,8 @@ internal sealed partial class Workspace
             {
                 failure = app.opening.IsFaulted ? "The mailbox did not open. " + BenchmarkRun.Describe(app.opening.Exception!.InnerException!)
                     : failed ?? BenchmarkRun.Describe(e);
-                if (trial is { Drawn: 0, Name: "list.inbox" } && !app.opening.IsFaulted)
-                    failure += InboxFailure();
+                if (trial is { Expected: not null } current && !app.opening.IsFaulted)
+                    failure += ListFailure(current);
             }
             ended = true;
             trial = null;
@@ -314,17 +325,16 @@ internal sealed partial class Workspace
         {
             await Top();
             // What a saved search or the filter dialog does. A whole query cannot be typed at once.
-            await Measure("search." + page.Name, page.Query, () => Listed(page), Beside(app.list, 200), t =>
+            await MeasureList("search." + page.Name, page, t =>
             {
                 t.Start = BenchmarkClock.Now;
-                queue.TryEnqueue(() =>
+                if (!queue.TryEnqueue(() =>
                 {
                     t.Received = BenchmarkClock.Now;
                     _ = app.Run(() => app.Find(page.Query));
-                });
+                })) throw new BenchmarkStop("Windows did not queue the search.");
             });
-            await Measure("list.inbox", "inbox", () => Listed(BenchmarkFixture.Inbox), Beside(app.list, 200),
-                t => screen.Press(t, VirtualKey.Escape));
+            await MeasureList("list.inbox", BenchmarkFixture.Inbox, t => screen.Press(t, VirtualKey.Escape));
         }
 
         private async Task TypeSearch()
@@ -333,7 +343,7 @@ internal sealed partial class Workspace
             await Do(app.OpenSearch);
             if (!app.Typing()) throw new BenchmarkStop("The search field did not take the focus.");
             var page = BenchmarkFixture.Common;
-            await Measure("typed.update", page.Query, () => Listed(page), Beside(app.list, 200), t => screen.Type(t, page.Query));
+            await MeasureList("typed.update", page, t => screen.Type(t, page.Query));
             await Do(app.CloseSearch);
             Expect(BenchmarkFixture.Inbox);
         }
@@ -368,12 +378,16 @@ internal sealed partial class Workspace
             undoMatches = null;
         }
 
-        private async Task<BenchmarkCall[]> Measure(string name, string target, Func<bool> goal, RectInt32 place, Action<BenchmarkTrial> input)
+        private Task<BenchmarkCall[]> MeasureList(string name, BenchmarkPage page, Action<BenchmarkTrial> input) =>
+            Measure(name, page.Query == "" ? page.Name : page.Query, () => Listed(page), Beside(app.list, 200), input, page);
+
+        private async Task<BenchmarkCall[]> Measure(string name, string target, Func<bool> goal, RectInt32 place,
+            Action<BenchmarkTrial> input, BenchmarkPage? expected = null)
         {
             if (goal()) throw new BenchmarkStop($"{name}: the result was there before the input.");
             BenchmarkCall.Clear();
             (filled, drawn, returned) = (null, false, false);
-            trial = new(name, goal) { Place = place };
+            trial = new(name, goal) { Place = place, Expected = expected };
             return await Observe(input, target);
         }
 
@@ -455,21 +469,26 @@ internal sealed partial class Workspace
             app.notice.IsOpen = false;
             var first = app.Rows.First();
             app.Choose(first);
-            app.list.ScrollIntoView(first, ScrollIntoViewAlignment.Leading);
+            // Aligning a grouped row at the leading edge can scroll its header
+            // away. Don't queue a scroll that can follow the next query.
+            if (ListScroller(app.list) is { VerticalOffset: > 0 } viewer)
+                viewer.ChangeView(null, 0, null, true);
             app.FocusList(first);
-            await Settle();
+            await Settle(() => app.FocusedRow?.Key == first.Key && InPlace(app.Rows.ToArray(), 0, 4));
         }
 
         // Follow-ups begin a moment after the call before them ended, so the app has to be quiet three times in a row.
-        private async Task Settle()
+        private async Task Settle(Func<bool>? ready = null)
         {
             long limit = BenchmarkClock.Now + 20_000_000_000;
             for (int quiet = 0; quiet < 3;)
             {
                 await Task.Delay(5);
                 if (failed != null) throw new BenchmarkStop(failed);
-                if (BenchmarkClock.Now > limit) throw new BenchmarkStop("The app did not come to rest.");
-                quiet = app.acting || app.polling || filling || !app.mail.Idle ? 0 : quiet + 1;
+                if (BenchmarkClock.Now > limit)
+                    throw new BenchmarkStop(ready == null ? "The app did not come to rest." :
+                        $"The inbox did not settle before search in round {round}. " + RowState(app.Rows.ToArray()));
+                quiet = app.acting || app.polling || filling || !app.mail.Idle || ready?.Invoke() == false ? 0 : quiet + 1;
             }
         }
 
@@ -481,38 +500,69 @@ internal sealed partial class Workspace
         // The rows are those of the fixture, in order, and the ones on top have their text in place.
         private bool Listed(BenchmarkPage page, bool look = true)
         {
-            if (filled is not (var query, var reply) || query != page.Query) return false;
-            var rows = app.Rows.ToArray();
-            return page.Fits(rows.Select(r => r.Key.Id).ToArray(), reply.More) && (!look || InPlace(rows, 0, 4));
+            string? problem = ListProblem(page, look);
+            if (trial is { Expected: not null, Received: > 0 } current) current.LastFrame = problem ?? "ready";
+            return problem == null;
         }
 
-        // Read on the UI thread after a timeout. Keep mail text and query values
-        // out of diagnostics and do no extra work on successful frames.
-        private string InboxFailure()
+        private string? ListProblem(BenchmarkPage page, bool look)
         {
+            if (filled is not (var query, var reply)) return "pending";
+            if (query != page.Query) return "previous query";
+            if (reply.More != page.More) return "more flag";
+            var rows = app.Rows.ToArray();
+            if (rows.Length != page.Rows) return "row count";
+            if (!page.Fits(rows.Select(r => r.Key.Id).ToArray(), reply.More)) return "row order";
+            return look ? Placement(rows, 0, 4).Problem : null;
+        }
+
+        // Inspect the UI only after failure. Counts start at input receipt so
+        // a sync or partial edit during the pause cannot stand in for a result.
+        private string ListFailure(BenchmarkTrial current)
+        {
+            string status = $" Scenario={run.Scenario}, trial={current.Name}, round={round} after {samples.LastOrDefault()?.Name ?? "start"}, " +
+                $"received={current.Received > 0}, drawn={current.Drawn > 0}, frames={current.Frames}, " +
+                $"fills={current.Fills}, frames since fill={current.FramesSinceFill}, last frame={current.LastFrame}.";
             try
             {
-                var rows = app.Rows.ToArray();
-                var page = BenchmarkFixture.Inbox;
-                var digest = BenchmarkPage.Hash(rows.Select(row => row.Key.Id));
-                string step = samples.LastOrDefault()?.Name ?? "start";
-                string data = filled is not (var query, var reply) ? "pending"
-                    : query != page.Query ? "previous query"
-                    : reply.More != page.More ? "more flag"
-                    : rows.Length != page.Rows ? "row count"
-                    : digest != page.Digest ? "row order" : "ready";
-                var offset = ListScroller(app.list)?.VerticalOffset;
-                string status = $" Round {round} after {step}, searching={app.searching}, suggestions={app.search.IsSuggestionListOpen}, " +
-                    $"list focused={app.HasFocus(app.list)}, data={data}, rows={rows.Length}, digest={digest:X}, offset={offset:F1}.";
-                for (int i = 0; i < Math.Min(4, rows.Length); i++)
-                    if (RowProblem(rows[i]) is string reason) return status + $" Row {i} failed on {reason}.";
-                return status;
+                var page = current.Expected!;
+                int responses = BenchmarkCall.All().Count(c => current.Received > 0 && c.Issued >= current.Received && c.Op == "list");
+                string data = ListProblem(page, look: false) ?? "ready";
+                status += $" List responses={responses}, data={data}, expected rows={page.Rows}, " +
+                    $"query matches={app.Query == page.Query}, searching={app.searching}, suggestions={app.search.IsSuggestionListOpen}. ";
+                return status + RowState(app.Rows.ToArray());
             }
-            catch (Exception e) { return $" Could not inspect the inbox ({e.GetType().Name})."; }
+            catch (Exception e) { return status + $" Could not inspect the list ({e.GetType().Name})."; }
         }
 
-        private bool InPlace(Entry[] rows, int first, int count) =>
-            rows.Length > first && rows.Skip(first).Take(count).All(row => RowProblem(row) == null);
+        private string RowState(Entry[] rows)
+        {
+            var offset = ListScroller(app.list)?.VerticalOffset;
+            bool first = rows.Length > 0 && app.FocusedRow?.Key == rows[0].Key;
+            string status = $"Rows={rows.Length}, engine idle={app.mail?.Idle}, syncing={filling}, list focused={app.HasFocus(app.list)}, first focused={first}, " +
+                $"offset={offset:F1}, height={app.list.ActualHeight:F1}.";
+            var (index, problem) = Placement(rows, 0, 4);
+            if (problem != null) status += $" Row {index} failed on {problem}.";
+            if (problem == "visibility" && app.list.ContainerFromItem(rows[index]) is ListViewItem item)
+            {
+                var bounds = Bounds(item);
+                status += $" Top={bounds.Top:F1}, bottom={bounds.Bottom:F1}.";
+            }
+            return status;
+        }
+
+        private bool InPlace(Entry[] rows, int first, int count) => Placement(rows, first, count).Problem == null;
+
+        private (int Index, string? Problem) Placement(Entry[] rows, int first, int count)
+        {
+            if (first >= rows.Length) return (first, "missing row");
+            for (int i = first; i < Math.Min(first + count, rows.Length); i++)
+                if (RowProblem(rows[i]) is string reason) return (i, reason);
+            return (first, null);
+        }
+
+        private Rect Bounds(ListViewItem item) =>
+            item.TransformToVisual(app.list).TransformBounds(new Rect(0, 0, item.ActualWidth, item.ActualHeight));
 
         private string? RowProblem(Entry row)
         {
@@ -525,7 +575,7 @@ internal sealed partial class Workspace
                     (subject.Inlines[1] as TextRun)?.Text != row.CountSuffix + (row.Preview.Length > 0 ? "  " + row.Preview : "")) return "inline text";
             }
             else if (subject.Text != row.Subject + row.CountSuffix) return "subject text";
-            var place = item.TransformToVisual(app.list).TransformBounds(new Rect(0, 0, item.ActualWidth, item.ActualHeight));
+            var place = Bounds(item);
             return place.Height > 0 && place.Top >= -1 && place.Bottom <= app.list.ActualHeight + 1 ? null : "visibility";
         }
 

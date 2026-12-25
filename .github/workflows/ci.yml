@@ -121,6 +121,14 @@ jobs:
             ${{ runner.temp }}/sample-windows/conversation.png
           if-no-files-found: error
           retention-days: 1
+      - name: Keep the sample app window if a desktop check fails
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sample_desktop.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-sample-failure
+          path: ${{ runner.temp }}/sample-windows/failure.png
+          if-no-files-found: warn
+          retention-days: 1
       - run: ./native/windows/benchmark.ps1 check
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
       - run: ./native/windows/benchmark.ps1 compile

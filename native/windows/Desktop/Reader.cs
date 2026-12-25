@@ -26,6 +26,7 @@ internal sealed partial class Workspace
     private AppBarButton star = null!, unread = null!, dismiss = null!, undo = null!;
     private AppBarButton[] conversation = [], single = [];
     private Entry? shown;
+    private DateTime readerDate = DateTime.Today;
 
     private void BuildReader()
     {
@@ -48,9 +49,15 @@ internal sealed partial class Workspace
         var inbox = Command("Move to inbox", "\uE715", "", ToInbox);
         var summarize = Command("Summarize", "\uE8D2", "", Summarize);
         undo = Command("Undo", "\uE7A7", "Z", Undo);
-        Fill(commands, [archive, trash, dismiss], [replyAll, replyFrom, forward, star, unread, snooze, category, label, cleanup, inbox, summarize, undo]);
-        ToolTipService.SetToolTip(reply, Hint("Reply", "R"));
-        commands.PrimaryCommands.Insert(0, reply);
+        // Keep Reply in place when the other two move together into the overflow menu.
+        commands.IsDynamicOverflowEnabled = true;
+        replyAll.DynamicOverflowOrder = forward.DynamicOverflowOrder = 1;
+        foreach (var button in new[] { reply, replyAll, forward })
+        {
+            ToolTipService.SetToolTip(button, Hint(button.Label, button.KeyboardAcceleratorTextOverride));
+            commands.PrimaryCommands.Add(button);
+        }
+        Fill(commands, [archive, trash, dismiss], [replyFrom, star, unread, snooze, category, label, cleanup, inbox, summarize, undo]);
         conversation = [reply, replyAll, replyFrom, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
         single = [reply, replyAll, replyFrom, forward, cleanup, summarize];
         back = IconButton("\uE72B", "Back to the list", "Esc");
@@ -190,6 +197,12 @@ internal sealed partial class Workspace
         if (messages.Length == 0) next.Add(Theme.Text("This conversation is no longer on this device.", Theme.Secondary));
         else
         {
+            // Reused message headers need the date again after midnight.
+            var previous = readerDate;
+            readerDate = DateTime.Today;
+            bool TimeChanged(Message message) => previous != readerDate &&
+                Timeline.Local(message.At, System.Globalization.CultureInfo.CurrentCulture) is DateTime local &&
+                (local.Date == previous || local.Date == readerDate);
             AutomationProperties.SetName(reading, Named(messages[^1].Subject));
             // Below a reply, the subject is already in the reply.
             if (!below) next.Add(Header(messages[^1].Subject, Owner(messages[^1].AccountId), note));
@@ -201,6 +214,9 @@ internal sealed partial class Workspace
                 var ids = messages.Select(m => (m.AccountId, m.Id)).ToHashSet();
                 var history = reader.Children.OfType<History>().FirstOrDefault(h => h.Earlier.Any(m => ids.Contains((m.AccountId, m.Id)))) ?? new(this);
                 history.Update(messages[..first]);
+                if (previous != readerDate)
+                    foreach (var row in history.Rows)
+                        if (TimeChanged(row.Message)) Draw(row);
                 next.Add(history);
             }
             for (var i = first; i < messages.Length; i++)
@@ -208,7 +224,7 @@ internal sealed partial class Workspace
                 var message = messages[i];
                 if (letters.TryGetValue((message.AccountId, message.Id), out var letter) && letter.Fold != null && i < newest)
                 {
-                    if (!Same(letter.Message, message))
+                    if (TimeChanged(message) || !Same(letter.Message, message))
                     {
                         letter.Message = message;
                         Draw(letter);
@@ -223,7 +239,12 @@ internal sealed partial class Workspace
                 {
                     if (next.LastOrDefault() is Letter { Fold: null })
                         next.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle") });
-                    next.Add(letter is { Fold: null } && Same(letter.Message, message) ? letter : MessagePanel(message));
+                    if (letter is { Fold: null } && Same(letter.Message, message))
+                    {
+                        if (TimeChanged(message)) letter.Children[0] = Head(message, Soon(message.At));
+                        next.Add(letter);
+                    }
+                    else next.Add(MessagePanel(message));
                 }
             }
         }
@@ -257,7 +278,7 @@ internal sealed partial class Workspace
     private Letter MessagePanel(Message message)
     {
         var panel = new Letter(message) { Spacing = 4 };
-        panel.Children.Add(Head(message, When(message.At)));
+        panel.Children.Add(Head(message, Soon(message.At)));
         foreach (var part in Details(message)) panel.Children.Add(part);
         return panel;
     }
@@ -271,7 +292,11 @@ internal sealed partial class Workspace
         head.ColumnDefinitions.Add(new());
         head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         Place(head, Theme.Text(Sender(message), Theme.Strong), 0);
-        Place(head, Theme.Text(time, Theme.Secondary), 0, 1);
+        var timestamp = Theme.Text(time, Theme.Secondary);
+        var full = When(message.At);
+        AutomationProperties.SetName(timestamp, full);
+        ToolTipService.SetToolTip(timestamp, full);
+        Place(head, timestamp, 0, 1);
         return head;
     }
 
@@ -296,15 +321,31 @@ internal sealed partial class Workspace
     {
         foreach (var (file, index) in message.Attachments.Select((a, i) => (a, i)))
         {
-            var save = Action("Save " + file.Name, () => Download(message, index, current), quiet: true);
-            save.Margin = new(-12, 0, 0, 0);
-            if (message.FileAt(index) is { } part)
+            var row = new Grid { ColumnSpacing = 12, Margin = new(0, 0, 0, 6) };
+            row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new());
+            var clip = Theme.Icon("\uE723");
+            clip.VerticalAlignment = VerticalAlignment.Center;
+            AutomationProperties.SetAccessibilityView(clip, AccessibilityView.Raw);
+            Place(row, clip, 0);
+
+            var name = Theme.Text(file.Name);
+            name.FontWeight = FontWeights.SemiBold;
+            name.TextWrapping = TextWrapping.NoWrap;
+            name.TextTrimming = TextTrimming.CharacterEllipsis;
+            ToolTipService.SetToolTip(name, file.Name);
+            var part = message.FileAt(index);
+            var size = Theme.Text(part is { } attachment ? Size(attachment.Bytes) : "Unavailable", Theme.Secondary);
+            size.TextWrapping = TextWrapping.Wrap;
+            Place(row, Column(2, name, size), 0, 1);
+            if (part != null)
             {
-                var size = Theme.Text(Size(part.Bytes), Theme.Secondary);
-                size.VerticalAlignment = VerticalAlignment.Center;
-                yield return Line(save, size);
+                row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                var save = Action("Save", "Save " + file.Name, () => Download(message, index, current));
+                save.VerticalAlignment = VerticalAlignment.Center;
+                Place(row, save, 0, 2);
             }
-            else yield return Line(Theme.Text(file.Name), Theme.Text("Unavailable", Theme.Secondary));
+            yield return Column(10, new Rectangle { Style = Theme.Get<Style>("LineStyle") }, row);
         }
     }
 

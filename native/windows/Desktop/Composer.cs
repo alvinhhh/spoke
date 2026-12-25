@@ -12,7 +12,15 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     private sealed record Editing(DraftSession Session, Account Account, Entry? Origin, ScrollViewer Pane, Grid Layout, TextBox Body,
-        StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote);
+        StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote,
+        Border Space, Action<bool> NameOriginal)
+    {
+        // The message below the draft, whether the window has room for it, and whether someone hid it.
+        public Answered? Answered { get; set; }
+        public bool Fits { get; set; }
+        public bool Hidden { get; set; }
+        public bool Placed { get; set; }
+    }
     private Editing? composer;
     private bool preparing, finishing;
     // The last revision of each draft that was closed here. Its row in the list can still be from before.
@@ -137,7 +145,8 @@ internal sealed partial class Workspace
         if (!Current() || !await Leave(Current, copying) || store != mail) return;
         var account = Owner(draft.AccountId);
 
-        var form = new Grid { RowSpacing = 4, ColumnSpacing = 12, Padding = new(16, 4, 16, 16) };
+        // A reply ends at the message it answers, which needs the room more than a margin does.
+        var form = new Grid { ColumnSpacing = 12, Padding = new(16, 4, 16, draft.ThreadId != null ? 4 : 16) };
         form.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         form.ColumnDefinitions.Add(new());
         form.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -191,7 +200,7 @@ internal sealed partial class Workspace
         from.Margin = new(0, 8, 0, 8);
         from.VerticalAlignment = VerticalAlignment.Center;
         // What the reply is about: the message it answers, and everything around it. A row of its own keeps the To field wide.
-        var original = Action("Show original", ShowOriginal, quiet: true);
+        var original = Action("Show original", ToggleOriginal, quiet: true);
         Name(original, "Show original", "Ctrl+Shift+O");
         var conversation = Action("Show conversation", ShowConversation, quiet: true);
         Name(conversation, "Show conversation", "");
@@ -216,10 +225,13 @@ internal sealed partial class Workspace
         var subject = Field("Subject", 5, d => d.Subject, (d, v) => d with { Subject = v });
         subject.FontSize = 16;
         subject.FontWeight = FontWeights.SemiBold;
+        // Always as tall as the free space, also while the text is limited to less.
+        var space = new Border();
+        Place(form, space, 6, 0, 3);
         var body = Field("Message", 6, d => d.Body, (d, v) => d with { Body = v }, lines: true);
         (body.MinHeight, body.BorderThickness) = (160, new(0));
         body.FontSize = 16;
-        body.Padding = new(0, 12, 0, 8);
+        body.Padding = new(0, 12, 0, 4);
         body.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
         foreach (var box in new[] { to, cc, bcc }) box.IsSpellCheckEnabled = false;
         copies.Click += (_, _) => { Copies(true); cc.Focus(FocusState.Programmatic); };
@@ -237,15 +249,24 @@ internal sealed partial class Workspace
         }
         Copies(draft.Cc.Length + draft.Bcc.Length > 0);
         var sendKeys = new TextBlock { Text = "Ctrl+Enter", FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+        bool narrow = false;
+        void NameOriginal(bool below)
+        {
+            var name = below ? "Hide original" : "Show original";
+            if (AutomationProperties.GetName(original) == name) return;
+            Name(original, name, below ? "" : "Ctrl+Shift+O");
+            if (!narrow) original.Content = name;
+        }
         // Keep room for the addresses when composing in a narrow pane.
         form.SizeChanged += (_, e) =>
         {
             double width = e.NewSize.Width / display.TextScaleFactor;
-            bool narrow = width < 620, small = width < 500;
-            sendKeys.Visibility = Shown(!narrow);
-            if (narrow != (original.Content is FontIcon))
+            bool small = width < 500;
+            if (narrow != width < 620)
             {
-                original.Content = narrow ? Theme.Icon("\uE8A1") : "Show original";
+                narrow = !narrow;
+                sendKeys.Visibility = Shown(!narrow);
+                original.Content = narrow ? Theme.Icon("\uE8A1") : AutomationProperties.GetName(original);
                 conversation.Content = narrow ? Theme.Icon("\uE8F2") : "Show conversation";
             }
             if (small != (copies.Content is FontIcon)) copies.Content = small ? Theme.Icon("\uE8FA") : "Cc, Bcc";
@@ -257,6 +278,10 @@ internal sealed partial class Workspace
         Place(form, timing, 8, 0, 3);
         var (choices, showChoices) = DraftChoices(session.Tracking);
         Place(form, choices, 9, 0, 3);
+        // The gap belongs to each row, so one that is hidden takes no room from the text.
+        foreach (var item in form.Children.OfType<FrameworkElement>())
+            if (Grid.GetRow(item) is > 1 and not 6)
+                item.Margin = new(item.Margin.Left, item.Margin.Top + 4, item.Margin.Right, item.Margin.Bottom);
         AppBarButton untimed = null!;
         void ShowDetails()
         {
@@ -360,10 +385,20 @@ internal sealed partial class Workspace
         Place(layout, progress, 1);
         Place(layout, form, 2);
         var pane = new ScrollViewer { Content = layout };
-        pane.SizeChanged += (_, e) => (layout.MinHeight, body.MaxHeight) = (e.NewSize.Height, Math.Max(160, e.NewSize.Height));
+        pane.SizeChanged += (_, e) =>
+        {
+            layout.MinHeight = e.NewSize.Height;
+            FitOriginal();
+        };
+        // Recipients, files, notices and larger text all take room from the text and from the message below it.
+        layout.SizeChanged += (_, _) => FitOriginal();
+        space.SizeChanged += (_, _) => FitOriginal();
         AutomationProperties.SetName(pane, "Message editor");
-        var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote);
-        Place(readerPane, pane, 1);
+        var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote,
+            space, NameOriginal);
+        // Before the message it answers, on screen and for the Tab key.
+        Grid.SetRow(pane, 1);
+        readerPane.Children.Insert(readerPane.Children.IndexOf(reading), pane);
         // Writing doesn't wait for this. The row reports a failure, and sending asks again.
         _ = Run(async () => { try { await session.Tracking.Load(); } catch (MailException) { } });
         _ = Run(() => OfferPrepared(editing));
@@ -373,7 +408,6 @@ internal sealed partial class Workspace
             Enter(draft.To.Length == 0 ? to : body);
         }
         else ArrangeComposer();
-        if (draft.ThreadId is string thread) await ShowBehind(editing, new(draft.AccountId, thread));
         await ShowTrouble(editing);
     }
 
@@ -383,19 +417,11 @@ internal sealed partial class Workspace
         session.Sender.Equals(account.Email, StringComparison.OrdinalIgnoreCase) && account.Name.Trim() is var name &&
         !name.Equals(account.Email, StringComparison.OrdinalIgnoreCase) ? name : "";
 
-    // The conversation being answered stays readable below the reply.
-    private async Task ShowBehind(Editing open, ThreadKey key)
-    {
-        reader.Children.Clear();
-        var messages = await Messages(key);
-        if (composer != open) return;
-        ShowThread(messages, below: true);
-        ShowNewest();
-    }
-
     // What the provider did with this draft, and what can be done about it. Writing, sending and discarding go on as usual.
+    // This also runs while the draft stays open, so newer mail shows up beside the message being answered.
     private async Task ShowTrouble(Editing open)
     {
+        _ = Run(() => ShowAnswered(open));
         if (!open.Session.Stored) return;
         var id = open.Session.Current.Id;
         // A settings error must not hide a missing or already sent draft.
@@ -509,13 +535,17 @@ internal sealed partial class Workspace
     {
         double scale = display.TextScaleFactor;
         bool open = composer != null;
-        bool thread = composer?.Session.Current.ThreadId != null && root.ActualWidth >= 641 * scale && root.ActualHeight >= 720 * scale;
         if (composer != null) composer.Layout.MaxWidth = PageWidth * scale + 32;
         commands.Visibility = Shown(!open);
-        reading.Visibility = Shown(!open || thread);
-        edge.Visibility = Shown(thread);
-        composeRow.Height = open ? new(3, GridUnitType.Star) : new(0);
-        readingRow.Height = !open || thread ? new(open ? 2 : 1, GridUnitType.Star) : new(0);
+        composeRow.Height = open ? new(1, GridUnitType.Star) : new(0);
+        // The message below a draft takes only the height it needs. FitOriginal sets the most it may have.
+        readingRow.Height = open ? GridLength.Auto : new(1, GridUnitType.Star);
+        // Padding would cut off scrolled text, and here every line counts.
+        reading.Padding = open ? new(16, 0, 16, 0) : new(16, 12, 16, 32);
+        // With two areas to write and read in, the frame shows which one the keys move.
+        reading.UseSystemFocusVisuals = open || panes;
+        if (open) { FitOriginal(); return; }
+        (reading.Visibility, edge.Visibility, reading.MaxHeight) = (Visibility.Visible, Visibility.Collapsed, double.PositiveInfinity);
     }
 
     // Text is saved while it is typed, so leaving a draft keeps it. False means it could not be saved and stays open.
@@ -551,11 +581,12 @@ internal sealed partial class Workspace
         composer = null;
         shown = null;
         reader.Children.Clear();
+        reading.ClearValue(AutomationProperties.NameProperty);
         ArrangeComposer();
     }
 
     // Back to where the message was started: the conversation it answers, or the list.
-    private async Task Finish(Entry? origin, string? message = null)
+    private async Task Finish(Entry? origin, string? message = null, bool reload = true)
     {
         if (!panes && origin != null)
         {
@@ -564,7 +595,9 @@ internal sealed partial class Workspace
                 ShowNewest();
                 Enter(reading);
             }
-            await Load();
+            // An untouched reply made no list change. Keep its selection
+            // and avoid racing a hidden reload against the Back action.
+            if (reload) await Load();
         }
         else
         {
@@ -582,7 +615,7 @@ internal sealed partial class Workspace
     {
         if (composer is not Editing open) return;
         bool kept = open.Session.Dirty || open.Session.Stored;
-        if (await Leave()) await Finish(open.Origin, kept && place.Kind != Kind.Drafts ? "Draft saved." : null);
+        if (await Leave()) await Finish(open.Origin, kept && place.Kind != Kind.Drafts ? "Draft saved." : null, reload: kept);
     }
 
     private async Task Send()

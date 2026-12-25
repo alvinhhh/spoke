@@ -6,13 +6,108 @@ using Microsoft.UI.Xaml.Input;
 
 namespace Spoke.Desktop;
 
-// The message a reply answers and the conversation around it, in one dialog. File contents are fetched only on Save and stay out of the draft.
+// The message a reply answers, below the draft and in full in a dialog with the conversation around it.
+// File contents are fetched only on Save and stay out of the draft.
 internal sealed partial class Workspace
 {
     private readonly QuerySlot originals = new();
 
-    private Task ShowOriginal() => ShowSources(false);
+    // What stands below a draft. Without the message, the notice says why.
+    private sealed record Answered(Message? Message, TextBlock Notice);
+
+    // Brings back what was hidden below the draft. If it is there already, or has no room, it opens in full.
+    private Task ShowOriginal()
+    {
+        if (composer is not Editing { Hidden: true, Fits: true, Answered: not null } open) return ShowSources(false);
+        open.Hidden = false;
+        FitOriginal();
+        return Task.CompletedTask;
+    }
     private Task ShowConversation() => ShowSources(true);
+
+    private Task ToggleOriginal()
+    {
+        if (composer is not Editing open || reading.Visibility != Visibility.Visible) return ShowOriginal();
+        open.Hidden = true;
+        FitOriginal();
+        return Task.CompletedTask;
+    }
+
+    // Reads the exact message the draft answers, which need not be the newest. Reading it again changes only what differs,
+    // so a selection and the scroll position stay.
+    private async Task ShowAnswered(Editing open)
+    {
+        if (composer != open || open.Session.Current is not { ThreadId: string thread } draft) return;
+        ReplySource? original = null;
+        var missing = "";
+        try { original = await mail.ReplySource(new(draft.AccountId, thread), draft.Id); }
+        // No other message may stand in for it.
+        catch (MailException e) when (e.Code is "originalGone" or "originalChanged") { missing = e.Message; }
+        // What is there stays. The dialog reports the problem to whoever asks for more.
+        catch (MailException) { return; }
+        if (composer != open || open.Session.Current is var now && (now.Id != draft.Id || now.ThreadId != thread)) return;
+
+        var message = original?.Message;
+        var notice = original?.NewerNotice ?? missing;
+        if (open.Answered is Answered before && (before.Message is Message old && message != null ? Same(old, message) : before.Message == message))
+        {
+            // Rewriting the same words would make a screen reader repeat them.
+            if (before.Notice.Text != notice) SetNote(before.Notice, notice);
+            return;
+        }
+        bool inside = HasFocus(reading);
+        var note = Theme.Text("");
+        AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
+        SetNote(note, notice);
+        var content = Column(4);
+        content.Margin = new(0, 12, 0, 12);
+        if (message != null) content.Children.Add(Head(message, When(message.At)));
+        content.Children.Add(note);
+        if (message != null)
+        {
+            if (message.Labels.Contains("spoke:body-unavailable")) content.Children.Add(Theme.Text("Part of this message is unavailable."));
+            var body = message.Body.Length == 0 ? Theme.Text("(Empty)") : BodyText(message);
+            body.Margin = new(0, 2, 0, 0);
+            content.Children.Add(body);
+            foreach (var row in AttachmentRows(message, () => composer == open)) content.Children.Add(row);
+        }
+        reader.Children.Clear();
+        reader.Children.Add(content);
+        AutomationProperties.SetName(reading, "Message being answered");
+        (open.Answered, open.Placed) = (new(message, note), false);
+        FitOriginal();
+        if (inside && reading.Visibility == Visibility.Visible) Enter(reading);
+    }
+
+    // Divides the height between the draft and the message it answers. The fields and at least five lines of the draft come first.
+    // If too little is left to read in, the message waits in its dialog. A short message leaves the rest to the draft.
+    private void FitOriginal()
+    {
+        if (composer is not Editing open) return;
+        double scale = display.TextScaleFactor, least = 128 * scale;
+        double fields = open.Layout.ActualHeight - open.Space.ActualHeight, room = readerPane.ActualHeight - fields;
+        double height = Math.Floor(Math.Min(room - least, room * 0.52));
+        open.Fits = open.Layout.ActualHeight > 0 && height >= 96 * scale;
+        bool show = open.Fits && !open.Hidden && open.Answered != null && open.Session.Current.ThreadId != null;
+
+        // The focus must not go with it.
+        if (!show && HasFocus(reading)) open.Body.Focus(FocusState.Programmatic);
+        (reading.Visibility, edge.Visibility) = (Shown(show), Shown(show));
+        if (show && Math.Abs(reading.MaxHeight - height) >= 1) reading.MaxHeight = height;
+        open.NameOriginal(show);
+        if (show && !open.Placed)
+        {
+            open.Placed = true;
+            // The page that was here before can have been scrolled. This has to wait until the new text has its size.
+            DispatcherQueue.TryEnqueue(() => { if (composer == open) reading.ChangeView(null, 0, null, true); });
+        }
+
+        // The text scrolls by itself while the fields leave it enough room. In a smaller window the whole form scrolls.
+        open.Body.MinHeight = show ? 128 : 160;
+        double free = Math.Floor(open.Pane.ActualHeight - fields);
+        double most = free >= least - 1 ? free : Math.Max(160, open.Pane.ActualHeight);
+        if (Math.Abs(open.Body.MaxHeight - most) >= 1) open.Body.MaxHeight = most;
+    }
 
     // Opens at either of the two. The other one takes its place in the same dialog, so one Esc always returns to the reply.
     private async Task ShowSources(bool conversation)

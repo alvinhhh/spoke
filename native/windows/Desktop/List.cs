@@ -49,7 +49,7 @@ internal sealed partial class Workspace
     private CollectionViewSource grouped = null!;
     private ResultGroups<Day> days = [];
     private Dictionary<string, string> labels = [];
-    private Button more = null!, quickStar = null!, quickRead = null!;
+    private Button more = null!, quickStar = null!, quickRead = null!, quickTrash = null!;
     private (ListViewItem Item, Grid Slot, UIElement End, Entry Row)? hover;
     private DateTime today = DateTime.Today;
     private bool rebuilding, lines;
@@ -100,7 +100,8 @@ internal sealed partial class Workspace
 
         quickStar = Quick("\uE734", "Star", "S", ToggleStar);
         quickRead = Quick("\uE8C3", "Mark as read", "U", ToggleRead);
-        foreach (var button in new[] { Quick("\uE7B8", "Archive", "E", Archive), quickStar, quickRead, Quick("\uE74D", "Move to trash", "Delete", Trash) })
+        quickTrash = Quick("\uE74D", "Move to trash", "Delete", Trash);
+        foreach (var button in new[] { Quick("\uE7B8", "Archive", "E", Archive), quickStar, quickRead, quickTrash })
             strip.Children.Add(button);
 
         list.ContainerContentChanging += (_, e) =>
@@ -251,8 +252,14 @@ internal sealed partial class Workspace
             }
             var current = query == "" ? place : new("Search", View.All);
             heading.Text = current.Name;
-            AutomationProperties.SetItemStatus(menu, current.Name);
-            mailboxNote.Text = AccountId is string id ? Owner(id).Email : sample ? "Sample" : accounts.Length > 1 ? "All accounts" : "";
+            string scope = AccountId is string id ? labels.GetValueOrDefault(id, Owner(id).Email)
+                : accounts.Length == 1 ? accounts[0].Email : "All accounts";
+            string address = AccountId is string selected ? Owner(selected).Email : scope;
+            if (searchScope.Text != scope) searchScope.Text = scope;
+            if (searching) ShowGuideKeys(HasFocus(search));
+            AutomationProperties.SetItemStatus(menu, current.Name + ", " + address);
+            ToolTipService.SetToolTip(menu, address);
+            mailboxNote.Text = sample ? scope + " · Sample" : address;
             if (MailShown) Title = current.Name + " - Spoke";
             if (today != DateTime.Today) archived = null;
             today = DateTime.Today;
@@ -546,7 +553,8 @@ internal sealed partial class Workspace
         if (Equals(hover?.Item, sender)) Reveal(null);
     }
 
-    // One strip of buttons moves to the row under the pointer and covers its time and mailbox.
+    // Replace the timestamp and indicators on hover. The mailbox stays
+    // visible when deciding which conversation to archive or trash.
     private void Reveal(ListViewItem? item)
     {
         if (hover is (_, var slot, var end, _))
@@ -560,6 +568,8 @@ internal sealed partial class Workspace
         ((FontIcon)quickStar.Content).Glyph = row.Starred ? "\uE735" : "\uE734";
         Name(quickRead, row.Unread ? "Mark as read" : "Mark as unread", "U");
         var next = (Item: item, Slot: (Grid)cell.FindName("Slot"), End: (UIElement)cell.FindName("End"), Row: row);
+        bool narrow = !lines && cell.ActualWidth < 430 * display.TextScaleFactor;
+        quickStar.Visibility = quickTrash.Visibility = Shown(!narrow);
         next.Slot.Children.Add(strip);
         next.End.Opacity = 0;
         hover = next;

@@ -65,6 +65,13 @@ function Wait-Until([string] $What, [int] $Seconds, [scriptblock] $Test) {
         if ($script:ui.Problem) { $reason = ' ' + $script:ui.Problem }
         if ($script:ui.Exists($text, "Couldn$([char]0x2019)t open mail on this device")) { $reason = ' Spoke could not open its local mail store.' }
     }
+    if ($script:ui -and $What -like '*personal sample message*') {
+        $loaded = -not $script:ui.RowAbsent($weekend)
+        $combined = $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample'))
+        $editing = $script:ui.Shows($button, 'Close search')
+        $selected = $script:ui.RowSelected($quote)
+        $reason += " Personal row present=$loaded, combined scope=$combined, search=$editing, work row selected=$selected."
+    }
     throw "Timed out after $Seconds seconds waiting for $What.$reason"
 }
 
@@ -117,6 +124,10 @@ function Test-SearchAndReturn {
     Wait-Until 'keyboard focus in the empty search field' $StepSeconds { $script:ui.SearchQuote($false, $false) }
     Wait-Until 'local results while typing' $StepSeconds {
         $script:ui.ShowsParts($row, $quote) -and $script:ui.RowAbsent($weekend)
+    }
+    Wait-Until 'search-specific shortcuts' $StepSeconds {
+        $script:ui.Shows($text, 'Results') -and $script:ui.Shows($text, 'Close search') -and
+            -not $script:ui.Shows($text, 'Archive')
     }
     Save-Screenshot 'search'
     Wait-Until 'Enter in the search field' $StepSeconds { $script:ui.SearchQuote($true, $false) }
@@ -179,8 +190,18 @@ function Open-Reply([switch] $Keyboard) {
     else { Wait-Until 'the reply button' $StepSeconds { $script:ui.Press('Reply') } }
     Wait-Until 'a reply from the work address to Maya' $StepSeconds { $script:ui.Writes($from, 'maya@paper.example', "Re: $subject") }
 
+    # The message being answered is there without a click, with its sender, price and question. The focus stays in the draft.
+    Wait-Until 'the corrected quote below the reply' $StepSeconds {
+        $script:ui.AreaHolds('Message being answered', [string[]] ('Hi Alex,',
+            'The new quote is USD 650 for all 400 copies, including delivery.',
+            'Could you confirm whether you want to go ahead by Friday?'))
+    }
+    Wait-Until 'the sender of the message being answered' $StepSeconds {
+        $script:ui.AreaHolds('Message being answered', [string[]] ('Maya Patel <maya@paper.example>'))
+    }
+    if ($script:ui.AreaHolds('Message being answered', [string[]] ('USD 800'))) { throw 'The first estimate also shows below the reply.' }
     Wait-Until 'the reply header actions' $StepSeconds {
-        $script:ui.Shows($button, 'Show original') -and $script:ui.Shows($button, 'Show conversation') -and
+        $script:ui.Shows($button, 'Hide original') -and $script:ui.Shows($button, 'Show conversation') -and
             $script:ui.Shows($button, 'Add Cc and Bcc')
     }
     # The signature has this name too, but only inside the message field.
@@ -212,6 +233,30 @@ function Test-ReplySources {
     $corrected = [string[]] ('Hi Alex,', 'The new quote is USD 650 for all 400 copies, including delivery.')
     $estimate = [string[]] ('Hi Alex,', 'The first estimate for 400 copies of Field Notes is USD 800.')
 
+    # The last two places are the subject and the message, each as left, top, width and height.
+    function Get-Heights {
+        $layout = $script:ui.EditorLayout('alex@northwind.example')
+        if (-not $layout) { return [double[]] (0, 0) }
+        return [double[]] ($layout.Split(' ')[-2, -1] | ForEach-Object { $_.Split(',')[3] })
+    }
+    # Hiding the message being answered gives its room to the draft, and showing it takes back no more than that.
+    $answered = 'Message being answered'
+    $script:both = [double[]] (0, 0)
+    Wait-Until 'usable room for the draft above the original' $StepSeconds {
+        $script:both = Get-Heights
+        $script:both[0] -gt 0 -and $script:both[1] -ge 3 * $script:both[0]
+    }
+    Wait-Until 'the button that hides the original' $StepSeconds { $script:ui.Press('Hide original') }
+    Wait-Until 'the draft to use the room of the original' $StepSeconds {
+        $script:ui.Shows($button, 'Show original') -and (Get-Heights)[1] -ge $script:both[1] + 2 * $script:both[0]
+    }
+    if ($script:ui.AreaHolds($answered, $corrected)) { throw 'The hidden original is still on screen.' }
+    Wait-Until 'the button that brings back the original' $StepSeconds { $script:ui.Press('Show original') }
+    Wait-Until 'the original below the draft as before' $StepSeconds {
+        $script:ui.Shows($button, 'Hide original') -and $script:ui.AreaHolds($answered, $corrected) -and
+            [Math]::Abs((Get-Heights)[1] - $script:both[1]) -le 2
+    }
+
     # One step from the reply to both quotes.
     Wait-Until 'the button that shows the conversation' $StepSeconds { $script:ui.Press('Show conversation') }
     Wait-Until 'the corrected quote in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $corrected) }
@@ -220,7 +265,7 @@ function Test-ReplySources {
     Save-Screenshot 'conversation'
     Assert-BackInReply $conversation
 
-    # The original is the corrected quote alone.
+    # The original is the corrected quote alone. With it already below the draft, the keys open it in full.
     Wait-Until 'Ctrl+Shift+O in the reply' $StepSeconds { $script:ui.ShowOriginal() }
     Wait-Until 'the corrected quote as the original' $StepSeconds { $script:ui.AreaHolds($original, $corrected) }
     if ($script:ui.AreaHolds($original, $estimate)) { throw 'The original also shows the first estimate.' }
@@ -291,11 +336,15 @@ try {
     Wait-Until 'the sample inbox button' $StepSeconds { $script:ui.Press('Try sample inbox') }
     Assert-SampleInbox $StepSeconds
     Wait-Until 'inbox keyboard shortcuts' $StepSeconds { $script:ui.Shows($button, 'Hide keyboard shortcuts') }
+    Wait-Until 'the combined account scope' $StepSeconds {
+        $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample'))
+    }
     Save-Screenshot 'inbox'
-    Wait-Until 'the control to hide the shortcuts' $StepSeconds { $script:ui.Press('Hide keyboard shortcuts') }
-    Wait-Until 'the list to reclaim the shortcut row' $StepSeconds { $script:ui.Absent($button, 'Hide keyboard shortcuts') }
     Write-Output 'Passed: the sample inbox lists work and personal mail.'
     Test-SearchAndReturn
+    Wait-Until 'the list shortcut guide after closing search' $StepSeconds { $script:ui.Shows($text, 'Archive') }
+    Wait-Until 'the control to hide the shortcuts' $StepSeconds { $script:ui.Press('Hide keyboard shortcuts') }
+    Wait-Until 'the list to reclaim the shortcut row' $StepSeconds { $script:ui.Absent($button, 'Hide keyboard shortcuts') }
     Write-Output 'Passed: typing filters the inbox, Enter focuses the result and Esc returns focus to the inbox.'
 
     Open-Quote

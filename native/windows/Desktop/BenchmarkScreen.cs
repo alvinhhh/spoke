@@ -13,6 +13,10 @@ internal sealed class BenchmarkTrial(string name, Func<bool> goal)
 {
     public string Name => name;
     public Func<bool> Goal => goal;
+    // UI-thread progress for diagnosing a timed list failure.
+    public BenchmarkPage? Expected { get; init; }
+    public int Fills, Frames, FramesSinceFill;
+    public string LastFrame = "none";
     // Where on the screen to look. Unknown before the first list has a place.
     public RectInt32? Place;
     public VirtualKey Key;

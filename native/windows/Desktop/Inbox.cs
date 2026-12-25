@@ -40,6 +40,7 @@ internal sealed partial class Workspace
     private readonly ColumnDefinition listColumn = new(), dividerColumn = new(), readerColumn = new();
     private readonly ScrollViewer settings = new() { Visibility = Visibility.Collapsed, IsTabStop = true };
     private readonly TextBlock heading = Theme.Text("Inbox", Theme.Heading), mailboxNote = Theme.Text("", Theme.Secondary);
+    private readonly TextBlock searchScope = Theme.Text("", Theme.Secondary);
     private readonly MenuFlyout folders = new() { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
     private readonly CommandBar tools = Toolbar();
     private Button menu = null!, outbox = null!, shortcuts = null!;
@@ -138,7 +139,11 @@ internal sealed partial class Workspace
         arrow.VerticalAlignment = VerticalAlignment.Center;
         var location = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 9 };
         location.Children.Add(heading);
+        location.Children.Add(searchScope);
         location.Children.Add(arrow);
+        searchScope.Visibility = Visibility.Collapsed;
+        searchScope.TextTrimming = TextTrimming.CharacterEllipsis;
+        mailboxNote.TextTrimming = TextTrimming.CharacterEllipsis;
         menu = new Button
         {
             Content = location, Style = Theme.Get<Style>(Theme.Subtle), Flyout = folders,
@@ -152,7 +157,7 @@ internal sealed partial class Workspace
         shortcuts.Content = command;
         Name(shortcuts, "Commands and shortcuts", "Ctrl+K");
         folders.Opening += (_, _) => FillFolders();
-        foreach (var note in new[] { heading, mailboxNote })
+        foreach (var note in new[] { heading, mailboxNote, searchScope })
             (note.TextWrapping, note.VerticalAlignment) = (TextWrapping.NoWrap, VerticalAlignment.Center);
         outbox = Action("", () => Go(Kind.Outbox), quiet: true);
         outbox.Visibility = Visibility.Collapsed;
@@ -180,17 +185,34 @@ internal sealed partial class Workspace
     }
 
     private readonly Grid guide = new() { Visibility = Visibility.Collapsed };
-    private readonly StackPanel moreKeys = new() { Orientation = Orientation.Horizontal, Spacing = 20 };
+    private readonly StackPanel listKeys = KeyGroup(), moreKeys = KeyGroup(), editKeys = KeyGroup(), resultKeys = KeyGroup();
+    private readonly TextBlock submitLabel = Theme.Text("Results", Theme.Secondary);
+    private StackPanel openKey = null!;
+
+    private static StackPanel KeyGroup() => new() { Orientation = Orientation.Horizontal, Spacing = 20 };
+
+    private void ShowGuideKeys(bool editing)
+    {
+        if (guide.Visibility != Visibility.Visible) return;
+        listKeys.Visibility = Shown(!searching || !editing);
+        editKeys.Visibility = Shown(searching && editing);
+        resultKeys.Visibility = Shown(searching && !editing);
+        if (searching && editing)
+        {
+            string next = Query != "" && Scope.Any(a => a.SearchesOnline) ? "Search server" : "Results";
+            if (submitLabel.Text != next) submitLabel.Text = next;
+        }
+    }
 
     private Grid BuildShortcutGuide()
     {
-        static StackPanel KeyHint(string key, string action)
+        static StackPanel KeyHint(string key, string action, TextBlock? label = null)
         {
             var pair = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
             var letter = Theme.Text(key, Theme.Secondary);
             letter.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
             pair.Children.Add(letter);
-            pair.Children.Add(Theme.Text(action, Theme.Secondary));
+            pair.Children.Add(label ?? Theme.Text(action, Theme.Secondary));
             return pair;
         }
         var keys = new StackPanel
@@ -198,19 +220,29 @@ internal sealed partial class Workspace
             Orientation = Orientation.Horizontal, Spacing = 20, Margin = new(40, 4, 40, 4),
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
         };
-        keys.Children.Add(KeyHint("J", "Next"));
-        keys.Children.Add(KeyHint("K", "Previous"));
-        keys.Children.Add(KeyHint("Enter", "Open"));
-        keys.Children.Add(KeyHint("R", "Reply"));
-        keys.Children.Add(KeyHint("E", "Archive"));
+        listKeys.Children.Add(KeyHint("J", "Next"));
+        listKeys.Children.Add(KeyHint("K", "Previous"));
+        openKey = KeyHint("Enter", "Open");
+        listKeys.Children.Add(openKey);
+        listKeys.Children.Add(KeyHint("R", "Reply"));
+        listKeys.Children.Add(KeyHint("E", "Archive"));
         moreKeys.Children.Add(KeyHint("H", "Snooze"));
         moreKeys.Children.Add(KeyHint("Z", "Undo"));
-        keys.Children.Add(moreKeys);
+        listKeys.Children.Add(moreKeys);
+        editKeys.Children.Add(KeyHint("Enter", "", submitLabel));
+        editKeys.Children.Add(KeyHint("Esc", "Close search"));
+        resultKeys.Children.Add(KeyHint("Esc", "Close search"));
+        editKeys.Visibility = resultKeys.Visibility = Visibility.Collapsed;
+        keys.Children.Add(listKeys);
+        keys.Children.Add(editKeys);
+        keys.Children.Add(resultKeys);
         var hide = IconButton("\uE711", "Hide keyboard shortcuts");
         hide.HorizontalAlignment = HorizontalAlignment.Right;
+        hide.AllowFocusOnInteraction = false;
         hide.Click += async (_, _) =>
         {
-            FocusList();
+            if (searching && !HasFocus(list)) Enter(search);
+            else FocusList();
             await Run(() => Restyle(look with { ShowShortcuts = false }));
         };
         guide.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle"), VerticalAlignment = VerticalAlignment.Top });
@@ -322,10 +354,16 @@ internal sealed partial class Workspace
         double side = Math.Max(width < 641 * scale ? 0 : 12, (width - ListWidth * scale) / 2);
         // Align the folder with the first sender. Keep the menu reachable while searching.
         toolbar.Margin = new(side + (searching ? 4 : 20), 0, side, 0);
-        shortcuts.Visibility = Shown(width - 2 * side >= 760 * scale);
+        double units = (width - 2 * side) / scale;
+        shortcuts.Visibility = Shown(units >= 760);
+        searchScope.MaxWidth = Math.Clamp(units - 456, 68, 172) * scale;
+        searchScope.Visibility = Shown(searching && units >= 545);
+        tools.Visibility = Shown(!searching || units >= 545);
         guide.Margin = new(side, 0, side, 0);
-        guide.Visibility = Shown(look.ShowShortcuts && !searching && place == Inbox && width - 2 * side >= 480 * scale);
-        moreKeys.Visibility = Shown(width - 2 * side >= 650 * scale);
+        guide.Visibility = Shown(look.ShowShortcuts && (searching || place == Inbox) && units >= 480);
+        moreKeys.Visibility = Shown(!searching && units >= 650);
+        openKey.Visibility = Shown(!panes && (!searching || units >= 565));
+        ShowGuideKeys(searching && HasFocus(search));
         notes.Margin = new(side + 32, 0, side + 16, 0);
         list.Padding = new(side, 0, side, 24);
         UseLines(width - 2 * side >= 720 * scale);

@@ -185,7 +185,7 @@ internal sealed partial class Workspace
         if (row.Fold is not Disclosure fold) return;
         var message = row.Message;
         while (row.Children.Count > 1) row.Children.RemoveAt(row.Children.Count - 1);
-        var time = (message.Unread ? "Unread · " : "") + When(message.At);
+        var time = (message.Unread ? "Unread · " : "") + Soon(message.At);
         var spoken = new List<string> { fold.Expanded ? Sender(message) : Flat(message.SenderName) is { Length: > 0 } name ? name : message.From };
         if (message.Unread) spoken.Add("Unread");
         spoken.Add(When(message.At));

@@ -15,7 +15,9 @@ internal sealed partial class Workspace
     private bool searching, settingQuery;
     private bool composing;
 
-    private string Query => search.Text.Trim();
+    // AutoSuggestBox can publish the last edit after Escape has already
+    // dismissed it. A hidden field never scopes a refresh or a reply.
+    private string Query => searching ? search.Text.Trim() : "";
     private (Mail Store, Account[] Accounts, string? Id) SearchMailbox => (mail, accounts, AccountId);
 
     private Grid BuildSearch()
@@ -33,8 +35,10 @@ internal sealed partial class Workspace
             SearchEdited();
             if (suggestOnCommit && HasFocus(search)) SuggestSearches();
         }
+        search.LostFocus += (_, _) => ShowGuideKeys(false);
         search.GotFocus += (_, e) =>
         {
+            ShowGuideKeys(true);
             if (e.OriginalSource is not TextBox box) return;
             results.CancelFocus();
             if (box == input) return;
@@ -69,8 +73,8 @@ internal sealed partial class Workspace
         };
         var filter = IconButton("\uE71C", "Search filters");
         filter.Flyout = searches;
-        var close = IconButton("\uE711", "Close search", "Esc");
-        close.Click += async (_, _) => await Run(CloseSearch);
+        var close = Action("Cancel", CloseSearch, quiet: true);
+        Name(close, "Close search", "Esc");
         finder.ColumnDefinitions.Add(new());
         finder.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         finder.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -83,6 +87,7 @@ internal sealed partial class Workspace
     private void SearchEdited()
     {
         if (!searching || closing || mail == null || settingQuery) return;
+        ShowGuideKeys(HasFocus(search));
         results.CancelFocus();
         if (results.Matches(mail, accounts, AccountId, Query)) return;
         PrepareResults();
@@ -94,6 +99,7 @@ internal sealed partial class Workspace
     private void Searching(bool on)
     {
         results.CancelFocus();
+        if (on && !searching && search.Text.Length > 0) search.Text = "";
         searching = on;
         if (!on)
         {

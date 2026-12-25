@@ -123,6 +123,11 @@ public sealed record ReplySource([property: JsonRequired] Message Message, [prop
         <= 0 => "", 1 => "1 newer message in this conversation", _ => $"{Newer} newer messages in this conversation"
     };
 }
+// Some stored messages of a reply's conversation, newest first. Both have to be there, so that older messages are never left out silently.
+public sealed record ConversationPage([property: JsonRequired] Message[] Messages, [property: JsonRequired] bool More)
+{
+    internal const int Most = 8;
+}
 public enum SavedReply { Cancel, Continue, New }
 public enum Provider { Gmail, Graph, Imap, Pop3 }
 public sealed record Mutation
@@ -162,8 +167,10 @@ public sealed class MailException(string code) : Exception(code switch
     "chooseSender" => "Choose which address to send from.",
     "tooLarge" => "Attachments can total 18 MB per message. Remove a file first.",
     "changed" => "The draft changed. Review it again.",
-    "originalGone" => "The original message for this reply isn’t available on this device.",
+    "originalGone" => "The original message for this reply couldn’t be identified on this device.",
     "originalChanged" => "The original message changed after this reply was started. Check the conversation.",
+    "conversationGone" => "No messages from this conversation are available on this device.",
+    "conversationChanged" => "This conversation changed. Try again to load it from the newest message.",
     "snippetName" => "Enter a name of up to 80 characters.",
     "snippetText" => "Enter a text of up to 10,000 characters.",
     "snippetHidden" => "There are hidden characters in this snippet, which can come along with pasted text. Remove them to save it.",

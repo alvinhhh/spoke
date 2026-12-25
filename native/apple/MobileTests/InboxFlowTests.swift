@@ -131,6 +131,23 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testReviewConversationDoesNotReplaceAnOriginalOrChangeTheDraft() async throws {
+        try await withInbox { mail, _ in
+            let session = try await reply(to: quote, in: mail)
+            let draft = session.draft
+            let original = try await session.original()
+            let page = try await session.conversation()
+            XCTAssertEqual(page.messages.map(\.id), ["q2", "q1"])
+            XCTAssertFalse(page.more)
+            XCTAssertEqual(page.messages.first, original.message)
+            let earlier = try await session.conversation(before: ReplyBoundary(original.message))
+            XCTAssertEqual(earlier.messages.map(\.id), ["q1"])
+            XCTAssertEqual(session.draft, draft)
+            XCTAssertEqual(session.sender, "alex@northwind.example")
+            XCTAssertEqual(mail.selection, quote)
+        }
+    }
+
     func testSwitchingAccountsCancelsAnOpeningReply() async throws {
         try await withInbox { mail, _ in
             mail.open(quote, showMobile: true)

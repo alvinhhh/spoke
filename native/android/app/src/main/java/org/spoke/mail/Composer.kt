@@ -5,6 +5,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -94,7 +96,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     var scheduling by remember { mutableStateOf(false) }
     var reminding by remember { mutableStateOf(false) }
     var inserting by remember(editor) { mutableStateOf(false) }
-    var showingOriginal by remember(editor, draft.key, draft.id) { mutableStateOf(false) }
+    var showingOriginal by remember(editor, draft.key, draft.id, draft.revision) { mutableStateOf(false) }
     // The encrypted draft owns the text. Keep only this editor's selection and IME session in memory.
     var input by remember(editor) { mutableStateOf(bodyValue(draft.body)) }
     val body = if (input.text == draft.body) input else bodyValue(draft.body)
@@ -168,7 +170,9 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         }
     }
 
-    if (showingOriginal && vm.editor === editor) OriginalMessage(vm, editor, clock) { showingOriginal = false }
+    if (showingOriginal && vm.editor === editor) key(editor, draft.key, draft.id, draft.revision) {
+        OriginalMessage(vm, editor, clock) { showingOriginal = false }
+    }
     editor.deviceWriter?.let { DeviceComposer(editor, it, clock) }
     editor.writer?.let { EndpointComposer(editor, it, clock) }
     editor.pairedWriter?.let { PairingComposer(editor, it, clock, vm.now(), editor::stopWriting) }
@@ -330,43 +334,91 @@ private object AddressSize : TextAutoSize {
 
 /** Keep the editor mounted and the read scoped to this dialog. Closing it cancels an unfinished lookup. */
 @Composable private fun OriginalMessage(vm: Mailbox, editor: Editor, clock: Clock, dismiss: () -> Unit) {
-    var source by remember { mutableStateOf<ReplySource?>(null) }
-    var problem by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(editor) {
-        try { source = editor.original() }
-        catch (e: CancellationException) { throw e }
-        catch (e: Exception) {
-            problem = when (e.code) {
-                "unavailable" -> "The original message is unavailable."
-                "conflict" -> "The original message has changed. Check the conversation before sending."
-                else -> "Couldn’t open the original message. Try again."
-            }
+    var conversation by remember { mutableStateOf(false) }
+    var cursors by remember { mutableStateOf(emptyList<ReplyCursor>()) }
+    var attempt by remember { mutableIntStateOf(0) }
+    val path = cursors
+    val before = path.lastOrNull()
+    // A fresh composition drops the previous page, its file pickers and its scroll position.
+    key(conversation, before, attempt) {
+        var source by remember { mutableStateOf<ReplySource?>(null) }
+        var page by remember { mutableStateOf<ReplyConversation?>(null) }
+        var problem by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(Unit) {
+            if (vm.editor !== editor) return@LaunchedEffect
+            try {
+                if (conversation) {
+                    val result = editor.conversation(before)
+                    if (vm.editor === editor) page = result
+                } else {
+                    val result = editor.original()
+                    if (vm.editor === editor) source = result
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (vm.editor === editor) problem = e.code }
         }
-    }
-    AlertDialog(onDismissRequest = dismiss, text = {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Heading("Original message")
-            val result = source
-            if (result == null) {
-                Text(problem ?: "Loading…", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            } else {
-                result.notice?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
-                val message = result.message
-                SelectionContainer {
-                    Column(Modifier.fillMaxWidth()) {
-                        Text(message.subject.ifBlank { "No subject" }, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-                        if (message.senderName.isNotBlank()) Text(message.senderName, Modifier.padding(top = 8.dp))
-                        Text(message.from)
-                        Text(clock.full(message.at), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        HorizontalDivider(Modifier.padding(vertical = 12.dp))
-                        if ("spoke:body-unavailable" in message.labels) Text("Part of this message is unavailable.")
-                        Text(message.body.ifBlank { "No message text" }, style = MaterialTheme.typography.bodyLarge)
+        val title = if (conversation) "Cached conversation" else "Original message"
+        val error = problem
+        val exact = source
+        val cached = page
+        AlertDialog(onDismissRequest = dismiss, text = {
+            LazyColumn(Modifier.fillMaxWidth().semantics { paneTitle = title }, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                item { Heading(title) }
+                if (before != null) item {
+                    TextButton(onClick = { cursors = path.dropLast(1) }) { Text("Newer messages") }
+                }
+                if (exact == null && cached == null) item {
+                    val text = when {
+                        error == null -> "Loading…"
+                        conversation -> when (error) {
+                            "unavailable" -> "No cached messages available."
+                            "conflict" -> "The conversation has changed."
+                            else -> "Couldn’t open the conversation."
+                        }
+                        error == "unavailable" -> "The original message is unavailable."
+                        error == "conflict" -> "The original message has changed. Check the conversation before sending."
+                        else -> "Couldn’t open the original message."
+                    }
+                    Text(text, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
+                exact?.notice?.let { item { Text(it, style = MaterialTheme.typography.titleSmall) } }
+                if (!conversation && (exact != null || error == "unavailable" || error == "conflict")) item {
+                    TextButton(onClick = { conversation = true }) { Text("Review conversation") }
+                }
+                if (error != null) item {
+                    val restart = before != null && (error == "conflict" || error == "unavailable")
+                    TextButton(onClick = { if (restart) cursors = emptyList() else attempt++ }) {
+                        Text(if (restart) "Show newest messages" else "Retry")
                     }
                 }
-                MessageFiles(vm, message, inset = 0.dp)
+                if (exact != null) item { ReplyMessage(vm, exact.message, clock) }
+                if (cached != null) {
+                    itemsIndexed(cached.messages) { index, message ->
+                        if (index > 0) HorizontalDivider(Modifier.padding(vertical = 12.dp))
+                        ReplyMessage(vm, message, clock)
+                    }
+                    cached.next?.let { next -> item {
+                        TextButton(onClick = { cursors = path + next }) { Text("Older messages") }
+                    } }
+                }
             }
+        }, confirmButton = { TextButton(onClick = dismiss) { Text("Back to draft") } })
+    }
+}
+
+@Composable private fun ReplyMessage(vm: Mailbox, message: Message, clock: Clock) {
+    SelectionContainer {
+        Column(Modifier.fillMaxWidth()) {
+            Text(message.subject.ifBlank { "No subject" }, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            if (message.senderName.isNotBlank()) Text(message.senderName, Modifier.padding(top = 8.dp))
+            Text(message.from)
+            Text(clock.full(message.at), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            HorizontalDivider(Modifier.padding(vertical = 12.dp))
+            if ("spoke:body-unavailable" in message.labels) Text("Part of this message is unavailable.")
+            Text(message.body.ifBlank { "No message text" }, style = MaterialTheme.typography.bodyLarge)
         }
-    }, confirmButton = { TextButton(onClick = dismiss) { Text("Back to draft") } })
+    }
+    MessageFiles(vm, message, inset = 0.dp)
 }
 
 /**

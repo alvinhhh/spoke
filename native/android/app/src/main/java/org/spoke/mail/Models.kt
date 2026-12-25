@@ -52,6 +52,7 @@ import kotlinx.serialization.Serializable
     val attachmentInfo: List<AttachmentInfo?> = emptyList(),
 ) {
     val sender get() = senderName.ifBlank { from }
+    val reviewable get() = id.isNotBlank() && folder != "drafts" && bcc.isEmpty() && attachments.all { it.data.isEmpty() }
     fun fileAt(index: Int): AttachmentInfo? = attachmentInfo.getOrNull(index)?.takeIf {
         attachmentInfo.size == attachments.size && it.bytes >= 0 && it.version.isNotBlank()
     }
@@ -73,6 +74,24 @@ import kotlinx.serialization.Serializable
         1 -> "1 newer message in this conversation"
         else -> "$newer newer messages in this conversation"
     }
+}
+/** Retain only the page boundary when moving past a group of cached messages. */
+internal class ReplyCursor(val id: String, val at: Long) {
+    fun precedes(message: Message): Boolean {
+        if (at != message.at) return at > message.at
+        // SQLite's binary UTF-8 order follows Unicode code points, unlike String.compareTo on the JVM.
+        var i = 0
+        while (i < id.length && i < message.id.length) {
+            val a = id.codePointAt(i)
+            val b = message.id.codePointAt(i)
+            if (a != b) return a > b
+            i += Character.charCount(a)
+        }
+        return id.length > message.id.length
+    }
+}
+@Serializable internal class ReplyConversation(val messages: List<Message>, val more: Boolean) {
+    val next get() = if (more) messages.last().let { ReplyCursor(it.id, it.at) } else null
 }
 @Serializable class Mutation private constructor(
     val kind: String, val value: Boolean? = null, val folder: String? = null, val label: String? = null,

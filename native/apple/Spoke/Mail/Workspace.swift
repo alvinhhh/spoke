@@ -784,6 +784,8 @@ extension Workspace {
         let delta: MailChange = try await engine.call(.init(op: "changes", since: cursor))
         guard engine === self.engine, cursor == observedChanges, delta.version != cursor else { return }
         observedChanges = delta.version
+        // A reply reopened from Drafts can belong to a different thread than the selection.
+        editor?.observeReplyChanges(delta)
         if delta.reset || accountId == nil || delta.keys.contains(where: { $0.accountId == accountId }) {
             refreshVisiblePage()
             if let key = selection, delta.reset || delta.keys.contains(key) {

@@ -1091,6 +1091,10 @@ internal static class ContractTests
         }
         answer = () => new ReplySource(NewMessage("m1") with { Folder = "drafts" }, 0);
         await Fails("originalChanged", Read);
+        answer = () => new ReplySource(NewMessage("m1") with { Bcc = ["hidden@example.com"] }, 0);
+        await Fails("originalChanged", Read);
+        answer = () => new ReplySource(NewMessage("m1") with { Attachments = [new("note.txt", "text/plain", "YQ==")] }, 0);
+        await Fails("originalChanged", Read);
         answer = () => new ReplySource(NewMessage("m1"), -1);
         await Fails("originalChanged", Read);
         answer = () => throw new MailException("unavailable");

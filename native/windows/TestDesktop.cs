@@ -1,6 +1,7 @@
 // Used only by test-desktop.ps1, which compiles it in Windows PowerShell 5.1. Keep to C# 5 and ASCII.
 // Finds and operates controls inside one window. It never searches the desktop.
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -14,7 +15,7 @@ public sealed class SpokeTestWindow
 
     private const int BoundingRectangle = 30001, ControlType = 30003, Name = 30005, IsEnabled = 30010, IsOffscreen = 30022;
     private const int HasKeyboardFocus = 30008, AutomationId = 30011, HasValue = 30043, Value = 30045, ExpandCollapseState = 30070, IsSelected = 30079;
-    private const int InvokePattern = 10000, Descendants = 4;
+    private const int InvokePattern = 10000, ExpandCollapsePattern = 10005, Descendants = 4;
 
     private readonly IntPtr window;
     private readonly int processId;
@@ -189,15 +190,20 @@ public sealed class SpokeTestWindow
 
     private bool Key(IUIAutomationElement target, params ushort[] keys)
     {
-        // Reject modified shortcuts, then send all down/up pairs together. Never retry a partial sequence.
-        foreach (int modifier in new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C })
-            if (GetAsyncKeyState(modifier) < 0) return false;
         var inputs = new Input[2 * keys.Length];
         for (int i = 0; i < keys.Length; i++)
         {
             inputs[2 * i] = new Input { Type = 1, Key = keys[i] };
             inputs[2 * i + 1] = new Input { Type = 1, Key = keys[i], Flags = 2 };
         }
+        return SendKeys(target, inputs);
+    }
+
+    private bool SendKeys(IUIAutomationElement target, Input[] inputs)
+    {
+        // Never add keys to a shortcut already held down or retry a partial sequence.
+        foreach (int modifier in new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C })
+            if (GetAsyncKeyState(modifier) < 0) return false;
         if (!(bool)target.GetCurrentPropertyValue(HasKeyboardFocus) || GetForegroundWindow() != window) return false;
         if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Input))) != inputs.Length)
             throw new System.IO.IOException("Windows could not send the complete key sequence.");
@@ -235,6 +241,76 @@ public sealed class SpokeTestWindow
                 }
             }
             return Holds(editor, "To", to) && Holds(editor, "Subject", subject);
+        });
+    }
+
+    public bool ShowOriginal()
+    {
+        return Try(delegate
+        {
+            var editor = Editor();
+            if (editor == null) return false;
+            var body = Find(editor, Edit, n => n == "Message", true);
+            if (body == null) return false;
+            return SendKeys(body, new[] {
+                new Input { Type = 1, Key = 0x11 }, new Input { Type = 1, Key = 0x10 },
+                new Input { Type = 1, Key = 'O' }, new Input { Type = 1, Key = 'O', Flags = 2 },
+                new Input { Type = 1, Key = 0x10, Flags = 2 }, new Input { Type = 1, Key = 0x11, Flags = 2 }
+            });
+        });
+    }
+
+    // A text with every part, inside the named area only. The conversation below the reply holds the same messages.
+    public bool AreaHolds(string area, params string[] parts)
+    {
+        return Try(delegate
+        {
+            // A dialog, its title and its page can share one name.
+            foreach (var place in Areas(area))
+                if (Find(place, Text, n => ContainsAll(n, parts), false) != null) return true;
+            Problem = "The area " + area + " is missing or does not hold the expected text.";
+            return false;
+        });
+    }
+
+    // True once every message from this sender is unfolded in the named area. Until then each call unfolds one.
+    public bool UnfoldAll(string area, string sender)
+    {
+        return Try(delegate
+        {
+            foreach (var place in Areas(area))
+            {
+                // The newest message starts unfolded, and all of them arrive together.
+                if (First(place, ExpandCollapseState, 1, e => Named(e, sender)) == null) continue;
+                var folded = First(place, ExpandCollapseState, 0, e => Named(e, sender));
+                if (folded == null) return true;
+                var pattern = folded.GetCurrentPattern(ExpandCollapsePattern) as IUIAutomationExpandCollapsePattern;
+                if (pattern == null) Problem = "The folded message cannot be unfolded through UI Automation.";
+                else
+                {
+                    pattern.Expand();
+                    Problem = "A message was still folded.";
+                }
+                return false;
+            }
+            Problem = "The area " + area + " does not show an unfolded message from the expected sender.";
+            return false;
+        });
+    }
+
+    // Esc goes out only while the named area has the focus, so it can never reach the reply behind a dialog.
+    public bool Escape(string area)
+    {
+        return Try(delegate
+        {
+            foreach (var page in Areas(area))
+            {
+                if ((bool)page.GetCurrentPropertyValue(HasKeyboardFocus)) return Key(page, 0x1B);
+                var child = page.FindFirst(Descendants, automation.CreatePropertyCondition(HasKeyboardFocus, true));
+                if (child != null) return Key(child, 0x1B);
+            }
+            Problem = "The conversation does not have focus.";
+            return false;
         });
     }
 
@@ -328,6 +404,35 @@ public sealed class SpokeTestWindow
         foreach (var part in parts)
             if (name.IndexOf(part, StringComparison.Ordinal) < 0) return false;
         return parts.Length > 0;
+    }
+
+    private static bool Named(IUIAutomationElement element, string part)
+    {
+        var name = element.GetCurrentPropertyValue(Name) as string;
+        return name != null && name.Contains(part);
+    }
+
+    private List<IUIAutomationElement> Areas(string name)
+    {
+        var areas = new List<IUIAutomationElement>();
+        var found = automation.ElementFromHandle(window).FindAll(Descendants, automation.CreatePropertyCondition(Name, name));
+        for (int i = 0, count = found == null ? 0 : found.GetLength(); i < count; i++)
+        {
+            var element = found.GetElement(i);
+            if (Visible(element)) areas.Add(element);
+        }
+        return areas;
+    }
+
+    private IUIAutomationElement First(IUIAutomationElement parent, int property, object value, Predicate<IUIAutomationElement> match)
+    {
+        var found = parent.FindAll(Descendants, automation.CreatePropertyCondition(property, value));
+        for (int i = 0, count = found == null ? 0 : found.GetLength(); i < count; i++)
+        {
+            var element = found.GetElement(i);
+            if (match(element)) return element;
+        }
+        return null;
     }
 
     private IUIAutomationElement Editor()
@@ -499,4 +604,7 @@ public sealed class SpokeTestWindow
 
     [ComImport, Guid("fb377fbe-8ea6-46d5-9c73-6499642d3059"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomationInvokePattern { void Invoke(); }
+
+    [ComImport, Guid("619be086-1f4e-4ee4-bafa-210128738730"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationExpandCollapsePattern { void Expand(); }
 }

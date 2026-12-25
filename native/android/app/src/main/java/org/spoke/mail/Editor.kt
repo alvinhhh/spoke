@@ -76,11 +76,22 @@ internal class Editor(
     /** The newest mail in the draft's thread, to read while writing. A reply can answer an earlier one. */
     var latest by mutableStateOf<Message?>(null); private set
 
-    /** Read the message linked to this draft, even if newer messages have arrived. */
-    suspend fun original(): ReplySource {
-        val key = draft.key ?: throw MailError("unavailable")
+    private suspend fun <T> readReply(read: suspend (ThreadKey, String) -> T): T {
+        val basis = draft
+        val key = basis.key ?: throw MailError("unavailable")
         if (key.accountId != account.id) throw MailError("wrongAccount")
-        return engine.replySource(key, draft.id)
+        fun checkEditor() {
+            if (finished || !scope.isActive || draft !== basis) throw CancellationException()
+        }
+        checkEditor()
+        return try { read(key, basis.id) } finally { checkEditor() }
+    }
+
+    /** Read the message linked to this draft, even if newer messages have arrived. */
+    suspend fun original() = readReply(engine::replySource)
+
+    suspend fun conversation(before: ReplyCursor? = null) = readReply { key, id ->
+        engine.replyConversation(key, id, before)
     }
 
     fun edit(change: Draft.() -> Draft) {

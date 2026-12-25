@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace Spoke;
@@ -207,9 +208,42 @@ public sealed partial class Mail : IAsyncDisposable
         catch (MailException e) when (e.Code == "conflict") { throw new MailException("originalChanged"); }
         if (source.Message is not { Id.Length: > 0 } message || message.AccountId != key.AccountId || message.ThreadId != key.ThreadId)
             throw new MailException("wrongAccount");
-        if (message.Folder == "drafts" || source.Newer < 0) throw new MailException("originalChanged");
+        if (!Reviewable(message) || source.Newer < 0) throw new MailException("originalChanged");
         return source;
     }
+    // The stored messages around a reply, newest first and without drafts. It also works for a reply whose original is unknown, and never
+    // says which message that was. The next page follows the last message of the one before.
+    public async Task<ConversationPage> ReplyConversation(ThreadKey key, string draftId, Message? after = null, CancellationToken ct = default)
+    {
+        if (after != null && (after.AccountId != key.AccountId || after.ThreadId != key.ThreadId)) throw new MailException("wrongAccount");
+        ConversationPage page;
+        try
+        {
+            page = await Call<ConversationPage>(new { op = "replyConversation", key.AccountId, key.ThreadId, draftId, messageId = after?.Id }, ct)
+                .ConfigureAwait(false);
+        }
+        catch (MailException e) when (e.Code == "unavailable" && after == null) { throw new MailException("conversationGone"); }
+        // With a page on screen, nothing more to read means that the conversation is no longer the same.
+        catch (MailException e) when (e.Code is "unavailable" or "conflict") { throw new MailException("conversationChanged"); }
+        if (page.Messages is not { Length: > 0 and <= ConversationPage.Most }) throw new MailException("conversationChanged");
+        var newer = after;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        if (after != null) seen.Add(after.Id);
+        foreach (var message in page.Messages)
+        {
+            if (message is not { Id.Length: > 0 } || message.AccountId != key.AccountId || message.ThreadId != key.ThreadId)
+                throw new MailException("wrongAccount");
+            // A message out of order could be there twice, or hide that another one is missing.
+            if (!Reviewable(message) || !seen.Add(message.Id) || newer != null && !Follows(message, newer)) throw new MailException("conversationChanged");
+            newer = message;
+        }
+        return page;
+    }
+    private static bool Reviewable(Message message) => !string.IsNullOrWhiteSpace(message.Id) && message.Folder != "drafts" &&
+        message.Bcc is not { Length: > 0 } && message.Attachments != null && message.Attachments.All(a => a?.Data == "");
+    // The engine orders IDs by their UTF-8 bytes.
+    private static bool Follows(Message message, Message newer) => message.At < newer.At || message.At == newer.At &&
+        Encoding.UTF8.GetBytes(message.Id).AsSpan().SequenceCompareTo(Encoding.UTF8.GetBytes(newer.Id)) < 0;
     public Task<string> Identity(Draft draft) => Call<string>(new { op = "identity", draft.AccountId, draft });
     // Writes to a draft name the stored revision they follow, or NotStored. If another one is stored, the engine answers conflict and changes
     // nothing. Saving the same revision with the same content again is allowed. Null leaves the check out.

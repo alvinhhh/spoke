@@ -242,7 +242,7 @@ internal sealed partial class Workspace
             Command("Insert a snippet…", "\uE70B", "Ctrl+Shift+K", InsertSnippet), Command("Suggest text…", "\uE8D2", "", Suggest),
             Command("Discard draft", "\uE74D", "", Discard)
         ]);
-        var original = Command("Show original", "\uE8A1", "", ShowOriginal);
+        var original = Command("Show original", "\uE8A1", "Ctrl+Shift+O", ShowOriginal);
         if (draft.ThreadId != null) bar.SecondaryCommands.Insert(0, original);
         if (WindowsWriter.Packaged) bar.SecondaryCommands.Add(Command("Write on this PC…", "\uE70F", "Ctrl+Shift+L", WriteOnDevice));
         if (account.Sample) bar.SecondaryCommands.Add(Command("Ask a model…", "\uE8BD", "Ctrl+Shift+M", AskModel));

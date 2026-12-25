@@ -29,6 +29,7 @@ internal static class LibraryTests
         ("draft previews in sample mail", "hasBcc", DraftPreviews),
         ("unseen draft versions in sample mail", "expectedRevision", UnseenVersions),
         ("original of a reply in sample mail", "replySource", Original),
+        ("conversation of a reply in sample mail", "replyConversation", ReplyConversationTests.Native),
         ("local rules in a sample mailbox", "cleanupArchive", LocalRules),
         ("sample inbox achievements", "achievements", InboxDays),
         ("tracking choices in sample mail", "tracking_choices", TrackingTests.Native),

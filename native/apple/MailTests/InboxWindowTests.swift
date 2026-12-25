@@ -1127,6 +1127,63 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testDraftReviewFollowsItsConversationWhileAnotherRowIsSelected() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let quote = MailKey(accountId: "work", threadId: "quote")
+        let other = MailKey(accountId: "personal", threadId: "weekend")
+        mail.compose(.reply)
+        try await ready { mail.editor != nil }
+        let first = try XCTUnwrap(mail.editor)
+        first.draft.body = "Does the corrected price include delivery?"
+        first.draft.revision += 1
+        first.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil && !mail.fetching }
+        try await mail.applyChanges()
+        try await ready { !mail.fetching }
+        mail.open(other)
+        try await ready { mail.messages.last?.threadId == other.threadId }
+        mail.sheet = .drafts
+        try await mail.loadSideLists()
+        let row = try XCTUnwrap(mail.drafts.first { $0.id == first.id })
+        try await mail.present(row)
+        mail.sheetDismissed()
+        let restored = try XCTUnwrap(mail.editor)
+        XCTAssertEqual(restored.draft, first.draft)
+        XCTAssertEqual(mail.selection, other)
+        let version = restored.replyVersion
+        let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: [other], action: .star(true)), lane: .write)
+        try await mail.applyChanges()
+        XCTAssertEqual(restored.replyVersion, version)
+        let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: [quote], action: .star(false)), lane: .write)
+        try await mail.applyChanges()
+        XCTAssertEqual(restored.replyVersion, version + 1)
+        XCTAssertEqual(mail.selection, other)
+
+        let page = try await restored.conversation()
+        XCTAssertFalse(page.more)
+        XCTAssertEqual(page.messages.map(\.id), ["q2", "q1"])
+        let newest = try XCTUnwrap(page.messages.first)
+        let boundary = ReplyBoundary(newest)
+        let older = try await restored.conversation(before: boundary)
+        XCTAssertEqual(older.messages.map(\.id), ["q1"])
+        XCTAssertThrowsError(try page.validate(for: other, before: nil))
+        XCTAssertThrowsError(try page.validate(for: quote, before: boundary))
+        XCTAssertThrowsError(try ReplyPage(messages: page.messages.reversed(), more: false).validate(for: quote, before: nil))
+        XCTAssertThrowsError(try ReplyPage(messages: [newest, newest], more: false).validate(for: quote, before: nil))
+        XCTAssertThrowsError(try ReplyPage(messages: [], more: false).validate(for: quote, before: nil))
+        var blindCopy = newest
+        blindCopy.bcc = ["hidden@example.com"]
+        XCTAssertThrowsError(try ReplyPage(messages: [blindCopy], more: false).validate(for: quote, before: nil))
+        XCTAssertEqual(restored.draft, first.draft)
+        let exact = try await restored.original()
+        XCTAssertEqual(exact.message, newest)
+        XCTAssertEqual(exact.newer, 0)
+        await engine.shutdown()
+    }
+
     func testFoldedReplyShowsCompleteAddressesAndExposesIncompleteFields() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1134,6 +1191,16 @@ final class InboxWindowTests: XCTestCase {
         mail.compose(.reply)
         try await ready { mail.editor != nil }
         var draft = try XCTUnwrap(mail.editor?.draft)
+        let original = try await XCTUnwrap(mail.editor).original()
+        let folded = InlineReplyLayout(expanded: false, leading: 240, senderLeading: 90,
+                                      originalSubject: original.message.subject, toggle: {})
+        XCTAssertTrue(folded.canFold(draft))
+        var edited = draft
+        edited.subject = "Different subject"
+        XCTAssertFalse(folded.canFold(edited))
+        let missing = InlineReplyLayout(expanded: false, leading: 240, senderLeading: 90,
+                                        originalSubject: nil, toggle: {})
+        XCTAssertFalse(missing.canFold(draft))
         draft.to = "Maya Patel <maya@paper.example>"
         draft.cc = "cc@paper.example"
         draft.bcc = "copy@studio.example"

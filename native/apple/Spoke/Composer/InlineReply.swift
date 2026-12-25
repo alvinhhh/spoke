@@ -9,6 +9,15 @@ struct InlineReplyLayout {
     /// From the left edge of the composer to the reply text.
     let leading: CGFloat
     let senderLeading: CGFloat
+    let originalSubject: String?
+
+    func canFold(_ draft: ComposeDraft) -> Bool {
+        guard !expanded, let originalSubject, !ReplyRecipients(draft).needsFields else { return false }
+        // Only the default reply subject is implicit when the original is in view.
+        let expected = originalSubject.prefix(3).lowercased() == "re:" ? originalSubject : "Re: \(originalSubject)"
+        return draft.subject == expected
+    }
+
     /// Switches between the two heights.
     let toggle: () -> Void
 }

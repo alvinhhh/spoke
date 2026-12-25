@@ -473,7 +473,9 @@ private struct ComposerContent: View {
                 iconButton(
                     inline.expanded ? "Collapse reply" : "Expand reply",
                     inline.expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                    help: (inline.expanded ? "Collapse reply" : "Expand reply") + " (⇧⌘E)",
                     action: inline.toggle)
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
                     .padding(.trailing, 8)
                     .accessibilityIdentifier("compose.expand")
             }
@@ -557,7 +559,7 @@ private struct ComposerContent: View {
                 row(recipients.lines.first?.title ?? "To", column) { recipientSummary(recipients) }
                     .fixedSize(horizontal: false, vertical: true)
             }
-            row("From", column) { senderLine }.fixedSize(horizontal: false, vertical: true)
+            if inline == nil { row("From", column) { senderLine }.fixedSize(horizontal: false, vertical: true) }
             if fieldsVisible {
                 ScrollViewReader { scroll in
                     ScrollView {
@@ -570,21 +572,16 @@ private struct ComposerContent: View {
                         if let focus { scroll.scrollTo(focus, anchor: .bottom) }
                     }
                 }
-                ComposerRule().padding(.top, 6)
             }
+            if inline != nil { row("From", column) { senderLine }.fixedSize(horizontal: false, vertical: true) }
+            if fieldsVisible { ComposerRule().padding(.top, 6) }
         }
     }
 
     /// Only an inline reply that shares the window with its original folds the fields.
-    private var fieldsVisible: Bool {
-        guard let inline, !inline.expanded else { return true }
-        return showsFields || ReplyRecipients(draft).needsFields
-    }
+    private var fieldsVisible: Bool { showsFields || !canFoldFields }
 
-    private var canFoldFields: Bool {
-        guard let inline, !inline.expanded else { return false }
-        return !ReplyRecipients(draft).needsFields
-    }
+    private var canFoldFields: Bool { inline?.canFold(draft) == true }
 
     @ViewBuilder private var senderLine: some View {
         if canFoldFields && fieldsVisible {
@@ -804,7 +801,8 @@ private struct ComposerContent: View {
             .accessibilityAddTraits(.isStaticText)
             .padding(.vertical, 4)
             .help(reason)
-            .accessibilityLabel("From \(title ?? "an account that is not available")")
+            .accessibilityLabel("From")
+            .accessibilityValue(Text(verbatim: title ?? "Account not available"))
             .accessibilityHint(reason)
     }
 

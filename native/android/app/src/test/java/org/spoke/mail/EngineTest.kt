@@ -195,7 +195,7 @@ class EngineTest {
 
     @Test fun originalRejectsUnrelatedMessagesDraftsAndInvalidCounts() = runBlocking {
         val key = ThreadKey("work", "quote")
-        val message = FakeEngine().install().thread(key).last()
+        val message = FakeEngine().install().readerThread(key).last()
         var result = ReplySource(message, 2)
         val engine = Engine(Fake { ok(Json.encodeToJsonElement(result).toString()) }, 1)
         assertEquals("2 newer messages in this conversation", engine.replySource(key, "saved").notice)
@@ -205,7 +205,11 @@ class EngineTest {
             result = ReplySource(other, 0)
             assertEquals("wrongAccount", runCatching { engine.replySource(key, "saved") }.exceptionOrNull()?.code)
         }
-        for (invalid in listOf(ReplySource(message.copy(folder = "drafts"), 0), ReplySource(message, -1))) {
+        for (invalid in listOf(
+            ReplySource(message.copy(folder = "drafts"), 0), ReplySource(message, -1),
+            ReplySource(message.copy(bcc = listOf("hidden@example.com")), 0),
+            ReplySource(message.copy(attachments = listOf(Attachment("note.txt", "text/plain", "YQ=="))), 0),
+        )) {
             result = invalid
             assertEquals("internal", runCatching { engine.replySource(key, "saved") }.exceptionOrNull()?.code)
         }
@@ -214,7 +218,7 @@ class EngineTest {
 
     @Test fun cancelledOriginalCannotReplaceAnotherDraftInTheSameThread() = runBlocking {
         val key = ThreadKey("work", "quote")
-        val messages = FakeEngine().install().thread(key)
+        val messages = FakeEngine().install().readerThread(key)
         val release = CountDownLatch(1)
         val fake = Fake { request ->
             val old = request["draftId"] == JsonPrimitive("first")

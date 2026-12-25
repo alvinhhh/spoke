@@ -51,6 +51,9 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     /** Mail that arrives by syncing. */
     fun deliver(message: Message) { messages.removeAll { it.id == message.id }; messages += message; changed(listOf(message.key)) }
     fun thread(key: ThreadKey) = messages.filter { it.key == key }.sortedBy { it.at }
+    fun readerThread(key: ThreadKey) = thread(key).map { mail ->
+        mail.copy(attachments = mail.attachments.map { it.copy(data = "") })
+    }
     fun changed(keys: List<ThreadKey>) { history += keys }
 
     fun install(sample: Boolean = true) = apply {
@@ -99,8 +102,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         }
         "sample" -> { if (accounts.isEmpty()) install(); json(accounts) }
         "list" -> list(request)
-        "thread" -> json(thread(request.thread()).ifEmpty { throw MailError("unavailable") }
-            .map { mail -> mail.copy(attachments = mail.attachments.map { it.copy(data = "") }) })
+        "thread" -> json(readerThread(request.thread()).ifEmpty { throw MailError("unavailable") })
         "attachment" -> json(messages.first { it.id == request.text("messageId") }.attachments[request.long("index").toInt()])
         "mutate" -> mutate(request.keys(), request.getValue("action").jsonObject)
         "snooze" -> {

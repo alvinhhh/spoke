@@ -39,7 +39,7 @@ struct RootView: View {
         .tint(ComposerStyle.accent)
         .background(ComposerStyle.surface)
         .overlay(alignment: .bottom) {
-            if let notice = model.notice {
+            if let notice = model.notice, model.editor == nil {
                 HStack(spacing: 16) {
                     Text(notice.message)
                     if let receipt = notice.receipt {

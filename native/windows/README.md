@@ -48,7 +48,7 @@ dotnet run --project native/windows/Smoke -c Release -- "$PWD/target/debug/libsp
 
 The first command runs the tests that need no engine and compiles the app. The second runs every test against a library for this computer. They use temporary folders, random keys and sample mail, and take about 15 seconds because two of them wait for real send times.
 
-The Windows CI job builds the package after the compile-only check. Publishing uses its own intermediate files so the earlier build cannot change the embedded WinUI manifest. On a fresh GitHub-hosted desktop, `test-desktop.ps1` runs the extracted app in Windows PowerShell 5.1. It looks for the first launch screen, opens the sample inbox and corrected quote, verifies the work sender, recipient and subject in a reply, closes the editor without sending and verifies sample selection on restart. The keyboard checks open the earlier estimate with Tab and Space, start a reply with R, then verify which conversation comes back after `E Z` and `E E Z`. Each sequence is sent in one burst. The test refuses machines with existing Spoke data.
+The Windows CI job builds the package after the compile-only check. Publishing uses its own intermediate files so the earlier build cannot change the embedded WinUI manifest. On a fresh GitHub-hosted desktop, `test-desktop.ps1` runs the extracted app in Windows PowerShell 5.1. It looks for the first launch screen, opens the sample inbox and corrected quote, verifies the work sender, recipient and subject in a reply, closes the editor without sending and verifies sample selection on restart. Ctrl+Shift+O opens the original. The test checks both amounts in the conversation and returns to the same reply with Esc. The other keyboard checks open the earlier estimate with Tab and Space, start a reply with R, then verify which conversation comes back after `E Z` and `E E Z`. Each sequence is sent in one burst. The test refuses machines with existing Spoke data.
 
 On pushes to `main`, the `windows-sample` artifact keeps images of the test app for one day. Open the first-connect, inbox, quote and reply images to inspect spacing, focus and clipping. The test draws only the window of its own process on a fresh hosted machine. It never captures the surrounding desktop. The workflow names the four allowed files individually.
 
@@ -69,6 +69,7 @@ You can press E several times in a row. The selection advances after each archiv
 | / | Search |
 | Ctrl+Enter | Send |
 | Ctrl+Shift+K | Insert a snippet |
+| Ctrl+Shift+O | Show the original message during a reply |
 | Ctrl+Shift+M | Ask a model in a sample draft |
 | Ctrl+Shift+L | Write on this PC in a [packaged install](../../docs/device-model.md) |
 | F5, F6 | Refresh, next area of the window |

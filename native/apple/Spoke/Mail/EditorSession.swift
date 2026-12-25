@@ -9,6 +9,15 @@ final class EditorSession: Identifiable {
     let sender: String
     // The surface stays fixed for the editor's lifetime, including recovery.
     let replyThread: String?
+    var reading: ReplyReading?
+    private(set) var replyVersion: UInt64 = 0
+
+    func observeReplyChanges(_ changes: MailChange) {
+        guard let replyThread, draft.threadId == replyThread,
+              changes.reset || changes.keys.contains(MailKey(accountId: account.id, threadId: replyThread)) else { return }
+        replyVersion &+= 1
+    }
+
     #if os(macOS)
     var expandedReply = false
     #endif
@@ -36,7 +45,7 @@ final class EditorSession: Identifiable {
         try Task.checkCancellation()
         guard draft.accountId == account.id, draft.id == id, draft.threadId == tid,
               result.message.accountId == account.id, result.message.threadId == tid,
-              !result.message.id.isEmpty, result.message.folder != "drafts", result.newer >= 0 else {
+              result.message.reviewable, result.newer >= 0 else {
             throw MailFailure(code: "conflict")
         }
         return result
@@ -380,10 +389,9 @@ struct ComposeHost: View {
         #endif
         return nil
     }
-    @State private var originalVisible = false
     private var showOriginal: (() -> Void)? {
         guard session.draft.threadId != nil else { return nil }
-        return { originalVisible = true }
+        return { session.reading = .original }
     }
     @State private var deliveryOptions = false
     @State private var selection: DeliveryTracking.Selection?
@@ -452,8 +460,8 @@ struct ComposeHost: View {
             isKnown: selection != nil,
             show: { deliveryOptions = true }
         ))
-        .sheet(isPresented: $originalVisible) {
-            OriginalMessage(session: session)
+        .sheet(item: $session.reading) { mode in
+            ReplyReader(session: session, mode: mode)
         }
         .sheet(isPresented: $deliveryOptions) {
             DeliveryOptionsSheet(engine: session.engine, account: account, draft: session.id) { selection = $0 }
@@ -522,54 +530,5 @@ struct ComposeHost: View {
                 Button("OK") { session.failure = nil }
             }
         } message: { Text(session.failure ?? "") }
-    }
-}
-
-/// Read only the message this draft answers. Other mail in the conversation
-/// may have arrived since the draft was started.
-private struct OriginalMessage: View {
-    let session: EditorSession
-    @Environment(\.dismiss) private var dismiss
-    @State private var source: EditorSession.ReplySource?
-    @State private var failure: String?
-
-    var body: some View {
-        SheetFrame("Original message", done: { dismiss() }) {
-            if let source {
-                let message = source.message
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if source.newer > 0 {
-                            Text(source.newer == 1 ? "1 newer message in this conversation" :
-                                 "\(source.newer) newer messages in this conversation")
-                                .font(.callout.weight(.medium)).foregroundStyle(MailColor.focus)
-                        }
-                        Text(verbatim: message.subject.isEmpty ? "(No subject)" : message.subject)
-                            .font(.title3.weight(.semibold))
-                        MessageCard(record: message)
-                    }
-                    .textSelection(.enabled)
-                    .frame(maxWidth: 620, alignment: .leading)
-                    .frame(maxWidth: .infinity)
-                    .padding(20)
-                }
-            } else if let failure {
-                Text(failure).foregroundStyle(MailColor.secondary).padding()
-            } else {
-                ProgressView("Opening original…")
-            }
-        }
-        .background(MailColor.paper)
-        .task(id: session.id) {
-            source = nil
-            failure = nil
-            do { source = try await session.original() }
-            catch is CancellationError { return }
-            catch {
-                failure = (error as? MailFailure)?.code == "conflict"
-                    ? "The original message changed. Check the conversation before sending."
-                    : "The original message is unavailable. Check the conversation before sending."
-            }
-        }
     }
 }

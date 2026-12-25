@@ -175,6 +175,28 @@ function Open-Reply([switch] $Keyboard) {
     }
 }
 
+function Test-ReplySources {
+    $original = 'Original message'
+    $conversation = 'Conversation, newest message first'
+    $corrected = [string[]] ('Hi Alex,', 'The new quote is USD 650 for all 400 copies, including delivery.')
+    $estimate = [string[]] ('Hi Alex,', 'The first estimate for 400 copies of Field Notes is USD 800.')
+    Wait-Until 'Ctrl+Shift+O in the reply' $StepSeconds { $script:ui.ShowOriginal() }
+    Wait-Until 'the corrected quote as the original' $StepSeconds { $script:ui.AreaHolds($original, $corrected) }
+    Wait-Until 'the button that reviews the conversation' $StepSeconds { $script:ui.Press('Review conversation') }
+    Wait-Until 'the conversation dialog' $StepSeconds { $script:ui.Shows($text, 'Cached conversation') }
+    Wait-Until 'the corrected quote in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $corrected) }
+    Save-Screenshot 'conversation'
+    Wait-Until 'the earlier message to unfold' $StepSeconds { $script:ui.UnfoldAll($conversation, 'Maya Patel <maya@paper.example>') }
+    Wait-Until 'the first estimate in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $estimate) }
+    Wait-Until 'Esc in the conversation' $StepSeconds { $script:ui.Escape($conversation) }
+    Wait-Until 'the dialogs to close' $StepSeconds {
+        $script:ui.Absent($text, 'Cached conversation') -and $script:ui.Absent($text, $original)
+    }
+    Wait-Until 'the focused reply from the work address' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', "Re: $subject")
+    }
+}
+
 # Nothing was written, so this leaves no draft behind.
 function Close-Reply {
     Wait-Until 'the button that closes the reply' $StepSeconds { $script:ui.Press('Save and close') }
@@ -230,6 +252,8 @@ try {
 
     Open-Reply
     Write-Output 'Passed: Reply opens a message from the work address to Maya.'
+    Test-ReplySources
+    Write-Output 'Passed: Ctrl+Shift+O opens the original, both quotes can be reviewed and Esc returns to the work reply.'
     Close-Reply
     Write-Output 'Passed: the untouched reply closes and the quote is back.'
     Test-ArchiveAndUndo

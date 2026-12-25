@@ -8,6 +8,9 @@ struct ConversationReply: View {
     let thread: String
     @Environment(\.locale) private var locale
     private var expanded: Bool { session.expandedReply }
+    @State private var source: EditorSession.ReplySource?
+    @State private var failure: ReplyReadFailure?
+    @State private var retry: UInt64 = 0
 
     static func editorHeight(in height: CGFloat) -> CGFloat {
         min(height, max(342, min(550, floor(height * 0.5))))
@@ -18,16 +21,16 @@ struct ConversationReply: View {
             let columns = InboxColumns(width: area.size.width, locale: locale)
             let originalHeight = expanded ? 0 : max(0, area.size.height - Self.editorHeight(in: area.size.height))
             VStack(spacing: 0) {
-                ReplyOriginal(session: session, thread: thread, columns: columns, compact: originalHeight < 290)
-                    .frame(height: originalHeight)
-                    .clipped()
-                    .allowsHitTesting(!expanded)
-                    .accessibilityHidden(expanded)
-                    .overlay(alignment: .bottom) {
-                        if !expanded { Rectangle().fill(MailColor.line).frame(height: 0.5) }
-                    }
+                if originalHeight > 0 {
+                    ReplyOriginal(session: session, columns: columns, compact: originalHeight < 290,
+                                  source: source, failure: failure, retry: { retry &+= 1 })
+                        .frame(height: originalHeight)
+                        .clipped()
+                        .overlay(alignment: .bottom) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
+                }
                 ComposeHost(session: session)
-                    .environment(\.inlineReply, InlineReplyLayout(expanded: expanded, leading: columns.subject, senderLeading: columns.sender) {
+                    .environment(\.inlineReply, InlineReplyLayout(expanded: expanded, leading: columns.subject,
+                        senderLeading: columns.sender, originalSubject: source?.message.subject) {
                         session.expandedReply.toggle()
                     })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -35,31 +38,31 @@ struct ConversationReply: View {
         }
         .background(MailColor.paper.ignoresSafeArea())
         .accessibilityAddTraits(.isModal)
+        .task(id: [session.replyVersion, retry]) {
+            failure = nil
+            do {
+                let original = try await session.original()
+                guard !Task.isCancelled, original.message.threadId == thread else { return }
+                source = original
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                source = nil
+                failure = ReplyReadFailure(error)
+            }
+        }
     }
 }
 
 private struct ReplyOriginal: View {
     let session: EditorSession
-    let thread: String
     let columns: InboxColumns
     let compact: Bool
-    @Environment(Workspace.self) private var model
-    @State private var source: EditorSession.ReplySource?
-    @State private var failure: String?
-    @State private var retry = 0
+    let source: EditorSession.ReplySource?
+    let failure: ReplyReadFailure?
+    let retry: () -> Void
     @State private var filesOpen = false
-
-    private struct Revision: Equatable {
-        let id: String
-        let version: String
-    }
-
-    private var revisions: [Revision] {
-        model.messages.compactMap {
-            guard $0.accountId == session.account.id, $0.threadId == thread, $0.folder != "drafts" else { return nil }
-            return Revision(id: $0.id, version: $0.revision)
-        }
-    }
 
     var body: some View {
         ScrollView {
@@ -71,16 +74,18 @@ private struct ReplyOriginal: View {
                         .foregroundStyle(MailColor.ink).textSelection(.enabled)
                         .accessibilityAddTraits(.isHeader)
                     if source.newer > 0 {
-                        Text(source.newer == 1 ? "1 newer message in this conversation" :
-                             "\(source.newer) newer messages in this conversation")
-                            .font(.callout.weight(.medium)).foregroundStyle(MailColor.secondary)
+                        NewerMail(count: source.newer) { session.reading = .conversation }
                     }
                     MessageCard(record: record, showsAttachments: false)
                         .environment(\.inboxColumns, columns)
                         .accessibilityIdentifier("reply.original")
                 } else if let failure {
-                    Text(failure).foregroundStyle(MailColor.secondary)
-                    Button("Try again") { retry += 1 }
+                    Text(failure.message).foregroundStyle(MailColor.secondary)
+                    if failure.canReview {
+                        Button("Review conversation") { session.reading = .conversation }
+                    } else {
+                        Button("Try again", action: retry)
+                    }
                 } else {
                     MailProgress()
                 }
@@ -117,22 +122,6 @@ private struct ReplyOriginal: View {
                 .padding(.vertical, 4)
                 .background(MailColor.paper)
                 .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
-            }
-        }
-        .task(id: revisions + [Revision(id: session.id, version: String(retry))]) {
-            failure = nil
-            do {
-                let original = try await session.original()
-                guard !Task.isCancelled, original.message.threadId == thread else { return }
-                source = original
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled else { return }
-                source = nil
-                failure = (error as? MailFailure)?.code == "conflict"
-                    ? "The original message changed. Check the conversation before sending."
-                    : "The original message is unavailable. Check the conversation before sending."
             }
         }
     }

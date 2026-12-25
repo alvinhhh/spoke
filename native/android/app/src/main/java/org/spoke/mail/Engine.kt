@@ -183,8 +183,24 @@ internal class Engine internal constructor(
         thread(key); put("draftId", draftId)
     }.also {
         if (it.message.accountId != key.accountId || it.message.threadId != key.threadId) throw MailError("wrongAccount")
-        if (it.message.id.isEmpty() || it.message.folder == "drafts" || it.newer < 0) throw MailError("internal")
+        if (!it.message.reviewable || it.newer < 0) throw MailError("internal")
     }
+    suspend fun replyConversation(key: ThreadKey, draftId: String, before: ReplyCursor? = null) =
+        request<ReplyConversation>("replyConversation") {
+            thread(key); put("draftId", draftId)
+            if (before != null) put("messageId", before.id)
+        }.also { page ->
+            if (page.messages.isEmpty()) throw MailError("unavailable")
+            if (page.messages.size > 8) throw MailError("internal")
+            val seen = mutableSetOf<String>()
+            var previous = before
+            for (message in page.messages) {
+                if (message.accountId != key.accountId || message.threadId != key.threadId) throw MailError("wrongAccount")
+                if (!message.reviewable || !seen.add(message.id)) throw MailError("internal")
+                if (message.id == before?.id || previous?.precedes(message) == false) throw MailError("conflict")
+                previous = ReplyCursor(message.id, message.at)
+            }
+        }
     /** The address this draft is sent from, which can be an alias. */
     suspend fun identity(draft: Draft) = request<String>("identity") {
         account(draft.accountId); put("draft", codec.encodeToJsonElement(draft.copy(attachments = emptyList())))

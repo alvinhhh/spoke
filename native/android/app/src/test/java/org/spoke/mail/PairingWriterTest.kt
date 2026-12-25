@@ -65,7 +65,7 @@ class PairingWriterTest {
         f.writer.prepare(); runCurrent()
         assertEquals(WriterStep.Task, f.writer.step)
         assertTrue(f.pairing.asked("prepare").isEmpty())
-        // The Mac is not contacted before that either.
+        // The computer is not contacted before that either.
         assertTrue(f.pairing.asked("reachability").isEmpty())
 
         f.writer.permit(true); f.writer.permit(true); runCurrent()
@@ -93,7 +93,7 @@ class PairingWriterTest {
         val f = open()
         f.pairing.failures["permission"] = "storage"
         f.writer.permit(false); runCurrent()
-        assertEquals("This mailbox can still use your Mac. Try again.", f.writer.problem)
+        assertEquals("This mailbox can still use your computer. Try again.", f.writer.problem)
         f.pairing.failures.clear()
         f.writer.retry(); runCurrent()
         assertNull(f.writer.problem)
@@ -256,7 +256,7 @@ class PairingWriterTest {
         advanceTimeBy(900_000); runCurrent()
         assertEquals(WriterStep.Task, f.writer.step)
         assertEquals("The time ran out. Review a new request.", f.writer.problem)
-        // The Mac's owner never looks.
+        // The computer's owner never looks.
         send(f)
         advanceTimeBy(900_000); runCurrent()
         assertEquals(WriterStep.Task, f.writer.step)
@@ -306,7 +306,7 @@ class PairingWriterTest {
         f.pairing.failures["dismiss"] = "unavailable"
         f.pairing.refuseWriting("declined"); runCurrent()
         assertEquals(WriterStep.Task, f.writer.step)
-        assertEquals("Your Mac declined this request.", f.writer.problem)
+        assertEquals("Your computer declined this request.", f.writer.problem)
         assertEquals(WISH, f.writer.instruction.text.toString())
         review(f)
         assertNull(f.writer.problem)

@@ -10,6 +10,7 @@ internal static class LibraryTests
 {
     public static readonly (string Name, Func<Task> Run)[] All =
     [
+        ("paired device settings", PairingSessionTests.Native),
         ("inbox, search and undo", Inbox), ("draft recovery", Recovery), ("forward", Forward),
         ("opening is not editing", OpeningIsNotEditing), ("draft conflict keeps both versions", Conflict),
         ("draft rows and discard undo", DraftRows),

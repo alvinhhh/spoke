@@ -216,6 +216,8 @@ internal sealed partial class Workspace
         var section = Column(8, Theme.Text(sample ? "Sample inbox" : "Add a mailbox", Theme.Strong));
         if (sample)
         {
+            section.Children.Add(Setting("Paired phones", "Review sample replies using the Windows language model.",
+                Action("Manage", "Manage paired phones", ShowPairing)));
             section.Children.Add(Setting("Leave the sample inbox", "Sample drafts are kept for next time.", Action("Leave", "Leave the sample inbox", () => Open(false))));
             return section;
         }

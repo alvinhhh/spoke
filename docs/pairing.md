@@ -1,8 +1,18 @@
 # Desktop pairing
 
-A phone or tablet that cannot write a draft itself can ask the user's own desktop for one. Pairing is optional and off. The [native command interface](paired-device-api.md) wraps the transport in `crates/pair`. The desktop listener requires a Mac, an explicit network choice and confirmation. Only a sample mailbox with its own permission can request a proposal.
+A phone or tablet that cannot write a draft itself can ask the user's own desktop for one. Pairing is optional and off. The [native command interface](paired-device-api.md) wraps the transport in `crates/pair`. The desktop requires a supported [local model](device-model.md), an explicit network choice and confirmation. Only a sample mailbox with its own permission can request a proposal.
 
-Checked on 24 December 2026 between two peers on one computer, over loopback only. It has not run on a real phone, over Wi-Fi, with a camera, with a system keychain or with a real model.
+The transport has been tested between two peers on one computer over loopback. Physical phones, Wi-Fi, camera scanning, system credential storage and a real writing model still need an end-to-end test.
+
+## Connect a phone
+
+1. Use the sample inbox on both devices. Open **Settings → Paired phones** on a Mac with Apple Intelligence, or **Settings → Paired phones → Manage** on a Windows PC with the MSIX installed and Phi Silica ready. The Windows ZIP cannot run the model.
+2. Turn on pairing. Select the address of the computer on a private network shared with the phone. Only confirm a network you trust. Choose **Start listening** and request a pairing code. If the firewall blocks access, decline the connection or use a different trusted network.
+3. Open **Paired computer** on the phone. Turn on pairing, scan the code in Spoke, check the name of the computer, and confirm on both devices. The phone keeps a single pairing. Check the name and identifier before replacing one.
+4. Allow the sample mailbox to use the paired computer. Open a conversation, save a reply and choose **Write with paired computer**. Review the excerpts before approving. A local model can be wrong. Read the suggestion before applying it to the draft.
+5. Stop listening to end the session. Remove an individual phone to revoke its access. Turning off pairing removes every pairing on that device. Removing just the computer on a phone keeps its mailbox choices for the next computer. Every writing request still needs approval on both devices.
+
+Windows offers private IPv4 and unique local IPv6 addresses on active Ethernet and Wi-Fi adapters. It listens on the selected address at port 48972. Closing the panel, switching away from the window, [locking or disconnecting the session](https://learn.microsoft.com/en-us/windows/win32/termserv/wm-wtssession-change), suspending the PC or receiving a [network change](https://learn.microsoft.com/en-us/uwp/api/windows.networking.connectivity.networkinformation.networkstatuschanged) stops the session. Return to the panel and confirm the network to resume. A firewall dialog may also take focus. Spoke never changes firewall settings.
 
 ## Flow
 
@@ -192,6 +202,8 @@ Checked by hand, not part of the suite:
 - The same tests as native programs on an Android 16 emulator, which has a Linux kernel. All passed.
 - Repeated runs on a heavily loaded computer, among them more than 40 of each test that changes single bytes on the way. None failed.
 - The library and its tests also compile for iOS and Windows without warnings.
+
+On 25 December, the [Windows checks](../native/windows/Smoke/PairingSessionTests.cs) exercised local address selection, cancellation during startup, request expiry, late model output and model failure with stand-ins. The C# binding opened two synthetic accounts using the optimized Rust library on macOS. Enabling pairing and restarting preserved the setting without opening a listener. Disabling and restarting cleared it. These tests did not launch the WinUI panel.
 
 ## Not done yet
 

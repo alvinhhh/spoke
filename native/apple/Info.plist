@@ -15,7 +15,7 @@
     <key>NSLocalNetworkUsageDescription</key>
     <string>Spoke connects to your paired device to exchange draft suggestions you approve.</string>
     <key>NSCameraUsageDescription</key>
-    <string>Scan the pairing code shown in Spoke on your Mac.</string>
+    <string>Scan the pairing code shown in Spoke on your computer.</string>
     <key>UILaunchScreen</key><dict/>
     <key>UISupportedInterfaceOrientations</key>
     <array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationPortraitUpsideDown</string></array>

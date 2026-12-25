@@ -983,7 +983,7 @@ private struct ComposerContent: View {
                     }
                 }
                 if let paired = host.paired {
-                    Button(paired.isOpen ? "Hide paired Mac" : "Write with paired Mac") {
+                    Button(paired.isOpen ? "Hide paired computer" : "Write with paired computer") {
                         if paired.isOpen {
                             paired.close()
                         } else {

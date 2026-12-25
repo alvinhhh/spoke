@@ -11,7 +11,7 @@ import Observation
 @Observable
 final class PairedWriter: PairingUser {
     /// What letting a mailbox ask means. Goes wherever the user can turn that on.
-    static let disclosure = "When you ask for a reply, Spoke sends your instructions and text from the open conversation to your paired Mac. You see and approve each request first."
+    static let disclosure = "When you ask for a reply, Spoke sends your instructions and text from the open conversation to your paired computer. You see and approve each request first."
 
     enum Access {
         case loading, broken
@@ -35,7 +35,7 @@ final class PairedWriter: PairingUser {
         static let left = Self(cause: "Stopped because you left Spoke.", isProblem: false)
         static let edited = Self(cause: "Your message changed.")
         static let answered = Self(cause: "This conversation changed.")
-        static let replaced = Self(cause: "Your paired Mac or its access changed.")
+        static let replaced = Self(cause: "Your paired computer or its access changed.")
         static let expired = Self(cause: "Time ran out.")
     }
 
@@ -56,7 +56,7 @@ final class PairedWriter: PairingUser {
     private(set) var step = Step.task
     private(set) var preview: Pairing.Preview?
     private(set) var proposal: Pairing.Proposal?
-    /// Stays with the answer even if the user pairs another Mac before closing the review.
+    /// Stays with the answer even if the user pairs another computer before closing the review.
     private(set) var answeredBy: Pairing.Device?
     /// The user's part of the draft, which the text can replace. What is below it stays.
     private(set) var ownText = ""
@@ -346,7 +346,7 @@ final class PairedWriter: PairingUser {
             switch last {
             case .task, .preparing: effect = nil
             case .preview: effect = "Nothing was sent."
-            case .sending: effect = !hasLeft ? "Nothing was sent." : ending.isUnclear ? "Your Mac may already have the text." : nil
+            case .sending: effect = !hasLeft ? "Nothing was sent." : ending.isUnclear ? "Your computer may already have the text." : nil
             case .review, .adding: effect = "You can copy this text, but Spoke can’t add it any more."
             }
             return .init(text: [ending.cause, effect].compactMap { $0 }.joined(separator: " "), isProblem: ending.isProblem)

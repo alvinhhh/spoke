@@ -133,7 +133,7 @@ impl Session {
         let mut open = self.open(cancel)?;
         match command {
             Invite | CancelInvite => {
-                if !cfg!(any(target_os = "macos", test)) {
+                if !super::DESKTOP {
                     return Err(Error::Unavailable);
                 }
                 let host = self.peer.host()?;
@@ -246,7 +246,7 @@ impl Session {
                 Ok(Value::Null)
             }
             BeginWriting { prompt_id } => {
-                if !cfg!(any(target_os = "macos", test)) {
+                if !super::DESKTOP {
                     return Err(Error::Unavailable);
                 }
                 let index = open.prompts.index(&prompt_id)?;

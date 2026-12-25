@@ -19,7 +19,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
-/** The Mac this phone trusts. It chose its own name, and names repeat, so screens show [label]. */
+/** The computer this phone trusts. It chose its own name, and names repeat, so screens show [label]. */
 @Serializable internal data class PairedDevice(val id: String, val name: String, val pairedAt: Long, val lastSeen: Long? = null) {
     /** The marks keep a name in another script from pulling the rest apart. */
     val label get() = "\u2068$name\u2069 (${id.takeLast(6)})"
@@ -32,7 +32,7 @@ import kotlinx.serialization.json.*
     val enabled: Boolean, val devices: List<PairedDevice>, val prompts: List<DesktopPrompt> = emptyList(),
 ) { val device get() = devices.firstOrNull() }
 
-/** A Mac that wants to pair. Its owner types [code] there. [replaces] is the Mac this phone would forget. */
+/** A computer that wants to pair. Its owner types [code] there. [replaces] is the computer this phone would forget. */
 @Serializable internal class DesktopPrompt(
     val promptId: String, val kind: String, val name: String, val code: String, val replaces: PairedDevice? = null,
 )
@@ -41,11 +41,11 @@ import kotlinx.serialization.json.*
 
 /** Text from one message. [mine] if this mailbox sent it. */
 @Serializable internal class PairedExcerpt(val mine: Boolean, val text: String)
-/** All that the Mac gets for one request. */
+/** All that the computer gets for one request. */
 @Serializable internal class PairedBrief(val instruction: String, val excerpts: List<PairedExcerpt>)
 /** A request as someone has to approve it. Nothing has left the phone yet. */
 @Serializable internal class PairedRequest(val requestId: String, val device: PairedDevice, val brief: PairedBrief, val expiresAt: Long)
-/** What the Mac wrote. [text] is the draft's whole body with [message] in it. */
+/** What the computer wrote. [text] is the draft's whole body with [message] in it. */
 @Serializable internal class PairedProposal(
     val proposalId: String, val message: String, val text: String, val sourceIds: List<String>,
     val warnings: List<EndpointWarning>, val expiresAt: Long,
@@ -88,37 +88,37 @@ internal class Pairing(private val engine: suspend (JsonObject) -> JsonElement) 
 
     // Trust
 
-    /** A phone has one Mac at most, and none while pairing is off. */
+    /** A phone has one computer at most, and none while pairing is off. */
     private fun PairingStatus.checked(): PairingStatus =
         if (devices.size > (if (enabled) 1 else 0)) throw MailError("internal") else this
     /** Opens the session if pairing is on. */
     suspend fun status() = ask<PairingStatus>("status").checked()
     suspend fun enable() = ask<PairingStatus>("enable").checked().also { if (!it.enabled) throw MailError("internal") }
-    /** Forgets the Mac, this phone's key and what mailboxes were allowed. After an error something is still stored, so call it again. */
+    /** Forgets the computer, this phone's key and what mailboxes were allowed. After an error something is still stored, so call it again. */
     suspend fun disable() { tell("disable") }
     /** The status and the open prompt. Call it once a second while pairing is on screen. */
     suspend fun poll() = ask<PairingStatus>("poll").checked()
-    /** Works while the Mac is offline. After an error the Mac can come back when the app restarts, so call it again. */
+    /** Works while the computer is offline. After an error the computer can come back when the app restarts, so call it again. */
     suspend fun remove(device: PairedDevice) = ask<PairingStatus>("remove") { put("deviceId", device.id) }.checked()
-    /** Asks the Mac, which takes ten seconds at most and tells it nothing about mail. */
+    /** Asks the computer, which takes ten seconds at most and tells it nothing about mail. */
     suspend fun reachability() = ask<Reachability>("reachability")
 
-    /** Connects to the Mac that shows [invitation], which is passed on exactly as it was read. Nothing is paired yet. */
+    /** Connects to the computer that shows [invitation], which is passed on exactly as it was read. Nothing is paired yet. */
     suspend fun scan(invitation: String): DesktopPrompt = prompting.withLock {
         try {
             ask<DesktopPrompt>("scan") { put("invitation", invitation) }
                 .also { if (it.kind != "desktop") throw MailError("internal"); shown = it.promptId }
         } catch (e: CancellationException) {
-            // The Mac may have answered in the meantime. Its prompt would keep the next code from opening.
+            // The computer may have answered in the meantime. Its prompt would keep the next code from opening.
             withContext(NonCancellable) {
                 try { poll().prompts.filter { it.promptId != shown }.forEach { refuse(it) } } catch (_: MailError) {}
             }
             throw e
         }
     }
-    /** Waits until the code was typed on the Mac. Call it only after someone agreed to exactly this [prompt]. */
+    /** Waits until the code was typed on the computer. Call it only after someone agreed to exactly this [prompt]. */
     suspend fun approve(prompt: DesktopPrompt) = ask<PairedDevice>("approveDesktop") { put("promptId", prompt.promptId) }
-    /** Closes the prompt on the Mac, too, unless it is already gone. The next [scan] waits for that. */
+    /** Closes the prompt on the computer, too, unless it is already gone. The next [scan] waits for that. */
     suspend fun decline(prompt: DesktopPrompt) { prompting.withLock { try { refuse(prompt) } catch (_: MailError) {} } }
     private suspend fun refuse(prompt: DesktopPrompt) { tell("decline") { put("promptId", prompt.promptId) } }
 
@@ -135,7 +135,7 @@ internal class Pairing(private val engine: suspend (JsonObject) -> JsonElement) 
     // Writing. The engine compares every step with the stored draft and the thread, so each one gets the same whole draft.
 
     private fun JsonObjectBuilder.reply(draft: Draft) { put("accountId", draft.accountId); put("draft", codec.encodeToJsonElement(draft)) }
-    /** Makes a request on this phone. The Mac learns nothing about it yet. */
+    /** Makes a request on this phone. The computer learns nothing about it yet. */
     suspend fun prepare(account: Account, draft: Draft, instruction: String): PairedRequest {
         if (!account.sample || draft.accountId != account.id) throw MailError("denied")
         return ask("prepare") { reply(draft); put("instruction", instruction) }
@@ -151,22 +151,22 @@ internal class Pairing(private val engine: suspend (JsonObject) -> JsonElement) 
             reply(draft); put("proposalId", proposal.proposalId)
             if (message != null) put("message", message)
         }.also { if (it != draft.copy(body = it.body, revision = draft.revision + 1)) throw MailError("conflict") }
-    /** Ends a request at any stage, also one that waits for the Mac. One that is already gone is fine. */
+    /** Ends a request at any stage, also one that waits for the computer. One that is already gone is fine. */
     suspend fun dismiss(accountId: String, request: PairedRequest) {
         try { tell("dismiss") { put("accountId", accountId); put("handle", request.requestId) } } catch (_: MailError) {}
     }
 }
 
-/** What an engine code means while someone pairs a Mac. */
+/** What an engine code means while someone pairs a computer. */
 internal fun Throwable.pairingProblem() = when (code) {
-    "invitation", "invalid", "tooLarge", "address", "wrongDevice" -> "This code no longer works. Show a new one on your Mac."
-    "unsupported", "protocol" -> "Your Mac has a different version of Spoke. Update both apps."
-    "offline" -> "Couldn’t reach your Mac. Keep Spoke open there, and connect both devices to the same network."
-    "declined" -> "Not paired. Your Mac declined."
+    "invitation", "invalid", "tooLarge", "address", "wrongDevice" -> "This code no longer works. Show a new one on your computer."
+    "unsupported", "protocol" -> "Your computer has a different version of Spoke. Update both apps."
+    "offline" -> "Couldn’t reach your computer. Keep Spoke open there, and connect both devices to the same network."
+    "declined" -> "Not paired. Your computer declined."
     "expired" -> "Not paired. The time ran out."
-    "failed" -> "Not paired. Your Mac couldn’t save this phone."
-    "busy" -> "Your Mac has too many devices or connections. Remove one there, then try again."
-    "stale" -> "The paired Mac has changed. Scan the code again."
+    "failed" -> "Not paired. Your computer couldn’t save this phone."
+    "busy" -> "Your computer has too many devices or connections. Remove one there, then try again."
+    "stale" -> "The paired computer has changed. Scan the code again."
     "conflict" -> "Another pairing is still open. Finish or cancel it first."
     "cancelled", "unavailable" -> "Pairing was interrupted. Try again."
     "locked" -> "Unlock this phone, then try again."
@@ -174,25 +174,25 @@ internal fun Throwable.pairingProblem() = when (code) {
     else -> "Pairing failed. Try again."
 }
 
-/** What an engine code means while a paired Mac writes. */
+/** What an engine code means while a paired computer writes. */
 internal fun Throwable.pairedWritingProblem() = when (code) {
-    "denied" -> "This mailbox may not use your Mac. Allow it first."
+    "denied" -> "This mailbox may not use your computer. Allow it first."
     "invalid" -> "There is no usable text for this reply. Change the instructions, then try again."
     "tooLarge" -> "This is too much text for one request. Shorten the instructions."
-    "notPaired" -> "Your Mac no longer works with this phone. Pair it again in Settings."
-    "wrongDevice" -> "Another device answered at your Mac’s address. Check the network, or pair again in Settings."
-    "declined" -> "Your Mac declined this request."
-    "failed" -> "Your Mac couldn’t write this reply."
-    "busy" -> "Your Mac is busy. Try again later."
+    "notPaired" -> "Your computer no longer works with this phone. Pair it again in Settings."
+    "wrongDevice" -> "Another device answered at your computer’s address. Check the network, or pair again in Settings."
+    "declined" -> "Your computer declined this request."
+    "failed" -> "Your computer couldn’t write this reply."
+    "busy" -> "Your computer is busy. Try again later."
     "expired" -> "The time ran out. Review a new request."
     "conflict", "stale", "scope", "replayed", "cancelled", "unavailable" -> "The request ended, or the conversation changed. Review a new request."
     "unsupported", "protocol", "offline", "locked", "storage" -> pairingProblem()
     else -> "Couldn’t complete the request. Try again."
 }
 
-/** Whether the Mac answers. It is asked only while someone looks at pairing or is about to use it. */
+/** Whether the computer answers. It is asked only while someone looks at pairing or is about to use it. */
 internal class PairingReach(private val client: Pairing, private val scope: CoroutineScope) {
-    /** Null until the Mac was asked, and if nothing could be learned about it. */
+    /** Null until the computer was asked, and if nothing could be learned about it. */
     var answer by mutableStateOf<Reachability?>(null); private set
     var asking by mutableStateOf(false); private set
     private var question: Job? = null

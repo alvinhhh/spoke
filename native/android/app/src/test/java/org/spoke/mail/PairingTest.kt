@@ -29,7 +29,7 @@ class PairingTest {
         runCurrent()
         return f
     }
-    /** Reads the code on the Mac's screen, and returns what this phone then shows. */
+    /** Reads the code on the computer's screen, and returns what this phone then shows. */
     private fun TestScope.scan(setup: PairingSetup): DesktopPrompt {
         setup.scan(); setup.connect(INVITATION); runCurrent()
         assertEquals(PairingStep.Code, setup.step)
@@ -64,7 +64,7 @@ class PairingTest {
 
     @Test fun impossibleAnswersAreRefused() = runTest {
         fun engine(json: String) = Pairing { Json.parseToJsonElement(json) }
-        val mac = """{"id":"a1b2c3d4","name":"Mac","pairedAt":1,"lastSeen":null}"""
+        val mac = """{"id":"a1b2c3d4","name":"Computer","pairedAt":1,"lastSeen":null}"""
         assertNull(refusal { engine("""{"enabled":true,"devices":[$mac],"address":null}""").status() })
         assertEquals("internal", refusal { engine("""{"enabled":true,"devices":[$mac,$mac],"address":null}""").status() })
         assertEquals("internal", refusal { engine("""{"enabled":false,"devices":[$mac],"address":null}""").status() })
@@ -72,7 +72,7 @@ class PairingTest {
         assertEquals("internal", refusal { engine("null").status() })
         assertEquals("internal", refusal { engine("\"asleep\"").reachability() })
         assertEquals("internal", refusal {
-            engine("""{"promptId":"p","kind":"phone","name":"Mac","code":"$PAIRING_CODE","replaces":null}""").scan(INVITATION)
+            engine("""{"promptId":"p","kind":"phone","name":"Computer","code":"$PAIRING_CODE","replaces":null}""").scan(INVITATION)
         })
     }
 
@@ -157,7 +157,7 @@ class PairingTest {
         assertEquals(PairingStep.Code, f.setup.step)
     }
 
-    // Pairing with a Mac
+    // Pairing with a computer
 
     @Test fun macIsPairedOnlyAfterBothSidesAgreed() = runTest {
         val f = page {}
@@ -176,7 +176,7 @@ class PairingTest {
         assertTrue(f.pairing.asked("approveDesktop").isEmpty())
 
         f.setup.approve(prompt); f.setup.approve(prompt); advanceTimeBy(30_000); runCurrent()
-        // The code stays in view until it was typed on the Mac.
+        // The code stays in view until it was typed on the computer.
         assertEquals(PairingStep.Approving, f.setup.step)
         assertSame(prompt, f.setup.prompt)
         assertNull(f.pairing.device)
@@ -207,12 +207,12 @@ class PairingTest {
         f.pairing.prompts.clear(); advanceTimeBy(1001); runCurrent()
         assertEquals(PairingStep.Overview, f.setup.step)
         assertNull(f.setup.prompt)
-        assertEquals("Not paired. Your Mac declined, or the two minutes ran out.", f.setup.trouble?.text)
+        assertEquals("Not paired. Your computer declined, or the two minutes ran out.", f.setup.trouble?.text)
     }
 
     @Test fun failedApprovalReadsWhatIsReallyPaired() = runTest {
         val f = page { pair(TRAVEL) }
-        for ((code, text) in listOf("declined" to "Not paired. Your Mac declined.", "expired" to "Not paired. The time ran out.")) {
+        for ((code, text) in listOf("declined" to "Not paired. Your computer declined.", "expired" to "Not paired. The time ran out.")) {
             f.setup.approve(scan(f.setup)); runCurrent()
             val before = f.pairing.asked("status").size
             if (code == "declined") f.pairing.refusePairing(code) else advanceTimeBy(120_000)
@@ -256,7 +256,7 @@ class PairingTest {
         val f = page { enabled = true; failures["scan"] = "invitation" }
         f.setup.scan(); f.setup.connect(INVITATION); runCurrent()
         assertEquals(PairingStep.Overview, f.setup.step)
-        assertEquals("This code no longer works. Show a new one on your Mac.", f.setup.trouble?.text)
+        assertEquals("This code no longer works. Show a new one on your computer.", f.setup.trouble?.text)
         f.pairing.failures.clear()
         scan(f.setup)
         assertNull(f.setup.trouble)

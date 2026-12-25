@@ -18,7 +18,7 @@ struct PhonePairingView: View {
     }
 
     var body: some View {
-        SheetFrame("Paired Mac", done: { dismiss() }) {
+        SheetFrame("Paired computer", done: { dismiss() }) {
             if model.page == .scanning {
                 scanner
             } else {
@@ -39,20 +39,20 @@ struct PhonePairingView: View {
         .confirmationDialog(removing.map { "Remove \($0.title)?" } ?? "",
                             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible, presenting: removing) { device in
-            Button("Remove Mac", role: .destructive) { model.remove(device) }
+            Button("Remove computer", role: .destructive) { model.remove(device) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("This ends open requests. To use it again, pair it again." + (isAnyMailboxOn ? " Mailboxes that are turned on stay on for the next Mac." : ""))
+            Text("This ends open requests. Pair again to reconnect." + (isAnyMailboxOn ? " Mailboxes that are turned on stay on for the next computer." : ""))
         }
         .confirmationDialog("Turn off pairing?", isPresented: $isTurningOff, titleVisibility: .visible) {
             Button("Turn off", role: .destructive, action: model.turnOff)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes the Mac, turns off every mailbox and ends open requests.")
+            Text("This removes the computer, turns off pairing for every mailbox and ends open requests.")
         }
     }
 
-    /// The choice for a mailbox outlasts the Mac that it was made for.
+    /// The choice for a mailbox outlasts the computer that it was made for.
     private var isAnyMailboxOn: Bool { model.allowed.values.contains(true) }
 
     private var isPairing: Bool {
@@ -66,9 +66,9 @@ struct PhonePairingView: View {
     private var spoken: String? {
         if let notice = model.notice { return notice.text }
         switch model.page {
-        case .scanning: return isCameraInterrupted ? "The camera isn’t available right now" : "Point the camera at the code on your Mac"
+        case .scanning: return isCameraInterrupted ? "The camera isn’t available right now" : "Point the camera at the code on your computer"
         case .connecting: return "Code found. Connecting"
-        case .confirm: return model.isApproving ? "Waiting for your Mac" : "Check the Mac and its digits"
+        case .confirm: return model.isApproving ? "Waiting for your computer" : "Check the computer and code"
         case .loading, .broken, .off, .ready: return nil
         }
     }
@@ -97,7 +97,7 @@ struct PhonePairingView: View {
             .disabled(model.isBusy)
         case .off:
             Section {
-                Text("Have a Mac of yours write replies on its own. Spoke asks it over your private network, and you approve each request.")
+                Text("A Mac or Windows PC on the same network can draft replies to sample mail. Review each request on both devices.")
                     .fixedSize(horizontal: false, vertical: true)
                 Button("Turn on pairing", action: model.turnOn)
                 if model.hasLeftovers { Button("Erase again", action: model.turnOff) }
@@ -111,7 +111,7 @@ struct PhonePairingView: View {
             }
             .disabled(model.isBusy)
         case .connecting:
-            Section { PairingWait(text: "Connecting to your Mac…", onStop: model.cancel) }
+            Section { PairingWait(text: "Connecting to your computer…", onStop: model.cancel) }
         case .confirm(let prompt):
             confirmation(prompt)
         }
@@ -125,16 +125,16 @@ struct PhonePairingView: View {
                     Text("Paired \(device.pairedDate.formatted(date: .abbreviated, time: .shortened))").quiet()
                 }
                 connection
-                Button("Pair another Mac", action: model.scan)
-                Button("Remove Mac…", role: .destructive) { removing = device }
+                Button("Pair another computer", action: model.scan)
+                Button("Remove computer…", role: .destructive) { removing = device }
             } else {
                 Button("Scan code", systemImage: "qrcode.viewfinder", action: model.scan)
             }
             if let device = model.unsaved { Button("Finish removing \(device.title)") { model.remove(device) } }
         } header: {
-            Text("Mac")
+            Text("Computer")
         } footer: {
-            if model.computer == nil { Text("On your Mac, open Paired phones in Spoke’s settings and show a code.") }
+            if model.computer == nil { Text("On your computer, open Paired phones in Spoke’s settings and show a code.") }
         }
     }
 
@@ -160,8 +160,8 @@ struct PhonePairingView: View {
     private var connectionText: String {
         switch model.reachability {
         case .online: return "Connected"
-        case .offline: return "Not reachable. Start listening in Paired phones on your Mac, on the same network."
-        case .refused: return "Your Mac removed this phone. Remove it here as well, then pair again."
+        case .offline: return "Not reachable. Start listening in Paired phones on your computer, on the same network."
+        case .refused: return "Your computer removed this phone. Remove it here as well, then pair again."
         case .wrongDevice: return "Another device answered at this address. Check your network, or pair again."
         case .notPaired, nil: return "Couldn’t check the connection."
         }
@@ -198,8 +198,8 @@ struct PhonePairingView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Camera")
-                .accessibilityHint("Point it at the code on your Mac")
-            Text("Point the camera at the code in Paired phones on your Mac.").quiet().multilineTextAlignment(.center)
+                .accessibilityHint("Point it at the code on your computer")
+            Text("Point the camera at the code in Paired phones on your computer.").quiet().multilineTextAlignment(.center)
             Button("Cancel", action: model.cancel).buttonStyle(.bordered).touchSized()
         }
         .padding()
@@ -208,25 +208,25 @@ struct PhonePairingView: View {
 
     @ViewBuilder private func confirmation(_ prompt: Pairing.DesktopPrompt) -> some View {
         Section {
-            LabeledContent("Mac") { Text(verbatim: prompt.name) }
+            LabeledContent("Computer") { Text(verbatim: prompt.name) }
             if let old = prompt.replaces {
                 ComposerNotice(symbol: "arrow.triangle.2.circlepath", text: "This phone will forget \(old.title).")
             }
         } header: {
-            Text("Pair with this Mac?").accessibilityAddTraits(.isHeader).accessibilityFocused($isPromptFocused)
+            Text("Pair with this computer?").accessibilityAddTraits(.isHeader).accessibilityFocused($isPromptFocused)
         } footer: {
-            if isAnyMailboxOn { Text("Mailboxes that are turned on can then ask this Mac. You still approve each request.") }
+            if isAnyMailboxOn { Text("Mailboxes that are turned on can then ask this computer. You still approve each request.") }
         }
         Section {
             digits(prompt.code)
         } header: {
-            Text("Type these digits on your Mac")
+            Text("Type these digits on your computer")
         } footer: {
-            Text("Only pair if your own Mac asks for them.")
+            Text("Only pair if your own computer asks for them.")
         }
         Section {
             if model.isApproving {
-                PairingWait(text: "Waiting for your Mac…", onStop: model.cancel)
+                PairingWait(text: "Waiting for your computer…", onStop: model.cancel)
             } else {
                 WrappingLayout(spacing: 8) {
                     Button("Pair") { model.confirm(prompt) }.buttonStyle(.borderedProminent).tint(ComposerStyle.accentFill)

@@ -125,8 +125,8 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
                     if (draft.threadId != null) Item("Show original") { showingOriginal = true } else null,
                     if (editor.canWriteOnDevice && editor.canStartWriting)
                         Item("Write on this device") { editor.startDeviceWriting() } else null,
-                    if (editor.canAskMac && editor.canStartWriting)
-                        Item("Write with paired Mac") { editor.askMac() } else null,
+                    if (editor.canAskComputer && editor.canStartWriting)
+                        Item("Write with paired computer") { editor.askComputer() } else null,
                     if (editor.canUseEndpoint && editor.canStartWriting)
                         Item("Write with endpoint") { editor.startWriting() } else null,
                     Item(if (draft.sendAt == null) "Send later" else "Change send time") { scheduling = true },

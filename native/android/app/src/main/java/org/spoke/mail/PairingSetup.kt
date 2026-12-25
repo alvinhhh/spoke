@@ -23,14 +23,14 @@ internal class PairingSetup(
     var step by mutableStateOf(PairingStep.Overview); private set
     /** Null until it has been read. */
     var status by mutableStateOf<PairingStatus?>(null); private set
-    /** The Mac that wants to pair, and the code for it. */
+    /** The computer that wants to pair, and the code for it. */
     var prompt by mutableStateOf<DesktopPrompt?>(null); private set
-    /** The mailboxes that may ask the Mac for a reply. */
+    /** The mailboxes that may ask the computer for a reply. */
     var allowed by mutableStateOf(emptySet<String>()); private set
     /** Whether a change is being stored. */
     var busy by mutableStateOf(false); private set
     var trouble by mutableStateOf<PairingTrouble?>(null); private set
-    /** Only sample mail can go to a Mac. */
+    /** Only sample mail can go to a computer. */
     val mailboxes get() = accounts().filter { it.sample }
     val reach = PairingReach(client, scope)
     val presence = PairingPresence(client, scope, ::left, ::watch)
@@ -72,7 +72,7 @@ internal class PairingSetup(
         if (busy) return
         show(now)
         if (shown != null && shown === prompt && step == PairingStep.Code && now.prompts.none { it.promptId == shown.promptId })
-            end("Not paired. Your Mac declined, or the two minutes ran out.")
+            end("Not paired. Your computer declined, or the two minutes ran out.")
     }
 
     private fun show(now: PairingStatus) {
@@ -83,7 +83,7 @@ internal class PairingSetup(
         if (now.device?.id != known) { reach.know(null); if (now.device != null) reach.ask() }
     }
 
-    // Pairing with a Mac
+    // Pairing with a computer
 
     fun scan() {
         if (step != PairingStep.Overview || busy || status?.enabled != true) return
@@ -99,7 +99,7 @@ internal class PairingSetup(
             catch (e: MailError) { end(e.pairingProblem()) }
         }
     }
-    /** Agrees to the Mac on screen, and to forgetting the one it replaces. The code stays in view until it was typed there. */
+    /** Agrees to the computer on screen, and to forgetting the one it replaces. The code stays in view until it was typed there. */
     fun approve(shown: DesktopPrompt) {
         if (step != PairingStep.Code || prompt !== shown) return
         step = PairingStep.Approving
@@ -111,7 +111,7 @@ internal class PairingSetup(
                 null
             } catch (e: MailError) { e.pairingProblem() }
             end(problem)
-            // Only the engine knows which Mac is paired after a failure.
+            // Only the engine knows which computer is paired after a failure.
             if (problem != null) read()
         }
     }
@@ -121,7 +121,7 @@ internal class PairingSetup(
         step = PairingStep.Overview
         trouble = problem?.let { PairingTrouble(it) }
     }
-    /** Stops pairing with a new Mac and tells that Mac. Returns false if there was nothing to stop. */
+    /** Stops pairing with a new computer and tells that computer. Returns false if there was nothing to stop. */
     private fun cancel(): Boolean {
         if (step == PairingStep.Overview) return false
         val open = prompt
@@ -141,7 +141,7 @@ internal class PairingSetup(
     private fun left() {
         // Scanning goes on when someone comes back, such as from the camera permission. Until then no code was read.
         if (step != PairingStep.Scanning && cancel())
-            trouble = PairingTrouble("Pairing stopped when you left Spoke. If your Mac isn’t listed here, scan a new code.")
+            trouble = PairingTrouble("Pairing stopped when you left Spoke. If your computer isn’t listed here, scan a new code.")
         status = null
         allowed = emptySet()
         reach.know(null)
@@ -152,15 +152,15 @@ internal class PairingSetup(
     fun turnOn() { change({ it.pairingProblem() }) { client.enable() } }
     /** Also works if the stored data cannot be read. */
     fun turnOff() { change({ "Some pairing data is still on this phone. Try again to delete it." }) { client.disable() } }
-    /** Removes exactly the Mac that someone confirmed. */
+    /** Removes exactly the computer that someone confirmed. */
     fun remove(device: PairedDevice) {
         change({
-            if (it.code == "conflict") "The paired Mac has changed or is being replaced. Nothing was removed."
-            else "The removal didn’t finish. Until it does, this Mac can come back when Spoke restarts."
+            if (it.code == "conflict") "The paired computer has changed or is being replaced. Nothing was removed."
+            else "The removal didn’t finish. Until it does, this computer can come back when Spoke restarts."
         }) { whileOn { client.remove(device) } }
     }
     fun allow(account: Account, on: Boolean) { change({ "This choice wasn’t saved. Try again." }) { whileOn { client.allow(account, on) } } }
-    /** Another window can have turned pairing off just now. Then the Mac and every choice are already gone. */
+    /** Another window can have turned pairing off just now. Then the computer and every choice are already gone. */
     private suspend fun whileOn(action: suspend () -> Unit) { if (client.status().enabled) action() }
 
     /** Stores a change, even if the page closes meanwhile. Then it reads what is true, whether this worked or not. */

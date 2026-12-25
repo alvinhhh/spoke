@@ -6,7 +6,8 @@ using Spoke.Smoke;
 
 var tests = ContractTests.All.Concat(ServerTests.All).Concat(RuleTests.All).Concat(EndpointTests.All).Concat(TrackingTests.All)
     .Concat(WritingTests.All).Concat(BodyTests.All).Concat(AddressTests.All).Concat(HandoffTests.All)
-    .Concat(ChatGptTests.All).Concat(DeviceModelTests.All).Concat(ReminderAlertTests.All).Concat(ChangeTests.All).ToList();
+    .Concat(ChatGptTests.All).Concat(DeviceModelTests.All).Concat(ReminderAlertTests.All).Concat(ChangeTests.All)
+    .Concat(PairingTests.All).Concat(PairingSessionTests.All).ToList();
 int skipped = 0;
 if (args is [var path] && path != "--contract-only")
 {

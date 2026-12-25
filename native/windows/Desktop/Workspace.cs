@@ -453,7 +453,7 @@ internal sealed partial class Workspace : Window
         NetworkChange.NetworkAvailabilityChanged -= Reconnected;
         Stop();
         // A sign-in that already reached the engine either finishes or removes its account first.
-        foreach (var task in new[] { opening, signing, modelChange })
+        foreach (var task in new[] { opening, signing, modelChange, pairingWindow })
             try { await task; } catch (Exception) { }
         if (mail != null) await mail.DisposeAsync();
         // A mailbox that was just removed still has its stored sign-in to delete.

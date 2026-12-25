@@ -235,7 +235,7 @@ final class PairingWriterTests: PairingTestCase {
             edit(&draft!)
             writer.editorChanged()
             XCTAssertEqual(writer.step, .task)
-            XCTAssertEqual(writer.notice?.text, "Your message changed. Your Mac may already have the text.")
+            XCTAssertEqual(writer.notice?.text, "Your message changed. Your computer may already have the text.")
             try await eventually("hangs up") { self.world.awake == 0 && self.steps.last == "dismiss" }
             writer.close()
             try await eventually("pauses") { !self.library.isOpen }
@@ -303,7 +303,7 @@ final class PairingWriterTests: PairingTestCase {
         let writer = try await sending()
         writer.stop()
         XCTAssertEqual(writer.step, .task)
-        XCTAssertEqual(writer.notice, Pairing.Notice(text: "Stopped. Your Mac may already have the text.", isProblem: false))
+        XCTAssertEqual(writer.notice, Pairing.Notice(text: "Stopped. Your computer may already have the text.", isProblem: false))
         XCTAssertEqual(writer.instruction, "Ask them to hold the quote.")
         try await eventually("hangs up") { self.world.awake == 0 && self.steps.last == "dismiss" }
         library.holds = []
@@ -353,8 +353,8 @@ final class PairingWriterTests: PairingTestCase {
     }
 
     func testARefusalIsShownAsWhatItIs() async throws {
-        for (code, text) in [("declined", "Your Mac declined."), ("failed", "Your Mac couldn’t write a reply."),
-                             ("offline", "The connection to your Mac ended. Your Mac may already have the text.")] {
+        for (code, text) in [("declined", "Your computer declined."), ("failed", "Your computer couldn’t write a reply."),
+                             ("offline", "The connection to your computer ended. Your computer may already have the text.")] {
             library.refusals["sendRequest"] = [code]
             let writer = try await previewed()
             writer.send(try XCTUnwrap(writer.preview))

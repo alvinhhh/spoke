@@ -68,9 +68,9 @@ struct PairedWriterPanel: View {
 
     private var title: String {
         switch writer.step {
-        case .task, .preparing: return writer.access == .off ? "Let this mailbox ask?" : "Write with paired Mac"
+        case .task, .preparing: return writer.access == .off ? "Let this mailbox ask?" : "Write with paired computer"
         case .preview: return "Review request"
-        case .sending: return "Asking your Mac"
+        case .sending: return "Asking your computer"
         case .review, .adding: return "Suggested reply"
         }
     }
@@ -97,9 +97,9 @@ struct PairedWriterPanel: View {
         case .loading: ProgressView().controlSize(.small)
         case .broken: Button("Try again", action: writer.reload).buttonStyle(.bordered).touchSized()
         case .unpaired:
-            Text("Have a Mac of yours write this reply on its own. You approve each request before it is sent.")
+            Text("Pair a Mac or Windows PC to draft this reply. You approve the text on both devices.")
                 .fixedSize(horizontal: false, vertical: true)
-            Button("Pair a Mac…") { showsSettings = true }.buttonStyle(.bordered).touchSized()
+            Button("Pair a computer…") { showsSettings = true }.buttonStyle(.bordered).touchSized()
         case .off: consent
         case .on: form
         }
@@ -141,7 +141,7 @@ struct PairedWriterPanel: View {
         .disabled(writer.step != .task)
         Divider()
         HStack {
-            Text("This mailbox can ask your Mac.").quiet()
+            Text("This mailbox can ask your computer.").quiet()
             Spacer(minLength: 8)
             Button("Turn off", action: writer.turnOff).buttonStyle(.bordered).touchSized().disabled(writer.isChoosing)
                 .accessibilityLabel("Turn off for this mailbox")
@@ -177,9 +177,9 @@ struct PairedWriterPanel: View {
 
     private var connectionProblem: String {
         switch writer.reachability {
-        case .offline: return "Your Mac can’t be reached. Start listening in Paired phones there, on the same network."
-        case .refused, .notPaired: return "Your Mac removed this phone. Pair again."
-        case .wrongDevice: return "Another device answered at your Mac’s address."
+        case .offline: return "Your computer can’t be reached. Start listening in Paired phones there, on the same network."
+        case .refused, .notPaired: return "Your computer removed this phone. Pair again."
+        case .wrongDevice: return "Another device answered at your computer’s address."
         case .online, nil: return "Couldn’t check the connection."
         }
     }
@@ -189,7 +189,7 @@ struct PairedWriterPanel: View {
     @ViewBuilder private func request(_ preview: Pairing.Preview) -> some View {
         parties
         Divider()
-        Text("Your Mac gets this text and nothing else.").quiet()
+        Text("Only the text below goes to the computer.").quiet()
         BriefView(brief: preview.brief)
         Divider()
         connection
@@ -206,8 +206,8 @@ struct PairedWriterPanel: View {
 
     @ViewBuilder private var waiting: some View {
         parties
-        PairingWait(text: "Waiting for your Mac…", stop: "Stop", onStop: writer.stop)
-        Text("Approve this in Paired phones on your Mac, and keep Spoke open here. Changing your message ends the request.").quiet()
+        PairingWait(text: "Waiting for your computer…", stop: "Stop", onStop: writer.stop)
+        Text("Approve this in Paired phones on your computer, and keep Spoke open here. Changing your message ends the request.").quiet()
         if let preview = writer.preview { Text("Ends at \(time(preview.expiry)) at the latest.").quiet() }
     }
 

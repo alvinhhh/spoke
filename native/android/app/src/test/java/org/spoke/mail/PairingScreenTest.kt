@@ -40,7 +40,7 @@ import org.robolectric.shadows.ShadowLooper
 private const val MAC = "\u2068Studio Mac\u2069 (f60718)"
 private const val REPLY = "We’d like to go ahead with the USD 700 run."
 
-/** The pairing screens by themselves, with a pretend camera and Mac, so these tests do not depend on where the app puts them. */
+/** The pairing screens by themselves, with a pretend camera and computer, so these tests do not depend on where the app puts them. */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(application = TestApp::class, qualifiers = "w411dp-h891dp-420dpi")
@@ -95,7 +95,7 @@ class PairingScreenTest {
     }
     @After fun stop() { if (::activity.isInitialized) activity.close() }
 
-    /** What happens away from the screen, such as on the Mac. */
+    /** What happens away from the screen, such as on the computer. */
     private fun meanwhile(action: () -> Unit) { activity.onActivity { action() }; rule.waitForIdle() }
     private fun back() { activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }; rule.waitForIdle() }
     private fun button(text: String) = rule.onNode(hasText(text) and hasClickAction())
@@ -147,7 +147,7 @@ class PairingScreenTest {
 
     @Test fun pairingGoesOneStepAtATime() {
         settings {}
-        shown("You see and approve what the Mac gets each time.")
+        shown("You see and approve what the computer gets each time.")
         tap("Turn on pairing")
         gone("Turn on pairing")
         assertFalse(secure())
@@ -162,7 +162,7 @@ class PairingScreenTest {
         assertTrue(secure())
         assertTrue(pairing.asked("approveDesktop").isEmpty())
         tap("Pair")
-        shown("Waiting for your Mac…")
+        shown("Waiting for your computer…")
         code.assertIsDisplayed()
 
         meanwhile { pairing.typeCode() }
@@ -170,17 +170,17 @@ class PairingScreenTest {
         shown("Connected")
         code.assertDoesNotExist()
         assertFalse(secure())
-        // Pairing alone allows no mailbox to use the Mac.
+        // Pairing alone allows no mailbox to use the computer.
         switch("alex@northwind.example").assertIsOff()
         switch("alex@harbor.example").assertIsOff()
     }
 
     @Test fun replacementNamesTheMacThatGoes() {
         settings { pair(TRAVEL); permitted += "work" }
-        reach("Pair another Mac")
+        reach("Pair another computer")
         scan()
         found("This replaces \u2068Travel Mac\u2069 (5a6978)")
-        found("Mailboxes that are turned on can then ask the new Mac.")
+        found("Mailboxes that are turned on can then ask the new computer.")
         assertEquals(TRAVEL, pairing.device)
         tap("Replace and pair")
         meanwhile { pairing.typeCode() }
@@ -194,15 +194,15 @@ class PairingScreenTest {
         switch("alex@harbor.example").assertIsOff()
         assertEquals(setOf("work"), pairing.permitted)
 
-        reach("Remove this Mac")
-        shown("Mailboxes stay turned on for the next Mac you pair.")
+        reach("Remove this computer")
+        shown("Mailboxes stay turned on for the next computer you pair.")
         assertTrue(pairing.asked("remove").isEmpty())
         tap("Remove")
         assertNull(pairing.stored)
         gone(MAC)
 
         reach("Turn off pairing")
-        shown("This removes the paired Mac and this phone’s pairing key")
+        shown("This removes the paired computer and this phone’s pairing key")
         assertTrue(pairing.enabled)
         tap("Turn off")
         assertFalse(pairing.enabled)
@@ -280,7 +280,7 @@ class PairingScreenTest {
         found("The new quote is USD 650")
         assertTrue(pairing.asked("approveRequest").isEmpty())
         reach("Approve request")
-        shown("Approve the request on your Mac")
+        shown("Approve the request on your computer")
         gone("Review request")
 
         meanwhile { pairing.write(REPLY) }

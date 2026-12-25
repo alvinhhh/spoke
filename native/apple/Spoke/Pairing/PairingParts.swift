@@ -1,15 +1,15 @@
 import SwiftUI
 
-/// The sheet for everything about pairing. A Mac has phones, and a phone has one Mac.
+/// The sheet for everything about pairing. A computer has phones, and a phone has one computer.
 struct PairingSettings: View {
     #if os(macOS)
     static let menuTitle = "Paired phones…"
     #else
-    static let menuTitle = "Paired Mac…"
+    static let menuTitle = "Paired computer…"
     #endif
 
     let center: PairingCenter
-    /// Only a phone asks about these. A Mac never reads mail for pairing.
+    /// Only a phone asks about these. A computer never reads mail for pairing.
     let accounts: [MailAccount]
 
     var body: some View {

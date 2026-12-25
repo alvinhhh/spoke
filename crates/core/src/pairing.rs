@@ -171,6 +171,7 @@ fn guard<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     mutex.lock().map_err(|_| Error::Internal)
 }
 
+const DESKTOP: bool = cfg!(any(target_os = "macos", target_os = "windows", test));
 const PHONE: bool = cfg!(any(target_os = "ios", target_os = "android"));
 
 impl Service {
@@ -361,7 +362,7 @@ impl Session {
         match command {
             Status | Enable => Ok(self.status(&*self.open(cancel)?)),
             Listen { address, trusted } => {
-                if !cfg!(any(target_os = "macos", test)) {
+                if !DESKTOP {
                     return Err(Error::Unavailable);
                 }
                 if !trusted {

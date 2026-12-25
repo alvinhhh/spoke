@@ -227,10 +227,10 @@ internal class Editor(
         deviceWriter = DeviceWriter(host, scope, checkNotNull(engine.device), this)
     }
 
-    val canAskMac get() = account.sample && account.id == draft.accountId && draft.threadId != null
+    val canAskComputer get() = account.sample && account.id == draft.accountId && draft.threadId != null
     var pairedWriter by mutableStateOf<PairingWriter?>(null); private set
-    fun askMac() {
-        if (!canAskMac || !canStartWriting) return
+    fun askComputer() {
+        if (!canAskComputer || !canStartWriting) return
         pairedWriter = PairingWriter(host, scope, engine.pairing, this, ::store, engine::thread, ::finishWriting)
     }
 

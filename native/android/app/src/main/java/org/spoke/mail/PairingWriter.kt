@@ -15,7 +15,7 @@ import kotlinx.coroutines.launch
 private const val MAX_INSTRUCTION = 1024
 
 /**
- * A reply that the paired Mac writes for one open draft. A request and its answer belong to one version of that draft.
+ * A reply that the paired computer writes for one open draft. A request and its answer belong to one version of that draft.
  * After any change they can still be read, but not used. Nothing in here is stored.
  *
  * [settle] saves the draft and returns whether everything is stored. [finish] puts an accepted text in the draft.
@@ -35,14 +35,14 @@ internal class PairingWriter(
     var status by mutableStateOf<PairingStatus?>(null); private set
     /** Whether reading it failed. */
     var unread by mutableStateOf(false); private set
-    /** Whether this mailbox may ask the Mac. Someone turns that on once, and still approves each request. */
+    /** Whether this mailbox may ask the computer. Someone turns that on once, and still approves each request. */
     var allowed by mutableStateOf(false); private set
     val consenting get() = status?.device != null && !allowed
     /** Whether that choice is being stored. */
     var busy by mutableStateOf(false); private set
     val instruction = TextFieldState()
     val tooLong get() = instruction.text.toString().toByteArray().size > MAX_INSTRUCTION
-    /** What the Mac would get. */
+    /** What the computer would get. */
     var request by mutableStateOf<PairedRequest?>(null); private set
     var proposal by mutableStateOf<PairedProposal?>(null); private set
     /** The messages that the text was written from. */
@@ -55,7 +55,7 @@ internal class PairingWriter(
     val reach = PairingReach(client, scope)
     val presence = PairingPresence(client, scope, ::left, ::read)
 
-    // The Mac and this mailbox's consent
+    // The computer and this mailbox's consent
 
     private var reads = 0
     /** An answer never replaces a newer one, and nothing is kept once the sheet has gone. */
@@ -79,7 +79,7 @@ internal class PairingWriter(
     private fun look() { if (presence.open) scope.launch { client.present { read() } } }
     fun retry() { problem = null; look() }
 
-    /** Stores whether this mailbox may ask the Mac, even if the sheet closes meanwhile. */
+    /** Stores whether this mailbox may ask the computer, even if the sheet closes meanwhile. */
     fun permit(on: Boolean) {
         if (busy) return
         busy = true
@@ -88,7 +88,7 @@ internal class PairingWriter(
             try {
                 client.present {
                     try { client.allow(account, on) }
-                    catch (_: MailError) { problem = if (on) "This choice wasn’t saved. Try again." else "This mailbox can still use your Mac. Try again." }
+                    catch (_: MailError) { problem = if (on) "This choice wasn’t saved. Try again." else "This mailbox can still use your computer. Try again." }
                     read()
                 }
             } finally { busy = false }
@@ -107,13 +107,13 @@ internal class PairingWriter(
             catch (e: Exception) {
                 ensureActive()
                 end(e.pairedWritingProblem())
-                // Another window can have removed the Mac or turned this mailbox off.
+                // Another window can have removed the computer or turned this mailbox off.
                 look()
             }
         }
     }
 
-    /** Makes a request to look at. The Mac learns nothing yet. */
+    /** Makes a request to look at. The computer learns nothing yet. */
     fun prepare() {
         if (step != WriterStep.Task || !allowed || busy || editor.busy || tooLong) return
         val wish = instruction.text.toString()
@@ -131,7 +131,7 @@ internal class PairingWriter(
         }
     }
 
-    /** Sends the request that someone has just read, and waits until the Mac's owner agrees and the text is there. */
+    /** Sends the request that someone has just read, and waits until the computer's owner agrees and the text is there. */
     fun approve(shown: PairedRequest) {
         if (step != WriterStep.Preview || request !== shown || !current(shown.expiresAt)) return
         run(WriterStep.Requesting) {

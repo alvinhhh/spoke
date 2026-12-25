@@ -31,13 +31,13 @@ import androidx.compose.ui.unit.dp
     }
 }
 
-/** Whether the paired Mac answers, and a way to ask it again. */
+/** Whether the paired computer answers, and a way to ask it again. */
 @Composable internal fun PairingConnection(reach: PairingReach, modifier: Modifier = Modifier) = Column(modifier) {
     PairingNote(if (reach.asking) "Checking the connection…" else when (reach.answer) {
         Reachability.online -> "Connected"
-        Reachability.offline -> "Not reachable. On the Mac, open Paired phones and choose Start listening. Use the same network on both devices."
-        Reachability.refused, Reachability.notPaired -> "This Mac has removed this phone. Pair again to use it."
-        Reachability.wrongDevice -> "Another device answered at this Mac’s address. Check the network, or pair again."
+        Reachability.offline -> "Not reachable. On the computer, open Paired phones and choose Start listening. Use the same network on both devices."
+        Reachability.refused, Reachability.notPaired -> "This computer has removed this phone. Pair again to use it."
+        Reachability.wrongDevice -> "Another device answered at this computer’s address. Check the network, or pair again."
         null -> "The connection could not be checked."
     }, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     if (!reach.asking && reach.answer != Reachability.online) TextButton(onClick = reach::ask, Flush) { Text("Check again") }
@@ -45,11 +45,11 @@ import androidx.compose.ui.unit.dp
 
 // Settings
 
-/** Opens the page. It says nothing about the paired Mac, because reading that would start a session. */
+/** Opens the page. It says nothing about the paired computer, because reading that would start a session. */
 @Composable internal fun PairingLine(open: () -> Unit) =
-    Line("Manage pairing", detail = "Your own Mac can write replies to sample mail.", onClick = open)
+    Line("Paired computer", detail = "A Mac or Windows PC can draft replies to sample mail.", onClick = open)
 
-/** Turns pairing on, pairs with the Mac whose code [scanner] reads, and shows what that Mac may be asked. */
+/** Turns pairing on, pairs with the computer whose code [scanner] reads, and shows what that computer may be asked. */
 @Composable internal fun PairingPage(
     setup: PairingSetup, messages: SnackbarHostState, modifier: Modifier = Modifier,
     scanner: @Composable (Modifier, (String) -> Unit) -> Unit = { space, found -> PairingScanner(space, found) }, close: () -> Unit,
@@ -59,11 +59,11 @@ import androidx.compose.ui.unit.dp
     fun back() { if (!setup.back()) close() }
     PairingForeground(setup.presence)
     BackHandler(onBack = ::back)
-    Frame("Paired Mac", ::back, scroll.canScrollBackward, messages, modifier, bottom = { PairingActions(setup) }) { padding ->
+    Frame("Paired computer", ::back, scroll.canScrollBackward, messages, modifier, bottom = { PairingActions(setup) }) { padding ->
         // The picture takes all the room that is left, so there is nothing to scroll.
         if (setup.step == PairingStep.Scanning) Column(Modifier.fillMaxSize().padding(padding).keepScreenOn()) {
             PairingShield()
-            Quiet("Scan the pairing code in Spoke on your Mac. Use only your own Mac.")
+            Quiet("Scan the pairing code in Spoke on your computer. Use only your own computer.")
             scanner(Modifier.weight(1f).fillMaxWidth().padding(horizontal = Edge, vertical = 12.dp), setup::connect)
         } else Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll).padding(bottom = 24.dp)) {
             val prompt = setup.prompt
@@ -74,15 +74,15 @@ import androidx.compose.ui.unit.dp
             when {
                 prompt != null -> PairingCode(setup, prompt)
                 setup.step == PairingStep.Overview -> PairingOverview(setup) { stopping = true }
-                else -> Waiting("Connecting to your Mac")
+                else -> Waiting("Connecting to your computer")
             }
         }
     }
-    if (stopping) Confirm("Turn off pairing?", "This removes the paired Mac and this phone’s pairing key, ends open requests and turns every mailbox off.",
+    if (stopping) Confirm("Turn off pairing?", "This removes the paired computer and this phone’s pairing key, ends open requests and turns off pairing for every mailbox.",
         "Turn off", { stopping = false }) { setup.turnOff() }
 }
 
-/** One filled button: the next step. A paired Mac needs none. */
+/** One filled button: the next step. A paired computer needs none. */
 @Composable private fun PairingActions(setup: PairingSetup) {
     val edge = Modifier.padding(horizontal = Edge - 12.dp)
     val status = setup.status
@@ -100,29 +100,29 @@ import androidx.compose.ui.unit.dp
         } else {
             Text(when (setup.step) {
                 PairingStep.Scanning -> "Looking for a code…"
-                PairingStep.Connecting -> "Connecting to your Mac…"
-                else -> "Waiting for your Mac…"
+                PairingStep.Connecting -> "Connecting to your computer…"
+                else -> "Waiting for your computer…"
             }, Modifier.padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = cancel) { Text("Cancel") }
         }
     }
 }
 
-/** Who wants to pair, and the code for that Mac. It stays in view until it was typed there. */
+/** Who wants to pair, and the code for that computer. It stays in view until it was typed there. */
 @Composable private fun PairingCode(setup: PairingSetup, prompt: DesktopPrompt) {
     PairingShield()
     Column(Modifier.keepScreenOn().fillMaxWidth().padding(horizontal = Edge, vertical = 8.dp), Arrangement.spacedBy(12.dp)) {
         Text("Pair with “\u2068${prompt.name}\u2069”?", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-        Text(if (setup.step == PairingStep.Approving) "Type this code in Spoke on that Mac."
-            else "Tap ${if (prompt.replaces == null) "Pair" else "Replace and pair"}, then type this code in Spoke on that Mac. You have two minutes.")
+        Text(if (setup.step == PairingStep.Approving) "Type this code in Spoke on that computer."
+            else "Tap ${if (prompt.replaces == null) "Pair" else "Replace and pair"}, then type this code in Spoke on that computer. You have two minutes.")
         // Read out digit by digit. The digits keep their order in a right-to-left layout.
         Text(prompt.code.chunked(3).joinToString(" "), Modifier.semantics { contentDescription = prompt.code.toList().joinToString(" ") },
             style = MaterialTheme.typography.headlineMedium.copy(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr))
         prompt.replaces?.let {
             Problem("This replaces ${it.label}, which can no longer write for this phone." +
-                if (setup.allowed.isEmpty()) "" else " Mailboxes that are turned on can then ask the new Mac.")
+                if (setup.allowed.isEmpty()) "" else " Mailboxes that are turned on can then ask the new computer.")
         }
-        PairingNote("Pair only with your own Mac. It gets the instructions and conversation excerpts that you approve.")
+        PairingNote("Only pair a computer you control. It gets the instructions and conversation excerpts that you approve.")
     }
 }
 
@@ -131,30 +131,30 @@ import androidx.compose.ui.unit.dp
     if (status == null) { if (setup.trouble == null) Waiting("Reading pairing"); return }
     val device = status.device
     if (!status.enabled) {
-        Quiet("Your own Mac can write replies to sample mail. Spoke has to be open on both devices, on the same network.")
-        Quiet("You see and approve what the Mac gets each time.")
+        Quiet("A Mac or Windows PC can draft replies to sample mail. Spoke has to be open on both devices, on the same network.")
+        Quiet("You see and approve what the computer gets each time.")
         return
     }
-    if (device == null) Quiet("Open pairing in Spoke on your Mac to show its code. Then scan the code here.") else PairedMac(setup, device)
+    if (device == null) Quiet("Open pairing in Spoke on your computer to show its code. Then scan the code here.") else PairedComputer(setup, device)
     Line("Turn off pairing", onClick = turnOff)
 }
 
-@Composable private fun PairedMac(setup: PairingSetup, device: PairedDevice) {
+@Composable private fun PairedComputer(setup: PairingSetup, device: PairedDevice) {
     val clock = rememberClock()
-    // The Mac that someone was asked about, even if another one takes its place meanwhile.
+    // The computer that someone was asked about, even if another one takes its place meanwhile.
     var removing by remember { mutableStateOf<PairedDevice?>(null) }
     Line(device.label, detail = "Paired ${clock.full(device.pairedAt)}" + device.lastSeen?.let { "\nLast reached ${clock.full(it)}" }.orEmpty())
     PairingConnection(setup.reach, Modifier.padding(horizontal = Edge))
     Section("Mailboxes")
-    Quiet("A mailbox that is turned on can ask this Mac for a reply. The Mac gets your instructions and excerpts from the conversation, " +
+    Quiet("A mailbox that is turned on can ask this computer for a reply. The computer receives your instructions and excerpts from the conversation, " +
         "after you have seen and approved them each time.")
     setup.mailboxes.forEach { account -> Toggle(account.email, account.id in setup.allowed) { setup.allow(account, it) } }
     Section("Change")
-    Line("Pair another Mac", detail = "It replaces this one.", onClick = setup::scan)
-    Line("Remove this Mac", detail = "Also works while the Mac is offline.") { removing = device }
+    Line("Pair another computer", detail = "It replaces this one.", onClick = setup::scan)
+    Line("Remove this computer", detail = "Also works while the computer is offline.") { removing = device }
     removing?.let { old ->
-        Confirm("Remove this Mac?", "${old.label} can no longer write for this phone, and open requests end." +
-            if (setup.allowed.isEmpty()) "" else " Mailboxes stay turned on for the next Mac you pair.",
+        Confirm("Remove this computer?", "${old.label} can no longer write for this phone, and open requests end." +
+            if (setup.allowed.isEmpty()) "" else " Mailboxes stay turned on for the next computer you pair.",
             "Remove", { removing = null }) { setup.remove(old) }
     }
 }

@@ -184,7 +184,7 @@ final class PhonePairing: PairingUser {
             guard let poll = try? await client.poll(), turn == self.turn, !isApproving else { continue }
             guard page == .confirm(prompt), !poll.desktops.contains(where: { $0.id == prompt.id }) else { continue }
             page = .ready
-            notice = .init(text: "Your Mac ended this. Scan a new code.")
+            notice = .init(text: "Your computer ended this. Scan a new code.")
             return
         }
     }

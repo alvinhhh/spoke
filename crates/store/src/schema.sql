@@ -66,3 +66,11 @@ CREATE TABLE IF NOT EXISTS draft_copies (
     tries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, rejected INTEGER
 );
 CREATE TABLE IF NOT EXISTS retired (draft TEXT PRIMARY KEY);
+
+-- Mail known before a cursor gap may have moved or been deleted. A message
+-- remains searchable until the provider positively reports its removal.
+CREATE TABLE IF NOT EXISTS recheck (
+    uid TEXT PRIMARY KEY REFERENCES messages(uid) ON DELETE CASCADE,
+    retry_after INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS recheck_due ON recheck(retry_after, uid);

@@ -51,6 +51,15 @@ fn thread_id(db: &Connection, m: &Message) -> Result<String> {
         })
         .clone())
 }
+fn link(word: &str) -> bool {
+    let start = word.trim_start_matches(['<', '(', '[']);
+    ["https://", "http://", "mailto:"].iter().any(|prefix| {
+        start
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    })
+}
+
 fn classify(m: &Message) -> (&'static str, &'static str) {
     if m.labels.iter().any(|v| {
         matches!(
@@ -64,7 +73,11 @@ fn classify(m: &Message) -> (&'static str, &'static str) {
         ("waiting", "You sent the latest message")
     } else if m.starred || m.labels.iter().any(|x| x.eq_ignore_ascii_case("important")) {
         ("important", "Flagged or marked important")
-    } else if m.body.contains('?') {
+    } else if m
+        .body
+        .split_whitespace()
+        .any(|word| word.contains('?') && !link(word))
+    {
         ("needsReply", "The latest message contains a question")
     } else {
         ("other", "No matching rule")
@@ -82,8 +95,8 @@ fn insert(
     if m.id.is_empty()
         || m.id.len() > 4096
         || m.thread_id.len() > 4096
-        || m.body.len() > 25 * 1024 * 1024
-        || m.attachments.len() > 256
+        || m.body.len() > spoke_model::MAX_BODY_BYTES
+        || m.attachments.len() > spoke_model::MAX_ATTACHMENT_COUNT
     {
         return Err(Error::Invalid);
     }
@@ -137,14 +150,18 @@ fn insert(
         };
         data.push(bytes);
     }
-    let preview = mail
-        .body
+    // The reader retains the full link. Keep the inbox useful even when a
+    // mailing list starts with a long tracking URL or an isolated image.
+    let lead: String = mail.body.chars().take(2048).collect();
+    let preview = lead
+        .split_whitespace()
+        .filter(|word| !link(word) || word.len() <= 64)
+        .take(130)
+        .collect::<Vec<_>>()
+        .join(" ")
         .chars()
         .take(260)
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+        .collect::<String>();
     let sender = if mail.sender_name.trim().is_empty() {
         &mail.from
     } else {
@@ -165,9 +182,13 @@ fn insert(
     db.prepare_cached("INSERT OR REPLACE INTO search(rowid,sender,recipients,subject,body,filename) VALUES(?1,?2,?3,?4,?5,?6)")?
         .execute(params![rid,format!("{} {}",mail.from,sender),format!("{} {}",mail.to.join(" "),mail.cc.join(" ")),mail.subject,mail.body,mail.attachments.iter().map(|a|a.name.as_str()).collect::<Vec<_>>().join(" ")])?;
     if placeholder {
+        db.prepare_cached("INSERT OR IGNORE INTO recheck(uid) VALUES(?1)")?
+            .execute([&mail.id])?;
         db.prepare_cached("INSERT OR IGNORE INTO missing_content(uid) VALUES(?1)")?
             .execute([&mail.id])?;
     } else if old.is_some() {
+        db.prepare_cached("DELETE FROM recheck WHERE uid=?1")?
+            .execute([&mail.id])?;
         db.prepare_cached("DELETE FROM missing_content WHERE uid=?1")?
             .execute([&mail.id])?;
     }
@@ -208,6 +229,42 @@ pub(crate) fn rebuild(db: &Connection, tid: &str) -> Result<()> {
     Ok(())
 }
 impl Mailbox {
+    /// Record the IDs affected by an expired checkpoint. A subsequent page
+    /// clears the IDs it actually covers in the same transaction as its cursor.
+    pub fn mark_gap(&self, folder: Option<&str>) -> Result<()> {
+        match folder {
+            None => self.db.execute(
+                "INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM messages",
+                [],
+            )?,
+            Some(folder) => self.db.execute(
+                "INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM messages WHERE folder=?1",
+                [folder],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// One lookup at a time keeps missing content from delaying ordinary mail.
+    pub fn next_recheck(&self, clock: i64) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT uid FROM recheck WHERE retry_after<=?1 ORDER BY retry_after,uid LIMIT 1",
+                [clock],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn defer_recheck(&self, id: &str, until: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE recheck SET retry_after=?2 WHERE uid=?1",
+            params![id, until],
+        )?;
+        Ok(())
+    }
+
     /// Commits a complete page and its continuation together. A crash before
     /// commit replays only upserts, never a partially advanced checkpoint.
     pub fn apply(&mut self, page: &Page, checkpoint: Option<(&str, &str)>) -> Result<Vec<String>> {
@@ -254,7 +311,10 @@ impl Mailbox {
             rebuild(&tx, tid)?;
         }
         if let Some((k, state)) = checkpoint {
-            if !matches!(k, "cursor" | "sync" | "remoteSearch" | "seeded") {
+            if !matches!(
+                k,
+                "cursor" | "sync" | "remoteSearch" | "seeded" | "sampleHistory"
+            ) {
                 return Err(Error::Invalid);
             }
             let state = if serde_json::from_str::<serde_json::Value>(state).is_ok() {

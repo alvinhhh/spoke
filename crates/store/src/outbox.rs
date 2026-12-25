@@ -6,7 +6,10 @@
 mod address;
 mod drafts;
 mod evidence;
+mod fingerprint;
 mod recover;
+#[cfg(test)]
+mod tests;
 
 use super::*;
 pub use drafts::{DraftOutcome, DraftSync, DraftTrouble};
@@ -187,38 +190,6 @@ fn same_message(a: &Draft, b: &Draft) -> bool {
     )
 }
 
-fn settle(
-    db: &Connection,
-    internet_id: &str,
-    claim: Option<&str>,
-    outcome: SendOutcome,
-) -> Result<()> {
-    let attempt = evidence::attempt(db, internet_id)?.ok_or(Error::Conflict)?;
-    let (state, retry_at) = match outcome {
-        // Proof counts whoever holds the claim by now.
-        SendOutcome::Submitted => return evidence::deliver(db, &attempt, None),
-        // The Sent copy arrived while the request was still open.
-        _ if attempt.sent_at.is_some() => return Ok(()),
-        SendOutcome::Unknown => ("uncertain", 0),
-        SendOutcome::Retry { at } => ("queued", at),
-        SendOutcome::Failed => ("failed", 0),
-    };
-    // A claim that ran out is `uncertain` by now, but its owner still knows better.
-    if claim.is_none()
-        || attempt.claim.as_deref() != claim
-        || db.execute(
-            "UPDATE outbox SET state=?1 WHERE internet_id=?2 AND state IN ('sending','uncertain')",
-            params![state, internet_id],
-        )? != 1
-    {
-        return Err(Error::Conflict);
-    }
-    db.execute(
-        "UPDATE attempts SET claim=NULL,retry_at=?1 WHERE internet_id=?2",
-        params![retry_at, internet_id],
-    )?;
-    Ok(())
-}
 impl Mailbox {
     /// The configured spelling of one of the account's own addresses.
     pub fn own_address(&self, address: &str) -> Option<&str> {
@@ -463,36 +434,40 @@ impl Mailbox {
         }))
     }
     /// Reports what became of a claimed send. `Conflict` means the claim no longer counts, because
-    /// the message was taken back or picked up again.
+    /// the app was restarted, or the message was taken back or picked up again. After that only
+    /// proof or a person decides about the message: see `confirm_sent` and `abandon`.
     pub fn settle(&mut self, job: &Delivery, outcome: SendOutcome) -> Result<()> {
         if job.generation != self.generation {
             return Err(Error::WrongAccount);
         }
         let tx = self.db.transaction()?;
-        settle(&tx, &job.internet_id, Some(&job.claim), outcome)?;
-        Ok(tx.commit()?)
-    }
-    /// `settle` by draft id, for whatever is queued under it now. After a restart only `submitted`
-    /// is accepted, and only for a message that was handed to the provider before.
-    pub fn finish(&mut self, id: &str, state: &str, now: i64) -> Result<()> {
-        let outcome = match state {
-            "submitted" => SendOutcome::Submitted,
-            "failed" => SendOutcome::Failed,
-            "uncertain" => SendOutcome::Unknown,
-            "queued" => SendOutcome::Retry { at: now },
-            _ => return Err(Error::Invalid),
+        let attempt = evidence::attempt(&tx, &job.internet_id)?.ok_or(Error::Conflict)?;
+        let (state, retry_at) = match outcome {
+            // Proof counts whoever holds the claim by now.
+            SendOutcome::Submitted => {
+                evidence::deliver(&tx, &attempt, None)?;
+                return Ok(tx.commit()?);
+            }
+            // The Sent copy arrived while the request was still open.
+            _ if attempt.sent_at.is_some() => return Ok(()),
+            SendOutcome::Unknown => ("uncertain", 0),
+            SendOutcome::Retry { at } => ("queued", at),
+            SendOutcome::Failed => ("failed", 0),
         };
-        let tx = self.db.transaction()?;
-        let (internet_id, claim): (String, Option<String>) = tx
-            .query_row(
-                "SELECT a.internet_id,a.claim FROM outbox o JOIN attempts a ON a.internet_id=o.internet_id
-                WHERE o.id=?1 AND a.started IS NOT NULL",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or(Error::Conflict)?;
-        settle(&tx, &internet_id, claim.as_deref(), outcome)?;
+        // A claim that ran out is `uncertain` by now. Nobody has sent the message since, so its owner
+        // still knows what became of it.
+        if attempt.claim.as_ref() != Some(&job.claim)
+            || tx.execute(
+                "UPDATE outbox SET state=?1 WHERE internet_id=?2 AND state IN ('sending','uncertain')",
+                params![state, job.internet_id],
+            )? != 1
+        {
+            return Err(Error::Conflict);
+        }
+        tx.execute(
+            "UPDATE attempts SET claim=NULL,retry_at=?1 WHERE internet_id=?2",
+            params![retry_at, job.internet_id],
+        )?;
         Ok(tx.commit()?)
     }
     /// Records that a lookup, or a person, found a message at the provider. False if it was never

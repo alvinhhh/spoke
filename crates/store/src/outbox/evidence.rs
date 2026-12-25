@@ -132,10 +132,7 @@ pub(super) fn deliver(db: &Connection, a: &Attempt, copy: Option<(&str, i64)>) -
         return Ok(());
     }
     let Some(due) = a.remind_at else {
-        db.execute(
-            "DELETE FROM reminders WHERE draft=?1 AND parent<>?2",
-            params![a.draft, a.internet_id],
-        )?;
+        db.execute("DELETE FROM reminders WHERE draft=?1", [&a.draft])?;
         return Ok(());
     };
     // Without headers a reply is matched by time. Decide again once the provider's clock is known.

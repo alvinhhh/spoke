@@ -119,7 +119,8 @@ fn apply_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS missing_content (
          uid TEXT PRIMARY KEY REFERENCES messages(uid) ON DELETE CASCADE
-    );",
+    );
+    INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM missing_content;",
     )?;
     Ok(())
 }
@@ -384,11 +385,11 @@ impl Mailbox {
     pub fn status(&self) -> Result<(bool, bool)> {
         Ok((
             self.get("incomplete")?.unwrap_or(!self.account.sample)
-                || self
-                    .db
-                    .query_row("SELECT EXISTS(SELECT 1 FROM missing_content)", [], |r| {
-                        r.get::<_, bool>(0)
-                    })?,
+                || self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM missing_content) OR EXISTS(SELECT 1 FROM recheck)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?,
             self.get("offline")?.unwrap_or(false),
         ))
     }

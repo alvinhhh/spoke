@@ -1,0 +1,1207 @@
+//! Outbox, drafts and reminders in memory: rows of older builds, every outcome a worker can report,
+//! and every order in which mail can arrive. `model.rs` adds random histories.
+use super::*;
+use spoke_model::{Account, Page, Provider};
+
+mod model;
+
+const ME: &str = "studio@northwind.example";
+const MAYA: &str = "maya@paper.example";
+
+/// What `Store::open` does to a mailbox.
+fn reopen(m: &Mailbox) {
+    crate::apply_schema(&m.db).unwrap();
+    migrate_and_recover(&m.db, m.account.sample).unwrap();
+}
+fn over(db: Connection, sample: bool) -> Mailbox {
+    let m = Mailbox {
+        account: Account {
+            id: "work".into(),
+            provider: Provider::Gmail,
+            email: "alex@northwind.example".into(),
+            name: "Alex Morgan".into(),
+            aliases: vec![ME.into()],
+            signature: String::new(),
+            sample,
+        },
+        generation: "owner".into(),
+        db,
+    };
+    reopen(&m);
+    m
+}
+fn mailbox() -> Mailbox {
+    over(Connection::open_in_memory().unwrap(), false)
+}
+fn draft(id: &str, body: &str) -> Draft {
+    Draft {
+        id: id.into(),
+        account_id: "work".into(),
+        to: MAYA.into(),
+        subject: "Quote".into(),
+        body: body.into(),
+        revision: 1,
+        ..Draft::default()
+    }
+}
+fn edited(d: &Draft, body: &str) -> Draft {
+    Draft {
+        revision: d.revision + 1,
+        body: body.into(),
+        ..d.clone()
+    }
+}
+/// Saves a new draft at 100.
+fn compose(m: &Mailbox, d: &Draft) {
+    m.origin(d, ME, None, 100).unwrap();
+    m.save(d, 100).unwrap();
+}
+fn receive(m: &mut Mailbox, message: Message) {
+    let page = Page {
+        messages: vec![message],
+        ..Page::default()
+    };
+    m.apply(&page, None).unwrap();
+}
+/// The state of a reminder.
+fn state(m: &Mailbox, draft: &str) -> Option<String> {
+    let sql = "SELECT state FROM reminders WHERE draft=?1";
+    m.db.query_row(sql, [draft], |r| r.get(0))
+        .optional()
+        .unwrap()
+}
+/// Everything this module stores, row by row.
+fn dump(db: &Connection) -> Vec<String> {
+    let mut rows = Vec::new();
+    for table in [
+        "drafts",
+        "origins",
+        "outbox",
+        "reminders",
+        "attempts",
+        "draft_copies",
+        "retired",
+    ] {
+        let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let width = stmt.column_count();
+        let mut found = stmt.query([]).unwrap();
+        while let Some(row) = found.next().unwrap() {
+            let values = (0..width)
+                .map(|i| row.get::<_, rusqlite::types::Value>(i).unwrap())
+                .collect::<Vec<_>>();
+            rows.push(format!("{table} {values:?}"));
+        }
+    }
+    rows
+}
+
+mod older_builds {
+    use super::*;
+
+    // The statements those builds use. Some give values by position.
+    fn save(db: &Connection, d: &Draft, remote: Option<&str>, synced: i64, conflict: i64) {
+        db.execute(
+            "INSERT INTO origins(id,tid,sender,parent,created) VALUES(?1,?2,?3,?4,?5)",
+            params![
+                d.id,
+                d.thread_id,
+                "Studio@Northwind.example",
+                None::<String>,
+                100
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO drafts(id,revision,payload,updated,synced) VALUES(?1,?2,?3,?4,-1)",
+            params![d.id, d.revision, json(d).unwrap(), 100],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE drafts SET remote=?1,synced=?2,conflict=?3 WHERE id=?4",
+            params![remote, synced, conflict, d.id],
+        )
+        .unwrap();
+    }
+    fn send(db: &Connection, d: &Draft, state: &str) {
+        save(db, d, None, -1, 0);
+        db.execute(
+            "INSERT INTO outbox VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                d.id,
+                d.thread_id,
+                d.subject,
+                120,
+                state,
+                format!("{}@spoke.invalid", d.id),
+                json(d).unwrap(),
+                100,
+                "owner"
+            ],
+        )
+        .unwrap();
+    }
+    fn remind(db: &Connection, draft: &str, tid: &str, parent: &str) {
+        db.execute(
+            "INSERT OR IGNORE INTO reminders VALUES(?1,?2,?3,?4,?5,?6,'active')",
+            params![
+                draft,
+                tid,
+                parent,
+                120,
+                900,
+                r#"["Maya Chen <Maya@paper.example>"]"#
+            ],
+        )
+        .unwrap();
+    }
+    fn cache(db: &Connection, m: &Message) {
+        db.execute(
+            "INSERT INTO messages(uid,tid,sent_at,internet_id,sender,subject,preview,folder,unread,starred,has_files,labels,payload)
+            VALUES(?1,?2,?3,?4,?5,'','',?6,0,0,0,'',?7)",
+            params![m.id, m.thread_id, m.at, m.internet_id, m.from, m.folder, json(m).unwrap()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn are_adopted_once_without_losing_anything() {
+        let db = Connection::open_in_memory().unwrap();
+        let (tables, _) = include_str!("../schema.sql")
+            .split_once("-- Only append.")
+            .unwrap();
+        db.execute_batch(tables).unwrap();
+        let text = |id: &str| Draft {
+            revision: 2,
+            ..draft(id, id)
+        };
+        // Codes 1 and 2 stood for any failed or interrupted sync.
+        save(&db, &text("failed-create"), None, -1, 1);
+        save(&db, &text("failed-update"), Some("r2"), 1, 2);
+        save(&db, &text("failed-delete"), Some("r3"), 2, 2);
+        save(&db, &text("discarded"), Some("r4"), 1, 3);
+        save(&db, &text("synced"), Some("r5"), 2, 0);
+        send(&db, &text("queued"), "queued");
+        send(&db, &text("sending"), "sending");
+        send(&db, &text("failed"), "failed");
+        let found = Draft {
+            remind_at: Some(900),
+            ..text("found")
+        };
+        send(&db, &found, "uncertain");
+        cache(
+            &db,
+            &Message {
+                account_id: "work".into(),
+                id: "copy".into(),
+                thread_id: "new".into(),
+                internet_id: "found@spoke.invalid".into(),
+                from: ME.into(),
+                folder: "sent".into(),
+                at: 130,
+                ..Message::default()
+            },
+        );
+        // The clocks disagree.
+        let reply = |draft: &str, from: &str| Message {
+            account_id: "work".into(),
+            id: format!("reply-{draft}"),
+            thread_id: draft.into(),
+            from: from.into(),
+            in_reply_to: format!("{draft}@spoke.invalid"),
+            folder: "inbox".into(),
+            at: 60,
+            ..Message::default()
+        };
+        for (draft, from) in [("answered", MAYA), ("waiting", "other@example.org")] {
+            remind(&db, draft, draft, &format!("{draft}@spoke.invalid"));
+            cache(&db, &reply(draft, from));
+        }
+        remind(&db, "twin", "waiting", "waiting@spoke.invalid");
+
+        let mut m = over(db, false);
+        let once = dump(&m.db);
+        reopen(&m);
+        assert_eq!(dump(&m.db), once, "opening again changed something");
+
+        for id in ["failed-create", "failed-update", "synced"] {
+            assert_eq!(m.draft(id).unwrap(), Some(text(id)));
+        }
+        for id in ["failed-delete", "discarded"] {
+            assert_eq!(m.draft(id).unwrap(), None);
+            assert_eq!(
+                m.save(&edited(&text(id), "late"), 200),
+                Err(Error::Conflict)
+            );
+        }
+        assert!(m.conflicts().unwrap().is_empty());
+        let states = |m: &Mailbox| {
+            let rows = m.outbox().unwrap();
+            rows.into_iter()
+                .map(|o| (o.draft_id, o.state))
+                .collect::<Vec<_>>()
+        };
+        let row = |id: &str, state: &str| (id.to_owned(), state.to_owned());
+        assert_eq!(
+            states(&m),
+            [
+                row("failed", "failed"),
+                row("queued", "queued"),
+                row("sending", "uncertain")
+            ]
+        );
+        assert_eq!(state(&m, "found").as_deref(), Some("active"));
+        assert_eq!(state(&m, "answered").as_deref(), Some("answered"));
+        assert_eq!(state(&m, "waiting").as_deref(), Some("active"));
+        assert_eq!(state(&m, "twin").as_deref(), Some("active"));
+
+        let sent = m.claim(200).unwrap().unwrap();
+        assert_eq!(sent.draft, text("queued"));
+        assert!(m.claim(200).unwrap().is_none());
+        assert_eq!(
+            m.abandon("sending", "sending@spoke.invalid", true),
+            Ok(text("sending"))
+        );
+
+        let mut jobs = Vec::new();
+        while let Some(job) = m.claim_draft(2000).unwrap() {
+            jobs.push((
+                job.delivery.draft.id.clone(),
+                job.remote.clone(),
+                job.discard,
+                job.reconcile && job.conclusive,
+            ));
+        }
+        jobs.sort();
+        let job = |id: &str, remote: Option<&str>, discard, lookup| {
+            (id.to_owned(), remote.map(str::to_owned), discard, lookup)
+        };
+        assert_eq!(
+            jobs,
+            [
+                job("discarded", Some("r4"), true, false),
+                job("failed-create", None, false, true),
+                job("failed-delete", Some("r3"), true, false),
+                job("failed-update", Some("r2"), false, false),
+                job("sending", None, false, false),
+            ]
+        );
+
+        // Going back to an older build and forward again.
+        save(&m.db, &text("later"), None, -1, 2);
+        send(&m.db, &text("later-send"), "sending");
+        remind(
+            &m.db,
+            "later-reply",
+            "later-reply",
+            "later-reply@spoke.invalid",
+        );
+        cache(&m.db, &reply("later-reply", MAYA));
+        reopen(&m);
+        assert_eq!(m.draft("later").unwrap(), Some(text("later")));
+        assert!(states(&m).contains(&row("later-send", "uncertain")));
+        assert_eq!(state(&m, "later-reply").as_deref(), Some("answered"));
+    }
+}
+
+mod draft_sync {
+    use super::*;
+
+    fn job(m: &mut Mailbox, now: i64) -> DraftSync {
+        m.claim_draft(now).unwrap().expect("nothing to sync")
+    }
+    fn trouble(m: &Mailbox) -> Vec<(String, String, i64)> {
+        let rows = m.draft_troubles().unwrap();
+        rows.into_iter()
+            .map(|t| (t.draft_id, t.state, t.retry_at))
+            .collect()
+    }
+
+    #[test]
+    fn failures_wait_without_blocking_the_draft() {
+        let mut m = mailbox();
+        let d = draft("d", "one");
+        compose(&m, &d);
+        assert!(m.claim_draft(102).unwrap().is_none(), "still being typed");
+        let mut now = 103;
+        let mut pauses = Vec::new();
+        for _ in 0..11 {
+            let j = job(&mut m, now);
+            assert!(m.claim_draft(now).unwrap().is_none(), "claimed twice");
+            m.settle_draft(&j, DraftOutcome::Retry { at: 0 }, now)
+                .unwrap();
+            let rows = trouble(&m);
+            let at = rows[0].2;
+            assert_eq!(rows, [("d".into(), "retrying".into(), at)]);
+            assert!(m.claim_draft(at - 1).unwrap().is_none());
+            pauses.push(at - now);
+            now = at;
+        }
+        assert_eq!(pauses, [5, 10, 20, 40, 80, 160, 320, 640, 900, 900, 900]);
+        // The provider may ask for more.
+        let j = job(&mut m, now);
+        m.settle_draft(&j, DraftOutcome::Retry { at: now + 5000 }, now)
+            .unwrap();
+        assert!(m.claim_draft(now + 4999).unwrap().is_none());
+        // The user need not wait.
+        m.retry_draft("d").unwrap();
+        let j = job(&mut m, now + 1);
+        m.settle_draft(&j, DraftOutcome::Saved("r"), now + 1)
+            .unwrap();
+        assert!(trouble(&m).is_empty());
+        assert!(m.claim_draft(now + 9999).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_rejected_revision_waits_for_an_edit_or_a_person() {
+        let mut m = mailbox();
+        let d = draft("d", "one");
+        compose(&m, &d);
+        let j = job(&mut m, 110);
+        m.settle_draft(&j, DraftOutcome::Rejected, 110).unwrap();
+        assert_eq!(trouble(&m)[0].1, "rejected");
+        assert!(m.claim_draft(99_999).unwrap().is_none());
+        m.retry_draft("d").unwrap();
+        let j = job(&mut m, 200);
+        m.settle_draft(&j, DraftOutcome::Rejected, 200).unwrap();
+        m.save(&edited(&d, "two"), 300).unwrap();
+        assert_eq!(job(&mut m, 400).delivery.draft.body, "two");
+    }
+
+    #[test]
+    fn a_lost_first_upload_is_looked_up_until_the_answer_is_certain() {
+        let mut m = mailbox();
+        compose(&m, &draft("d", "one"));
+        let first = job(&mut m, 110);
+        assert!(!first.reconcile && !first.conclusive);
+        m.settle_draft(&first, DraftOutcome::Unknown, 110).unwrap();
+        let mut now = 115;
+        let mut outcome = DraftOutcome::Unknown;
+        while now < 110 + LEASE {
+            assert_eq!(trouble(&m), [("d".into(), "unconfirmed".into(), now)]);
+            let j = job(&mut m, now);
+            assert!(j.reconcile && !j.conclusive);
+            assert_eq!(j.delivery.internet_id, first.delivery.internet_id);
+            // Looking does not start the wait again, and nobody can know better yet.
+            m.settle_draft(&j, outcome, now).unwrap();
+            outcome = DraftOutcome::Missing;
+            now = trouble(&m)[0].2;
+        }
+        let j = job(&mut m, now);
+        assert!(j.reconcile && j.conclusive);
+        // It was found, but the update got no answer. That may be under way now.
+        m.settle_draft(&j, DraftOutcome::Unknown, now).unwrap();
+        m.retry_draft("d").unwrap();
+        let j = job(&mut m, now + 1);
+        assert!(j.reconcile && !j.conclusive);
+        m.settle_draft(&j, DraftOutcome::Saved("r"), now + 1)
+            .unwrap();
+        assert!(trouble(&m).is_empty());
+    }
+
+    #[test]
+    fn a_missing_copy_is_replaced_only_if_a_person_asks() {
+        // Either the known copy is gone, or the first upload was never found.
+        for known in [true, false] {
+            for decision in ["upload again", "keep", "send", "discard"] {
+                let about = format!("known {known}, {decision}");
+                let mut m = mailbox();
+                let one = draft("d", "one");
+                compose(&m, &one);
+                let first = job(&mut m, 110);
+                let outcome = if known {
+                    DraftOutcome::Saved("r")
+                } else {
+                    DraftOutcome::Unknown
+                };
+                m.settle_draft(&first, outcome, 110).unwrap();
+                let d = edited(&one, "two");
+                m.save(&d, 120).unwrap();
+                let j = job(&mut m, 2000);
+                assert_eq!((j.remote.is_some(), j.conclusive), (known, !known));
+                m.settle_draft(&j, DraftOutcome::Missing, 2000).unwrap();
+
+                // Writing and sending go on, but nothing is uploaded by itself.
+                let d = edited(&d, "three");
+                m.save(&d, 2100).unwrap();
+                reopen(&m);
+                let missing = [("d".to_owned(), "missing".to_owned(), 0)];
+                assert_eq!(trouble(&m), missing, "{about}");
+                assert!(m.conflicts().unwrap().is_empty());
+                assert!(m.claim_draft(9000).unwrap().is_none(), "{about}");
+                assert_eq!(m.queue(&d, 9000).unwrap().state, "queued");
+                assert!(trouble(&m).is_empty(), "it is in the outbox");
+                assert_eq!(m.cancel("d"), Ok(d.clone()));
+                assert_eq!(trouble(&m), missing, "{about}");
+                assert!(m.claim_draft(9000).unwrap().is_none(), "{about}");
+
+                match decision {
+                    "upload again" => m.retry_draft("d").unwrap(),
+                    "keep" => assert_eq!(m.keep_local("d"), Ok(d.clone())),
+                    "send" => {
+                        m.queue(&d, 9000).unwrap();
+                        let send = m.claim(9010).unwrap().unwrap();
+                        m.settle(&send, SendOutcome::Submitted).unwrap();
+                    }
+                    _ => m.discard("d").unwrap(),
+                }
+                reopen(&m);
+                assert!(trouble(&m).is_empty(), "{about}");
+                let found = std::iter::from_fn(|| m.claim_draft(9020).unwrap());
+                let found = found.collect::<Vec<_>>();
+                let again = matches!(decision, "upload again" | "keep");
+                // Whoever asked is waiting for the upload, so that goes first.
+                let first_is_upload = found.first().is_some_and(|j| !j.discard);
+                assert_eq!(first_is_upload, again, "{about}");
+                let (deletions, uploads) = found.into_iter().partition::<Vec<_>, _>(|j| j.discard);
+                // The first upload may still turn up. A copy that is gone will not.
+                assert_eq!(deletions.len(), usize::from(!known), "{about}");
+                for j in &deletions {
+                    assert!(j.conclusive && j.remote.is_none());
+                    assert_eq!(j.delivery.internet_id, first.delivery.internet_id);
+                    assert!(j.delivery.draft.body.is_empty(), "the text is gone");
+                    assert!(j.wrote_draft(&one), "{about}");
+                    m.settle_draft(j, DraftOutcome::Removed, 9021).unwrap();
+                }
+                assert_eq!(uploads.len(), usize::from(again), "{about}");
+                for j in &uploads {
+                    assert!(j.remote.is_none() && !j.reconcile);
+                    assert_ne!(j.delivery.internet_id, first.delivery.internet_id);
+                    assert_eq!(j.delivery.draft, d);
+                    m.settle_draft(j, DraftOutcome::Saved("new"), 9021).unwrap();
+                }
+                assert!(m.claim_draft(99_999).unwrap().is_none(), "{about}");
+                assert_eq!(m.drafts().unwrap().len(), usize::from(again));
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_may_turn_up_late_is_looked_for_less_and_less() {
+        let mut m = mailbox();
+        compose(&m, &draft("d", "one"));
+        let upload = job(&mut m, 110);
+        m.settle_draft(&upload, DraftOutcome::Unknown, 110).unwrap();
+        m.discard("d").unwrap();
+        let mut age = LEASE;
+        while let Some(j) = m.claim_draft(110 + age).unwrap() {
+            assert!(j.discard && j.conclusive);
+            m.settle_draft(&j, DraftOutcome::Missing, 110 + age)
+                .unwrap();
+            assert!(m.claim_draft(109 + 2 * age).unwrap().is_none());
+            age *= 2;
+        }
+        // The last look was the first one after a week.
+        let week = 7 * 86_400;
+        assert!(age / 4 <= week && week < age / 2);
+        let rows = dump(&m.db);
+        assert!(rows.iter().all(|row| row.starts_with("retired")));
+    }
+
+    #[test]
+    fn work_during_an_upload_is_kept() {
+        let mut m = mailbox();
+        let d = draft("d", "one");
+        compose(&m, &d);
+        let upload = job(&mut m, 110);
+        m.save(&edited(&d, "two"), 111).unwrap();
+        m.settle_draft(&upload, DraftOutcome::Saved("r1"), 112)
+            .unwrap();
+        let upload = job(&mut m, 120);
+        assert_eq!(upload.delivery.draft.body, "two");
+        assert_eq!(upload.remote.as_deref(), Some("r1"));
+        // Sending does not wait for it.
+        let queued = Draft {
+            revision: 3,
+            ..edited(&d, "three")
+        };
+        assert_eq!(m.queue(&queued, 121).unwrap().state, "queued");
+        m.settle_draft(&upload, DraftOutcome::Saved("r2"), 122)
+            .unwrap();
+        assert!(m.claim_draft(500).unwrap().is_none(), "in the outbox");
+        let send = m.claim(500).unwrap().unwrap();
+        assert_eq!(send.draft, queued);
+        m.settle(&send, SendOutcome::Submitted).unwrap();
+        let cleanup = job(&mut m, 501);
+        assert!(cleanup.discard);
+        assert_eq!(cleanup.remote.as_deref(), Some("r2"));
+        m.settle_draft(&cleanup, DraftOutcome::Removed, 502)
+            .unwrap();
+        assert!(m.claim_draft(9999).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_draft_discarded_during_its_first_upload_leaves_no_copy_behind() {
+        for (outcome, copy) in [
+            (DraftOutcome::Saved("r"), Some(Some("r"))),
+            (DraftOutcome::Unknown, Some(None)),
+            (DraftOutcome::Retry { at: 0 }, None),
+            (DraftOutcome::Rejected, None),
+            (DraftOutcome::Conflict, None),
+            (DraftOutcome::Missing, None),
+        ] {
+            let mut m = mailbox();
+            let d = draft("d", "one");
+            compose(&m, &d);
+            let upload = job(&mut m, 110);
+            m.discard("d").unwrap();
+            assert_eq!(m.draft("d").unwrap(), None);
+            m.settle_draft(&upload, outcome, 111).unwrap();
+            assert_eq!(m.save(&edited(&d, "late"), 112), Err(Error::Conflict));
+            assert_eq!(m.origin(&d, ME, None, 112), Err(Error::Conflict));
+            assert!(!m.has_unsent().unwrap());
+            let next = m.claim_draft(2000).unwrap();
+            assert_eq!(
+                next.as_ref().map(|j| j.remote.as_deref()),
+                copy,
+                "{outcome:?}"
+            );
+            if let Some(j) = next {
+                assert!(j.discard && j.reconcile == j.remote.is_none());
+                assert!(j.delivery.draft.body.is_empty(), "the text is gone");
+                m.settle_draft(&j, DraftOutcome::Removed, 2001).unwrap();
+            }
+            assert!(m.claim_draft(9999).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn another_clients_edit_waits_for_a_decision() {
+        for keep in [true, false] {
+            let mut m = mailbox();
+            let d = draft("d", "one");
+            compose(&m, &d);
+            let j = job(&mut m, 110);
+            let old = j.delivery.internet_id.clone();
+            m.settle_draft(&j, DraftOutcome::Saved("r"), 110).unwrap();
+            let d = edited(&d, "two");
+            m.save(&d, 120).unwrap();
+            let j = job(&mut m, 130);
+            m.settle_draft(&j, DraftOutcome::Conflict, 130).unwrap();
+            assert_eq!(m.conflicts().unwrap(), ["d"]);
+            assert_eq!(trouble(&m)[0].1, "conflict");
+            // Writing goes on. Sending and syncing wait.
+            let d = edited(&d, "three");
+            m.save(&d, 140).unwrap();
+            assert_eq!(m.queue(&d, 150), Err(Error::Conflict));
+            assert_eq!(m.retry_draft("d"), Err(Error::Conflict));
+            assert!(m.claim_draft(9999).unwrap().is_none());
+            assert!(m.has_unsent().unwrap());
+            if keep {
+                assert_eq!(m.keep_local("d"), Ok(d.clone()));
+                let j = job(&mut m, 160);
+                assert_eq!((j.remote.as_deref(), j.reconcile), (None, false));
+                assert_ne!(j.delivery.internet_id, old);
+                assert_eq!(j.delivery.draft, d);
+            } else {
+                m.discard("d").unwrap();
+                assert!(m.claim_draft(9999).unwrap().is_none(), "not ours to delete");
+            }
+            assert!(m.conflicts().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_owner_that_took_too_long_cannot_report() {
+        let mut m = mailbox();
+        compose(&m, &draft("d", "one"));
+        let slow = job(&mut m, 110);
+        assert!(m.claim_draft(110 + LEASE).unwrap().is_none());
+        let next = job(&mut m, 111 + LEASE);
+        assert!(next.reconcile);
+        assert_eq!(
+            m.settle_draft(&slow, DraftOutcome::Saved("lost"), 2000),
+            Err(Error::Conflict)
+        );
+        m.settle_draft(&next, DraftOutcome::Saved("r"), 2000)
+            .unwrap();
+        m.discard("d").unwrap();
+        assert_eq!(job(&mut m, 2001).remote.as_deref(), Some("r"));
+    }
+
+    #[test]
+    fn only_what_was_written_is_our_own() {
+        // As a provider returns it. `fingerprint.rs` covers the comparison itself.
+        let returned = |d: &Draft| Draft {
+            to: "lee@paper.example, maya@paper.example".into(),
+            subject: d.subject.trim().into(),
+            body: d.body.trim_end().replace('\n', "\r\n"),
+            ..Draft::default()
+        };
+        let mut m = mailbox();
+        let one = Draft {
+            to: "\"Chen, Maya\" <Maya@paper.example>, Lee <lee@paper.example>".into(),
+            subject: "Quote ".into(),
+            ..draft("d", "one\n  line\n\n")
+        };
+        compose(&m, &one);
+        let j = job(&mut m, 110);
+        m.settle_draft(&j, DraftOutcome::Unknown, 110).unwrap();
+        let two = edited(&one, "two");
+        m.save(&two, 120).unwrap();
+        reopen(&m);
+        // The upload that was never answered, and the one that is about to start.
+        let j = job(&mut m, 200);
+        assert!(j.wrote_draft(&returned(&one)) && j.wrote_draft(&returned(&two)));
+        assert!(!j.wrote_draft(&returned(&edited(&one, "one\nline"))));
+
+        // What was saved last, however often its version changes.
+        m.settle_draft(&j, DraftOutcome::Saved("r"), 201).unwrap();
+        let three = edited(&two, "three");
+        m.save(&three, 210).unwrap();
+        let j = job(&mut m, 220);
+        assert!(j.wrote_draft(&returned(&two)));
+        assert!(!j.wrote_draft(&returned(&one)), "that one was replaced");
+        // A refused request wrote nothing.
+        m.settle_draft(&j, DraftOutcome::Rejected, 221).unwrap();
+        m.discard("d").unwrap();
+        let cleanup = job(&mut m, 230);
+        assert!(cleanup.wrote_draft(&returned(&two)));
+        assert!(!cleanup.wrote_draft(&returned(&three)));
+        assert!(!cleanup.wrote_draft(&Draft::default()));
+    }
+}
+
+mod evidence_of_sending {
+    use super::*;
+
+    /// All orders in which `n` things can happen.
+    fn orders(n: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return vec![vec![]];
+        }
+        let shorter = orders(n - 1).into_iter();
+        shorter
+            .flat_map(|order| {
+                (0..n).map(move |at| {
+                    let mut order = order.clone();
+                    order.insert(at, n - 1);
+                    order
+                })
+            })
+            .collect()
+    }
+    fn message(id: &str, tid: &str, from: &str, folder: &str, at: i64) -> Message {
+        Message {
+            account_id: "work".into(),
+            id: id.into(),
+            thread_id: tid.into(),
+            internet_id: format!("{id}@paper.example"),
+            from: from.into(),
+            folder: folder.into(),
+            at,
+            ..Message::default()
+        }
+    }
+    /// The provider's copy of a message that went out.
+    fn copy(mid: &str, tid: &str, at: i64) -> Message {
+        Message {
+            internet_id: mid.into(),
+            ..message(&format!("copy-{mid}"), tid, ME, "sent", at)
+        }
+    }
+    fn reminding(id: &str) -> Draft {
+        Draft {
+            remind_at: Some(99_999),
+            ..draft(id, id)
+        }
+    }
+    /// Queues a draft and hands it to a worker.
+    fn pick_up(m: &mut Mailbox, d: &Draft, now: i64) -> Delivery {
+        assert_eq!(m.queue(d, now).unwrap().state, "queued");
+        let job = m.claim(now + 10).unwrap().unwrap();
+        assert_eq!(&job.draft, d);
+        job
+    }
+
+    #[test]
+    fn leads_to_the_same_result_in_every_order() {
+        let mut m = mailbox();
+        let mut case = 0;
+        for outcome in [
+            SendOutcome::Submitted,
+            SendOutcome::Unknown,
+            SendOutcome::Failed,
+            SendOutcome::Retry { at: 0 },
+        ] {
+            // The provider's clock against ours, whether the thread existed, and the kind of reply.
+            for skew in [-5000, 0, 5000] {
+                for known_thread in [true, false] {
+                    for reply in [None, Some("header"), Some("bare")] {
+                        for order in orders(if reply.is_some() { 4 } else { 3 }) {
+                            case += 1;
+                            let about =
+                                format!("{outcome:?} {skew} {known_thread} {reply:?} {order:?}");
+                            let (id, tid) = (format!("d{case}"), format!("t{case}"));
+                            let d = Draft {
+                                thread_id: known_thread.then(|| tid.clone()),
+                                ..reminding(&id)
+                            };
+                            m.origin(&d, ME, None, 10_000).unwrap();
+                            let job = pick_up(&mut m, &d, 10_000);
+                            let mid = job.internet_id.clone();
+                            let sent_at = 10_011 + skew;
+                            // Written before ours arrived, and it names no message.
+                            let earlier =
+                                message(&format!("e{case}"), &tid, MAYA, "inbox", sent_at - 5);
+                            let mut answer =
+                                message(&format!("a{case}"), &tid, MAYA, "inbox", sent_at + 5);
+                            if reply == Some("header") {
+                                answer.in_reply_to = mid.clone();
+                            }
+                            for event in &order {
+                                match event {
+                                    0 => m.settle(&job, outcome).unwrap(),
+                                    1 => receive(&mut m, copy(&mid, &tid, sent_at)),
+                                    2 => receive(&mut m, earlier.clone()),
+                                    _ => receive(&mut m, answer.clone()),
+                                }
+                            }
+                            let expected = Some(if reply.is_some() {
+                                "answered"
+                            } else {
+                                "active"
+                            });
+                            assert_eq!(state(&m, &id).as_deref(), expected, "{about}");
+                            assert!(m.outbox().unwrap().is_empty(), "{about}");
+                            assert_eq!(m.draft(&id).unwrap(), None, "{about}");
+                            // The whole mailbox is synced again.
+                            receive(&mut m, copy(&mid, &tid, sent_at));
+                            assert_eq!(state(&m, &id).as_deref(), expected, "{about}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(m.claim(1_000_000).unwrap().is_none(), "sent twice");
+        reopen(&m);
+        assert!(m.outbox().unwrap().is_empty());
+    }
+
+    #[test]
+    fn counts_only_replies_from_people_it_was_sent_to() {
+        type Change = fn(&mut Message, &str);
+        let cases: [(&str, bool, Change); 15] = [
+            ("header", true, |c, mid| c.in_reply_to = mid.into()),
+            ("references", true, |c, mid| {
+                c.references = vec!["old@paper.example".into(), mid.into()]
+            }),
+            ("another spelling", true, |c, mid| {
+                c.in_reply_to = mid.into();
+                c.from = "\"Chen, Maya\" <Maya@Paper.example>".into()
+            }),
+            ("copied person", true, |c, mid| {
+                c.in_reply_to = mid.into();
+                c.from = "lee@paper.example".into()
+            }),
+            ("archived", true, |c, mid| {
+                c.in_reply_to = mid.into();
+                c.folder = "archive".into()
+            }),
+            ("no headers", true, |_, _| {}),
+            ("no headers, earlier", false, |c, _| c.at = 90),
+            ("no headers, elsewhere", false, |c, _| c.thread_id.push('x')),
+            ("another message", false, |c, _| {
+                c.in_reply_to = "other@paper.example".into()
+            }),
+            ("stranger", false, |c, mid| {
+                c.in_reply_to = mid.into();
+                c.from = "maya@paper.example.org".into()
+            }),
+            ("stranger without headers", false, |c, _| {
+                c.from = "\"maya@paper.example\" <x@example.org>".into()
+            }),
+            ("own message", false, |c, mid| {
+                c.in_reply_to = mid.into();
+                c.from = "Alex <ALEX@northwind.example>".into()
+            }),
+            ("spam", false, |c, mid| {
+                c.in_reply_to = mid.into();
+                c.folder = "spam".into()
+            }),
+            ("trash", false, |c, mid| {
+                c.in_reply_to = mid.into();
+                c.folder = "trash".into()
+            }),
+            ("draft", false, |c, mid| {
+                c.in_reply_to = mid.into();
+                c.folder = "drafts".into()
+            }),
+        ];
+        let mut m = mailbox();
+        // Whether the reply is synced after or before the send is known to have worked.
+        for early in [false, true] {
+            for (n, (name, answers, change)) in cases.iter().enumerate() {
+                let id = format!("{early}-{n}");
+                let d = Draft {
+                    thread_id: Some(id.clone()),
+                    to: format!("Maya Chen <{MAYA}>, alex@northwind.example"),
+                    cc: "Lee@Paper.example".into(),
+                    ..reminding(&id)
+                };
+                m.origin(&d, ME, None, 90).unwrap();
+                let job = pick_up(&mut m, &d, 90);
+                let mut reply = message(&format!("reply-{id}"), &id, MAYA, "inbox", 200);
+                change(&mut reply, &job.internet_id);
+                if early {
+                    receive(&mut m, reply);
+                    m.settle(&job, SendOutcome::Submitted).unwrap();
+                } else {
+                    m.settle(&job, SendOutcome::Submitted).unwrap();
+                    receive(&mut m, reply);
+                }
+                let expected = Some(if *answers { "answered" } else { "active" });
+                assert_eq!(state(&m, &id).as_deref(), expected, "{name}, {early}");
+            }
+        }
+    }
+
+    #[test]
+    fn is_our_own_message_under_the_same_id() {
+        type Change = fn(&mut Message);
+        let cases: [(&str, bool, Change); 8] = [
+            ("sent", true, |_| {}),
+            ("another spelling", true, |c| {
+                c.from = "Studio <STUDIO@northwind.example>".into()
+            }),
+            ("sent to oneself", true, |c| c.folder = "inbox".into()),
+            ("archived", true, |c| c.folder = "archive".into()),
+            ("draft folder", false, |c| c.folder = "drafts".into()),
+            ("draft label", false, |c| c.labels = vec!["DRAFT".into()]),
+            ("someone else", false, |c| c.from = MAYA.into()),
+            ("another id", false, |c| {
+                c.internet_id = "0123456789abcdef0123456789abcdef@spoke.invalid".into()
+            }),
+        ];
+        let mut m = mailbox();
+        for (n, (name, proof, change)) in cases.iter().enumerate() {
+            let d = draft(&format!("d{n}"), name);
+            compose(&m, &d);
+            let job = pick_up(&mut m, &d, 100);
+            m.settle(&job, SendOutcome::Unknown).unwrap();
+            let mut found = copy(&job.internet_id, "t", 120);
+            change(&mut found);
+            receive(&mut m, found);
+            let waiting = m.uncertain_sends().unwrap();
+            assert_eq!(waiting.is_empty(), *proof, "{name}");
+            assert_eq!(m.confirm_sent(&job.internet_id), Ok(true), "{name}");
+            assert!(m.outbox().unwrap().is_empty(), "{name}");
+        }
+        assert_eq!(m.confirm_sent("unknown@spoke.invalid"), Ok(false));
+        assert_eq!(m.confirm_sent("q1@paper.example"), Ok(false));
+    }
+
+    #[test]
+    fn never_consumes_a_later_edit() {
+        for outcome in [SendOutcome::Unknown, SendOutcome::Failed] {
+            for proof_first in [true, false] {
+                let mut m = mailbox();
+                let first = reminding("d");
+                compose(&m, &first);
+                let job = pick_up(&mut m, &first, 100);
+                m.settle(&job, outcome).unwrap();
+                let mid = job.internet_id.clone();
+                let back = if outcome == SendOutcome::Failed {
+                    m.cancel("d")
+                } else {
+                    assert_eq!(m.cancel("d"), Err(Error::Uncertain));
+                    assert_eq!(m.abandon("d", &mid, false), Err(Error::Uncertain));
+                    assert_eq!(m.abandon("d", "other", true), Err(Error::Conflict));
+                    m.abandon("d", &mid, true)
+                };
+                assert_eq!(back, Ok(first.clone()));
+                assert!(m.claim(9999).unwrap().is_none(), "nothing goes by itself");
+                assert!(m.earlier_sends().unwrap().is_empty());
+
+                let second = edited(&first, "changed");
+                if proof_first {
+                    receive(&mut m, copy(&mid, "t", 111));
+                    assert!(m.earlier_sends().unwrap()[0].unchanged);
+                }
+                m.save(&second, 200).unwrap();
+                receive(&mut m, copy(&mid, "t", 111));
+                assert_eq!(m.drafts().unwrap(), std::slice::from_ref(&second));
+                assert_eq!(
+                    m.earlier_sends().unwrap(),
+                    [EarlierSend {
+                        draft_id: "d".into(),
+                        internet_id: mid.clone(),
+                        sent_at: 111,
+                        unchanged: false,
+                    }]
+                );
+                assert_eq!(state(&m, "d").as_deref(), Some("active"));
+                let mut reply = message("reply", "t", MAYA, "inbox", 130);
+                reply.in_reply_to = mid.clone();
+                receive(&mut m, reply);
+                assert_eq!(state(&m, "d").as_deref(), Some("answered"));
+
+                // The new version is another message with its own reminder.
+                let job = pick_up(&mut m, &second, 300);
+                assert_ne!(job.internet_id, mid);
+                m.settle(&job, SendOutcome::Submitted).unwrap();
+                assert_eq!(state(&m, "d").as_deref(), Some("active"));
+                receive(&mut m, copy(&mid, "t", 111));
+                assert_eq!(state(&m, "d").as_deref(), Some("active"));
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_the_same_message_from_going_out_twice() {
+        let mut m = mailbox();
+        let first = reminding("d");
+        compose(&m, &first);
+        let job = pick_up(&mut m, &first, 100);
+        m.settle(&job, SendOutcome::Unknown).unwrap();
+        m.abandon("d", &job.internet_id, true).unwrap();
+        // Saved again without a change, and queued with another reminder.
+        let same = Draft {
+            revision: 2,
+            remind_at: Some(5000),
+            ..first.clone()
+        };
+        m.save(&same, 200).unwrap();
+        let again = pick_up(&mut m, &same, 300);
+        assert_eq!(again.internet_id, job.internet_id, "still the same message");
+        m.settle(&again, SendOutcome::Failed).unwrap();
+        m.cancel("d").unwrap();
+        receive(&mut m, copy(&job.internet_id, "t", 111));
+        assert_eq!(m.draft("d").unwrap(), Some(same.clone()));
+        assert_eq!(m.queue(&same, 400).unwrap().state, "submitted");
+        assert!(m.claim(9999).unwrap().is_none());
+        assert!(m.outbox().unwrap().is_empty() && m.drafts().unwrap().is_empty());
+        assert_eq!(m.reminders().unwrap()[0].due, 5000);
+        assert_eq!(m.save(&edited(&same, "late"), 500), Err(Error::Conflict));
+    }
+
+    #[test]
+    fn a_reminder_can_be_dropped_after_the_message_went_out() {
+        let mut m = mailbox();
+        let d = reminding("d");
+        compose(&m, &d);
+        let job = pick_up(&mut m, &d, 100);
+        m.settle(&job, SendOutcome::Unknown).unwrap();
+        m.abandon("d", &job.internet_id, true).unwrap();
+        receive(&mut m, copy(&job.internet_id, "t", 111));
+        assert_eq!(state(&m, "d").as_deref(), Some("active"));
+        let plain = Draft {
+            revision: 2,
+            remind_at: None,
+            ..d
+        };
+        assert_eq!(m.queue(&plain, 200).unwrap().state, "submitted");
+        assert_eq!(state(&m, "d"), None);
+    }
+
+    #[test]
+    fn a_dismissed_reminder_stays_dismissed() {
+        let mut m = mailbox();
+        let d = reminding("d");
+        compose(&m, &d);
+        let job = pick_up(&mut m, &d, 100);
+        m.settle(&job, SendOutcome::Submitted).unwrap();
+        m.dismiss("d").unwrap();
+        receive(&mut m, copy(&job.internet_id, "t", 5000));
+        reopen(&m);
+        assert_eq!(state(&m, "d").as_deref(), Some("dismissed"));
+    }
+}
+
+mod send_claims {
+    use super::*;
+
+    fn queued(m: &mut Mailbox, d: &Draft) -> Delivery {
+        compose(m, d);
+        m.queue(d, 100).unwrap();
+        m.claim(110).unwrap().unwrap()
+    }
+
+    #[test]
+    fn reports_count_only_while_the_claim_does() {
+        let mut m = mailbox();
+        let slow = queued(&mut m, &draft("d", "one"));
+        assert!(m.claim(110 + LEASE).unwrap().is_none());
+        assert_eq!(m.outbox().unwrap()[0].state, "sending");
+        assert!(m.claim(111 + LEASE).unwrap().is_none(), "sent twice");
+        assert_eq!(m.outbox().unwrap()[0].state, "uncertain");
+        // Nobody has decided yet, and its owner still knows better.
+        m.settle(&slow, SendOutcome::Retry { at: 2000 }).unwrap();
+        assert!(m.claim(1999).unwrap().is_none());
+        let next = m.claim(2000).unwrap().unwrap();
+        assert_eq!(next.internet_id, slow.internet_id);
+        for outcome in [
+            SendOutcome::Failed,
+            SendOutcome::Unknown,
+            SendOutcome::Retry { at: 0 },
+        ] {
+            assert_eq!(m.settle(&slow, outcome), Err(Error::Conflict));
+        }
+        assert_eq!(m.outbox().unwrap()[0].state, "sending");
+        // Proof counts whoever brings it, and nothing that comes later undoes it.
+        m.settle(&slow, SendOutcome::Submitted).unwrap();
+        m.settle(&next, SendOutcome::Failed).unwrap();
+        assert!(m.outbox().unwrap().is_empty());
+        assert!(m.claim(9999).unwrap().is_none());
+    }
+
+    #[test]
+    fn after_reopening_only_proof_is_accepted() {
+        let mut m = mailbox();
+        let lost = queued(&mut m, &draft("d", "one"));
+        reopen(&m);
+        assert_eq!(m.uncertain_sends().unwrap()[0].attempted_at, 110);
+        // Its owner is gone, so a report cannot come from it.
+        for outcome in [
+            SendOutcome::Retry { at: 0 },
+            SendOutcome::Failed,
+            SendOutcome::Unknown,
+        ] {
+            assert_eq!(m.settle(&lost, outcome), Err(Error::Conflict));
+        }
+        assert_eq!(m.uncertain_sends().unwrap().len(), 1);
+        assert!(m.claim(99_999).unwrap().is_none());
+        assert_eq!(m.confirm_sent(&lost.internet_id), Ok(true));
+        assert!(m.outbox().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_sample_send_goes_again() {
+        let mut m = over(Connection::open_in_memory().unwrap(), true);
+        let lost = queued(&mut m, &draft("d", "one"));
+        reopen(&m);
+        assert_eq!(m.outbox().unwrap()[0].state, "queued");
+        let again = m.claim(120).unwrap().unwrap();
+        assert_eq!(again.internet_id, lost.internet_id);
+        // The same without a restart.
+        let again = m.claim(121 + LEASE).unwrap().unwrap();
+        m.settle(&again, SendOutcome::Submitted).unwrap();
+        assert!(m.outbox().unwrap().is_empty());
+        assert!(m.claim_draft(9999).unwrap().is_none());
+    }
+
+    #[test]
+    fn one_slow_message_does_not_hold_up_the_others() {
+        let mut m = mailbox();
+        let first = queued(&mut m, &draft("a", "one"));
+        m.settle(&first, SendOutcome::Retry { at: 500 }).unwrap();
+        let second = queued(&mut m, &draft("b", "two"));
+        assert_eq!(second.draft.id, "b");
+        m.settle(&second, SendOutcome::Failed).unwrap();
+        assert!(m.claim(499).unwrap().is_none());
+        assert_eq!(m.claim(500).unwrap().unwrap().draft.id, "a");
+        // A refused message can be taken back and changed.
+        let back = m.cancel("b").unwrap();
+        m.save(&edited(&back, "better"), 600).unwrap();
+    }
+}
+
+mod atomicity {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+
+    /// Refuses the commit first, as a full disk or a crash would, and that must change nothing.
+    /// Then does it, in exactly one transaction.
+    fn once<T>(m: &mut Mailbox, act: impl Fn(&mut Mailbox) -> Result<T>) -> T {
+        let before = dump(&m.db);
+        m.db.commit_hook(Some(|| true)).unwrap();
+        assert_eq!(act(m).err(), Some(Error::Storage));
+        assert_eq!(dump(&m.db), before);
+        let commits = Arc::new(AtomicU32::new(0));
+        let counter = commits.clone();
+        let count = move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        m.db.commit_hook(Some(count)).unwrap();
+        let result = act(m).unwrap();
+        m.db.commit_hook(None::<fn() -> bool>).unwrap();
+        assert_eq!(commits.load(Ordering::Relaxed), 1);
+        result
+    }
+
+    #[test]
+    fn every_operation_happens_completely_or_not_at_all() {
+        let mut m = mailbox();
+        let first = Draft {
+            remind_at: Some(5000),
+            ..draft("d", "one")
+        };
+        once(&mut m, |m| m.origin(&first, ME, None, 100));
+        once(&mut m, |m| m.save(&first, 100));
+        let upload = once(&mut m, |m| m.claim_draft(110)).unwrap();
+        once(&mut m, |m| {
+            m.settle_draft(&upload, DraftOutcome::Saved("r"), 111)
+        });
+        once(&mut m, |m| m.queue(&first, 120));
+        let lost = once(&mut m, |m| m.claim(130)).unwrap();
+        // Recovery itself may be interrupted as well.
+        once(&mut m, |m| migrate_and_recover(&m.db, false));
+        let mid = lost.internet_id.as_str();
+        assert_eq!(m.uncertain_sends().unwrap()[0].internet_id, mid);
+        once(&mut m, |m| m.abandon("d", mid, true));
+
+        let second = edited(&first, "two");
+        once(&mut m, |m| m.save(&second, 140));
+        let upload = once(&mut m, |m| m.claim_draft(150)).unwrap();
+        once(&mut m, |m| {
+            m.settle_draft(&upload, DraftOutcome::Conflict, 151)
+        });
+        once(&mut m, |m| m.keep_local("d"));
+        let upload = once(&mut m, |m| m.claim_draft(160)).unwrap();
+        once(&mut m, |m| {
+            m.settle_draft(&upload, DraftOutcome::Unknown, 161)
+        });
+        once(&mut m, |m| m.retry_draft("d"));
+        once(&mut m, |m| m.queue(&second, 170));
+        once(&mut m, |m| m.cancel("d"));
+        once(&mut m, |m| m.queue(&second, 180));
+        let send = once(&mut m, |m| m.claim(190)).unwrap();
+        once(&mut m, |m| m.confirm_sent(mid));
+        once(&mut m, |m| m.settle(&send, SendOutcome::Submitted));
+        assert!(m.outbox().unwrap().is_empty());
+        assert_eq!(state(&m, "d").as_deref(), Some("active"));
+        let reply = Page {
+            messages: vec![Message {
+                account_id: "work".into(),
+                id: "reply".into(),
+                thread_id: "t".into(),
+                internet_id: "reply@paper.example".into(),
+                from: MAYA.into(),
+                in_reply_to: send.internet_id.clone(),
+                folder: "inbox".into(),
+                at: 200,
+                ..Message::default()
+            }],
+            ..Page::default()
+        };
+        once(&mut m, |m| m.apply(&reply, None));
+        assert_eq!(state(&m, "d").as_deref(), Some("answered"));
+        let cleanup = once(&mut m, |m| m.claim_draft(5000)).unwrap();
+        assert!(cleanup.discard);
+        once(&mut m, |m| {
+            m.settle_draft(&cleanup, DraftOutcome::Removed, 5001)
+        });
+
+        // A first upload that never turns up.
+        compose(&m, &draft("e", "three"));
+        let upload = once(&mut m, |m| m.claim_draft(5010)).unwrap();
+        once(&mut m, |m| {
+            m.settle_draft(&upload, DraftOutcome::Unknown, 5011)
+        });
+        let lookup = once(&mut m, |m| m.claim_draft(9000)).unwrap();
+        once(&mut m, |m| {
+            m.settle_draft(&lookup, DraftOutcome::Missing, 9001)
+        });
+        once(&mut m, |m| m.retry_draft("e"));
+        once(&mut m, |m| m.discard("e"));
+        let lookup = once(&mut m, |m| m.claim_draft(9010)).unwrap();
+        assert_eq!(lookup.delivery.internet_id, upload.delivery.internet_id);
+        once(&mut m, |m| {
+            m.settle_draft(&lookup, DraftOutcome::Missing, 9011)
+        });
+        assert!(m.drafts().unwrap().is_empty());
+    }
+}

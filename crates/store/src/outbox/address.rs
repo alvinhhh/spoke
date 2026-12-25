@@ -57,6 +57,34 @@ pub(super) fn addresses(field: &str) -> Vec<String> {
     found
 }
 
+/// The addresses of a field that consists of plain entries only, such as `a@x.example` or
+/// `Name <a@x.example>`. `None` for anything else, because nothing may get lost in a comparison.
+pub(super) fn strict(field: &str) -> Option<Vec<String>> {
+    if field.trim().is_empty() {
+        return Some(vec![]);
+    }
+    let mut quoted = false;
+    let entries = field.split(|c| {
+        quoted ^= c == '"';
+        !quoted && matches!(c, ',' | ';')
+    });
+    let found = entries
+        .map(|entry| {
+            let address = match entry.split_once('<') {
+                Some((name, _)) if name.contains(['@', '>']) => return None,
+                Some((_, rest)) => rest.trim_end().strip_suffix('>')?,
+                None => entry,
+            };
+            canonical(address).filter(|a| {
+                a.is_ascii()
+                    && a.matches('@').count() == 1
+                    && !a.contains(['<', '>', '"', ':', '(', ')', '\\'])
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!quoted).then_some(found)
+}
+
 fn canonical(text: &str) -> Option<String> {
     let (local, domain) = text.trim().rsplit_once('@')?;
     let spaced = |s: &str| s.contains(|c: char| c.is_whitespace() || c.is_control());
@@ -124,6 +152,42 @@ mod tests {
             ("", vec![]),
         ] {
             assert_eq!(addresses(field), expected, "{field}");
+        }
+    }
+
+    #[test]
+    fn a_strict_list_is_complete_or_refused() {
+        for (field, expected) in [
+            ("", vec![]),
+            (" ", vec![]),
+            ("Maya@paper.example", vec!["maya@paper.example"]),
+            (
+                r#""Chen, Maya" <maya@paper.example> ; b@x.example"#,
+                vec!["maya@paper.example", "b@x.example"],
+            ),
+            ("O'Hara <o'hara+a@x.example>", vec!["o'hara+a@x.example"]),
+        ] {
+            let expected = expected.into_iter().map(str::to_owned).collect();
+            assert_eq!(strict(field), Some(expected), "{field}");
+        }
+        for field in [
+            "Maya",
+            "maya@paper.example,",
+            ", maya@paper.example",
+            "maya@paper.example b@x.example",
+            "Maya <maya@paper.example",
+            "Maya <maya@paper.example> b@x.example",
+            "b@x.example <maya@paper.example>",
+            r#""Maya <maya@paper.example>"#,
+            r#""a <b@x.example>" <maya@paper.example>"#,
+            r#""two words"@x.example"#,
+            "maya@paper.example (Maya)",
+            "Team: a@x.example, b@x.example;",
+            "a@b@x.example",
+            "maya@",
+            "é@x.example",
+        ] {
+            assert_eq!(strict(field), None, "{field}");
         }
     }
 

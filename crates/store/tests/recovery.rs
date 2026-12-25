@@ -1,6 +1,6 @@
 //! Durability and mailbox isolation with synthetic provider pages and a logical clock.
 use spoke_model::{Account, Attachment, Draft, Message, Mutation, Page};
-use spoke_store::{Error, Mailbox, Store, View};
+use spoke_store::{Delivery, Error, Mailbox, SendOutcome, Store, View};
 use std::{path::Path, process, sync::Arc};
 
 const KEY: [u8; 32] = [42; 32];
@@ -113,7 +113,7 @@ fn offline_edit_survives_exit_and_rejects_stale_save_and_send() {
     assert_eq!(work.drafts().unwrap(), [draft()]);
 }
 
-fn claim(work: &mut Mailbox) -> String {
+fn claim(work: &mut Mailbox) -> Delivery {
     let d = draft();
     save(work, &d);
     let item = work.queue(&d, 102).unwrap();
@@ -123,7 +123,7 @@ fn claim(work: &mut Mailbox) -> String {
     assert_eq!(delivery.sender, "studio@northwind.example");
     assert_eq!(delivery.parent.as_deref(), Some("q2@paper.example"));
     assert_eq!(delivery.draft, d);
-    delivery.internet_id
+    delivery
 }
 
 fn check_uncertain(store: &mut Store) -> String {
@@ -173,8 +173,8 @@ fn sent(mid: &str) -> Message {
 #[test]
 fn timeout_survives_exit_until_matching_sent_copy_arrives() {
     let (_dir, mut store) = after_exit(|work| {
-        claim(work);
-        work.finish("edit", "uncertain", 121).unwrap();
+        let job = claim(work);
+        work.settle(&job, SendOutcome::Unknown).unwrap();
     });
     let mid = check_uncertain(&mut store);
     let work = store.mailbox_mut("work").unwrap();
@@ -356,8 +356,9 @@ fn late_sync_clears_due_reminder_only_for_the_intended_reply() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = setup(dir.path());
     let work = store.mailbox_mut("work").unwrap();
-    let mid = claim(work);
-    work.finish("edit", "submitted", 120).unwrap();
+    let job = claim(work);
+    let mid = job.internet_id.clone();
+    work.settle(&job, SendOutcome::Submitted).unwrap();
     let mut unrelated = reply("different@example.org");
     unrelated.id = "other".into();
     let mut stranger = reply(&mid);
@@ -393,8 +394,9 @@ fn reply_synced_before_timeout_reconciliation_prevents_a_false_reminder() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = setup(dir.path());
     let work = store.mailbox_mut("work").unwrap();
-    let mid = claim(work);
-    work.finish("edit", "uncertain", 121).unwrap();
+    let job = claim(work);
+    let mid = job.internet_id.clone();
+    work.settle(&job, SendOutcome::Unknown).unwrap();
     work.apply(&page(vec![reply(&mid)]), None).unwrap();
     work.apply(&page(vec![sent(&mid)]), None).unwrap();
     assert!(work.uncertain().unwrap().is_none());

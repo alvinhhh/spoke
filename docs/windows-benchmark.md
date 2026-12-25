@@ -4,6 +4,30 @@ How to measure Spoke for Windows on 50,000 synthetic messages, and what the numb
 
 ## Input to screen with background writes
 
+The [25 December run with a shorter typing delay](https://github.com/alvinhhh/spoke/actions/runs/51846452905/job/160288999366) used `bda70e2`, build `bdb3e8e0` and fixture `634dde15`. One launch per workload on a Windows Server 2025 VM, AMD EPYC 7763, four logical processors, 16 GB RAM, Hyper-V Video, 960 × 670, 100% scaling, 64 Hz, animations off. Each launch used a local copy of 50,000 synthetic messages. No mail service was involved.
+
+| Input to the first matching screen copy, p95 in ms | Attempts per launch | Idle | With sync |
+|---|---:|---:|---:|
+| Single message | 24 | 83.5 | 112.8 |
+| Typical thread | 24 | 95.1 | 108.8 |
+| Medium thread | 24 | 83.0 | 96.3 |
+| Long thread | 24 | 97.9 | 93.3 |
+| Longest thread | 24 | 102.5 | 119.2 |
+| Archive, 50 rows | 120 | 105.4 | 106.3 |
+| Archive, 200 rows | 120 | 104.1 | 102.0 |
+| Undo, 50 rows | 120 | 109.2 | 105.4 |
+| Undo, 200 rows | 120 | 111.7 | 109.3 |
+| Slowest submitted search | 20 per query | 169.9 | 187.7 |
+| Typed search | 120 | 256.0 | 253.1 |
+
+The first screen appeared after 1,011.8 ms idle and 942.3 ms with sync. Peak working sets were 236 and 269 MB. The VM still misses the 100 ms open and action target and 250 ms typed search target. Measuring a physical display remains necessary.
+
+For typed search with sync, the delay before the call was 52.0 ms at p95, engine 25.5 ms, bridge 0.3 ms, decode 0.2 ms, applying results 124.5 ms and screen 80.5 ms. The screen time includes 42.6 ms for the first matching copy. With the longest thread under sync, the engine took 4.3 ms, bridge 2.9 ms, decode 1.4 ms, applying the thread 22.9 ms and screen 78.5 ms. Each number is a separate percentile.
+
+All 480 Undo operations restored a row. For 50 rows, time to restore the model was 17.2 ms idle and 16.6 ms with sync. Confirmation took 284.6 ms and 500.0 ms. For 200 rows, restoration took 19.1 and 18.9 ms, confirmation 288.6 and 544.1 ms. The fixtures differ between runs, so the effect of changing the typing delay cannot be isolated here.
+
+### Previous run
+
 The [25 December run with immediate Undo](https://github.com/alvinhhh/spoke/actions/runs/51825632452/job/160222462933) used `000555f`, build `0ba2b846` and fixture `a3402bfe`. Windows Server 2025 reported an AMD EPYC 7763, four logical processors, 16 GB RAM and Hyper-V Video. The 960 × 670 window ran at 100% scaling and 64 Hz with animations off. One launch per workload on a virtual machine cannot qualify a release.
 
 These are p95 milliseconds from scheduled input through the first matching screen copy. The larger list has 200 rows. The smaller one has 50. Each launch started with 50,000 messages after a local copy of the fixture. No network was used.

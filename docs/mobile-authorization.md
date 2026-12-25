@@ -6,7 +6,7 @@ The test app has its own application ID, `org.spoke.mail.probe`. It uses the pro
 
 ## Build
 
-Use the [development prerequisites](../README.md). Run from the repository root without OAuth settings. The tests build into separate directories.
+Use the [development prerequisites](build.md). Run from the repository root without OAuth settings. The tests build into separate directories.
 
 ```sh
 cargo test --locked -p spoke-plan -p spoke-bridge --features spoke-bridge/callback-probe -- probe

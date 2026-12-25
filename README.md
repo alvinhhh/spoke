@@ -1,60 +1,80 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <img src="./assets/icon.svg" width="80" height="80" alt="Spoke icon">
+</p>
 
-# Spoke
+<h1 align="center">Spoke</h1>
 
-Spoke is a native email client with a shared Rust engine. It has a unified inbox, keyboard commands, threaded replies, offline search, draft recovery, delayed sending and optional writing assistance. The two built-in mailboxes use synthetic mail and simulate delivery locally. They work without sign-in, a server or a subscription.
+<p align="center">Open-source, native email for macOS, Windows, iOS and Android.</p>
 
-**Development builds are for testing.** Start with **Try sample inbox**. Google and Microsoft sign-in require [maintainer registrations](docs/registration.md) that are absent from the public builds. Other providers can connect directly over IMAP or POP3 and SMTP if they accept app passwords over TLS. Search covers downloaded mail for these accounts. POP3 edits and drafts for standard mail accounts stay on this device. [What has been tested](docs/verification.md).
+<p align="center">
+  <a href="#build-the-sample"><strong>Build the sample</strong></a> ·
+  <a href="./docs/gallery.md">Gallery</a> ·
+  <a href="./docs/build.md">Setup</a> ·
+  <a href="./docs/README.md">Docs</a> ·
+  <a href="./docs/support.md">Support</a>
+</p>
 
-AI is optional per mailbox. Local templates, summaries and search work without an external service. [On-device drafting](docs/device-model.md) uses Apple Intelligence on supported Apple devices, Phi Silica on eligible Windows PCs with the MSIX installed, or a local model in the optional Android build. In these builds, [ChatGPT](docs/chatgpt-api.md), [model endpoints](docs/endpoints.md), [Claude Code handoff](docs/handoff-api.md) and [desktop pairing](docs/pairing.md) are for synthetic mail only. See [data use](docs/privacy.md) and [why installed Codex is disabled](docs/local-codex.md).
+<p align="center">
+  <a href="./docs/gallery.md#inbox"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/mac-split-dark.png">
+    <img width="100%" src="./.github/readme/mac-split.png" alt="Work and Personal mail on Mac, with a revised quote open beside the inbox">
+  </picture></a>
+</p>
 
-Mail goes directly to the configured providers. [Follow-up alerts](docs/notifications.md) work without a notification server. [Tracking](docs/tracking.md) offers independent choices for hosted pixels and receipt requests. Incoming remote content is blocked.
+Spoke connects directly to your mail provider. There’s no Spoke account, server to run or AI subscription to buy. The mail cache and search index are encrypted on your device. Remote content in incoming mail stays blocked. [Privacy](docs/privacy.md)
 
-## Try the sample on an Apple silicon Mac
+**In development.** Build from source to try two sample accounts with simulated delivery. There’s no official installer yet.
 
-Install Rust with rustup, Xcode with command line tools, and XcodeGen. The initial build downloads open-source dependencies. From this directory run
+- **Gmail and Outlook** require sign-in with Google or Microsoft. These buttons will be available after [provider registration](docs/registration.md). Spoke won’t accept an app password for them.
+- **Other providers** can connect over [IMAP or POP3 and SMTP](docs/build.md#connect-a-mailbox) with TLS and an app password. [What’s been tested](docs/verification.md)
+
+## What you get
+
+- **One inbox.** Keep accounts together or work through them separately. Search cached mail offline, including a renewal filed under Newsletters.
+- **[Keyboard](docs/gallery.md#commands-and-search) and swipe controls.** Move with <kbd>J</kbd> and <kbd>K</kbd>, reply with <kbd>R</kbd> and undo with <kbd>Z</kbd>. On a phone, choose what a swipe does.
+- **Replies in context.** Check earlier messages and attachments while you write. See the sending address before you send.
+- **Follow-ups.** Snooze a thread, schedule a message or set a reminder that cancels when a reply arrives. [Delivery and reminders](docs/notifications.md)
+- **Optional writing tools.** Ask for an editable draft or a summary with links to the conversation. Choose which accounts can use them. [Supported options and limits](docs/README.md#writing-tools)
+
+## Gallery
+
+<p align="center">
+  <a href="./.github/readme/windows-quote.png"><img src="./.github/readme/windows-quote.png" width="49%" alt="Reading the corrected quote and its attachment details on Windows"></a>
+  <a href="./.github/readme/mac-search.png"><img src="./.github/readme/mac-search.png" width="49%" alt="Finding a renewal in Newsletters across accounts"></a>
+</p>
+
+<p align="center">
+  <a href="./.github/readme/iphone-thread.png"><img src="./.github/readme/iphone-thread.png" width="23%" alt="Reading the revised print quote on iPhone"></a>
+  <a href="./.github/readme/iphone-changes.png"><img src="./.github/readme/iphone-changes.png" width="23%" alt="Reviewing a local rewrite of the reply on iPhone, with the source linked"></a>
+  <a href="./.github/readme/android-changes.png"><img src="./.github/readme/android-changes.png" width="23%" alt="Reviewing a proposed change to a draft on Android"></a>
+  <a href="./.github/readme/android-conversation.png"><img src="./.github/readme/android-conversation.png" width="23%" alt="Checking both messages in the quote thread on Android"></a>
+</p>
+
+<p align="center"><a href="./docs/gallery.md"><strong>See all four apps in the gallery →</strong></a></p>
+
+## Build the sample
+
+[Windows](docs/build.md#windows) · [macOS](docs/build.md#macos) · [iOS](docs/build.md#ios) · [Android](docs/build.md#android) · [Sample walkthrough](docs/build.md#sample-walkthrough)
+
+### Mac standalone sample
+
+On an Apple silicon Mac, install [Rust](https://rustup.rs/) and Xcode with command line tools. With Homebrew installed, run
 
 ```sh
+brew install xcodegen
+git clone https://github.com/alvinhhh/spoke.git
+cd spoke
 scripts/build-rust.sh macos
 SPOKE_SAMPLE=1 scripts/build-apple.sh macos Release
 open target/apple-sample-Release/Build/Products/Release/Spoke.app
 ```
 
-This sample uses a temporary mailbox and skips Keychain. Quitting resets the sample, including its drafts. When you launch the ordinary Mac development build, choose **Try sample inbox** for the same temporary store or **Open saved mail** to use the login Keychain and keep drafts between launches. Rebuilding an ad hoc signed copy can cause macOS to ask for access again.
+This build uses a temporary mailbox and skips Keychain. Quitting clears its drafts. Open **Revised quote for the print run**, check the correction from USD 800 to USD 650 and press <kbd>R</kbd> to reply from Work. Press <kbd>⌘</kbd> + <kbd>K</kbd> for commands.
 
-1. Open the work quote. Check the correction from USD 800 to USD 650. Press J and K to navigate, E to archive, Z to undo and / to search.
-2. Search all accounts for `filing renewal`. The newsletter still appears. Open commands with Command+K on Mac or Ctrl+K on Windows.
-3. Press R in the quote thread. Check the work address. On Mac, type below the message or press Shift+Command+E to expand or collapse the editor.
-4. Choose **Show original** (Shift+Command+O on Mac, Ctrl+Shift+O on Windows) to check the price or save `print-quote.txt`. Saving the file leaves it out of the reply. **Review conversation** shows the messages on this device, even when the original can’t be identified.
-5. Close the saved reply. The thread shows **Draft**. Press R again to continue. If you changed recipients, choose whether to keep that draft or start another reply.
-6. Schedule a sample reply and press R again. Choose **Open Outbox** to find and cancel it.
-7. Optional local templates can suggest text from the conversation after consent. Review the sources before accepting anything. No automated action sends a suggestion.
+## Development
 
-## Build the other native clients
+The [Rust workspace](Cargo.toml) handles mail, sync, search and account policy. The native clients use [SwiftUI](native/apple), [Jetpack Compose](native/android) and [WinUI 3](native/windows).
 
-- **iOS** requires Xcode, XcodeGen and the matching Rust target. For a simulator, run `rustup target add aarch64-apple-ios-sim`, `scripts/build-rust.sh simulator` and `scripts/build-apple.sh simulator Release`. Install the resulting `target/apple-Release/Build/Products/Release-iphonesimulator/Spoke.app` on an Apple silicon simulator. For an unsigned device build use `aarch64-apple-ios` and replace both script arguments with `ios`. A physical installation requires signing. See [Apple identity](native/apple/Identity.md).
-- **Android** requires JDK 21, SDK 36, NDK 28.2.13676358 and cargo-ndk. Set `ANDROID_HOME`, run `rustup target add aarch64-linux-android`, `cargo install cargo-ndk --locked`, `scripts/build-rust.sh android`, then follow the [Android instructions](native/android/README.md) to package and test the ARM64 APK.
-- **Windows** uses .NET 11 and WinUI 3. On an x64 Visual Studio developer shell with the MSVC Rust toolchain, Perl and the Windows SDK, run `pwsh -NoProfile -File native/windows/build-engine.ps1`. Follow the [Windows instructions](native/windows/README.md) to package with the matching DLL. For MSIX packaging and signing, see [Windows installation](docs/windows-installation.md).
+[Build and test](docs/build.md) · [Native bindings](docs/bindings.md) · [Benchmarks](docs/benchmark.md) · [Report a security issue](SECURITY.md)
 
-## Check a checkout
-
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo build -p spoke-bridge --locked
-```
-
-On Mac, run `scripts/test-swift.sh debug` against the debug library. Build the Mac release library before `scripts/build-apple.sh test Debug`. On a .NET 11 host, run the [managed binding checks](native/windows/README.md). The Android instrumentation tests need a matching emulator or test device. To check recovery after a process exits, run `cargo test --locked -p spoke-store --test recovery` with synthetic mail.
-
-For iPhone tests, first run `scripts/build-rust.sh simulator`. Choose an installed iPhone in Xcode’s Devices and Simulators window and copy its identifier. Run `SPOKE_SIMULATOR_ID=<identifier> scripts/build-apple.sh test-simulator Debug` with that identifier. These tests use a separate host app, temporary mailboxes and synthetic credentials. They exercise native commands and database recovery without signing in.
-
-The [CI jobs](.github/workflows/ci.yml) check the Rust workspace and build the four native clients without real accounts. The [performance guide](docs/benchmark.md) covers engine timing and separate native frame measurements on 50,000 messages.
-
-## Project layout
-
-- [Model](crates/model/src/lib.rs), [encrypted mailboxes](crates/store/src/lib.rs), [provider adapters](crates/sync/README.md) and [application commands](crates/core/src/request.rs).
-- [Native interface](docs/bindings.md), [writing assistance](crates/ai/README.md) and [opt-in MCP connector](crates/handoff/README.md).
-- [Privacy](docs/privacy.md), [support](docs/support.md), [account registration](docs/registration.md) and [security reporting](SECURITY.md).
-- [Interface design](DESIGN.md) and [research](docs/research.md).
-- [Apache License 2.0](LICENSE). [Third-party notices](docs/notices.md) accompany the apps.
+[Apache License 2.0](LICENSE) · [Third-party notices](docs/notices.md)

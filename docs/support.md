@@ -1,6 +1,6 @@
 # Spoke support
 
-Spoke is in development. Use the two sample mailboxes to try it without an account. The [build guide](../README.md) and [verification matrix](verification.md) identify available builds and remaining checks.
+Spoke is in development. Use the two sample mailboxes to try it without an account. The [build guide](build.md) and [verification matrix](verification.md) identify available builds and remaining checks.
 
 ## Contact
 

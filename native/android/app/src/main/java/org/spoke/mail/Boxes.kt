@@ -140,6 +140,7 @@ private fun LazyListScope.problem(vm: Mailbox) {
             Text("Summaries and replies, written on this device", Modifier.padding(horizontal = Edge, vertical = 4.dp),
                 MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             WritingSettings(vm, vm.writing)
+            vm.device?.let { DeviceModelSettings(it, vm.accounts, vm.writerInstallation) }
             if (vm.sample) PairingLine { pairing = true }
             vm.endpoints?.let { client ->
                 Section("Composer endpoints")

@@ -830,12 +830,16 @@ def other_build(path, crates):
 
 
 def package_files(path):
-    """(name, content) of every file in an app folder, APK or ZIP."""
+    """Yield relative paths and bytes, including repeated ZIP entries."""
     if path.is_dir():
-        yield from ((file.name, file.read_bytes()) for file in sorted(path.rglob("*")) if file.is_file())
+        for file in sorted(path.rglob("*")):
+            if file.is_file():
+                yield file.relative_to(path).as_posix(), file.read_bytes()
     elif zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:
-            yield from ((member.split("/")[-1], archive.read(member)) for member in archive.namelist())
+            for entry in archive.infolist():
+                if not entry.is_dir():
+                    yield entry.filename, archive.read(entry)
     else:
         raise Problem(f"{path.name} is not a static library, an app folder, an APK or a ZIP")
 
@@ -843,14 +847,41 @@ def package_files(path):
 def check_package(audit, path, bundle):
     """Look in a finished app for the committed notice file and for crates it does not cover."""
     name = "ThirdPartyNotices.txt"
-    notices, crates = set(), set()
-    for file, data in package_files(path):
+    notices, crates, errors = [], set(), []
+    runtime, writer = [], []
+    android = audit.app == "android"
+    for member, data in package_files(path):
+        file = member.rsplit("/", 1)[-1]
         if file == name:
-            notices.add(data.decode("utf-8", "replace").replace("\r\n", "\n"))
+            notices.append((member, data))
+        elif android and file == "liblitert-lm.so":
+            runtime.append((member, data))
+        elif android and file == "libisolated_writer.so":
+            writer.append((member, data))
+        elif android and file.lower().endswith(".litertlm"):
+            errors.append(f"{path.name} contains a model file")
         elif "spoke" in file.lower():  # Microsoft's libraries contain crates of their own.
             crates |= crates_named(data)
-    errors = [] if notices else [f"{path.name} does not contain {name}"]
-    if notices - {bundle}:
+    if not notices:
+        errors.append(f"{path.name} does not contain {name}")
+    if android and (writer or runtime):
+        if len(writer) != 1 or len(runtime) != 1 or len(notices) != 1:
+            errors.append(f"{path.name} needs one writer, one runtime and one notice")
+        else:
+            if __package__:
+                from .android_writer import verify_bundle
+            else:
+                from android_writer import verify_bundle
+            failure = verify_bundle(runtime[0][1], notices[0][1], package=path,
+                                    library_path=runtime[0][0], writer_path=writer[0][0],
+                                    notice_path=notices[0][0], writer=writer[0][1])
+            if failure:
+                errors.append(f"{path.name}: {failure}")
+    elif android:
+        prefix = "base/" if path.suffix.lower() == ".aab" else ""
+        if notices != [(prefix + "assets/" + name, bundle.encode("utf-8"))]:
+            errors.append(f"{path.name} needs one exact copy of {name} in its assets")
+    elif any(data.replace(b"\r\n", b"\n") != bundle.encode("utf-8") for _, data in notices):
         errors.append(f"{path.name} contains another version of {name}")
     return errors + other_build(path, crates - {" ".join(crate) for crate in audit.crates})
 

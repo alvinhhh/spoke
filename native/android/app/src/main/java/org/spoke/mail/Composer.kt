@@ -89,9 +89,11 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             }, actions = {
                 Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
                 Overflow(listOfNotNull(
-                    if (editor.canAskMac && editor.assist == Assist.Closed && editor.writer == null && editor.pairedWriter == null && editor.importing == 0)
+                    if (editor.canWriteOnDevice && editor.canStartWriting)
+                        Item("Write on this device") { editor.startDeviceWriting() } else null,
+                    if (editor.canAskMac && editor.canStartWriting)
                         Item("Write with paired Mac") { editor.askMac() } else null,
-                    if (editor.canUseEndpoint && editor.assist == Assist.Closed && editor.writer == null && editor.pairedWriter == null)
+                    if (editor.canUseEndpoint && editor.canStartWriting)
                         Item("Write with endpoint") { editor.startWriting() } else null,
                     Item(if (draft.sendAt == null) "Send later" else "Change send time") { scheduling = true },
                     Item(if (draft.remindAt == null) "Remind me if no one replies" else "Change reminder") { reminding = true },
@@ -132,6 +134,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         }
     }
 
+    editor.deviceWriter?.let { DeviceComposer(editor, it, clock) }
     editor.writer?.let { EndpointComposer(editor, it, clock) }
     editor.pairedWriter?.let { PairingComposer(editor, it, clock, vm.now(), editor::stopWriting) }
     val note = "Mail leaves from this device. It can be late if the device is offline or Android delays it."
@@ -249,9 +252,9 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         PairingBar(it, editor::stopWriting)
         return
     }
-    if (editor.writer != null) {
+    if (editor.writer != null || editor.deviceWriter != null) {
         ActionBar(Arrangement.SpaceBetween) {
-            Text("Writing with endpoint…", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodyMedium)
+            Text(if (editor.deviceWriter != null) "Writing on this device…" else "Writing with endpoint…", Modifier.weight(1f).padding(horizontal = 12.dp), style = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = editor::stopWriting) { Text("Stop") }
         }
         return

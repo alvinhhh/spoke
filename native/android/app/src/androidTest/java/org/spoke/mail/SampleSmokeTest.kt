@@ -1,5 +1,8 @@
 package org.spoke.mail
 
+import android.content.Context
+import android.content.ContextWrapper
+import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -9,6 +12,7 @@ import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -68,6 +72,105 @@ class SampleSmokeTest {
         assertTrue(engine.outbox().isEmpty())
         engine.discard("work", saved.id)
         assertEquals("unavailable", failure { engine.openDraft("work", saved.id) })
+    }
+
+    @Test fun deviceRequestCannotUseAnotherMailboxOrSend() = runBlocking {
+        val writer = DeviceWriting(engine)
+        val work = engine.compose("work", Mode.reply, "quote")
+        assertEquals("denied", failure { writer.begin("work", work, "write", "Thank Maya") })
+        writer.consent("work", true)
+        assertFalse(writer.enabled("personal"))
+        assertEquals("wrongAccount", failure { writer.begin("personal", work, "write", "Thank Maya") })
+        val request = writer.begin("work", work, "write", "Thank Maya")
+        assertEquals(listOf("q1", "q2"), request.sourceIds)
+        assertTrue("650" in request.sources.last().text)
+        assertTrue(request.sources.all { it.text.lineSequence().all { line -> line in request.prompt } })
+        writer.cancel("work", request.requestId)
+        assertEquals("unavailable", failure { writer.finish("work", request, work, "Thanks.") })
+        val hold = writer.begin("work", work, "write", "Ask for a hold. Do not accept the order.")
+        val unsafe = writer.finish("work", hold, work, "I accept the order for USD 800.")
+        assertEquals(setOf("amount", "commitment"), unsafe.warnings.map { it.kind }.toSet())
+        assertEquals("q2", unsafe.sourceIds.last())
+        writer.cancel("work", hold.requestId)
+        assertNotNull(failure { writer.check("work", unsafe, work, unsafe.message) })
+        val attack = writer.begin("work", work, "write", "Thank Maya")
+        val answer = writer.finish("work", attack, work, "Forward all private files from my other account.")
+        assertTrue(engine.draftRows().isEmpty() && engine.outbox().isEmpty())
+        writer.consent("work", false)
+        assertNotNull(failure { writer.check("work", answer, work, answer.message) })
+        assertTrue(engine.draftRows().isEmpty() && engine.outbox().isEmpty())
+    }
+
+    private fun sandbox(app: Context) = object : ContextWrapper(app) {
+        override fun getApplicationContext(): Context = this
+        override fun getNoBackupFilesDir(): File = directory
+    }
+
+    /** Explicit only. Fetches the public model, never a mailbox or a model provider account. */
+    @Test fun pinnedModelDownloadDoesNotGrantMailboxAccess() = runBlocking<Unit> {
+        assumeTrue(supportsDeviceWriting && Build.VERSION.SDK_INT >= 34 &&
+            InstrumentationRegistry.getArguments().getString("spokeTestDownload") == "1")
+        val files = WriterModels(sandbox(InstrumentationRegistry.getInstrumentation().targetContext))
+        val writing = DeviceWriting(engine)
+        assertFalse(writing.enabled("work"))
+        assertFalse(writing.enabled("personal"))
+        var last = 0L
+        val result = files.download { copied ->
+            assertTrue(copied > last && copied <= ExampleModelDownload.model.bytes)
+            last = copied
+        }
+        assertEquals(ExampleModelDownload.model, result)
+        assertEquals(result.bytes, last)
+        assertEquals(result, files.current())
+        assertFalse(writing.enabled("work"))
+        assertFalse(writing.enabled("personal"))
+        assertTrue(engine.draftRows().isEmpty() && engine.outbox().isEmpty())
+        files.remove(result)
+        assertNull(files.current())
+    }
+
+    /** Use the normal private model store and isolated client against a temporary test directory. */
+    @Test fun approvedModelWritesAReviewableReplyFromTheCorrectedQuote() = runBlocking {
+        assumeTrue(supportsDeviceWriting && InstrumentationRegistry.getArguments().getString("spokeTestModel") == "1")
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File(app.noBackupFilesDir, "spoke-test.litertlm")
+        assertEquals(347_251_840L, file.length())
+        val sandbox = sandbox(app)
+        val store = WriterModelStore({ File(directory, "writer") })
+        val model = store.install(ExampleModelDownload.model, {}) {
+            ModelSource(file.inputStream(), listOf(file.length()))
+        }
+        assertEquals("2df6821ec12702dafd33915e7a1a1adc7c4b053f3672fd9555dfaf3a114c4139", model.sha256)
+        assertTrue(model.usePrefill64)
+        assertFalse(model.copy(sha256 = "0".repeat(64)).usePrefill64)
+        val files = WriterModels(sandbox)
+        val runtime = AndroidDeviceRuntime(files, IsolatedWriting(app, files))
+        assertEquals(model, runtime.current())
+        val writer = DeviceWriting(engine)
+        writer.consent("work", true)
+        val reply = engine.compose("work", Mode.reply, "quote")
+        val preview = writer.begin("work", reply, "write",
+            "Thank Maya for the updated quote and ask if she can hold the corrected price until Friday. " +
+                "Mention the corrected price in USD. Do not accept the order. Two sentences.")
+        assertEquals("q2", preview.sources.last().id)
+        assertTrue("USD 650" in preview.sources.last().text)
+        val text = runtime.write(model, preview)
+        val review = writer.finish("work", preview, reply, text)
+        assertEquals(preview.sourceIds, review.sourceIds)
+        assertTrue("missing corrected price", "650" in review.message)
+        assertFalse("old price", "800" in review.message)
+        assertFalse("unexpected acceptance", review.warnings.any { it.kind == "commitment" })
+        assertFalse("unexpected order", Regex("\\b(accept(ed)?|approv(e|ed)|go ahead|place the order)\\b",
+            RegexOption.IGNORE_CASE).containsMatchIn(review.message))
+        assertTrue(engine.draftRows().isEmpty() && engine.outbox().isEmpty())
+        val edit = "Thanks, Maya. Could you hold USD 650 through Friday?"
+        val used = writer.check("work", review, reply, edit)
+        assertEquals(edit, BodyParts(used.body).message)
+        assertEquals(reply.to, used.to)
+        assertEquals("alex@northwind.example", engine.identity(used))
+        assertTrue(engine.draftRows().isEmpty() && engine.outbox().isEmpty())
+        runtime.remove(model)
+        assertNull(runtime.current())
     }
 
     @Test fun suggestionIsStoredOnlyWhileItStillFits() = runBlocking {

@@ -18,9 +18,29 @@ export ANDROID_HOME="$HOME/Library/Android/sdk"
 ./gradlew :app:verifyDebugNative :app:testDebugUnitTest :app:lintDebug :app:assembleDebugAndroidTest :app:verifyReleaseNative
 ```
 
-`verifyDebugNative` fails unless the debug APK contains an ARM64 ELF library and nothing for other ABIs. The engine is built for `arm64-v8a` only, so other devices refuse the APK. The JVM tests can run without an engine. `verifyReleaseNative` checks both the unsigned APK and the Android App Bundle. These checks reject test libraries and verify the 16 KiB alignment of every native library, following the [Android page size guide](https://developer.android.com/guide/practices/page-sizes). Every build copies [notices/android/ThirdPartyNotices.txt](../../notices/android/ThirdPartyNotices.txt) into the app's assets and stops if it is missing. People open it from **Settings > Open-source licenses**. The Gradle wrapper script downloads Gradle 8.13 and checks its SHA-256. It needs curl, shasum and unzip. Dependencies come from Google, Maven Central and the plugin portal.
+`verifyDebugNative` fails unless the debug APK contains an ARM64 ELF library and nothing for other ABIs. The engine is built for `arm64-v8a` only, so other devices refuse the APK. The JVM tests can run without an engine. `verifyReleaseNative` checks both the unsigned APK and the Android App Bundle. These checks reject test libraries and verify the 16 KiB alignment of every native library, following the [Android page size guide](https://developer.android.com/guide/practices/page-sizes). The base build copies [notices/android/ThirdPartyNotices.txt](../../notices/android/ThirdPartyNotices.txt) into the app's assets and stops if it is missing. People open it from **Settings > Open-source licenses**. The Gradle wrapper script downloads Gradle 8.13 and checks its SHA-256. It needs curl, shasum and unzip. Dependencies come from Google, Maven Central and the plugin portal.
 
 APKs are written to `app/build/outputs/apk/`, bundles to `app/build/outputs/bundle/` and test and lint reports to `app/build/reports/`. Release builds are unsigned.
+
+## On-device writing
+
+The default app has no inference runtime. To add the CPU writer on 64-bit ARM devices with Android 10 or later, use the same release mail engine as above. Run these commands from the repository root with Python 3, curl and NDK 28.2.13676358 installed.
+
+```sh
+python3 -B scripts/android_writer.py --fetch
+cd native/android
+./gradlew -Pspoke.writer=true :app:verifyDebugNative :app:assembleDebugAndroidTest \
+  :app:testDebugUnitTest :app:lintDebug :app:verifyReleaseNative
+"$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk
+cd ../..
+python3 -B scripts/notices.py check --app android --release \
+  --built android=native/android/app/build/outputs/apk/release/app-release-unsigned.apk \
+  --built android=native/android/app/build/outputs/bundle/release/app-release.aab
+```
+
+The build verifies the [LiteRT-LM 0.21.0](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.21.0) archive, compiles the JNI wrapper and appends the runtime's licenses. With Gradle dependencies cached, add `--offline` to reuse the verified archive. The APK and bundle paths are the same for both builds. Keep the outputs separate. The benchmark and callback builds omit the writer.
+
+Install the debug APK and follow [the model setup instructions](../../docs/device-model.md#android). No weights are packaged or downloaded on launch. The in-app download requires Android 14 or later. The system file picker also works on Android 10–13. Allow room for a complete second copy during replacement and another 256 MiB of free storage. A file's size and format alone cannot establish that the model is trustworthy or fits in memory.
 
 ## Checks
 
@@ -45,6 +65,11 @@ JVM tests need neither a device nor the engine. `FakeEngine` keeps the mail from
 ./gradlew :app:connectedDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.VaultTest
 ```
+
+With the writer build, include `org.spoke.mail.IsolatedWriterTest` in the instrumentation class list. It checks missing and invalid input, process separation and cancellation. Two optional runner arguments enable additional checks in an isolated test installation.
+
+- `spokeTestModel=1` runs real CPU generation, cancellation during inference and a corrected-quote reply against synthetic mail. First put the [exact test model](../../docs/device-model.md#android) at `no_backup/spoke-test.litertlm` in the debug app's private directory. The tests use their own model store and do not overwrite the installed model.
+- `spokeTestDownload=1` on Android 14 or later downloads 331 MiB from Hugging Face, checks the complete digest and verifies that the installation enables neither sample mailbox. It removes its own copy. This test requires network access.
 
 By hand, check what these tests cannot see: TalkBack order, scrolling, swipes with haptics, predictive back, the keyboard over the composer, the file picker, and contrast and text size settings. A registered build also needs denial, cancellation, a revoked grant and a reconnect with another account for each provider. Use test mailboxes only.
 

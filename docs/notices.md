@@ -59,6 +59,8 @@ Eight Google libraries and the Microsoft runtimes are not open source. They are 
 
 The Android build excludes the optional Surface Duo display-mask library because its package contains no license. Check that it stays out of the release dependency report. The Apple build uses the checked-in Swift lockfile. Regenerate it and update the corresponding entries when changing SDK versions.
 
+[Android builds with the local writer](../native/android/README.md#on-device-writing) append the license and indexed third-party notices from the [LiteRT-LM release archive](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.21.0) to the Android notices during packaging. The base inventory stays the same. Keep the verified archive in `target/android-writer` while checking the APK and AAB. The package check compares the runtime and combined notices byte for byte, checks library paths and looks for the JNI entry point. The Gradle check also checks native segment alignment and rejects bundled `.litertlm` files. Model files are obtained separately.
+
 ## Checks against packaged software
 
 For Apple builds that include provider SDKs, `scripts/build-apple.sh` runs [check_msal.py](../scripts/check_msal.py). It compares the [MSAL release](https://github.com/AzureAD/microsoft-authentication-library-for-objc/releases/tag/2.19.2), pinned IdentityCore revision, both licenses and the original framework binary hashes. It checks exported arm64 class names against source declarations, verifies linked library names and compares the embedded framework UUIDs with the selected slices. This does not establish source equivalence for private code in the binary.

@@ -42,6 +42,8 @@ pub enum Command {
         draft: Draft,
         task: Task,
         instruction: Option<String>,
+        #[serde(default)]
+        compact: bool,
     },
     /// The model is done. A request takes one answer, even if that answer is refused.
     Finish {
@@ -271,8 +273,10 @@ impl Service {
                 draft,
                 task,
                 instruction,
+                compact,
             } => {
-                let order = Order::new(task, instruction.as_deref().unwrap_or_default());
+                let mut order = Order::new(task, instruction.as_deref().unwrap_or_default());
+                order.compact = compact;
                 self.begin(mailbox(&account_id)?, &draft, order, cancel)
             }
             Command::Finish {
@@ -320,13 +324,14 @@ impl Service {
     fn begin(&self, m: &Mailbox, draft: &Draft, order: Order, cancel: &Cancel) -> Result<Value> {
         let live = Live::load(m, draft)?;
         let context = Context::gather(&live, &order)?;
+        let instructions = context.instructions(&order);
         let prompt = context.prompt(&order);
         let request = Open::new(&live, None, Stage::Writing(order));
         let reply = json!({
             "requestId": request.id,
             "accountId": draft.account_id, "threadId": draft.thread_id,
             "draftId": draft.id, "sources": context.excerpts(),
-            "instructions": prompt::INSTRUCTIONS,
+            "instructions": instructions,
             "prompt": prompt,
             "sourceIds": context.sources,
             "omitted": context.omitted,

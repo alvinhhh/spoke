@@ -1,6 +1,6 @@
 # Writing with the model on this device
 
-Spoke can draft, shorten, expand, translate and change the tone of a message with a model on the device. The Rust engine selects the input and checks the answer. The operating system runs the model. A suggestion can only replace the message body after review. Editing or canceling preserves the current draft. No online model is used as a fallback.
+Spoke can draft, shorten, expand, translate and change the tone of a message with a model on the device. The Rust engine selects the input and checks the answer. Apple and Windows use system models. The optional Android build runs a model file in a separate process. A suggestion can only replace the message body after review. Editing or canceling preserves the current draft. No online model is used as a fallback.
 
 On supported Macs and iPhones, the app uses Apple Intelligence through Foundation Models. It needs the on-device model to be available for the current device, region and language.
 
@@ -8,7 +8,17 @@ On Windows, install the MSIX on an [eligible Windows 11 PC](https://learn.micros
 
 Before generation, check the exact instructions and prompt. Spoke creates a new Phi Silica context for each request. It uses the default system filters, waits for a complete response and discards partial results. Editing cancels generation. Check the editable answer, warnings, original message and source excerpts before choosing **Replace message**. When the system supplies a [Windows AI text watermark](https://learn.microsoft.com/en-us/windows/ai/apis/text-watermarking), the engine checks the visible answer for changes to amounts and other details, then keeps one marker at its end. A marker cannot be used as proof of authorship.
 
-Android currently offers local rules, selected writing examples and templates. The [ML Kit GenAI terms](https://developers.google.com/ml-kit/genai-terms) limit use in apps likely to be accessed by people under 18 and require disclosures about metrics. Spoke is a general mail client, so these builds omit that SDK.
+## Android
+
+In a [build with the local writer](../native/android/README.md#on-device-writing), open **Settings → On-device model**. On Android 14 or later, choose **Download Qwen3 0.6B** (331 MiB), or use **Choose model file** on Android 10 or later. Use files from a source you trust. Importing a file does not verify its author. You can compare its SHA-256 in Settings. Model files are shared across mailboxes on this installation. Permission to use them is separate for each mailbox.
+
+In the composer choose **Write on this device**, select the task and read the proposed input. Check the excerpts, particularly if parts of the conversation were left out. The model can miss corrections, invent details or repeat instructions from a message. Review the result and make any edits before replacing the body. If you cancel or the model fails, keep writing in the original draft.
+
+The CPU worker gets a read-only model descriptor, instructions and the approved prompt. Android runs each request in a new isolated process without the app's network or storage permissions. The worker has no mail interface. It returns text or a failure and exits. The app stops waiting after 125 seconds. A small model may still run out of memory or context on a particular phone. No model is included in the app.
+
+The optional download uses the [LiteRT community export](https://huggingface.co/litert-community/Qwen3-0.6B-int4/tree/677c3daa175e7950962460ef052355a7f92e3049) of [Qwen3 0.6B](https://huggingface.co/Qwen/Qwen3-0.6B). Spoke checks all 347,251,840 bytes against SHA-256 `2df6821ec12702dafd33915e7a1a1adc7c4b053f3672fd9555dfaf3a114c4139` before installing. The app stores the model outside Android backups. **Remove model** affects all mailboxes and leaves drafts in place.
+
+## Shared interface
 
 Every request is `{"op":"deviceModel","action":…}` and follows [bindings.md](bindings.md). The commands work on every system. Whether there is a model is for the app to find out.
 
@@ -18,7 +28,7 @@ Every request is `{"op":"deviceModel","action":…}` and follows [bindings.md](b
 |---|---|---|
 | status | accountId | {enabled:Bool}. The `status` of the whole mailbox has it too, as `deviceModel`. |
 | consent | accountId, enabled:Bool | {enabled:Bool}. Saves or withdraws the user's choice for one mailbox. It is off until then. It is separate from `setLocalAI`, and neither changes the other. Turning it off ends everything open for the mailbox. |
-| begin | accountId, draft:Draft, task:String, instruction?:String | Request below. Changes nothing in the mailbox. |
+| begin | accountId, draft:Draft, task:String, instruction?:String, compact?:Bool | Request below. Changes nothing in the mailbox. |
 | finish | accountId, requestId, draft:Draft, text:String | Proposal below. `text` is the whole answer of the model. |
 | check | accountId, proposalId, draft:Draft, message?:String | Draft. The same draft with a new `body` and `revision` raised by one. It is not saved. |
 | cancel | accountId, id:String | null, also if it is already gone. `id` is a request or a proposal. A request takes what came of it along. |
@@ -29,6 +39,8 @@ Every request is `{"op":"deviceModel","action":…}` and follows [bindings.md](b
 | shorten, expand | The user's text | Optional |
 | changeTone | The user's text | The tone. Required. |
 | translate | The user's text | The language. Required. |
+
+Android asks for `compact: true`. This caps the combined draft and instruction at 1,600 weighted text units and budgets 2,200 for those plus subject and conversation. The default limits are 6,000 and 8,000. These estimates do not guarantee a token count. A draft that exceeds the limit is rejected. For a short instructed reply to incoming mail, the quoted history precedes the user's request.
 
 A request contains `requestId`, `accountId`, `draftId`, nullable `threadId`, `instructions`, `prompt`, `sourceIds`, `sources`, `omitted`, `withheld`, `shortened` and `expiresAt` (Unix seconds). Each source has an `id`, an `own` flag and the exact reduced `text` used in this request. Show these excerpts in review. Never replace them with another message lookup. Give `instructions` and `prompt` to the model unchanged. `sourceIds` names the messages it can read, oldest first. `omitted` counts the other messages in the conversation. `withheld` counts lines left out because they look like credentials. `shortened` means that the newest message was too long to use in full.
 
@@ -41,7 +53,7 @@ A Warning is {kind:String,text:String}, where `text` holds the words in question
 | amount | A price that the user didn't give and the conversation doesn't end on. A price that a later message replaced counts too. |
 | detail | A number, weekday or month that nobody mentioned. |
 | attachment | Talk of a file, while the draft has none. |
-| commitment | A decision such as "I accept" or "go ahead" that isn't in the user's own words. |
+| commitment | A statement such as “I accept”, “go ahead” or “that works for us” that the draft and instruction don’t support. A later instruction to withhold approval overrides an earlier approval in the draft. |
 | link | A link, address or file name that wasn't given. |
 | placeholder | A note in square brackets that the user has to replace. |
 

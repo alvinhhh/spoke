@@ -38,11 +38,19 @@ internal interface Host {
 }
 
 internal class Spoke : Application(), Host {
-    override val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    // Android also constructs Application inside an isolated service. Keep all
+    // mailbox initialization lazy and refuse to open a store in that process.
+    override val scope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
     override val auth by lazy {
         Authorization(Vault(this, false), mapOf(Provider.gmail to Google(this), Provider.graph to Microsoft(this)), scope)
     }
     override val resolver: ContentResolver get() = contentResolver
+    private val writer by lazy {
+        if (supportsDeviceWriting && !android.os.Process.isIsolated()) {
+            val files = WriterModels(this)
+            AndroidDeviceRuntime(files, IsolatedWriting(this, files))
+        } else null
+    }
     private val opening = Mutex()
     private val stores = mutableMapOf<Boolean, Engine>()
     private val reminders = mutableMapOf<Boolean, ReminderAlerts>()
@@ -67,11 +75,12 @@ internal class Spoke : Application(), Host {
 
     // Share exactly one engine per store between windows and WorkManager in this process.
     override suspend fun engine(sample: Boolean) = withContext(Dispatchers.IO) {
+        check(!android.os.Process.isIsolated())
         opening.withLock {
             stores[sample] ?: run {
                 val vault = Vault(this@Spoke, sample)
                 val key = try { vault.databaseKey() } catch (_: Exception) { throw MailError("storage") }
-                Engine.open(vault.store, key, vault.endpointKeys.takeIf { sample }).also { stores[sample] = it }
+                Engine.open(vault.store, key, vault.endpointKeys.takeIf { sample }, writer).also { stores[sample] = it }
             }
         }
     }

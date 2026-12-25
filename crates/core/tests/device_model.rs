@@ -13,7 +13,8 @@ use std::{
 
 const KEY: [u8; 32] = [0x6b; 32];
 const SIGNATURE: &str = "\n\n-- \nBest,\nAlex Chen\nNorthwind Studio";
-const REPLY: &str = "Hi Maya,\n\nUSD 650 works for us. When would the prints arrive?";
+const REPLY: &str =
+    "Hi Maya,\n\nThanks for the revised quote of USD 650. When would the prints arrive?";
 
 struct App {
     engine: Engine,
@@ -239,6 +240,58 @@ fn a_reply_is_reviewed_before_anything_is_saved() {
     app.ok(json!({"op":"save","draft":updated}));
     assert_eq!(app.drafts(), 1);
     assert_eq!(app.code(review(&proposal, &updated)), "unavailable");
+}
+
+#[test]
+fn compact_reply_keeps_the_correction_and_the_instruction_not_to_accept() {
+    let app = App::new();
+    app.ok(json!({"op":"deviceModel","action":"consent","accountId":"personal","enabled":true}));
+    let personal = app.ok(json!({"op":"compose","mode":"new","accountId":"personal"}));
+    let private = "My private travel plans";
+    let personal = with(&personal, json!({"body":private,"revision":1}));
+    app.ok(json!({"op":"save","draft":personal}));
+    let drafts = |account: &str| app.ok(json!({"op":"drafts","accountId":account}));
+    let before = drafts("personal");
+
+    let draft = app.compose("reply", "quote");
+    let instruction = "Ask when the prints arrive. Do not accept the quote.";
+    let mut compact = begin(&draft, "write", instruction);
+    compact["compact"] = true.into();
+    let request = app.ok(compact.clone());
+    assert_eq!(request["sourceIds"], json!(["q1", "q2"]));
+    assert!(!request.to_string().contains(private));
+    let prompt = text(&request["prompt"]);
+    let (_, after_estimate) = prompt.split_once("USD 800").unwrap();
+    let (_, after_correction) = after_estimate.split_once("USD 650").unwrap();
+    assert!(after_correction.contains(instruction));
+    assert!(after_correction.contains("Use only the latest price"));
+
+    let bad = app.finish(&request, &draft, "I accept the USD 800 quote.");
+    assert_eq!(warnings(&bad), ["amount: USD 800", "commitment: I accept"]);
+    app.ok(cancel(&request["requestId"]));
+    assert_eq!(app.code(review(&bad, &draft)), "unavailable");
+    assert_eq!(app.drafts(), 0);
+
+    let request = app.ok(compact.clone());
+    let implied = "Hi Maya,\n\nUSD 650 works for us. When would the prints arrive?";
+    let proposal = app.finish(&request, &draft, implied);
+    assert_eq!(proposal["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(proposal["warnings"][0]["kind"], "commitment");
+
+    let request = app.ok(compact);
+    let proposal = app.finish(&request, &draft, REPLY);
+    assert_eq!(proposal["warnings"], json!([]));
+    assert_eq!(app.code(review(&proposal, &personal)), "unavailable");
+    let edited = with(
+        &draft,
+        json!({"body":format!("Hi Maya,{SIGNATURE}"),"revision":1}),
+    );
+    app.ok(json!({"op":"save","draft":edited}));
+    let saved = drafts("work");
+    assert_eq!(app.code(review(&proposal, &draft)), "conflict");
+    assert_eq!(drafts("work"), saved);
+    assert_eq!(drafts("personal"), before);
+    assert_eq!(app.ok(json!({"op":"outbox"})), json!([]));
 }
 
 #[test]
@@ -826,8 +879,8 @@ fn unsupported_claims_are_pointed_out() {
     };
     let none: [&str; 0] = [];
     // The first estimate was corrected, so only the new price is a fact.
-    assert_eq!(check("", "USD 650 for 400 copies is fine."), none);
-    assert_eq!(check("", "$650 for 400 copies is fine."), none);
+    assert_eq!(check("", "Is that USD 650 for 400 copies?"), none);
+    assert_eq!(check("", "Is that $650 for 400 copies?"), none);
     assert_eq!(check("", "Is USD 800 still right?"), ["amount: USD 800"]);
     assert_eq!(check("", "Is 800 still right?"), ["detail: 800"]);
     assert_eq!(check("", "So that is EUR 650."), ["amount: EUR 650"]);

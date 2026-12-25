@@ -64,6 +64,13 @@ jobs:
           ./gradlew --no-daemon --max-workers=2 :app:testDebugUnitTest :app:lintDebug :app:verifyDebugNative :app:assembleDebugAndroidTest :app:verifyReleaseNative
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk
 
+      - name: Build Android with the isolated CPU writer
+        working-directory: native/android
+        run: |
+          python3 -B ../../scripts/android_writer.py --fetch
+          ./gradlew --no-daemon --max-workers=2 -Pspoke.writer=true :app:verifyDebugNative :app:assembleDebugAndroidTest :app:verifyReleaseNative
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk
+
   windows:
     runs-on: windows-2025
     timeout-minutes: 75

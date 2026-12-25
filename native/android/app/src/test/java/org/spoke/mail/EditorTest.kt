@@ -34,6 +34,26 @@ class EditorTest {
     private fun JsonObject.revision() = getValue("revision").jsonPrimitive.long
     private suspend fun Setup.reviewed(scope: TestScope) = apply { editor.suggest(""); scope.runCurrent(); assertEquals(Assist.Reviewing, editor.assist) }
 
+    @Test fun stopDuringGenerationAndAskAgainAfterAStaleReviewBothReturnToInstructions() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        editor.suggest("shorten")
+        assertEquals(Assist.Writing, editor.assist)
+        editor.ask()
+        runCurrent()
+        assertEquals(Assist.Asking, editor.assist)
+        assertNull(editor.review)
+        fixture.reviewed(this)
+        editor.edit { copy(body = "New text") }
+        assertNotNull(editor.review!!.stale)
+        editor.ask()
+        runCurrent()
+        assertEquals(Assist.Asking, editor.assist)
+        assertNull(editor.review)
+        assertTrue(fixture.fake.operations("cancelSuggestion").isNotEmpty())
+        assertTrue(fixture.fake.operations("queue").isEmpty())
+    }
+
     // Saving
 
     @Test fun typingIsSavedOnceAfterAPause() = runTest {

@@ -40,15 +40,15 @@ internal object Native : Bridge {
 
 internal class Engine internal constructor(
     private val bridge: Bridge, private val handle: Long, private val io: CoroutineDispatcher = Dispatchers.IO,
-    endpointKeys: Shelf? = null,
+    endpointKeys: Shelf? = null, deviceRuntime: DeviceRuntime? = null,
 ) {
     companion object {
-        suspend fun open(directory: File, key: String, endpointKeys: Shelf? = null) = withContext(Dispatchers.IO) {
+        suspend fun open(directory: File, key: String, endpointKeys: Shelf? = null, deviceRuntime: DeviceRuntime? = null) = withContext(Dispatchers.IO) {
             try {
                 directory.mkdirs()
                 val handle = Native.open(directory.absolutePath, key)
                 if (handle == 0L) throw MailError("storage")
-                Engine(Native, handle, endpointKeys = endpointKeys)
+                Engine(Native, handle, endpointKeys = endpointKeys, deviceRuntime = deviceRuntime)
             } catch (_: LinkageError) { throw MailError("native") }
         }
     }
@@ -212,7 +212,12 @@ internal class Engine internal constructor(
     }
 
     // Only the sample store has an endpoint vault.
+    val device = deviceRuntime?.let { DevicePermissions(this, it) }
     val endpoints = endpointKeys?.let { Endpoints(this, it, io) }
+    suspend fun deviceModel(id: String, action: String, fields: JsonObjectBuilder.() -> Unit) =
+        request<JsonElement>("deviceModel", if (action == "consent") edits else null) {
+            account(id); put("action", action); fields()
+        }
     suspend fun endpoint(id: String, action: String, fields: JsonObjectBuilder.() -> Unit) =
         request<JsonElement>("endpoint") { account(id); put("action", action); fields() }
     val tracking = DeliveryTracking(this)
@@ -231,12 +236,14 @@ internal class Engine internal constructor(
         suspend fun removeMailbox() = request<Unit>("remove", edits) {
             account(id); put("discardUnsent", discardUnsent)
         }
-        endpoints?.remove(id, ::removeMailbox) ?: removeMailbox()
+        try { endpoints?.remove(id, ::removeMailbox) ?: removeMailbox() }
+        finally { device?.invalidate(id) }
     }
     suspend fun connect(provider: Provider, token: String, expectedId: String? = null) = request<Account>("connect", refresh) {
         put("provider", provider.name); put("token", token); if (expectedId != null) put("expectedId", expectedId)
     }.also {
         if (it.sample || it.provider != provider || (expectedId != null && expectedId != it.id)) throw MailError("wrongAccount")
+        device?.invalidate(it.id)
     }
     suspend fun confirmAddress(expected: Account, change: AddressChange, now: () -> Long) = request<Account>("confirmAddress", refresh) {
         if (!change.matches(expected)) throw MailError("wrongAccount")
@@ -248,6 +255,7 @@ internal class Engine internal constructor(
     }.also {
         if (it.sample || it.provider != expected.provider || it.id != expected.id || it.email != change.newAddress)
             throw MailError("wrongAccount")
+        device?.invalidate(it.id)
     }
     suspend fun sync(id: String, token: String) = request<SyncResult>("sync", refresh) {
         account(id); put("token", token)
@@ -270,6 +278,7 @@ internal class Engine internal constructor(
         if (expectedId != null) put("expectedId", expectedId)
     }.also {
         if (it.sample || it.provider != settings.provider || (expectedId != null && expectedId != it.id)) throw MailError("wrongAccount")
+        device?.invalidate(it.id)
     }
     suspend fun serverSettings(id: String) = request<MailServerSettings>("serverSettings") { account(id) }
     /** Like [sync], or like [backgroundSync] with [background]. */

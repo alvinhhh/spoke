@@ -2,7 +2,7 @@
 use super::prompt::{Context, Order, Task, visible};
 use serde::Serialize;
 use spoke_model::Account;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Longest text to accept from the model, in characters.
 const MAX_TEXT: usize = 16_384;
@@ -79,9 +79,23 @@ pub fn warnings(message: &str, context: &Context, order: &Order, files: bool) ->
     let mut add = |kind, text: &str| {
         let text: String = text.chars().take(80).collect();
         let warning = Warning { kind, text };
-        if found.len() < MAX_WARNINGS && !found.contains(&warning) {
-            found.push(warning);
+        if found.contains(&warning) {
+            return;
         }
+        if found.len() == MAX_WARNINGS {
+            // A list of invented numbers must not hide a later price or commitment.
+            if found.iter().any(|w| w.kind == kind) {
+                return;
+            }
+            let Some(extra) = (1..found.len())
+                .rev()
+                .find(|&i| found[..i].iter().any(|w| w.kind == found[i].kind))
+            else {
+                return;
+            };
+            found.remove(extra);
+        }
+        found.push(warning);
     };
 
     let known = Known::new(&own, &mail);
@@ -110,9 +124,20 @@ pub fn warnings(message: &str, context: &Context, order: &Order, files: bool) ->
         }
     }
     if !translated {
-        let own = own.to_lowercase();
-        for (decision, text) in decisions(message) {
-            if !own.contains(&decision) {
+        let mut stated: HashMap<_, _> = decisions(&context.draft, Source::Draft)
+            .into_iter()
+            .map(|(verb, intent, _)| (verb, intent))
+            .collect();
+        for (verb, intent, _) in decisions(&order.instruction, Source::Instruction) {
+            // "Do not accept" also overrides a draft saying "go ahead". Permission
+            // stays specific: accepting a quote need not authorize placing an order.
+            if intent != Intent::Agree && approval(&verb) {
+                stated.retain(|key, value| *value != Intent::Agree || !approval(key));
+            }
+            stated.insert(verb, intent);
+        }
+        for (verb, intent, text) in decisions(message, Source::Suggestion) {
+            if intent == Intent::Unclear || stated.get(&verb) != Some(&intent) {
                 add(Kind::Commitment, text);
             }
         }
@@ -408,15 +433,62 @@ fn files_mentioned(text: &str) -> impl Iterator<Item = &str> {
     words(text).filter_map(|(_, word)| listed(word, &word.to_lowercase(), STEMS, false))
 }
 
-/// Decisions in the user's name, such as "I accept" or "go ahead". Gives what to look for in the
-/// user's own words, and the part to show.
-fn decisions(text: &str) -> Vec<(String, &str)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Instruction,
+    Draft,
+    Suggestion,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Agree,
+    Negate,
+    Unclear,
+}
+
+fn approval(verb: &str) -> bool {
+    verb.starts_with("assent:")
+        || matches!(
+            verb,
+            "accept"
+                | "agree"
+                | "approve"
+                | "confirm"
+                | "go ahead"
+                | "proceed"
+                | "order"
+                | "buy"
+                | "pay"
+                | "sign"
+                | "commit"
+        )
+}
+
+/// Common replies can agree to a price or a date without using a verb of agreement.
+/// Return the number of words to highlight, including the first one.
+fn assent(words: &[(usize, &str, String)]) -> Option<usize> {
+    let at = |i: usize| words.get(i).map_or("", |(_, _, w)| w.as_str());
+    match (at(0), at(1), at(2), at(3)) {
+        ("works", "for", "me" | "us", _) => Some(3),
+        ("sounds" | "looks", "good", "to", "me" | "us") => Some(4),
+        ("is" | "are", "fine" | "acceptable", _, _) => Some(2),
+        ("have", "my" | "our", "approval", _) => Some(3),
+        ("let", "s" | "us", "proceed", _) => Some(3),
+        ("let", "s" | "us", "do", "it") => Some(4),
+        _ => None,
+    }
+}
+
+/// The decision, its direction and the words to show. In instructions the user can
+/// give a command ("Accept the quote") without a subject.
+fn decisions(text: &str, source: Source) -> Vec<(String, Intent, &str)> {
     const VERBS: &str = "accept|accepted|agree|agreed|approve|approved|confirm|confirmed|promise|\
         guarantee|commit|decline|refuse|reject|cancel|order|buy|pay|sign|proceed";
     // What can stand between "I" or "we" and the verb.
     const BETWEEN: &str = "will|would|can|cannot|am|are|m|re|ll|ve|d|t|don|won|do|not|have|shall|\
         like|love|want|going|to|be|able|happy|glad|pleased|ready|hereby|gladly|happily|also|now|\
-        fully|formally|definitely";
+        fully|formally|definitely|never|ever|yet";
     // In these languages the verb alone says who decides.
     const OTHERS: &str = "akzeptiere|bestätige|genehmige|verspreche|garantiere|\
         einverstanden|accepte|acceptons|confirme|confirmons|approuve|approuvons|promets|garantis|\
@@ -428,28 +500,95 @@ fn decisions(text: &str) -> Vec<(String, &str)> {
     let any = |list: &str, word: &str| list.split('|').any(|name| name == word);
     let mut found = Vec::new();
     for sentence in text.split_inclusive(['.', '!', '?', '\n', '。', '！', '？']) {
-        if sentence.ends_with(['?', '？']) {
-            // Asking decides nothing.
-            continue;
-        }
+        let sentence = if sentence.ends_with(['?', '？']) {
+            // Keep the declaration in "I accept, when can we start?" but do not
+            // mistake a question about approval for permission.
+            let Some((prefix, _)) = sentence.split_once([',', ';', '，']) else {
+                continue;
+            };
+            let start = prefix.trim_start().to_ascii_lowercase();
+            if !start.starts_with("i ") && !start.starts_with("we ") {
+                continue;
+            }
+            prefix
+        } else {
+            sentence
+        };
         let words: Vec<_> = words(sentence)
             .map(|(at, word)| (at, word, word.to_lowercase()))
             .collect();
+        // A qualifying instruction should invalidate previous approval in the draft.
+        let qualified = source != Source::Suggestion
+            && words
+                .iter()
+                .any(|(_, _, w)| any("if|whether|unless|might|avoid|without", w));
+        let negates = |w: &str| matches!(w, "not" | "never" | "cannot" | "t");
+        let first_negative = words.iter().position(|(_, _, w)| negates(w));
         for (i, (start, word, lower)) in words.iter().enumerate() {
-            let mut rest = words[i + 1..].iter();
+            if let Some(count) = assent(&words[i..]) {
+                let (at, last, _) = &words[i + count - 1];
+                let intent = if qualified || first_negative.is_some_and(|n| n < i) {
+                    Intent::Unclear
+                } else {
+                    Intent::Agree
+                };
+                let phrase = &sentence[*start..at + last.len()];
+                found.push((format!("assent:{}", phrase.to_lowercase()), intent, phrase));
+                continue;
+            }
+            let mut rest = i + 1..words.len();
             let verb = match lower.as_str() {
                 "i" | "we" => rest
-                    .find(|(_, _, next)| !any(BETWEEN, next))
-                    .filter(|(_, _, next)| any(VERBS, next)),
-                "go" => rest.next().filter(|(_, _, next)| next == "ahead"),
-                "please" => rest.next().filter(|(_, _, next)| next == "proceed"),
+                    .find(|&j| !any(BETWEEN, &words[j].2))
+                    .filter(|&j| any(VERBS, &words[j].2)),
+                "go" => rest.next().filter(|&j| words[j].2 == "ahead"),
+                "please" => rest.next().filter(|&j| words[j].2 == "proceed"),
+                // Restrict bare imperatives to avoid treating "the order" or
+                // "ask Maya to approve" as an instruction to place an order.
+                _ if source == Source::Instruction
+                    && any(VERBS, lower)
+                    && (i == 0 || any("please|then|and|not|never|t|ever", &words[i - 1].2)) =>
+                {
+                    Some(i)
+                }
                 _ => None,
             };
-            if let Some((at, last, verb)) = verb {
-                let stem = verb.strip_suffix("ed").unwrap_or(verb);
-                found.push((stem.into(), &sentence[*start..at + last.len()]));
+            if let Some(j) = verb {
+                let (at, last, verb) = &words[j];
+                let stem = match verb.as_str() {
+                    "agreed" => "agree",
+                    "approved" => "approve",
+                    "ahead" => "go ahead",
+                    _ => verb.strip_suffix("ed").unwrap_or(verb),
+                };
+                // "Don't" and "can't" end in a separate "t" after tokenization.
+                let before = if verb == "ahead" { i } else { j };
+                let negative = words[..before]
+                    .iter()
+                    .rev()
+                    .take_while(|(_, _, w)| any(BETWEEN, w))
+                    .any(|(_, _, w)| negates(w));
+                let intent = if qualified {
+                    Intent::Unclear
+                } else if negative {
+                    Intent::Negate
+                } else if source != Source::Suggestion && first_negative.is_some_and(|n| n < i) {
+                    // "Don't say I accept" mentions a decision without making it.
+                    Intent::Unclear
+                } else {
+                    Intent::Agree
+                };
+                found.push((stem.into(), intent, &sentence[*start..at + last.len()]));
             } else if let Some(text) = listed(word, lower, OTHERS, true) {
-                found.push((text.to_lowercase(), text));
+                found.push((
+                    text.to_lowercase(),
+                    if qualified {
+                        Intent::Unclear
+                    } else {
+                        Intent::Agree
+                    },
+                    text,
+                ));
             }
         }
     }
@@ -477,3 +616,7 @@ fn links(text: &str) -> impl Iterator<Item = &str> {
             run.contains("://") || run.contains('@') || host.is_some_and(dotted)
         })
 }
+
+#[cfg(test)]
+#[path = "commitment_tests.rs"]
+mod commitment_tests;

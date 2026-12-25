@@ -57,6 +57,7 @@ internal class Editor(
         val before = draft
         draft = before.change().copy(id = before.id, accountId = before.accountId, threadId = before.threadId, revision = before.revision + 1)
         writer?.changed()
+        deviceWriter?.changed()
         pairedWriter?.changed()
         // A suggestion depends on the message and its recipients. The rest can change during a review.
         if (listOf(draft.to, draft.cc, draft.bcc, draft.body) != listOf(before.to, before.cc, before.bcc, before.body)) {
@@ -108,9 +109,14 @@ internal class Editor(
 
     val problems get() = draft.problems(account, host.now())
     /** Returns whether the draft can be queued. The screen shows [problems] if not. */
-    fun check(): Boolean { checked = true; return problems.isEmpty() && importing == 0 && !busy && tracking.shown != null }
+    fun check(): Boolean { checked = true; return canStartWriting && problems.isEmpty() && tracking.shown != null }
 
-    fun send(queued: (Outbox) -> Unit) = work {
+    fun send(queued: (Outbox) -> Unit) {
+        if (!canStartWriting) return
+        queue(queued)
+    }
+
+    private fun queue(queued: (Outbox) -> Unit) = work {
         val tidy = draft.tidied()
         if (tidy != draft) draft = tidy.copy(revision = draft.revision + 1)
         if (!store()) return@work
@@ -142,21 +148,31 @@ internal class Editor(
         }
     }
 
+    val canStartWriting get() = !busy && importing == 0 && writer == null && deviceWriter == null &&
+        pairedWriter == null && assist == Assist.Closed
+    val canWriteOnDevice get() = engine.device != null && account.id == draft.accountId
+    var deviceWriter by mutableStateOf<DeviceWriter?>(null); private set
+    fun startDeviceWriting() {
+        if (!canWriteOnDevice || !canStartWriting) return
+        deviceWriter = DeviceWriter(host, scope, checkNotNull(engine.device), this)
+    }
+
     val canAskMac get() = account.sample && account.id == draft.accountId && draft.threadId != null
     var pairedWriter by mutableStateOf<PairingWriter?>(null); private set
     fun askMac() {
-        if (!canAskMac || busy || importing > 0 || writer != null || pairedWriter != null || assist != Assist.Closed) return
+        if (!canAskMac || !canStartWriting) return
         pairedWriter = PairingWriter(host, scope, engine.pairing, this, ::store, engine::thread, ::finishWriting)
     }
 
     val canUseEndpoint get() = account.sample && account.id == draft.accountId && engine.endpoints != null
     var writer by mutableStateOf<EndpointWriter?>(null); private set
     fun startWriting() {
-        if (!canUseEndpoint || busy || writer != null || pairedWriter != null || assist != Assist.Closed) return
+        if (!canUseEndpoint || !canStartWriting) return
         writer = EndpointWriter(host, scope, checkNotNull(engine.endpoints), this)
     }
     fun stopWriting() {
         writer?.cancel(); writer = null
+        deviceWriter?.cancel(); deviceWriter = null
         pairedWriter?.cancel(); pairedWriter = null
     }
     fun finishWriting(body: String) {
@@ -177,9 +193,15 @@ internal class Editor(
     var assistProblem by mutableStateOf<String?>(null); private set
     private var suggestion: Job? = null
 
-    fun ask() { cancelSuggestion(); assist = Assist.Asking }
+    fun ask() {
+        if (busy || writer != null || pairedWriter != null || deviceWriter != null) return
+        // Stop and Ask again both return to the instruction field.
+        cancelSuggestion()
+        assist = Assist.Asking
+    }
 
     fun suggest(text: String = instruction) {
+        if (busy || writer != null || pairedWriter != null || deviceWriter != null) return
         cancelSuggestion()
         val basis = draft
         assist = Assist.Writing
@@ -205,6 +227,7 @@ internal class Editor(
         val revisions = received(now).map { it.id to it.revision }
         if (threadRevisions != null && revisions != threadRevisions) {
             writer?.changed()
+            deviceWriter?.changed()
             pairedWriter?.changed()
         }
         threadRevisions = revisions

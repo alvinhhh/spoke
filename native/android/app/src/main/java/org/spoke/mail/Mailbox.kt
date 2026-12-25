@@ -96,6 +96,8 @@ internal class Mailbox(
             } finally { savingAlert = false }
         }
     }
+    val device get() = engine.device
+    val writerInstallation by lazy { WriterInstallation(scope) }
     val endpoints = engine.endpoints.takeIf { sample }
     val tracking = TrackingPages(host, engine.tracking, scope)
     var settings by mutableStateOf(settings); private set

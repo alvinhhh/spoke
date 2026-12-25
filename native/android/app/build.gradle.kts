@@ -13,6 +13,9 @@ plugins {
 val benchmarking = providers.gradleProperty("spoke.benchmark").orNull == "true"
 val probing = providers.gradleProperty("spoke.probe").orNull == "true"
 
+val withWriter = providers.gradleProperty("spoke.writer").orNull?.toBooleanStrict() ?: false
+require(!withWriter || (!benchmarking && !probing)) { "Use the writer with a normal app build." }
+
 val googleRegistered = providers.gradleProperty("spoke.googleRegistered").orNull == "true"
 val msClient = providers.gradleProperty("spoke.microsoftClientId").orNull.orEmpty()
 val msSignature = providers.gradleProperty("spoke.microsoftSignature").orNull.orEmpty()
@@ -52,9 +55,11 @@ android {
         buildConfigField("String", "MS_CLIENT", "\"$msClient\"")
         buildConfigField("String", "MS_SIGNATURE", "\"$msSignature\"")
         manifestPlaceholders["msPath"] = "/${msSignature.ifEmpty { "disabled" }}"
+        buildConfigField("boolean", "WRITER_INCLUDED", withWriter.toString())
+        manifestPlaceholders["writerEnabled"] = withWriter
         manifestPlaceholders["msEnabled"] = msClient.isNotEmpty()
     }
-    buildFeatures { compose = true; buildConfig = true }
+    buildFeatures { aidl = true; compose = true; buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -107,6 +112,22 @@ fun verifyPackage(file: File, variant: String, original: File? = null) {
         verifyLibrary(contents, variant)
         if (original != null) check(contents.contentEquals(original.readBytes())) {
             "The packaged engine differs from the isolated test library."
+        }
+        for (name in listOf("liblitert-lm.so", "libisolated_writer.so")) {
+            val copies = entries.filter { it.name == prefix + "arm64-v8a/" + name }
+            check(copies.size == if (withWriter) 1 else 0) { "Unexpected number of copies of $name" }
+        }
+        val assets = if (file.extension == "aab") "base/assets/" else "assets/"
+        val notice = checkNotNull(zip.entries().asSequence().singleOrNull {
+            it.name == assets + "ThirdPartyNotices.txt"
+        }) { "Missing or repeated third-party notices" }
+        val expected = if (withWriter) layout.buildDirectory.file("generated/isolatedWriter/ThirdPartyNotices.txt").get().asFile
+            else rootProject.file("../../notices/android/ThirdPartyNotices.txt")
+        check(zip.getInputStream(notice).use { it.readBytes() }.contentEquals(expected.readBytes())) {
+            "Packaged notices differ from those prepared for this build"
+        }
+        check(zip.entries().asSequence().none { it.name.endsWith(".litertlm", ignoreCase = true) }) {
+            "A model file is included in the package"
         }
         for (entry in entries) if (entry !== engine && entry.name.endsWith(".so")) {
             verifyElf(zip.getInputStream(entry).use { it.readBytes() }, entry.name)
@@ -178,9 +199,29 @@ if (probing) {
     }
 }
 
+// Built separately from the mail engine. The worker has no network permission
+// and receives only a model descriptor and two strings for one request.
+val writerRoot = layout.buildDirectory.dir("generated/isolatedWriter")
+val buildWriter = tasks.register<Exec>("buildIsolatedWriter") {
+    val script = rootProject.file("../../scripts/android_writer.py")
+    val sdk = androidComponents.sdkComponents.sdkDirectory.get().asFile
+    val ndk = sdk.resolve("ndk/28.2.13676358")
+    inputs.files(script, fileTree("src/main/cpp"), ndk.resolve("source.properties"),
+        rootProject.file("../../notices/android/ThirdPartyNotices.txt"))
+    outputs.dir(writerRoot)
+    commandLine("python3", script.absolutePath, "--output", writerRoot.get().asFile.absolutePath, "--ndk", ndk.absolutePath)
+    if (gradle.startParameter.isOffline) args("--offline")
+}
+if (withWriter) {
+    android.sourceSets["main"].jniLibs.srcDir(writerRoot.map { it.dir("jni") })
+    tasks.named("preBuild").configure { dependsOn(buildWriter) }
+}
+
 // People open this file from Settings. The build stops if it is missing.
 val notices = tasks.register<Sync>("copyNotices") {
-    val file = rootProject.file("../../notices/android/ThirdPartyNotices.txt")
+    val file = if (withWriter) writerRoot.get().file("ThirdPartyNotices.txt").asFile
+        else rootProject.file("../../notices/android/ThirdPartyNotices.txt")
+    if (withWriter) dependsOn(buildWriter)
     inputs.file(file)
     from(file)
     into(layout.buildDirectory.dir("generated/notices"))
@@ -268,6 +309,8 @@ if (benchmarking) {
             buildConfigField("boolean", "GOOGLE_REGISTERED", "false")
             buildConfigField("String", "MS_CLIENT", "\"\"")
             buildConfigField("String", "MS_SIGNATURE", "\"\"")
+            buildConfigField("boolean", "WRITER_INCLUDED", "false")
+            manifestPlaceholders["writerEnabled"] = false
             manifestPlaceholders["msEnabled"] = false
             manifestPlaceholders["msPath"] = "/disabled"
         }

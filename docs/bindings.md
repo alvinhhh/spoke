@@ -58,6 +58,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | setPredraft | accountId, enabled, paused, dailyLimit, excludedSenders | null. Requires local assistance and a limit of 0–100 per day |
 | predraft | accountId, threadId | Proposal when eligible. Does not create a draft or change the mailbox |
 | searchFilters | accountId, text | Interpreted search, for display before use |
+| deviceModel | accountId, action, action-specific fields | [On-device writing](device-model.md#commands). `begin` accepts `compact` for smaller contexts. The app shows the exact input, runs local inference and returns proposed text to `finish` for review. |
 | setLocalAI | accountId, enabled:Bool | null. Only after consent. |
 | suggest | accountId, threadId, instruction:String, draft:Draft | Suggestion below. Do not apply automatically. |
 | summary | accountId, threadId | Suggestion |

@@ -1,0 +1,80 @@
+# Third-party notices
+
+Each app has to carry the license texts of the software inside it. `scripts/notices.py` writes one file per app and later checks that it still matches the build.
+
+| File | Purpose |
+|---|---|
+| `notices/<app>/ThirdPartyNotices.txt` | Goes into the app. Every part with its license, then the texts. |
+| `notices/inventory/<app>.json` | The same parts for reviewers and tools, with the target, digests of the texts and the open items. |
+| `notices/reviewed.json` | Facts that no package states, kept by hand with their sources. |
+| `notices/upstream/` | License texts that packages leave out, copied from the projects' own sources. |
+
+Generated on 24 December 2026 with Rust 1.100.0 and .NET 11.0.0, for arm64 on macOS, iOS and Android and x64 on Windows. This is an engineering check, not legal advice.
+
+## Commands
+
+```sh
+cargo fetch --locked
+python3 scripts/notices.py generate
+python3 scripts/notices.py check --app macos --built macos=target/release/libspoke.a
+```
+
+Python 3.9 or later is enough. The script downloads nothing and reads what a build leaves behind. `--app` limits a run to the apps this computer can build.
+
+| App | Needs |
+|---|---|
+| All | Cargo's cache, and the Rust toolchain with the app's target |
+| Android | Gradle's cache and the report from `./gradlew :app:assembleRelease` |
+| Windows | NuGet's cache and the asset file from `build.ps1` |
+
+`check` fails if
+
+- a part, a version or a text differs from the committed files, or someone edited a notice file
+- a license is missing, not accepted yet or has no text
+- nobody has reviewed the C, assembly or binary files in a crate, or the Rust crates in a NuGet library
+- a package differs from the one that Cargo, Gradle or NuGet recorded
+- something given with `--built` contains Rust crates that `Cargo.lock` does not select
+- a finished app given with `--built` lacks the current notice file.
+
+`--built` takes a static library, an app folder, an APK or a ZIP. A static library names all its crates, a finished app only those that appear in its error messages.
+
+The Rust and .NET toolchains are not pinned, so a new version is only a warning. `--release` makes warnings and open items errors, and asks for a finished app with `--built`.
+
+## What is listed
+
+| Part | Taken from |
+|---|---|
+| Rust crates | `cargo tree` for what `scripts/build-rust.sh` builds for the app, and the crate archives. On macOS and Windows that includes the `spoke-handoff` helper. |
+| Rust standard library | The library files of the installed toolchain |
+| SQLCipher, SQLite, OpenSSL | The C sources inside the crates. Apple builds use the system's CommonCrypto instead of OpenSSL. |
+| MSAL, GoogleSignIn on Apple systems | `registered.yml` and the pinned Swift packages in `native/apple/Package.resolved`. The default build contains neither. |
+| Android libraries | Gradle's report of the release build |
+| NuGet packages, .NET, Windows App SDK | NuGet's asset file |
+
+Build tools, procedural macros, tests and system libraries are left out. License headers and copyright lines in source files count as notices too, because some crates have no other record of them.
+
+Where a package offers a choice, Apache-2.0 is used, then MIT. Apache-2.0 is the project's own license and needs only one shared text. The files name both the offer and the choice. Identical texts appear once, and a word-for-word copy of the Apache License becomes a pointer to it. Otherwise only line ends and blank lines change.
+
+Eight Google libraries and the Microsoft runtimes are not open source. They are listed with a link to their terms. Microsoft's notice files leave out the Rust crates in `DWriteCore.dll`, so their notices were added by hand. Any other code inside Google's and Microsoft's ready-made libraries is covered only as far as their own notices go.
+
+The Android build excludes the optional Surface Duo display-mask library because its package contains no license. Check that it stays out of the release dependency report. The Apple build uses the checked-in Swift lockfile. Regenerate it and update the corresponding entries when changing SDK versions.
+
+## Open items
+
+`open` in `notices/reviewed.json` holds what still needs an answer. Remove an entry once it is settled.
+
+- **Windows, terms for users.** The [Windows App SDK](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License), the [Windows SDK](https://learn.microsoft.com/en-us/legal/windows-sdk/license) and [.NET's `coreclr.dll`](https://github.com/dotnet/core/blob/main/license-information-windows.md) may be passed on only if distributors and users accept terms that protect them at least as much as Microsoft's own. All three licenses also ask the distributor to indemnify Microsoft. The project has no such terms.
+- **Windows, finished package.** Its files have not been compared with the list.
+- **macOS and iOS, MSAL.** It is a prebuilt framework whose contents have not been compared with its license.
+
+Not covered at all: a Windows library built with the GNU toolchain, which contains mingw-w64 and GCC code, and the startup code that Microsoft's linker adds.
+
+## In the apps
+
+A file in the repository is not enough. Each package has to contain its own `ThirdPartyNotices.txt`, and users have to be able to open it. SQLCipher asks for [a place that users can reach](https://www.zetetic.net/sqlcipher/community/), and Google leaves [showing the notices](https://developers.google.com/android/guides/opensource) of its Android libraries to the developer.
+
+## After a dependency change
+
+1. Run `generate` and read the difference in `notices/inventory`.
+2. If it stops, look the fact up in the project's own repository and add it to `notices/reviewed.json` with a link. Put a missing text into `notices/upstream`.
+3. For a new Rust or SQLCipher release, also compare its texts in `notices/upstream` with the files at that release's tag.

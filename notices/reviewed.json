@@ -1,0 +1,253 @@
+{
+  "upstream": {
+    "chromium.txt": ["https://github.com/chromium/chromium/blob/140.0.7339.80/LICENSE"],
+    "dwritecore-crates.txt": [
+      "https://docs.rs/crate/bitvec/1.0.1/source/LICENSE.txt",
+      "https://docs.rs/crate/funty/2.0.0/source/LICENSE.txt",
+      "https://docs.rs/crate/lru/0.16.0/source/LICENSE",
+      "https://docs.rs/crate/radium/0.7.0/source/LICENSE.txt",
+      "https://docs.rs/crate/tap/1.0.1/source/LICENSE.txt",
+      "https://docs.rs/crate/wyz/0.5.1/source/LICENSE.txt"
+    ],
+    "googleutilities.txt": ["https://github.com/google/GoogleUtilities/blob/8.1.6/LICENSE"],
+    "kotlin-boost.txt": ["https://github.com/JetBrains/kotlin/blob/v2.2.21/license/third_party/boost_LICENSE.txt"],
+    "kotlin-threetenbp.txt": ["https://github.com/JetBrains/kotlin/blob/v2.2.21/license/third_party/threetenbp_license.txt"],
+    "memchr.txt": ["https://github.com/BurntSushi/memchr/blob/2.8.3/LICENSE-MIT"],
+    "microsoft-mit.txt": [
+      "https://github.com/AzureAD/microsoft-authentication-library-for-objc/blob/2.19.2/LICENSE",
+      "https://github.com/AzureAD/microsoft-authentication-library-for-android/blob/v8.7.1/LICENSE",
+      "https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/aa95fe1ff49f4c186926c7633e731dc8806f80fa/LICENSE",
+      "https://github.com/AzureAD/azure-activedirectory-identitymodel-extensions-for-dotnet/blob/c8f7d87bcda35557a68f6cb9c55856a2ee733856/LICENSE.txt"
+    ],
+    "msal-common-android.txt": ["https://github.com/AzureAD/microsoft-authentication-library-common-for-android/blob/v25.1.1/LICENSE"],
+    "protobuf.txt": ["https://github.com/protocolbuffers/protobuf/blob/v3.10.0/LICENSE"],
+    "rust-compiler-builtins.txt": ["https://github.com/rust-lang/rust/blob/1.100.0/library/compiler-builtins/LICENSE.txt"],
+    "rust-libm.txt": ["https://github.com/rust-lang/rust/blob/1.100.0/library/compiler-builtins/libm/LICENSE.txt"],
+    "sqlcipher.txt": ["https://github.com/sqlcipher/sqlcipher/blob/v4.14.0/LICENSE.md"],
+    "stringencoders.txt": ["https://github.com/client9/stringencoders/blob/614f3a678b/src/modp_b64.c"]
+  },
+
+  "native_code": {
+    "cc": {"why": "Build tool. Its C files probe the compiler."},
+    "libsqlite3-sys": {
+      "bundles": [
+        {
+          "name": "SQLCipher",
+          "path": "sqlcipher/",
+          "version": ["sqlcipher/sqlite3.c", "#define CIPHER_VERSION_NUMBER (\\S+)"],
+          "license": "BSD-3-Clause",
+          "source": "https://www.zetetic.net/sqlcipher/license/",
+          "note": "Copyright (c) 2008-2026, ZETETIC, LLC"
+        },
+        {
+          "name": "SQLite",
+          "path": "sqlite3/",
+          "skip": ".",
+          "version": ["sqlcipher/sqlite3.c", "#define SQLITE_VERSION +\"(.+?)\""],
+          "license": "blessing",
+          "source": "https://www.sqlite.org/",
+          "note": "Part of SQLCipher."
+        }
+      ]
+    },
+    "openssl-src": {
+      "bundles": [
+        {
+          "name": "OpenSSL",
+          "path": "openssl/",
+          "skip": "^openssl/(external|util)/|riscv|loongarch|/LPdir_(nyi|vms)|/seed[./]|/seed_local",
+          "why": "Skipped are build tools, other processors and systems, and SEED, which openssl-src turns off.",
+          "version": ["", "\\+(.+)$"],
+          "license": "Apache-2.0",
+          "source": "https://github.com/openssl/openssl",
+          "note": "Provides the ciphers for SQLCipher."
+        }
+      ]
+    },
+    "openssl-sys": {"why": "build/expando.c is only preprocessed, to read the OpenSSL version."},
+    "ring": {"why": "C and assembly from BoringSSL and OpenSSL. The crate's license files and source headers cover them."},
+    "walkdir": {"why": "Build tool. compare/nftw.c is a benchmark."}
+  },
+
+  "std": {
+    "license": "MIT OR Apache-2.0",
+    "source": "https://github.com/rust-lang/rust/tree/RELEASE/library",
+    "note": "Includes compiler-builtins, libm and Unicode character tables, which carry their own licenses.",
+    "texts": ["rust-compiler-builtins.txt", "rust-libm.txt"],
+    "in_tree": [
+      "alloc", "compiler_builtins", "core", "panic_abort", "panic_unwind", "rustc_std_workspace_alloc",
+      "rustc_std_workspace_core", "rustc_std_workspace_std", "std", "std_detect", "unwind", "windows_link"
+    ],
+    "not_linked": ["getopts", "proc_macro", "profiler_builtins", "rustc_literal_escaper", "sysroot", "test"],
+    "crates": {
+      "addr2line": {"license": "Apache-2.0 OR MIT", "source": "https://github.com/gimli-rs/addr2line"},
+      "adler2": {"license": "0BSD OR MIT OR Apache-2.0", "source": "https://github.com/oyvindln/adler2"},
+      "cfg-if": {"license": "MIT OR Apache-2.0", "source": "https://github.com/rust-lang/cfg-if"},
+      "gimli": {"license": "MIT OR Apache-2.0", "source": "https://github.com/gimli-rs/gimli"},
+      "hashbrown": {"license": "MIT OR Apache-2.0", "source": "https://github.com/rust-lang/hashbrown"},
+      "libc": {"license": "MIT OR Apache-2.0", "source": "https://github.com/rust-lang/libc"},
+      "memchr": {"license": "Unlicense OR MIT", "source": "https://github.com/BurntSushi/memchr", "texts": ["memchr.txt"]},
+      "miniz_oxide": {"license": "MIT OR Zlib OR Apache-2.0", "source": "https://github.com/Frommi/miniz_oxide"},
+      "object": {"license": "Apache-2.0 OR MIT", "source": "https://github.com/gimli-rs/object"},
+      "rustc-demangle": {"license": "MIT/Apache-2.0", "source": "https://github.com/rust-lang/rustc-demangle"}
+    }
+  },
+
+  "other": [
+    {
+      "kind": "source",
+      "name": "Material Icons",
+      "apps": ["android"],
+      "evidence": ["native/android/app/src/main/java/org/spoke/mail/Symbols.kt", "Material Icons"],
+      "license": "Apache-2.0",
+      "source": "https://github.com/google/material-design-icons",
+      "note": "Icon outlines in Symbols.kt."
+    },
+    {
+      "kind": "native",
+      "name": "LLVM libunwind and compiler-rt",
+      "apps": ["android"],
+      "evidence": ["scripts/build-rust.sh", "ndk/([\\d.]+)"],
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "source": "https://llvm.org/LICENSE.txt",
+      "note": "Linked in from the Android NDK of this version. The exception waives notices for compiled code."
+    }
+  ],
+
+  "swift": [
+    {
+      "identity": "microsoft-authentication-library-for-objc", "name": "MSAL", "version": "2.19.2", "apps": ["macos", "ios"],
+      "license": "MIT", "texts": ["microsoft-mit.txt"],
+      "source": "https://github.com/AzureAD/microsoft-authentication-library-for-objc"
+    },
+    {
+      "identity": "googlesignin-ios", "name": "GoogleSignIn", "version": "10.1.0", "apps": ["ios"],
+      "license": "Apache-2.0", "source": "https://github.com/google/GoogleSignIn-iOS"
+    },
+    {
+      "identity": "appauth-ios", "name": "AppAuth", "version": "3.1.0", "apps": ["ios"],
+      "license": "Apache-2.0", "source": "https://github.com/openid/AppAuth-iOS"
+    },
+    {
+      "identity": "app-check", "name": "AppCheckCore", "version": "12.1.0", "apps": ["ios"],
+      "license": "Apache-2.0", "source": "https://github.com/google/app-check"
+    },
+    {
+      "identity": "gtmappauth", "name": "GTMAppAuth", "version": "6.1.0", "apps": ["ios"],
+      "license": "Apache-2.0", "source": "https://github.com/google/GTMAppAuth"
+    },
+    {
+      "identity": "gtm-session-fetcher", "name": "GTMSessionFetcher", "version": "5.3.1", "apps": ["ios"],
+      "license": "Apache-2.0", "source": "https://github.com/google/gtm-session-fetcher"
+    },
+    {
+      "identity": "interop-ios-for-google-sdks", "name": "RecaptchaInterop", "version": "101.0.0", "apps": ["ios"],
+      "license": "Apache-2.0", "source": "https://github.com/google/interop-ios-for-google-sdks"
+    },
+    {
+      "identity": "googleutilities", "name": "GoogleUtilities", "version": "8.1.6", "apps": ["ios"],
+      "license": "Apache-2.0 AND MIT", "texts": ["googleutilities.txt"],
+      "source": "https://github.com/google/GoogleUtilities"
+    }
+  ],
+
+  "maven_licenses": {
+    "apache.*2\\.0": "Apache-2.0",
+    "\\bMIT\\b": "MIT",
+    "developer\\.android\\.com/studio/terms": "LicenseRef-Android-SDK"
+  },
+
+  "terms": {
+    "blessing": {"name": "Public domain", "link": "https://www.sqlite.org/copyright.html"},
+    "LicenseRef-Android-SDK": {
+      "name": "Android Software Development Kit License",
+      "link": "https://developer.android.com/studio/terms"
+    },
+    "LicenseRef-DotNet-Library": {
+      "name": ".NET Library License",
+      "link": "https://dotnet.microsoft.com/dotnet_library_license.htm"
+    },
+    "LicenseRef-Windows-App-SDK": {
+      "name": "Microsoft Windows App SDK license",
+      "link": "https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License",
+      "marks": ["7b4bc3345eb95357", "41b2e1b6eda99a07", "0b326e8b5a84baf6"]
+    },
+    "LicenseRef-Windows-SDK": {
+      "name": "Microsoft Windows SDK license",
+      "link": "https://learn.microsoft.com/en-us/legal/windows-sdk/license",
+      "marks": ["https://aka.ms/WinSDKLicenseURL"]
+    }
+  },
+
+  "packages": {
+    "crate:mail-builder": {
+      "contains": ["BSD-3-Clause"], "texts": ["stringencoders.txt"],
+      "note": "Its base64 table comes from stringencoders, under BSD-3-Clause."
+    },
+    "crate:mail-parser": {
+      "contains": ["BSD-3-Clause"], "texts": ["stringencoders.txt"],
+      "note": "Its base64 table comes from stringencoders, under BSD-3-Clause."
+    },
+    "maven:androidx.datastore:datastore-preferences-core": {
+      "contains": ["BSD-3-Clause"], "texts": ["protobuf.txt"],
+      "note": "Contains a repackaged copy of Protocol Buffers. Its version is not stated."
+    },
+    "maven:androidx.webkit:webkit": {
+      "contains": ["BSD-3-Clause"], "texts": ["chromium.txt"],
+      "note": "Contains interfaces from Chromium."
+    },
+    "maven:com.microsoft.identity.client:msal": {"texts": ["microsoft-mit.txt"]},
+    "maven:com.microsoft.identity:common": {"texts": ["msal-common-android.txt"]},
+    "maven:com.microsoft.identity:common4j": {"texts": ["msal-common-android.txt"]},
+    "maven:org.jetbrains.kotlin:kotlin-stdlib": {
+      "contains": ["BSD-3-Clause", "BSL-1.0"], "texts": ["kotlin-threetenbp.txt", "kotlin-boost.txt"],
+      "note": "Parts of kotlin.time derive from ThreeTen and parts of kotlin.math from Boost."
+    },
+    "native:SQLCipher": {"texts": ["sqlcipher.txt"]},
+    "nuget:Microsoft.Identity.Client": {"texts": ["microsoft-mit.txt"]},
+    "nuget:Microsoft.IdentityModel.Abstractions": {"texts": ["microsoft-mit.txt"]},
+    "nuget:Microsoft.NETCore.App.Runtime.win-x64": {
+      "contains": ["LicenseRef-DotNet-Library"],
+      "note": "coreclr.dll and Microsoft.DiaSymReader.Native.amd64.dll are under the .NET Library License, the rest under MIT."
+    },
+    "nuget:Microsoft.WindowsAppSDK.DWrite": {
+      "why": "Microsoft's notice files leave out the crates in DWriteCore.dll. bitvec also needs funty, radium, tap and wyz.",
+      "crates": [
+        "bitvec 1.0.1", "bumpalo 3.16.0", "hashbrown 0.15.4", "lru 0.16.0", "smallvec 1.13.2", "widestring 1.1.0",
+        "windows-core 0.60.1"
+      ],
+      "contains": ["Apache-2.0", "MIT"], "texts": ["dwritecore-crates.txt"]
+    },
+    "std:std": {"contains": ["MIT", "Apache-2.0 WITH LLVM-exception", "Unicode-3.0"]}
+  },
+
+  "not_shipped": {
+    "nuget:Microsoft.Windows.SDK.BuildTools": "Build tools.",
+    "nuget:Microsoft.Windows.SDK.BuildTools.MSIX": "Build tools."
+  },
+
+  "open": [
+    {
+      "id": "microsoft-end-user-terms",
+      "apps": ["windows"],
+      "what": "The licenses of the Windows App SDK, the Windows SDK projection and coreclr.dll allow redistribution only if distributors and end users accept terms that protect this software at least as much as those licenses do. They also ask the distributor to indemnify Microsoft. This repository has no such terms.",
+      "links": [
+        "https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License",
+        "https://learn.microsoft.com/en-us/legal/windows-sdk/license",
+        "https://github.com/dotnet/core/blob/main/license-information-windows.md"
+      ]
+    },
+    {
+      "id": "windows-published-files",
+      "apps": ["windows"],
+      "what": "The list comes from NuGet's restore result. A local build output matched it file by file, but lacked the Windows App SDK runtime files. No finished package has been compared.",
+      "links": []
+    },
+    {
+      "id": "msal-framework",
+      "apps": ["macos", "ios"],
+      "what": "MSAL is a prebuilt framework. Its contents have not been compared with its license file.",
+      "links": ["https://github.com/AzureAD/microsoft-authentication-library-for-objc/blob/2.19.2/Package.swift"]
+    }
+  ]
+}

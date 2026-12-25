@@ -109,8 +109,12 @@ fn call(handle: u64, id: u64, payload: &str) -> Result<String, Error> {
     let request: Request = serde_json::from_str(payload)?;
     #[cfg(feature = "benchmark")]
     let started = std::time::Instant::now();
-    #[cfg(not(feature = "callback-probe"))]
+    #[cfg(not(any(feature = "callback-probe", feature = "benchmark")))]
     let result = guard.0.engine.run(request, cancelled)?;
+    #[cfg(all(feature = "benchmark", not(feature = "callback-probe")))]
+    let (result, command_wait) = guard.0.engine.run_profiled(request, cancelled)?;
+    #[cfg(all(feature = "benchmark", feature = "callback-probe"))]
+    let command_wait: Option<u64> = None;
     #[cfg(feature = "callback-probe")]
     let result = guard.0.probe.run(payload, &cancelled)?;
     #[cfg(feature = "benchmark")]
@@ -119,7 +123,7 @@ fn call(handle: u64, id: u64, payload: &str) -> Result<String, Error> {
         return Err(Error::Cancelled);
     }
     #[cfg(feature = "benchmark")]
-    let reply = json!({"ok":true,"data":result,"engineNs":engine_ns});
+    let reply = json!({"ok":true,"data":result,"engineNs":engine_ns,"commandWaitNs":command_wait});
     #[cfg(not(feature = "benchmark"))]
     let reply = json!({"ok":true,"data":result});
     Ok(serde_json::to_string(&reply)?)
@@ -235,6 +239,46 @@ mod tests {
             value
         }
     }
+    #[cfg(all(feature = "benchmark", not(feature = "callback-probe")))]
+    #[test]
+    fn local_call_reports_only_its_own_wait_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = open(dir.path().to_str().unwrap(), &STANDARD.encode([4; 32])).unwrap();
+        assert_eq!(
+            send(h, 1, json!({"op":"benchmarkSeed","perAccount":12}))["ok"],
+            true
+        );
+        let page = send(h, 2, json!({"op":"list","limit":2}));
+        let wait = page["commandWaitNs"].as_u64().unwrap();
+        assert_eq!(page["data"]["storeWaitNs"], wait);
+        let row = &page["data"]["rows"][0];
+        let open = send(
+            h,
+            3,
+            json!({"op":"thread","accountId":row["accountId"],"threadId":row["threadId"]}),
+        );
+        assert!(open["data"].is_array());
+        let archive = send(
+            h,
+            4,
+            json!({"op":"mutate","keys":[{"accountId":row["accountId"],"threadId":row["threadId"]}],"action":{"kind":"archive"}}),
+        );
+        let undo = send(
+            h,
+            5,
+            json!({"op":"undo","receipt":archive["data"]["receipt"]}),
+        );
+        for call in [&page, &open, &archive, &undo] {
+            assert_eq!(call["ok"], true);
+            assert!(call["commandWaitNs"].as_u64().unwrap() <= call["engineNs"].as_u64().unwrap());
+        }
+        let fill = send(h, 6, json!({"op":"benchmarkBackfill","accountId":"work"}));
+        assert_eq!(fill["ok"], true);
+        assert!(fill["commandWaitNs"].is_null());
+        assert!(fill["data"]["waitNs"].is_u64());
+        spoke_close(h);
+    }
+
     #[cfg(not(feature = "callback-probe"))]
     #[test]
     fn api_handles_pages_and_stale_handles() {

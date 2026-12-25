@@ -26,6 +26,28 @@ The first visible inbox took 1,794.4 ms in the idle launch and 737.9 ms in the s
 
 At rest, the 120-message conversation spent 281.3 ms at p95 applying data in WinUI, compared with 2.1 ms in the engine and 1.9 ms in the bridge. Typed input spent 200.8 ms before its first request. During sync, the slowest submitted search spent 506.3 ms before its first request. Archive during sync showed the change in 129.6 ms and took 253.9 ms to persist it. Each column has its own distribution. Adding those percentiles would overstate the total.
 
+## Compact run with folded threads
+
+[Windows Server 2025, 25 December](https://github.com/alvinhhh/spoke/actions/runs/51799573182/job/160139390016) ran `da3df22`, build `fef05e5e` and fixture `f08f3e70`. The VM reported AMD EPYC 9V45, four logical processors, 16 GB RAM and Hyper-V Video. The window measured 960 × 670 at 100% and 64 Hz, with animations off. Each column below is the p95 from input to a screen copy in milliseconds, using the sample counts above. The earlier runner used a different processor and fixture digest. These two runs cannot isolate the effect of a single change.
+
+| Operation | Idle | With sync |
+|---|---:|---:|
+| One message | 103.3 | 177.5 |
+| Four messages | 107.8 | 342.8 |
+| Twelve messages | 97.7 | 218.8 |
+| Forty messages | 121.5 | 135.8 |
+| 120 messages | 114.3 | 369.7 |
+| Archive | 108.4 | 124.2 |
+| Archive, larger list | 106.8 | 124.5 |
+| Undo | 111.9 | 178.6 |
+| Undo, larger list | 118.6 | 259.9 |
+| Submitted search, slowest query | 151.2 | 487.8 |
+| Typed search | 214.2 | 229.1 |
+
+The first visible inbox took 708.2 ms idle and 612.5 ms in the second launch. Peak working sets were 237 and 261 MiB. The second launch applied 2,929 sync pages. Both launches followed a mailbox copy.
+
+Typed search cleared 250 ms in both launches. Five of six submitted searches cleared it during sync. The topic search spent 329.3 ms in the engine at p95 during sync. For a 120-message conversation the engine took 1.7 ms idle and 255.3 ms during sync. The corresponding view updates took 24.3 and 20.3 ms. Waiting for the first matching screen copy took 91.8 and 108.4 ms. The timing includes the cost of capturing a virtual display.
+
 ## What is timed
 
 [`benchmark.ps1`](../native/windows/benchmark.ps1) starts the real app with its window, list, reader, binding and engine. The app sends itself keys through Windows and compares copies of the screen.
@@ -49,7 +71,11 @@ The list has 200 rows for `.paged` and 50 otherwise. Every attempt has these tim
 | `visible` | the end of the first copy of the screen that shows it |
 | `stored` | the engine has confirmed the change |
 
-The targets are about `visible`. For an archive and its undo, `stored` must meet the same limit.
+The targets apply to `visible`. For archive and undo, `stored` must meet the same limit.
+
+The report also shows `lockWait` and `active` for the complete engine calls that served each action. These diagnostics can extend past the first visible update. `lockWait` measures time waiting to acquire the local store lock. `active` is elapsed engine time minus that wait, including database I/O and time off CPU. Undo adds the durations of its write and its list refresh. Archive includes its write even when it finishes after the row disappears. Keep these two columns separate from the visible phases below.
+
+The sync table covers every backfill page, including warm-up. It gives sample count, p50, p95 and maximum in milliseconds for lock acquisition, lock hold time and the page commit. A page can take the lock more than once. Hold includes the commit and the checks either side of it. Commit timing requires a shared clock. A missing interval contributes no sample to that row.
 
 **Looking at the screen.** The app copies the place of the result before the input, and again for every picture that Windows composes after the frame, until nothing has moved for 150 ms. The last copy is the final picture. Only what stands out from the background and was not there before counts as the result. A copy shows it when it is at least halfway from the old picture to the final one, and so are all later copies. A place that stays blank, unchanged or in motion ends the launch without a result.
 
@@ -149,7 +175,7 @@ A percentile is the value at rank ⌈95 × n / 100⌉, without interpolation. Wa
 | `idle-1.zip` | One picture for each action: before, the first copy that shows the result, and the final one. Look at these first. |
 | `report.txt` | The tables, for all launches together |
 
-Times ending in `Ns` are nanoseconds on the performance counter, except the durations `engineNs`, `waitNs` and `holdNs`. `hiddenNs` is the start of the last copy without the result, or the frame if there is none. The true moment lies between `hiddenNs` and `visibleNs`.
+Times ending in `Ns` are nanoseconds on the performance counter, except the durations `engineNs`, `commandWaitNs`, `waitNs` and `holdNs`. Schema 2 adds `commandWaitNs` to each call. Schema 1 results remain readable with the two extra columns blank. A report requires the same schema across all inputs. `hiddenNs` is the start of the last copy without the result, or the frame if there is none. The true moment lies between `hiddenNs` and `visibleNs`.
 
 **Memory** is the working set after the start, after the warm-up and at the end, its peak, the private memory and the managed heap. It includes the measurement. `MB to measure` is what its pictures hold.
 

@@ -4,16 +4,18 @@
 
 | Platform | Implemented | Built | Tested on device or host | Still required |
 |---|---|---|---|---|
-| macOS arm64 | SwiftUI inbox, split reading pane, shortcuts, composer, account settings, Apple Intelligence adapter, follow-up alerts | Native app, release Rust library and separate sample and timing builds | Ran on the Mac. Opened the corrected quote, navigated accounts, used commands and reviewed a draft. 437 hosted tests passed with the optimized engine. | Signed provider flows, real model availability, notification delivery, VoiceOver, distribution identity and notarization |
+| macOS arm64 | SwiftUI inbox, split reading pane, shortcuts, composer, account settings, Apple Intelligence adapter, follow-up alerts | Native app, release Rust library and separate sample and timing builds | Ran on the Mac. Opened the corrected quote, navigated accounts, used commands and reviewed a draft. 438 hosted tests passed with the optimized engine. | Signed provider flows, real model availability, notification delivery, VoiceOver, distribution identity and notarization |
 | iOS arm64 | SwiftUI navigation, gestures, attachment picker, review, native authorization, background refresh and local alerts | Release simulator app and unsigned device app. Separate callback test | iPhone 17 Pro simulator on iOS 26.3. Reopened a work reply after termination and checked the stored text and sender. Checked the unified inbox with zero, one and two preview lines. The browser returned a synthetic result. | Physical signed phone, provider grants, locked launch, background scheduling, Dynamic Type, VoiceOver and latency |
-| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager, local alerts and optional CPU inference | ARM64 APK and AAB, with and without the local writer. Separate callback and benchmark builds | API 36 emulator. Passed 17 checks with the local writer, including download, inference, cancellation and recovery. The browser returned a synthetic result. Passed 493 host tests with each build option. The standard build also passed lint. | Physical signed phone, provider account selection, process death under load, background restrictions, TalkBack and latency |
-| Windows x64 | C# binding, WinUI 3, DPAPI adapter, command palette, reply review, alerts and MSIX packaging tools | MSVC engine and WinUI ZIP built on Windows Server 2025. Also cross-built with GNU on Mac | [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/51795430569/job/160126227202) passed 140 contract and 172 native checks, opened the sample inbox and corrected quote, and restored selection after restart. Keyboard and screen checks passed on an 800-message fixture, along with unsigned MSIX extraction and test registration. | Saved-account DPAPI, notification behavior, signed MSIX installation, Narrator and latency on a Windows PC |
+| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager, local alerts and optional CPU inference | ARM64 APK and AAB, with and without the local writer. Separate callback and benchmark builds | API 36 emulator. Passed 17 checks with the local writer, including download, inference, cancellation and recovery. The browser returned a synthetic result. Passed 494 host tests with each build option. The standard build also passed lint. | Physical signed phone, provider account selection, process death under load, background restrictions, TalkBack and latency |
+| Windows x64 | C# binding, WinUI 3, DPAPI adapter, command palette, reply review, alerts and MSIX packaging tools | MSVC engine and WinUI ZIP built on Windows Server 2025. Also cross-built with GNU on Mac | [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/51799573197/job/160139390392) passed 141 contract and 173 native checks, opened the sample inbox and corrected quote, and restored selection after restart. Keyboard and screen checks passed on an 800-message fixture, along with unsigned MSIX extraction and test registration. | Saved-account DPAPI, notification behavior, signed MSIX installation, Narrator and latency on a Windows PC |
 
 See the [setup guide](../README.md), [mobile browser test](mobile-authorization.md), [Android checks](../native/android/README.md#checks) and [Windows package guide](windows-installation.md). The [CI workflow](../.github/workflows/ci.yml) describes what a clean runner should do. Check each run for its actual result.
 
 ## Mail and recovery
 
-The shared workspace passed 1,006 tests, with four ignored cases including two that require Keychain access, a network discovery check and a recovery helper. Formatting and Clippy passed. The Windows binding also passed 173 checks against the optimized Rust library on macOS, including editing during recovery. The [acceptance tests](../crates/core/tests/acceptance.rs) exercise the command surface. The protocol fixtures exercise the following cases.
+- [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The running Mac sample exported the 23-byte quote using the native save panel. Its bytes matched the fixture. The iPhone simulator and Android emulator showed the same file size and receiving account.
+
+The shared workspace passed 1,010 tests, with four ignored cases including two that require Keychain access, a network discovery check and a recovery helper. Formatting and Clippy passed. The Windows binding also passed 173 checks against the optimized Rust library on macOS, including editing during recovery. The [acceptance tests](../crates/core/tests/acceptance.rs) exercise the command surface. The protocol fixtures exercise the following cases.
 
 - Searching for a low-priority renewal during backfill, then finding it in the encrypted cache after restart. Prefix searches include matches in older messages of recent threads. The [search checks](../crates/store/tests/cache.rs) compare a short page with a full search, including ties and a page boundary that falls outside the fast path.
 - [Rolling back](../crates/store/src/mail.rs) the page and its cursor if writing the coverage flag fails, then replaying the page after reopening the encrypted store. An IMAP listing can finish while other folders still have missing mail.
@@ -30,16 +32,18 @@ The synthetic transports cannot establish provider acceptance, real server behav
 
 ### Engine and binding
 
-On 25 December the [release harness](benchmark.md) ran the 50,000-message fixture for three rounds on the M2. The table gives the worst p95 in milliseconds across the individual operations in each group. It includes the round trip through the C interface and excludes native UI work. The host reported thermal pressure level 1 at the start, so these results are for diagnosis only.
+On 25 December the [release harness](benchmark.md) ran the 50,000-message fixture for three rounds on the M2, with 100 samples per operation per round. These are the worst p95 times in milliseconds in each group. The binding includes the round trip through the C interface. Neither layer includes native UI work.
 
 | Load | Layer | Cached thread | Action feedback | First search page |
 |---|---|---:|---:|---:|
-| Idle | Rust | 3.43 | 4.94 | 13.72 |
-| Idle | Binding | 6.42 | 5.46 | 14.26 |
-| Backfill | Rust | 4.30 | 6.10 | 13.93 |
-| Backfill | Binding | 7.02 | 6.13 | 13.79 |
+| Idle | Rust | 3.41 | 4.85 | 13.66 |
+| Idle | Binding | 6.35 | 6.14 | 14.14 |
+| Backfill | Rust | 4.01 | 5.61 | 14.28 |
+| Backfill | Binding | 6.97 | 6.26 | 14.43 |
 
-These measurements used the first-page search optimization before the sync checkpoint change. Rust and binding samples ran in separate processes, so their percentiles cannot be subtracted to find the cost of crossing the interface. In ten launches with the encrypted files evicted from the file cache, process start to first page took a median of 22.4 ms and a maximum of 26.7 ms. Program code remained cached. Peak footprint across the binding runs was 35.6 MiB. The binding runs with backfill committed 1,131 synthetic pages.
+The run used Rust sources `f00ab30a6d1bfbe6` at `da3df22` with the sync checkpoint change. The checkout also contained native interface edits. The harness reported no problems or unchecked conditions. Rust and binding samples ran in separate processes, so their percentiles cannot be subtracted to find the cost of crossing the interface.
+
+In ten launches with the encrypted files evicted from the file cache, process start to first page took a median of 21.4 ms and a maximum of 25.7 ms. With the files cached it took 10.3 ms and 11.7 ms respectively. Program code remained cached. Peak footprint across the binding runs was 35.8 MiB. The binding runs with backfill committed 1,125 synthetic pages.
 
 ### macOS
 
@@ -67,7 +71,7 @@ Search met 250 ms overall, although some common prefixes took much longer. Archi
 
 ### Windows
 
-The [50,000-message compact profile](windows-benchmark.md#first-compact-run) completed on a four-processor Windows Server 2025 virtual machine. It missed the targets for cached opening, archive, Undo and typed search both at rest and during sync. Submitted search met the target at rest only. See the linked measurements for input, engine, view and screen timing. A physical Windows PC is still required.
+The [50,000-message compact profile](windows-benchmark.md#compact-run-with-folded-threads) completed on a four-processor Windows Server 2025 virtual machine. Typed local search met 250 ms both idle and during sync. Submitted searches passed at rest and one missed during sync. Archive and Undo missed 100 ms, as did all thread sizes during sync. The measurements include screen capture. Repeat on a physical Windows PC.
 
 ## Release gates
 

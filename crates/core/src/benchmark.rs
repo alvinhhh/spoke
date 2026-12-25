@@ -7,6 +7,27 @@ use std::time::Instant;
 
 const PAGE: usize = 12;
 
+// Calls are synchronous but several native worker threads can call the engine
+// at the same time. A thread-local sample keeps the timing on the right call
+// without changing the mail result or taking another lock.
+thread_local! {
+    static COMMAND_WAIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn acquired(requested: Instant) -> Instant {
+    let now = Instant::now();
+    COMMAND_WAIT.set(Some((now - requested).as_nanos() as u64));
+    now
+}
+
+impl Engine {
+    pub fn run_profiled(&self, request: Request, cancel: Cancel) -> Result<(Value, Option<u64>)> {
+        COMMAND_WAIT.set(None);
+        let result = self.run(request, cancel)?;
+        Ok((result, COMMAND_WAIT.take()))
+    }
+}
+
 /// Split a list call into time queued behind other commands and time
 /// assembling the page (queries, ordering and constructing the result).
 pub(super) fn list_times(mut page: Value, requested: Instant, acquired: Instant) -> Value {

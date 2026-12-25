@@ -248,7 +248,7 @@ function Split-Sample($Sample) {
 
 # Refuses a receipt that is incomplete, contradicts itself or comes from another kind of build. Returns its attempts.
 function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Compact) {
-    Assert-That ($Run.schema -eq 1 -and $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
+    Assert-That ($Run.schema -in 1, 2 -and $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
     Assert-That ($null -eq $Run.failure) "The launch failed. $($Run.failure)"
     Assert-That ($Run.scenario -cin 'idle', 'sync', 'start') 'The scenario is unknown.'
     Assert-That ($Run.smoke -eq $Small) ($Small ? 'It is not a smoke run.' : 'It is a smoke run. Read it with -Smoke.')
@@ -279,6 +279,20 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
         if ($sample.startNs -lt $previous) { throw "Attempt $($n + 1) began before the one before it was over." }
         $previous = $sample.settledNs
         $parts = Split-Sample $sample
+        # Keep command durations separate from visible phases. A write can
+        # finish after the screen changes, and Undo needs two calls.
+        $lockWait = $active = $null
+        if ($Run.schema -eq 2) {
+            $lockWait = $active = 0L
+            foreach ($call in $sample.calls) {
+                if (-not $call.PSObject.Properties['commandWaitNs'] -or $null -eq $call.commandWaitNs -or
+                    $call.commandWaitNs -lt 0 -or $call.commandWaitNs -gt $call.engineNs) {
+                    throw "Invalid lock wait for $($sample.name)."
+                }
+                $lockWait += $call.commandWaitNs
+                $active += $call.engineNs - $call.commandWaitNs
+            }
+        }
         $changes = $sample.name -cmatch '^(archive|undo)'
         $stored = $changes ? $sample.calls[0].decodedNs - $sample.startNs : $null
         # How long the engine was writing a page while the app waited for it.
@@ -294,6 +308,8 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
             stored = $stored; returned = $sample.returned; writing = $clock ? $met : $null
         }
         foreach ($phase in $phases) { $row[$phase] = $parts[$phase] }
+        $row['lockWait'] = $lockWait
+        $row['active'] = $active
         [pscustomobject] $row
     }
     if ($Run.scenario -ceq 'sync') {
@@ -320,12 +336,14 @@ function Get-Flags($Run) {
 
 # ---- Report
 
-# The value at rank 95 of 100, without interpolation.
-function Get-P95([long[]] $Values) {
+# Nearest-rank percentile, without interpolation.
+function Get-Rank([long[]] $Values, [int] $Rank) {
     $sorted = [long[]] $Values.Clone()
     [Array]::Sort($sorted)
-    $sorted[[int] [Math]::Floor((95 * $sorted.Count - 1) / 100)]
+    $sorted[[int] [Math]::Floor(($Rank * $sorted.Count - 1) / 100)]
 }
+
+function Get-P95([long[]] $Values) { Get-Rank $Values 95 }
 
 function Format-Time($Ns) { $null -eq $Ns ? '' : ($Ns / 1e6).ToString('0.0', [cultureinfo]::InvariantCulture) }
 
@@ -340,12 +358,29 @@ function Get-Summary($Rows) {
         foreach ($set in $sets.Keys) {
             $members = $sets[$set]
             $line = [ordered]@{ load = $load; action = $name; attempts = $set; n = $members.Count; limit = Get-Limit $name }
-            foreach ($column in @('visible', 'stored') + $phases) {
+            foreach ($column in @('visible', 'stored') + $phases + @('lockWait', 'active')) {
                 $values = @(foreach ($member in $members) { if ($null -ne $member.$column) { $member.$column } })
                 $line[$column] = $values.Count -gt 0 ? (Get-P95 $values) : $null
             }
             [pscustomobject] $line
         }
+    }
+}
+
+# Include every sync page. Wait and hold are durations. Commit times need a shared clock.
+function Get-PageTimes($Runs) {
+    $pages = @(foreach ($run in $Runs) { $run.backfill })
+    if ($pages.Count -eq 0) { return }
+    $times = [ordered]@{
+        wait = @($pages.ForEach({ $_.waitNs }))
+        hold = @($pages.ForEach({ $_.holdNs }))
+        commit = @($pages.Where({ $_.commitStartNs -gt 0 }).ForEach({ $_.commitEndNs - $_.commitStartNs }))
+    }
+    foreach ($part in $times.Keys) {
+        $values = $times[$part]
+        $some = $values.Count -gt 0
+        [pscustomobject] [ordered]@{ page = $part; n = $values.Count; p50 = $some ? (Get-Rank $values 50) : $null
+            p95 = $some ? (Get-P95 $values) : $null; max = $some ? (Get-Rank $values 100) : $null }
     }
 }
 
@@ -394,7 +429,7 @@ function Write-Report([object[]] $Items) {
     })
     $runs = @($Items.ForEach({ $_.Run }))
     foreach ($run in $runs) {
-        Assert-That ($run.build -ceq $runs[0].build -and $run.fixture -ceq $runs[0].fixture -and
+        Assert-That ($run.schema -eq $runs[0].schema -and $run.build -ceq $runs[0].build -and $run.fixture -ceq $runs[0].fixture -and
             (Get-HostKey $run.startHost) -ceq (Get-HostKey $runs[0].startHost)) 'The receipts are from different builds, computers or settings.'
     }
     Assert-That (@($runs.enteredNs | Select-Object -Unique).Count -eq $runs.Count) 'A launch appears twice.'
@@ -427,6 +462,9 @@ function Write-Report([object[]] $Items) {
     if ($summary.Count -gt 0) {
         'The p95 of each action in ms, from the input to a copy of the screen that shows the result.'
         'Every column has its own p95, so the parts do not add up.'
+        if ($runs[0].schema -eq 2) {
+            'LockWait and active cover the full engine calls, including archive persistence. Active excludes time waiting for the store lock.'
+        }
         $summary | ForEach-Object {
             $line = [ordered]@{}
             foreach ($field in $_.PSObject.Properties) {
@@ -439,6 +477,13 @@ function Write-Report([object[]] $Items) {
         if ($rows | Where-Object { $_.load -ceq 'sync' -and $null -eq $_.writing } | Select-Object -First 1) {
             'This engine does not say when it wrote a page of the sync, so nobody knows which attempts met one.'
         }
+    }
+    $pageTimes = @(Get-PageTimes $runs)
+    if ($pageTimes.Count -gt 0) {
+        'Sync pages in ms, including warm-up. Wait and hold measure the engine lock. Commit covers the page write.'
+        $pageTimes | ForEach-Object {
+            [pscustomobject] [ordered]@{ page = $_.page; n = $_.n; p50 = Format-Time $_.p50; p95 = Format-Time $_.p95; max = Format-Time $_.max }
+        } | Format-Table -Property * -AutoSize | Out-String -Width 220
     }
     if ($Csv) { $rows | Export-Csv -LiteralPath $Csv -NoClobber }
     if ($RequireTargets) {
@@ -464,7 +509,7 @@ function New-Receipt([string] $Scenario) {
         $calls = @(foreach ($op in Get-Needed $name) {
             $issued = $done + $ms
             $done = $issued + 10 * $ms
-            @{ op = $op; limit = $op -ceq 'list' ? 50 : $null; engineNs = 5 * $ms; issuedNs = $issued; startedNs = $issued + $ms
+            @{ op = $op; limit = $op -ceq 'list' ? 50 : $null; engineNs = 5 * $ms; commandWaitNs = 2 * $ms; issuedNs = $issued; startedNs = $issued + $ms
                 encodedNs = $issued + 2 * $ms; returnedNs = $issued + 9 * $ms; decodedNs = $done }
         })
         $drawn = $name -clike 'archive*' ? $start + 3 * $ms : $done + 4 * $ms
@@ -486,7 +531,7 @@ function New-Receipt([string] $Scenario) {
         uptimeSeconds = 60; emulated = $false; battery = $false; saver = $false; remote = $false; debugger = $false; animations = $true
         textScale = 1; dark = $false; width = 1100; height = 640; scale = 1; readingPane = $false; singleLine = $true }
     @{
-        schema = 1; platform = 'Windows'; endpoint = 'screenCopy'; scenario = $Scenario; smoke = $true; messages = 800; warmups = 2; rounds = 3
+        schema = 2; platform = 'Windows'; endpoint = 'screenCopy'; scenario = $Scenario; smoke = $true; messages = 800; warmups = 2; rounds = 3
         build = 'a' * 64; fixture = 'b' * 64; managedDebug = $false; requestedNs = $origin; enteredNs = $origin + $ms; windowNs = $origin + 200 * $ms
         loadedNs = $origin + 300 * $ms; openedNs = $samples[0].calls[0].issuedNs; startHost = $at; endHost = $at
         otherWork = $Scenario -ceq 'start' ? $null : 0.01; samples = $samples; backfill = $pages; failure = $null
@@ -542,6 +587,9 @@ function Test-Script {
         ('no picture', 'idle', { $args[0].samples[1].ink = 10 }),
         ('no picture', 'idle', { $args[0].samples[1].alike = 0.9 }),
         ('engine calls', 'idle', { $args[0].samples[6].calls = @($args[0].samples[6].calls[0]) }),
+        ('Invalid lock wait', 'idle', { $args[0].samples[1].calls[0].commandWaitNs = 6000000L }),
+        ('Invalid lock wait', 'idle', { $args[0].samples[1].calls[0].commandWaitNs = -1L }),
+        ('Invalid lock wait', 'idle', { $args[0].samples[1].calls[0].PSObject.Properties.Remove('commandWaitNs') }),
         ('a call in', 'idle', { $args[0].samples[1].calls[0].engineNs = 9000000L }),
         ('older than its input', 'idle', { $args[0].samples[5].calls[0].issuedNs = 1L }),
         ('another size', 'idle', { $args[0].samples[2].calls[0].limit = 60 }),
@@ -561,6 +609,14 @@ function Test-Script {
         Assert-That ($reason.Contains($case[0])) "Self-test: expected '$($case[0])', got '$reason'."
     }
 
+    Assert-That ($undo.lockWait -eq 4000000 -and $undo.active -eq 6000000) 'Self-test: both Undo calls must count.'
+    Assert-That ($archive.lockWait -eq 2000000 -and $archive.active -eq 3000000) 'Self-test: the archive write must count.'
+    $old = New-Receipt idle
+    $old.schema = 1
+    foreach ($call in $old.samples.calls) { $call.PSObject.Properties.Remove('commandWaitNs') }
+    $legacy = @(Test-Receipt $old $true)
+    Assert-That ($null -eq $legacy[1].lockWait -and $null -eq $legacy[1].active) 'Self-test: old runs have no lock timing.'
+
     foreach ($wrong in '1.5', '-1', '"1"', 'null') {
         $reason = try { Assert-Numbers "{`"at`":1,`"endNs`":7,`"startNs`": $wrong}"; 'none' } catch { $_.Exception.Message }
         Assert-That ($reason -ceq 'startNs is not a time or a size.') "Self-test: $wrong passed as a time."
@@ -571,6 +627,69 @@ function Test-Script {
     $run = New-Receipt sync
     foreach ($page in $run.backfill) { $page.commitStartNs = $page.commitEndNs = 0L }
     Assert-That (-not (@(Test-Receipt $run $true) | Where-Object { $null -ne $_.writing })) 'Self-test: clock.'
+
+    # The pages of the sync. Their times fall from page to page, so an unsorted or swapped column shows.
+    $ms = 1000000L
+    $run = New-Receipt sync
+    for ($n = 0; $n -lt 30; $n++) {
+        $page = $run.backfill[$n]
+        $page.waitNs = 2 * (30 - $n) * $ms
+        $page.holdNs = (100 + 3 * (30 - $n)) * $ms
+        $page.commitEndNs = $page.commitStartNs + (30 - $n) * $ms
+        $page.endNs = $page.startNs + 255 * $ms
+    }
+    [void] @(Test-Receipt $run $true)
+    $show = { @($args[0]).ForEach({ "$($_.page) $($_.n) $($_.p50) $($_.p95) $($_.max)" }) -join ', ' }
+    $got = & $show (Get-PageTimes $run)
+    Assert-That ($got -ceq 'wait 30 30000000 58000000 60000000, hold 30 145000000 187000000 190000000, commit 30 15000000 29000000 30000000') `
+        "Self-test: pages are $got."
+    # One slow page of 60 stays above the p95, and the maximum still has it.
+    $slow = New-Receipt sync
+    $page = $slow.backfill[17]
+    $page.waitNs, $page.holdNs, $page.commitEndNs, $page.endNs = (40 * $ms), (200 * $ms), ($page.commitStartNs + 150 * $ms), ($page.startNs + 250 * $ms)
+    [void] @(Test-Receipt $slow $true)
+    $got = & $show (Get-PageTimes @((New-Receipt idle), $slow, (New-Receipt sync)))
+    Assert-That ($got -ceq 'wait 60 1000000 1000000 40000000, hold 60 4000000 4000000 200000000, commit 60 3000000 3000000 150000000') `
+        "Self-test: the slow page gives $got."
+    # Without the clock the commit has no values, and without a sync there is nothing to say.
+    foreach ($page in $slow.backfill) { $page.commitStartNs = $page.commitEndNs = 0L }
+    $got = & $show (Get-PageTimes $slow)
+    Assert-That ($got -ceq 'wait 30 1000000 1000000 40000000, hold 30 4000000 4000000 200000000, commit 0   ') "Self-test: without the clock $got."
+    Assert-That (@(Get-PageTimes @((New-Receipt idle), (New-Receipt start))).Count -eq 0) 'Self-test: pages without a sync.'
+    $run = New-Receipt sync
+    $run.backfill[3].PSObject.Properties.Remove('waitNs')
+    $reason = try { [void] @(Test-Receipt $run $true); 'none' } catch { $_.Exception.Message }
+    Assert-That ($reason.Contains('waitNs')) "Self-test: a page without its wait gave '$reason'."
+
+    # An attempt of five seconds is slow, not wrong. It counts in the rows, the summary and the report.
+    $late = New-Receipt sync
+    $sample = $late.samples[-2]
+    foreach ($later in $late.samples[-1], $late.samples[-2]) {
+        foreach ($field in @($later.PSObject.Properties.Name) -clike '*Ns') {
+            if ($later.serial -gt $sample.serial -or $field -cin 'hiddenNs', 'visibleNs', 'settledNs') { $later.$field += 5000 * $ms }
+        }
+    }
+    foreach ($call in $late.samples[-1].calls) { foreach ($field in 'issuedNs', 'startedNs', 'encodedNs', 'returnedNs', 'decodedNs') { $call.$field += 5000 * $ms } }
+    $rows = @(Test-Receipt $late $true)
+    Assert-That ($rows.Count -eq 31 -and $rows[-2].name -ceq 'archive' -and $rows[-2].visible -eq 5012 * $ms) 'Self-test: a slow attempt is missing.'
+    $line = Get-Summary $rows | Where-Object { $_.action -ceq 'archive' -and $_.attempts -ceq 'all' }
+    Assert-That ($line.n -eq 3 -and $line.visible -eq 5012 * $ms) 'Self-test: the summary leaves out a slow attempt.'
+
+    # The report itself, whatever switches this check was started with.
+    $Smoke, $CompactProfile, $RequireTargets, $Csv = $true, $false, $false, ''
+    $report = {
+        $lines = Write-Report @(@{ Name = 'made-up'; Run = $args[0]; Json = $args[0] | ConvertTo-Json -Depth 6 })
+        ($lines -join "`n").Replace("`r", '')
+    }
+    $text = & $report $late
+    Assert-That ($text -cmatch '(?m)^sync +archive +all +3 +100 +5012\.0 ') 'Self-test: the report leaves out a slow attempt.'
+    foreach ($expected in 'page +n +p50 +p95 +max', 'wait +30 +1\.0 +1\.0 +1\.0', 'hold +30 +4\.0 +4\.0 +4\.0', 'commit +30 +3\.0 +3\.0 +3\.0') {
+        Assert-That ($text -cmatch "(?m)^$expected *`$") "Self-test: the report lacks '$expected'."
+    }
+    $text = & $report $slow
+    Assert-That ($text -cmatch '(?m)^commit +0 *$' -and $text -cmatch '(?m)^wait +30 +1\.0 +1\.0 +40\.0 *$' -and
+        $text.Contains('does not say when it wrote')) 'Self-test: the report without the clock.'
+    Assert-That (-not (& $report (New-Receipt idle)).Contains('Sync pages in ms')) 'Self-test: the report of an idle launch has pages.'
 
     # The targets, on made-up summaries: exactly at the limit is not below it.
     $names = @((Get-Schedule 'idle' $false).ForEach({ $_.Split(' ')[1] }) | Select-Object -Unique)

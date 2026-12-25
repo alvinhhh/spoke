@@ -517,7 +517,7 @@ impl Engine {
         let requested = std::time::Instant::now();
         let mut state = self.lock()?;
         #[cfg(feature = "benchmark")]
-        let acquired = std::time::Instant::now();
+        let acquired = benchmark::acquired(requested);
         check(&cancel)?;
         let clock = now();
         match r {

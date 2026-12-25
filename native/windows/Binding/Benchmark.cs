@@ -15,7 +15,6 @@ public static class BenchmarkClock
 // One finished engine call and when each of its steps ended. Data is the very object the app got, which tells whose rows are on screen.
 public sealed class BenchmarkCall
 {
-    private const string EngineField = "\"engineNs\":";
     private static readonly Lock Gate = new();
     private static List<BenchmarkCall> finished = [];
     private string json = "{}";
@@ -28,6 +27,7 @@ public sealed class BenchmarkCall
     public long Decoded { get; private set; }
     // How long the engine itself took, by its own account. Negative if it did not say.
     public long Engine { get; private set; } = -1;
+    public long CommandWait { get; private set; } = -1;
     public object? Data { get; private set; }
 
     public string Op => op ??= Request.TryGetProperty("op", out var name) ? name.GetString() ?? "" : "";
@@ -40,16 +40,20 @@ public sealed class BenchmarkCall
     internal T Finish<T>(T data, string reply)
     {
         Decoded = BenchmarkClock.Now;
-        int at = reply.LastIndexOf(EngineField, StringComparison.Ordinal);
-        if (at >= 0)
-        {
-            var number = reply.AsSpan(at + EngineField.Length);
-            int end = number.IndexOfAnyExceptInRange('0', '9');
-            if (long.TryParse(end < 0 ? number : number[..end], out long time)) Engine = time;
-        }
+        Engine = Duration(reply, "\"engineNs\":");
+        CommandWait = Duration(reply, "\"commandWaitNs\":");
         Data = data;
         lock (Gate) finished.Add(this);
         return data;
+    }
+
+    private static long Duration(string reply, string field)
+    {
+        int at = reply.LastIndexOf(field, StringComparison.Ordinal);
+        if (at < 0) return -1;
+        var number = reply.AsSpan(at + field.Length);
+        int end = number.IndexOfAnyExceptInRange('0', '9');
+        return long.TryParse(end < 0 ? number : number[..end], out long time) ? time : -1;
     }
 
     public static void Clear() { lock (Gate) finished = []; }
@@ -228,8 +232,8 @@ public static class BenchmarkChecks
         Check(BenchmarkClock.At(Stopwatch.Frequency) == 1_000_000_000, "clock");
         var call = new BenchmarkCall();
         call.Encode("""{"op":"list","limit":50}""");
-        call.Finish(1, """{"data":{"text":"\"engineNs\":7"},"engineNs":42,"ok":true}""");
-        Check(call is { Data: 1, Engine: 42, Op: "list", Limit: 50 }, "engine time");
+        call.Finish(1, """{"commandWaitNs":11,"data":{"text":"\"engineNs\":7, \"commandWaitNs\":99"},"engineNs":42,"ok":true}""");
+        Check(call is { Data: 1, Engine: 42, CommandWait: 11, Op: "list", Limit: 50 }, "engine time");
         BenchmarkCall.Clear();
     }
 }

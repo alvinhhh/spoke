@@ -86,9 +86,9 @@ internal sealed partial class Workspace
     // Drives the ordinary window from outside: keys, and the screen. The code of the window only tells it which page fills the list.
     private sealed partial class Benchmark
     {
-        // Times are absolute, on the performance counter. EngineNs is a duration.
+        // Times are absolute, on the performance counter. EngineNs and CommandWaitNs are durations.
         private sealed record Step(string Op, int? Limit, long IssuedNs, long StartedNs, long EncodedNs, long ReturnedNs, long DecodedNs,
-            long EngineNs);
+            long EngineNs, long CommandWaitNs);
         private sealed record Sample(string Name, int Serial, int Trial, string Target, long StartNs, long ReceivedNs, long DrawnNs, long HiddenNs,
             long VisibleNs, long SettledNs, int Copies, int Ink, double Alike, bool Returned, Step[] Calls);
 
@@ -197,7 +197,7 @@ internal sealed partial class Workspace
                 double all = end.All - work.All, others = end.Used - work.Used - (self.TotalProcessorTime - busy).Ticks;
                 var receipt = new
                 {
-                    schema = 1, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
+                    schema = 2, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
                     messages = 2 * (run.Smoke ? BenchmarkFixture.SmokePerAccount : BenchmarkFixture.PerAccount),
                     warmups = run.Smoke ? SmokeWarm : Warm, rounds = run.Smoke ? SmokeRounds : Rounds,
                     build = run.Build, fixture = BenchmarkRun.Fixture, managedDebug = ManagedDebug,
@@ -355,7 +355,7 @@ internal sealed partial class Workspace
             };
             samples.Add(new(current.Name, samples.Count + 1, round, target, current.Start, current.Received, current.Drawn,
                 view.Hidden, view.Visible, view.Settled, view.Copies, view.Ink, Math.Round(view.Alike, 3), returned,
-                [.. needed.Select(c => new Step(c.Op, c.Limit, c.Issued, c.Started, c.Encoded, c.Returned, c.Decoded, c.Engine))]));
+                [.. needed.Select(c => new Step(c.Op, c.Limit, c.Issued, c.Started, c.Encoded, c.Returned, c.Decoded, c.Engine, c.CommandWait))]));
             if (view.Picture != null)
             {
                 var folder = Directory.CreateDirectory(Path.Combine(run.Root, "pictures")).FullName;
@@ -438,7 +438,12 @@ internal sealed partial class Workspace
             if (app.list.ContainerFromItem(row) is not ListViewItem { ContentTemplateRoot: Grid cell } item) return false;
             if (cell.FindName("From") is not TextBlock sender || sender.Text != row.From) return false;
             if (cell.FindName("Subject") is not TextBlock subject) return false;
-            if ((app.lines ? (subject.Inlines[0] as TextRun)?.Text : subject.Text) != row.Subject) return false;
+            if (app.lines)
+            {
+                if ((subject.Inlines[0] as TextRun)?.Text != row.Subject ||
+                    (subject.Inlines[1] as TextRun)?.Text != row.CountSuffix + (row.Preview.Length > 0 ? "  " + row.Preview : "")) return false;
+            }
+            else if (subject.Text != row.Subject + row.CountSuffix) return false;
             var place = item.TransformToVisual(app.list).TransformBounds(new Rect(0, 0, item.ActualWidth, item.ActualHeight));
             return place.Height > 0 && place.Top >= -1 && place.Bottom <= app.list.ActualHeight + 1;
         });

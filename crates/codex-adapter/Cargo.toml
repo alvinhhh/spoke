@@ -1,0 +1,24 @@
+[package]
+name = "spoke-codex-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "One approved text request to an installed Codex. Switched off."
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+spoke-ai.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
+tempfile.workspace = true
+
+[[test]]
+name = "process"
+path = "tests/process/main.rs"
+harness = false

@@ -1,0 +1,24 @@
+[package]
+name = "spoke-pair"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Optional pairing between a phone and the user's own desktop for Spoke"
+
+[dependencies]
+base64.workspace = true
+qrcode = { version = "0.15", default-features = false }
+ring = "0.17"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
+subtle = "2.6"
+thiserror.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+# Reads the drawn QR code back, so the test does not trust its own encoder.
+rqrr = { version = "0.11", default-features = false }
+tempfile.workspace = true

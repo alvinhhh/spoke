@@ -1,0 +1,27 @@
+[package]
+name = "spoke-plan-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Protected device storage for Spoke's ChatGPT sign-in"
+
+[dependencies]
+spoke-plan = { path = "../plan" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+]
+
+[target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
+tempfile.workspace = true

@@ -9,8 +9,10 @@ rust-version = "1.90"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+spoke-pair = { path = "crates/pair" }
 spoke-handoff = { path = "crates/handoff" }
 spoke-plan = { path = "crates/plan" }
+spoke-plan-vault = { path = "crates/plan-vault" }
 spoke-model = { path = "crates/model" }
 spoke-store = { path = "crates/store" }
 spoke-sync = { path = "crates/sync" }

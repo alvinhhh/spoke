@@ -33,8 +33,17 @@ import Foundation
         let drafts: [ComposeDraft] = try await reopened.call(.init(op: "drafts"))
         precondition(drafts == [saved])
         let queued: MailQueue = try await reopened.call(.init(op: "queue", draft: saved), lane: .write)
-        let returned: ComposeDraft = try await reopened.call(.init(op: "cancelSend", accountId: "work", draftId: queued.id), lane: .write)
+        precondition(queued.draftId == saved.id && !queued.ticket.isEmpty && queued.accountId == saved.accountId)
+        let returned: ComposeDraft = try await reopened.call(queued.cancellation, lane: .write)
         precondition(returned == saved)
+        let replacement: MailQueue = try await reopened.call(.init(op: "queue", draft: saved), lane: .write)
+        precondition(replacement.draftId == saved.id && replacement.ticket != queued.ticket)
+        do {
+            let _: ComposeDraft = try await reopened.call(queued.cancellation, lane: .write)
+            preconditionFailure("An old Undo canceled a different send")
+        } catch let failure as MailFailure where failure.code == "conflict" {}
+        let restored: ComposeDraft = try await reopened.call(replacement.cancellation, lane: .write)
+        precondition(restored == saved)
         await reopened.shutdown()
         print("Swift sample passed: paging, messages, search, archive, undo, identity, recovery and outbox.")
     }

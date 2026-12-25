@@ -753,13 +753,15 @@ final class HandoffSessionTests: XCTestCase {
         let handoff = try await reply(saying: "Mine.")
         try await go(to: .review, handoff)
         // The library refuses to save a draft that is in the outbox.
+        var queued: MailQueue?
         desk.during[.check] = { [editor] in
-            let _: MailQueue = try await editor!.engine.call(.init(op: "queue", draft: editor!.draft), lane: .write)
+            queued = try await editor!.engine.call(.init(op: "queue", draft: editor!.draft), lane: .write)
         }
         handoff.accept(.replaceMessage)
         await wait { handoff.page == .unsaved && handoff.step == nil }
         XCTAssertEqual(editor.draft.body, Self.returned + Self.signature)
-        let _: ComposeDraft = try await editor.engine.call(.init(op: "cancelSend", accountId: "work", draftId: editor.id), lane: .write)
+        let item = try XCTUnwrap(queued)
+        let _: ComposeDraft = try await editor.engine.call(item.cancellation, lane: .write)
         handoff.saveAgain()
         await wait { handoff.page == .done }
         let saved = try await desk.saved(editor.id)

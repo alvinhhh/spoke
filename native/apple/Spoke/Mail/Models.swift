@@ -100,6 +100,9 @@ struct MailQueue: Decodable, Identifiable, Sendable {
     let draftId, accountId, subject, state, ticket: String
     let due: Int64
     var id: String { ticket }
+    var cancellation: MailRequest {
+        .init(op: "cancelSend", accountId: accountId, draftId: draftId, ticket: ticket)
+    }
     var date: Date { Date(timeIntervalSince1970: Double(due)) }
 }
 struct MailDraftRow: Decodable, Identifiable, Sendable {

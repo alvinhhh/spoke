@@ -13,7 +13,9 @@ final class Workspace {
         case folders, commands, options, autoLabels, drafts, outbox, chooseFrom, snooze, label, saved, ai, connect, servers
         var id: String { rawValue }
     }
-    var engine: MailEngine?
+    var engine: MailEngine? {
+        didSet { if engine !== oldValue { observedChanges = 0 } }
+    }
     /// Lives and ends with the engine.
     private(set) var pairing: PairingCenter?
     private(set) var alerts: ReminderAlerts?
@@ -180,7 +182,9 @@ final class Workspace {
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var sequence = 0
     @ObservationIgnored private var messageGeneration = 0
-    @ObservationIgnored private var version: UInt64 = 0
+    // Only the change feed can acknowledge updates to the open conversation.
+    // A newer list snapshot alone does not refresh its body.
+    @ObservationIgnored private var observedChanges: UInt64 = 0
     @ObservationIgnored private var lastRefresh = Date.distantPast
     @ObservationIgnored private var initializing = false
     @ObservationIgnored private var removingAccount = false
@@ -467,7 +471,6 @@ final class Workspace {
                 more = page.more
                 incomplete = page.incomplete
                 offline = page.offline
-                version = page.version
                 if !marked.isEmpty { marked.formIntersection(rows.map(\.id)) }
                 if let key = selection, !rows.contains(where: { $0.id == key }) { selection = nil; messages = [] }
                 #if os(macOS)
@@ -673,10 +676,10 @@ extension Workspace {
 
     func applyChanges() async throws {
         guard let engine else { return }
-        let v = version
-        let delta: MailChange = try await engine.call(.init(op: "changes", since: v))
-        guard delta.version != v, v == version else { return }
-        version = delta.version
+        let cursor = observedChanges
+        let delta: MailChange = try await engine.call(.init(op: "changes", since: cursor))
+        guard engine === self.engine, cursor == observedChanges, delta.version != cursor else { return }
+        observedChanges = delta.version
         if delta.reset || accountId == nil || delta.keys.contains(where: { $0.accountId == accountId }) {
             refreshVisiblePage()
             if let key = selection, delta.reset || delta.keys.contains(key) {
@@ -1071,7 +1074,7 @@ extension Workspace {
 
     func restore(_ item: MailQueue) async throws {
         guard let engine else { return }
-        let d: ComposeDraft = try await engine.call(.init(op: "cancelSend", accountId: item.accountId, draftId: item.draftId, ticket: item.ticket), lane: .write)
+        let d: ComposeDraft = try await engine.call(item.cancellation, lane: .write)
         guard d.id == item.draftId, d.accountId == item.accountId else { throw MailFailure(code: "wrongAccount") }
         try await loadSideLists()
         try await present(d)

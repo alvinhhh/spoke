@@ -9,6 +9,30 @@ import XCTest
 final class InboxWindowTests: XCTestCase {
     private let secret = Data(repeating: 39, count: 32).base64EncodedString()
 
+    func testDraftCursorFollowsTheAccountAndDraftThroughRefreshAndRemoval() {
+        let a = MailDraftRow.Key(accountId: "personal", draftId: "same")
+        let b = MailDraftRow.Key(accountId: "work", draftId: "same")
+        let c = MailDraftRow.Key(accountId: "work", draftId: "other")
+        var cursor = DraftSelection()
+        cursor.refresh(from: [], to: [a, b])
+        XCTAssertEqual(cursor.key, a)
+        cursor.step(-1, in: [a, b])
+        XCTAssertEqual(cursor.key, a)
+        cursor.step(1, in: [a, b])
+        cursor.step(1, in: [a, b])
+        XCTAssertEqual(cursor.key, b)
+        cursor.refresh(from: [a, b], to: [b, c, a])
+        XCTAssertEqual(cursor.key, b)
+        cursor.refresh(from: [b, c, a], to: [c, a])
+        XCTAssertEqual(cursor.key, c)
+        cursor.step(1, in: [c, a])
+        cursor.refresh(from: [c, a], to: [c])
+        XCTAssertEqual(cursor.key, c)
+        cursor.refresh(from: [c], to: [])
+        cursor.step(1, in: [])
+        XCTAssertNil(cursor.key)
+    }
+
     private func ready(_ predicate: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
         let until = ContinuousClock.now.advanced(by: .seconds(30))
         while !predicate() {
@@ -155,8 +179,7 @@ final class InboxWindowTests: XCTestCase {
         try await marked([key])
         let queued: MailQueue = try await engine.call(.init(op: "queue", draft: editor.draft, sender: editor.sender), lane: .write)
         try await marked([])
-        let restored: ComposeDraft = try await engine.call(.init(op: "cancelSend", accountId: queued.accountId,
-                                                                draftId: queued.draftId), lane: .write)
+        let restored: ComposeDraft = try await engine.call(queued.cancellation, lane: .write)
         try await marked([key])
         try await engine.perform(.init(op: "discard", accountId: restored.accountId, draftId: restored.id), lane: .write)
         try await marked([])
@@ -180,8 +203,7 @@ final class InboxWindowTests: XCTestCase {
         await editor.reconcile([])
         XCTAssertFalse(editor.submitted)
         XCTAssertNil(editor.deliveryNotice)
-        let back: ComposeDraft = try await engine.call(.init(op: "cancelSend", accountId: first.accountId,
-            draftId: first.draftId, ticket: first.ticket), lane: .write)
+        let back: ComposeDraft = try await engine.call(first.cancellation, lane: .write)
         let replacement: MailQueue = try await engine.call(.init(op: "queue", draft: back, sender: editor.sender), lane: .write)
         XCTAssertNotEqual(first.ticket, replacement.ticket)
         do {
@@ -558,6 +580,29 @@ final class InboxWindowTests: XCTestCase {
         try await ready { !mail.fetching && mail.undo.isEmpty && mail.selection == key && !mail.messages.isEmpty }
         XCTAssertEqual(mail.messages.first?.accountId, "work")
         await mail.engine?.shutdown()
+    }
+
+    func testAListRefreshCannotConsumeTheChangeForAnOpenConversation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let key = try XCTUnwrap(mail.selection)
+        try await mail.applyChanges()
+        try await ready { !mail.fetching }
+        mail.readSelection()
+        let expected = !mail.messages.contains(where: \.starred)
+        let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: [key], action: .star(expected)), lane: .write)
+        mail.reload()
+        try await ready { !mail.fetching && mail.selectedRow?.starred == expected }
+        try await mail.applyChanges()
+        try await ready { !mail.fetching && !mail.messages.isEmpty && mail.messages.contains(where: \.starred) == expected }
+        XCTAssertTrue(mail.readerPresented)
+        XCTAssertEqual(mail.selection, key)
+        XCTAssertTrue(mail.messages.allSatisfy { $0.accountId == key.accountId && $0.threadId == key.threadId })
+        try await mail.applyChanges()
+        XCTAssertFalse(mail.fetching, "A second poll should not reload the same change")
+        await engine.shutdown()
     }
 
     func testForegroundSearchSurvivesAConcurrentChangeAndAccountSwitch() async throws {

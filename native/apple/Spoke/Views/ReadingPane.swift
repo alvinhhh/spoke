@@ -66,7 +66,7 @@ struct ReadingPane: View {
                     let visible = delivered.isEmpty ? model.messages : delivered
                     Text(verbatim: row.subject.isEmpty ? "(No subject)" : row.subject)
                         #if os(macOS)
-                        .font(.system(size: 19, weight: .semibold))
+                        .font(.system(size: 22, weight: .semibold))
                         #else
                         .font(.title2.weight(.semibold))
                         #endif

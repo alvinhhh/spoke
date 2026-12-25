@@ -45,6 +45,7 @@ struct ConversationLine: NSViewRepresentable {
         static let inset: CGFloat = 12
         let format: Date.FormatStyle
         let width: CGFloat
+        let textInset: CGFloat
         var checkbox: CGFloat { Self.inset + width }
         var sender: CGFloat { checkbox + 26 }
 
@@ -56,7 +57,9 @@ struct ConversationLine: NSViewRepresentable {
                 guard let sample = calendar.date(bySettingHour: hour, minute: 59, second: 0, of: Date()) else { return nil }
                 return (sample.formatted(style) as NSString).size(withAttributes: [.font: Line.timeFont]).width
             }
-            width = max(40, ceil(widths.max() ?? 54) + 2)
+            let textWidth = ceil(widths.max() ?? 54)
+            width = max(40, textWidth + 2)
+            textInset = width - textWidth
         }
     }
 
@@ -174,7 +177,7 @@ struct ConversationLine: NSViewRepresentable {
             if row.hasDraft == true {
                 let label = "Draft"
                 let width = ceil((label as NSString).size(withAttributes: [.font: Self.metadataFont]).width)
-                text(label, start, min(width, right - start), Self.metadataFont, Self.focus)
+                text(label, start, min(width, right - start), Self.metadataFont, Self.read)
                 start += width + 7
             }
             let available = right - start

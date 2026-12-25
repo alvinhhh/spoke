@@ -29,8 +29,10 @@ struct SettingsPane: View {
         SheetFrame("Settings", done: { model.sheet = nil }) {
             Form {
                 Section("Inbox") {
+                    #if os(macOS)
                     Toggle("Compact rows", isOn: $compact)
-                    #if os(iOS)
+                    #else
+                    PreviewLengthPicker()
                     Picker("Swipe right", selection: $leading) { ForEach(SwipeCommand.allCases) { Text($0.title).tag($0) } }
                     Picker("Swipe left", selection: $trailing) { ForEach(SwipeCommand.allCases) { Text($0.title).tag($0) } }
                     #endif

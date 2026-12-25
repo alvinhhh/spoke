@@ -14,7 +14,9 @@ struct SheetFrame<Content: View>: View {
             HStack {
                 Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button("Done", action: done).buttonStyle(.borderless).keyboardShortcut(.cancelAction)
+                Button("Done", action: done)
+                    .buttonStyle(.borderless).foregroundStyle(MailColor.ink)
+                    .keyboardShortcut(.cancelAction).touchTarget()
             }.padding(17)
             Divider()
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -30,12 +32,6 @@ struct MailSheet: View {
     let screen: Workspace.Screen
     @State private var date = Date(timeIntervalSinceNow: 3600)
     @State private var label = ""
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var deletion: (MailDraftRow.Key, Int64)?
-    private var confirmDelete: MailDraftRow? {
-        guard let (key, revision) = deletion, scenePhase != .background else { return nil }
-        return model.drafts.first { $0.key == key && $0.revision == revision }
-    }
     @State private var uncertain: DeliveryIssues.Unconfirmed?
     private func close() { model.sheet = nil }
 
@@ -46,7 +42,7 @@ struct MailSheet: View {
         case .options: SettingsPane()
         case .servers: ServerSetup(existing: model.serverAccount)
         case .connect: SheetFrame("Add account", done: close) { ConnectionPane() }
-        case .drafts: drafts
+        case .drafts: SheetFrame("Drafts", done: close) { DraftList() }
         case .outbox: queue
         case .snooze: snooze
         case .chooseFrom: chooseFrom
@@ -80,98 +76,6 @@ struct MailSheet: View {
                     }
                 }
             }
-        }
-    }
-    private var drafts: some View {
-        SheetFrame("Drafts", done: close) {
-            if model.drafts.isEmpty {
-                ContentUnavailableView("No drafts", systemImage: "doc")
-            } else {
-                List {
-                    ForEach(model.drafts, id: \.key) { draft in
-                        VStack(alignment: .leading, spacing: 4) {
-                            draftRow(draft)
-                            if let issues = model.delivery[draft.accountId] {
-                                if issues.earlier.contains(where: { $0.draftId == draft.id }) {
-                                    Label("An earlier version was sent. Check Sent before sending again.", systemImage: "exclamationmark.triangle")
-                                        .font(.callout)
-                                }
-                                if let issue = issues.drafts.first(where: { $0.draftId == draft.id }) {
-                                    DraftProblem(draft: draft, issue: issue)
-                                }
-                            }
-                        }
-                    }
-                    if model.moreDrafts {
-                        Button("More drafts") { Task {
-                            do { try await model.nextDrafts() } catch { model.show(error) }
-                        } }
-                    }
-                }
-                .confirmationDialog("Discard draft?", isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { deletion = nil } }),
-                                    titleVisibility: .visible, presenting: confirmDelete) { d in
-                    Button("Discard", role: .destructive) {
-                        Task {
-                            do {
-                                try await model.engine?.perform(.init(op: "discard", accountId: d.accountId, draftId: d.id, expectedRevision: d.revision))
-                                try await model.loadSideLists()
-                            } catch { model.show(error) }
-                        }
-                    }
-                } message: { d in
-                    Text(verbatim: [d.subject, d.preview].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"))
-                }
-                .onChange(of: scenePhase) { if scenePhase == .background { deletion = nil } }
-            }
-        }.task { try? await model.loadSideLists() }
-    }
-    private func draftRow(_ draft: MailDraftRow) -> some View {
-        let account = model.accounts.first { $0.id == draft.accountId }
-        let title = draft.subject.isEmpty ? "No subject" : draft.subject
-        let date = draft.editDate
-        let time = date?.formatted(date: .abbreviated, time: .shortened)
-        let description = [title, account?.email, draft.to.isEmpty ? nil : "To \(draft.to)", draft.copies,
-                           draft.hasAttachments ? "Has attachments" : nil, draft.preview, time.map { "Edited \($0)" }]
-            .compactMap { $0 }.joined(separator: ", ")
-        return HStack(spacing: 10) {
-            Button {
-                Task {
-                    do { try await model.present(draft) }
-                    catch { model.show(error) }
-                }
-            } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text(verbatim: title).font(.body.weight(.semibold)).lineLimit(1)
-                        Spacer(minLength: 0)
-                        if draft.hasAttachments { Image(systemName: "paperclip").font(.caption).foregroundStyle(MailColor.secondary) }
-                        if let date {
-                            Text(date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .shortened))
-                                .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary).lineLimit(1)
-                        }
-                    }
-                    if let preview = draft.preview, !preview.isEmpty {
-                        Text(verbatim: preview).font(.callout).lineLimit(2).multilineTextAlignment(.leading)
-                    }
-                    HStack(spacing: 7) {
-                        if let account { AccountMark(account: account).layoutPriority(1) }
-                        if !draft.to.isEmpty {
-                            Text(verbatim: "To \(draft.to)").lineLimit(1).truncationMode(.tail)
-                        } else if draft.copies == nil {
-                            Text("No recipients")
-                        }
-                        if let copies = draft.copies { Text(copies).layoutPriority(1) }
-                    }.font(.caption).foregroundStyle(MailColor.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 7).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text(verbatim: description))
-            Button { deletion = (draft.key, draft.revision) } label: {
-                Image(systemName: "trash").foregroundStyle(MailColor.secondary).frame(width: 28, height: 28).touchTarget()
-            }
-            .buttonStyle(.plain).help("Discard draft").accessibilityLabel("Discard draft").accessibilityValue(Text(verbatim: description))
         }
     }
     private var queue: some View {
@@ -297,52 +201,6 @@ struct SavedSearches: View {
         Task {
             do { try await model.saveSearch(name: name, filter: query); self.name = "" }
             catch { model.show(error) }
-        }
-    }
-}
-
-private struct DraftProblem: View {
-    @Environment(Workspace.self) private var model
-    let draft: MailDraftRow
-    let issue: DeliveryIssues.Problem
-    @State private var confirming = false
-    @State private var busy = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if issue.state == "conflict" {
-                Text("The provider’s copy may have changed. Keep both copies or discard this one.")
-                HStack {
-                    Button("Keep both") { update("keepLocal") }
-                    Button("Discard local copy…", role: .destructive) { confirming = true }
-                }
-                .confirmationDialog("Discard local changes?", isPresented: $confirming, titleVisibility: .visible) {
-                    Button("Discard local copy", role: .destructive) { update("discard") }
-                } message: { Text("The provider’s copy will remain unchanged.") }
-            } else {
-                Text(issue.state == "missing" ? "Saved on this device. The draft may have been sent or deleted elsewhere. Check Sent before sending." :
-                     issue.state == "rejected" ? "Saved on this device. The provider couldn’t update this draft." :
-                     issue.state == "unconfirmed" ? "Saved on this device. Upload unconfirmed." :
-                     "Saved on this device. Waiting to retry.")
-                Button(issue.state == "missing" ? "Upload again" : "Retry sync") { update("retryDraft") }
-            }
-        }.font(.callout).buttonStyle(.borderless).disabled(busy).padding(.bottom, 6)
-    }
-
-    private func update(_ op: String) {
-        guard let engine = model.engine else { return }
-        busy = true
-        Task {
-            defer { busy = false }
-            do {
-                let request = MailRequest(op: op, accountId: draft.accountId, draftId: draft.id,
-                                          expectedRevision: op == "discard" ? draft.revision : nil)
-                if op == "keepLocal" {
-                    let _: ComposeDraft = try await engine.call(request, lane: .write)
-                } else { try await engine.perform(request) }
-                try await model.loadSideLists()
-                model.refresh()
-            } catch { model.show(error) }
         }
     }
 }

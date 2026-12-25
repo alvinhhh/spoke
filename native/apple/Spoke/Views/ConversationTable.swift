@@ -21,7 +21,7 @@ struct InboxDay: View {
             #if os(macOS)
             .font(.system(size: 12, weight: .medium)).padding(.top, first ? 18 : 26).padding(.bottom, 9)
             #else
-            .font(.footnote.weight(.medium)).padding(.top, first ? 10 : 19).padding(.bottom, 7)
+            .font(.footnote.weight(.semibold)).padding(.top, first ? 5 : 15).padding(.bottom, 4)
             #endif
             .foregroundStyle(MailColor.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -159,7 +159,7 @@ struct ConversationTable: View {
                                                 .font(.system(size: 11.5, weight: .medium))
                                                 .foregroundStyle(MailColor.secondary)
                                                 .accessibilityAddTraits(.isHeader)
-                                                .padding(.leading, columns.time)
+                                                .padding(.leading, columns.time + columns.clock.textInset)
                                                 .frame(maxWidth: .infinity, alignment: .leading)
                                                 .frame(height: Self.headingHeight)
                                                 .background(MailColor.paper)
@@ -292,8 +292,7 @@ private struct TableEntry: View, Equatable {
         .background(selected || marked ? MailColor.inboxSelection : hover ? MailColor.field.opacity(0.52) : .clear)
         .overlay(alignment: .leading) {
             if selected {
-                Rectangle().fill(MailColor.focus).frame(width: 2, height: height - 9)
-                    .padding(.leading, columns.leading + 1)
+                Rectangle().fill(MailColor.ink).frame(width: 3, height: height)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }

@@ -39,14 +39,35 @@ enum SwipeCommand: String, CaseIterable, Identifiable {
     }
 }
 
+#if os(iOS)
+struct PreviewLengthPicker: View {
+    @AppStorage("compactList") private var compact = false
+    @AppStorage("previewLines") private var lines = 1
+
+    var body: some View {
+        Picker("Message preview", selection: Binding(
+            get: { compact ? 0 : lines },
+            set: { count in
+                compact = count == 0
+                if count > 0 { lines = count }
+            }
+        )) {
+            Text("None").tag(0)
+            Text("1 line").tag(1)
+            Text("2 lines").tag(2)
+        }
+    }
+}
+#endif
+
 struct MailList: View {
     @Environment(Workspace.self) private var model
+    @AppStorage("previewLines") private var previewLines = 1
     @AppStorage("compactList") private var compact = false
     @AppStorage("leadingAction") var leadingAction = SwipeCommand.read
     @AppStorage("trailingAction") var trailingAction = SwipeCommand.archive
     @FocusState private var search: Bool
     @State private var searchOpen = false
-    @Environment(\.dynamicTypeSize) var typeSize
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var size
     #endif
@@ -132,7 +153,7 @@ struct MailList: View {
                         model.selecting.toggle()
                     }
                     Button("Refresh") { model.reload(); model.refresh() }
-                    Button(compact ? "Comfortable rows" : "Compact rows") { compact.toggle() }
+                    Menu("Message preview") { PreviewLengthPicker().pickerStyle(.inline) }
                     Button("Commands") { model.sheet = .commands }
                     if model.accountId != nil { Button("Saved searches") { model.sheet = .saved } }
                     Button("Settings") { model.sheet = .options }
@@ -167,9 +188,11 @@ struct MailList: View {
                 }
                 if model.more {
                     Button("Load more") { model.reload(nextPage: true) }.disabled(model.fetching)
+                        .frame(minHeight: 44)
                 }
             }
             .listStyle(.plain).scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 0)
             .onChange(of: model.selection) {
                 #if os(macOS)
                 if let key = model.selection { scroll.scrollTo(key) }
@@ -212,13 +235,13 @@ struct MailList: View {
                 model.open(row.id, showMobile: size != .regular || (UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.bounds.width ?? 0) < 780)
                 #endif
             } label: {
-                ConversationLabel(row: row, account: account, compact: compact && !typeSize.isAccessibilitySize)
+                ConversationLabel(row: row, account: account, previewLines: compact ? 0 : previewLines)
                     .contentShape(Rectangle())
             }.buttonStyle(RowPress())
             .accessibilityIdentifier("thread." + row.accountId + "." + row.threadId)
             .accessibilityAddTraits(checked || selected ? .isSelected : [])
         }
-        .padding(.leading, 8).padding(.trailing, 22).padding(.vertical, compact ? 9 : 12)
+        .padding(.leading, 8).padding(.trailing, 22).padding(.vertical, compact ? 9 : 10)
         .background((selected || checked) ? MailColor.selected : Color.clear)
         .overlay(alignment: .bottom) { if !selected && !checked { Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.horizontal, 22) } }
         .contextMenu {
@@ -267,7 +290,7 @@ struct MailList: View {
 struct ConversationLabel: View {
     let row: MailRow
     let account: MailAccount?
-    let compact: Bool
+    let previewLines: Int
     @Environment(\.dynamicTypeSize) private var textSize
     private var large: Bool { textSize.isAccessibilitySize }
     var body: some View {
@@ -286,18 +309,17 @@ struct ConversationLabel: View {
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     if row.hasDraft == true {
-                        Text("Draft").font(.caption.weight(.medium)).foregroundStyle(MailColor.focus)
+                        Text("Draft").font(.caption.weight(.semibold)).foregroundStyle(MailColor.read)
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     Text(row.subject.isEmpty ? "(No subject)" : row.subject)
                         .font(.subheadline.weight(row.unread ? .medium : .regular))
                         .lineLimit(large ? nil : 1)
                 }
-                if !compact {
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text(verbatim: row.preview).lineLimit(large ? 3 : row.unread ? 2 : 1).font(.subheadline).foregroundStyle(MailColor.secondary)
-                            .layoutPriority(-1)
-                    }
+                if previewLines > 0, !row.preview.isEmpty {
+                    Text(verbatim: row.preview)
+                        .lineLimit(min(2, previewLines))
+                        .font(.subheadline).foregroundStyle(MailColor.secondary)
                 }
                 if large { HStack { identity; indicators } }
             }

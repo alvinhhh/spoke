@@ -27,6 +27,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -99,55 +100,53 @@ internal fun Mailbox.listAccountName(id: String): String {
 @Composable internal fun RowScope.Rest(text: String, style: TextStyle, modifier: Modifier = Modifier, color: Color = Color.Unspecified, lines: Int = Int.MAX_VALUE) =
     Box(modifier.weight(1f)) { Text(text, color = color, style = style, maxLines = lines, overflow = TextOverflow.Ellipsis) }
 
-/**
- * The shape every list shares: a person, then the subject, then a line of the message, with details at the right edge.
- * Large text gives the details a line of their own.
- */
+/** A short label takes only the space it needs. A long one leaves room for the message in this pane. */
+private fun Modifier.maxShare(share: Float) = layout { measurable, constraints ->
+    val width = (constraints.maxWidth * share).toInt().coerceAtLeast(constraints.minWidth)
+    val child = measurable.measure(constraints.copy(maxWidth = width))
+    layout(child.width, child.height) { child.placeRelative(0, 0) }
+}
+
 @Composable internal fun Entry(vm: Mailbox, accountId: String, title: String, detail: String, modifier: Modifier = Modifier,
                                preview: String? = null, time: String = "", fullTime: String = time, unread: Boolean = false,
                                count: Int = 1, files: Boolean = false, starred: Boolean = false, dot: Boolean = true,
                                hasDraft: Boolean = false, copies: String? = null) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    val scale = LocalDensity.current.fontScale
-    val large = scale >= 1.5f
-    val lines = if (large) 2 else 1
-    val name = if (vm.filter == null && vm.accounts.size > 1) vm.listAccountName(accountId) else ""
-    // Split panes are at least 360dp wide. Keep the sender readable when the metadata would crowd it.
-    val separate = large || name.length > 12 || '@' in name ||
-        minOf(LocalConfiguration.current.screenWidthDp, 360) < (if (hasDraft || copies != null) 340 else 320) * scale
-    @Composable fun Time() { if (time.isNotEmpty()) Text(time, Modifier.semantics { contentDescription = fullTime }, quiet,
-        style = type.bodySmall.copy(fontFeatureSettings = "tnum"), maxLines = 1) }
-    @Composable fun Marks() {
-        if (files) Icon(Symbols.Attach, "Has files", Modifier.size(15.dp), tint = quiet)
-        if (starred) Icon(Icons.Default.Star, "Starred", Modifier.size(16.dp), tint = LocalPalette.current.star)
+    val lines = if (LocalDensity.current.fontScale >= 1.5f) 2 else 1
+    val account = if (vm.filter == null && vm.accounts.size > 1) vm.listAccountName(accountId) else ""
+    // TalkBack can prefer a single icon description over all the text in a merged row.
+    // Supply one description while keeping the original text available to accessibility services.
+    val entry = if (vm.place != Place.Mail) modifier else modifier.semantics {
+        contentDescription = listOfNotNull(
+            title, if (count > 1) "$count messages" else null, if (hasDraft) "Draft" else null,
+            detail, if (files) "Has files" else null, if (starred) "Starred" else null,
+            account.takeIf { it.isNotBlank() }, fullTime, preview?.takeIf { it.isNotBlank() },
+        ).joinToString(", ")
     }
-    val end = Arrangement.spacedBy(6.dp)
-    Column(modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 6.dp)) {
-        HStack(if (unread && dot) Modifier.unreadDot(LocalPalette.current.unread) else Modifier, end,
-            verticalAlignment = Alignment.CenterVertically) {
-            HStack(Modifier.weight(1f).alignByBaseline()) {
+    val gap = Arrangement.spacedBy(6.dp)
+    Column(entry.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 6.dp)) {
+        HStack(if (unread && dot) Modifier.unreadDot(LocalPalette.current.unread) else Modifier, gap) {
+            HStack(Modifier.weight(1f).alignByBaseline(), gap) {
                 Text(title, Modifier.weight(1f, fill = false).alignByBaseline(), maxLines = lines, overflow = TextOverflow.Ellipsis,
                     style = type.titleMedium.copy(fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal))
-                if (copies != null) Text(copies, Modifier.padding(start = 6.dp).alignByBaseline(), quiet, style = type.labelMedium)
-                if (count > 1) Text("$count", Modifier.padding(start = 6.dp).alignByBaseline().semantics { contentDescription = "$count messages" },
-                    quiet, style = type.bodySmall)
-                if (hasDraft && !separate) Text("Draft", Modifier.padding(start = 6.dp).alignByBaseline(),
-                    LocalPalette.current.unread, style = type.labelMedium)
+                if (copies != null) Text(copies, Modifier.maxShare(0.5f).alignByBaseline(), quiet,
+                    style = type.labelMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
+                if (count > 1) Text("$count", Modifier.maxShare(0.3f).alignByBaseline(), quiet,
+                    style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (hasDraft) Text("Draft", Modifier.maxShare(0.5f).alignByBaseline(), quiet,
+                    style = type.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (!separate) {
-                if (name.isNotEmpty()) Text(name, Modifier.alignByBaseline(), quiet, style = type.bodySmall)
-                Marks()
-                if (time.isNotEmpty()) Box(Modifier.alignByBaseline()) { Time() }
-            }
+            if (time.isNotEmpty()) Text(time, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
+                style = type.bodySmall.copy(fontFeatureSettings = "tnum"), maxLines = lines, overflow = TextOverflow.Ellipsis)
         }
-        if (separate) FlowRow(Modifier.fillMaxWidth(), end, itemVerticalAlignment = Alignment.CenterVertically) {
-            if (name.isNotEmpty()) Text(name, color = quiet, style = type.bodySmall)
-            if (hasDraft) Text("Draft", color = LocalPalette.current.unread, style = type.labelMedium)
-            Marks()
-            Time()
+        HStack(Modifier.fillMaxWidth(), gap, Alignment.CenterVertically) {
+            Rest(detail, if (unread) type.titleSmall else type.bodyMedium, lines = lines)
+            if (files) Icon(Symbols.Attach, null, Modifier.size(15.dp), tint = quiet)
+            if (starred) Icon(Icons.Default.Star, null, Modifier.size(16.dp), tint = LocalPalette.current.star)
+            if (account.isNotBlank()) Text(account, Modifier.maxShare(0.28f), quiet,
+                style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Text(detail, style = if (unread) type.titleSmall else type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
         if (!preview.isNullOrBlank()) Text(preview, color = quiet, style = type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
     }
 }

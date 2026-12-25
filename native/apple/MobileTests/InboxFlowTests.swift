@@ -1,4 +1,5 @@
 #if os(iOS)
+import SwiftUI
 import XCTest
 @testable import Spoke
 
@@ -62,6 +63,29 @@ final class InboxFlowTests: XCTestCase {
         session.draft.revision += 1
     }
 
+    func testConversationRowFitsACompactSelectionAndGrowsWithTextSize() {
+        let account = MailAccount(id: "work", provider: .graph, email: "personal-mailbox@research.example",
+                                  name: "Alex", aliases: [], signature: "", sample: false)
+        let row = MailRow(accountId: account.id, threadId: "quote", sender: "Maya Patel and print team",
+                          subject: "Revised quote for the print run", preview: "The new total is USD 650.",
+                          at: 1_790_000_000, unread: true, starred: true, count: 120,
+                          hasAttachments: true, category: "", reason: "", folder: "inbox", hasDraft: true)
+        for width in [CGFloat(228), 360] {
+            var sizes: [CGSize] = []
+            for size in [DynamicTypeSize.large, .xxLarge, .accessibility3] {
+                let label = ConversationLabel(row: row, account: account, previewLines: 1)
+                    .environment(\.dynamicTypeSize, size)
+                let host = UIHostingController(rootView: label)
+                let fit = host.sizeThatFits(in: CGSize(width: width, height: 2400))
+                XCTAssertLessThanOrEqual(fit.width, width + 1)
+                XCTAssertGreaterThan(fit.height, 40)
+                sizes.append(fit)
+            }
+            XCTAssertGreaterThan(sizes[1].height, sizes[0].height)
+            XCTAssertGreaterThan(sizes[2].height, sizes[1].height)
+        }
+    }
+
     func testReplyUsesTheReceivingMailboxInAllAccounts() async throws {
         try await withInbox { mail, _ in
             XCTAssertNil(mail.accountId)
@@ -81,6 +105,29 @@ final class InboxFlowTests: XCTestCase {
                 try await until { mail.editor == nil }
             }
             XCTAssertNil(mail.failure)
+        }
+    }
+
+    func testOriginalFileLoadsOnlyWhenSelectedAndStaysOutOfTheReply() async throws {
+        try await withInbox { mail, _ in
+            let engine = try XCTUnwrap(mail.engine)
+            let session = try await reply(to: quote, in: mail)
+            let original = try await session.original().message
+            let info = try XCTUnwrap(original.file(at: 0))
+            XCTAssertEqual(info, mail.messages.last?.file(at: 0))
+            XCTAssertTrue(original.attachments.allSatisfy { $0.data.isEmpty })
+            var request = try original.attachmentRequest(at: 0)
+            let file: ComposeAttachment = try await engine.call(request)
+            let bytes = try XCTUnwrap(Data(base64Encoded: file.data))
+            XCTAssertEqual(Int64(bytes.count), info.bytes)
+            request.fileVersion = "replaced"
+            do {
+                let _: ComposeAttachment = try await engine.call(request)
+                XCTFail("Saved a different file")
+            } catch let error as MailFailure {
+                XCTAssertEqual(error.code, "conflict")
+            }
+            XCTAssertTrue(session.draft.attachments.isEmpty)
         }
     }
 

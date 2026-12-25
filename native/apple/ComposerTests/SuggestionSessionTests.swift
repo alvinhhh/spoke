@@ -217,12 +217,20 @@ final class SuggestionSessionTests: XCTestCase {
         XCTAssertNil(session.undoAcceptance(in: draft))
     }
 
-    func testRequestLeavesOutSignatureQuoteAndRecipients() {
-        let draft = reply("Can do.\n\n-- \nSam\n+1 555 0100\n\nOn 3 June, dana@example.com wrote:\n> private")
-        let request = SuggestionRequest(draft: draft, threadVersion: nil, action: .shorten, instruction: " ")
+    func testRequestLeavesOutSignatureQuoteAndRecipients() throws {
+        var draft = reply("Can do.\n\n-- \nSam\n+1 555 0100\n\nOn 3 June, robin@example.com wrote:\n> private quote")
+        draft.cc = "alex@example.com"
+        draft.bcc = "lee@example.com"
+        // A random request ID can contain a short sequence of phone digits.
+        let id = try XCTUnwrap(UUID(uuidString: "F6FB48A0-6BFD-4555-AEA0-819F37459328"))
+        let request = SuggestionRequest(
+            id: id, draft: draft, threadVersion: nil, action: .shorten, instruction: " "
+        )
         XCTAssertEqual(request.text, "Can do.")
         let everything = String(describing: request)
-        for secret in ["555", "private", "dana@example.com"] { XCTAssertFalse(everything.contains(secret)) }
+        for omitted in ["+1 555 0100", "private quote", "robin@example.com", draft.to, draft.cc, draft.bcc] {
+            XCTAssertFalse(everything.contains(omitted), "Unexpected field in request: \(omitted)")
+        }
     }
 
     func testRequestLeavesOutASignatureWithoutTheTrailingSpace() {

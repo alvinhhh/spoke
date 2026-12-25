@@ -9,7 +9,9 @@ struct InboxColumns: Equatable {
     let leading, trailing, senderWidth, accountWidth: CGFloat
     var time: CGFloat { leading + ConversationLine.ClockColumn.inset }
     var sender: CGFloat { leading + clock.sender }
-    var afterSender: CGFloat { Self.gap + accountWidth }
+    var afterSender: CGFloat { Self.gap }
+    var marginDates: Bool { leading >= 66 }
+    var dateInset: CGFloat { max(12, leading - 55) }
     var subject: CGFloat { sender + senderWidth + afterSender }
     static let gap: CGFloat = 16
 
@@ -20,9 +22,9 @@ struct InboxColumns: Equatable {
         trailing = max(extra, 10) + 14
         // Use one mailbox column for the page. Changing account on adjacent rows
         // should never move the subject or displace a keyboard action.
-        if unified.isEmpty { accountWidth = 0 }
+        if unified.count < 2 { accountWidth = 0 }
         else if unified.allSatisfy({ $0.sample }) { accountWidth = 65 }
-        else { accountWidth = max(85, min(120, floor(width * 0.12))) }
+        else { accountWidth = max(85, min(120, floor(width * 0.11))) }
         senderWidth = min(134, max(112, floor(width * 0.15)))
     }
 }
@@ -115,7 +117,8 @@ struct ConversationLine: NSViewRepresentable {
         private static let star = symbol("star.fill", NSColor(MailColor.flag))
         private static let left = paragraph(.left)
         private static let right = paragraph(.right)
-        private static let address = paragraph(.left, .byTruncatingMiddle)
+        private static let address = paragraph(.right, .byTruncatingMiddle)
+        private static let draft = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
 
         private static func paragraph(_ alignment: NSTextAlignment, _ mode: NSLineBreakMode = .byTruncatingTail) -> NSParagraphStyle {
             let style = NSMutableParagraphStyle()
@@ -183,7 +186,7 @@ struct ConversationLine: NSViewRepresentable {
                 Self.focus.setFill()
                 NSBezierPath(ovalIn: NSRect(x: content.clock.checkbox + 10, y: bounds.midY - 3, width: 6, height: 6)).fill()
             }
-            let senderFont = row.unread ? Self.strong : Self.medium
+            let senderFont = row.unread ? Self.strong : Self.subject
             let senderX = content.clock.sender
             var senderWidth = content.senderWidth
             if row.count > 1 {
@@ -195,17 +198,18 @@ struct ConversationLine: NSViewRepresentable {
             }
             text(row.sender, senderX, senderWidth, senderFont, color)
 
-            let mailboxX = senderX + content.senderWidth + InboxColumns.gap
-            if let account = content.account {
-                text(account, mailboxX, content.accountWidth - 12, Self.metadataFont, Self.secondary, Self.address)
-            }
-            // Keep a paperclip and a star in the same columns even when only
-            // one is present. Hover actions replace both.
+            // The subject stays put across mailboxes, with one right-aligned
+            // account column after the clip and star. Hover actions use its space.
+            var start = senderX + content.senderWidth + InboxColumns.gap
             let slot: CGFloat = 21
+            let marksEnd = bounds.maxX - content.accountWidth
             if !content.showTools {
+                if let account = content.account, content.accountWidth > 0 {
+                    text(account, marksEnd + 8, content.accountWidth - 8, Self.metadataFont, Self.secondary, Self.address)
+                }
                 func accessory(_ image: NSImage?, offset: CGFloat) {
                     guard let image else { return }
-                    let rect = NSRect(x: (bounds.maxX - offset - image.size.width * 0.5).rounded(),
+                    let rect = NSRect(x: (marksEnd - offset - image.size.width * 0.5).rounded(),
                                       y: bounds.midY - image.size.height * 0.5,
                                       width: image.size.width, height: image.size.height)
                     image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
@@ -214,12 +218,11 @@ struct ConversationLine: NSViewRepresentable {
                 if row.hasAttachments { accessory(Self.attachment, offset: slot * 1.5) }
             }
 
-            var start = mailboxX + content.accountWidth
-            let right = bounds.maxX - (content.showTools ? 122 : slot * 2 + 6)
+            let right = content.showTools ? bounds.maxX - 122 : marksEnd - slot * 2 - 6
             if row.hasDraft == true {
                 let label = "Draft"
-                let width = ceil((label as NSString).size(withAttributes: [.font: Self.metadataFont]).width)
-                text(label, start, min(width, right - start), Self.metadataFont, Self.read)
+                let width = ceil((label as NSString).size(withAttributes: [.font: Self.draft]).width)
+                text(label, start, min(width, right - start), Self.draft, Self.read)
                 start += width + 7
             }
             let available = right - start

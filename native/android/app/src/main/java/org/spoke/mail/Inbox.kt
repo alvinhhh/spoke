@@ -12,7 +12,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
@@ -34,6 +33,7 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -148,11 +148,9 @@ private fun LazyListScope.end(vm: Mailbox) {
     TopAppBar(expandedHeight = 56.dp, title = {
         HStack(Modifier.clip(MaterialTheme.shapes.small).clickable(onClickLabel = "Choose an account or mailbox", role = Role.Button, onClick = choose)
             .semantics { heading() }.heightIn(min = 48.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            HStack(Modifier.weight(1f, fill = false).heightIn(max = 64.dp)) {
-                // Long names shrink to one line, because the bar cannot grow with the text.
-                Text(if (mail) vm.folder.title else vm.place.name, Modifier.weight(1f, fill = false).alignByBaseline(),
-                    autoSize = TextAutoSize.StepBased(14.sp, 20.sp), style = MaterialTheme.typography.titleLarge.copy(lineHeight = 1.25.em), maxLines = 1)
-            }
+            Text(if (mail) vm.folder.title else vm.place.name, Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleLarge.copy(fontSize = 20.sp, lineHeight = 1.25.em),
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
             Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.padding(start = 4.dp).size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }, actions = {
@@ -162,13 +160,20 @@ private fun LazyListScope.end(vm: Mailbox) {
     })
 }
 
+@Composable private fun AccountChoices(vm: Mailbox, leave: (() -> Unit) -> Unit) {
+    Column(CellInset) {
+        Cell("All accounts", vm.filter == null) { leave { vm.narrow(null) } }
+        vm.accounts.forEach { account ->
+            val name = vm.listAccountName(account.id)
+            Cell(name, vm.filter == account.id, detail = account.email.takeUnless { it == name }) { leave { vm.narrow(account.id) } }
+        }
+    }
+}
+
 /** Accounts with their full addresses, then every place mail can be, then every way to look at it. */
 @Composable private fun Mailboxes(vm: Mailbox, dismiss: () -> Unit) = Sheet(dismiss) { leave ->
     if (vm.accounts.size > 1) {
-        Column(CellInset) {
-            Cell("All accounts", vm.filter == null) { leave { vm.narrow(null) } }
-            vm.accounts.forEach { Cell(vm.listAccountName(it.id), vm.filter == it.id, detail = it.email) { leave { vm.narrow(it.id) } } }
-        }
+        AccountChoices(vm, leave)
         HorizontalDivider(Modifier.padding(horizontal = Edge, vertical = 8.dp))
     }
     @Composable fun Folders(vararg folders: Folder) = folders.forEach { folder ->
@@ -191,13 +196,28 @@ private fun LazyListScope.end(vm: Mailbox) {
             verticalAlignment = Alignment.CenterVertically) {
             Action(Icons.Outlined.Menu, "Mailboxes", onClick = choose)
             Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-                val account = vm.filter ?: vm.accounts.singleOrNull()?.id
-                if (account != null) AccountName(vm, account, style = MaterialTheme.typography.bodyMedium)
-                else Text("All accounts", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                AccountSwitch(vm)
             }
             ComposeButton(vm)
         }
     }
+}
+
+@Composable private fun AccountSwitch(vm: Mailbox) {
+    if (vm.accounts.size <= 1) {
+        vm.accounts.singleOrNull()?.let { AccountName(vm, it.id, style = MaterialTheme.typography.bodyMedium) }
+        return
+    }
+    var choosing by rememberSaveable { mutableStateOf(false) }
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    HStack(Modifier.clip(MaterialTheme.shapes.small).clickable(onClickLabel = "Switch account", role = Role.Button) { choosing = true }
+        .sizeIn(minWidth = 48.dp, minHeight = 48.dp).padding(horizontal = 8.dp),
+        Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally), Alignment.CenterVertically) {
+        Text(vm.filter?.let(vm::listAccountName) ?: "All accounts", Modifier.weight(1f, fill = false),
+            color = quiet, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(18.dp), tint = quiet)
+    }
+    if (choosing) Sheet({ choosing = false }) { leave -> AccountChoices(vm, leave) }
 }
 
 @Composable private fun ComposeButton(vm: Mailbox) {

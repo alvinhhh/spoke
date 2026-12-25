@@ -12,8 +12,21 @@ struct RootView: View {
             model.sheet = value
         })
     }
+    private var editorSheet: Binding<EditorSession?> {
+        Binding(get: {
+            #if os(macOS)
+            if model.editor?.replyThread != nil { return nil }
+            #endif
+            return model.editor
+        }, set: { value in
+            #if os(macOS)
+            if model.editor?.replyThread != nil { return }
+            #endif
+            model.editor = value
+        })
+    }
+
     var body: some View {
-        @Bindable var model = model
         Group {
             if model.loading {
                 ProgressView("Opening mail…").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -66,7 +79,7 @@ struct RootView: View {
                 .tint(ComposerStyle.accent)
                 .modifier(MailAlert(inSheet: true))
         }
-        .sheet(item: $model.editor) { session in
+        .sheet(item: editorSheet) { session in
             ComposeHost(session: session).environment(model)
                 #if os(macOS)
                 .background { ComposerQuitPolicy().allowsHitTesting(false) }
@@ -216,7 +229,17 @@ struct MailColumns: View {
     var body: some View {
         @Bindable var model = model
         #if os(macOS)
+        let replying = model.editor?.replyThread != nil
         DesktopMail()
+            .disabled(replying)
+            .allowsHitTesting(!replying)
+            .accessibilityHidden(replying)
+            .overlay {
+                if let session = model.editor, let thread = session.replyThread {
+                    ConversationReply(session: session, thread: thread)
+                        .id(session.id)
+                }
+            }
         #else
         NavigationStack {
             GeometryReader { g in

@@ -7,6 +7,11 @@ final class EditorSession: Identifiable {
     let engine: MailEngine
     let account: MailAccount
     let sender: String
+    // The surface stays fixed for the editor's lifetime, including recovery.
+    let replyThread: String?
+    #if os(macOS)
+    var expandedReply = false
+    #endif
     let deviceWriter: DeviceWriting
     /// Only for sample accounts.
     private(set) var endpointWriter: EndpointWriter?
@@ -60,6 +65,7 @@ final class EditorSession: Identifiable {
         self.account = account
         self.sender = sender
         self.draft = draft
+        replyThread = draft.threadId
         if existing { lastSaved = draft.revision; status.save = .saved }
         if account.sample, let endpointKeys {
             let client = EndpointClient(account: account, engine: engine, keys: endpointKeys)
@@ -363,6 +369,7 @@ struct ComposeHost: View {
     @Bindable var session: EditorSession
     @State private var setup = false
     #if os(macOS)
+    @Environment(\.inlineReply) private var inlineReply
     @State private var handoff = false
     #endif
     private var offerHandoff: (() -> Void)? {
@@ -458,7 +465,8 @@ struct ComposeHost: View {
         }
         .interactiveDismissDisabled()
         #if os(macOS)
-        .frame(minWidth: 650, idealWidth: 860, minHeight: 540, idealHeight: 640)
+        .frame(minWidth: 650, idealWidth: 860, minHeight: inlineReply == nil ? 540 : 0,
+               idealHeight: inlineReply == nil ? 640 : nil)
         #endif
         .task(id: session.id) {
             snippets = []
@@ -538,17 +546,7 @@ private struct OriginalMessage: View {
                         }
                         Text(verbatim: message.subject.isEmpty ? "(No subject)" : message.subject)
                             .font(.title3.weight(.semibold))
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(verbatim: message.senderName.isEmpty ? message.from :
-                                 "\(message.senderName) <\(message.from)>")
-                            Text(message.date.formatted(date: .abbreviated, time: .shortened))
-                                .font(.callout).foregroundStyle(MailColor.secondary)
-                        }
-                        Divider().padding(.vertical, 3)
-                        if message.labels.contains("spoke:body-unavailable") {
-                            Text("Part of this message is unavailable.").foregroundStyle(MailColor.secondary)
-                        }
-                        Text(verbatim: message.body).lineSpacing(3)
+                        MessageCard(record: message)
                     }
                     .textSelection(.enabled)
                     .frame(maxWidth: 620, alignment: .leading)

@@ -24,7 +24,7 @@ This sample uses a temporary mailbox and skips Keychain. Quitting resets the sam
 
 1. Open the work quote. Check the correction from USD 800 to USD 650. Press J and K to navigate, E to archive, Z to undo and / to search.
 2. Search all accounts for `filing renewal`. The newsletter still appears. Open commands with Command+K on Mac or Ctrl+K on Windows.
-3. Press R in the quote thread. Check the work address. Edit the draft and choose **Show original** (Shift+Command+O on Mac) to check the price. Close the composer once the draft is saved. The thread shows **Draft**. Press R again to continue. If you changed the recipients, choose whether to keep that draft or start another reply. Schedule a sample reply and press R again. Choose **Open Outbox** to find and cancel it.
+3. Press R in the quote thread. Check the work address. On Mac, type below the source or choose **Expand reply** for more room. Choose **Show original** (Shift+Command+O on Mac) to check the price or save `print-quote.txt`. The file stays out of the reply. Close the composer once the draft is saved. The thread shows **Draft**. Press R again to continue. If you changed the recipients, choose whether to keep that draft or start another reply. Schedule a sample reply and press R again. Choose **Open Outbox** to find and cancel it.
 4. Optional local templates can suggest text from the conversation after consent. Review the sources before accepting anything. No automated action sends a suggestion.
 
 ## Build the other native clients

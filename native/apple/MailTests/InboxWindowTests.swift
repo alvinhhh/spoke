@@ -143,6 +143,14 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(originalSource.message.accountId, "work")
         XCTAssertEqual(originalSource.message.threadId, "quote")
         XCTAssertTrue(originalSource.message.body.contains("650"))
+        let info = try XCTUnwrap(originalSource.message.file(at: 0))
+        XCTAssertEqual(info, mail.messages.last?.file(at: 0))
+        XCTAssertEqual(originalSource.message.attachments.first?.data, "")
+        let file: ComposeAttachment = try await engine.call(originalSource.message.attachmentRequest(at: 0))
+        let bytes = try XCTUnwrap(Data(base64Encoded: file.data))
+        XCTAssertEqual(Int64(bytes.count), info.bytes)
+        XCTAssertTrue(String(decoding: bytes, as: UTF8.self).contains("USD 650"))
+        XCTAssertTrue(original.draft.attachments.isEmpty)
         original.draft.body = "Does that include delivery?"
         original.draft.revision += 1
         original.finish(discard: false, in: mail)
@@ -866,15 +874,24 @@ final class InboxWindowTests: XCTestCase {
     func testInboxAndReaderColumnsLeaveRoomForSubjectAndMailbox() {
         let account = MailAccount(id: "a", provider: .imap, email: "alex@studio.example",
                                   name: "Alex", aliases: [], signature: "", sample: false)
+        let other = MailAccount(id: "b", provider: .imap, email: "alex@personal.example",
+                                name: "Alex", aliases: [], signature: "", sample: false)
         for width in [CGFloat(660), 760, 910, 1216, 1560] {
             for locale in ["en_US", "en_GB", "zh_TW", "ko_KR"] {
                 let columns = InboxColumns(width: width, locale: Locale(identifier: locale))
                 XCTAssertGreaterThanOrEqual(columns.sender - columns.time, columns.clock.width + 24)
                 XCTAssertGreaterThanOrEqual(columns.senderWidth, 112)
                 XCTAssertGreaterThan(width - columns.subject - columns.trailing, 320)
-                let unified = InboxColumns(width: width, locale: Locale(identifier: locale), unified: [account])
+                let single = InboxColumns(width: width, locale: Locale(identifier: locale), unified: [account])
+                XCTAssertEqual(single.accountWidth, 0)
+                let unified = InboxColumns(width: width, locale: Locale(identifier: locale), unified: [account, other])
                 XCTAssertEqual(unified.sender, columns.sender)
-                XCTAssertEqual(unified.subject - columns.subject, unified.accountWidth)
+                XCTAssertEqual(unified.subject, columns.subject)
+                XCTAssertEqual(unified.marginDates, width >= 1216)
+                if unified.marginDates {
+                    XCTAssertGreaterThanOrEqual(unified.time - unified.dateInset, 65)
+                }
+                XCTAssertGreaterThan(width - unified.subject - unified.trailing - unified.accountWidth - 48, 136)
                 XCTAssertGreaterThanOrEqual(unified.accountWidth, 85)
                 XCTAssertGreaterThan(width - unified.subject - unified.trailing - 122, 136)
             }
@@ -1006,6 +1023,105 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertGreaterThan(frame.height, 0, file: file, line: number)
         XCTAssertGreaterThanOrEqual(top, ConversationTable.headingHeight - 0.5, "Under pinned heading", file: file, line: number)
         XCTAssertLessThanOrEqual(top + frame.height, clip.bounds.height + 0.5, "Clipped below", file: file, line: number)
+    }
+
+    func testInlineReplyKeepsItsTextViewCaretAndUndoHistory() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1216, height: 772),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.appearance = NSAppearance(named: .aqua)
+        let root = NSHostingView(rootView: RootView().environment(mail))
+        window.contentView = root
+        window.setContentSize(NSSize(width: 1216, height: 772))
+        window.orderBack(nil)
+        defer { window.close() }
+        func message(in view: NSView) -> MessageTextView? {
+            if let text = view as? MessageTextView { return text }
+            for child in view.subviews {
+                if let text = message(in: child) { return text }
+            }
+            return nil
+        }
+
+        mail.readSelection()
+        mail.compose(.reply)
+        try await ready { mail.editor != nil && message(in: root) != nil }
+        let session = try XCTUnwrap(mail.editor)
+        let draft = session.draft
+        XCTAssertEqual(session.replyThread, "quote")
+        XCTAssertEqual(session.sender, "alex@northwind.example")
+        XCTAssertEqual(window.sheets.count, 0)
+        let view = try XCTUnwrap(message(in: root))
+        XCTAssertTrue(window.makeFirstResponder(view))
+        let question = "Hi Maya,\n\nCould you hold the USD 650 quote until Friday afternoon?"
+        view.insertText(question, replacementRange: NSRange(location: 0, length: 0))
+        try await ready { session.draft.body.hasPrefix(question) }
+        try await session.flush()
+        let caret = NSRange(location: 12, length: 0)
+        view.setSelectedRange(caret)
+        try await record(window, "reply")
+        let folded = try XCTUnwrap(view.enclosingScrollView?.frame.height)
+        session.expandedReply = true
+        try await ready { (view.enclosingScrollView?.frame.height ?? 0) > folded + 80 }
+        XCTAssertTrue(view === message(in: root))
+        XCTAssertEqual(view.selectedRange(), caret)
+        try await record(window, "reply-expanded")
+        session.expandedReply = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.setContentSize(NSSize(width: 916, height: 570))
+        try await record(window, "reply-compact-dark")
+        let visible = try XCTUnwrap(view.enclosingScrollView?.contentSize.height)
+        let used = try XCTUnwrap(view.layoutManager?.usedRect(for: XCTUnwrap(view.textContainer)).height)
+        XCTAssertGreaterThanOrEqual(visible, used)
+        XCTAssertTrue(view === message(in: root))
+        XCTAssertEqual(view.selectedRange(), caret)
+        XCTAssertEqual(session.draft.to, draft.to)
+        XCTAssertEqual(session.draft.accountId, draft.accountId)
+        XCTAssertEqual(session.draft.threadId, draft.threadId)
+        let undo = try XCTUnwrap(view.undoManager)
+        XCTAssertTrue(undo.canUndo)
+        undo.undo()
+        try await ready { session.draft.body == draft.body }
+        XCTAssertGreaterThan(session.draft.revision, draft.revision)
+        try await session.flush()
+        session.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil && !mail.fetching }
+        XCTAssertEqual(mail.selection?.threadId, session.replyThread)
+        await mail.engine?.shutdown()
+    }
+
+    func testFoldedReplyShowsCompleteAddressesAndExposesIncompleteFields() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.compose(.reply)
+        try await ready { mail.editor != nil }
+        var draft = try XCTUnwrap(mail.editor?.draft)
+        draft.to = "Maya Patel <maya@paper.example>"
+        draft.cc = "cc@paper.example"
+        draft.bcc = "copy@studio.example"
+        let summary = ReplyRecipients(draft)
+        XCTAssertFalse(summary.needsFields)
+        XCTAssertEqual(summary.lines.map(\.title), ["To", "Cc", "Bcc"])
+        XCTAssertEqual(summary.lines.flatMap(\.addresses), ["maya@paper.example", "cc@paper.example", "copy@studio.example"])
+        var long = draft
+        long.to = String(repeating: "a", count: 58) + "@the-printers.example"
+        XCTAssertTrue(ReplyRecipients(long).needsFields)
+        draft.cc += ", one@studio.example"
+        XCTAssertTrue(ReplyRecipients(draft).needsFields)
+        draft.cc = "unfinished@"
+        XCTAssertTrue(ReplyRecipients(draft).needsFields)
+        draft.cc = ""
+        draft.subject = " \n"
+        XCTAssertTrue(ReplyRecipients(draft).needsFields)
+        await mail.engine?.shutdown()
     }
 
     func testNativeInboxAndReader() async throws {

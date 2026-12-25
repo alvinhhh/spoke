@@ -25,7 +25,7 @@ struct DesktopMail: View {
                 }
             } else {
                 ZStack {
-                    DesktopInbox(model: model, compact: compact, covered: reading)
+                    DesktopInbox(model: model, compact: compact, covered: reading || model.editor?.replyThread != nil)
                         .allowsHitTesting(!reading)
                         .accessibilityHidden(reading)
                     if reading {
@@ -66,7 +66,8 @@ struct DesktopMail: View {
                     }.padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
                 }
                 .buttonStyle(QuietButton()).accessibilityLabel("Back to " + model.heading)
-                .keyboardShortcut(.escape, modifiers: []).help("Back  Esc")
+                .keyboardShortcut(model.editor == nil ? KeyboardShortcut(.escape, modifiers: []) : nil)
+                .help("Back  Esc")
             } else {
                 Button { sidebar.toggle() } label: {
                     HStack(spacing: 7) {
@@ -202,8 +203,8 @@ struct DesktopMail: View {
                 }
                 .disabled(model.working || !MailCommand.reply.available(in: model))
             } else {
-                hint("K", "Previous") { model.step(-1) }
                 hint("J", "Next") { model.step(1) }
+                hint("K", "Previous") { model.step(-1) }
                 hint("↩", "Open") { model.readSelection() }
             }
             hint("E", "Archive") { MailCommand.archive.run(in: model) }
@@ -216,7 +217,7 @@ struct DesktopMail: View {
                 }.buttonStyle(QuietButton()).help("Hide shortcut bar").accessibilityLabel("Hide shortcut bar")
             }.frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .padding(.horizontal, 15).frame(height: reading ? 34 : 28)
+        .padding(.horizontal, 15).frame(height: 28)
         .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
     }
 

@@ -144,7 +144,7 @@ struct ReadingPane: View {
                         Divider()
                         #endif
                     }
-                    if !groupHistory || earlierOpen {
+                    if visible.count > 1, !groupHistory || earlierOpen {
                         let history = ForEach(visible.dropLast()) { message in
                             earlier(message)
                                 .background(model.sourceID == message.id ? MailColor.selected : .clear)
@@ -528,17 +528,10 @@ struct FileExport: FileDocument {
 }
 
 struct MessageCard: View {
-    @Environment(Workspace.self) private var model
     let record: MailMessage
+    var showsAttachments = true
     var collapse: (() -> Void)? = nil
     @State private var showDetails = false
-    @State private var downloading = false
-    @State private var document: FileExport?
-    @State private var fileName = ""
-    @State private var exporting = false
-    #if os(iOS)
-    @Environment(\.dynamicTypeSize) private var textSize
-    #endif
     #if os(macOS)
     @Environment(\.inboxColumns) private var columns
 
@@ -666,6 +659,30 @@ struct MessageCard: View {
             MessageText(bodyText: record.body, runs: record.bodyRuns ?? [])
                 .foregroundStyle(MailColor.ink).textSelection(.enabled).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if showsAttachments, !record.attachments.isEmpty {
+                MessageAttachments(record: record)
+            }
+            let visibleLabels = record.labels.filter { !$0.hasPrefix("spoke:") }
+            if !visibleLabels.isEmpty {
+                Text(visibleLabels.joined(separator: "  ·  ")).font(.caption).foregroundStyle(MailColor.secondary)
+            }
+        }
+    }
+}
+
+struct MessageAttachments: View {
+    @Environment(Workspace.self) private var model
+    let record: MailMessage
+    @State private var downloading = false
+    @State private var document: FileExport?
+    @State private var fileName = ""
+    @State private var exporting = false
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var textSize
+    #endif
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
             ForEach(record.attachments.indices, id: \.self) { index in
                 let file = record.file(at: index)
                 Button { save(index) } label: {
@@ -708,10 +725,6 @@ struct MessageCard: View {
                     .accessibilityLabel(Text(verbatim: (file == nil ? "" : "Save ") + record.attachments[index].name))
                     .accessibilityValue(Text(verbatim: file?.displaySize ?? "Unavailable"))
                     .accessibilityHint(file == nil ? "" : "Save attachment to a location you choose")
-            }
-            let visibleLabels = record.labels.filter { !$0.hasPrefix("spoke:") }
-            if !visibleLabels.isEmpty {
-                Text(visibleLabels.joined(separator: "  ·  ")).font(.caption).foregroundStyle(MailColor.secondary)
             }
         }
         .fileExporter(isPresented: $exporting, document: document, contentType: .data, defaultFilename: fileName) { result in

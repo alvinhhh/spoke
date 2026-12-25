@@ -30,7 +30,7 @@ struct SpokeApp: App {
                     Button("Commands") { model.sheet = model.sheet == .commands ? nil : .commands }
                         .keyboardShortcut("k")
                         .disabled(!model.connected || model.editor != nil || (model.sheet != nil && model.sheet != .commands))
-                    Button("Refresh mail") { model.refresh(); model.reload() }.keyboardShortcut("r").disabled(!model.connected)
+                    Button("Refresh mail") { model.refresh(); model.reload() }.keyboardShortcut("r").disabled(!model.connected || model.editor != nil || model.sheet != nil)
                 }
                 CommandGroup(after: .toolbar) {
                     Toggle("Reading pane", isOn: $split)

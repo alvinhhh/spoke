@@ -167,21 +167,8 @@ struct MailList: View {
                     .background(MailColor.field, in: RoundedRectangle(cornerRadius: 11))
                 Button("Cancel") { model.search(""); search = false; searchOpen = false }.touchTarget().fixedSize()
             } else {
-                Menu {
-                    Button("All accounts") { model.navigate(model.folder, account: nil) }
-                    Divider()
-                    ForEach(model.accounts) { account in
-                        Button(account.email) { model.navigate(model.folder, account: account.id) }
-                    }
-                } label: {
-                    HStack(spacing: 7) {
-                        Text(model.heading).font(.headline).lineLimit(1).layoutPriority(1)
-                        Image(systemName: "chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-                        if let account = model.selectedAccount {
-                            Text(account.shortName).font(.footnote).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                        }
-                    }.touchTarget()
-                }.buttonStyle(.plain).accessibilityLabel(model.heading + ", " + model.searchScope + ", switch account")
+                Text(model.heading).font(.title2.weight(.semibold)).lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 InboxActivity()
                 Button { searchOpen = true } label: { Image(systemName: "magnifyingglass").touchTarget() }
@@ -333,7 +320,37 @@ struct MailList: View {
                 }.accessibilityLabel("Outbox, \(model.outbox.count)")
             }
             Spacer()
-            if model.isSample { Text("Sample inbox").font(.footnote).foregroundStyle(MailColor.secondary) }
+            if model.accounts.count > 1 {
+                Menu {
+                    Picker("Accounts", selection: Binding(
+                        get: { model.accountId },
+                        set: { id in
+                            guard id != model.accountId else { return }
+                            search = false
+                            searchOpen = false
+                            model.navigate(model.folder, account: id)
+                        }
+                    )) {
+                        Text("All accounts").tag(String?.none)
+                        ForEach(model.accounts) { account in
+                            Text(account.email).tag(Optional(account.id))
+                        }
+                    }.pickerStyle(.inline)
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(model.isSample && model.accountId == nil ? "Sample inbox" : model.searchScope)
+                            .lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
+                    }.font(.subheadline.weight(.medium)).frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Switch account")
+                .accessibilityValue(model.searchScope)
+                .accessibilityIdentifier("mail.account")
+            } else if let account = model.accounts.first {
+                Text(account.shortName).font(.footnote).foregroundStyle(MailColor.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
             Spacer()
             Button { model.compose() } label: { Image(systemName: "square.and.pencil").touchTarget() }
                 .accessibilityLabel("Compose").accessibilityIdentifier("compose")
@@ -394,29 +411,46 @@ struct ConversationLabel: View {
             if large {
                 sender
                 if row.count > 1 || row.hasDraft == true {
-                    HStack(alignment: .firstTextBaseline) { status }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline) { status }
+                        VStack(alignment: .leading, spacing: 2) { status }
+                    }
                 }
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     sender
-                    status
+                    if textSize < .xxLarge { status }
                     Spacer(minLength: 0)
-                    if textSize < .xxLarge { accountName }
-                    HStack(alignment: .firstTextBaseline, spacing: 5) { indicators }
-                        .fixedSize()
+                    time.fixedSize()
                 }
             }
-            Text(row.subject.isEmpty ? "(No subject)" : row.subject)
-                .font(.subheadline)
-                .foregroundStyle(row.unread ? MailColor.ink : MailColor.read)
-                .lineLimit(large ? nil : 1)
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(row.subject.isEmpty ? "(No subject)" : row.subject)
+                    .font(.subheadline.weight(row.unread ? .medium : .regular))
+                    .foregroundStyle(row.unread ? MailColor.ink : MailColor.read)
+                    .lineLimit(large ? nil : 1)
+                if textSize < .xxLarge {
+                    Spacer(minLength: 0)
+                    marks
+                    accountName.layoutPriority(1)
+                }
+            }
             if previewLines > 0, !row.preview.isEmpty {
                 Text(verbatim: row.preview)
                     .font(.footnote).foregroundStyle(MailColor.secondary)
                     .lineLimit(min(2, previewLines))
             }
-            if textSize >= .xxLarge { accountName }
-            if large { HStack(alignment: .firstTextBaseline) { indicators } }
+            if textSize >= .xxLarge {
+                if large { accountName }
+                if large || account != nil || row.starred || row.hasAttachments || row.hasDraft == true || row.count > 1 {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if !large { status }
+                        marks
+                        if large { time }
+                        else { accountName }
+                    }
+                }
+            }
         }
     }
 
@@ -434,8 +468,8 @@ struct ConversationLabel: View {
                 .accessibilityLabel("\(row.count) messages")
         }
         if row.hasDraft == true {
-            Text("Draft").font(.caption.weight(.semibold))
-                .foregroundStyle(MailColor.focus).fixedSize()
+            Text("Draft").font(.caption.weight(.medium))
+                .foregroundStyle(MailColor.secondary).fixedSize()
         }
     }
 
@@ -456,6 +490,11 @@ struct ConversationLabel: View {
     }
     #endif
     @ViewBuilder private var indicators: some View {
+        marks
+        time
+    }
+
+    @ViewBuilder private var marks: some View {
         Group {
             if row.hasAttachments { Image(systemName: "paperclip").font(.caption).foregroundStyle(MailColor.secondary) }
             if row.starred { Image(systemName: "star.fill").font(.caption).foregroundStyle(MailColor.flag) }
@@ -463,6 +502,9 @@ struct ConversationLabel: View {
         #if os(iOS)
         .accessibilityHidden(true)
         #endif
+    }
+
+    private var time: some View {
         Text(row.date, format: .dateTime.hour().minute())
             .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary)
     }

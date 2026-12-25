@@ -25,6 +25,9 @@ import UniformTypeIdentifiers
 ///   another account, open a new draft with a new ID.
 /// - `undoSendSeconds` is the outbox delay the host applies. It is only used for wording.
 /// - Suggestions are off unless `assistance` turns them on.
+/// - On a Mac, `inlineReply` in the environment lays a reply out below the message it answers.
+///   Keep the composer in one place in the view tree and change only its frame, so that the
+///   caret, undo history and focus survive.
 struct ComposerView: View {
     @Binding var draft: ComposeDraft
     let identities: [ComposerIdentity]
@@ -119,6 +122,13 @@ enum ComposerSendAction {
 
 private struct ComposerContent: View {
     @Environment(\.composeDelivery) private var delivery
+    #if os(macOS)
+    @Environment(\.inlineReply) private var inline
+    /// The recipient and subject fields of an inline reply, once they were needed.
+    @State private var showsFields = false
+    /// The composer asked for the whole window itself, so it also gives it back.
+    @State private var expandedForPanel = false
+    #endif
     let host: ComposerView
     /// The draft this view was made for. The binding may already hold the next one.
     let identity: DraftIdentity
@@ -177,19 +187,20 @@ private struct ComposerContent: View {
     private var layout: some View {
         GeometryReader { area in
             let isWide = area.size.width >= 780 && !typeSize.isAccessibilitySize
+            let panelWidth = min(400, area.size.width * 0.4)
+            let bars = barInsets(width: area.size.width, panelWidth: panelVisible && isWide ? panelWidth + 0.5 : 0)
             VStack(spacing: 0) {
-                topBar(titleBar: area.safeAreaInsets.top)
+                topBar(titleBar: area.safeAreaInsets.top, insets: bars)
                 #if os(iOS)
                 ComposerRule()
                 #endif
                 HStack(spacing: 0) {
                     GeometryReader { column in
-                        let text = ComposerColumn(
-                            width: column.size.width, labelWidth: labelWidth, stacksLabels: typeSize.isAccessibilitySize)
+                        let text = textColumn(width: column.size.width)
                         let panelHeight = isWide ? nil : max(280, column.size.height * 0.5)
                         #if os(macOS)
                         PinnedHeaderLayout {
-                            header
+                            header(text)
                             GeometryReader { rest in
                                 writingArea(text, height: rest.size.height,
                                             panelHeight: panelHeight.map { min($0, max(0, rest.size.height)) })
@@ -202,25 +213,65 @@ private struct ComposerContent: View {
                     }
                     if panelVisible, isWide {
                         ComposerRule(axis: .vertical)
-                        panel.frame(width: min(400, area.size.width * 0.4))
+                        panel.frame(width: panelWidth)
                     }
                 }
                 ComposerRule()
-                bottomBar
+                bottomBar(insets: bars)
             }
             #if os(macOS)
             .ignoresSafeArea(.container, edges: .top)
             #endif
         }
         .background(ComposerStyle.surface)
-        .tint(ComposerStyle.accent)
+        .tint(tint)
         .background { shortcuts }
+    }
+
+    private var tint: Color {
+        #if os(macOS)
+        // Beside the inbox the accent means unread.
+        if inline != nil { return MailColor.ink }
+        #endif
+        return ComposerStyle.accent
+    }
+
+    private func textColumn(width: CGFloat) -> ComposerColumn {
+        let stacks = typeSize.isAccessibilitySize
+        #if os(macOS)
+        if let inline {
+            return ComposerColumn(
+                width: width, labelWidth: labelWidth, stacksLabels: stacks, replyLeading: inline.leading)
+        }
+        #endif
+        return ComposerColumn(width: width, labelWidth: labelWidth, stacksLabels: stacks)
+    }
+
+    /// The bars follow the text of an inline reply. Anywhere else they fill the window.
+    /// `panelWidth` is zero unless the writing panel is beside the message.
+    private func barInsets(width: CGFloat, panelWidth: CGFloat) -> EdgeInsets {
+        var insets = EdgeInsets(top: 0, leading: ComposerColumn.margin, bottom: 0, trailing: ComposerColumn.margin)
+        #if os(macOS)
+        if inline != nil {
+            let column = textColumn(width: width - panelWidth)
+            insets.leading = column.leading
+            insets.trailing = panelWidth + column.trailing
+        }
+        #endif
+        return insets
     }
 
     private var editingSession: some View {
         layout
         .onAppear {
+            #if os(macOS)
+            bodyHandle.onBacktab = { [focus = $focus, showsFields = $showsFields] in
+                showsFields.wrappedValue = true
+                focus.wrappedValue = .subject
+            }
+            #else
             bodyHandle.onBacktab = { [focus = $focus] in focus.wrappedValue = .subject }
+            #endif
             placeInitialFocus()
             if host.assistance.prepared && suggestion.phase == .idle {
                 showsSuggestion = true
@@ -256,8 +307,34 @@ private struct ComposerContent: View {
         }
     }
 
-    var body: some View {
+    private var placedSession: some View {
         editingSession
+        #if os(macOS)
+        // Once open, the fields stay open until the user folds them. They must not go while
+        // someone is still typing in one.
+        .onChange(of: ReplyRecipients(draft).needsFields, initial: true) { _, needed in
+            if needed { showsFields = true }
+        }
+        .onChange(of: focus) { if focus != nil { showsFields = true } }
+        // A suggestion cannot be reviewed well in the height of a reply.
+        .onChange(of: panelVisible) {
+            guard let inline else { return }
+            if panelVisible, !inline.expanded {
+                expandedForPanel = true
+                inline.toggle()
+            } else if !panelVisible, expandedForPanel {
+                expandedForPanel = false
+                if inline.expanded { inline.toggle() }
+            }
+        }
+        .onChange(of: inline?.expanded) { if inline?.expanded != true { expandedForPanel = false } }
+        // Canceling is offered in the notice, which a short reply may have scrolled away.
+        .onChange(of: outbox) { if inline != nil, outbox != .editing { revealNotice += 1 } }
+        #endif
+    }
+
+    var body: some View {
+        placedSession
         .fileImporter(isPresented: $isPickingFiles, allowedContentTypes: [.data], allowsMultipleSelection: true) {
             attach($0)
         }
@@ -352,18 +429,35 @@ private struct ComposerContent: View {
     /// `titleBar` is the height of the window's title bar, or zero in a sheet. The header takes
     /// that row over instead of adding one below it. Its close button stays even beside the
     /// window's own, which does not go through `ComposerActions.close`.
-    private func topBar(titleBar: CGFloat) -> some View {
-        HStack(spacing: 6) {
+    private func topBar(titleBar: CGFloat, insets: EdgeInsets) -> some View {
+        #if os(macOS)
+        // 78 clears the window's buttons, as in the inbox. 8 puts the glyphs on the 16 pt text margin.
+        let start: CGFloat = titleBar > 0 ? 78 : 8
+        // What follows the heading of an inline reply starts above its text.
+        let afterClose = start + ComposerStyle.target + 6
+        let caption = max(afterClose, min(inline?.senderLeading ?? afterClose, insets.leading - 66))
+        let headingWidth: CGFloat? = inline == nil ? nil : max(0, insets.leading - caption - 10)
+        #endif
+        return HStack(spacing: 6) {
             iconButton("Close and keep draft", "xmark", help: ComposerCommand.close.help) { close() }
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(heading).font(.body.weight(.semibold)).foregroundStyle(MailColor.ink)
                     .lineLimit(1).accessibilityAddTraits(.isHeader)
+                    #if os(macOS)
+                    .frame(minWidth: headingWidth, alignment: .leading)
+                    .padding(.leading, caption - afterClose)
+                    #endif
                 #if os(macOS)
                 if host.sample { Text("Sample · No delivery").fixedSize() }
                 if let show = host.showOriginal {
-                    Button("Show original", systemImage: "text.quote", action: show)
+                    Button(action: show) {
+                        HStack(spacing: 6) {
+                            Label("Show original", systemImage: "text.quote")
+                            if inline != nil { Text("⇧⌘O").font(.caption).accessibilityHidden(true) }
+                        }
+                    }
                         .buttonStyle(.plain)
-                        .foregroundStyle(MailColor.focus)
+                        .foregroundStyle(MailColor.secondary)
                         .keyboardShortcut("o", modifiers: [.command, .shift])
                         .help("Show the message this draft replies to (⇧⌘O)")
                         .accessibilityIdentifier("compose.original")
@@ -374,11 +468,21 @@ private struct ComposerContent: View {
                 saveStatus
             }
             .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+            #if os(macOS)
+            if let inline {
+                iconButton(
+                    inline.expanded ? "Collapse reply" : "Expand reply",
+                    inline.expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                    action: inline.toggle)
+                    .padding(.trailing, 8)
+                    .accessibilityIdentifier("compose.expand")
+            }
+            #endif
             iconButton("Discard draft", "trash") { asksToDiscard = true }.disabled(!canEdit)
         }
         #if os(macOS)
-        // 78 clears the window's buttons, as in the inbox. 8 puts the glyphs on the 16 pt text margin.
-        .padding(.leading, titleBar > 0 ? 78 : 8).padding(.trailing, 8)
+        // The window's edge is over the writing panel while that is open.
+        .padding(.leading, start).padding(.trailing, (panelVisible ? ComposerColumn.margin : insets.trailing) - 8)
         .frame(height: titleBar > 0 ? titleBar : 40)
         #else
         .padding(.horizontal, 8).frame(minHeight: 54)
@@ -446,27 +550,95 @@ private struct ComposerContent: View {
     #if os(macOS)
     /// The sender never scrolls away, which is why the bar at the bottom does not repeat it. The
     /// other fields scroll only when a long list of people would leave too little room to write.
-    private var header: some View {
+    private func header(_ column: ComposerColumn) -> some View {
         VStack(spacing: 0) {
-            row("From") { sender }.fixedSize(horizontal: false, vertical: true)
-            ScrollViewReader { scroll in
-                ScrollView {
-                    VStack(spacing: 0) { fields }
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                // The place to type is at the end of its field.
-                .onChange(of: focus) { if let focus { scroll.scrollTo(focus, anchor: .bottom) } }
-                .onChange(of: [draft.to, draft.cc, draft.bcc]) {
-                    if let focus { scroll.scrollTo(focus, anchor: .bottom) }
-                }
+            if !fieldsVisible {
+                let recipients = ReplyRecipients(draft)
+                row(recipients.lines.first?.title ?? "To", column) { recipientSummary(recipients) }
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            ComposerRule().padding(.top, 6)
+            row("From", column) { senderLine }.fixedSize(horizontal: false, vertical: true)
+            if fieldsVisible {
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        VStack(spacing: 0) { fields(column) }
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    // The place to type is at the end of its field.
+                    .onChange(of: focus) { if let focus { scroll.scrollTo(focus, anchor: .bottom) } }
+                    .onChange(of: [draft.to, draft.cc, draft.bcc]) {
+                        if let focus { scroll.scrollTo(focus, anchor: .bottom) }
+                    }
+                }
+                ComposerRule().padding(.top, 6)
+            }
         }
+    }
+
+    /// Only an inline reply that shares the window with its original folds the fields.
+    private var fieldsVisible: Bool {
+        guard let inline, !inline.expanded else { return true }
+        return showsFields || ReplyRecipients(draft).needsFields
+    }
+
+    private var canFoldFields: Bool {
+        guard let inline, !inline.expanded else { return false }
+        return !ReplyRecipients(draft).needsFields
+    }
+
+    @ViewBuilder private var senderLine: some View {
+        if canFoldFields && fieldsVisible {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                sender()
+                Button(action: foldFields) { disclosure("chevron.up").padding(4).contentShape(Rectangle()) }
+                    .buttonStyle(ComposerToolStyle())
+                    .help("Hide recipient and subject fields")
+                    .accessibilityLabel("Hide recipient and subject fields")
+                    .accessibilityIdentifier("compose.fields")
+            }
+        } else {
+            sender()
+        }
+    }
+
+    private func recipientSummary(_ recipients: ReplyRecipients) -> some View {
+        var text = AttributedString()
+        for line in recipients.lines {
+            if !text.characters.isEmpty { text += AttributedString("   \(line.title) ") }
+            text += strong(line.addresses.joined(separator: ", "))
+        }
+        return Button { showsFields = true } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(text).multilineTextAlignment(.leading)
+                disclosure("chevron.down")
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ComposerToolStyle())
+        // The hover background is wider than the text, which keeps the left edge of the message.
+        .padding(.horizontal, -6)
+        .foregroundStyle(MailColor.secondary)
+        .help("Show recipient and subject fields")
+        .accessibilityLabel(recipients.spoken)
+        .accessibilityHint("Shows the recipient and subject fields")
+        .accessibilityIdentifier("compose.fields")
+    }
+
+    private func disclosure(_ symbol: String) -> some View {
+        Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).foregroundStyle(MailColor.secondary)
+    }
+
+    private func foldFields() {
+        let wasTyping = focus != nil
+        showsFields = false
+        if wasTyping { bodyHandle.focus() }
     }
     #endif
 
-    @ViewBuilder private var fields: some View {
-        row("To") {
+    @ViewBuilder private func fields(_ column: ComposerColumn) -> some View {
+        row("To", column) {
             HStack(alignment: .firstTextBaseline) {
                 recipients("To", .to, \.to)
                 if !copyFieldsVisible {
@@ -481,10 +653,10 @@ private struct ComposerContent: View {
         }
         .id(ComposerField.to)
         if copyFieldsVisible {
-            row("Cc") { recipients("Cc", .cc, \.cc) }.id(ComposerField.cc)
-            row("Bcc") { recipients("Bcc", .bcc, \.bcc) }.id(ComposerField.bcc)
+            row("Cc", column) { recipients("Cc", .cc, \.cc) }.id(ComposerField.cc)
+            row("Bcc", column) { recipients("Bcc", .bcc, \.bcc) }.id(ComposerField.bcc)
         }
-        row("Subject") {
+        row("Subject", column) {
             TextField("", text: Binding(
                 get: { draft.subject },
                 set: { new in edit { $0.subject = new.split(whereSeparator: \.isNewline).joined(separator: " ") } }))
@@ -500,11 +672,13 @@ private struct ComposerContent: View {
 
     private func message(_ column: ComposerColumn) -> some View {
         VStack(spacing: 0) {
-            notices.padding(.trailing, column.trailing - ComposerColumn.margin)
+            notices
+                .padding(.leading, noticeLeading(column) - ComposerColumn.margin)
+                .padding(.trailing, column.trailing - ComposerColumn.margin)
                 .id(Self.noticeAnchor)
             #if os(iOS)
-            row("From") { sender }
-            fields
+            row("From", column) { sender() }
+            fields(column)
             #endif
             BodyEditor(
                 text: draft.body, isEditable: canEdit, leading: column.leading, trailing: column.trailing,
@@ -526,19 +700,49 @@ private struct ComposerContent: View {
                         .accessibilityHidden(true)
                 }
             }
-            .frame(minHeight: 180, idealHeight: 180, maxHeight: .infinity)
+            .frame(minHeight: bodyMinimum, idealHeight: bodyMinimum, maxHeight: .infinity)
             attachments(column)
         }
+    }
+
+    /// Two scroll views would compete for the pointer if a short reply asked for more than it has.
+    private var bodyMinimum: CGFloat {
+        #if os(macOS)
+        if inline?.expanded == false { return 96 }
+        #endif
+        return 180
+    }
+
+    private func noticeLeading(_ column: ComposerColumn) -> CGFloat {
+        #if os(macOS)
+        if inline != nil { return column.leading }
+        #endif
+        return ComposerColumn.margin
     }
 
     private var copyFieldsVisible: Bool { showsCopyFields || !draft.cc.isEmpty || !draft.bcc.isEmpty }
 
     private func showCopyFields() {
         showsCopyFields = true
+        #if os(macOS)
+        showsFields = true
+        #endif
         focus = .cc
     }
 
-    private func row(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+    /// The label hangs to the left of the message text, so the values share its left edge.
+    private func row(
+        _ title: String, _ column: ComposerColumn, @ViewBuilder content: () -> some View
+    ) -> some View {
+        var start = ComposerColumn.margin, end = ComposerColumn.margin
+        var labelSpace = labelWidth
+        #if os(macOS)
+        if let inline {
+            start = max(start, min(inline.senderLeading, column.leading - ComposerColumn.labelGap - labelWidth))
+            labelSpace = max(labelWidth, column.leading - start - ComposerColumn.labelGap)
+            end = column.trailing
+        }
+        #endif
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: ComposerColumn.labelGap))
@@ -546,11 +750,12 @@ private struct ComposerContent: View {
             layout {
                 Text(title)
                     .foregroundStyle(MailColor.secondary)
-                    .frame(width: typeSize.isAccessibilitySize ? nil : labelWidth, alignment: .leading)
+                    .frame(width: typeSize.isAccessibilitySize ? nil : labelSpace, alignment: .leading)
                     .accessibilityHidden(true)
                 content().frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, ComposerColumn.margin)
+            .padding(.leading, start)
+            .padding(.trailing, end)
             #if os(macOS)
             .padding(.vertical, 2).frame(minHeight: 30)
             #else
@@ -573,7 +778,7 @@ private struct ComposerContent: View {
     }
 
     /// The account is fixed before the composer opens, so this only shows it.
-    private var sender: some View {
+    private func sender() -> some View {
         let current = host.identities.first { $0.accountId == draft.accountId }
         let title = current?.address
         let reason = draft.threadId == nil
@@ -581,7 +786,7 @@ private struct ComposerContent: View {
             : "Replies are sent from the account that received the message."
         #if os(macOS)
         // Always the whole address. A label that does not fit beside it goes below.
-        let content = WrappingLayout(spacing: 9) {
+        let parts = Group {
             Text(verbatim: title ?? "Account not available").textSelection(.enabled)
             if let current, current.label != current.address {
                 Text(verbatim: current.label).font(ComposerStyle.detail)
@@ -589,6 +794,7 @@ private struct ComposerContent: View {
                     .lineLimit(1).truncationMode(.middle)
             }
         }
+        let content = WrappingLayout(spacing: 9) { parts }
         #else
         let content = Text(verbatim: title ?? "Account not available")
             .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
@@ -790,15 +996,15 @@ private struct ComposerContent: View {
 
     // MARK: Bottom bar
 
-    private var bottomBar: some View {
+    private func bottomBar(insets: EdgeInsets) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             sendFacts
             sendActions
         }
-        .padding(.leading, ComposerColumn.margin)
+        .padding(.leading, insets.leading)
         #if os(macOS)
         // The last menu ends in 6 pt of its own space.
-        .padding(.trailing, 10).padding(.vertical, 8)
+        .padding(.trailing, insets.trailing - 6).padding(.vertical, 8)
         #else
         .padding(.trailing, 8).padding(.vertical, 10)
         #endif
@@ -821,7 +1027,8 @@ private struct ComposerContent: View {
         } else {
             let audience = ComposerAudience(draft)
             #if os(macOS)
-            let status = facts(audience, route: strong(audience.summary))
+            // A folded reply already names every address above its text.
+            let status = facts(audience, route: strong(fieldsVisible ? audience.summary : ""))
             let line = Text(status)
                 .frame(height: status.characters.isEmpty ? 0 : nil)
                 .accessibilityLabel(Text(facts(

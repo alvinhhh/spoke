@@ -115,6 +115,45 @@ struct ConversationTable: View {
     @Environment(\.locale) private var locale
     let compact: Bool
     static let headingHeight: CGFloat = 27
+
+    /// Hang the date beside the first message and keep it visible as the day scrolls.
+    /// Narrow windows keep a separate heading above the messages.
+    @ViewBuilder
+    private func dateHeading(_ row: MailRow, _ columns: InboxColumns) -> some View {
+        if columns.marginDates {
+            let calendar = Calendar.current
+            let label = if calendar.isDateInToday(row.date) || calendar.isDateInYesterday(row.date) {
+                row.dayName
+            } else if calendar.isDate(row.date, equalTo: Date(), toGranularity: .year) {
+                row.date.formatted(.dateTime.locale(locale).month(.abbreviated).day())
+            } else {
+                row.date.formatted(.dateTime.locale(locale).year(.twoDigits).month(.twoDigits).day(.twoDigits))
+            }
+            let height: CGFloat = compact ? 27 : 32
+            Color.clear.frame(height: 14)
+                .overlay(alignment: .bottomLeading) {
+                    Text(label)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(MailColor.secondary)
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                        .frame(width: columns.time - columns.dateInset - 6, height: height, alignment: .leading)
+                        .padding(.leading, columns.dateInset)
+                        .offset(y: height)
+                        .accessibilityLabel(row.dayName).accessibilityAddTraits(.isHeader)
+                }
+                .allowsHitTesting(false)
+        } else {
+            Text(row.dayName)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(MailColor.secondary)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.leading, columns.time + columns.clock.textInset)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: Self.headingHeight)
+                .background(MailColor.paper)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             CoverageNotice()
@@ -135,7 +174,7 @@ struct ConversationTable: View {
                                         ForEach(group.rows) { row in
                                             TableEntry(row: row, compact: compact, columns: columns,
                                                        account: model.accounts.first { $0.id == row.accountId },
-                                                       label: model.accountId == nil ? labels[row.accountId] : nil,
+                                                       label: columns.accountWidth > 0 ? labels[row.accountId] : nil,
                                                        selecting: model.selecting,
                                                        selected: !model.selecting && model.selection == row.id,
                                                        marked: model.marked.contains(row.id))
@@ -155,14 +194,7 @@ struct ConversationTable: View {
                                         }
                                     } header: {
                                         if let first = group.rows.first {
-                                            Text(first.dayName)
-                                                .font(.system(size: 11.5, weight: .medium))
-                                                .foregroundStyle(MailColor.secondary)
-                                                .accessibilityAddTraits(.isHeader)
-                                                .padding(.leading, columns.time + columns.clock.textInset)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .frame(height: Self.headingHeight)
-                                                .background(MailColor.paper)
+                                            dateHeading(first, columns)
                                         }
                                     }
                                 }
@@ -288,10 +320,15 @@ private struct TableEntry: View, Equatable {
         .padding(.trailing, columns.trailing)
         .lineLimit(1)
         .contentShape(Rectangle())
-        .background(selected || marked ? MailColor.inboxSelection : hover ? MailColor.field.opacity(0.52) : .clear)
+        .background {
+            if selected || marked {
+                MailColor.inboxSelection.padding(.leading, columns.marginDates ? columns.leading : 0)
+            }
+        }
         .overlay(alignment: .leading) {
             if selected {
                 Rectangle().fill(MailColor.ink).frame(width: 3, height: height)
+                    .padding(.leading, columns.marginDates ? columns.leading : 0)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }

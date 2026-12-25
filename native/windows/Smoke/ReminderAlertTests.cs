@@ -14,7 +14,11 @@ internal static class ReminderAlertTests
         ("replaced reminder notice", Replaced), ("alert after refresh", Freshness), ("refresh during alert registration", MidCheck),
         ("withdrawal during an unanswered post", WhilePosting),
         ("late alert after dismissal", Late), ("an unanswered alert stays single", Slow),
-        ("alert retries", Retries), ("alert checks coalesce", Coalescing), ("alerts while the store closes", Closing)
+        ("alert retries", Retries), ("alert checks coalesce", Coalescing), ("alerts while the store closes", Closing),
+        ("reply check for a stale mailbox", ReplyCheck), ("reply check requests", ReplyRequests), ("reply checks stay rare", ReplyBounds),
+        ("reply check keeps the sync schedule", ReplySchedule), ("reply check failures", ReplyFailures), ("reply check honors a pause", ReplyPause),
+        ("withdrawn follow-up is not checked", ReplyWithdrawn), ("refresh interrupts a reply check", ReplyInterrupted),
+        ("reply check while the store closes", ReplyClosing)
     ];
     public static readonly (string Name, string Op, Func<Task> Run) Newer = ("alert opt-in in sample mail", "reminderAlerts", Native);
 
@@ -431,6 +435,291 @@ internal static class ReminderAlertTests
         await gone.Mail.DisposeAsync();
         await gone.Alerts.Reconcile();
         That(gone.Port.Opened == 0 && gone.Port.Shown.Count == 1, "A closed store proves nothing about its alerts");
+    }
+
+    // The pump and the alerts together, as in the window. An inactive one, so an ordinary sync comes every five minutes.
+    // The secrets are made up, and the script stands in for every provider.
+    private sealed class Background : IAsyncDisposable
+    {
+        private const long Start = 1_800_000_000;
+        public readonly Clock Clock = new(Start);
+        public Account[] Accounts = [Account("work")];
+        public object[] Mailboxes = [Mailbox("work")];
+        public Outgoing[] Outbox = [];
+        public Func<string, SyncPage> Check = _ => new(false, 0);
+        public Func<SyncPage> Sync = () => new(false, 0);
+        public Func<Account, CancellationToken, Task<string>> Secret = (account, _) => Task.FromResult("made up for " + account.Id);
+        public long? RetryAfter;
+        public int Told, Secrets;
+        public readonly Port Port = new();
+        public readonly Recorder Engine;
+        public readonly Mail Mail;
+        public readonly SyncPump Pump;
+        public readonly ReminderAlerts Alerts;
+
+        public Background()
+        {
+            Engine = new(new Script().On("accounts", _ => Accounts)
+                .On("reminderAlerts", r => r.GetProperty("action").GetString() == "list" ? new { mailboxes = Mailboxes } : null)
+                .On("outbox", r => Outbox.Where(o => o.AccountId == r.GetProperty("accountId").GetString()).ToArray())
+                .On("status", _ => new { failed = 0, incomplete = false, localAI = false, offline = false, pending = 0, retryAfter = RetryAfter })
+                .On("sync", _ => Sync()).On("syncStandard", _ => Sync())
+                .On("checkReplies", r => Check(r.GetProperty("accountId").GetString()!)));
+            Mail = new(Engine);
+            Pump = new(Mail, (account, ct) => { Secrets++; return Secret(account, ct); }, Clock) { Interval = TimeSpan.FromMinutes(5) };
+            Alerts = new(Mail, false, Port, () => { Told++; return true; }, () => { }, TimeSpan.FromSeconds(5), Pump.ReplySnapshot, Pump.AwaitReplies);
+        }
+
+        // One mailbox synced a while ago and has a new follow-up since.
+        public static async Task<Background> Stale()
+        {
+            var window = new Background();
+            await window.Tick(0);
+            window.Mailboxes = [Mailbox("work", id: A, revision: R1, notify: true)];
+            await window.Tick(100);
+            That(window.Port.Posts.Count == 0 && window.Checks == 0 && window.Syncs == 1, "The alert waits");
+            return window;
+        }
+
+        public int Checks => Engine.Count("checkReplies");
+        public int Syncs => Engine.Count("sync") + Engine.Count("syncStandard");
+        public Task Run(CancellationToken ct = default) => Pump.Run(Accounts, () => { _ = Alerts.Reconcile(); return Task.CompletedTask; }, ct);
+        public async Task Tick(long seconds)
+        {
+            Clock.Now += seconds;
+            await Run();
+            await Alerts.Reconcile();
+        }
+        public ValueTask DisposeAsync() => Mail.DisposeAsync();
+    }
+
+    private static async Task ReplyCheck()
+    {
+        await using var quiet = await Background.Stale();
+        await quiet.Tick(5);
+        That(quiet.Checks == 1 && quiet.Syncs == 1 && quiet.Port.Posts.SequenceEqual([A]), "Without a reply the alert follows the check");
+
+        await using var answered = await Background.Stale();
+        answered.Check = _ => { answered.Mailboxes = [Mailbox("work")]; return new(false, 1); };
+        await answered.Tick(5);
+        await answered.Tick(5);
+        That(answered.Checks == 1 && answered.Port.Posts.Count == 0 && answered.Port.Opened == 0 && answered.Told == 0, "A reply came before the alert");
+
+        await using var other = new Background { Accounts = [Account("work"), Account("home"), Account("demo") with { Sample = true }] };
+        other.Mailboxes = [Mailbox("work"), Mailbox("home"), Mailbox("demo")];
+        await other.Tick(0);
+        other.Mailboxes = [Mailbox("work"), Mailbox("home", id: A, revision: R1, notify: true), Mailbox("demo", id: B, revision: R1, notify: true)];
+        for (int i = 0; i < 5; i++) await other.Tick(20);
+        That(other.Engine.Calls.Where(c => c.Op == "checkReplies").Select(c => c.Request.GetProperty("accountId").GetString()).SequenceEqual(["home"]),
+            "Only the connected mailbox with the follow-up is checked");
+    }
+
+    private static async Task ReplyRequests()
+    {
+        await using var window = new Background
+        {
+            Accounts = [.. new[] { "gmail", "graph", "imap", "pop3" }.Select(p => new Account(p + "-1", p, p + "@example.org", "", [], "", false))]
+        };
+        window.Mailboxes = [.. window.Accounts.Select(a => Mailbox(a.Id))];
+        await window.Tick(0);
+        window.Mailboxes = [.. window.Accounts.Select((a, i) => Mailbox(a.Id, id: new((char)('a' + i), 32), revision: R1, notify: true))];
+        await window.Tick(100);
+        window.Engine.Clear();
+        await window.Tick(5);
+        That(window.Engine.Calls.Where(c => c.Op == "checkReplies").Select(c => c.Request.GetRawText()).SequenceEqual([
+            """{"op":"checkReplies","accountId":"gmail-1","token":"made up for gmail-1"}""",
+            """{"op":"checkReplies","accountId":"graph-1","token":"made up for graph-1"}""",
+            """{"op":"checkReplies","accountId":"imap-1","appPassword":"made up for imap-1"}""",
+            """{"op":"checkReplies","accountId":"pop3-1","appPassword":"made up for pop3-1"}"""]), "Each mailbox with its own secret and nothing else");
+        That(window.Engine.Calls.All(c => c.Op is "accounts" or "reminderAlerts" or "outbox" or "status" or "checkReplies"), "Nothing sends, uploads or syncs");
+    }
+
+    private static async Task ReplyBounds()
+    {
+        await using var idle = new Background { Mailboxes = [Mailbox("work", id: A, revision: R1)] };
+        for (int i = 0; i < 59; i++) await idle.Tick(5);
+        That(idle.Checks == 0 && idle.Syncs == 1 && idle.Secrets == 1, "No extra work without a new alert");
+
+        // The provider always has more, and the follow-ups keep changing.
+        await using var busy = await Background.Stale();
+        busy.Check = _ => new(true, 1);
+        await busy.Tick(5);
+        That(busy.Checks == 1, "One request, however much is left");
+        busy.Mailboxes = [Mailbox("work", id: B, revision: R2, notify: true)];
+        await busy.Tick(70);
+        for (int i = 0; i < 24; i++) await busy.Tick(5);
+        That(busy.Checks == 1 && busy.Syncs == 1 && busy.Port.Posts.SequenceEqual([A]), "One check between two syncs");
+        await busy.Tick(5);
+        That(busy.Syncs == 2 && busy.Port.Posts.SequenceEqual([A, B]), "The sync on schedule brings the other alert");
+        busy.Mailboxes = [Mailbox("work", id: C, revision: R1, notify: true)];
+        await busy.Tick(70);
+        await busy.Tick(5);
+        That(busy.Checks == 2 && busy.Port.Posts.SequenceEqual([A, B, C]), "And allows another check");
+
+        // Windows shows nothing, so the alert stays new for as long as it is due.
+        await using var told = await Background.Stale();
+        told.Port.Access = AlertAccess.Blocked;
+        for (int i = 0; i < 150; i++) await told.Tick(5);
+        That(told.Told == 1 && told.Checks == 1 && told.Port.Posts.Count == 0, "Told once in the window, then no more checks");
+
+        await using var near = new Background();
+        await near.Tick(0);
+        await near.Tick(270);
+        near.Mailboxes = [Mailbox("work", id: A, revision: R1, notify: true)];
+        await near.Tick(5);
+        for (int i = 0; i < 5; i++) await near.Tick(5);
+        That(near.Checks == 0 && near.Syncs == 2 && near.Port.Posts.SequenceEqual([A]), "A sync that is almost due is enough");
+    }
+
+    private static async Task ReplySchedule()
+    {
+        await using var window = await Background.Stale();
+        await window.Tick(5);
+        That(window.Checks == 1 && window.Syncs == 1, "Checked after 105 seconds");
+        window.Outbox = [new("work", "d1", "Quote", window.Clock.Now + 5, "queued")];
+        await window.Tick(5);
+        That(window.Syncs == 2 && window.Checks == 1, "Mail that is due to leave still goes on time, by the usual sync");
+        await using var later = await Background.Stale();
+        await later.Tick(5);
+        await later.Tick(194);
+        That(later.Syncs == 1, "The next sync is not brought forward");
+        await later.Tick(1);
+        That(later.Syncs == 2, "Nor put off");
+
+        await using var due = await Background.Stale();
+        due.Outbox = [new("work", "d1", "Quote", due.Clock.Now, "queued")];
+        await due.Tick(5);
+        That(due.Syncs == 2 && due.Checks == 0 && due.Port.Posts.SequenceEqual([A]), "Due mail syncs anyway, so nothing is checked");
+    }
+
+    private static async Task ReplyFailures()
+    {
+        foreach (var code in new[] { "offline", "unauthorized", "unavailable", "wrongAccount" })
+        {
+            await using var window = await Background.Stale();
+            window.Check = _ => throw new MailException(code);
+            for (int i = 0; i < 10; i++) await window.Tick(5);
+            That(window.Checks == 1 && window.Syncs == 1 && window.Port.Posts.SequenceEqual([A]), $"{code}: cached mail decides, without a retry or a sync");
+            That(window.Pump.Problem("work") == null && window.Pump.PausedUntil("work") == null, $"{code}: the next sync reports for itself");
+        }
+        await using var late = await Background.Stale();
+        late.Check = _ =>
+        {
+            late.Clock.Now += 45;
+            throw new MailException("offline");
+        };
+        await late.Tick(165);
+        That(late.Checks == 1 && late.Syncs == 1, "A slow failure cannot fall through into ordinary sync");
+        await late.Tick(5);
+        That(late.Syncs == 2, "The next timer tick still sees the due sync");
+
+        await using var locked = await Background.Stale();
+        locked.Secret = (_, _) => throw new MailException("unauthorized");
+        for (int i = 0; i < 10; i++) await locked.Tick(5);
+        That(locked.Secrets == 2 && locked.Checks == 0 && locked.Port.Posts.SequenceEqual([A]), "A missing sign-in is asked for once");
+
+        await using var offline = new Background { Sync = () => throw new MailException("offline"), Mailboxes = [Mailbox("work", id: A, revision: R1, notify: true)] };
+        await offline.Tick(0);
+        for (int i = 0; i < 5; i++) await offline.Tick(5);
+        That(offline.Checks == 0 && offline.Port.Posts.SequenceEqual([A]), "After a failed sync nothing is checked");
+    }
+
+    private static async Task ReplyPause()
+    {
+        await using var window = await Background.Stale();
+        long until = window.Clock.Now + 600;
+        window.Check = _ => { window.RetryAfter = until; throw new MailException("rateLimited"); };
+        await window.Tick(5);
+        That(window.Pump.PausedUntil("work")?.ToUnixTimeSeconds() == until && window.Port.Posts.SequenceEqual([A]), "The provider asked to wait");
+        window.Mailboxes = [Mailbox("work", id: B, revision: R2, notify: true)];
+        window.Outbox = [new("work", "d1", "Quote", window.Clock.Now, "queued")];
+        window.Pump.Request();
+        await window.Tick(590);
+        That(window.Checks == 1 && window.Syncs == 1, "Neither a check nor a sync breaks the pause");
+        window.RetryAfter = null;
+        await window.Tick(5);
+        That(window.Checks == 1 && window.Syncs == 2, "The sync resumes on time");
+
+        await using var known = await Background.Stale();
+        known.RetryAfter = known.Clock.Now + 400;
+        for (int i = 0; i < 5; i++) await known.Tick(5);
+        That(known.Checks == 0 && known.Secrets == 1 && known.Port.Posts.SequenceEqual([A]), "A pause from another request holds before any token is needed");
+    }
+
+    private static async Task ReplyWithdrawn()
+    {
+        foreach (var gone in new[] { Mailbox("work"), Mailbox("work", false), Mailbox("work", id: A, revision: R1) })
+        {
+            await using var window = await Background.Stale();
+            // Changed after the last look at the alerts, so the pump still expects one.
+            window.Mailboxes = [gone];
+            await window.Tick(5);
+            await window.Tick(5);
+            That(window.Checks == 0 && window.Secrets == 1 && window.Port.Posts.Count == 0, "Answered, turned off or announced meanwhile");
+        }
+        await using var swapped = await Background.Stale();
+        swapped.Secret = (_, _) =>
+        {
+            swapped.Mailboxes = [Mailbox("work", id: B, revision: R2, notify: true)];
+            return Task.FromResult("made up");
+        };
+        await swapped.Tick(5);
+        That(swapped.Checks == 0 && swapped.Port.Posts.Count == 0, "A different alert arrived while waiting for credentials");
+        await swapped.Tick(5);
+        That(swapped.Checks == 1 && swapped.Port.Posts.SequenceEqual([B]), "Only the new group got checked and posted");
+
+        await using var removed = await Background.Stale();
+        (removed.Accounts, removed.Mailboxes) = ([], []);
+        await removed.Tick(5);
+        That(removed.Checks == 0 && removed.Secrets == 1, "Removed mailbox");
+    }
+
+    private static async Task ReplyInterrupted()
+    {
+        await using var window = await Background.Stale();
+        var asked = new TaskCompletionSource();
+        window.Secret = async (_, ct) =>
+        {
+            if (window.Secrets > 2) return "made up";
+            asked.SetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return "";
+        };
+        window.Clock.Now += 5;
+        var run = window.Run();
+        await asked.Task;
+        await window.Alerts.Reconcile();
+        That(window.Pump.Running && window.Port.Posts.Count == 0, "No alert during the check");
+        await window.Run();
+        That(window.Secrets == 2, "A second run does not start beside it");
+        window.Pump.Request();
+        // Well before the check's own time limit.
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+        await window.Alerts.Reconcile();
+        That(window.Checks == 0 && window.Syncs == 2 && window.Port.Posts.SequenceEqual([A]), "Refresh gets its sync at once");
+    }
+
+    private static async Task ReplyClosing()
+    {
+        await using var window = await Background.Stale();
+        using var stop = new CancellationTokenSource();
+        var asked = new TaskCompletionSource();
+        window.Secret = async (_, ct) => { asked.SetResult(); await Task.Delay(Timeout.Infinite, ct); return ""; };
+        window.Clock.Now += 5;
+        var run = window.Run(stop.Token);
+        await asked.Task;
+        stop.Cancel();
+        await Canceled(run);
+        await window.Alerts.Reconcile();
+        That(!window.Pump.Running && window.Checks == 0 && window.Syncs == 1 && window.Port.Posts.Count == 0, "An ended pump asks nothing and announces nothing");
+        for (int i = 0; i < 10; i++) await window.Tick(5);
+        That(window.Secrets == 2, "And does not try again before the next sync");
+
+        var gone = await Background.Stale();
+        await gone.Mail.DisposeAsync();
+        try { await gone.Run(); That(false, "A closed store has to end the run"); }
+        catch (ObjectDisposedException) { }
+        That(gone.Checks == 0 && gone.Secrets == 1 && !gone.Pump.Running, "A closed store is not checked");
     }
 
     private static async Task Native()

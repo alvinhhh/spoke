@@ -120,8 +120,8 @@ class ReminderWorker(context: Context, parameters: WorkerParameters) : Coroutine
         if (!supportsAlerts) return Result.success()
         val host = applicationContext as Host
         return try {
-            host.alerts(false, host.engine(false))?.reconcile()
-            Result.success()
+            val again = host.alerts(false, host.engine(false))?.checkDue(host) == true
+            if (again && runAttemptCount < 3) Result.retry() else Result.success()
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
     }

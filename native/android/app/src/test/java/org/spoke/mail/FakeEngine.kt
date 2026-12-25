@@ -157,6 +157,13 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             if (accounts.none { it.id == id }) accounts += account
             json(accounts.first { it.id == id })
         }
+        "checkReplies" -> {
+            val mailbox = account(request.text("accountId"))
+            val field = if (mailbox.provider.standard) "appPassword" else "token"
+            if (mailbox.sample || request.keys != setOf("op", "accountId", field)) throw MailError("wrongAccount")
+            if (mailbox.provider.standard && request.text(field) != accepted) throw MailError("unauthorized")
+            json(sync(mailbox.id))
+        }
         "sync", "backgroundSync", "remoteSearch" -> {
             if (account(request.text("accountId")).provider.standard) throw MailError("wrongAccount")
             json(sync(request.text("accountId")))

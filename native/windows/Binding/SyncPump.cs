@@ -9,7 +9,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private sealed class Lane
     {
         public DateTimeOffset Next, Retry, Blocked, LastAttempt;
-        public bool Pulling;
+        public bool Pulling, Checked;
         public long Completed;
         public int Failures;
         public string? Problem;
@@ -17,16 +17,24 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
 
     private const int Pages = 3;
     private static readonly TimeSpan Soon = TimeSpan.FromSeconds(5), Longest = TimeSpan.FromMinutes(15);
+    // How old an attempt may be for a new alert, how near a sync makes a check pointless, and how long a check may take.
+    private static readonly TimeSpan Recent = TimeSpan.FromMinutes(1), Near = TimeSpan.FromSeconds(30), CheckLimit = TimeSpan.FromMinutes(1);
     private readonly TimeProvider clock = time ?? TimeProvider.System;
     private readonly Dictionary<string, Lane> lanes = [];
 
     private long revision;
+    private HashSet<string> awaited = [];
+    private CancellationTokenSource? checking;
 
     public TimeSpan Interval { get; set; } = TimeSpan.FromMinutes(1);
     public bool Running { get; private set; }
     public string? Problem(string accountId) => lanes.GetValueOrDefault(accountId)?.Problem;
     public DateTimeOffset? PausedUntil(string accountId) =>
         lanes.TryGetValue(accountId, out var lane) && lane.Blocked > clock.GetUtcNow() ? lane.Blocked : null;
+
+    // The mailboxes whose new follow-up alert waits for a recent attempt. Each call replaces the one before.
+    // The next Run may look for replies there, at most once between two syncs.
+    public void AwaitReplies(IEnumerable<string> accountIds) => awaited = [.. accountIds];
 
     // Avoid posting a new follow-up while the mailbox is due to refresh. This never
     // starts a sync or changes the provider's backoff. A failed attempt still counts
@@ -45,13 +53,15 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             lane.Completed == 0 || lane.Completed > before) return false;
         var now = clock.GetUtcNow();
         return now < lane.Blocked || (now < lane.Next &&
-            (lane.Failures > 0 || now - lane.LastAttempt < TimeSpan.FromMinutes(1)));
+            (lane.Failures > 0 || now - lane.LastAttempt < Recent));
     }
 
     // Refresh, a returning network or a reconnect. A pause the provider asked for still holds.
     public void Request()
     {
         foreach (var lane in lanes.Values) (lane.Next, lane.Retry, lane.Failures) = (default, default, 0);
+        // Whoever asked for mail does not wait for an alert.
+        checking?.Cancel();
     }
 
     public async Task Run(Account[] accounts, Func<Task> changed, CancellationToken ct)
@@ -66,7 +76,9 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new();
                 var now = clock.GetUtcNow();
                 if (now < lane.Blocked) continue;
-                if (now < lane.Next && (now < lane.Retry || !await MailDue(account.Id, now))) continue;
+                if (now < lane.Next && (now < lane.Retry || !await MailDue(account.Id, now)) &&
+                    !await CheckReplies(account, lane, changed, ct)) continue;
+                lane.Checked = false;
                 lane.Pulling = true;
                 lane.Completed = 0;
                 try
@@ -83,6 +95,70 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
 
     private async Task<bool> MailDue(string accountId, DateTimeOffset now) =>
         (await mail.Outbox(accountId)).Any(o => o.State == "queued" && o.Due <= now.ToUnixTimeSeconds());
+
+    // Receives only, on account of a waiting alert. The next sync keeps its time, its backoff and its reported problem,
+    // because this neither sends nor applies anything. Returns whether Request interrupted it, so that a sync follows at once.
+    private async Task<bool> CheckReplies(Account account, Lane lane, Func<Task> changed, CancellationToken ct)
+    {
+        var now = clock.GetUtcNow();
+        // After a failed sync the alert relies on cached mail already.
+        if (!awaited.Contains(account.Id) || lane.Checked || lane.Completed == 0 || lane.Failures > 0 ||
+            now - lane.LastAttempt < Recent || lane.Next - now < Near) return false;
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        checking = limit;
+        try
+        {
+            // The follow-up may have been answered, dismissed or turned off since.
+            var pending = await AlertDue(account.Id);
+            if (pending == null) return false;
+            // Another request may have been told to wait. Nothing asks for a token until then.
+            await Pause(account.Id, lane, false, now);
+            if (lane.Blocked > now) return false;
+            ct.ThrowIfCancellationRequested();
+            int arrived = 0;
+            bool limited = false;
+            if (!limit.IsCancellationRequested)
+            {
+                (lane.Checked, lane.Pulling, lane.Completed) = (true, true, 0);
+                limit.CancelAfter(CheckLimit);
+                try
+                {
+                    var access = await secret(account, limit.Token);
+                    limit.Token.ThrowIfCancellationRequested();
+                    // Token refresh can outlive the reminder or the mailbox it belongs to.
+                    // A different group must wait for a check of its own.
+                    if (await AlertDue(account.Id) != pending)
+                    {
+                        lane.Checked = false;
+                        lane.Completed = ++revision;
+                        return lane.Next == default && lane.Blocked <= clock.GetUtcNow();
+                    }
+                    arrived = (await mail.CheckReplies(account, access, limit.Token)).Changed;
+                }
+                // A failure or the time limit counts as an attempt. An ended pump does not.
+                catch (Exception e) when (e is not ObjectDisposedException && !(e is OperationCanceledException && ct.IsCancellationRequested))
+                {
+                    limited = e is MailException { Code: "rateLimited" };
+                }
+                finally { lane.Pulling = false; }
+                now = clock.GetUtcNow();
+                lane.LastAttempt = now;
+                lane.Completed = ++revision;
+                await Pause(account.Id, lane, limited, now);
+            }
+            if (arrived > 0) await changed();
+            // Only an explicit Request clears Next. Crossing an ordinary refresh boundary
+            // during an unsuccessful check never turns that check into a send.
+            return lane.Next == default && lane.Blocked <= clock.GetUtcNow();
+        }
+        finally { checking = null; }
+    }
+
+    private async Task<ReminderAlert?> AlertDue(string accountId)
+    {
+        try { return (await mail.ReminderAlerts()).SingleOrDefault(a => a.AccountId == accountId && a.Notify); }
+        catch (MailException) { return null; }
+    }
 
     private async Task Pull(Account account, Lane lane, Func<Task> changed, CancellationToken ct)
     {
@@ -111,8 +187,13 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         var wait = TimeSpan.FromSeconds(15 << lane.Failures);
         lane.Next = now + (problem != null ? Shorter(wait, Longest) : more ? Soon : Interval);
         lane.Retry = now + (problem != null ? Shorter(wait, TimeSpan.FromMinutes(1)) : Soon);
-        var after = await RetryAfter(account.Id);
-        if (after != null || problem == "rateLimited") lane.Blocked = Resume(after, now);
+        await Pause(account.Id, lane, problem == "rateLimited", now);
+    }
+
+    private async Task Pause(string accountId, Lane lane, bool limited, DateTimeOffset now)
+    {
+        var after = await RetryAfter(accountId);
+        if (after != null || limited) lane.Blocked = Resume(after, now);
     }
 
     private async Task<long?> RetryAfter(string accountId)

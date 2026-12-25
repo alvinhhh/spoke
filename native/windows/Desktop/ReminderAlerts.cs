@@ -138,7 +138,7 @@ internal sealed partial class Workspace
     }
 
     private void StartAlerts() => alerts = alertPort == null ? null : new(mail, sample, alertPort, TellDue, UntellDue,
-        replySnapshot: pump.ReplySnapshot);
+        replySnapshot: pump.ReplySnapshot, awaitReplies: pump.AwaitReplies);
 
     // Only when nothing else is shown there. Otherwise the next tick tries again.
     private bool TellDue()

@@ -66,14 +66,30 @@ internal class SampleAlerts(private val center: AlertCenter, private val selecte
     }
 }
 
-/** Observe normal syncs only. Starting an extra provider sync here could also send queued mail. */
+/** Share freshness and in-flight state between regular syncs and receive-only checks. */
 internal class AlertSync(private val online: () -> Boolean, private val elapsed: () -> Long) {
+    private val bannerInterval = 15 * 60L
     private class Attempt(val finished: Long?)
     private val attempts = mutableMapOf<String, Attempt>()
     private val running = mutableMapOf<String, Int>()
 
     @Synchronized fun begin(id: String) {
         running[id] = (running[id] ?: 0) + 1
+    }
+
+    @Synchronized fun beginCheck(id: String): Boolean {
+        if (id in running) return false
+        begin(id)
+        return true
+    }
+
+    fun stale(id: String, active: Boolean, checking: Boolean = false): Boolean {
+        if (!online()) return false
+        return synchronized(this) {
+            val last = attempts[id]?.finished
+            val interval = if (active) bannerInterval else Sync.IDLE
+            (running[id] ?: 0) == (if (checking) 1 else 0) && (last == null || elapsed() - last > interval)
+        }
     }
 
     /** Even a cancelled pass invalidates older reads, but it cannot erase another pass's result. */
@@ -92,13 +108,13 @@ internal class AlertSync(private val online: () -> Boolean, private val elapsed:
     fun eligibility(): Eligibility {
         val recent = synchronized(this) {
             val now = elapsed()
-            attempts.entries.removeAll { (_, attempt) -> attempt.finished == null || now - attempt.finished > Sync.IDLE }
+            attempts.entries.removeAll { (_, attempt) -> attempt.finished == null || now - attempt.finished > bannerInterval }
             attempts.toMap()
         }
         val connected by lazy { online() }
         return Eligibility(
             stable = { id -> synchronized(this) { id !in running && recent[id] === attempts[id] } },
-            recentOrOffline = { id -> recent[id]?.finished != null || !connected },
+            recentOrOffline = { id -> recent[id]?.finished?.let { elapsed() - it <= Sync.IDLE } == true || !connected },
         )
     }
 }
@@ -147,6 +163,64 @@ internal class ReminderAlerts(
     fun refresh() { updates.trySend(Unit) }
 
     suspend fun reconcile() = withContext(io) { lock.withLock { refreshLocked() } }
+
+    /** Only the local worker may request mail. A visible window already owns the sync loop. */
+    suspend fun checkDue(host: Host): Boolean = withContext(io) {
+        reconcile()
+        val observer = sync ?: return@withContext false
+        if (prefix != LIVE_PREFIX || engine.windows.subscriptionCount.value != 0) return@withContext false
+        val rows = engine.alertList().validated()
+        val accounts = engine.accounts().filterNot { it.sample }.associateBy { it.id }
+        val retry = withTimeoutOrNull(90_000L) {
+            var again = false
+            for (row in rows) {
+                val account = accounts[row.accountId] ?: continue
+                if (!needsCheck(row, observer)) continue
+                if (checkOne(host, account, row, observer)) again = true
+            }
+            again
+        }
+        reconcile()
+        retry ?: true
+    }
+
+    private fun needsCheck(row: AlertMailbox, observer: AlertSync, checking: Boolean = false): Boolean {
+        val id = row.id ?: return false
+        if (!row.enabled || engine.windows.subscriptionCount.value != 0 || center.access() != AlertAccess.Ready) return false
+        val active = prefix + id in center.active()
+        return (row.notify || active) && observer.stale(row.accountId, active, checking)
+    }
+
+    private suspend fun checkOne(host: Host, account: Account, row: AlertMailbox, observer: AlertSync): Boolean {
+        if (!observer.beginCheck(account.id)) return false
+        var attempted = false
+        try {
+            // A failed silent sign-in, provider backoff or timeout after starting a check
+            // permits a local decision. Waiting for another sync alone does not.
+            val completed = withTimeoutOrNull(20_000L) {
+                val result = host.auth.checkReplies(engine, account) {
+                    val retry = engine.status(account.id).retryAfter
+                    val current = engine.alertList().validated().singleOrNull { it.accountId == account.id }
+                    if (current == null || current.id != row.id || !needsCheck(current, observer, checking = true))
+                        return@checkReplies false
+                    attempted = true
+                    if (retry != null && retry > host.now()) throw MailError("rateLimited")
+                    true
+                }
+                attempted = result != null
+                true
+            }
+            return completed == null && !attempted
+        } catch (e: CancellationException) {
+            attempted = false
+            throw e
+        } catch (e: MailError) {
+            if (e.code == "cancelled") attempted = false
+            return !attempted
+        } finally {
+            if (observer.end(account.id, cancelled = !attempted)) refresh()
+        }
+    }
 
     /** Recheck the account and OS permission after a permission dialog or window change. */
     suspend fun set(accountId: String, enabled: Boolean): Boolean = withContext(io) {

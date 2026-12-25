@@ -38,9 +38,12 @@ A [local decision](bindings.md#follow-up-alerts) groups due reminders by mailbox
 
 Each platform waits for a recent sync attempt before showing a new alert for a connected mailbox. Offline checks rely on cached mail. When a live update spans several pages, Rust can hold an alert for up to 45 seconds from the start of that change feed. Reading years of older mail does not cause this delay. The next check may be later if the app is suspended.
 
-- On an inactive Mac a new alert can request a receive-only refresh. A displayed alert can request another check after 15 minutes. This path honors the provider's retry time. It never submits drafts, queued messages or pending mailbox actions.
-- On Android, checking for an alert observes regular syncs. It does not start a send. The worker can check cached reminders without a network.
-- On iOS, a background refresh checks the reminders after the sync attempt. On Windows an inactive window can wait for its next five-minute refresh. The in-app notice is available if Windows cannot show a banner.
+A reminder can request a receive-only check. This honors the provider's retry time. It never submits drafts, sends queued messages or applies mailbox actions.
+
+- On an inactive Mac a new alert can request a check. A displayed alert can request another check after 15 minutes.
+- On Android, the background worker can look for replies when an alert is due and the last attempt is over a minute old. It can check an existing banner again after 15 minutes. Cached reminders remain available offline.
+- On iOS, a background refresh checks reminders after its regular sync attempt.
+- On Windows, a new alert can request one check between regular refreshes when the app is inactive. A refresh due within 30 seconds takes priority. The in-app notice is available if Windows cannot show a banner.
 
 A reply can arrive while the OS is showing the banner. Spoke rechecks the group and requests removal, but cannot retract a sound or a banner someone has already seen.
 

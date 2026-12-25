@@ -1,6 +1,7 @@
 package org.spoke.mail
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -22,6 +23,7 @@ class ReminderAlertTest {
     private val sample = "spoke.follow-up.sample.$id"
     private val due = AlertMailbox("home", true, id, revision, true)
     private val off = AlertMailbox("home", false, null, null, false)
+    private val home = Account("home", Provider.gmail, "home@example.org", "Home", emptyList(), "", false)
 
     private class Center : AlertCenter {
         var permission = AlertAccess.Ready
@@ -86,6 +88,200 @@ class ReminderAlertTest {
     private fun TestScope.client(sample: Boolean = false, sync: AlertSync? = null, port: AlertCenter = center): ReminderAlerts {
         val io = StandardTestDispatcher(testScheduler)
         return ReminderAlerts(Engine(bridge, 1, io), sample, port, backgroundScope, io, sync) { scheduled += it }
+    }
+
+    @Test fun onlyTheWorkerChecksDueConnectedMailAndNeverSends() = runTest {
+        val host = testHost()
+        val alerts = client(sync = AlertSync({ true }, host::elapsed))
+        mail.accounts += home
+        for ((index, provider) in listOf(Provider.graph, Provider.imap, Provider.pop3).withIndex()) {
+            val account = home.copy(id = provider.name, provider = provider)
+            mail.accounts += account
+            rows += due.copy(accountId = account.id, id = (index + 1).toString().repeat(32))
+            if (provider.standard) host.ledger.passwords.write(account.id, mail.accepted)
+            else host.ledger.microsoft.write(account.id, "synthetic")
+        }
+        mail.accounts += home.copy(id = "disabled")
+        mail.accounts += home.copy(id = "empty")
+        mail.accounts += home.copy(id = "dismissed")
+        mail.accounts += home.copy(id = "sample", sample = true)
+        rows += listOf(off.copy(accountId = "disabled"), off.copy(accountId = "empty", enabled = true),
+            due.copy(accountId = "dismissed", id = "d".repeat(32), notify = false),
+            due.copy(accountId = "sample", id = "e".repeat(32)))
+        alerts.reconcile()
+        alerts.refresh()
+        runCurrent()
+        assertTrue(mail.operations("checkReplies").isEmpty())
+        assertTrue(center.posted.isEmpty())
+        assertFalse(alerts.checkDue(host))
+        val checks = mail.operations("checkReplies")
+        assertEquals(listOf("home", "graph", "imap", "pop3"), checks.map { it.getValue("accountId").jsonPrimitive.content })
+        for ((index, check) in checks.withIndex()) {
+            val field = if (index < 2) "token" else "appPassword"
+            assertEquals(setOf("op", "accountId", field), check.keys)
+            assertEquals(JsonPrimitive(if (index < 2) "token" else mail.accepted), check[field])
+        }
+        assertEquals(4, center.posted.size)
+        assertTrue(mail.calls.all { it.getValue("op").jsonPrimitive.content in setOf("accounts", "status", "checkReplies") })
+    }
+
+    @Test fun activeBannerIsRecheckedAfterFifteenMinutesAndWithdrawnOnReply() = runTest {
+        val host = testHost()
+        val alerts = client(sync = AlertSync({ true }, host::elapsed))
+        mail.accounts += home
+        alerts.checkDue(host)
+        assertEquals(listOf(live), center.posted)
+        advanceTimeBy(5 * 60_000L)
+        alerts.checkDue(host)
+        assertEquals(1, mail.operations("checkReplies").size)
+        mail.sync = {
+            rows = listOf(off.copy(enabled = true))
+            SyncResult(false, 1)
+        }
+        advanceTimeBy(11 * 60_000L)
+        alerts.checkDue(host)
+        assertEquals(2, mail.operations("checkReplies").size)
+        assertTrue(center.visible.isEmpty())
+        assertEquals(1, acknowledged.size)
+    }
+
+    @Test fun providerBackoffAndFailedChecksAllowLocalDecisions() = runTest {
+        val host = testHost()
+        val alerts = client(sync = AlertSync({ true }, host::elapsed))
+        mail.accounts += home
+        host.google.beforeSilent = { error("A provider in backoff cannot be contacted") }
+        mail.retryAfter = host.now() + 300
+        alerts.checkDue(host)
+        assertTrue(mail.operations("checkReplies").isEmpty())
+        assertEquals(listOf(live), center.posted)
+        advanceTimeBy(901_000)
+        rows = listOf(due.copy(id = "c".repeat(32)))
+        host.google.beforeSilent = { throw MailError("unauthorized") }
+        alerts.checkDue(host)
+        assertTrue(mail.operations("checkReplies").isEmpty())
+        assertEquals(2, center.posted.size)
+        advanceTimeBy(61_000)
+        rows = listOf(due.copy(id = "d".repeat(32)))
+        host.google.beforeSilent = {}
+        mail.sync = { throw MailError("offline") }
+        alerts.checkDue(host)
+        assertEquals(1, mail.operations("checkReplies").size)
+        assertEquals(3, center.posted.size)
+    }
+
+    @Test fun cancellationDoesNotQualifyAsAnAttemptButASilentSignInTimeoutDoes() = runTest {
+        val host = testHost()
+        val alerts = client(sync = AlertSync({ true }, host::elapsed))
+        mail.accounts += home
+        host.google.beforeSilent = { awaitCancellation() }
+        val worker = launch { alerts.checkDue(host) }
+        runCurrent()
+        worker.cancelAndJoin()
+        runCurrent()
+        assertTrue(center.posted.isEmpty())
+        alerts.checkDue(host)
+        assertEquals(listOf(live), center.posted)
+        assertTrue(mail.operations("checkReplies").isEmpty())
+    }
+
+    @Test fun workerRechecksConsentAccountAndRepliesAfterSilentSignIn() = runTest {
+        val host = testHost()
+        val alerts = client(sync = AlertSync({ true }, host::elapsed))
+        mail.accounts += home
+        host.google.beforeSilent = { rows = listOf(off) }
+        alerts.checkDue(host)
+        rows = listOf(due)
+        host.google.beforeSilent = { mail.accounts[0] = home.copy(provider = Provider.imap) }
+        alerts.checkDue(host)
+        mail.accounts[0] = home
+        host.google.beforeSilent = { rows = listOf(off.copy(enabled = true)) }
+        alerts.checkDue(host)
+        rows = listOf(due)
+        host.google.beforeSilent = { mail.accounts.clear(); rows = emptyList() }
+        alerts.checkDue(host)
+        assertTrue(mail.operations("checkReplies").isEmpty())
+        assertTrue(center.posted.isEmpty())
+    }
+
+    @Test fun workerDoesNotUseAStaleAlertAfterWaitingForAuthorization() = runTest {
+        val io = StandardTestDispatcher(testScheduler)
+        val host = testHost()
+        val engine = Engine(bridge, 1, io)
+        val alerts = ReminderAlerts(engine, false, center, backgroundScope, io, AlertSync({ true }, host::elapsed))
+        mail.accounts += home
+        val release = CompletableDeferred<Unit>()
+        var silent = 0
+        host.google.beforeSilent = { silent++; release.await() }
+        val other = launch { host.auth.search(engine, home, "synthetic") }
+        runCurrent()
+        val worker = launch { alerts.checkDue(host) }
+        runCurrent()
+        rows = listOf(off.copy(enabled = true))
+        release.complete(Unit)
+        other.join()
+        worker.join()
+        assertEquals(1, silent)
+        assertTrue(mail.operations("checkReplies").isEmpty())
+        assertTrue(center.posted.isEmpty())
+    }
+
+    @Test fun waitingForTheLockAloneDoesNotCountAsAnAttempt() = runTest {
+        val host = testHost()
+        val alerts = client(sync = AlertSync({ true }, host::elapsed))
+        mail.accounts += home
+        host.fake.accounts += home
+        host.google.beforeSilent = { awaitCancellation() }
+        val busy = launch { host.auth.search(host.engine, home, "synthetic") }
+        runCurrent()
+        assertTrue(alerts.checkDue(host))
+        busy.cancelAndJoin()
+        assertTrue(center.posted.isEmpty())
+        assertTrue(mail.operations("checkReplies").isEmpty())
+        host.google.beforeSilent = {}
+        repeat(3) { launch { alerts.checkDue(host) } }
+        runCurrent()
+        assertEquals(1, mail.operations("checkReplies").size)
+        assertEquals(listOf(live), center.posted)
+    }
+
+    @Test fun aRegularPassThatStartsDuringSignInGetsPriority() = runTest {
+        val host = testHost()
+        val observer = AlertSync({ true }, host::elapsed)
+        val alerts = client(sync = observer)
+        mail.accounts += home
+        host.google.beforeSilent = { observer.begin(home.id) }
+        alerts.checkDue(host)
+        assertTrue(mail.operations("checkReplies").isEmpty())
+        assertTrue(center.posted.isEmpty())
+        observer.end(home.id, cancelled = false)
+        alerts.checkDue(host)
+        assertEquals(listOf(live), center.posted)
+        assertTrue(mail.operations("checkReplies").isEmpty())
+    }
+
+    @Test fun workerDefersToForegroundAndRegularSyncAndUsesCachedMailOffline() = runTest {
+        val host = testHost()
+        val io = StandardTestDispatcher(testScheduler)
+        val engine = Engine(bridge, 1, io)
+        var online = true
+        val observer = AlertSync({ online }, host::elapsed)
+        val alerts = ReminderAlerts(engine, false, center, backgroundScope, io, observer)
+        mail.accounts += home
+        val window = launch { engine.windows.collect { error("A reminder cannot start a regular sync") } }
+        runCurrent()
+        alerts.checkDue(host)
+        window.cancelAndJoin()
+        observer.begin("home")
+        alerts.checkDue(host)
+        observer.end("home", cancelled = true)
+        center.permission = AlertAccess.Blocked
+        alerts.checkDue(host)
+        center.permission = AlertAccess.Ready
+        assertTrue(center.posted.isEmpty())
+        online = false
+        alerts.checkDue(host)
+        assertEquals(listOf(live), center.posted)
+        assertTrue(mail.operations("checkReplies").isEmpty())
     }
 
     @Test fun dismissedPostWithFailedAcknowledgementDoesNotReturnWhenTheGroupShrinks() = runTest {

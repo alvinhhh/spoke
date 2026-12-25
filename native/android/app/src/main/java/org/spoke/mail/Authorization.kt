@@ -154,6 +154,16 @@ internal class Authorization(
             }
         } else withToken(current) { token -> if (background) engine.backgroundSync(id, token) else engine.sync(id, token) }
     }
+    /** A reminder can disappear while waiting for the lock or for a silent sign-in. */
+    suspend fun checkReplies(engine: Engine, account: Account, needed: suspend () -> Boolean): SyncResult? = lock.withLock {
+        suspend fun current() = !account.sample && engine.accounts().any {
+            it.id == account.id && !it.sample && it.provider == account.provider && it.email == account.email
+        } && needed()
+        if (!current()) return@withLock null
+        suspend fun receive(credential: String) = if (current()) engine.checkReplies(account, credential) else null
+        if (account.provider.standard) receive(password(account.id)) else withToken(account, ::receive)
+    }
+
     /** Asks the provider for matches that are not on this device yet. Mail servers offer no such search. */
     suspend fun search(engine: Engine, account: Account, query: String): SyncResult = lock.withLock {
         val current = connected(engine, account)

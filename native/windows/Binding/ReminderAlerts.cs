@@ -34,6 +34,10 @@ public sealed partial class Mail
     // Only after Windows took the notification. A conflict means the follow-ups changed meanwhile.
     public Task AcknowledgeReminderAlert(ReminderAlert alert) =>
         Call<Unit>(new { op = "reminderAlerts", action = "acknowledge", alert.AccountId, alert.Id, alert.Revision }, lane: edits);
+    // Reads incoming mail and nothing else. It shares the lane of sync. A failure must never lead to a sync instead.
+    public Task<SyncPage> CheckReplies(Account account, string secret, CancellationToken ct = default) => account.Standard
+        ? Call<SyncPage>(new { op = "checkReplies", accountId = account.Id, appPassword = secret }, ct, refresh)
+        : Call<SyncPage>(new { op = "checkReplies", accountId = account.Id, token = secret }, ct, refresh);
 }
 
 public enum AlertAccess { Ready, Blocked, Elevated, Unsupported }
@@ -60,7 +64,7 @@ public interface IAlertPort
 // Where Windows shows nothing, the window tells it once instead. That is not acknowledged, so Windows can still take over later.
 // Access from the window dispatcher only. Nothing here throws, because an alert must not disturb mail.
 public sealed class ReminderAlerts(Mail mail, bool sample, IAlertPort port, Func<bool> tell, Action untell, TimeSpan? patience = null,
-    Func<Func<string, bool>>? replySnapshot = null)
+    Func<Func<string, bool>>? replySnapshot = null, Action<IEnumerable<string>>? awaitReplies = null)
 {
     private const int Attempts = 3;
     private readonly string store = sample ? "sample" : "live";
@@ -133,6 +137,8 @@ public sealed class ReminderAlerts(Mail mail, bool sample, IAlertPort port, Func
         accepted.IntersectWith(ids);
         Untell(id => !ids.Contains(id));
         var news = due.Where(a => a.Notify && Eligible(a.AccountId)).ToArray();
+        // What the window already told needs no further look. The next sync is enough for it.
+        awaitReplies?.Invoke(due.Where(a => a.Notify && !told.Contains(a.Id!)).Except(news).Select(a => a.AccountId).ToArray());
         bool writing = port.Posting(store);
         if (!writing && news.Length == 0 && settled?.SetEquals(ids) == true) return true;
         settled = null;

@@ -256,6 +256,12 @@ internal class Engine internal constructor(
     suspend fun backgroundSync(id: String, token: String) = request<SyncResult>("backgroundSync", refresh) {
         account(id); put("token", token)
     }
+    /** Receive only. Never submit queued messages or pending mailbox edits. */
+    suspend fun checkReplies(mailbox: Account, credential: String) = request<SyncResult>("checkReplies", refresh) {
+        if (mailbox.sample) throw MailError("wrongAccount")
+        account(mailbox.id)
+        put(if (mailbox.provider.standard) "appPassword" else "token", credential)
+    }
     /** What this device knows about an address. Nothing is sent anywhere. */
     suspend fun mailSettings(email: String) = request<MailSettings>("mailSettings") { put("email", email) }
     /** Signs in at both servers before anything is stored. */

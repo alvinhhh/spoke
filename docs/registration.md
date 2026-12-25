@@ -1,0 +1,265 @@
+# Public release and provider registration
+
+What a maintainer has to register, decide and check before a public build of Spoke connects to real mailboxes. Provider and store rules were read on 24 December 2026. Read the linked page again before acting on it.
+
+This repository contains no client IDs, and no provider or store approval is on record. A development registration can show that sign-in works. It does not permit a public release.
+
+## Status
+
+| | |
+| --- | --- |
+| Covered by automated tests | Google's desktop callback, PKCE, cancellation and token errors. The account ID and address the engine reads. Android denial, wrong account and cleanup. Windows account binding. |
+| Built without live accounts | Both Apple targets with pinned provider SDKs. Each app links to the development privacy and support pages. |
+| Not tested | Sign-in, renewal and removal using real provider registrations. Provisioned Keychain access and any store-delivered client. |
+| Missing | Release identities and provisioning, a Microsoft Store package, a verified project domain and approved store disclosures. |
+
+While the project is in development, use the repository's [privacy page](privacy.md) and [support page](support.md). Review them and replace the in-app links with the project URLs before submitting for verification.
+
+See also the [verification matrix](verification.md). These points are open, and their sections say how to settle them:
+
+- Google's [Desktop client secret](#desktop-client-secret). Test code exchange and refresh first with a development client.
+- Google's [security assessment](#security-assessment)
+- Google's rules for [stored mail and removal](#stored-mail-and-removal)
+- Sending mail to a [cloud model](#cloud-ai)
+
+## Owner actions
+
+These need a legal identity, an account or money.
+
+1. Confirm the permanent names: `org.spoke.mail.mac` on the Mac, `org.spoke.mail` on iPhone and Android, and the name Spoke. Redirects, keychains, store listings and saved mail depend on them.
+2. Choose a domain you control for the home page, privacy policy and support address.
+3. Register from accounts that belong to the project, with a second owner on each. A Microsoft registration [cannot move to another tenant](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app), and Google [emails its deadlines](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification) to project owners.
+4. Publish the [privacy policy](#privacy-policy) and a help page about deleting data.
+5. Create separate development and production registrations. Settle the open points with the development ones.
+6. Submit Google [verification](#verification) and complete Microsoft [publisher verification](#registration).
+7. Get the certificates and store accounts under [Signing and stores](#signing-and-stores). Keep keys out of the repository and record who can renew them.
+8. Submit the listings, with access for reviewers.
+
+## Registration values
+
+| | macOS | iPhone and iPad | Android | Windows |
+| --- | --- | --- | --- | --- |
+| App identifier | `org.spoke.mail.mac` | `org.spoke.mail` | `org.spoke.mail` | None |
+| Google client type | Desktop app | iOS | Android | Desktop app |
+| Google redirect | `http://127.0.0.1:<random port>/`, not registered | Reversed client ID as a URL scheme | None. Google checks the package name and certificate | Same as macOS |
+| Microsoft platform | iOS / macOS | iOS / macOS | Android | Mobile and desktop applications |
+| Microsoft redirect | `msauth.org.spoke.mail.mac://auth` | `msauth.org.spoke.mail://auth` | `msauth://org.spoke.mail/<URL-encoded signature>` | `http://localhost` |
+| Certificate that sign-in depends on | Team signature with a provisioning profile, for the keychain | Same | SHA-1 of the key that signs the installed app | None |
+
+- Every app uses the same Microsoft client ID. One registration can hold all four redirects.
+- Google wants [a client for each platform](https://developers.google.com/identity/protocols/oauth2/policies), so macOS and Windows each get a Desktop client.
+- From [Play App Signing](https://support.google.com/googleplay/android-developer/answer/9842756), collect the SHA-1 fingerprints of the keys that sign installed APKs. For hybrid signing that includes the legacy key and both Android 17+ keys. Create a Google Android client for each fingerprint. Registering just the upload key is insufficient.
+- For Microsoft, use the package and certificate hash in the Android registration to obtain the redirect. Spoke supplies one redirect per build to [MSAL](https://learn.microsoft.com/en-us/entra/msal/android/msal-configuration) and disables broker sign-in. Validate this exact combination on Play-delivered builds before release. Compatibility across signing keys is unverified.
+
+This turns a fingerprint from Play Console into the Microsoft signature:
+
+```sh
+echo "<SHA-1 fingerprint>" | tr -d ':' | xxd -r -p | openssl base64
+```
+
+For the code behind these values, see [Apple](../native/apple/Identity.md), [Android](../native/android/README.md#provider-registration-for-maintainers) and [Windows](../native/windows/README.md#registration-and-local-data).
+
+## Google
+
+### Clients
+
+1. Create a production project and a separate development project. Google [requires the split](https://developers.google.com/identity/protocols/oauth2/policies).
+2. Enable the Gmail API, choose **External**, and declare `openid`, `email` and `https://www.googleapis.com/auth/gmail.modify`.
+3. Create the clients from the table. Google shows a client secret [only once](https://support.google.com/cloud/answer/15549257), so keep the Desktop ones in the project's password manager. Spoke does not use them today.
+
+`gmail.modify` covers reading, changing, drafting and sending mail, and the mailbox address. `openid` lets the engine read the permanent account ID, `sub`, because [an address can change](https://developers.google.com/identity/openid-connect/openid-connect). The desktop and Android flows ask for `email` alongside `openid` as in Google's [basic request](https://developers.google.com/identity/openid-connect/openid-connect#sendauthrequest). On iPhone, Google's library requests the basic profile. Test each platform with a reassigned address and a denied mail scope.
+
+Together they bring up Google's [checkbox screen](https://developers.google.com/identity/protocols/oauth2/resources/granular-permissions), where someone can continue without ticking Gmail. Spoke treats that as denied access. Its message should say to sign in again and tick the box.
+
+### Desktop client secret
+
+**Open.** On macOS and Windows, Spoke uses PKCE and sends no `client_secret`. Google's [installed-app guide](https://developers.google.com/identity/protocols/oauth2/native-app) marks the field optional. For renewal, it exempts Android, iOS and Chrome clients by name, but not Desktop ones. Developers [report](https://discuss.google.dev/t/desktop-oauth-pkce-exchange-returns-invalid-request-after-successful-loopback-callback-with-no-client-secret/390526) that new Desktop clients fail with `client_secret is missing`.
+
+Test a development client on both systems, including a renewal after the access token expires. If it works, change nothing. If Google refuses it:
+
+- **macOS** can use an [iOS client](https://developers.google.com/identity/sign-in/ios/start-integrating) through Google Sign-In. The iPhone sign-in code would have to be extended to the Mac.
+- **Windows** has no such library. Google [lists](https://developers.google.com/identity/protocols/oauth2/resources/loopback-migration) a Universal Windows Platform client type, but the guide does not explain it, so ask Google whether it fits. Otherwise add the Desktop secret at build time as a value that is not confidential. Google says an installed app's secret [is not treated as one](https://developers.google.com/identity/protocols/oauth2), but its [policy](https://developers.google.com/identity/protocols/oauth2/policies) keeps client credentials out of public repositories.
+
+### Verification
+
+`gmail.modify` is a [restricted scope](https://developers.google.com/workspace/gmail/api/auth/scopes), so a public app needs [Google's review](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification). Email clients are an [approved use](https://developers.google.com/workspace/workspace-api-user-data-developer-policy).
+
+1. Verify the domain and publish the home page and privacy policy on it.
+2. Pass brand verification. Google estimates 2 to 3 business days.
+3. Explain why a narrower scope is not enough. Spoke reads, archives, labels, drafts and sends.
+4. Attach an unlisted YouTube video in English. It must show the app name on the consent screen, the client ID in the address bar, and mail in use on every client. Delete clients that are not ready.
+5. Answer Google's emails. Google [estimates six weeks](https://support.google.com/cloud/answer/13463817), without a guarantee.
+
+Test in the development project. An unverified project is limited to [100 users in its lifetime](https://support.google.com/cloud/answer/15549945), and in Testing status access expires after 7 days. Never ship a new scope before Google approves it.
+
+### Security assessment
+
+**Open.** Google's pages differ. The [developer guide](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification) requires a yearly assessment for apps that can access restricted data from or through a third-party server. The [Help Center](https://support.google.com/cloud/answer/13465431) describes one for every app with restricted scopes. Google says when to start. Any fee goes to an independent assessor.
+
+| Where Gmail data goes | Plan |
+| --- | --- |
+| Only to the device, including a model that runs there. This is the current app. | Describe it in the submission and ask whether an assessment applies. Do not claim an exemption, or pay for an assessment, before Google answers. |
+| To a cloud model, directly or through another program on the computer | Assume an assessment. See [Cloud AI](#cloud-ai). |
+| Through a relay run by the project | Assume an assessment. Even a wake-up signal involves user data, because each [Gmail notification](https://developers.google.com/workspace/gmail/api/guides/push) contains the address. |
+| Through a relay that someone hosts themselves | They need their own Google project and build. Gmail [notifies only the project](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users/watch) that made the request. |
+
+No relay exists in the code. Google recommends polling for installed apps, which is what Spoke does. Ask again whenever a server is added.
+
+### Stored mail and removal
+
+**Open.** Two rules do not quite fit an offline mail client.
+
+- **Offline copies.** The [Workspace policy](https://developers.google.com/workspace/workspace-api-user-data-developer-policy) allows email clients, but also rules out permanent copies and long-lived caches. Describe the encrypted local store in the submission and ask the reviewer to confirm it.
+- **Revoking access.** Google asks apps to [revoke tokens they no longer need](https://developers.google.com/identity/protocols/oauth2/policies). Removing an account clears only this device. Revoking would [sign Spoke out everywhere](https://developers.google.com/identity/protocols/oauth2/native-app), because it applies to the whole project. Offer it as a separate choice with that warning, or link to [Google's connections page](https://myaccount.google.com/connections).
+
+### Workspace accounts
+
+Third-party apps are allowed by default. An administrator can [restrict Gmail](https://knowledge.workspace.google.com/admin/apps/control-which-apps-access-google-workspace-data), which blocks Spoke until they trust its client IDs. Publish the IDs on the help page, as [Google suggests](https://developers.google.com/identity/protocols/oauth2/production-readiness/google-workspace).
+
+## Microsoft
+
+### Registration
+
+1. [Register](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app) in a work tenant the project will keep. Choose **Any Entra ID Tenant + Personal Microsoft accounts**.
+2. Add the redirects under the platforms in the table. Do not add a Web platform or a client secret.
+3. Add the delegated Graph permissions `User.Read`, `Mail.ReadWrite` and `Mail.Send`. Microsoft's library adds `offline_access`, which keeps people signed in.
+4. Set a publisher domain and complete [publisher verification](https://learn.microsoft.com/en-us/entra/identity-platform/publisher-verification-overview). It is free, but needs a verified Microsoft partner account and a domain other than `onmicrosoft.com`.
+
+### Consent
+
+These permissions do not [need an administrator by definition](https://learn.microsoft.com/en-us/graph/permissions-reference), and they work with personal accounts. In a work tenant, its policy decides.
+
+- **Expect administrator approval.** Microsoft's [managed policy](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/manage-app-consent-policies), the default for new tenants, does not let people approve `Mail.ReadWrite` themselves. It exempts six named mail clients. The page describes no way to join them and no exception for verified publishers.
+- **Verify the publisher anyway.** Otherwise tenants with risk-based consent [stop people from approving](https://learn.microsoft.com/en-us/entra/identity-platform/publisher-verification-overview) most new apps that ask for more than a basic profile.
+- **Help administrators.** Publish the client ID, the permissions and the [approval link](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/grant-admin-consent): `https://login.microsoftonline.com/<tenant>/adminconsent?client_id=<client ID>`.
+- **Managed devices may not work.** Some tenants accept only [managed devices or approved apps](https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-conditional-access-grant). On Android and Windows, Spoke signs in without Microsoft's broker app, so such a policy may block it. Test before promising support.
+
+### Terms
+
+The [Microsoft API terms](https://learn.microsoft.com/en-us/legal/microsoft-apis/terms-of-use) limit mail access to sync and backup unless the customer specifically allows more. They also require deleting data when someone uninstalls the app. macOS and Windows keep Spoke's files after that, so the help page must explain how to delete them.
+
+## Cloud AI
+
+**Open.** No real mail goes to a cloud model today. The ChatGPT and Claude Code features accept only the sample mailbox ([gate](../crates/plan/src/sample.rs)). Suggestions for real mail are written on the device.
+
+- **Training is ruled out.** Google [prohibits](https://developers.google.com/workspace/workspace-api-user-data-developer-policy) training any model on Gmail data beyond that person's own. Microsoft's terms do not mention AI. They allow only what the customer has expressly permitted, so treat training the same way.
+- **Answering a request with Gmail data is unclear.** The same policy allows sending data out for a visible feature with consent, and names AI summaries as an approved use. Google's [FAQ](https://support.google.com/cloud/answer/13463817) allows only "personalized" models, which run on the device or are tailored to one person or organization. A general cloud model may not qualify.
+- **Answering a request with Microsoft data** needs the customer's specific permission.
+
+Before enabling a cloud model for real mail:
+
+1. Record its retention, human access and training terms for the exact account type and interface.
+2. Ask Google in writing whether it may receive Gmail data and whether that needs an assessment. Keep the answer.
+3. Ask for permission in the app, for each mailbox, naming the company that receives the mail. Apple's [guideline 5.1.2](https://developer.apple.com/app-store/review/guidelines/) requires disclosure and explicit permission for third-party AI.
+4. Update the privacy policy and every store declaration.
+
+If an answer is missing, leave it off.
+
+## Privacy policy
+
+Host it on the same domain as the home page. Link it from the home page, Google's consent screen, each store listing and each app. It must cover:
+
+- what Spoke reads, keeps on the device and sends, and to whom
+- that Gmail data follows Google's [Limited Use rules](https://developers.google.com/workspace/workspace-api-user-data-developer-policy)
+- how long mail is kept, how to delete it, and how to withdraw access at [Google](https://myaccount.google.com/connections), [Microsoft personal accounts](https://account.live.com/consent/Manage) and [work accounts](https://myapps.microsoft.com)
+
+All clients describe mail access and the local copy before sign-in. Verify the disclosure on the installed build, including reconnect and adding a second account.
+
+## Building with client IDs
+
+Keep the IDs in a private build environment. Google's [API terms](https://developers.google.com/terms) do not allow them in open source projects. Build the engine first with `scripts/build-rust.sh`. The commands below have not been run with real IDs.
+
+**macOS and iPhone** need different Google IDs. Use the pinned packages in `native/apple/Package.resolved` and the checked build script. From the repository root, export the Microsoft application ID and the ten-character development team ID. Supply the corresponding Google client ID for each target.
+
+```sh
+export SPOKE_APPLE_SPEC=registered.yml SPOKE_DISTRIBUTION=1
+export DEVELOPMENT_TEAM="<team ID>" SPOKE_MICROSOFT_CLIENT_ID="<Microsoft client ID>"
+SPOKE_GOOGLE_CLIENT_ID="<macOS client ID>" scripts/build-apple.sh macos Release
+SPOKE_GOOGLE_CLIENT_ID="<iOS client ID>" \
+  SPOKE_GOOGLE_REVERSE_ID="<reversed iOS client ID>" scripts/build-apple.sh ios Release
+```
+
+The script checks the settings, bundle identifiers, callback schemes, SDKs and required resources. It builds an ad hoc Mac app and an unsigned iOS app. Configure the team's profiles, [Keychain groups](https://learn.microsoft.com/en-us/entra/msal/objc/howto-v2-keychain-objc) and release identities in Xcode before archiving. Inspect each signed product's entitlements and the privacy report for the app and SDKs. Test a clean install, upgrade and reinstall. Confirm which items survive each step and check that a locked device never causes a replacement key to be created.
+
+**Android** contains no Google ID, because Google finds the client by package name and certificate. The bundle comes out unsigned.
+
+```sh
+cd native/android
+./gradlew :app:bundleRelease -Pspoke.distribution=true -Pspoke.googleRegistered=true \
+  -Pspoke.microsoftClientId="<Microsoft client ID>" \
+  -Pspoke.microsoftSignature="<Base64 SHA-1>"
+```
+
+**Windows** produces an unsigned ZIP.
+
+```sh
+pwsh -NoProfile -File native/windows/build.ps1 -Distribution -GoogleClientId "<Windows client ID>" -MicrosoftClientId "<Microsoft client ID>"
+```
+
+## Signing and stores
+
+| Route | Needs | Spoke still lacks |
+| --- | --- | --- |
+| Mac download | Developer ID signature, hardened runtime and [notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). The keychain needs an access group [allowed by a provisioning profile](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains). | Entitlements, profile and notarization |
+| Mac App Store | [App Sandbox](https://developer.apple.com/app-store/review/guidelines/) and App Review | A test in the sandbox |
+| App Store | [Xcode 26 and the iOS 26 SDK](https://developer.apple.com/support/upcoming-requirements/), a [privacy manifest](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api), a [privacy label](https://developer.apple.com/app-store/app-privacy-details/) and [encryption answers](https://developer.apple.com/documentation/security/complying-with-encryption-export-regulations), because Spoke includes SQLCipher | Review of the bundled manifest, privacy answers and the encryption entry in `Info.plist` |
+| Google Play | [Play signing](https://support.google.com/googleplay/android-developer/answer/9842756), a [Data safety form](https://support.google.com/googleplay/android-developer/answer/10787469) and [reviewer access](https://support.google.com/googleplay/android-developer/answer/9859455). Personal accounts opened after 13 November 2023 also need [12 testers for 14 days](https://support.google.com/googleplay/android-developer/answer/14151465). | Release signing |
+| Android download | Your own signing key and [developer verification](https://developer.android.com/developer-verification), which is starting region by region. Losing the key ends updates. | Release signing |
+| Windows download | A [trusted certificate](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options). New files can still show a [SmartScreen warning](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation). | A signing step |
+| Microsoft Store | An MSIX, which Microsoft signs, or an [MSI or EXE](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options) that you sign. Generative AI must be [disclosed](https://learn.microsoft.com/en-us/windows/apps/publish/store-policies). | Either package |
+
+Give each store a test mailbox without real mail. Apple accepts a [demo mode](https://developer.apple.com/app-store/review/guidelines/) instead only if it agrees beforehand (2.1), so ask whether the sample inbox qualifies. Mail clients are exempt from Apple's rule about offering another login (4.8).
+
+## Forks and development builds
+
+Do not reuse Spoke's client IDs, name, icon or domain. Approval belongs to a registration, so a public fork needs its own.
+
+1. Change the identifiers:
+   - `PRODUCT_BUNDLE_IDENTIFIER` for both apps in `native/apple/project.yml`
+   - `applicationId` in `native/android/app/build.gradle.kts`
+   - the `SpokeMail` folder and mutex in `native/windows/Desktop/App.cs`, and the same folder in `crates/plan-vault/src/dpapi.rs`. Otherwise the fork opens the official app's data.
+   - the service names in `crates/plan-vault/src/keychain.rs` and `crates/handoff/src/ipc/mod.rs`
+2. Create a Google project and a Microsoft registration with those identifiers.
+3. Choose who can use the Google project:
+   - **Only you:** [Personal mode](https://support.google.com/cloud/answer/15544987) needs no review and does not expire. It works only for the account that created it and can never become a public app.
+   - **Named testers:** External, in Testing. Up to 100 people, who sign in again every 7 days.
+   - **One Workspace organization:** Internal.
+   - **Everyone:** your own verification.
+4. Build with your own values and run the [live checks](#live-checks).
+
+## Recovery
+
+Use **Sign in again** in Settings. Do not remove the account as a fix, because that also deletes its local mail and drafts. Spoke hides provider error text, but the browser usually shows the code.
+
+| What happens | Likely cause | What to do |
+| --- | --- | --- |
+| The mailbox address changed | The same provider account has a new primary address | Confirm both addresses in Settings, sign in again and review held drafts before sending |
+| Spoke says sign-in is not set up | The build has no ID for that provider | Build again with the values above |
+| `redirect_uri_mismatch`, AADSTS50011, AADSTS700016 or AADSTS50194 | The redirect, signature, client ID or account type differs from the registration | Compare it with the [table](#registration-values) |
+| On Mac or Windows, the browser says to return to Spoke, then Spoke says the action is unavailable | Google refused to exchange the code | See [Desktop client secret](#desktop-client-secret) |
+| Access is denied although the person agreed | Gmail was not ticked | Sign in again and tick it |
+| Gmail asks for sign-in every 7 days | The Google project is in Testing | Expected in development |
+| `admin_policy_enforced` | A Workspace administrator restricts Gmail | Ask them to trust the client ID |
+| AADSTS65001 or AADSTS90094 | The tenant needs administrator approval | Send the [approval link](#consent) |
+| AADSTS53003 | The tenant's access policy blocks the sign-in | Ask the administrator |
+| AADSTS7000218 | Microsoft expects a secret, probably because the redirect is registered as Web | Move it to the platform in the table |
+| Sign-in ends after a password change or a long break | Google drops access [unused for six months](https://developers.google.com/identity/protocols/oauth2), Microsoft [after 90 days](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens) | Sign in again |
+| `deleted_client` | Google [deletes clients](https://support.google.com/cloud/answer/15549257) unused for six months | Restore it within 30 days. After that, ship a build with a new one. |
+| Google sign-in works in a local Android build but not from Play | Play's certificates are not registered | Add a Google client for each fingerprint |
+| A registered Mac build cannot open its mail | The signature does not allow the keychain group | Fix the signature. Never create a new key for existing mail. |
+| Google rejects the review | The reasons are in Google's email | Gmail access stops, and saved mail stays on the device. Correct the points and submit again. |
+| A signing key or client secret leaks | | Replace it. Report exposed mail to `security@google.com` or `secure@microsoft.com`. |
+
+## Live checks
+
+Run these for both providers on every system, with the signed and installed app and test mailboxes only.
+
+- Connect, cancel and refuse. With Google, also leave Gmail unticked.
+- Reconnect an existing mailbox and pick another account. Spoke must refuse the mismatch and keep the original mailbox. Use Add account to connect a second mailbox separately.
+- Change a test account's primary address. Confirm both addresses, reconnect and verify the mailbox still has its signature and drafts. Pending sends must stop. Give the old address to a separate test identity and verify that it receives neither old drafts nor access to the original cache.
+- For Microsoft, test a mailbox where the [SMTP address and sign-in name](https://learn.microsoft.com/en-us/graph/api/resources/user?view=graph-rest-1.0) differ. A change in the sign-in name alone must never offer a new sender.
+- Restart, wait until the access token expires, and sync.
+- Withdraw access at the provider and sign in again. Drafts must still be there.
+- Remove the account. Its mail and saved sign-in must be gone from the device.
+- Use a Workspace account, a Microsoft 365 tenant with the default consent policy, and one that requires a managed device.
+- On Android, install the same release from a Play test track on Android 16 and 17. Record the OS version and installed signing certificates, compare them with Play Console and check the Google registrations. Match the MSAL redirect to the registered package and hash. Test return from the browser and silent renewal on both. Hold distribution if either version fails. A locally signed APK cannot establish this.

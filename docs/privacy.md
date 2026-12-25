@@ -1,0 +1,53 @@
+# Privacy and data flows
+
+Development builds, 24 December 2026. This guide covers the source in [alvinhhh/spoke](https://github.com/alvinhhh/spoke). A fork or a service you choose can handle data differently. For the status of each app, see [verification](verification.md). A distributor must identify its operator, publish contact details, and review its final build and disclosures before launch.
+
+## Reading and sending mail
+
+There is no Spoke account or required Spoke mail server. The app communicates with the mail provider you choose. Connecting lets it read and organize mail, keep a local copy, and submit messages you choose to send. A provider can see your account, requests, network address and timing.
+
+| Destination | What goes there |
+| --- | --- |
+| Google | Google sign-in and Gmail operations under `gmail.modify`. Spoke uses identity information to associate a stable account with its mailbox. |
+| Microsoft | Microsoft sign-in, basic profile lookup and Graph mail operations. The delegated permissions include `User.Read`, `Mail.ReadWrite` and `Mail.Send`. |
+| Other mail service | The selected IMAP or POP3 server receives the username and app password over TLS. SMTP submission uses the configured outgoing server. Check **both** hosts before connecting. |
+| Message recipients | The sending identity, message headers, content, selected attachments and any receipt or tracking option you selected. Recipients can retain or share what they receive. |
+
+Google and Microsoft sign-in require a registered build. A connection can remain authorized between launches. Opening an account can trigger refreshes, submitted edits, provider draft saves and work you previously queued. A provider search sends query terms to eligible providers. Local searches use the device index. Calendar, contacts and access to other apps are unnecessary for mail.
+
+Spoke’s use and transfer of information from Google Workspace APIs will adhere to the [Google Workspace API User Data and Developer Policy](https://developers.google.com/workspace/workspace-api-user-data-developer-policy), including its Limited Use requirements. Spoke does not sell mail, target ads with it or train a general model on it. Real provider data is excluded from the experimental model routes below.
+
+## On this device
+
+The app keeps a catalog and separate encrypted mailbox databases. They contain cached messages and attachment data, a full-text index, draft revisions, pending operations, reminders, preferences and enabled local features. SQLCipher protects those databases at rest. The app can read them while it is running. The encryption does not protect data on an already compromised or unlocked device.
+
+Apple Keychain, Android Keystore-backed storage and Windows DPAPI protect keys or credential records on their respective platforms. The provider’s SDK or system browser may also retain a sign-in session. Keychain and browser state can survive an uninstall.
+
+Selecting an attachment lets Spoke read the selected file. Files you export, text you copy, data sent through the share sheet, screenshots, OS backups and notification previews can remain outside the encrypted database. Choose notification visibility in system settings. Background refresh depends on the OS. No push relay is required.
+
+Spoke does not send message text to product analytics or a crash reporting service. System crash diagnostics and reports you submit separately are outside the mail engine. Use synthetic data for bug reports. [Support](support.md)
+
+## Optional writing features
+
+- Local rules and on-device suggestions work on the selected mailbox. A style profile is derived from the sent examples you select. Prepared replies are optional. Suggestions must be reviewed and can be discarded. A suggestion cannot authorize a send or change the recipient.
+- On supported devices, the [device model](device-model.md) processes an approved request locally. The feature can be unavailable even if the OS supports it.
+- The development [ChatGPT plan](chatgpt-api.md), [endpoint](endpoints.md), [Claude Code handoff](handoff-api.md) and [paired desktop](paired-device-api.md) routes are restricted to sample mail. Keep instructions and edits fictional too. Pasted text can be part of the approved request. Attachments are excluded. A model request can disclose the instructions and displayed excerpts to the chosen service or computer. Its operator controls retention and access and may charge for the request. A local program can contact the cloud. Spoke never substitutes a paid API when another route fails.
+- The paired desktop feature needs the camera only to scan a code, uses a trusted local network and requires approval on both ends. Pairing keys and removal records use separate encrypted stores. Revoke a device or turn pairing off to stop future use. Revocation cannot withdraw text already seen on the other device.
+- The [installed Codex route](local-codex.md) is disabled until its isolation requirements can be met. No CLI sign-in file is imported.
+
+## Remote content and read receipts
+
+The mail reader renders inert text and limited styles. It never loads a remote image. A sender can request a read receipt. The app does not send one automatically.
+
+Outgoing image tracking is optional. Spoke ships without a service address. When you explicitly configure a service, image tracking is initially selected and can be disabled per mailbox or message. An enabled outgoing message can carry a unique remote image. Its service and network intermediaries can observe requests from a recipient, proxy or scanner, including IP address and time. Spoke’s [reference service](open-service.md) records the first load time and expires events after 14 days. A load does not establish that a person read the message. No recipient address or message text is passed to the service by the app.
+
+Requesting a [standard receipt](tracking.md) is a separate choice. It adds a header with the return address. The recipient can decline it. Disabling or disconnecting image tracking does not delete earlier images. Revoke them from history before removing the mailbox. An unconfirmed deletion can be retried.
+
+## Stop access or remove data
+
+1. In Outbox, check scheduled and uncertain sends first. Cancel any still-pending work you no longer want. Save unsent text elsewhere if needed. A message already accepted by a provider cannot be recalled from here.
+2. In Settings, turn off writing features, clear the style profile, revoke paired devices or disconnect an endpoint as desired. You can revoke an API key at its issuer. Removing a key here does not cancel a subscription or erase data another operator has received.
+3. Remove the mailbox from **Settings → Accounts**. Review the warning for unsent work. Removal deletes the local mailbox, index, local style and account credentials. If storage or the credential vault is locked, unlock it and finish cleanup. Mail and drafts already at the provider remain there. Delete them at the provider if needed. Repeat on other devices.
+4. Remove the provider grant separately under [Google connections](https://myaccount.google.com/connections), [Microsoft personal app consent](https://account.live.com/consent/Manage) or [Microsoft work and school apps](https://myapps.microsoft.com). For another provider, revoke the app password. An organization may require administrator assistance.
+
+Mail can remain cached while the mailbox is connected. Removing files from a live device cannot guarantee their erasure from older backups, the provider, previously exported copies or recipients’ devices. See [private security reporting](../SECURITY.md) for unintended access or disclosure.

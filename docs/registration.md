@@ -110,7 +110,9 @@ No relay exists in the code. Google recommends polling for installed apps, which
 **Open.** Two rules do not quite fit an offline mail client.
 
 - **Offline copies.** The [Workspace policy](https://developers.google.com/workspace/workspace-api-user-data-developer-policy) allows email clients, but also rules out permanent copies and long-lived caches. Describe the encrypted local store in the submission and ask the reviewer to confirm it.
-- **Revoking access.** Google asks apps to [revoke tokens they no longer need](https://developers.google.com/identity/protocols/oauth2/policies). Removing an account clears only this device. Revoking would [sign Spoke out everywhere](https://developers.google.com/identity/protocols/oauth2/native-app), because it applies to the whole project. Offer it as a separate choice with that warning, or link to [Google's connections page](https://myaccount.google.com/connections).
+- **Revoking access.** Google asks apps to [revoke tokens they no longer need](https://developers.google.com/identity/protocols/oauth2/policies). Removing an account clears only this device. Revoking would [sign Spoke out everywhere](https://developers.google.com/identity/protocols/oauth2/native-app), because it applies to the whole project. The account settings link to [Google linked apps](https://myaccount.google.com/linkedapps). Test [removal at Google](https://support.google.com/accounts/answer/13533235?hl=en) with two installed clients. Confirm the behavior of each refresh and recovery flow.
+
+Spoke opens only a fixed provider address. It supplies no account hint, token or return URL and cannot tell whether the user revoked access in the browser. Test switching the active browser account before visiting these pages. For Microsoft, test both [personal accounts](https://account.live.com/consent/Manage) and [work or school permissions](https://support.microsoft.com/en-us/accounts-billing/work-school/edit-or-revoke-application-permissions-in-the-my-apps-portal), including administrator-granted permissions that users cannot revoke themselves.
 
 ### Workspace accounts
 

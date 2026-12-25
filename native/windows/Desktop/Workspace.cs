@@ -524,7 +524,10 @@ internal sealed partial class Workspace : Window
     private async Task Remove(Account account)
     {
         if (Removing()) return;
-        var text = "This deletes its mail, snippets and saved sign-in from this device. Mail at the provider stays.";
+        var text = "This deletes mail, snippets and the saved sign-in from this device. Mail stays with your provider. ";
+        text += account.Standard
+            ? "Your app password may still work elsewhere. You can revoke it with your provider."
+            : "Spoke’s permissions and sign-ins on other devices may remain active. Review access with your provider.";
         // Only this device can check or revoke them, so that has to come first.
         int? live = await LiveImages(account);
         if (live == null) text += "\n\nSpoke couldn’t check for tracked images that are still active. It can’t revoke them once the mailbox is removed.";

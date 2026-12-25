@@ -114,6 +114,28 @@ internal sealed partial class Workspace
         return Setting(title, detail, toggle);
     }
 
+    private async Task ReviewAccess(ProviderAccess access)
+    {
+        try
+        {
+            if (await Windows.System.Launcher.LaunchUriAsync(access.Page)) return;
+        }
+        catch (Exception) { }
+        Notify($"Couldn’t open the browser. Go to {access.Page} to review access.", InfoBarSeverity.Error);
+    }
+
+    private Button AccessButton(Account account, ProviderAccess[] pages)
+    {
+        const string label = "Review provider access";
+        var spoken = label + " for " + account.Email;
+        if (pages.Length == 1) return Action(label, spoken, () => ReviewAccess(pages[0]));
+        var menu = new MenuFlyout();
+        foreach (var page in pages) menu.Items.Add(Choice(page.Label, () => ReviewAccess(page)));
+        var button = new DropDownButton { Content = label, Flyout = menu };
+        AutomationProperties.SetName(button, spoken);
+        return button;
+    }
+
     private async Task<StackPanel> MailboxSettings(Account account)
     {
         var state = await mail.Status(account.Id);
@@ -156,6 +178,7 @@ internal sealed partial class Workspace
             await ShowSettings();
         }));
         if (!account.Sample && account.Kind != null) actions.Add(Action("Sign in again", "Sign in to " + account.Email + " again", () => FindAddress(() => SignInAgain(account))));
+        if (ProviderAccess.For(account) is { Length: > 0 } pages) actions.Add(AccessButton(account, pages));
         if (!account.Sample) actions.Add(Action("Remove", "Remove " + account.Email, () => Remove(account)));
         if (actions.Count > 0) section.Children.Add(Line([.. actions]));
 

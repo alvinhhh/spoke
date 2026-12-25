@@ -246,6 +246,7 @@ private fun LazyListScope.problem(vm: Mailbox) {
         if (vm.available(account.provider)) TextButton(enabled = ready && activity != null, onClick = {
             if (account.provider.standard) vm.connectServers(account) else vm.signIn(activity!!, account.provider, account)
         }) { Text("Sign in again") }
+        AccessReview(vm, account, ready)
         TextButton(enabled = ready, onClick = { vm.removal = Removal(account, unsent = false) }) { Text("Remove account") }
     }
 }

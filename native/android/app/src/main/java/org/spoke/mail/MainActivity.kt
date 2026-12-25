@@ -136,10 +136,9 @@ class MainActivity : ComponentActivity() {
             "Drafts, waiting mail or changes in $email have not reached the provider. Removing the account deletes them.",
             "Delete and remove", { vm.removal = null }) { vm.remove(removal.account, discardUnsent = true) }
         else Confirm("Remove $email?", when (removal.account.provider) {
-            Provider.pop3 -> "This deletes its mail and app password from this device, and every change you made, because those exist only here. Mail at the provider stays."
-            Provider.imap -> "This deletes its mail and app password from this device. Mail at the provider stays."
-            Provider.gmail -> "This deletes its mail from this device. Mail in Gmail stays. To also revoke Spoke’s access, remove Spoke at myaccount.google.com/connections."
-            Provider.graph -> "This deletes its mail and sign-in from this device. Mail at the provider stays."
+            Provider.pop3 -> "This deletes mail, local changes and the saved password from this device. It won’t delete server mail or revoke the app password."
+            Provider.imap -> "This deletes mail and the saved password from this device. It won’t delete server mail or revoke the app password."
+            Provider.gmail, Provider.graph -> "This deletes mail and sign-in data from this device. It won’t delete server mail or revoke Spoke’s access at ${removal.account.provider.company}."
         } + trackedImagesNote(vm, removal.account),
             "Remove", { vm.removal = null }) { vm.remove(removal.account) }
     }

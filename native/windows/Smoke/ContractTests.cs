@@ -18,7 +18,7 @@ internal static class ContractTests
         ("list updates in place", InPlace), ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
         ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
-        ("Google sign-in ends its session", GoogleSession),
+        ("Google sign-in ends its session", GoogleSession), ("provider access pages", ProviderAccessPages),
         ("edits during a slow removal", SlowRemoval),
         ("interrupted mailbox removal", InterruptedRemoval), ("removal and sign-in", RemoveAndSignIn),
         ("compose sender and thread", ComposeRules), ("saved reply continued or replaced", SavedReplies),
@@ -44,6 +44,20 @@ internal static class ContractTests
         new("w", id, "t", id, "", [], "kim@client.example", "Kim", ["sam@work.example"], [], "", "Quote", body, Start, false, false,
             "inbox", [], [], "r1");
     private static T Field<T>(JsonElement request, string name) => Wire.Read<T>(request.GetProperty(name));
+
+    private static Task ProviderAccessPages()
+    {
+        That(ProviderAccess.For(Home) is [{ Page.AbsoluteUri: "https://myaccount.google.com/linkedapps" }],
+            "Google opens connected apps without an account hint");
+        That(ProviderAccess.For(Work) is [
+            { Label: "Work or school account", Page.AbsoluteUri: "https://myapplications.microsoft.com/" },
+            { Label: "Personal Microsoft account", Page.AbsoluteUri: "https://account.live.com/consent/Manage" }],
+            "Microsoft offers both account types without an account hint");
+        foreach (var account in new[] { Sample, Work with { Sample = true }, Home with { Provider = "imap" },
+            Home with { Provider = "pop3" }, Home with { Provider = "https://example.com/" } })
+            That(ProviderAccess.For(account).Length == 0, "Sample, app password and unknown accounts have no provider access links");
+        return Task.CompletedTask;
+    }
 
     private static Task WireFormat()
     {

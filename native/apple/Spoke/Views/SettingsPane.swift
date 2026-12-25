@@ -58,6 +58,7 @@ struct SettingsPane: View {
                         }
                         if !account.sample {
                             Button("Sign in again") { model.signIn(account.provider, existing: account) }
+                            ReviewAccess(account: account)
                         }
                         Button("Signature…") { editingSignature = account }
                         Button("Snippets…") { editingSnippets = account }
@@ -111,7 +112,7 @@ struct SettingsPane: View {
         } message: { offer in
             Text("From \(offer.previousAddress)\nTo \(offer.newAddress)\n\nSaved drafts will use the new address. Queued messages will stay in Outbox for review. Sign in again to resume syncing.")
         }
-        .confirmationDialog("Remove this account?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+        .confirmationDialog("Remove from this device?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible, presenting: removing) { selected in
             Button("Remove account and unsent mail", role: .destructive) {
                 busy = true
@@ -123,7 +124,7 @@ struct SettingsPane: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { a in
-            Text("This deletes cached mail, local drafts, scheduled sends, search and style data for \(a.email) from this device. Check Drafts and Outbox first. To stop existing tracking links, revoke them in Image history before removal.")
+            Text(ProviderAccess.removalMessage(for: a))
         }
     }
 }

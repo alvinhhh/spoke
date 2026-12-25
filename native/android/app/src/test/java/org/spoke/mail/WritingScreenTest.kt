@@ -60,7 +60,7 @@ class WritingScreenTest {
 
     @Test fun preparedReplyIsReadBeforeItBecomesADraft() {
         val key = ThreadKey("work", "quote")
-        answer("predraft", """{"proposalId":"p","message":"Could you hold USD 700 for us?","sourceIds":["q2"],"revision":0,"expiresAt":${NOW + 900}}""")
+        answer("predraft", """{"proposalId":"p","message":"Could you hold USD 700 for us?","sourceIds":["q2"],"warnings":[{"kind":"amount","text":"USD 700"}],"revision":0,"expiresAt":${NOW + 900}}""")
         show(allowed = false) {
             val clock = rememberClock()
             PrepareReply(vm, writing, vm.accounts.first(), key)
@@ -71,7 +71,7 @@ class WritingScreenTest {
         vm.allowSuggestions("work", true); rule.waitForIdle()
         shown("Prepared reply"); shown("Could you hold USD 700 for us?")
         // The thread names another price.
-        shown("Not found in this thread: USD 700"); shown("Based on")
+        shown("Check the amount “USD 700” against the latest message."); shown("Based on")
         assertTrue(fake.drafts.isEmpty() && fake.operations("compose").isEmpty())
 
         answer("applySuggestion", """{"id":"draft-1","accountId":"work","threadId":"quote","to":"maya@paper.example","body":"Could you hold USD 700 for us?","revision":1}""")

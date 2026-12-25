@@ -268,7 +268,9 @@ class EditorTest {
         val it = reply()
         it.editor.edit { copy(attachments = listOf(file)) }
         it.reviewed(this)
-        val request = it.fake.operations("suggest").single().getValue("draft").jsonObject
+        val suggestion = it.fake.operations("suggest").single()
+        assertEquals("true", suggestion.getValue("hasAttachments").jsonPrimitive.content)
+        val request = suggestion.getValue("draft").jsonObject
         assertTrue(request.getValue("attachments").jsonArray.isEmpty())
         assertEquals(signature, request.getValue("body").jsonPrimitive.content)
         assertEquals(listOf("q2"), it.editor.review!!.sources.map { source -> source.id })
@@ -284,7 +286,8 @@ class EditorTest {
         // The subject, files and times can change while the text is reviewed.
         it.editor.edit { copy(subject = "Quote") }
         assertNull(it.editor.review!!.stale)
-        it.editor.review!!.text = "Does that include delivery?"
+        it.editor.editSuggestion("Does that include delivery?")
+        advanceTimeBy(200); runCurrent()
         val before = it.editor.draft
         it.editor.accept(); runCurrent()
 
@@ -411,12 +414,31 @@ class EditorTest {
         assertEquals(MailError("suggestionsOff").description, it.editor.assistProblem)
     }
 
-    @Test fun reviewPointsOutFiguresTheThreadDoesNotContain() = runTest {
+    @Test fun onlyTheNewestEditedSuggestionIsCheckedAndCanBeUsed() = runTest {
         val it = reply().reviewed(this)
         val review = it.editor.review!!
-        assertTrue(review.unsupported.isEmpty())
-        review.text = "Can you do USD 600 by Monday? Friday is too late, and USD 650 is too much."
-        assertEquals(listOf("USD 600", "Monday"), review.unsupported)
+        assertTrue(review.warnings.isEmpty())
+        it.fake.editWarnings = listOf(DraftWarning("amount", "USD 600"), DraftWarning("detail", "Monday"))
+        it.editor.editSuggestion("Can you do USD 600 by Friday?")
+        advanceTimeBy(65)
+        it.editor.editSuggestion("Can you do USD 600 by Monday?")
+        it.editor.accept(); runCurrent()
+        assertTrue(it.fake.operations("applySuggestion").isEmpty())
+        assertFalse(review.canUse)
+        advanceTimeBy(200); runCurrent()
+        assertTrue(review.canUse)
+        assertEquals(it.fake.editWarnings, review.warnings)
+        val sent = it.fake.operations("suggestionWarnings").single()
+        assertEquals(review.proposal.proposalId, sent["proposalId"]?.jsonPrimitive?.content)
+        assertEquals(review.text, sent["editedBody"]?.jsonPrimitive?.content)
+        it.editor.editSuggestion(review.proposal.message)
+        assertTrue(review.canUse)
+        assertTrue(review.warnings.isEmpty())
+        it.editor.editSuggestion("Can you do USD 600 by Thursday?")
+        it.editor.dismiss()
+        advanceTimeBy(250); runCurrent()
+        assertEquals(1, it.fake.operations("suggestionWarnings").size)
+        assertTrue(it.fake.operations("applySuggestion").isEmpty())
     }
 
     // Sending

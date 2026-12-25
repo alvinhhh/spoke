@@ -29,6 +29,31 @@ class ComposerBodyTest {
         }
     }
 
+    @Test fun comparisonKeepsBothEditableValuesAndNeverMarksASignatureOrAStaleEdit() {
+        val original = "You quoted USD 800."
+        val suggestion = "You quoted USD 650."
+        val suffix = "\n\n-- \nAlex\n-----Original Message-----\nUSD 800."
+        val change = changes(original, suggestion)
+        val mark = SpanStyle(background = Color.Yellow)
+        for ((value, style) in listOf(
+            original + suffix to bodyStyle(quiet, change.draft, mark),
+            suggestion to bodyStyle(null, change.suggestion, mark)
+        )) {
+            val output = style.filter(AnnotatedString(value))
+            assertEquals(value, output.text.text)
+            for (index in 0..value.length) {
+                assertEquals(index, output.offsetMapping.originalToTransformed(index))
+                assertEquals(index, output.offsetMapping.transformedToOriginal(index))
+            }
+            val span = output.text.spanStyles.single { it.item == mark }
+            assertEquals("You quoted USD ".length, span.start)
+            assertEquals(original.length, span.end)
+            if (value.endsWith(suffix)) assertEquals(original.length, output.text.spanStyles.single { it.item.color == quiet }.start)
+            assertTrue(style.filter(AnnotatedString("You quoted USD 900.")).text.spanStyles.isEmpty())
+            assertTrue(style.filter(AnnotatedString("")).text.spanStyles.isEmpty())
+        }
+    }
+
     @Test fun plainAndEmptyBodiesKeepTheirOriginalStyle() {
         checkBody("")
         checkBody("Hi Alex,\n\nPlease go ahead -- thanks.\n")

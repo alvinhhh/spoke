@@ -119,8 +119,7 @@ internal fun LazyListScope.preparedReply(vm: Mailbox, writing: Writing, key: Thr
         HorizontalDivider()
         Heading("Prepared reply", Modifier.padding(top = 16.dp, bottom = 4.dp))
         SelectionContainer { Text(review.text, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodyLarge) }
-        val missing = remember(review) { review.unsupported }
-        if (missing.isNotEmpty()) Problem("Not found in this thread: ${missing.joinToString()}. Check before sending.")
+        DraftWarnings(review.warnings)
         Sources(review.sources, clock, vm.now())
         FlowRow(Flush) {
             TextButton(enabled = !writing.using, onClick = { writing.use(reply) }) { Text("Use in a reply") }

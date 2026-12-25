@@ -15,14 +15,29 @@ internal class Notice(val text: String, val action: String? = null, val perform:
 
 /** A suggested message next to the draft and thread it was made for. It changes neither until someone uses it. */
 internal class Review(val proposal: Proposal, basis: Draft, val thread: List<Message>) {
-    var text by mutableStateOf(proposal.message)
+    var text by mutableStateOf(proposal.message); private set
     /** Why the suggestion can no longer be used. */
     var stale by mutableStateOf<String?>(null)
     /** What the person had already written. The suggestion replaces it. */
-    val own = BodyParts(basis.body).message.trim()
+    val own = BodyParts(basis.body).message
     val sources = proposal.sourceIds.mapNotNull { id -> thread.find { it.id == id } }
-    /** Figures that neither the thread nor the person's own text contains. */
-    val unsupported get() = unsupported(text, thread.flatMap { listOf(it.subject, it.body) } + own)
+    var warnings by mutableStateOf(proposal.warnings); private set
+    var checking by mutableStateOf(false); private set
+    var checkFailed by mutableStateOf(false); private set
+    val canUse get() = stale == null && !checking && !checkFailed && text.isNotBlank()
+
+    fun changed(value: String) {
+        text = value
+        checking = value.isNotBlank() && value != proposal.message
+        warnings = if (value == proposal.message) proposal.warnings else emptyList()
+        checkFailed = false
+    }
+
+    fun checked(result: List<DraftWarning>?) {
+        warnings = result.orEmpty()
+        checking = false
+        checkFailed = result == null
+    }
 }
 
 internal enum class Assist { Closed, Asking, Writing, Reviewing }
@@ -304,6 +319,32 @@ internal class Editor(
     var review by mutableStateOf<Review?>(null); private set
     var assistProblem by mutableStateOf<String?>(null); private set
     private var suggestion: Job? = null
+    private var checkEdit: Job? = null
+
+    fun editSuggestion(value: String) {
+        val current = review ?: return
+        if (current.stale != null || busy) return
+        checkEdit?.cancel()
+        current.changed(value)
+        if (!current.checking) return
+        val basis = draft
+        checkEdit = scope.launch {
+            delay(180)
+            fun stillCurrent() = isActive && review === current && current.text == value && current.stale == null
+            if (!stillCurrent()) return@launch
+            try {
+                val checked = engine.suggestionWarnings(current.proposal.proposalId, basis, value)
+                if (stillCurrent()) current.checked(checked)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (!stillCurrent()) return@launch
+                current.checked(null)
+                if (e is MailError && e.code in setOf("conflict", "unavailable", "denied", "wrongAccount")) {
+                    current.stale = "The draft, conversation or writing access changed."
+                }
+            }
+        }
+    }
 
     fun ask() {
         if (from.isEmpty() || busy || writer != null || pairedWriter != null || deviceWriter != null) return
@@ -351,7 +392,7 @@ internal class Editor(
     /** Puts the reviewed text in the draft. The engine checks it and stores the result in one step. */
     fun accept() {
         val current = review ?: return
-        if (current.stale != null) return
+        if (!current.canUse) return
         work {
             // No save may run beside this one, or an older version could replace the result.
             val (before, used) = writing.withLock {
@@ -377,6 +418,7 @@ internal class Editor(
 
     fun dismiss() { stopWriting(); cancelSuggestion(); assist = Assist.Closed; instruction = "" }
     private fun cancelSuggestion() {
+        checkEdit?.cancel()
         suggestion?.cancel()
         assistProblem = null
         val id = review?.proposal?.proposalId

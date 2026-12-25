@@ -111,23 +111,37 @@ class RulesTest {
         assertEquals("New\n\n-- \nAlex", BodyParts("-- \nAlex").with("New"))
     }
 
-    @Test fun changesReadInOrder() {
-        val parts = changes("Could you hold the quote until Friday?", "Could you hold the corrected quote until Monday?")
-        assertEquals("Could you hold the corrected quote until Monday?", parts.filter { it.edit != Edit.Removed }.joinToString("") { it.text })
-        assertEquals(listOf("Friday?"), parts.filter { it.edit == Edit.Removed }.map { it.text.trim() })
-        assertEquals(listOf("corrected ", "Monday?"), parts.filter { it.edit == Edit.Added }.map { it.text })
-        assertEquals(2, changes("a ".repeat(2000), "b ".repeat(2000)).size)
-        // Words of the two texts never run together.
-        assertTrue(parts.joinToString("") { it.text }.endsWith("until Friday? Monday?"))
-        val whole = "Yes please. Can we make it cheaper still?"
-        assertEquals(whole, changes(whole, "Yes please.").joinToString("") { it.text })
+    private fun WordMarks.marked() = ranges.map(text::substring)
+
+    @Test fun eachRevisionKeepsItsOwnWordsAndSpacing() {
+        val first = "Could you hold the quote until Friday?"
+        val second = "Could you hold the corrected quote until Monday?"
+        val diff = changes(first, second)
+        assertEquals(first, diff.draft.text)
+        assertEquals(second, diff.suggestion.text)
+        assertEquals(listOf("Friday?"), diff.draft.marked())
+        assertEquals(listOf("corrected", "Monday?"), diff.suggestion.marked())
+        val repeated = changes("  Please  send 👩🏽‍💻\nFriday\n", "  Please  send 🚲\nFriday\n")
+        assertEquals(listOf("👩🏽‍💻"), repeated.draft.marked())
+        assertEquals(listOf("🚲"), repeated.suggestion.marked())
+        val spaces = changes("Yes\n\nplease. ", "Yes please.")
+        assertEquals(listOf("\n\n", " "), spaces.draft.marked())
+        assertEquals(listOf(" "), spaces.suggestion.marked())
+        assertTrue(changes(first, first).unchanged)
+        assertEquals(emptyList<IntRange>(), changes(first, "").suggestion.ranges)
+        assertEquals(listOf(first), changes(first, "").draft.marked())
+        assertEquals(listOf("Yes"), changes("", "Yes").suggestion.marked())
     }
 
-    @Test fun figuresAreComparedByValue() {
-        val thread = listOf("The new quote is USD 1,650.00, due January 8. Write to desk@library.example.")
-        assertTrue(unsupported("Is $1650.00 still right for January 8?", thread).isEmpty())
-        assertEquals(listOf("USD 800", "Friday", "other@library.example"),
-            unsupported("USD 800 by Friday? I wrote to other@library.example.", thread))
+    @Test fun largeOrUnbalancedPastesMarkTheWholeReplacement() {
+        val long = "a ".repeat(500_000)
+        val short = "a"
+        val pair = changes(long, short)
+        assertEquals(listOf(long.indices), pair.draft.ranges)
+        assertEquals(listOf(short.indices), pair.suggestion.ranges)
+        assertTrue(changes(long, long).unchanged)
+        val dense = "a ".repeat(500)
+        assertEquals(listOf(dense.indices), changes(dense, dense + "b").draft.ranges)
     }
 
     @Test fun quotedHistoryIsSetApart() {

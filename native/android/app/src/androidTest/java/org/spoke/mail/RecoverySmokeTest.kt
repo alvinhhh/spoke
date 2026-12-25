@@ -151,6 +151,10 @@ class RecoverySmokeTest {
         assertTrue(proposal.message.contains("USD 650"))
         assertFalse(proposal.message.contains("800"))
         assertEquals(listOf("q2"), proposal.sourceIds)
+        assertTrue(proposal.warnings.isEmpty())
+        val wrong = engine.suggestionWarnings(proposal.proposalId, draft, "Would EUR 650 or USD 800 work by Monday?")
+        assertEquals(setOf("EUR 650", "USD 800", "Monday"), wrong.map { it.text }.toSet())
+        assertTrue(engine.suggestionWarnings(proposal.proposalId, draft, "Is USD 650 due on Friday?").isEmpty())
         val source = proposal.sourceIds.single()
         val message = engine.thread(ThreadKey("work", "quote")).single { it.id == source }
         val info = requireNotNull(message.fileAt(0))

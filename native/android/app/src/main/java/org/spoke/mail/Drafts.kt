@@ -71,44 +71,64 @@ internal fun Draft.cautions(): List<String> = buildList {
         add("The message mentions an attachment, but no file is added.")
 }
 
-internal enum class Edit { Same, Removed, Added }
-internal data class Change(val edit: Edit, val text: String)
-/** Word changes in reading order. Texts too long to compare are shown as one replacement. */
-internal fun changes(old: String, new: String): List<Change> {
-    val a = Regex("""\S+\s*""").findAll(old.trim()).map { it.value }.toList()
-    val b = Regex("""\S+\s*""").findAll(new.trim()).map { it.value }.toList()
-    if (a.size.toLong() * b.size > 1_000_000) return listOf(Change(Edit.Removed, old.trim()), Change(Edit.Added, new.trim()))
-    val common = Array(a.size + 1) { IntArray(b.size + 1) }
-    for (i in a.indices.reversed()) for (j in b.indices.reversed())
-        common[i][j] = if (a[i].trim() == b[j].trim()) common[i + 1][j + 1] + 1 else maxOf(common[i + 1][j], common[i][j + 1])
-    val result = mutableListOf<Change>()
-    fun add(edit: Edit, text: String) {
-        val last = result.lastOrNull()
-        if (last?.edit == edit) { result[result.lastIndex] = last.copy(text = last.text + text); return }
-        // Nothing follows the last word of either text, but something can follow it here.
-        if (last != null && !last.text.last().isWhitespace()) result[result.lastIndex] = last.copy(text = last.text + " ")
-        result += Change(edit, text)
-    }
-    var i = 0
-    var j = 0
-    while (i < a.size || j < b.size) when {
-        i < a.size && j < b.size && a[i].trim() == b[j].trim() -> { add(Edit.Same, b[j]); i++; j++ }
-        i < a.size && (j == b.size || common[i + 1][j] >= common[i][j + 1]) -> add(Edit.Removed, a[i++])
-        else -> add(Edit.Added, b[j++])
-    }
-    return result
+internal data class WordMarks(val text: String, val ranges: List<IntRange>)
+internal data class Comparison(val draft: WordMarks, val suggestion: WordMarks) {
+    val unchanged get() = draft.ranges.isEmpty() && suggestion.ranges.isEmpty()
 }
 
-private val FIGURE = Regex("""(?:(?:USD|EUR|GBP|JPY|CAD|AUD)\s?|[$€£¥])?\d[\d.,:/-]*%?|\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b""" +
-    """|\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\b(?=\s+\d)|\b[\w.+-]+@[\w.-]+\w""",
-    RegexOption.IGNORE_CASE)
-private fun figures(text: String) = FIGURE.findAll(text).map { it.value.trimEnd('.', ',', ':', '/', '-') }
-private fun plain(figure: String) = figure.lowercase().filterNot { it == ',' || it.isWhitespace() }
-    .let { if (it.any(Char::isDigit) && '@' !in it) it.dropWhile { c -> !c.isDigit() } else it }
-/** Amounts, dates and addresses in [text] that none of the [evidence] contains. */
-internal fun unsupported(text: String, evidence: List<String>): List<String> {
-    val known = evidence.flatMap(::figures).mapTo(HashSet(), ::plain)
-    return figures(text).filter { plain(it) !in known }.distinct().toList()
+private val word = Regex("""\S+""")
+
+/** Indices into two real strings. The editor never has to reconstruct either side from a diff. */
+internal fun changes(old: String, new: String): Comparison {
+    fun whole(text: String) = WordMarks(text, listOfNotNull(text.indices.takeUnless { it.isEmpty() }))
+    fun replacement() = Comparison(whole(old), whole(new))
+    if (old == new) return Comparison(WordMarks(old, emptyList()), WordMarks(new, emptyList()))
+
+    // Bound both tokenization and alignment during a paste or an IME edit.
+    if (old.length > 12_000 || new.length > 12_000) return replacement()
+    fun words(text: String) = word.findAll(text).take(513).toList()
+    val a = words(old)
+    val b = words(new)
+    if (a.size > 512 || b.size > 512 || a.size * b.size > 100_000) return replacement()
+
+    val common = Array(a.size + 1) { IntArray(b.size + 1) }
+    val left = a.map { it.value }
+    val right = b.map { it.value }
+    for (i in a.indices.reversed()) for (j in b.indices.reversed())
+        common[i][j] = if (left[i] == right[j]) common[i + 1][j + 1] + 1 else maxOf(common[i + 1][j], common[i][j + 1])
+
+    val removed = mutableListOf<IntRange>()
+    val added = mutableListOf<IntRange>()
+    var oldEnd = 0
+    var newEnd = 0
+    fun markGap(oldStart: Int, newStart: Int) {
+        val before = old.substring(oldEnd, oldStart)
+        val after = new.substring(newEnd, newStart)
+        if (before == after) return
+        val whitespaceOnly = before.isBlank() && after.isBlank()
+        fun mark(gap: String, offset: Int, ranges: MutableList<IntRange>) {
+            val first = if (whitespaceOnly) 0 else gap.indexOfFirst { !it.isWhitespace() }
+            if (first < 0 || gap.isEmpty()) return
+            val last = if (whitespaceOnly) gap.lastIndex else gap.indexOfLast { !it.isWhitespace() }
+            ranges += offset + first..offset + last
+        }
+        mark(before, oldEnd, removed)
+        mark(after, newEnd, added)
+    }
+
+    var i = 0
+    var j = 0
+    while (i < a.size && j < b.size) when {
+        left[i] == right[j] -> {
+            markGap(a[i].range.first, b[j].range.first)
+            oldEnd = a[i++].range.last + 1
+            newEnd = b[j++].range.last + 1
+        }
+        common[i + 1][j] >= common[i][j + 1] -> i++
+        else -> j++
+    }
+    markGap(old.length, new.length)
+    return Comparison(WordMarks(old, removed), WordMarks(new, added))
 }
 
 /** Quoted history at the end of a received message, so a long thread stays readable. */

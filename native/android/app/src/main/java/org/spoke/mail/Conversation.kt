@@ -15,6 +15,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
@@ -24,6 +25,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.draw.clip
 import android.text.format.Formatter
 import androidx.compose.ui.platform.LocalContext
@@ -329,18 +332,46 @@ internal fun Message.route() = buildString {
     }
 }
 
+@Composable internal fun DraftWarnings(warnings: List<DraftWarning>) {
+    if (warnings.isEmpty()) return
+    Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+        for (warning in warnings) {
+            val detail = "“${warning.text}”"
+            Problem(when (warning.kind) {
+                "amount" -> "Check the amount $detail against the latest message."
+                "link" -> "Check the address or file $detail."
+                "attachment" -> "The reply mentions a file, but none is attached."
+                "placeholder" -> "Replace $detail before sending."
+                "commitment" -> "Check that you intend to agree to $detail."
+                "detail" -> "$detail isn’t in the draft or its sources."
+                else -> "Check $detail before using this text."
+            })
+        }
+    }
+}
+
 /** The messages a suggestion came from, so it can be checked against them. */
-@Composable internal fun Sources(sources: List<Message>, clock: Clock, now: Long) {
-    var shown by remember { mutableStateOf<Message?>(null) }
+@Composable internal fun Sources(sources: List<Message>, clock: Clock, now: Long, conversation: (() -> Unit)? = null) {
+    var shown by remember(sources) { mutableStateOf<Message?>(null) }
+    val colors = MaterialTheme.colorScheme
     if (sources.isNotEmpty()) FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
-        Text("Based on", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("Based on", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
         sources.distinctBy { it.id }.forEach { source ->
-            TextButton(onClick = { shown = source }) { Text(source.byline(clock, now)) }
+            TextButton(onClick = { shown = source }) {
+                Text(source.byline(clock, now), Modifier.weight(1f, fill = false))
+                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = "View message", modifier = Modifier.size(18.dp))
+            }
         }
     }
     shown?.let { message ->
         AlertDialog(onDismissRequest = { shown = null }, title = { Text(message.sender) }, text = {
-            SelectionContainer(Modifier.verticalScroll(rememberScrollState())) { Text("${clock.full(message.at)}\n\n${message.body.trim()}") }
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(clock.full(message.at), style = MaterialTheme.typography.bodySmall)
+                SelectionContainer { Text(message.body.trim(), style = MaterialTheme.typography.bodyLarge, color = colors.onSurface) }
+                message.attachments.forEach { Text(safeFileName(it.name), style = MaterialTheme.typography.bodyMedium) }
+            }
+        }, dismissButton = {
+            if (conversation != null) TextButton(onClick = { shown = null; conversation() }) { Text("Conversation") }
         }, confirmButton = { TextButton(onClick = { shown = null }) { Text("Close") } })
     }
 }

@@ -77,6 +77,18 @@ class ScreenTest {
         row("Winter seed exchange").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
     }
 
+    @Test fun threadCountAndDraftStatusAreSeparate() {
+        start {
+            val row = Row("work", "quote", "Maya Patel", "Revised quote", "", NOW, true, false, 2, false,
+                "important", "", "inbox", hasDraft = true)
+            fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(row), false, false, false, 1))
+        }
+        quote.assert(hasText("(2)") and hasText("Draft"))
+            .assert(hasContentDescription("Maya Patel, 2 messages, Draft, Revised quote", substring = true))
+        fun left(text: String) = rule.onNodeWithText(text, useUnmergedTree = true).getBoundsInRoot().left
+        assertTrue(left("Draft") > left("(2)") + 48.dp)
+    }
+
     @Test fun missingMailIsMentionedAfterTheLastRow() {
         val note = "Some mail has not been downloaded yet."
         start { fake.incomplete = true }
@@ -266,7 +278,7 @@ class ScreenTest {
         tap("Turn on")
         assertEquals(setOf("work"), fake.assisted)
         tap("Suggest")
-        shown("Suggested text")
+        shown("Suggested text · Local templates")
         rule.onNode(hasText("Maya Patel", substring = true) and hasClickAction()).assertIsDisplayed()
         // One filled action at a time: sending waits until the review is over.
         rule.onNodeWithText("Simulate send").assertDoesNotExist()
@@ -279,12 +291,75 @@ class ScreenTest {
         shown("Sending (simulated)")
     }
 
+    @Test fun comparingAndEditingASuggestionLeavesTheDraftUntouchedOnDismiss() {
+        start()
+        quote.performClick(); tap("Reply")
+        val original = "Can you hold the USD 650 quote?"
+        field("Message").performTextInput(original)
+        tap("Suggest reply"); tap("Turn on"); tap("Suggest")
+        tap("Show changes")
+        shown("Current draft")
+        shown("Changes are in bold.")
+        field("Message").assertTextContains(original, substring = true)
+        val suggestion = rule.onNode(hasSetTextAction() and hasText("Thank you for the quote", substring = true))
+        suggestion.performTextReplacement(original)
+        shown("No changes")
+        tap("Hide changes")
+        rule.onNodeWithText("Current draft").assertDoesNotExist()
+        tap("Dismiss")
+        field("Message").assertTextContains(original, substring = true)
+        assertTrue(fake.operations("applySuggestion").isEmpty())
+        assertTrue(fake.outbox.isEmpty())
+    }
+
     @Test fun latestMessageStaysReadableWhileReplying() {
         start()
         quote.performClick(); tap("Reply")
         rule.onNode(hasText("Latest message", substring = true) and hasText("Maya Patel", substring = true)).performScrollTo().assertIsDisplayed()
         rule.onNode(hasText("The new quote is USD 650", substring = true)).performScrollTo().assertIsDisplayed()
         field("Message").assert(hasText("The new quote is USD 650", substring = true).not())
+    }
+
+    @Test fun reviewConversationKeepsTheOriginalDistinctAndPreservesTheDraft() {
+        start()
+        val thread = fake.readerThread(ThreadKey("work", "quote"))
+        fake.answers["replyConversation"] = Json.encodeToJsonElement(ReplyConversation(thread.reversed(), false))
+        fake.answers["replySource"] = Json.encodeToJsonElement(ReplySource(thread.first(), 1))
+        quote.performClick(); tap("Reply")
+        val body = field("Message")
+        body.performTextReplacement("Hold the quote until Friday?")
+        val selection = androidx.compose.ui.text.TextRange(5)
+        body.performTextInputSelection(selection)
+        rule.onNodeWithText("Conversation").performScrollTo().performClick()
+        shown("Conversation on this device")
+        assertTrue(fake.operations("replySource").isEmpty())
+        assertEquals("work", fake.operations("replyConversation").single().getValue("accountId").jsonPrimitive.content)
+        rule.onNode(hasText(thread.first().subject) and isHeading()).assertIsDisplayed()
+        rule.onNode(hasText("USD 800", substring = true)).performScrollTo().assertIsDisplayed()
+        tap("Show original")
+        shown("Original message")
+        shown("1 newer message in this conversation")
+        shown("USD 800")
+        tap("Review conversation")
+        shown("Conversation on this device")
+        tap("Back to draft")
+        rule.onNodeWithText("Conversation on this device").assertDoesNotExist()
+        body.assertTextEquals("Hold the quote until Friday?")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, selection))
+    }
+
+    @Test fun originalRemainsAvailableWhenTheCachedConversationCannotOpen() {
+        start()
+        val source = fake.readerThread(ThreadKey("work", "quote")).last()
+        fake.answers["replySource"] = Json.encodeToJsonElement(ReplySource(source, 0))
+        fake.failures["replyConversation"] = "unavailable"
+        quote.performClick(); tap("Reply")
+        touch("More"); tap("Review conversation")
+        shown("No messages are available on this device.")
+        tap("Show original")
+        shown("Original message")
+        tap("Back to draft")
+        field("Message").assertExists()
     }
 
     @Test fun doubtfulMessageIsQuestionedBeforeSending() {

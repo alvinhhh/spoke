@@ -160,7 +160,9 @@ enum class Group(val title: String) {
 /** A suggested message without the signature. The engine knows by [proposalId] which draft and thread it was made for. */
 @Serializable data class Proposal(
     val proposalId: String, val message: String, val sourceIds: List<String>, val revision: Long, val expiresAt: Long,
+    val warnings: List<DraftWarning> = emptyList(),
 )
+@Serializable data class DraftWarning(val kind: String, val text: String)
 @Serializable data class Summary(val text: String, val sourceIds: List<String>)
 /** One name and query, stored with every account it covers. */
 data class SavedSearch(val name: String, val query: String, val accounts: Set<String>)

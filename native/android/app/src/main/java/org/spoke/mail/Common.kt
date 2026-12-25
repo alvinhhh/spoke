@@ -132,11 +132,11 @@ private fun Modifier.maxShare(share: Float) = layout { measurable, constraints -
                     style = type.titleMedium.copy(fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal))
                 if (copies != null) Text(copies, Modifier.maxShare(0.5f).alignByBaseline(), quiet,
                     style = type.labelMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
-                if (count > 1) Text("$count", Modifier.maxShare(0.3f).alignByBaseline(), quiet,
+                if (count > 1) Text("($count)", Modifier.maxShare(0.3f).alignByBaseline(), quiet,
                     style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (hasDraft) Text("Draft", Modifier.maxShare(0.5f).alignByBaseline(), quiet,
-                    style = type.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            if (hasDraft) Text("Draft", Modifier.maxShare(0.3f).alignByBaseline().padding(end = 4.dp),
+                MaterialTheme.colorScheme.tertiary, style = type.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (time.isNotEmpty()) Text(time, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
                 style = type.bodySmall.copy(fontFeatureSettings = "tnum"), maxLines = lines, overflow = TextOverflow.Ellipsis)
         }

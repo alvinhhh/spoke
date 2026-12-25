@@ -389,9 +389,16 @@ internal class Engine internal constructor(
     /** Files stay out of the request, because suggestions never read them. */
     suspend fun suggest(draft: Draft, instruction: String) = request<Proposal>("suggest", edits) {
         account(draft.accountId); if (draft.threadId != null) put("threadId", draft.threadId)
-        put("instruction", instruction)
+        put("instruction", instruction); put("hasAttachments", draft.attachments.isNotEmpty())
         put("draft", codec.encodeToJsonElement(draft.copy(attachments = emptyList())))
     }.also { if (it.revision != draft.revision) throw MailError("conflict") }
+    /** Recheck edited text against this proposal's evidence without preparing another suggestion. */
+    suspend fun suggestionWarnings(id: String, draft: Draft, text: String) = request<List<DraftWarning>>("suggestionWarnings") {
+        account(draft.accountId); put("proposalId", id); put("editedBody", text)
+        put("hasAttachments", draft.attachments.isNotEmpty())
+        put("draft", codec.encodeToJsonElement(draft.copy(attachments = emptyList())))
+    }
+
     /**
      * Replaces the message in [draft], stores the result and returns it. Pass the whole current draft, with its files.
      * The engine refuses if the recipients, the message or the thread changed after the suggestion was made.

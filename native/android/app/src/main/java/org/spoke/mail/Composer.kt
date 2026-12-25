@@ -46,7 +46,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
@@ -62,13 +61,23 @@ import kotlinx.coroutines.launch
 private fun bodyValue(body: String) = TextFieldValue(body, TextRange(BodyParts.messageEnd(body)))
 
 /** The signature and forwarded mail remain editable in the same field, at their original offsets. */
-internal fun bodyStyle(quiet: Color) = VisualTransformation { input ->
-    val start = BodyParts.messageEnd(input.text)
-    val display = if (start == input.length) input else buildAnnotatedString {
+internal fun bodyStyle(quiet: Color?, marks: WordMarks? = null, emphasis: SpanStyle = SpanStyle()) = VisualTransformation { input ->
+    val start = if (quiet != null) BodyParts.messageEnd(input.text) else input.length
+    // The IME may have advanced past the version on which the marks were computed.
+    val active = marks?.takeIf { it.text.length == start && input.text.startsWith(it.text) }
+    val display = if (start == input.length && active?.ranges.isNullOrEmpty()) input else buildAnnotatedString {
         append(input)
-        addStyle(SpanStyle(color = quiet), start, input.length)
+        if (quiet != null && start < input.length) addStyle(SpanStyle(color = quiet), start, input.length)
+        active?.ranges?.forEach { addStyle(emphasis, it.first, it.last + 1) }
     }
     TransformedText(display, OffsetMapping.Identity)
+}
+
+@Composable private fun markedText(quiet: Color?, marks: WordMarks?): VisualTransformation {
+    val colors = MaterialTheme.colorScheme
+    return remember(quiet, marks, colors) {
+        bodyStyle(quiet, marks, SpanStyle(colors.onSecondaryContainer, fontWeight = FontWeight.Bold, background = colors.secondaryContainer))
+    }
 }
 
 internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldValue {
@@ -96,7 +105,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     var scheduling by remember { mutableStateOf(false) }
     var reminding by remember { mutableStateOf(false) }
     var inserting by remember(editor) { mutableStateOf(false) }
-    var showingOriginal by remember(editor, draft.key, draft.id, draft.revision) { mutableStateOf(false) }
+    var reading by remember(editor, draft.key, draft.id, draft.revision) { mutableStateOf<ReplyView?>(null) }
     // The encrypted draft owns the text. Keep only this editor's selection and IME session in memory.
     var input by remember(editor) { mutableStateOf(bodyValue(draft.body)) }
     val body = if (input.text == draft.body) input else bodyValue(draft.body)
@@ -124,7 +133,8 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             }, actions = {
                 Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
                 Overflow(listOfNotNull(
-                    if (draft.threadId != null) Item("Show original") { showingOriginal = true } else null,
+                    if (draft.threadId != null) Item("Review conversation") { reading = ReplyView.Conversation } else null,
+                    if (draft.threadId != null) Item("Show original") { reading = ReplyView.Original } else null,
                     if (editor.canWriteOnDevice && editor.canStartWriting)
                         Item("Write on this device") { editor.startDeviceWriting() } else null,
                     if (editor.canAskComputer && editor.canStartWriting)
@@ -168,14 +178,22 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             }
             if (editor.importing > 0) Text(if (editor.importing == 1) "Adding a file…" else "Adding ${editor.importing} files…",
                 Modifier.padding(horizontal = Edge, vertical = 16.dp), style = MaterialTheme.typography.bodyMedium)
-            Suggestions(vm, editor, clock)
-            Body(editor, body, enabled, ::update)
-            editor.latest?.let { Latest(it, clock, vm.minute) }
+            val review = editor.review
+            var comparing by remember(review) { mutableStateOf(false) }
+            val comparison = if (comparing && review != null && review.stale == null) {
+                remember(review, review.text) { changes(review.own, review.text) }
+            } else null
+            Suggestions(vm, editor, clock, comparison, { comparing = !comparing }) { reading = ReplyView.Conversation }
+            if (comparison != null) Text("Current draft", Modifier.padding(start = Edge, top = 12.dp),
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Body(editor, body, enabled, comparison?.draft, ::update)
+            if (draft.threadId != null) Latest(editor.latest, clock, vm.minute, enabled) { reading = ReplyView.Conversation }
         }
     }
 
-    if (showingOriginal && vm.editor === editor) key(editor, draft.key, draft.id, draft.revision) {
-        OriginalMessage(vm, editor, clock) { showingOriginal = false }
+    val view = reading
+    if (view != null && vm.editor === editor) key(editor, draft.key, draft.id, draft.revision) {
+        ReplyReader(vm, editor, clock, view, { reading = it }) { reading = null }
     }
     editor.deviceWriter?.let { DeviceComposer(editor, it, clock) }
     editor.writer?.let { EndpointComposer(editor, it, clock) }
@@ -329,7 +347,7 @@ private object AddressSize : TextAutoSize {
     HorizontalDivider(Modifier.padding(horizontal = Edge))
 }
 
-@Composable private fun Body(editor: Editor, value: TextFieldValue, enabled: Boolean, change: (TextFieldValue) -> Unit) {
+@Composable private fun Body(editor: Editor, value: TextFieldValue, enabled: Boolean, marks: WordMarks?, change: (TextFieldValue) -> Unit) {
     val focus = remember { FocusRequester() }
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     var focused by rememberSaveable { mutableStateOf(false) }
@@ -339,17 +357,41 @@ private object AddressSize : TextAutoSize {
             .semantics { contentDescription = "Message" }, enabled,
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
         cursorBrush = SolidColor(LocalPalette.current.unread),
-        visualTransformation = remember(quiet) { bodyStyle(quiet) },
+        visualTransformation = markedText(quiet, marks),
         keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),
         decorationBox = { text ->
             Box(Modifier.heightIn(min = 200.dp).padding(vertical = 12.dp), propagateMinConstraints = true) { text() }
         })
 }
 
-/** Keep the editor mounted and the read scoped to this dialog. Closing it cancels an unfinished lookup. */
-@Composable private fun OriginalMessage(vm: Mailbox, editor: Editor, clock: Clock, dismiss: () -> Unit) {
-    var conversation by remember { mutableStateOf(false) }
-    var cursors by remember { mutableStateOf(emptyList<ReplyCursor>()) }
+private enum class ReplyView(val title: String) { Conversation("Conversation on this device"), Original("Original message") }
+
+/** Keep the draft and its selection mounted. Only the current sheet page owns a read or file picker. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun ReplyReader(vm: Mailbox, editor: Editor, clock: Clock, view: ReplyView,
+                                    switch: (ReplyView) -> Unit, dismiss: () -> Unit) {
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    ModalBottomSheet(onDismissRequest = dismiss, sheetState = state, containerColor = MaterialTheme.colorScheme.surface) {
+        Column(Modifier.fillMaxHeight(0.94f).fillMaxWidth().semantics { paneTitle = view.title }) {
+            Box(Modifier.weight(1f)) { ReplyPage(vm, editor, clock, view) }
+            HorizontalDivider(Modifier.padding(horizontal = Edge))
+            FlowRow(CellInset, horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+                if (view == ReplyView.Original) {
+                    TextButton(onClick = { switch(ReplyView.Conversation) }) { Text("Review conversation") }
+                } else {
+                    TextButton(onClick = { switch(ReplyView.Original) }) { Text("Show original") }
+                }
+                FilledTonalButton(modifier = Modifier.padding(end = Edge - 12.dp, top = 4.dp, bottom = 4.dp),
+                    onClick = { scope.launch { state.hide(); dismiss() } }) { Text("Back to draft") }
+            }
+        }
+    }
+}
+
+@Composable private fun ReplyPage(vm: Mailbox, editor: Editor, clock: Clock, view: ReplyView) {
+    val conversation = view == ReplyView.Conversation
+    var cursors by remember(view) { mutableStateOf(emptyList<ReplyCursor>()) }
     var attempt by remember { mutableIntStateOf(0) }
     val path = cursors
     val before = path.lastOrNull()
@@ -371,65 +413,65 @@ private object AddressSize : TextAutoSize {
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { if (vm.editor === editor) problem = e.code }
         }
-        val title = if (conversation) "Cached conversation" else "Original message"
         val error = problem
         val exact = source
         val cached = page
-        AlertDialog(onDismissRequest = dismiss, text = {
-            LazyColumn(Modifier.fillMaxWidth().semantics { paneTitle = title }, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                item { Heading(title) }
-                if (before != null) item {
-                    TextButton(onClick = { cursors = path.dropLast(1) }) { Text("Newer messages") }
-                }
-                if (exact == null && cached == null) item {
-                    val text = when {
-                        error == null -> "Loading…"
-                        conversation -> when (error) {
-                            "unavailable" -> "No cached messages available."
-                            "conflict" -> "The conversation has changed."
-                            else -> "Couldn’t open the conversation."
-                        }
-                        error == "unavailable" -> "The original message is unavailable."
-                        error == "conflict" -> "The original message has changed. Check the conversation before sending."
-                        else -> "Couldn’t open the original message."
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = Edge, end = Edge, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item { Heading(view.title) }
+            if (before != null) item {
+                TextButton(onClick = { cursors = path.dropLast(1) }) { Text("Newer messages") }
+            }
+            if (exact == null && cached == null) item {
+                val text = when {
+                    error == null -> "Loading…"
+                    conversation -> when (error) {
+                        "unavailable" -> "No messages are available on this device."
+                        "conflict" -> "The conversation has changed."
+                        else -> "Couldn’t open the conversation."
                     }
-                    Text(text, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    error == "unavailable" -> "The original message is unavailable."
+                    error == "conflict" -> "The original message has changed. Check the conversation before sending."
+                    else -> "Couldn’t open the original message."
                 }
-                exact?.notice?.let { item { Text(it, style = MaterialTheme.typography.titleSmall) } }
-                if (!conversation && (exact != null || error == "unavailable" || error == "conflict")) item {
-                    TextButton(onClick = { conversation = true }) { Text("Review conversation") }
-                }
-                if (error != null) item {
-                    val restart = before != null && (error == "conflict" || error == "unavailable")
-                    TextButton(onClick = { if (restart) cursors = emptyList() else attempt++ }) {
-                        Text(if (restart) "Show newest messages" else "Retry")
-                    }
-                }
-                if (exact != null) item { ReplyMessage(vm, exact.message, clock) }
-                if (cached != null) {
-                    itemsIndexed(cached.messages) { index, message ->
-                        if (index > 0) HorizontalDivider(Modifier.padding(vertical = 12.dp))
-                        ReplyMessage(vm, message, clock)
-                    }
-                    cached.next?.let { next -> item {
-                        TextButton(onClick = { cursors = path + next }) { Text("Older messages") }
-                    } }
+                Text(text, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            }
+            exact?.notice?.let { item { Text(it, style = MaterialTheme.typography.titleSmall) } }
+            if (error != null) item {
+                val restart = before != null && (error == "conflict" || error == "unavailable")
+                TextButton(onClick = { if (restart) cursors = emptyList() else attempt++ }) {
+                    Text(if (restart) "Show newest messages" else "Retry")
                 }
             }
-        }, confirmButton = { TextButton(onClick = dismiss) { Text("Back to draft") } })
+            if (exact != null) item { ReplyMessage(vm, exact.message, clock) }
+            if (cached != null) {
+                itemsIndexed(cached.messages) { index, message ->
+                    if (index > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    ReplyMessage(vm, message, clock, showSubject = cached.messages.getOrNull(index - 1)?.subject != message.subject)
+                }
+                cached.next?.let { next -> item {
+                    TextButton(onClick = { cursors = path + next }) { Text("Older messages") }
+                } }
+            }
+        }
     }
 }
 
-@Composable private fun ReplyMessage(vm: Mailbox, message: Message, clock: Clock) {
+@Composable private fun ReplyMessage(vm: Mailbox, message: Message, clock: Clock, showSubject: Boolean = true) {
+    val type = MaterialTheme.typography
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     SelectionContainer {
         Column(Modifier.fillMaxWidth()) {
-            Text(message.subject.ifBlank { "No subject" }, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-            if (message.senderName.isNotBlank()) Text(message.senderName, Modifier.padding(top = 8.dp))
-            Text(message.from)
-            Text(clock.full(message.at), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            HorizontalDivider(Modifier.padding(vertical = 12.dp))
+            if (showSubject) Text(message.subject.ifBlank { "No subject" }, Modifier.padding(bottom = 12.dp).semantics { heading() },
+                style = type.titleLarge)
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+                Text(message.sender, Modifier.padding(end = 8.dp).semantics { heading() }, style = type.titleSmall)
+                Text(clock.full(message.at), color = quiet, style = type.bodySmall)
+            }
+            if (message.sender != message.from) Text(message.from, color = quiet, style = type.bodySmall)
+            Spacer(Modifier.height(8.dp))
             if ("spoke:body-unavailable" in message.labels) Text("Part of this message is unavailable.")
-            Text(message.body.ifBlank { "No message text" }, style = MaterialTheme.typography.bodyLarge)
+            Text(message.body.ifBlank { "No message text" }, color = MaterialTheme.colorScheme.onSurface, style = type.bodyLarge)
         }
     }
     MessageFiles(vm, message, inset = 0.dp)
@@ -439,14 +481,21 @@ private object AddressSize : TextAutoSize {
  * What the thread says now, to read while writing. It is not sent along, so it stays outside the message field.
  * The line beside it sets it apart from the signature above.
  */
-@Composable private fun Latest(message: Message, clock: Clock, now: Long) {
+@Composable private fun Latest(message: Message?, clock: Clock, now: Long, enabled: Boolean, open: () -> Unit) {
+    if (message == null) {
+        TextButton(onClick = open, enabled = enabled, modifier = Modifier.padding(start = Edge - 12.dp)) { Text("Review conversation") }
+        return
+    }
     val text = remember(message.body) { splitQuote(message.body).first }
     val line = MaterialTheme.colorScheme.outline
     Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 12.dp, bottom = 24.dp).drawBehind {
         val width = 2.dp.toPx()
         drawRect(line, Offset(if (layoutDirection == LayoutDirection.Ltr) 0f else size.width - width, 0f), Size(width, size.height))
     }.padding(start = 16.dp)) {
-        Heading("Latest message: ${message.byline(clock, now)}", Modifier.padding(bottom = 4.dp))
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+            Heading("Latest message: ${message.byline(clock, now)}")
+            TextButton(onClick = open, enabled = enabled, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("Conversation") }
+        }
         SelectionContainer {
             Text(text, Modifier.fillMaxWidth(), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
         }
@@ -503,7 +552,7 @@ private object AddressSize : TextAutoSize {
             }
             Assist.Reviewing -> {
                 TextButton(enabled = !editor.busy, onClick = editor::dismiss) { Text("Dismiss") }
-                if (editor.review?.stale == null) MainButton("Use this text", edge, !editor.busy && editor.review?.text?.isNotBlank() == true, editor::accept)
+                if (editor.review?.stale == null) MainButton("Use this text", edge, !editor.busy && editor.review?.canUse == true, editor::accept)
                 else MainButton("Ask again", edge, onClick = editor::ask)
             }
         }
@@ -513,12 +562,13 @@ private object AddressSize : TextAutoSize {
 
 @Composable private fun fieldColors() = OutlinedTextFieldDefaults.colors(cursorColor = LocalPalette.current.unread)
 
-@Composable private fun Suggestions(vm: Mailbox, editor: Editor, clock: Clock) {
+@Composable private fun Suggestions(vm: Mailbox, editor: Editor, clock: Clock,
+                                    comparison: Comparison?, compare: () -> Unit, conversation: () -> Unit) {
     val focus = LocalFocusManager.current
     val review = editor.review
     if (editor.assist != Assist.Asking && review == null) return
     Column(Modifier.fillMaxWidth().padding(horizontal = Edge, vertical = 16.dp)) {
-        if (review != null) ReviewView(editor, review, clock, vm.now())
+        if (review != null) ReviewView(editor, review, clock, vm.now(), comparison, compare, conversation)
         else {
             val reply = editor.draft.threadId != null
             OutlinedTextField(editor.instruction, { editor.instruction = it }, Modifier.fillMaxWidth(),
@@ -536,33 +586,30 @@ private object AddressSize : TextAutoSize {
     HorizontalDivider(Modifier.padding(horizontal = Edge))
 }
 
-@Composable private fun ReviewView(editor: Editor, review: Review, clock: Clock, now: Long) {
-    var compare by remember(review) { mutableStateOf(false) }
-    val colors = MaterialTheme.colorScheme
-    val own = review.own.isNotEmpty()
-    OutlinedTextField(review.text, { review.text = it }, Modifier.fillMaxWidth(), enabled = review.stale == null && !editor.busy,
-        label = { Text("Suggested text") }, supportingText = {
-            Text(if (own) "Replaces what you wrote. Your signature stays." else "Edit it here, or after you use it.")
-        }, keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences), colors = fieldColors())
+@Composable private fun ReviewView(editor: Editor, review: Review, clock: Clock, now: Long,
+                                   comparison: Comparison?, compare: () -> Unit, conversation: () -> Unit) {
+    val own = review.own.isNotBlank()
+    OutlinedTextField(review.text, editor::editSuggestion, Modifier.fillMaxWidth(), enabled = review.stale == null && !editor.busy,
+        visualTransformation = markedText(null, comparison?.suggestion),
+        label = { Text("Suggested text · Local templates") },
+        supportingText = if (!own) null else ({
+            Text(when {
+                comparison?.unchanged == true -> "No changes"
+                comparison != null -> "Changes are in bold."
+                else -> "Replaces the message. Keeps the signature and quoted mail."
+            })
+        }), keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences), colors = fieldColors())
     review.stale?.let { Problem("$it Ask again for a new one.", Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
-    val missing = remember(review.text) { review.unsupported }
-    if (missing.isNotEmpty()) Problem("Not found in this thread: ${missing.joinToString()}. Check before sending.")
-    Sources(review.sources, clock, now)
-    if (own) {
-        TextButton(onClick = { compare = !compare }, Flush) { Text(if (compare) "Hide changes" else "Show changes") }
-        if (compare) {
-            val parts = remember(review.text) { changes(review.own, review.text) }
-            Text(buildAnnotatedString {
-                parts.forEach { part ->
-                    when (part.edit) {
-                        Edit.Same -> append(part.text)
-                        Edit.Removed -> withStyle(SpanStyle(colors.onSurfaceVariant, textDecoration = TextDecoration.LineThrough)) { append(part.text) }
-                        Edit.Added -> withStyle(SpanStyle(colors.onSecondaryContainer, fontWeight = FontWeight.Bold, background = colors.secondaryContainer)) { append(part.text) }
-                    }
-                }
-            }, Modifier.semantics {
-                contentDescription = parts.filter { it.edit != Edit.Same }.joinToString(". ") { "${it.edit.name}: ${it.text.trim()}" }.ifEmpty { "No changes" }
-            }, style = MaterialTheme.typography.bodyLarge)
-        }
+    if (review.stale == null) {
+        if (review.checkFailed) {
+            Problem("Couldn’t check these changes. Try again or shorten the text.")
+            TextButton(onClick = { editor.editSuggestion(review.text) }) { Text("Check again") }
+        } else if (review.checking) {
+            Text("Checking changes…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else DraftWarnings(review.warnings)
+    }
+    Sources(review.sources, clock, now, conversation.takeIf { editor.draft.threadId != null })
+    if (own && review.stale == null) {
+        TextButton(onClick = compare, Flush) { Text(if (comparison != null) "Hide changes" else "Show changes") }
     }
 }

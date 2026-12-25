@@ -43,6 +43,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     private val groups = mutableMapOf<ThreadKey, String>()
     private val receipts = mutableMapOf<String, Pair<List<ThreadKey>, () -> Unit>>()
     private class Made(val basis: Draft, val thread: List<Message>, val text: String)
+    var editWarnings = emptyList<DraftWarning>()
     private val proposals = mutableMapOf<String, Made>()
     private val history = mutableListOf<List<ThreadKey>>()
     private var ids = 0
@@ -246,6 +247,11 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         }
         "setLocalAI" -> { if (request["enabled"] == JsonPrimitive(true)) assisted += request.text("accountId") else assisted -= request.text("accountId"); JsonNull }
         "suggest" -> suggest(request)
+        "suggestionWarnings" -> {
+            val made = proposals[request.text("proposalId")] ?: throw MailError("unavailable")
+            require(made.basis.id == request.draft().id)
+            json(editWarnings)
+        }
         "applySuggestion" -> apply(request)
         "cancelSuggestion" -> { proposals.remove(request.text("proposalId")) ?: throw MailError("unavailable"); JsonNull }
         "summary" -> {

@@ -6,6 +6,6 @@ lib="$PWD/target/$mode"
 mkdir -p "$lib"
 xcrun swiftc -swift-version 5 -target arm64-apple-macos14 -parse-as-library \
     -I crates/bridge/include -L "$lib" -lspoke -Xlinker -rpath -Xlinker "$lib" \
-    native/apple/Spoke/Mail/{MailEngine,Models}.swift native/apple/Spoke/Composer/ComposeDraft.swift \
+    native/apple/Spoke/Mail/{MailEngine,MailWindow,Models}.swift native/apple/Spoke/Composer/ComposeDraft.swift \
     native/apple/Smoke/{Recovery,Smoke}.swift -o "$lib/swift-smoke"
 "$lib/swift-smoke"

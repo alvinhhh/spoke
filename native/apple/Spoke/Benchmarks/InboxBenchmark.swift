@@ -390,8 +390,12 @@ final class InboxBenchmark {
                 try await settled(model) { model.messages.first?.threadId == other.threadId }
             }
             try await measure(model, "thread." + tasks[ordinal], target: .message(key)) {
+                #if os(iOS)
+                model.open(key, showMobile: true)
+                #else
                 model.open(key)
                 model.readSelection()
+                #endif
             }
             guard model.selection == key, model.messages.count == row.count,
                   model.messages.allSatisfy({ $0.threadId == key.threadId && $0.accountId == key.accountId }),

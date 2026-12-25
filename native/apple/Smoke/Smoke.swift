@@ -15,6 +15,13 @@ import Foundation
         let page: MailPage = try await engine!.call(.init(op: "list", limit: 2))
         let id = MailKey(accountId: "work", threadId: "quote")
         precondition(page.rows.first?.id == id && page.more && page.rows.count == 2)
+        let more = MailWindow(accountId: nil, view: .inbox, query: "", visible: page.rows.count, adding: 2)
+        let next = try await more.load { [mail = engine!] request in try await mail.call(request) }
+        let refresh = MailWindow(accountId: nil, view: .inbox, query: "", visible: 240, adding: nil)
+        let all = try await refresh.load { [mail = engine!] request in try await mail.call(request) }
+        precondition(next.rows.count == 2 && !all.more)
+        precondition(Array(all.rows.prefix(4)) == page.rows + next.rows)
+        precondition(Set(all.rows.map(\.id)).count == all.rows.count)
         let messages: [MailMessage] = try await engine!.call(.init(op: "thread", accountId: id.accountId, threadId: id.threadId))
         precondition(messages.last!.body.contains("650"))
         let found: MailPage = try await engine!.call(.init(op: "list", query: "filing renewal"))

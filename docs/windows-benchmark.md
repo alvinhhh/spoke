@@ -4,6 +4,30 @@ How to measure Spoke for Windows on 50,000 synthetic messages, and what the numb
 
 ## Input to screen with background writes
 
+The [25 December run with immediate Undo](https://github.com/alvinhhh/spoke/actions/runs/51825632452/job/160222462933) used `000555f`, build `0ba2b846` and fixture `a3402bfe`. Windows Server 2025 reported an AMD EPYC 7763, four logical processors, 16 GB RAM and Hyper-V Video. The 960 × 670 window ran at 100% scaling and 64 Hz with animations off. One launch per workload on a virtual machine cannot qualify a release.
+
+These are p95 milliseconds from scheduled input through the first matching screen copy. The larger list has 200 rows. The smaller one has 50. Each launch started with 50,000 messages after a local copy of the fixture. No network was used.
+
+| Operation | Attempts per launch | Idle | With sync |
+|---|---:|---:|---:|
+| One message | 24 | 93.9 | 98.6 |
+| Four messages | 24 | 83.5 | 96.8 |
+| Twelve messages | 24 | 86.9 | 101.6 |
+| Forty messages | 24 | 94.9 | 112.8 |
+| 120 messages | 24 | 102.8 | 103.1 |
+| Archive | 120 | 93.9 | 108.9 |
+| Archive, larger list | 120 | 94.5 | 107.9 |
+| Undo | 120 | 109.7 | 119.8 |
+| Undo, larger list | 120 | 106.7 | 120.7 |
+| Submitted search, slowest of six queries | 20 per query | 157.4 | 177.7 |
+| Typed search | 120 | 256.4 | 259.1 |
+
+The first inbox appeared in 1,963.6 ms idle and 1,206.9 ms with sync. Peak working sets were 233 and 272 MiB. The 2,665 background commits took 12.3 ms at the median and 196.4 ms at p95. During sync, the 40-message group spent 2.1 ms in the engine, 0.9 ms in the bridge, 0.7 ms decoding, 23.1 ms applying the result and 75.7 ms in the screen phase. Each column has its own p95. Across the 1,920 attempts, capturing the matching frame took 31.3 ms at the median and 44.4 ms at p95.
+
+All 480 measured Undo attempts restored the row from memory, then checked the new page against the stored result. During sync in the smaller list the row returned to the model in 21.2 ms at p95. The first matching image took 119.8 ms. The write took 280.4 ms, including a lock wait of 266.9 ms at p95. The final confirmation, which also waits for the screen to settle, took 570.0 ms. The corresponding times for the larger list were 23.8, 120.7, 27.5 and 383.2 ms. Archive writes took 234.8 and 176.0 ms. Both the display and persistence limits matter. The machine and fixture differ from the prior run.
+
+## Before restoring a row from memory
+
 The [25 December Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/51817887406/job/160197745722) used `0224f3b`, build `780bf2dd` and fixture `2548eff2`. The virtual machine reported an AMD EPYC 9V45, four logical processors, 16 GB RAM and Hyper-V Video. The 960 × 670 window used 100% scaling at 64 Hz with animations off. This run records how long the screen copy itself takes and ties the displayed message to the exact read that supplied it.
 
 These are p95 milliseconds from input to the end of the first matching screen copy. The attempts column is per launch. The larger list starts with 200 rows loaded instead of 50.

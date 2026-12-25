@@ -522,7 +522,7 @@ final class Workspace {
         preparationTask?.cancel()
         if selection != key { messages = []; summary = nil; sourceID = nil }
         selection = key
-        if showMobile { mobileThread = true }
+        if showMobile { presentMobileReader() }
         let request = MailRequest(op: "thread", accountId: key.accountId, threadId: key.threadId)
         threadTask = engine.read(request) { [weak self] (response: Result<[MailMessage], Error>) in
             guard let self else { return }
@@ -544,8 +544,16 @@ final class Workspace {
         #if os(macOS)
         readerPresented = true
         #else
-        mobileThread = true
+        presentMobileReader()
         #endif
+    }
+
+    private func presentMobileReader() {
+        // Show cached text immediately. Leave the system back gesture and
+        // its interactive transition on the navigation stack.
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { mobileThread = true }
     }
 
     func step(_ delta: Int) {

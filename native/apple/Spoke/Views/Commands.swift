@@ -50,7 +50,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
             guard let selected = model.selection else { return false }
             return !model.messages.isEmpty && (model.marked.isEmpty || model.marked == [selected])
         case .archive, .star, .read, .snooze, .move, .trash: return !model.activeKeys.isEmpty
-        case .undo: return !model.undo.isEmpty
+        case .undo: return model.canUndo
         case .next, .previous: return !model.rows.isEmpty
         default: return true
         }

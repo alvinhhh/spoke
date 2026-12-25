@@ -1,4 +1,5 @@
 #if os(macOS)
+import CoreText
 import SwiftUI
 
 /// The list and the full-width reader share their time, sender and subject
@@ -86,7 +87,10 @@ struct ConversationLine: NSViewRepresentable {
 
     final class Line: NSView {
         var content: Content? {
-            didSet { if content != oldValue { needsDisplay = true } }
+            didSet {
+                if content?.row.preview != oldValue?.row.preview { preview = nil }
+                if content != oldValue { needsDisplay = true }
+            }
         }
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -124,6 +128,40 @@ struct ConversationLine: NSViewRepresentable {
             let configuration = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
                 .applying(.init(paletteColors: [color]))
             return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(configuration)
+        }
+
+        private static let previewStyle: [NSAttributedString.Key: Any] = [
+            .font: previewFont,
+            NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
+        ]
+        private static let ellipsis = CTLineCreateWithAttributedString(
+            NSAttributedString(string: "…", attributes: previewStyle))
+        private var preview: (width: CGFloat, line: CTLine)?
+
+        // The preview is a single line. Retain just its layout while the
+        // same row is on screen. Paint it in the current appearance each time.
+        private func drawPreview(_ value: String, x: CGFloat, width: CGFloat, baseline: CGFloat) {
+            guard let context = NSGraphicsContext.current?.cgContext else { return }
+            if preview?.width != width {
+                let text = NSAttributedString(string: value, attributes: Self.previewStyle)
+                let line = CTLineCreateWithAttributedString(text)
+                let fitted = CTLineCreateTruncatedLine(line, Double(width), .end, Self.ellipsis)
+                preview = (width, fitted ?? Self.ellipsis)
+            }
+            guard let line = preview?.line else { return }
+            let matrix = context.textMatrix
+            let position = context.textPosition
+            context.saveGState()
+            context.clip(to: CGRect(x: x, y: bounds.minY, width: width, height: bounds.height))
+            context.translateBy(x: x, y: baseline)
+            context.scaleBy(x: 1, y: -1)
+            context.textMatrix = .identity
+            context.textPosition = .zero
+            Self.muted.setFill()
+            CTLineDraw(line, context)
+            context.restoreGState()
+            context.textMatrix = matrix
+            context.textPosition = position
         }
 
         override func draw(_ dirtyRect: NSRect) {
@@ -191,7 +229,7 @@ struct ConversationLine: NSViewRepresentable {
             if !row.preview.isEmpty && available > 0 {
                 let offset = ceil((subject as NSString).size(withAttributes: [.font: subjectFont]).width) + 8
                 if available - offset >= 18 {
-                    text(row.preview, start + offset, available - offset, Self.previewFont, Self.muted)
+                    drawPreview(row.preview, x: start + offset, width: available - offset, baseline: baseline)
                 }
             }
         }

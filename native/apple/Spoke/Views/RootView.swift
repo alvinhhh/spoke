@@ -68,6 +68,9 @@ struct RootView: View {
         }
         .sheet(item: $model.editor) { session in
             ComposeHost(session: session).environment(model)
+                #if os(macOS)
+                .background { ComposerQuitPolicy().allowsHitTesting(false) }
+                #endif
         }
         .modifier(MailAlert())
     }

@@ -1,0 +1,334 @@
+#if os(macOS)
+import XCTest
+import Observation
+@testable import Spoke
+
+@MainActor
+final class FinishEditingTests: XCTestCase {
+    private func withMail(_ test: @MainActor (Workspace, MailEngine) async throws -> Void) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = Workspace()
+        let engine = try await MailEngine.open(directory: directory, key: Data(repeating: 43, count: 32).base64EncodedString())
+        mail.engine = engine
+        do {
+            try await mail.installSample()
+            await wait { !mail.fetching }
+            try await test(mail, engine)
+        } catch {
+            await engine.shutdown()
+            throw error
+        }
+        await engine.shutdown()
+    }
+
+    private func wait(_ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        let deadline = Date().addingTimeInterval(15)
+        while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(condition(), "Timed out", file: file, line: line)
+    }
+
+    private func reply(in mail: Workspace, _ engine: MailEngine) async throws -> EditorSession {
+        let draft: ComposeDraft = try await engine.call(
+            .init(op: "compose", accountId: "work", threadId: "quote", mode: .reply), lane: .write)
+        return try await open(draft, in: mail)
+    }
+
+    private func open(_ draft: ComposeDraft, in mail: Workspace) async throws -> EditorSession {
+        // A reply opens only beside its own conversation.
+        if let thread = draft.threadId {
+            let row = try XCTUnwrap(mail.rows.first { $0.id.accountId == draft.accountId && $0.id.threadId == thread })
+            mail.open(row.id)
+        }
+        try await mail.present(draft, existing: false)
+        return try XCTUnwrap(mail.editor)
+    }
+
+    private func write(_ text: String, in session: EditorSession) {
+        session.draft.body = text
+        session.draft.revision += 1
+    }
+
+    private func stored(_ session: EditorSession) async -> ComposeDraft? {
+        try? await session.engine.call(.init(op: "openDraft", accountId: session.account.id, draftId: session.id), lane: .write)
+    }
+
+    /// Saves a different version, as another window would.
+    private func saveElsewhere(_ session: EditorSession) async throws {
+        var other = session.draft
+        let known = other.revision
+        other.body = "Another window"
+        other.revision += 1
+        let _: ComposeDraft = try await session.engine.call(
+            .init(op: "save", draft: other, expectedRevision: known), lane: .write)
+    }
+
+    // MARK: Finishing
+
+    func testTheLatestTextIsSavedDuringAutosaveWithoutSending() async throws {
+        try await withMail { mail, engine in
+            let session = try await reply(in: mail, engine)
+            write("First", in: session)
+            session.autosave(session.draft)
+            write("Second", in: session)
+            let outcome = await mail.finishEditing()
+            XCTAssertEqual(outcome, .finished)
+            let saved = await stored(session)
+            XCTAssertEqual(saved, session.draft)
+            XCTAssertFalse(session.inOutbox)
+            XCTAssertFalse(session.submitted)
+            let queued: [MailQueue] = try await engine.call(.init(op: "outbox", accountId: "work"))
+            XCTAssertFalse(queued.contains { $0.draftId == session.id })
+        }
+    }
+
+    func testAnUntouchedDraftIsNotStored() async throws {
+        try await withMail { mail, engine in
+            let draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: "work", mode: .new), lane: .write)
+            let session = try await open(draft, in: mail)
+            let outcome = await mail.finishEditing()
+            XCTAssertEqual(outcome, .finished)
+            let saved = await stored(session)
+            XCTAssertNil(saved)
+        }
+    }
+
+    func testAcceptedEditsFinishFirst() async throws {
+        try await withMail { mail, _ in
+            let keys = Array(mail.rows.map(\.id).prefix(2))
+            for key in keys { mail.perform(.archive, label: "Archived", on: [key]) }
+            XCTAssertTrue(mail.undo.isEmpty)
+            let outcome = await mail.finishEditing()
+            XCTAssertEqual(outcome, .finished)
+            XCTAssertEqual(mail.undo.count, keys.count)
+        }
+    }
+
+    func testARefusedEditStillSavesTheDraft() async throws {
+        try await withMail { mail, engine in
+            let session = try await reply(in: mail, engine)
+            write("Keep this", in: session)
+            mail.perform(MailAction(kind: "invalid"), label: "Invalid")
+            let refused = await mail.finishEditing()
+            XCTAssertEqual(refused, .editFailed)
+            XCTAssertNotNil(mail.failure)
+            let saved = await stored(session)
+            XCTAssertEqual(saved, session.draft)
+            // The refused edit was reported once and has nothing left to finish.
+            let again = await mail.finishEditing()
+            XCTAssertEqual(again, .finished)
+        }
+    }
+
+    func testABusyEditorIsWaitedForAndItsNewestTextSaved() async throws {
+        try await withMail { mail, engine in
+            let session = try await reply(in: mail, engine)
+            write("First", in: session)
+            session.busy = true
+            var outcome: EditingOutcome?
+            Task { outcome = await mail.finishEditing() }
+            try await Task.sleep(for: .milliseconds(60))
+            XCTAssertNil(outcome)
+            write("Second", in: session)
+            session.busy = false
+            await wait { outcome != nil }
+            XCTAssertEqual(outcome, .finished)
+            let saved = await stored(session)
+            XCTAssertEqual(saved?.body, "Second")
+        }
+    }
+
+    func testNewWorkAcceptedDuringFlushIsAlsoDrained() async throws {
+        try await withMail { mail, engine in
+            let session = try await reply(in: mail, engine)
+            write("First", in: session)
+            // The first change to save status happens inside flush(). Hold the
+            // editor as a concurrent queue or close would, then edit once more.
+            withObservationTracking {
+                _ = session.status
+            } onChange: {
+                MainActor.assumeIsolated {
+                    session.busy = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(35))
+                        session.draft.body = "Last"
+                        session.draft.revision += 1
+                        session.busy = false
+                    }
+                }
+            }
+            let result = await mail.finishEditing()
+            XCTAssertEqual(result, .finished)
+            XCTAssertFalse(session.busy)
+            let saved = await stored(session)
+            XCTAssertEqual(saved?.body, "Last")
+        }
+    }
+
+    func testADiscardedDraftIsNotSavedAgain() async throws {
+        try await withMail { mail, engine in
+            let session = try await reply(in: mail, engine)
+            write("Saved", in: session)
+            try await session.flush()
+            write("Not saved", in: session)
+            session.finish(discard: true, in: mail)
+            let outcome = await mail.finishEditing()
+            XCTAssertEqual(outcome, .finished)
+            XCTAssertNil(mail.editor)
+            let saved = await stored(session)
+            XCTAssertNil(saved)
+        }
+    }
+
+    func testASaveRefusedWhileQueuedElsewhereSucceedsOnRetry() async throws {
+        try await withMail { mail, engine in
+            let session = try await reply(in: mail, engine)
+            write("Ready", in: session)
+            try await session.flush()
+            let ready = session.draft
+            let queued: MailQueue = try await engine.call(
+                .init(op: "queue", draft: ready, sender: session.sender, expectedRevision: ready.revision), lane: .write)
+            write("One more line", in: session)
+            let refused = await mail.finishEditing()
+            XCTAssertEqual(refused, .draftFailed)
+            XCTAssertTrue(mail.editor === session)
+
+            let _: ComposeDraft = try await engine.call(
+                .init(op: "cancelSend", accountId: "work", draftId: session.id, expectedRevision: ready.revision, ticket: queued.ticket),
+                lane: .write)
+            let retried = await mail.finishEditing()
+            XCTAssertEqual(retried, .finished)
+            let saved = await stored(session)
+            XCTAssertEqual(saved, session.draft)
+        }
+    }
+
+    // MARK: Quitting
+
+    func testOnlyTheComposerDefersSheetTerminationToTheDelegate() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 220, height: 120),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.preventsApplicationTerminationWhenModal = true
+        let observer = ComposerQuitPolicy.Observer(frame: .zero)
+        window.contentView?.addSubview(observer)
+        XCTAssertFalse(window.preventsApplicationTerminationWhenModal)
+        observer.removeFromSuperview()
+        XCTAssertTrue(window.preventsApplicationTerminationWhenModal)
+    }
+
+    func testRejectedEditSurvivesScopeChangeAndExistingError() async throws {
+        try await withMail { mail, _ in
+            mail.failure = "Unrelated problem"
+            mail.perform(MailAction(kind: "invalid"), label: "Invalid")
+            mail.navigate(.inbox, account: "personal")
+            let result = await mail.finishEditing()
+            XCTAssertEqual(result, .editFailed)
+            let retry = await mail.finishEditing()
+            XCTAssertEqual(retry, .finished)
+        }
+    }
+
+    func testQuittingIsImmediateWithoutAMailbox() {
+        let quit = QuitDelegate()
+        XCTAssertEqual(quit.requestQuit { _ in XCTFail("Already answered") }, .terminateNow)
+        let mail = Workspace()
+        quit.attach(mail) { XCTFail("Nothing to show") }
+        XCTAssertEqual(quit.requestQuit { _ in XCTFail("Already answered") }, .terminateNow)
+    }
+
+    func testAConflictCancelsQuitUntilTheTextIsKept() async throws {
+        try await withMail { mail, engine in
+            let session = try await reply(in: mail, engine)
+            write("Shared", in: session)
+            try await session.flush()
+            try await saveElsewhere(session)
+            write("My version", in: session)
+
+            let quit = QuitDelegate()
+            var shown = 0
+            var answers = [Bool]()
+            quit.attach(mail) { shown += 1 }
+            XCTAssertEqual(quit.requestQuit { answers.append($0) }, .terminateLater)
+            await wait { !answers.isEmpty }
+            XCTAssertEqual(answers, [false])
+            XCTAssertEqual(shown, 1)
+            XCTAssertTrue(mail.editor === session)
+            XCTAssertTrue(session.needsRecovery)
+            XCTAssertNotNil(session.failure)
+            XCTAssertEqual(session.draft.body, "My version")
+            let other = await stored(session)
+            XCTAssertEqual(other?.body, "Another window")
+
+            session.resolveConflict(keepCopy: true, in: mail)
+            await wait { mail.editor == nil }
+            XCTAssertEqual(quit.requestQuit { answers.append($0) }, .terminateLater)
+            await wait { answers.count == 2 }
+            XCTAssertEqual(answers, [false, true])
+            XCTAssertEqual(shown, 1)
+        }
+    }
+
+    func testASlowStoreCancelsQuitAndExplains() async throws {
+        try await withMail { mail, engine in
+            let session = try await reply(in: mail, engine)
+            write("Waiting", in: session)
+            session.busy = true
+            let quit = QuitDelegate(attempt: LeaveAttempt(limit: .milliseconds(30)))
+            quit.attach(mail) {}
+            var answers = [Bool]()
+            XCTAssertEqual(quit.requestQuit { answers.append($0) }, .terminateLater)
+            await wait { !answers.isEmpty }
+            XCTAssertEqual(answers, [false])
+            XCTAssertNotNil(session.failure)
+            session.busy = false
+            await wait { session.status.save == .saved }
+            XCTAssertEqual(answers, [false])
+        }
+    }
+
+    func testOneAnswerPerAttemptAndANewAttemptAfterwards() async {
+        let attempt = LeaveAttempt()
+        var release = false
+        var runs = 0
+        var answers = [EditingOutcome]()
+        XCTAssertTrue(attempt.begin({
+            runs += 1
+            while !release { try? await Task.sleep(for: .milliseconds(2)) }
+            return .draftFailed
+        }) { answers.append($0) })
+        XCTAssertFalse(attempt.begin({ runs += 1; return .finished }) { answers.append($0) })
+        release = true
+        await wait { !answers.isEmpty }
+        XCTAssertEqual(answers, [.draftFailed])
+        XCTAssertTrue(attempt.begin({ runs += 1; return .finished }) { answers.append($0) })
+        await wait { answers.count == 2 }
+        XCTAssertEqual(answers, [.draftFailed, .finished])
+        XCTAssertEqual(runs, 2)
+    }
+
+    func testALateResultCannotAnswerANewerAttempt() async throws {
+        let attempt = LeaveAttempt(limit: .milliseconds(500))
+        var release = false
+        var late = false
+        var answers = [EditingOutcome]()
+        XCTAssertTrue(attempt.begin({
+            while !release { try? await Task.sleep(for: .milliseconds(2)) }
+            late = true
+            return .finished
+        }) { answers.append($0) })
+        await wait { answers == [.slow] }
+        var releaseSecond = false
+        XCTAssertTrue(attempt.begin({
+            while !releaseSecond { try? await Task.sleep(for: .milliseconds(2)) }
+            return .draftFailed
+        }) { answers.append($0) })
+        release = true
+        await wait { late }
+        try await Task.sleep(for: .milliseconds(10))
+        XCTAssertEqual(answers, [.slow])
+        releaseSecond = true
+        await wait { answers.count == 2 }
+        XCTAssertEqual(answers, [.slow, .draftFailed])
+    }
+}
+#endif

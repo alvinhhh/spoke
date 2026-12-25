@@ -160,7 +160,8 @@ final class Workspace {
     var searchScope: String { selectedAccount?.shortName ?? "All accounts" }
     var heading: String { query.isEmpty ? folder.title : "Search" }
     private struct UndoEntry {
-        let id: String
+        let token = UUID()
+        var id: String?
         let accounts: Set<String>
         let anchor: MailKey?
         func applies(to scope: String?) -> Bool {
@@ -169,8 +170,15 @@ final class Workspace {
         }
     }
     private var undoEntries = [UndoEntry]()
-    var undo: [String] { undoEntries.filter { $0.applies(to: accountId) }.map(\.id) }
-    @ObservationIgnored private var undoing = Set<String>()
+    var undo: [String] { undoEntries.filter { $0.applies(to: accountId) }.compactMap(\.id) }
+    var canUndo: Bool { undoEntries.contains { $0.applies(to: accountId) && !undoing.contains($0.token) } }
+    private var undoing = Set<UUID>()
+    @ObservationIgnored private var editTask: Task<Void, Never>?
+    var hasPendingEdits: Bool { editTask != nil }
+    @ObservationIgnored private var editFailures: UInt64 = 0
+    // The list remains a real store snapshot. Skip departing rows until the next snapshot omits them.
+    private var departing = Set<MailKey>()
+    private var navigableRows: [MailRow] { departing.isEmpty ? rows : rows.filter { !departing.contains($0.id) } }
     @ObservationIgnored private var needsReload = false
     @ObservationIgnored private var scopeGeneration: UInt64 = 0
     @ObservationIgnored private var previousSearchFocus: MailKey?
@@ -344,6 +352,7 @@ final class Workspace {
         let running = [remoteTask, syncTask]
         for task in running { task?.cancel() }
         for task in running { await task?.value }
+        guard await waitForEdits() else { throw MailFailure(code: "conflict") }
         do {
             let status: MailStatus = try await engine.call(.init(op: "status", accountId: account.id))
             guard status.addressChange == offer, offer.matches(account), accounts.contains(account),
@@ -373,6 +382,7 @@ final class Workspace {
         let running = [remoteTask, syncTask]
         for task in running { task?.cancel() }
         for task in running { await task?.value }
+        guard await waitForEdits() else { throw MailFailure(code: "conflict") }
         var cleanupFailure: MailFailure?
         do { try await access.remove(account, discard: discard, engine: engine) }
         catch let error as MailFailure where error.code == "cleanup" { cleanupFailure = error }
@@ -389,6 +399,7 @@ final class Workspace {
 
     func navigate(_ view: MailView, account: String?, search: String = "") {
         scopeGeneration &+= 1
+        departing.removeAll()
         if replyListAccount != nil { sheet = nil; replyListAccount = nil }
         if accountId != account {
             notice = nil
@@ -423,6 +434,7 @@ final class Workspace {
     func search(_ input: String) {
         guard query != input else { return }
         scopeGeneration &+= 1
+        departing.removeAll()
         if query.isEmpty { previousSearchFocus = selection }
         readerPresented = false
         preparationTask?.cancel()
@@ -446,6 +458,7 @@ final class Workspace {
         needsReload = false
         guard let engine, !accounts.isEmpty else { rows = []; fetching = false; return }
         let expected = sequence
+        let focusVersion = selectionVersion
         let offset = nextPage ? rows.count : 0
         let limit = nextPage ? 60 : min(200, max(60, rows.count))
         let request = MailRequest(op: "list", accountId: accountId, view: folder, query: query, limit: limit, offset: offset)
@@ -471,13 +484,15 @@ final class Workspace {
                 more = page.more
                 incomplete = page.incomplete
                 offline = page.offline
+                if !departing.isEmpty { departing.formIntersection(rows.map(\.id)) }
                 if !marked.isEmpty { marked.formIntersection(rows.map(\.id)) }
                 if let key = selection, !rows.contains(where: { $0.id == key }) { selection = nil; messages = [] }
                 #if os(macOS)
-                if let focus, rows.contains(where: { $0.id == focus }) {
+                if let focus, selectionVersion == focusVersion, rows.contains(where: { $0.id == focus }) {
                     open(focus)
-                } else if selection == nil, !rows.isEmpty {
-                    open(rows[min(preferred ?? 0, rows.count - 1)].id)
+                } else if selection == nil {
+                    let candidates = navigableRows
+                    if !candidates.isEmpty { open(candidates[min(preferred ?? 0, candidates.count - 1)].id) }
                 }
                 #endif
                 if searchChange && !query.isEmpty && !isSample { remoteSearch() }
@@ -487,7 +502,7 @@ final class Workspace {
     }
 
     func open(_ key: MailKey, showMobile: Bool = false) {
-        guard let engine, rows.contains(where: { $0.id == key }) else { return }
+        guard let engine, !departing.contains(key), rows.contains(where: { $0.id == key }) else { return }
         threadTask?.cancel()
         messageGeneration += 1
         let generation = messageGeneration
@@ -521,6 +536,7 @@ final class Workspace {
     }
 
     func step(_ delta: Int) {
+        let rows = navigableRows
         guard !rows.isEmpty else { return }
         let index = rows.firstIndex { $0.id == selection } ?? (delta > 0 ? -1 : 0)
         let target = min(rows.count - 1, max(0, index + delta))
@@ -529,28 +545,66 @@ final class Workspace {
     }
 
     func perform(_ action: MailAction, label: String, on keys: [MailKey]? = nil) {
-        change(.init(op: "mutate", keys: keys ?? activeKeys, action: action), label: label)
+        change(.init(op: "mutate", keys: keys ?? activeKeys, action: action), label: label,
+               advance: keys == nil && marked.isEmpty && !selecting && action.kind == "archive")
     }
 
     func snooze(to date: Date, keys: [MailKey]? = nil) {
         change(.init(op: "snooze", keys: keys ?? activeKeys, until: Int64(date.timeIntervalSince1970)), label: "Snoozed")
     }
 
-    private func change(_ request: MailRequest, label: String) {
-        guard let engine, let keys = request.keys, !keys.isEmpty else { return }
+    private func change(_ request: MailRequest, label: String, advance: Bool = false) {
+        guard let engine, !removingAccount, !changingAddress, let keys = request.keys, !keys.isEmpty else { return }
         let index = rows.firstIndex { $0.id == selection }
         let anchor = selection.flatMap { keys.contains($0) ? $0 : nil }
         let scope = scopeGeneration
-        Task {
+        let wasReading = readerPresented
+        var advanced: MailKey?
+        #if os(macOS)
+        if advance, folder == .inbox, query.isEmpty, let anchor, let index {
+            guard departing.insert(anchor).inserted else { return }
+            advanced = anchor
+            readerPresented = false
+            let next = rows[(index + 1)...].first { !departing.contains($0.id) }
+                ?? rows[..<index].last { !departing.contains($0.id) }
+            if let next { open(next.id) }
+            else {
+                threadTask?.cancel()
+                selection = nil
+                messages = []
+                summary = nil
+                sourceID = nil
+            }
+        }
+        #endif
+        let version = selectionVersion
+        let entry = UndoEntry(id: nil, accounts: Set(keys.map(\.accountId)), anchor: anchor)
+        undoEntries.append(entry)
+        let previous = editTask
+        editTask = Task {
+            await previous?.value
+            defer {
+                // A rejected or unchanged edit consumes only its own queued Undo.
+                if let pending = undoEntries.firstIndex(where: { $0.token == entry.token && $0.id == nil }) {
+                    undoEntries.remove(at: pending)
+                    if scope == scopeGeneration, let advanced {
+                        departing.remove(advanced)
+                        if selectionVersion == version, rows.contains(where: { $0.id == advanced }) {
+                            open(advanced)
+                            readerPresented = wasReading
+                        }
+                    }
+                }
+            }
+            guard engine === self.engine, undoEntries.contains(where: { $0.token == entry.token }) else { return }
             do {
                 let receipt: MailReceipt = try await engine.call(request, lane: .write)
-                guard receipt.changed > 0 else { return }
-                let affected = Set(keys.map(\.accountId))
-                guard affected.isSubset(of: accounts.map(\.id)) else { return }
-                undoEntries.append(UndoEntry(id: receipt.receipt, accounts: affected, anchor: anchor))
-                if undoEntries.count > 50 { undoEntries.removeFirst() }
+                guard receipt.changed > 0, engine === self.engine, entry.accounts.isSubset(of: accounts.map(\.id)),
+                      let pending = undoEntries.firstIndex(where: { $0.token == entry.token }) else { return }
+                undoEntries[pending].id = receipt.receipt
+                trimUndoHistory()
                 if scopeGeneration == scope {
-                    marked.removeAll()
+                    marked.subtract(keys)
                     if let selected = selection, keys.contains(selected), ["archive","trash","move"].contains(request.action?.kind ?? "") || request.op == "snooze" {
                         mobileThread = false
                         readerPresented = false
@@ -562,7 +616,19 @@ final class Workspace {
                     return
                 }
                 announce(label + (receipt.changed > 1 ? " · \(receipt.changed) threads" : ""), receipt: receipt.receipt)
-            } catch { show(error) }
+            } catch {
+                if engine === self.engine {
+                    editFailures &+= 1
+                    if scope == scopeGeneration { show(error) }
+                }
+            }
+        }
+    }
+
+    private func trimUndoHistory() {
+        let completed = undoEntries.filter { $0.id != nil && !undoing.contains($0.token) }
+        if completed.count > 50, let oldest = completed.first {
+            undoEntries.removeAll { $0.token == oldest.token }
         }
     }
 
@@ -570,7 +636,7 @@ final class Workspace {
         guard receipt.changed > 0, accounts.contains(where: { $0.id == account }) else { return }
         let anchor = selection?.accountId == account ? selection : nil
         undoEntries.append(UndoEntry(id: receipt.receipt, accounts: [account], anchor: anchor))
-        if undoEntries.count > 50 { undoEntries.removeFirst() }
+        trimUndoHistory()
         guard accountId == nil || accountId == account else { return }
         marked.removeAll()
         refreshVisiblePage()
@@ -579,20 +645,45 @@ final class Workspace {
     }
 
     func undoLast(_ id: String? = nil) {
-        guard let engine, let entry = undoEntries.last(where: {
-            $0.applies(to: accountId) && (id == nil || $0.id == id)
-        }), undoing.insert(entry.id).inserted else { return }
+        guard let engine, !removingAccount, !changingAddress, let entry = undoEntries.last(where: {
+            $0.applies(to: accountId) && !undoing.contains($0.token) && (id == nil || $0.id == id)
+        }) else { return }
+        undoing.insert(entry.token)
         let scope = scopeGeneration
-        Task {
-            defer { undoing.remove(entry.id) }
+        let version = selectionVersion
+        let previous = editTask
+        editTask = Task {
+            await previous?.value
+            defer { undoing.remove(entry.token) }
+            guard engine === self.engine,
+                  let receipt = undoEntries.first(where: { $0.token == entry.token })?.id else { return }
             do {
-                try await engine.perform(.init(op: "undo", receipt: entry.id))
-                undoEntries.removeAll { $0.id == entry.id }
-                if notice?.receipt == entry.id { notice = nil }
-                if scope == scopeGeneration { reload(focus: entry.anchor) }
-                else { refreshVisiblePage() }
-            } catch { if scope == scopeGeneration { show(error) } }
+                try await engine.perform(.init(op: "undo", receipt: receipt))
+                guard engine === self.engine else { return }
+                undoEntries.removeAll { $0.token == entry.token }
+                if notice?.receipt == receipt { notice = nil }
+                if scope == scopeGeneration {
+                    if let anchor = entry.anchor { departing.remove(anchor) }
+                    reload(focus: version == selectionVersion ? entry.anchor : nil)
+                } else { refreshVisiblePage() }
+            } catch {
+                if engine === self.engine {
+                    editFailures &+= 1
+                    if scope == scopeGeneration { show(error) }
+                }
+            }
         }
+    }
+
+    @discardableResult
+    func waitForEdits() async -> Bool {
+        let before = editFailures
+        // The actor can accept another key while awaiting the current receipt.
+        while let pending = editTask {
+            await pending.value
+            if pending == editTask { editTask = nil }
+        }
+        return before == editFailures
     }
 
     // A sync page must not cancel a user's active search, archive or undo.

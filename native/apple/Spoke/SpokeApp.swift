@@ -10,6 +10,10 @@ struct SpokeApp: App {
     #endif
     #if os(macOS)
     @AppStorage("readerBesideList") private var split = false
+    #if !SPOKE_BENCHMARK
+    @NSApplicationDelegateAdaptor(QuitDelegate.self) private var quit
+    @Environment(\.openWindow) private var openWindow
+    #endif
     #endif
     @State private var model = Workspace()
     @Environment(\.scenePhase) private var phase
@@ -71,8 +75,10 @@ struct SpokeApp: App {
                         await model.tick()
                     }
                 } else if phase == .background {
-                    Task { try? await model.editor?.flush() }
-                    #if os(iOS)
+                    #if os(macOS)
+                    Task { await model.finishEditing() }
+                    #else
+                    model.finishEditingInBackground()
                     model.scheduleRefresh()
                     #endif
                 }
@@ -85,6 +91,10 @@ struct SpokeApp: App {
                 return
                 #else
                 #if os(macOS)
+                quit.attach(model) {
+                    NSApp.activate()
+                    openWindow(id: "main")
+                }
                 model.syncsForAlerts = phase != .active
                 #endif
                 await model.start(background: phase == .background)

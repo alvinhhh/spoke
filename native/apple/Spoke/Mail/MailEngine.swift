@@ -24,6 +24,10 @@ final class MailEngine: @unchecked Sendable {
     enum Lane { case read, write, sync }
     private let handle: UInt64
     private let reads = DispatchQueue(label: "org.spoke.read", qos: .userInitiated)
+    // The store gives the inbox and the open thread independent snapshots.
+    // Keep an in-flight search or status poll off the path to a conversation.
+    private let pages = DispatchQueue(label: "org.spoke.list", qos: .userInitiated)
+    private let conversations = DispatchQueue(label: "org.spoke.thread", qos: .userInitiated)
     private let writes = DispatchQueue(label: "org.spoke.edit", qos: .userInitiated)
     private let network = DispatchQueue(label: "org.spoke.refresh", qos: .utility, attributes: .concurrent)
     private let lock = NSLock()
@@ -100,7 +104,16 @@ final class MailEngine: @unchecked Sendable {
 
     private func send<Q: Encodable & Sendable, T: Decodable & Sendable>(_ command: Q, lane: Lane) async throws -> T? {
         let queue: DispatchQueue
-        switch lane { case .read: queue = reads; case .write: queue = writes; case .sync: queue = network }
+        switch lane {
+        case .read:
+            switch (command as? MailRequest)?.op {
+            case "thread": queue = conversations
+            case "list": queue = pages
+            default: queue = reads
+            }
+        case .write: queue = writes
+        case .sync: queue = network
+        }
         let requestId = lock.withLock { let id = next; next &+= 1; return id }
         let token = Cancellation()
         #if SPOKE_BENCHMARK

@@ -891,6 +891,42 @@ final class InboxWindowTests: XCTestCase {
                        ["a": "billing@studio.test", "b": "news@STUDIO.test", "c": "museum.test", "d": "notes@news"])
     }
 
+    func testReusedConversationLineOnlyDrawsTheCurrentPreview() throws {
+        let clock = ConversationLine.ClockColumn(locale: Locale(identifier: "en_US"))
+        let line = ConversationLine.Line(frame: .zero)
+        let first = String(repeating: "Earlier quote 800. ", count: 9)
+        let second = String(repeating: "Correction 650. ", count: 9)
+        func image(_ text: String, width: Int, tools: Bool = false) throws -> Data {
+            let row = MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",
+                              preview: text, at: 1, unread: false, starred: false, count: 1,
+                              hasAttachments: false, category: "", reason: "", folder: "inbox")
+            line.frame = NSRect(x: 0, y: 0, width: width, height: 36)
+            line.content = .init(row: row, clock: clock, time: "09:41", account: nil, senderWidth: 125,
+                                 accountWidth: 0, showTools: tools, showCheckbox: false)
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: 36,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: width * 4, bitsPerPixel: 32))
+            let graphics = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = graphics
+            let canvas = graphics.cgContext
+            canvas.clear(line.bounds)
+            canvas.translateBy(x: 0, y: line.bounds.height)
+            canvas.scaleBy(x: 1, y: -1)
+            line.draw(line.bounds)
+            return Data(bytes: try XCTUnwrap(bitmap.bitmapData), count: bitmap.bytesPerRow * bitmap.pixelsHigh)
+        }
+        let original = try image(first, width: 635)
+        let corrected = try image(second, width: 635)
+        XCTAssertNotEqual(original, corrected)
+        XCTAssertNotEqual(try image("", width: 635), corrected)
+        let narrow = try image(second, width: 465, tools: true)
+        _ = try image(second, width: 765)
+        XCTAssertEqual(try image(second, width: 465, tools: true), narrow)
+        XCTAssertEqual(try image(first, width: 635), original)
+    }
+
     func testPinnedDateHeadingsRespectRepeatedLocalHour() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))

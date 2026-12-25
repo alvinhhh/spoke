@@ -299,7 +299,11 @@ internal sealed partial class Workspace
             var save = Action("Save " + file.Name, () => Download(message, index, current), quiet: true);
             save.Margin = new(-12, 0, 0, 0);
             if (message.FileAt(index) is { } part)
-                yield return Line(save, Theme.Text(Size(part.Bytes), Theme.Secondary));
+            {
+                var size = Theme.Text(Size(part.Bytes), Theme.Secondary);
+                size.VerticalAlignment = VerticalAlignment.Center;
+                yield return Line(save, size);
+            }
             else yield return Line(Theme.Text(file.Name), Theme.Text("Unavailable", Theme.Secondary));
         }
     }

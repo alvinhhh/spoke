@@ -71,7 +71,8 @@ public sealed record DeliveryIssues(DraftTrouble[] Drafts, UncertainSend[] Uncer
 {
     public string? Draft(string id) => Drafts.FirstOrDefault(d => d.DraftId == id)?.State;
 }
-public sealed record Suggestion(string Text, string[] SourceIds, long Revision, string? ProposalId = null, long? ExpiresAt = null);
+public sealed record Suggestion(string Text, string[] SourceIds, long Revision, string? ProposalId = null, long? ExpiresAt = null,
+    string? Message = null, ModelWarning[]? Warnings = null);
 // A text to insert into messages of one mailbox. Its ID and revision go back as they came.
 public sealed record Snippet(string Id, string AccountId, long Revision, string Name, string Text);
 public sealed record Reminder(string DraftId, string ThreadId, long Due, string State);

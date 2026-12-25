@@ -383,9 +383,19 @@ public sealed class SpokeTestWindow
         Bounds bounds;
         if (!GetWindowRect(window, out bounds) || bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top)
             throw new InvalidOperationException("The window has no size.");
-        using (var image = new Bitmap(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top))
+        using (var image = Capture(bounds))
         {
-            using (var graphics = Graphics.FromImage(image))
+            CheckWindow();
+            if (!HasContent(image)) throw new InvalidOperationException("Windows returned an empty picture of the app.");
+            SaveFrame(image, path, previous);
+        }
+    }
+
+    private Bitmap Capture(Bounds bounds)
+    {
+        using (var surface = new Bitmap(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top))
+        {
+            using (var graphics = Graphics.FromImage(surface))
             {
                 var target = graphics.GetHdc();
                 try
@@ -395,29 +405,41 @@ public sealed class SpokeTestWindow
                 }
                 finally { graphics.ReleaseHdc(target); }
             }
-            CheckWindow();
-            if (!HasContent(image)) throw new InvalidOperationException("Windows returned an empty picture of the app.");
-            if (!String.IsNullOrEmpty(previous))
-            {
-                // UI Automation can see the dialog before the compositor draws it.
-                // A blinking caret or focus border alone is not a new page.
-                using (var before = new Bitmap(previous))
-                {
-                    if (before.Size != image.Size) throw new InvalidOperationException("The window size changed.");
-                    int different = 0, samples = 0;
-                    for (int y = 64; y < image.Height - 20; y += 6)
-                        for (int x = 22; x < image.Width - 22; x += 6)
-                        {
-                            samples++;
-                            var a = before.GetPixel(x, y);
-                            var b = image.GetPixel(x, y);
-                            if (Math.Abs(a.R - b.R) + Math.Abs(a.G - b.G) + Math.Abs(a.B - b.B) >= 60) different++;
-                        }
-                    if (different * 100 <= samples) throw new InvalidOperationException("The picture still shows the reply editor.");
-                }
-            }
-            image.Save(path, ImageFormat.Png);
+            // GetWindowRect includes invisible resize handles. PrintWindow leaves those
+            // pixels blank. Both rectangles are in physical pixels on this DPI-aware thread.
+            Bounds frame;
+            const int extendedFrameBounds = 9;
+            var area = new Rectangle(0, 0, surface.Width, surface.Height);
+            if (DwmGetWindowAttribute(window, extendedFrameBounds, out frame, Marshal.SizeOf(typeof(Bounds))) == 0 &&
+                frame.Left >= bounds.Left && frame.Top >= bounds.Top && frame.Right <= bounds.Right && frame.Bottom <= bounds.Bottom &&
+                frame.Right > frame.Left && frame.Bottom > frame.Top)
+                area = new Rectangle(frame.Left - bounds.Left, frame.Top - bounds.Top, frame.Right - frame.Left, frame.Bottom - frame.Top);
+            return surface.Clone(area, PixelFormat.Format24bppRgb);
         }
+    }
+
+    private static void SaveFrame(Bitmap image, string path, string previous)
+    {
+        if (!String.IsNullOrEmpty(previous))
+        {
+            // UI Automation can see the dialog before the compositor draws it.
+            // A blinking caret or focus border alone is not a new page.
+            using (var before = new Bitmap(previous))
+            {
+                if (before.Size != image.Size) throw new InvalidOperationException("The window size changed.");
+                int different = 0, samples = 0;
+                for (int y = 64; y < image.Height - 20; y += 6)
+                    for (int x = 22; x < image.Width - 22; x += 6)
+                    {
+                        samples++;
+                        var a = before.GetPixel(x, y);
+                        var b = image.GetPixel(x, y);
+                        if (Math.Abs(a.R - b.R) + Math.Abs(a.G - b.G) + Math.Abs(a.B - b.B) >= 60) different++;
+                    }
+                if (different * 100 <= samples) throw new InvalidOperationException("The picture still shows the reply editor.");
+            }
+        }
+        image.Save(path, ImageFormat.Png);
     }
 
     private bool Try(Func<bool> action)
@@ -593,6 +615,7 @@ public sealed class SpokeTestWindow
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out Bounds bounds, int size);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetWindowRect(IntPtr window, out Bounds bounds);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool PrintWindow(IntPtr window, IntPtr target, uint flags);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetForegroundWindow(IntPtr window);

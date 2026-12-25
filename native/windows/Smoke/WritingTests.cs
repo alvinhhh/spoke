@@ -11,7 +11,8 @@ internal static class WritingTests
     [
         ("writing requests of one mailbox", Requests), ("only suggestions on this device", Routes), ("sent messages as examples", Examples),
         ("sent messages in pages", Pages), ("style needs a choice and consent", Consent), ("rules for prepared replies", Rules),
-        ("prepared reply waits for review", Waits), ("prepared reply for another editor", Unfit), ("prepared reply overtaken", Overtaken)
+        ("prepared reply waits for review", Waits), ("prepared reply for another editor", Unfit), ("prepared reply overtaken", Overtaken),
+        ("suggestion warnings and retained text", ReviewEdits), ("suggestion warning checks overtaken", ReviewChanged)
     ];
 
     private const string Kim = "kim@client.example", Lee = "lee@client.example", Words = "Friday works for me.", Signed = "\n\n-- \nBest,\nSam";
@@ -105,16 +106,24 @@ internal static class WritingTests
             On("getAI", _ => Settings(Route));
             On("getStyle", _ => null);
             On("thread", _ => Thread);
-            On("predraft", _ => new
+            object Suggestion() => new
             {
                 proposalId = "p1", text = Words + Signed, message = Words, sourceIds = Sources, revision = 0,
-                expiresAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 900
+                expiresAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 900, warnings = new[] { new { kind = "commitment", text = Words } }
+            };
+            On("predraft", _ => Suggestion());
+            On("suggest", _ => Suggestion());
+            On("suggestionWarnings", r =>
+            {
+                Fits(r);
+                return new[] { new { kind = "amount", text = "$500" } };
             });
             On("checkSuggestion", r => { Fits(r); return null; });
             On("applySuggestion", r =>
             {
                 var draft = Fits(r);
-                return Stored = draft with { Body = Words + draft.Body, Revision = draft.Revision + 1 };
+                var message = r.TryGetProperty("editedBody", out var edited) ? edited.GetString()! : Words;
+                return Stored = draft with { Body = message.TrimEnd() + draft.Body, Revision = draft.Revision + 1 };
             });
             On("cancelSuggestion", _ => null);
             On("save", r =>
@@ -305,6 +314,80 @@ internal static class WritingTests
             other.Stored == null && form.Session.Current == Reply, "Dismissing it leaves the draft alone");
     }
 
+    private static async Task ReviewEdits()
+    {
+        const string edit = "I can pay $500.\n\n-- \nBest,";
+        foreach (bool prepared in new[] { false, true })
+        {
+            var box = new Mailbox();
+            var form = await box.Open(d => d with
+            {
+                Attachments = [new("plan.txt", "text/plain", "cGxhbg==")], SendAt = 500, RemindAt = 900
+            });
+            var session = form.Session;
+            var original = session.Current;
+            var proposal = prepared ? (await box.Ask(form))!.Proposal : await session.Suggest("", default);
+            if (!prepared)
+            {
+                var asked = box.Engine.Calls.Single(c => c.Op == "suggest").Request;
+                That(Field<bool>(asked, "hasAttachments") && Field<Draft>(asked, "draft").Attachments.Length == 0 &&
+                    !asked.GetRawText().Contains("plan.txt") && !asked.GetRawText().Contains("cGxhbg=="),
+                    "A suggestion reviews references to attachments without receiving their names or data");
+            }
+            That(proposal is { Message: Words, Retained: Signed, Result.Warnings: [{ Kind: "commitment", Text: Words }] },
+                "The suggestion names its message, retained signature and warning separately");
+            box.Engine.Clear();
+            That(await session.SuggestionWarnings(proposal, edit, default) is [{ Kind: "amount", Text: "$500" }],
+                "Preview checks an edit without accepting it");
+            var preview = box.Engine.Calls.Single().Request;
+            That(box.Asked is ["suggestionWarnings"] && Field<string>(preview, "editedBody") == edit &&
+                Field<bool>(preview, "hasAttachments") && Field<Draft>(preview, "draft").Attachments.Length == 0 &&
+                !preview.GetRawText().Contains("cGxhbg==") && box.Stored == null && session.Current == original,
+                "A preview passes only file presence and leaves the draft untouched");
+            var attempts = await Task.WhenAll(session.Apply(proposal, edit, default), session.Apply(proposal, edit, default));
+            await Dispatcher.Settle();
+            await form.Autosave;
+            var applied = box.Engine.Calls.Single(c => c.Op == "applySuggestion").Request;
+            That(attempts is [true, false] && Field<string>(applied, "editedBody") == edit && box.Stored != null &&
+                box.Stored.Matches(original with { Revision = 1, Body = edit + Signed }) &&
+                session.Current.Matches(box.Stored) && !box.Asked.Contains("save"),
+                "One apply keeps every field and the full signature even after a partial signature in the edit");
+        }
+    }
+
+    private static async Task ReviewChanged()
+    {
+        var box = new Mailbox();
+        var form = await box.Open();
+        var proposal = (await box.Ask(form))!.Proposal;
+        box.Engine.Clear();
+        Task<ModelWarning[]> Check(string message) => form.Session.SuggestionWarnings(proposal, message, default);
+        var limit = new string('a', 16_383) + "🎈";
+        That(!Proposal.TooLong(limit), "Count characters, not UTF-16 code units");
+        await Fails("invalid", () => Check(limit + "!"));
+        That(box.Asked.Length == 0, "A long edit does not start a preview");
+        box.Refusal = op => op == "suggestionWarnings" ? "conflict" : null;
+        await Fails("conflict", () => Check("New mail"));
+        box.Refusal = _ => null;
+        using var cancel = new CancellationTokenSource();
+        box.Engine.Before = op => { if (op == "suggestionWarnings") cancel.Cancel(); };
+        await Canceled(form.Session.SuggestionWarnings(proposal, "Earlier edit", cancel.Token));
+        That(box.Stored == null && form.Session.Current == Reply, "Failed and canceled previews leave the draft untouched");
+
+        var window = SynchronizationContext.Current!;
+        using var typed = new ManualResetEventSlim();
+        box.Engine.Before = op =>
+        {
+            if (op != "suggestionWarnings") return;
+            window.Post(_ => { form.Body.Text = "Newer text"; typed.Set(); }, null);
+            typed.Wait(TimeSpan.FromSeconds(5));
+        };
+        await Fails("changed", () => Check("Late edit"));
+        await Dispatcher.Settle();
+        await form.Autosave;
+        That(box.Stored?.Body == "Newer text" && !box.Asked.Contains("applySuggestion"), "A late preview cannot replace newer text");
+    }
+
     private static async Task Unfit()
     {
         foreach (var (scenario, change) in new (string, Func<Draft, Draft>)[]
@@ -407,9 +490,9 @@ internal static class WritingTests
 
         var form = await Form.Open(mail, await mail.Compose("work", ComposeMode.Reply, "quote"));
         async Task<bool> Begins(string text) => (await form.Session.Suggest("", default)).Result.Text.StartsWith(text, StringComparison.Ordinal);
-        That(await Begins("Hi,\n\nThank you"), "Suggestions use it");
+        That(await Begins("Hi,\n\nThanks for the USD 650 quote."), "Suggestions use it");
         var edited = await client.Edit(learned with { Greeting = Greeting.Hello, ParagraphBreak = false });
-        That(edited is { Recipient: maya, Greeting: Greeting.Hello, ParagraphBreak: false, Learned: "2 Hi" } && await Begins("Hello, Thank you"),
+        That(edited is { Recipient: maya, Greeting: Greeting.Hello, ParagraphBreak: false, Learned: "2 Hi" } && await Begins("Hello, Thanks for the USD 650 quote."),
             "A corrected style");
         That(store.Engine.Calls.All(c => !c.Request.GetRawText().Contains("Thanks for making time")),
             "Messages to learn from are named, never copied into a request");

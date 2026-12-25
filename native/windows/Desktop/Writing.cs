@@ -369,7 +369,7 @@ internal sealed partial class Workspace
             var source = suggestions.Start();
             try
             {
-                var outcome = await ReviewText(open, reply.Proposal, source.Token);
+                var outcome = await ReviewText(open, reply.Proposal, source.Token, preparedReply: true);
                 if (outcome == Reviewed.Kept) return;
                 Put(null);
                 if (outcome == Reviewed.Stale) Stale();
@@ -407,20 +407,107 @@ internal sealed partial class Workspace
         return Fetch();
     }
 
+    private static string WarningLine(ModelWarning warning)
+    {
+        var detail = warning.Kind switch
+        {
+            "amount" => "amount", "attachment" => "attachment", "commitment" => "commitment",
+            "link" => "link or address", "placeholder" => "placeholder", _ => "detail"
+        };
+        return $"Check {detail} · {warning.Text}";
+    }
+
     // The one way a suggestion gets into a draft. Both the draft and the conversation are checked before the review and when it is accepted.
-    private async Task<Reviewed> ReviewText(Editing open, Proposal proposal, CancellationToken ct)
+    private async Task<Reviewed> ReviewText(Editing open, Proposal proposal, CancellationToken ct, bool preparedReply = false)
     {
         if (composer != open || !await open.Session.IsCurrent(proposal, ct)) return Reviewed.Stale;
-        var text = new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Text = proposal.Result.Text, MinHeight = 120 };
-        AutomationProperties.SetName(text, "Suggested message");
+        var text = Input("Suggested message", lines: true);
+        text.Text = proposal.Message;
+        text.MaxHeight = 220;
+        var items = new List<UIElement> { text };
+        if (proposal.Retained is { Length: > 0 } retained)
+            items.Add(Column(4, Theme.Text("Retained text", Theme.Strong), ModelText(retained)));
+        items.Add(Column(4, Theme.Text("Current message", Theme.Strong),
+            ModelText(proposal.Original.Body.Length == 0 ? "(Empty)" : proposal.Original.Body)));
+
+        // Keep warnings above the buttons while the editor and source messages scroll independently.
+        var page = ReviewContent(Review.Sources(proposal.Result, proposal.Thread), [.. items]);
+        var note = DialogNote();
+        var layout = new Grid { MinWidth = DialogWidth, MaxHeight = Math.Clamp(root.ActualHeight - 260, 160, 540) };
+        layout.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        var warnings = new ScrollViewer { Content = note, MaxHeight = layout.MaxHeight * .4 };
+        Grid.SetRow(warnings, 1);
+        layout.Children.Add(page);
+        layout.Children.Add(warnings);
+        var form = new ContentDialog
+        {
+            Title = "Review the suggestion", Content = layout, PrimaryButtonText = "Replace message",
+            CloseButtonText = "Keep current", DefaultButton = ContentDialogButton.Close, IsPrimaryButtonEnabled = false
+        };
         await Dispatched();
-        var offered = text.Text;
-        var before = Theme.Text(proposal.Original.Body.Trim() is { Length: > 0 } body ? body : "(Empty)");
-        bool replace = await Ask("Review the suggestion", ReviewContent(Review.Sources(proposal.Result, proposal.Thread),
-            Theme.Text("Suggested message", Theme.Strong), text, Theme.Text("Your current message", Theme.Strong), before),
-            "Replace my message", "Keep my message", safe: false);
-        if (!replace || composer != open) return Reviewed.Kept;
-        var edited = text.Text == offered ? null : text.Text.ReplaceLineEndings("\n");
+        if (composer != open || ct.IsCancellationRequested) return Reviewed.Stale;
+        string Message() => text.Text.Replace("\r\n", "\n").Replace('\r', '\n');
+        var offered = Message();
+        var checks = new QuerySlot();
+        string? reviewed = null;
+        async Task Check()
+        {
+            checks.Cancel();
+            form.IsPrimaryButtonEnabled = false;
+            reviewed = null;
+            var message = Message();
+            if (string.IsNullOrWhiteSpace(message) || Proposal.TooLong(message))
+            {
+                Say(note, "Enter a message of up to 16,384 characters.", InfoBarSeverity.Warning);
+                return;
+            }
+            var source = checks.Start();
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, source.Token);
+            try
+            {
+                var found = proposal.Result.Warnings;
+                // Prepared replies were made without the draft, so the attachment check may have changed.
+                if (found != null && (message != offered || preparedReply))
+                {
+                    if (note.Message != "Checking message…") Say(note, "Checking message…");
+                    if (message != offered) await Task.Delay(250, linked.Token);
+                    found = await open.Session.SuggestionWarnings(proposal, message, linked.Token);
+                }
+                if (!checks.Active(source) || linked.IsCancellationRequested || composer != open || Message() != message) return;
+                Say(note, string.Join("\n", (found ?? []).Select(WarningLine)), InfoBarSeverity.Warning);
+                reviewed = message;
+                form.IsPrimaryButtonEnabled = true;
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception problem)
+            {
+                if (!checks.Active(source) || linked.IsCancellationRequested) return;
+                Say(note, problem is MailException { Code: "changed" or "conflict" or "wrongAccount" or "unavailable" }
+                    ? "This suggestion is out of date. Keep the current message and ask for a new suggestion."
+                    : Explain(problem), InfoBarSeverity.Error);
+            }
+            finally { checks.Finish(source); }
+        }
+
+        async void Changed(object sender, TextChangedEventArgs args) => await Check();
+        text.TextChanged += Changed;
+        form.PrimaryButtonClick += (_, e) =>
+        {
+            // A click can arrive before TextChanged, even though the control already holds the new value.
+            e.Cancel = reviewed != Message() || ct.IsCancellationRequested || composer != open;
+            if (!e.Cancel) form.IsPrimaryButtonEnabled = false;
+        };
+        _ = Check();
+        ContentDialogResult choice;
+        try { choice = await Show(form); }
+        finally
+        {
+            text.TextChanged -= Changed;
+            checks.Cancel();
+        }
+        if (choice != ContentDialogResult.Primary || composer != open || reviewed != Message()) return Reviewed.Kept;
+        var edited = reviewed == offered ? null : reviewed;
         if (!await open.Session.Apply(proposal, edited, ct)) return Reviewed.Stale;
         OfferText(open, proposal.Original.Body);
         open.Body.Focus(FocusState.Programmatic);

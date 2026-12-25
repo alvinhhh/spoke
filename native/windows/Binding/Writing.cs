@@ -103,7 +103,7 @@ public sealed record PreparedReply(string Message, Proposal Proposal)
 
 internal sealed record AssistantSettings(string AccountId, string Route, AssistantUse Predraft);
 internal sealed record AssistantUse(bool Enabled, bool Paused, int DailyLimit, string[] ExcludedSenders, int Used, long? Day = null);
-internal sealed record PreparedAnswer(string ProposalId, string Message, string[] SourceIds, long ExpiresAt);
+internal sealed record PreparedAnswer(string ProposalId, string Message, string[] SourceIds, long ExpiresAt, ModelWarning[]? Warnings = null);
 
 public sealed partial class Mail
 {
@@ -238,7 +238,7 @@ public sealed partial class Mail
                 session.Capture();
                 if (session.Current != draft) return null;
                 var text = string.IsNullOrWhiteSpace(draft.Body) ? ready.Message : ready.Message + draft.Body;
-                var suggestion = new Suggestion(text, ready.SourceIds, draft.Revision, ready.ProposalId, ready.ExpiresAt);
+                var suggestion = new Suggestion(text, ready.SourceIds, draft.Revision, ready.ProposalId, ready.ExpiresAt, ready.Message, ready.Warnings);
                 Review.Sources(suggestion, thread);
                 return new(ready.Message, new(draft, suggestion, thread));
             }

@@ -351,7 +351,17 @@ public sealed partial class Mail : IAsyncDisposable
         return settings.AccountId == accountId ? settings : throw new MailException("wrongAccount");
     }
     public Task<Suggestion> Suggest(Draft draft, string instruction, CancellationToken ct = default) =>
-        Assist<Suggestion>(new { op = "suggest", draft.AccountId, draft.ThreadId, instruction, draft }, ct);
+        Assist<Suggestion>(new
+        {
+            op = "suggest", draft.AccountId, draft.ThreadId, instruction, draft = draft with { Attachments = [] },
+            hasAttachments = draft.Attachments.Length > 0
+        }, ct);
+    internal Task<ModelWarning[]> SuggestionWarnings(Draft draft, string proposalId, string editedBody, CancellationToken ct) =>
+        Assist<ModelWarning[]>(new
+        {
+            op = "suggestionWarnings", draft.AccountId, proposalId, draft = draft with { Attachments = [] },
+            hasAttachments = draft.Attachments.Length > 0, editedBody
+        }, ct);
     // Stores the result. The returned revision is the one that the next write follows.
     public Task<Draft> ApplySuggestion(Draft draft, string proposalId, string? editedBody, long? expectedRevision = null) =>
         Assist<Draft>(new { op = "applySuggestion", draft.AccountId, proposalId, draft, editedBody, expectedRevision }, lane: edits);

@@ -1,6 +1,16 @@
+using System.Text;
+
 namespace Spoke;
 
-public sealed record Proposal(Draft Original, Suggestion Result, Message[] Thread);
+public sealed record Proposal(Draft Original, Suggestion Result, Message[] Thread)
+{
+    // Older libraries returned just the full text. Never infer the boundary from a signature-like line in the suggestion.
+    public string Message => Result.Message ?? Result.Text;
+    public string Retained => Result.Text.StartsWith(Message, StringComparison.Ordinal)
+        ? Result.Text[Message.Length..] : throw new MailException("invalid");
+
+    public static bool TooLong(string message) => message.EnumerateRunes().Skip(16_384).Any();
+}
 
 // One open composer. It alone decides what counts as an edit, so revisions follow the person typing and not control events.
 // Access from the window dispatcher only.
@@ -275,6 +285,22 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
             DateTimeOffset.UtcNow.ToUnixTimeSeconds());
     }
 
+    // The engine checks the saved revision and conversation. Also check the controls on both sides of the call.
+    public async Task<ModelWarning[]> SuggestionWarnings(Proposal proposal, string message, CancellationToken ct)
+    {
+        void Check()
+        {
+            ct.ThrowIfCancellationRequested();
+            Capture();
+            if (locked || Current != proposal.Original) throw new MailException("changed");
+        }
+        Check();
+        if (proposal.Result.ProposalId is not string id || Proposal.TooLong(message)) throw new MailException("invalid");
+        var warnings = await mail.SuggestionWarnings(proposal.Original, id, message, ct);
+        Check();
+        return warnings;
+    }
+
     // Replaces only the message text. Returns false, leaving the draft alone, if it or its thread moved on.
     public async Task<bool> Apply(Proposal proposal, string? editedBody, CancellationToken ct)
     {
@@ -284,14 +310,16 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
             await Write();
             if (locked || !await IsCurrent(proposal, ct)) return false;
             var original = proposal.Original;
-            var body = editedBody ?? proposal.Result.Text;
+            var retained = proposal.Retained;
+            var body = editedBody == null ? proposal.Result.Text : editedBody + retained;
             if (proposal.Result.ProposalId is string id)
             {
                 Draft applied;
                 try { applied = await mail.ApplySuggestion(original, id, editedBody, Expected); }
                 catch (MailException e) when (e.Code is "conflict" or "invalid" or "suggestionsOff" or "unavailable") { return false; }
                 if (applied.Id != original.Id || applied.AccountId != original.AccountId) throw new MailException("wrongAccount");
-                if (applied.Revision <= original.Revision) throw new MailException("internal");
+                if (applied.Revision <= original.Revision ||
+                    !applied.Matches(original with { Body = applied.Body, Revision = applied.Revision })) throw new MailException("internal");
                 // The result is stored, so this is what the next save follows.
                 (Stored, Saved) = (true, applied.Revision);
                 Capture();
@@ -303,8 +331,10 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
                     return false;
                 }
                 Current = original with { Body = applied.Body, Revision = applied.Revision };
+                // The engine placed this edit above the original signature and history. A second save of the edit alone would erase them.
+                if (proposal.Result.Message != null) body = applied.Body;
             }
-            // The text that was reviewed is the text that gets stored, however the engine combined it.
+            // Older proposals were reviewed and edited as a single, complete body.
             Change(Current with { Body = body });
             Refresh();
             await Write();

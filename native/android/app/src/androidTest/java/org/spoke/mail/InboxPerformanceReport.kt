@@ -9,7 +9,10 @@ import kotlinx.serialization.json.*
 // All times are in nanoseconds. A null was not measured. Nothing here holds mail text.
 
 /** An engine call. [at] counts from the input. [engineNs] is the part of [ns] inside Rust, with the wait for its lock. */
-@Serializable internal data class PerformanceCall(val op: String, val at: Long, val ns: Long, val engineNs: Long?, val error: String?)
+@Serializable internal data class PerformanceCall(
+    val op: String, val at: Long, val ns: Long, val engineNs: Long?, val error: String?,
+    val storeWaitNs: Long? = null, val storeReadNs: Long? = null,
+)
 
 /** The time to the first frame in consecutive parts. The first three are null if the screen did not wait for the engine. */
 @Serializable internal data class PerformanceParts(
@@ -28,6 +31,19 @@ import kotlinx.serialization.json.*
 @Serializable internal data class PerformanceFrame(
     val began: Long, val ended: Long, val lateNs: Long, val inputNs: Long, val animationNs: Long, val layoutNs: Long,
     val drawNs: Long, val syncNs: Long, val commandsNs: Long, val swapNs: Long,
+)
+
+/** Window dispatch times relative to lift injection. Bounds are window pixels before and after the pause.
+ * A non-null selection size includes the empty selection mode. Only synthetic thread IDs are recorded. */
+@Serializable internal data class PerformanceTap(
+    val previousBounds: List<Int>, val bounds: List<Int>?,
+    val downNs: Long?, val upNs: Long?, val heldNs: Long?, val eventHeldNs: Long?, val handled: Boolean?,
+    val selectionAtLift: Int?, val openedAtLift: String?, val selectionAfter: Int?, val openedAfter: String?,
+)
+
+/** Successful Undo copies, timed from the input. The visibility gate is 2 * missing <= contrast. */
+@Serializable internal data class PerformanceCopy(
+    val requestedNs: Long, val completedNs: Long, val missing: Long, val contrast: Long,
 )
 
 /** One input and what came of it. */
@@ -57,6 +73,7 @@ import kotlinx.serialization.json.*
     val misses: Int,
     /** Older messages added since the run began, and Android's thermal status. */
     val backfilled: Int, val thermal: Int,
+    val tap: PerformanceTap? = null, val copies: List<PerformanceCopy> = emptyList(), val copyErrors: Int = 0,
 )
 
 /** Nearest ranks. Null if the rank falls on a failed attempt. */
@@ -81,17 +98,26 @@ internal fun nearestRank(values: List<Long?>, percent: Int): Long? =
 internal fun performanceTimes(values: List<Long?>) =
     PerformanceTimes(values.size, nearestRank(values, 50), nearestRank(values, 95), nearestRank(values, 99), nearestRank(values, 100))
 
+private fun PerformanceCall.validTiming(): Boolean {
+    if (ns < 0 || (engineNs != null && engineNs !in 0L..ns)) return false
+    if (storeWaitNs == null && storeReadNs == null) return true
+    if (op != "list" || error != null || engineNs == null || storeWaitNs == null || storeReadNs == null) return false
+    // Check the remainder so even two very large durations cannot wrap around.
+    return storeWaitNs in 0L..engineNs && storeReadNs in 0L..(engineNs - storeWaitNs)
+}
+
 /**
  * Splits the time to the first frame. [needs] names the calls the screen had to wait for, in order. The last ones that
  * finished before the layout delivered the content. Null if one is missing.
  */
 internal fun performanceParts(laidOut: Long, committed: Long, calls: List<PerformanceCall>, needs: List<String>): PerformanceParts? {
     if (laidOut < 0 || committed < laidOut) return null
-    if (calls.any { it.ns < 0 || (it.engineNs != null && (it.engineNs < 0 || it.engineNs > it.ns)) }) return null
+    if (calls.any { !it.validTiming() }) return null
     if (needs.isEmpty()) return PerformanceParts(null, null, null, laidOut, committed - laidOut)
     var limit = laidOut
     val chain = needs.asReversed().map { op ->
-        val call = calls.filter { it.op == op && it.error == null && it.at >= 0 && it.at + it.ns <= limit }.maxByOrNull { it.at + it.ns } ?: return null
+        val call = calls.filter { it.op == op && it.error == null && it.at >= 0 && it.ns <= limit - it.at }
+            .maxByOrNull { it.at + it.ns } ?: return null
         limit = call.at
         call
     }
@@ -101,7 +127,7 @@ internal fun performanceParts(laidOut: Long, committed: Long, calls: List<Perfor
 }
 
 /** A copy of one strip of the window. [at] is when PixelCopy completed, an upper bound on visibility. */
-internal class PerformanceLook(val at: Long, val pixels: IntArray)
+internal class PerformanceLook(val at: Long, val pixels: IntArray, val requested: Long = at)
 
 private fun distance(a: Int, b: Int) =
     abs((a shr 16 and 255) - (b shr 16 and 255)) + abs((a shr 8 and 255) - (b shr 8 and 255)) + abs((a and 255) - (b and 255))
@@ -109,14 +135,31 @@ private fun distance(a: Int, b: Int) =
  * When the strip was at least halfway from its plain background to how it looks in the last copy. Null if it is blank even then.
  * Something that still slides over the content counts as not there yet.
  */
-internal fun performanceVisible(looks: List<PerformanceLook>, committed: Long): Long? {
+internal fun performanceVisible(looks: List<PerformanceLook>, committed: Long,
+                               record: ((PerformanceLook, Long, Long) -> Unit)? = null): Long? {
     val final = looks.lastOrNull()?.pixels ?: return null
+    // The screen starts one copy at a time after commit. Validate the full sequence
+    // before reporting a qualifying frame, even when the caller doesn't collect diagnostics.
+    if (committed < 0) return null
+    var previous = committed
+    for (look in looks) {
+        if (look.requested < previous || look.at < look.requested || look.pixels.size != final.size) return null
+        previous = look.at
+    }
     val plain = final.asIterable().groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: return null
     val contrast = final.sumOf { distance(it, plain).toLong() }
     // Text covers several percent of a line. Less than this is noise.
     if (contrast < final.size * 3L) return null
-    fun missing(look: PerformanceLook) = final.indices.sumOf { distance(look.pixels[it], final[it]).toLong() }
-    return maxOf(committed, looks.first { missing(it) * 2 <= contrast }.at)
+    var visible: Long? = null
+    for (look in looks) {
+        val missing = final.indices.sumOf { distance(look.pixels[it], final[it]).toLong() }
+        record?.invoke(look, missing, contrast)
+        if (visible == null && missing * 2 <= contrast) {
+            visible = maxOf(committed, look.at)
+            if (record == null) break
+        }
+    }
+    return visible
 }
 
 /** Collects one run. Every sample is on disk before the next input. The receipt comes last, so a folder without one is an unfinished run. */

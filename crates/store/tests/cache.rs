@@ -283,3 +283,59 @@ fn indexed_filters_share_one_message_and_paginate_by_latest_delivered_date() {
     );
     assert_eq!(search("quote", 60), all[..60]);
 }
+
+#[test]
+fn full_text_search_tracks_replacements_and_applies_filters_to_one_message() {
+    let (_dir, mut store) = fixture();
+    let work = store.mailbox_mut("work").unwrap();
+    let mut old = message("q1");
+    let mut latest = message("q2");
+    old.subject = "Quarterly forecast".into();
+    old.body = "Café order".into();
+    old.labels = vec!["proof".into()];
+    old.unread = false;
+    latest.subject = "Revised figures".into();
+    latest.body = "Approved artwork".into();
+    latest.labels = vec!["print".into()];
+    latest.unread = true;
+    latest.at = old.at + 1;
+    work.apply(
+        &Page {
+            messages: vec![old.clone(), latest.clone()],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let list = |q| work.list(View::All, q, 0, 61, Arc::default()).unwrap();
+    for filter in [
+        "cafe subject:quar label:proof",
+        "\"quarterly fore\" from:maya",
+        "artwork label:print is:unread has:attachment",
+    ] {
+        let hit = list(filter);
+        assert_eq!(hit.len(), 1, "{filter}");
+        assert_eq!(hit[0].subject, latest.subject);
+        assert_eq!(hit[0].count, 2);
+    }
+    for filter in [
+        "cafe label:print",
+        "fore has:attachment",
+        "artwork forecast",
+        "forecast is:unread",
+    ] {
+        assert!(list(filter).is_empty(), "{filter}");
+    }
+    old.body = "Orchard pricing".into();
+    work.apply(&page(old), None).unwrap();
+    assert!(
+        work.list(View::All, "cafe", 0, 61, Arc::default())
+            .unwrap()
+            .is_empty()
+    );
+    let hit = work
+        .list(View::All, "orchard label:proof", 0, 61, Arc::default())
+        .unwrap();
+    assert_eq!(hit.len(), 1);
+    assert_eq!(hit[0].subject, latest.subject);
+}

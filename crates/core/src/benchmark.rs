@@ -7,6 +7,15 @@ use std::time::Instant;
 
 const PAGE: usize = 12;
 
+/// Split a list call into time queued behind other commands and time
+/// assembling the page (queries, ordering and constructing the result).
+pub(super) fn list_times(mut page: Value, requested: Instant, acquired: Instant) -> Value {
+    let read = acquired.elapsed();
+    page["storeWaitNs"] = json!((acquired - requested).as_nanos() as u64);
+    page["storeReadNs"] = json!(read.as_nanos() as u64);
+    page
+}
+
 // Match DispatchTime, System.nanoTime and Stopwatch on the native targets.
 // This module is absent from ordinary builds.
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
@@ -189,6 +198,11 @@ mod tests {
         );
         let request = serde_json::from_str(r#"{"op":"benchmarkSeed","perAccount":17}"#).unwrap();
         assert_eq!(engine.execute(request).unwrap()["messages"], 34);
+        let list = serde_json::from_value(json!({"op":"list","limit":5})).unwrap();
+        let page = engine.execute(list).unwrap();
+        assert_eq!(page["rows"].as_array().unwrap().len(), 5);
+        assert!(page["storeWaitNs"].as_u64().is_some());
+        assert!(page["storeReadNs"].as_u64().unwrap() > 0);
         drop(engine);
         let engine = Engine::open(dir.path(), key).unwrap();
         for account in accounts() {

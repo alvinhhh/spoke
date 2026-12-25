@@ -1,5 +1,7 @@
 package org.spoke.mail
 
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -126,7 +128,9 @@ class MailboxTest {
         val vm = open(host)
         host.fake.calls.clear()
         for (text in listOf("r", "re", "renewal")) { vm.search(text); advanceTimeBy(50) }
-        advanceTimeBy(200); runCurrent()
+        // A rapid sequence coalesces. The first page still starts within 100 ms of the final letter.
+        assertTrue(host.fake.operations("list").isEmpty())
+        advanceTimeBy(49); runCurrent()
         assertEquals(listOf("renewal"), host.fake.operations("list").map { it.getValue("query").jsonPrimitive.content })
         assertEquals(listOf(ThreadKey("personal", "renewal")), vm.keys())
         vm.search("after:monday", 0); runCurrent()
@@ -206,6 +210,107 @@ class MailboxTest {
     }
 
     // Actions
+
+    /** Release individual reads and writes in a known order without depending on wall time. */
+    private class GatedDispatcher : CoroutineDispatcher() {
+        private val pending = ArrayDeque<Runnable>()
+        var holding = false
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (holding) pending.addLast(block) else block.run()
+        }
+        fun step() = pending.removeFirst().run()
+        fun resume() {
+            holding = false
+            while (pending.isNotEmpty()) step()
+        }
+    }
+
+    @Test fun aLatePageCannotPutAnArchivedRowBackWhileOtherActionsWait() = runTest {
+        val io = GatedDispatcher()
+        val host = TestHost(backgroundScope, io) { 0 }
+        val vm = open(host)
+        io.holding = true
+        vm.reload(); runCurrent()
+        vm.act(Target.One(quote), Mutation.archive)
+        vm.act(Target.One(weekend), Mutation.archive)
+        runCurrent()
+        // A sync read that was already in the queue finishes before either edit.
+        io.step(); runCurrent()
+        assertFalse(quote in vm.keys())
+        assertFalse(weekend in vm.keys())
+        host.fake.calls.clear()
+        vm.reload(); runCurrent()
+        io.resume(); runCurrent()
+        assertFalse(quote in vm.keys())
+        assertFalse(weekend in vm.keys())
+        assertEquals(2, host.fake.operations("mutate").size)
+        assertEquals(1, host.fake.operations("list").size)
+        assertFalse(vm.reading)
+    }
+
+    @Test fun failedEditRestoresTheRowButNeverThePreviousAccount() = runTest {
+        val io = GatedDispatcher()
+        val host = TestHost(backgroundScope, io) { 0 }
+        val vm = open(host)
+        host.fake.failures["mutate"] = "offline"
+        io.holding = true
+        vm.act(Target.One(quote), Mutation.archive); runCurrent()
+        assertFalse(quote in vm.keys())
+        vm.narrow("personal"); runCurrent()
+        io.resume(); runCurrent()
+        assertTrue(vm.keys().isNotEmpty() && vm.keys().all { it.accountId == "personal" })
+        vm.narrow("work"); runCurrent()
+        assertTrue(quote in vm.keys())
+    }
+
+    @Test fun firstMailCanAppearWithoutWaitingForAnotherPage() = runTest {
+        val host = testHost()
+        host.fake.install()
+        host.fake.messages.clear()
+        val vm = open(host)
+        assertTrue(vm.keys().isEmpty())
+        val first = mail(5, NOW)
+        host.fake.deliver(first)
+        vm.afterSync()
+        runCurrent()
+        assertEquals(listOf(ThreadKey(first.accountId, first.threadId)), vm.keys())
+    }
+
+    @Test fun syncPagesShareOneRefreshAndNeverRestartAForegroundSearch() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        host.fake.calls.clear()
+        repeat(5) { vm.afterSync() }
+        vm.search("renewal", 400)
+        advanceTimeBy(350); runCurrent()
+        assertTrue(host.fake.operations("list").isEmpty())
+        assertTrue(host.fake.operations("draftRows").isEmpty())
+        advanceTimeBy(100); runCurrent()
+        assertEquals("renewal", vm.terms)
+        assertEquals(1, host.fake.operations("list").size)
+        assertEquals(1, host.fake.operations("draftRows").size)
+        repeat(3) { vm.afterSync() }
+        advanceTimeBy(350); runCurrent()
+        assertEquals(2, host.fake.operations("list").size)
+        assertEquals(2, host.fake.operations("draftRows").size)
+    }
+
+    @Test fun aChangeDuringADraftReadIsNotLostOrRepeatedForEachPage() = runTest {
+        val io = GatedDispatcher()
+        val host = TestHost(backgroundScope, io) { 0 }
+        val vm = open(host)
+        host.fake.calls.clear()
+        io.holding = true
+        vm.loadBoxes(); runCurrent()
+        io.step(); runCurrent() // draft rows returned, outbox still pending
+        host.fake.drafts["new"] = Draft("new", "work", revision = 1)
+        repeat(5) { vm.loadBoxes() }
+        io.resume(); runCurrent()
+        assertEquals(listOf("new"), vm.drafts.map { it.id })
+        assertEquals(2, host.fake.operations("draftRows").size)
+        assertEquals(2, host.fake.operations("outbox").size)
+        assertNull(vm.boxProblem)
+    }
 
     @Test fun actionsOfferToBeUndone() = runTest {
         val host = testHost()

@@ -201,11 +201,16 @@ impl Mailbox {
         });
         if !query.is_empty() {
             let f = Filter::parse(query)?;
-            sql.push_str(
-                " AND t.tid IN (SELECT tid FROM messages INDEXED BY message_filter WHERE 1",
-            );
-            if !f.text.is_empty() {
-                sql.push_str(" AND rowid IN (SELECT rowid FROM search WHERE search MATCH ?)");
+            sql.push_str(" AND t.tid IN (SELECT messages.tid FROM ");
+            if f.text.is_empty() {
+                sql.push_str("messages INDEXED BY message_filter WHERE 1");
+            } else {
+                // Start with FTS hits and look up their covering index entries directly.
+                // A nested IN would build another temporary tree of every matching rowid.
+                sql.push_str(
+                    "search CROSS JOIN messages INDEXED BY message_filter
+                     ON messages.rowid=search.rowid WHERE search MATCH ?",
+                );
                 let match_terms: Vec<_> = f
                     .text
                     .iter()

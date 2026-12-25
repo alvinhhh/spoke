@@ -487,7 +487,11 @@ impl Engine {
             } => return self.remove(&account_id, discard_unsent.unwrap_or(false)),
             _ => {}
         }
+        #[cfg(feature = "benchmark")]
+        let requested = std::time::Instant::now();
         let mut state = self.lock()?;
+        #[cfg(feature = "benchmark")]
+        let acquired = std::time::Instant::now();
         check(&cancel)?;
         let clock = now();
         match r {
@@ -508,14 +512,17 @@ impl Engine {
                 limit,
                 offset,
             } => {
-                return state.list(
+                let page = state.list(
                     account_id.as_deref(),
                     view.unwrap_or_default(),
                     query.as_deref().unwrap_or(""),
                     limit.unwrap_or(60),
                     offset.unwrap_or(0),
                     cancel,
-                );
+                )?;
+                #[cfg(feature = "benchmark")]
+                let page = benchmark::list_times(page, requested, acquired);
+                return Ok(page);
             }
             Thread {
                 account_id,

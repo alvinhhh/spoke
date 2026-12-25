@@ -76,7 +76,10 @@ class InboxPerformanceTest {
             !receipt.getValue("debugAssertions").jsonPrimitive.boolean) { "The prepared mailbox is from another fixture or a debug engine. Uninstall it first." }
         return receipt
     }
-    private fun oracleRows(rows: List<Row>, expected: JsonArray): Boolean = rows.size == minOf(Mailbox.PAGE, expected.size) && rows.withIndex().all { (index, row) ->
+    private fun oracleRows(rows: List<Row>, expected: JsonArray): Boolean =
+        rows.size == minOf(Mailbox.PAGE, expected.size) && samePrefix(rows, expected)
+
+    private fun samePrefix(rows: List<Row>, expected: JsonArray): Boolean = rows.take(expected.size).withIndex().all { (index, row) ->
         val value = expected[index].jsonObject
         row.accountId == value.getValue("account").jsonPrimitive.content && row.threadId == value.getValue("thread").jsonPrimitive.content &&
             row.count == value.getValue("count").jsonPrimitive.int
@@ -205,7 +208,7 @@ class InboxPerformanceTest {
             }
             engine = Engine(bridge, handle)
             stores[true] = engine
-            sync = PerformanceSync(bridge, handle, Random(seed + 1)) { onMain { screen.mail.run { if (!reading) reload(); loadBoxes() } } }
+            sync = PerformanceSync(bridge, handle, Random(seed + 1)) { onMain { screen.mail.afterSync() } }
         }
         return buildJsonObject {
             put("libraryNs", library); put("keyNs", unlock); putJsonArray("openNs") { opens.forEach { add(it) } }
@@ -224,7 +227,7 @@ class InboxPerformanceTest {
      * for and [stores] the call that makes a change last.
      */
     private class Shot(
-        val action: String, val name: String, val target: String?, val lead: () -> Long, val input: () -> Long,
+        val action: String, val name: String, val target: String?, val lead: () -> Long, val input: () -> Long?,
         val ready: () -> Boolean, val find: () -> Rect?, val right: () -> Boolean, val needs: List<String>, val stores: String? = null,
     )
 
@@ -235,16 +238,31 @@ class InboxPerformanceTest {
         val watch = screen.watch(ready, find)
         bridge.clear()
         val from = input()
+        if (from == null) {
+            sync.stop()
+            screen.settle(watch)
+            report.add(PerformanceSample(++samples, load, action, name, target, warmup, "missingTarget",
+                null, null, null, null, null, null, emptyList(), pause, watch.checks, watch.misses,
+                sync.messages, power.currentThermalStatus, tap = onMain { watch.tap?.report(null) }))
+            return false
+        }
         val shown = watch.shown.await(LIMIT, TimeUnit.MILLISECONDS)
         fun stored() = bridge.records.firstOrNull { it.op == stores && it.began > from && it.error == null }
         val limit = System.nanoTime() + LIMIT * 1_000_000
         while (stores != null && stored() == null && System.nanoTime() < limit) Thread.sleep(5)
         sync.stop()
         val looks = screen.settle(watch)
-        val visible = if (shown) performanceVisible(looks, watch.committed) else null
+        val copies = mutableListOf<PerformanceCopy>()
+        val visible = when {
+            !shown -> null
+            action != "undo" -> performanceVisible(looks, watch.committed)
+            else -> performanceVisible(looks, watch.committed) { look, missing, contrast ->
+                copies += PerformanceCopy(look.requested - from, look.at - from, missing, contrast)
+            }
+        }
         val until = max(stored()?.ended ?: 0, visible ?: System.nanoTime())
         val calls = bridge.records.filter { it.ended > from && it.began < until }
-            .map { PerformanceCall(it.op, it.began - from, it.ended - it.began, it.engine, it.error) }
+            .map { PerformanceCall(it.op, it.began - from, it.ended - it.began, it.engine, it.error, it.storeWaitNs, it.storeReadNs) }
         val parts = if (shown) performanceParts(watch.laidOut - from, watch.committed - from, calls, needs) else null
         val problem = when {
             screen.received < from && !action.endsWith("launch") -> "missingInput"
@@ -260,7 +278,8 @@ class InboxPerformanceTest {
             screen.received.takeIf { it > 0 }?.minus(from), if (shown) watch.committed - from else null, visible?.minus(from), stored()?.ended?.minus(from),
             parts,
             if (shown) screen.frame(watch.laidOut, from) else null, calls,
-            pause, watch.checks, watch.misses, sync.messages, power.currentThermalStatus))
+            pause, watch.checks, watch.misses, sync.messages, power.currentThermalStatus,
+            tap = watch.tap?.let { onMain { it.report(from) } }, copies = copies, copyErrors = watch.copyErrors))
         return problem == null
     }
     /** An attempt that an earlier failure made impossible. It counts as failed. */
@@ -279,10 +298,18 @@ class InboxPerformanceTest {
 
     /** All warm-ups and trials with or without a sync, each kind equally often and in one random order. */
     private fun exercise(load: String) {
-        if (load == "sync") outgrown.createNewFile()
         val rows = onMain { screen.mail.page!!.rows }
-        check(rows == list(rows.size)) { "The inbox on screen is not the one in the store." }
-        check(oracleRows(rows, oracle.getValue("inbox").jsonArray)) { "The inbox does not match the independent fixture oracle." }
+        // A scroll in the preceding workload can prefetch another page. Verify the
+        // entire window against storage and every overlapping row against the oracle.
+        val inbox = oracle.getValue("inbox").jsonArray
+        val first = list()
+        say("$load starts with ${rows.size} loaded rows and ${first.size} in the first page")
+        check(rows == list(rows.size) && rows.take(Mailbox.PAGE) == first) {
+            "The inbox on screen is not the one in the store."
+        }
+        check(oracleRows(first, inbox) && samePrefix(rows, inbox)) {
+            "The inbox does not match the independent fixture oracle (${rows.size} loaded rows)."
+        }
         val fixed = rows.filter { it.number < FIXED.size }
         check(fixed.size == 2 * FIXED.size && fixed.all { it.count == FIXED[it.number].second }) { "The fixed conversations are missing." }
         // Neither the first row, which sets where the list begins, nor one close enough to the end to load more.
@@ -300,6 +327,7 @@ class InboxPerformanceTest {
             some(free, count).map { { change(it, load, warmup) } } +
             some(fixed, count).map { { read(it, screen.reveal(it.key, rows), FIXED[it.number].first, load, warmup); leave() } } +
             some(searches, count).map { (name, text) -> { search(name, text, load, warmup) } }).shuffled(random)
+        if (load == "sync") outgrown.createNewFile()
         steps(warmups, true).forEach { it() }
         val all = steps(trials, false)
         all.forEachIndexed { index, step ->
@@ -316,10 +344,11 @@ class InboxPerformanceTest {
         return random.nextLong(300, 701).also(Thread::sleep) * 1_000_000
     }
     private fun leave() {
-        onMain { screen.mail.run { closeThread(); closeSearch() } }
+        onMain { screen.mail.run { stopSelecting(); closeThread(); closeSearch() } }
         screen.wait("the inbox") {
             screen.mail.run {
                 check(!searching) { "Search reopened after dismissal." }
+                check(selected == null) { "Selection remained active after dismissal." }
                 check(query.isEmpty()) { "A dismissed search received more input." }
                 check(listProblem == null) { "Reloading the inbox failed." }
                 if (page != null) Unit else null
@@ -330,7 +359,7 @@ class InboxPerformanceTest {
 
     private fun read(row: Row, place: Rect, name: String, load: String, warmup: Boolean): Boolean {
         val mail = onMain { screen.mail }
-        return Shot("open", name, row.threadId, { pause(load) }, { screen.tap(place) },
+        return Shot("open", name, row.threadId, { pause(load) }, { screen.tapRow(place, row.key) },
             { mail.opened == row.key && mail.messages.isNotEmpty() }, { screen.conversation(mail.messages) },
             { onMain { mail.messages }.let { it.size == row.count && it == runBlocking { engine.thread(row.key) } } }, listOf("thread")).measure(load, warmup)
     }
@@ -349,7 +378,7 @@ class InboxPerformanceTest {
         fun button(name: String) = screen.wait("the button $name") { screen.button(name) }.let { screen.rest(); screen.wait("the button $name") { screen.button(name) } }
 
         val archive = button("Archive")
-        val archived = Shot("archive", "archive", row.threadId, { pause(load) }, { screen.tap(archive) },
+        val archived = Shot("archive", "archive", row.threadId, { pause(load) }, { screen.tap(archive) { screen.button("Archive") } },
             { mail.opened == null && mail.page?.rows?.none { it.key == row.key } == true },
             // Its neighbors have closed the gap. The place to look at is where it was.
             { screen.rows(after)?.let { if (after[index - 1].key in it && after[index].key in it) place else null } },
@@ -357,7 +386,7 @@ class InboxPerformanceTest {
         check(archived) { "A conversation could not be archived." }
 
         val undo = button("Undo")
-        val undone = Shot("undo", "undo", row.threadId, { pause(load) }, { screen.tap(undo) },
+        val undone = Shot("undo", "undo", row.threadId, { pause(load) }, { screen.tap(undo) { screen.button("Undo") } },
             { mail.page?.rows?.any { it.key == row.key } == true }, { screen.rows(before)?.get(row.key) },
             { onMain { mail.page?.rows } == before && list(before.size) == before }, listOf("undo", "list"), "undo").measure(load, warmup)
         check(undone) { "A conversation did not come back." }

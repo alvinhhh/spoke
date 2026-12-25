@@ -111,9 +111,25 @@ internal class Mailbox(
     val pairing by lazy { PairingSetup(host, engine.pairing, scope) { accounts } }
     val organizer = engine.organizer
     val records = InboxRecords(host, organizer, scope) { this.accounts }
-    val sync = Sync(host, engine, { this.accounts }, alerts) {
-        if (!reading) reload()
-        loadBoxes(); records.refresh()
+    val sync = Sync(host, engine, { this.accounts }, alerts, ::afterSync)
+    private var syncRefresh: Job? = null
+    private var listChanged = false
+
+    /** Combine a burst of provider pages, letting a foreground read finish first. */
+    fun afterSync() {
+        listChanged = true
+        if (syncRefresh?.isActive == true) return
+        // Show the first page as soon as it arrives, including a provider's
+        // confirmation that an inbox has just been cleared.
+        val emptyInbox = page?.rows?.isEmpty() == true && folder == Folder.inbox && !searching
+        syncRefresh = scope.launch {
+            if (!emptyInbox) delay(300)
+            loading?.join()
+            reader?.join()
+            if (listChanged && !reading) reload()
+            loadBoxes()
+            records.refresh()
+        }
     }
 
     val writing = Writing(host, engine, scope, { notice = it }) { draft ->
@@ -185,15 +201,19 @@ internal class Mailbox(
     val listing get() = listOf(filter, folder, terms)
     private var window = PAGE
     private var loading: Job? = null
+    private var pendingEdits = 0
 
     /** Fetches everything the list has been extended to, so new mail never shortens it. */
     fun reload(wait: Long = 0) {
         loading?.cancel()
         if (accounts.isEmpty()) return
+        // The last edit reloads the current view, including any new search or account.
+        if (pendingEdits > 0) { reading = page == null; return }
         reading = true
         loading = scope.launch {
             try {
                 delay(wait)
+                listChanged = false
                 show(fetch(window))
                 listProblem = null
             } catch (e: CancellationException) { throw e }
@@ -273,7 +293,7 @@ internal class Mailbox(
         if (next != previous) search(next)
         return true
     }
-    fun search(text: String, wait: Long = 180) {
+    fun search(text: String, wait: Long = 80) {
         val before = terms
         query = text
         // A space or half of a filter changes nothing yet.
@@ -362,6 +382,10 @@ internal class Mailbox(
         if (keys.isEmpty()) { notice = Notice("The selected mail is no longer in this list."); return }
         if (target == Target.Selection) selected = null
         if (closes && opened in keys) closeThread()
+        // A read started before this edit must not undo its preview.
+        pendingEdits++
+        loading?.cancel()
+        reading = false
         // Show the result at once. The reload below replaces this with the stored state.
         page = page?.let { shown ->
             val leaves = hides && folder == Folder.inbox && terms.isEmpty()
@@ -375,7 +399,10 @@ internal class Mailbox(
                 val done = receipts.filter { it.changed > 0 }
                 val count = done.sumOf { it.changed }
                 if (count > 0) notice = Notice(if (count == 1) one else "$count threads $many", "Undo") { undo(done) }
-                reload(); if (opened in keys) loadThread(); records.refresh()
+                pendingEdits--
+                if (pendingEdits == 0) reload()
+                if (opened in keys) loadThread()
+                records.refresh()
             }
         }
     }
@@ -517,16 +544,29 @@ internal class Mailbox(
     /** Mailboxes where suggestions are turned on. */
     var assisted by mutableStateOf(emptySet<String>()); private set
     private var boxes: Job? = null
+    private var boxesChanged = false
 
     fun loadBoxes() {
+        boxesChanged = true
         if (boxes?.isActive == true) return
         boxes = scope.launch {
-            try {
-                drafts = engine.draftRows(); outbox = engine.outbox()
-                issues = accounts.associate { it.id to engine.deliveryIssues(it.id) }
-                boxProblem = null
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { boxProblem = e.code }
+            // A notice received during a read needs one follow-up, even if the watcher
+            // has already advanced to that version and the next poll sees no change.
+            while (boxesChanged) {
+                boxesChanged = false
+                try {
+                    val nextDrafts = engine.draftRows()
+                    val nextOutbox = engine.outbox()
+                    val nextIssues = accounts.associate { it.id to engine.deliveryIssues(it.id) }
+                    ensureActive()
+                    if (boxesChanged) continue
+                    drafts = nextDrafts
+                    outbox = nextOutbox
+                    issues = nextIssues
+                    boxProblem = null
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { boxProblem = e.code }
+            }
         }
     }
     private fun refreshBoxes() { boxes?.cancel(); boxes = null; loadBoxes() }

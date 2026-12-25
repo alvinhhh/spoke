@@ -9,12 +9,17 @@ import kotlinx.serialization.json.*
 
 /** The packaged library with a clock around every call. Keeps the name of an operation and never its content. */
 internal class PerformanceBridge : Bridge by Native {
-    class Record(val op: String, val began: Long, val ended: Long, val engine: Long?, val error: String?)
+    class Record(
+        val op: String, val began: Long, val ended: Long, val engine: Long?, val error: String?,
+        val storeWaitNs: Long?, val storeReadNs: Long?,
+    )
 
     private companion object {
         const val START = "{\"op\":\""
         // Text inside the reply cannot match, because its quotes are escaped.
         val ENGINE = Regex(""""engineNs":(\d+)""")
+        val WAIT = Regex(""""storeWaitNs":(\d+)""")
+        val READ = Regex(""""storeReadNs":(\d+)""")
         val ERROR = Regex(""""error":"(\w+)"""")
     }
     private val finished = ConcurrentLinkedQueue<Record>()
@@ -28,9 +33,13 @@ internal class PerformanceBridge : Bridge by Native {
         val reply = Native.call(handle, requestId, json)
         val ended = System.nanoTime()
         // Rust adds its own time after the data. A failed call has neither.
-        val engine = ENGINE.find(reply.takeLast(60))?.groupValues?.get(1)?.toLong()
+        val tail = reply.takeLast(if (op == "list") 200 else 60)
+        fun number(pattern: Regex) = pattern.find(tail)?.groupValues?.get(1)?.toLong()
+        val engine = number(ENGINE)
         val failed = reply.length < 200 && "\"ok\":false" in reply
-        finished += Record(op, began, ended, engine, if (failed) ERROR.find(reply)?.groupValues?.get(1) ?: "unknown" else null)
+        val error = if (failed) ERROR.find(reply)?.groupValues?.get(1) ?: "unknown" else null
+        val list = op == "list" && !failed
+        finished += Record(op, began, ended, engine, error, if (list) number(WAIT) else null, if (list) number(READ) else null)
         return reply
     }
 

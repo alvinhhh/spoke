@@ -91,12 +91,13 @@ import kotlinx.coroutines.launch
     LazyColumn(Modifier.fillMaxSize(), list, padding) {
         if (notes.isNotEmpty()) item("notes") { Notes(notes) }
         if (vm.terms.isNotEmpty()) item("search") { SearchTools(vm) }
+        // Keep keyed rows stable. Sliding neighbors would obscure a message restored by Undo.
         sections.entries.forEachIndexed { index, (title, group) ->
             item("section $title", "section") {
-                Heading(title, Modifier.animateItem().padding(horizontal = Edge).padding(top = if (index == 0) 8.dp else 24.dp, bottom = 4.dp))
+                Heading(title, Modifier.padding(horizontal = Edge).padding(top = if (index == 0) 8.dp else 24.dp, bottom = 4.dp))
             }
             items(group, { arrayListOf(it.accountId, it.threadId) }, { "row" }) { row ->
-                MailRow(vm, row, clock.place(row.at, now).second, clock.full(row.at), split && row.key == vm.opened, Modifier.animateItem())
+                MailRow(vm, row, clock.place(row.at, now).second, clock.full(row.at), split && row.key == vm.opened, Modifier)
             }
         }
         end(vm)

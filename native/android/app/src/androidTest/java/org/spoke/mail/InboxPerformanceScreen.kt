@@ -39,6 +39,26 @@ internal fun <T> onMain(action: () -> T): T {
     return checkNotNull(result).getOrThrow()
 }
 
+internal class CapturedStrip(val requested: Long, val at: Long, val bitmap: Bitmap)
+
+/** Keep dispatch cheap. Build the report after the measurement and before any selection cleanup. */
+internal class TapTrace(val previous: Rect, val bounds: Rect?, val mailbox: Mailbox) {
+    var down = 0L
+    var up = 0L
+    var eventHeldNs: Long? = null
+    var handled: Boolean? = null
+    var selected: Int? = null
+    var opened: String? = null
+
+    fun report(from: Long?): PerformanceTap {
+        fun Rect.edges() = listOf(left, top, right, bottom)
+        fun relative(at: Long) = if (at > 0 && from != null) at - from else null
+        return PerformanceTap(previous.edges(), bounds?.edges(), relative(down), relative(up),
+            if (down > 0 && up >= down) up - down else null, eventHeldNs, handled, selected, opened,
+            mailbox.selected?.size, mailbox.opened?.threadId)
+    }
+}
+
 /**
  * The frames after one input. [ready] cheaply asks whether the app has its result. [find] then looks for it on the screen
  * and returns its place. Only the main thread changes a watch.
@@ -52,7 +72,9 @@ internal class PerformanceWatch(val ready: () -> Boolean, val find: () -> Rect?)
     var committed = 0L
     var checks = 0L
     var misses = 0
-    val copies = mutableListOf<Pair<Long, Bitmap>>()
+    val copies = mutableListOf<CapturedStrip>()
+    var copyErrors = 0
+    var tap: TapTrace? = null
     var copying = false
     var again = false
     var last: CountDownLatch? = null
@@ -97,7 +119,20 @@ internal class PerformanceScreen {
         val app = window.callback
         window.callback = object : Window.Callback by app {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-                if (event.actionMasked == MotionEvent.ACTION_UP) received = System.nanoTime()
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) watch?.tap?.down = System.nanoTime()
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    val up = System.nanoTime()
+                    received = up
+                    val handled = app.dispatchTouchEvent(event)
+                    watch?.tap?.let {
+                        it.up = up
+                        it.eventHeldNs = (event.eventTime - event.downTime) * 1_000_000L
+                        it.handled = handled
+                        it.selected = it.mailbox.selected?.size
+                        it.opened = it.mailbox.opened?.threadId
+                    }
+                    return handled
+                }
                 return app.dispatchTouchEvent(event)
             }
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -146,13 +181,15 @@ internal class PerformanceScreen {
         helper.post {
             val bitmap = Bitmap.createBitmap(max(1, place.width() / 2), max(1, place.height() / 2), Bitmap.Config.ARGB_8888)
             // PixelCopy can move the rectangle it is given.
-            try { PixelCopy.request(activity.window, Rect(place), bitmap, { result -> copied(watch, bitmap, result) }, main) }
-            catch (_: IllegalArgumentException) { main.post { copied(watch, bitmap, PixelCopy.ERROR_SOURCE_INVALID) } }
+            val requested = System.nanoTime()
+            try { PixelCopy.request(activity.window, Rect(place), bitmap, { result -> copied(watch, bitmap, requested, result) }, main) }
+            catch (_: IllegalArgumentException) { main.post { copied(watch, bitmap, requested, PixelCopy.ERROR_SOURCE_INVALID) } }
         }
     }
-    private fun copied(watch: PerformanceWatch, bitmap: Bitmap, result: Int) {
+    private fun copied(watch: PerformanceWatch, bitmap: Bitmap, requested: Long, result: Int) {
         watch.copying = false
-        if (result == PixelCopy.SUCCESS) watch.copies += System.nanoTime() to bitmap else {
+        if (result == PixelCopy.SUCCESS) watch.copies += CapturedStrip(requested, System.nanoTime(), bitmap) else {
+            watch.copyErrors++
             bitmap.recycle()
             if (watch === this.watch) watch.again = true
         }
@@ -174,11 +211,12 @@ internal class PerformanceScreen {
             check(copied) { "The screen could not be copied." }
         }
         onMain { this.watch = null }
-        return watch.copies.map { (at, bitmap) ->
+        return watch.copies.map { copy ->
+            val bitmap = copy.bitmap
             val pixels = IntArray(bitmap.width * bitmap.height)
             bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
             bitmap.recycle()
-            PerformanceLook(at, pixels)
+            PerformanceLook(copy.at, pixels, copy.requested)
         }
     }
     fun frame(at: Long, from: Long): PerformanceFrame? = metrics.firstOrNull { frame ->
@@ -276,8 +314,22 @@ internal class PerformanceScreen {
 
     // Input. Each returns the moment just before Android is asked to deliver it.
 
-    fun tap(place: Rect): Long {
-        val window = onMain { IntArray(2).also(decor::getLocationOnScreen) }
+    fun tapRow(place: Rect, key: ThreadKey) = tap(place) {
+        mail.page?.rows?.let { rows(it)?.get(key) }?.takeIf {
+            it.height() >= dp(48) && it.bottom < decor.height * 3 / 4
+        }
+    }
+
+    /** Recheck once after the random pause, before DOWN. Never tap a stale coordinate or retry an input. */
+    fun tap(place: Rect, resolve: () -> Rect?): Long? {
+        val window = onMain {
+            val current = if (mail.selected == null) resolve() else null
+            checkNotNull(watch).tap = TapTrace(Rect(place), current, mail)
+            if (current == null) return@onMain null
+            // Archive checks this same strip after the conversation closes.
+            place.set(current)
+            IntArray(2).also(decor::getLocationOnScreen)
+        } ?: return null
         val began = SystemClock.uptimeMillis()
         fun finger(action: Int) = MotionEvent.obtain(began, SystemClock.uptimeMillis(), action,
             window[0] + place.exactCenterX(), window[1] + place.exactCenterY(), 0)

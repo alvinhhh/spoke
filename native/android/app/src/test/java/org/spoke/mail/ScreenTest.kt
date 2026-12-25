@@ -1,0 +1,682 @@
+package org.spoke.mail
+
+import android.content.res.Configuration
+import android.os.Bundle
+import android.os.Parcel
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.ResolvedTextDirection
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowLooper
+
+/** Drives the real activity and checks what each touch or accessibility action asks the engine to do. */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(application = TestApp::class, qualifiers = "w411dp-h891dp-420dpi")
+class ScreenTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private val host get() = (RuntimeEnvironment.getApplication() as TestApp).host
+    private val fake get() = host.fake
+    private lateinit var activity: ActivityScenario<MainActivity>
+    private fun start(prepare: TestHost.() -> Unit = {}) { host.prepare(); activity = ActivityScenario.launch(MainActivity::class.java); rule.waitForIdle() }
+    @After fun stop() { if (::activity.isInitialized) activity.close() }
+
+    /** Lets time pass for work that waits, such as a search while someone types. */
+    private fun idle(milliseconds: Long) { ShadowLooper.idleMainLooper(milliseconds, TimeUnit.MILLISECONDS); rule.waitForIdle() }
+    private fun back() { activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }; rule.waitForIdle() }
+    private fun row(subject: String) = rule.onNode(hasText(subject, substring = true) and hasClickAction())
+    private val quote get() = row("Revised quote")
+    private val weekend get() = row("Saturday at the ceramics studio")
+    private fun tap(text: String) = rule.onNode(hasText(text) and hasClickAction()).performClick()
+    private fun touch(description: String) = rule.onNode(hasContentDescription(description) and hasClickAction()).performClick()
+    private fun field(name: String) = rule.onNode(hasContentDescription(name) and hasSetTextAction())
+    private fun shown(text: String) = rule.onNodeWithText(text, substring = true).assertIsDisplayed()
+    private fun mutations() = fake.operations("mutate").map { request ->
+        request.getValue("action").jsonObject.getValue("kind").jsonPrimitive.content to
+            request.getValue("keys").jsonArray.map { it.jsonObject.getValue("threadId").jsonPrimitive.content }
+    }
+
+    // List
+
+    @Test fun rowOpensItsThreadAndBackReturns() {
+        start()
+        quote.performClick()
+        shown("The new quote is USD 650")
+        rule.onAllNodesWithText("maya@paper.example to alex@northwind.example").onLast().assertIsDisplayed()
+        rule.onNode(hasText("Reply") and hasClickAction()).assertIsDisplayed()
+        back()
+        quote.assertIsDisplayed()
+    }
+
+    @Test fun rowsAreGroupedByDayAndSayWhatIsUnread() {
+        start()
+        rule.onNode(hasText("Inbox") and isHeading() and hasClickAction()).assertIsDisplayed()
+        rule.onNode(hasText("Today") and isHeading()).assertIsDisplayed()
+        quote.assert(hasStateDescription("Unread"))
+        val list = rule.onNode(hasScrollToIndexAction())
+        list.performScrollToNode(hasText("Yesterday") and isHeading())
+        list.performScrollToNode(hasText("Winter seed exchange"))
+        row("Winter seed exchange").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
+    }
+
+    @Test fun missingMailIsMentionedAfterTheLastRow() {
+        val note = "Some mail has not been downloaded yet."
+        start { fake.incomplete = true }
+        quote.assertIsDisplayed()
+        rule.onNodeWithText(note).assertDoesNotExist()
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(note))
+        shown(note)
+        tap("Inbox"); tap("Snoozed")
+        shown("Nothing in Snoozed")
+        shown(note)
+    }
+
+    @Test fun headingLeadsToEveryAccountAndMailbox() {
+        start()
+        tap("Inbox"); tap("alex@harbor.example")
+        quote.assertDoesNotExist()
+        // The heading names the account now, so the rows no longer do.
+        weekend.assert(hasText("Harbor").not())
+        rule.onNode(hasText("Inbox") and hasText("Harbor") and hasClickAction()).assertIsDisplayed()
+        tap("Inbox"); tap("Archive")
+        shown("Nothing in Archive")
+        tap("Archive"); tap("All accounts")
+        row("Forwarding request").assertIsDisplayed()
+        back()
+        quote.assertIsDisplayed()
+    }
+
+    @Test fun longPressSelectsAndActionsReachExactlyThatMail() {
+        start()
+        rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.ToggleableState)).assertCountEquals(0)
+        quote.performTouchInput { longClick() }
+        shown("1 selected")
+        weekend.performClick()
+        shown("2 selected")
+        quote.assertIsOn()
+        // Screen readers announce this in place of the checkbox's own state.
+        quote.assert(hasStateDescription("Selected, Unread"))
+        row("Studio visit on Thursday").assert(hasStateDescription("Not selected"))
+        touch("Archive")
+        assertEquals(listOf("archive" to listOf("quote", "weekend")), mutations())
+        quote.assertDoesNotExist()
+        shown("2 threads archived")
+        tap("Undo")
+        quote.assertIsDisplayed()
+    }
+
+    @Test fun selectingDoesNotNeedALongPress() {
+        start()
+        touch("More"); tap("Select")
+        shown("Select mail")
+        rule.onNode(hasContentDescription("Archive") and hasClickAction()).assertIsNotEnabled()
+        weekend.performClick()
+        touch("More"); tap("Star")
+        assertEquals(listOf("star" to listOf("weekend")), mutations())
+        rule.onNodeWithText("1 selected").assertDoesNotExist()
+    }
+
+    @Test fun backEndsTheSelectionBeforeLeavingTheApp() {
+        start()
+        quote.performTouchInput { longClick() }
+        back()
+        rule.onNodeWithText("1 selected").assertDoesNotExist()
+        quote.assertIsDisplayed()
+    }
+
+    @Test fun everyRowGestureIsAlsoAnAccessibilityAction() {
+        start()
+        fun actions() = quote.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertEquals(listOf("Select", "Archive", "Move to Trash", "Mark read", "Remove star"), actions().map { it.label })
+        rule.runOnUiThread { actions().first { it.label == "Mark read" }.action() }; rule.waitForIdle()
+        assertEquals(listOf("read" to listOf("quote")), mutations())
+        assertEquals("Mark unread", actions()[3].label)
+        rule.runOnUiThread { actions().first().action() }; rule.waitForIdle()
+        shown("1 selected")
+    }
+
+    @Test fun swipeArchivesOneRow() {
+        start()
+        weekend.performTouchInput { swipeLeft() }
+        rule.waitForIdle()
+        assertEquals(listOf("archive" to listOf("weekend")), mutations())
+        shown("Archived")
+    }
+
+    @Test fun mailboxIsNamedOnEveryRowInBothDensities() {
+        start()
+        val preview = hasText("The new quote is USD 650", substring = true)
+        fun named() { quote.assert(hasText("Northwind")); weekend.assert(hasText("Harbor")) }
+        named(); quote.assert(preview)
+        touch("More"); tap("Settings"); tap("Compact rows"); touch("Back")
+        assertTrue(host.settings.compact)
+        named(); quote.assert(preview.not())
+    }
+
+    @Test fun openThreadCanBeMarkedReadAndUnread() {
+        start()
+        quote.performClick()
+        touch("More"); tap("Mark read")
+        assertEquals(listOf("read" to listOf("quote")), mutations())
+        shown("The new quote is USD 650")
+        // Mail that is marked unread is put away for later.
+        touch("More"); tap("Mark unread")
+        quote.assert(hasStateDescription("Unread"))
+    }
+
+    @Test fun mailRunsInTheDirectionOfItsOwnScript() {
+        val name = "מאיה פטל"
+        val subject = "שיעור קרמיקה בשבת"
+        val body = "היי אלכס, הזמנתי מקום לשיעור בעשר."
+        start {
+            fake.install()
+            fake.deliver(fake.thread(ThreadKey("personal", "weekend")).single().copy(senderName = name, subject = subject, body = body))
+        }
+        fun part(text: String, whole: Boolean = true) =
+            rule.onNode(hasText(text, substring = !whole) and hasClickAction().not(), useUnmergedTree = true).fetchSemanticsNode()
+        fun SemanticsNode.layout() = mutableListOf<TextLayoutResult>().also { config[SemanticsActions.GetTextLayoutResult].action!!(it) }.single()
+        fun direction(text: String) = part(text).layout().getParagraphDirection(0)
+        assertEquals(ResolvedTextDirection.Rtl, direction(subject))
+        // The list still begins every line at the same edge.
+        assertEquals(part("Revised quote for the print run").boundsInRoot.left, part(subject).boundsInRoot.left, 1f)
+        row(subject).performClick()
+        assertEquals(ResolvedTextDirection.Rtl, direction(body))
+        assertEquals(ResolvedTextDirection.Ltr, direction("maya@paper.example to alex@harbor.example"))
+        tap("Reply")
+        val heading = part("Latest message", whole = false).layout()
+        val text = heading.layoutInput.text.text
+        // From left to right: the name, then the whole time.
+        val places = listOf(text.indexOf(name), text.lastIndexOf(", ") + 2, text.lastIndex).map { heading.getBoundingBox(it).left }
+        assertEquals(places.sorted(), places)
+    }
+
+    // Search
+
+    @Test fun searchCanBeSavedAndRunAgain() {
+        start()
+        touch("Search")
+        rule.onNode(hasSetTextAction()).performTextInput("renewal")
+        idle(500)
+        row("Annual filing renewal").assertIsDisplayed()
+        weekend.assertDoesNotExist()
+        tap("Save search"); tap("Save")
+        rule.onNodeWithText("Save search").assertDoesNotExist()
+        touch("Clear search"); idle(500)
+        tap("renewal"); idle(500)
+        row("Annual filing renewal").assertIsDisplayed()
+        back()
+        quote.assertIsDisplayed()
+    }
+
+    @Test fun searchOffersFiltersForPeopleWhoDoNotKnowTheWords() {
+        start()
+        touch("Search"); tap("Sender")
+        val field = rule.onNode(hasSetTextAction())
+        field.assertIsFocused().assertTextContains("from:")
+        // Typing continues where the filter ends.
+        field.performTextInput("maya")
+        field.assertTextContains("from:maya")
+        touch("Close search")
+        quote.assertIsDisplayed()
+    }
+
+    // Reply and review
+
+    @Test fun suggestionIsReviewedBeforeItIsUsedAndSent() {
+        start()
+        quote.performClick(); tap("Reply")
+        shown("From alex@northwind.example")
+        tap("Suggest reply")
+        shown("Turn on suggestions?")
+        assertTrue(fake.assisted.isEmpty())
+        tap("Turn on")
+        assertEquals(setOf("work"), fake.assisted)
+        tap("Suggest")
+        shown("Suggested text")
+        rule.onNode(hasText("Maya Patel", substring = true) and hasClickAction()).assertIsDisplayed()
+        // One filled action at a time: sending waits until the review is over.
+        rule.onNodeWithText("Simulate send").assertDoesNotExist()
+        assertTrue(fake.drafts.isEmpty())
+        tap("Use this text")
+        assertEquals(1, fake.operations("applySuggestion").size)
+        field("Message").assertTextContains("Thank you for the quote of USD 650", substring = true)
+        tap("Simulate send")
+        assertEquals(1, fake.outbox.size)
+        shown("Sending (simulated)")
+    }
+
+    @Test fun latestMessageStaysReadableWhileReplying() {
+        start()
+        quote.performClick(); tap("Reply")
+        rule.onNode(hasText("Latest message", substring = true) and hasText("Maya Patel", substring = true)).performScrollTo().assertIsDisplayed()
+        rule.onNode(hasText("The new quote is USD 650", substring = true)).performScrollTo().assertIsDisplayed()
+        field("Message").assert(hasText("The new quote is USD 650", substring = true).not())
+    }
+
+    @Test fun doubtfulMessageIsQuestionedBeforeSending() {
+        start()
+        touch("Compose"); tap("alex@harbor.example")
+        shown("From alex@harbor.example")
+        tap("Simulate send")
+        shown("Add a recipient in To.")
+        field("To").performTextInput("maya@paper.example")
+        field("Message").performTextInput("The plan is attached.")
+        tap("Simulate send")
+        shown("Check before sending")
+        shown("The message mentions an attachment, but no file is added.")
+        assertTrue(fake.outbox.isEmpty())
+        tap("Send anyway")
+        assertEquals(1, fake.outbox.size)
+    }
+
+    @Test fun draftSurvivesRotationAndClosing() {
+        start()
+        touch("Compose"); tap("alex@northwind.example")
+        field("Subject").performTextInput("Proofs")
+        activity.recreate(); rule.waitForIdle()
+        field("Subject").assertTextContains("Proofs")
+        back()
+        tap("Inbox"); tap("Drafts")
+        row("Proofs").performClick()
+        field("Subject").assertTextContains("Proofs")
+    }
+
+    @Test fun draftMissingAtTheProviderCanBeUploadedAgain() {
+        start {
+            fake.install()
+            fake.drafts["d"] = Draft("d", "work", to = "maya@paper.example", subject = "Proofs", revision = 2)
+            fake.issues["work"] = DeliveryIssues(listOf(DraftTrouble("d", "missing")), emptyList(), emptyList())
+        }
+        tap("Inbox"); tap("Drafts")
+        val problem = "The provider’s draft is missing. This copy is saved on this device."
+        rule.onNode(hasText(problem) and hasText("Proofs")).assertIsDisplayed().performClick()
+        shown(problem)
+        // It can have gone out from another device, so sending asks first and Sent is one step away.
+        field("Message").performTextInput("Ready")
+        tap("Simulate send")
+        shown("may already have been sent from another device")
+        tap("Keep editing")
+        assertTrue(fake.outbox.isEmpty())
+        tap("Open Sent")
+        assertEquals("Ready", fake.drafts.getValue("d").body)
+        tap("Sent"); tap("Drafts"); row("Proofs").performClick()
+        tap("Upload again")
+        assertEquals("d", fake.operations("retryDraft").single().getValue("draftId").jsonPrimitive.content)
+        rule.onNodeWithText(problem).assertDoesNotExist()
+        field("Subject").assertTextContains("Proofs")
+    }
+
+    @Test fun unconfirmedMessageWarnsBeforeItIsEditedAgain() {
+        start {
+            fake.install()
+            fake.drafts["d"] = Draft("d", "work", to = "maya@paper.example", subject = "Proofs", revision = 2)
+            fake.outbox["d"] = Outbox("work", "d", "Proofs", NOW, "uncertain")
+            fake.issues["work"] = DeliveryIssues(emptyList(), listOf(UncertainSend("work", "d", "id-1", replied = false)), emptyList())
+        }
+        shown("1 message in the outbox needs attention.")
+        tap("Open outbox")
+        shown("Delivery not confirmed")
+        shown("It may have been sent. Check Sent first.")
+        tap("Edit it again")
+        shown("people could receive it twice")
+        assertTrue(fake.operations("abandon").isEmpty())
+        tap("Edit again")
+        assertEquals(1, fake.operations("abandon").size)
+        field("Subject").assertTextContains("Proofs")
+    }
+
+    @Test fun unconfirmedMessageAtMailServersDoesNotRelyOnSent() {
+        start {
+            val id = atServers().id
+            settings = Settings(sample = false)
+            fake.drafts["d"] = Draft("d", id, to = "maya@paper.example", subject = "Proofs", revision = 2)
+            fake.outbox["d"] = Outbox(id, "d", "Proofs", NOW, "uncertain")
+            fake.issues[id] = DeliveryIssues(emptyList(), listOf(UncertainSend(id, "d", "id-1", replied = false)), emptyList())
+            fake.failures["syncStandard"] = "uncertain"
+        }
+        // The inbox says it once.
+        shown("1 message in the outbox needs attention.")
+        rule.onNodeWithText("Delivery unconfirmed", substring = true).assertDoesNotExist()
+        tap("Open outbox")
+        shown("Sent might not show it, so ask the recipient first.")
+        rule.onNodeWithText("Open Sent").assertDoesNotExist()
+        tap("Edit it again")
+        shown("people could receive it twice")
+    }
+
+    @Test fun outboxTellsWaitingMailFromScheduledMail() {
+        start {
+            fake.install()
+            for ((id, due) in listOf("late" to NOW - 3600, "planned" to NOW + 7200)) {
+                fake.drafts[id] = Draft(id, "work", to = "maya@paper.example", subject = id, revision = 1)
+                fake.outbox[id] = Outbox("work", id, id, due, "queued")
+            }
+        }
+        tap("Inbox"); rule.onNode(hasText("Outbox") and hasClickAction()).assert(hasText("2")).performClick()
+        shown("Waiting to send")
+        rule.onAllNodesWithText("Sends ", substring = true).assertCountEquals(1)
+        rule.onAllNodes(hasText("Stop and edit") and hasClickAction()).onFirst().performClick()
+        field("Subject").assertTextContains("late")
+    }
+
+    // Accounts and layout
+
+    /** What Spoke does with the mail stands above the first way to sign in. */
+    private fun explainedBefore(action: String) {
+        val text = rule.onNodeWithText("Spoke reads, organizes and sends mail for the account you choose, and keeps a copy on this device.")
+        assertTrue(text.assertIsDisplayed().getBoundsInRoot().bottom <= rule.onNode(hasText(action) and hasClickAction()).getBoundsInRoot().top)
+    }
+
+    @Test fun finishingTheScreenDuringConsentReleasesTheNextSignIn() {
+        val abandoned = kotlinx.coroutines.CompletableDeferred<Grant>()
+        var started = false
+        start {
+            settings = Settings(sample = false)
+            google.asking = { started = true; abandoned.await() }
+        }
+        tap("Add Google account")
+        assertTrue(started)
+        rule.onNodeWithText("Open sample mail").assertDoesNotExist()
+        activity.recreate()
+        rule.waitForIdle()
+        shown("Waiting for Google…")
+        activity.close()
+        idle(100)
+        start { google.asking = { Grant("home") } }
+        tap("Add Google account")
+        assertEquals("home", fake.accounts.single().id)
+        abandoned.complete(Grant("old"))
+        idle(100)
+        assertEquals(1, fake.operations("connect").size)
+        assertEquals("home", fake.accounts.single().id)
+    }
+
+    @Test fun firstScreenOffersOnlyTheSignInsThisBuildHas() {
+        start { settings = Settings(sample = false); google.available = false }
+        rule.onNodeWithText("Add Google account").assertDoesNotExist()
+        explainedBefore("Add Microsoft account")
+        explainedBefore("Add other account")
+        tap("Add Microsoft account")
+        shown("Sign-in canceled.")
+        tap("Open sample mail")
+        quote.assertIsDisplayed()
+    }
+
+    @Test fun buildWithoutSignInsSaysSo() {
+        start { settings = Settings(sample = false); google.available = false; microsoft.available = false }
+        shown("Google and Microsoft sign-in are not set up in this build.")
+        // Mail servers need no registration.
+        explainedBefore("Add other account")
+        tap("Open sample mail")
+        quote.assertIsDisplayed()
+    }
+
+    @Test fun settingsExplainAnotherSignInToo() {
+        start { fake.install(sample = false); settings = Settings(sample = false) }
+        touch("More"); tap("Settings")
+        explainedBefore("Add Google account")
+    }
+
+    private fun input(label: String) = rule.onAllNodes(hasText(label) and hasSetTextAction())
+
+    @Test fun bothMailServersAreShownBeforeTheAppPasswordIsSent() {
+        start { settings = Settings(sample = false) }
+        tap("Add other account")
+        input("Email address").onFirst().assertIsFocused().performTextInput("sam@icloud.com")
+        tap("Continue")
+        for (text in listOf("imap.mail.me.com", "IMAP, port 993, TLS", "User name sam", "smtp.mail.me.com", "SMTP, port 587, STARTTLS")) shown(text)
+        rule.onNode(hasText("Connect") and hasClickAction()).assertIsNotEnabled()
+        input("App password").onFirst().performTextInput("abcd-efgh")
+        assertTrue(fake.operations("connectStandard").isEmpty())
+        tap("Connect")
+        assertEquals("smtp.mail.me.com", fake.operations("connectStandard").single().getValue("settings").jsonObject.getValue("smtpHost").jsonPrimitive.content)
+        shown("Inbox")
+        assertEquals("sam@icloud.com", fake.accounts.single().email)
+        assertEquals(listOf("abcd-efgh"), host.ledger.passwords.secrets.values.toList())
+    }
+
+    @Test fun unknownMailServersAreTypedInAndConfirmed() {
+        start { settings = Settings(sample = false) }
+        tap("Add other account")
+        input("Email address").onFirst().performTextInput("sam@studio.example")
+        tap("Continue")
+        shown("Spoke does not know the servers for this address.")
+        tap("Type"); tap("POP3")
+        input("Server")[0].performTextInput("pop.studio.example")
+        input("Server")[1].performScrollTo().performTextInput("smtp.studio.example")
+        tap("Continue")
+        for (text in listOf("pop.studio.example", "POP3, port 995, TLS", "smtp.studio.example", "SMTP, port 465, TLS")) shown(text)
+        rule.onNodeWithText("Drafts, archiving, labels and other changes stay on this device.").performScrollTo().assertIsDisplayed()
+        input("App password").onFirst().performScrollTo().performTextInput("wrong")
+        tap("Connect")
+        shown("did not accept the user name or app password")
+        back(); back()
+        input("Email address").onFirst().assertTextContains("sam@studio.example")
+        back()
+        rule.onNode(hasText("Add other account") and hasClickAction()).assertIsDisplayed()
+    }
+
+    @Test fun addressesOfGoogleLeadToItsOwnSignIn() {
+        start { settings = Settings(sample = false); google.asking = { Grant("home") } }
+        tap("Add other account")
+        input("Email address").onFirst().performTextInput("sam@gmail.com")
+        tap("Continue")
+        shown("This address uses Google’s own sign-in.")
+        assertNull(host.google.asked)
+        tap("Sign in with Google")
+        assertEquals("sam@gmail.com", host.google.asked)
+        assertEquals("home", fake.accounts.single().id)
+        assertTrue(fake.operations("connectStandard").isEmpty())
+    }
+
+    @Test fun refusedAppPasswordLeadsStraightToTheFieldForANewOne() {
+        start { atServers(); settings = Settings(sample = false); fake.accepted = "new one" }
+        shown("Fastmail: The mail server did not accept the saved app password.")
+        tap("Sign in again")
+        shown("imap.fastmail.com"); shown("smtp.fastmail.com")
+        rule.onNodeWithText("Edit servers").assertDoesNotExist()
+        input("App password").onFirst().performTextInput("new one")
+        tap("Connect")
+        rule.onNodeWithText("did not accept", substring = true).assertDoesNotExist()
+        assertEquals(listOf("new one"), host.ledger.passwords.secrets.values.toList())
+    }
+
+    @Test fun appPasswordSurvivesRotationButNeverEntersSavedState() {
+        start { settings = Settings(sample = false) }
+        tap("Add other account")
+        input("Email address").onFirst().performTextInput("sam@fastmail.com")
+        tap("Continue")
+        input("App password").onFirst().performTextInput("abcdefgh")
+        activity.onActivity {
+            val state = Bundle().also { bundle -> InstrumentationRegistry.getInstrumentation().callActivityOnSaveInstanceState(it, bundle) }
+            val bytes = Parcel.obtain().run { writeBundle(state); marshall().also { recycle() } }
+            assertTrue(bytes.isNotEmpty())
+            for (charset in listOf(Charsets.UTF_8, Charsets.UTF_16LE)) assertFalse("abcdefgh" in bytes.toString(charset))
+            // Parcels align text to two bytes, so look at the other half as well.
+            assertFalse("abcdefgh" in bytes.drop(1).toByteArray().toString(Charsets.UTF_16LE))
+        }
+        activity.recreate(); rule.waitForIdle()
+        tap("Connect")
+        assertEquals("abcdefgh", fake.operations("connectStandard").single().getValue("appPassword").jsonPrimitive.content)
+    }
+
+    @Test fun mailServersAreOnlySearchedOnThisDevice() {
+        start { atServers(); fake.install(sample = false); settings = Settings(sample = false); google.available = false; microsoft.available = false }
+        tap("Inbox"); rule.onNode(hasText("sam@fastmail.com") and hasClickAction()).performClick()
+        touch("Search")
+        rule.onNode(hasSetTextAction()).performTextInput("invoice"); idle(500)
+        rule.onNodeWithText("Search mail not on this device").assertDoesNotExist()
+        shown("No matches for “invoice”")
+    }
+
+    @Test fun imapAccountsOnlyGetLabelsTheirServerAccepts() {
+        start {
+            settings = Settings(sample = false); google.available = false; microsoft.available = false
+            fake.accounts += Account("work", Provider.graph, "alex@northwind.example", "alex@northwind.example", emptyList(), "", false)
+            for ((account, subject, labels) in listOf(Triple(atServers().id, "Paper samples", emptyList()), Triple("work", "Seating plan", listOf("Red category"))))
+                fake.messages += Message(account, subject, subject, from = "maya@paper.example", senderName = "Maya Patel", to = listOf("sam@fastmail.com"),
+                    cc = emptyList(), subject = subject, body = "See you on Friday.", at = NOW - 60, unread = false, starred = false,
+                    folder = "inbox", labels = labels, attachments = emptyList(), revision = "1")
+        }
+        row("Paper samples").performClick()
+        touch("More"); tap("Labels")
+        input("Add a label").onFirst().performTextInput("Follow up")
+        shown("On IMAP accounts, use only letters")
+        rule.onNode(hasText("Add") and hasClickAction()).assertIsNotEnabled()
+        input("Add a label").onFirst().performTextReplacement("Follow-up")
+        rule.onNodeWithText("On IMAP accounts", substring = true).assertDoesNotExist()
+        tap("Add")
+        assertEquals(listOf("label" to listOf("Paper samples")), mutations())
+        back()
+
+        // A label from another account is offered only where every chosen account accepts it.
+        row("Seating plan").performClick(); shown("Labels: Red category"); back()
+        row("Seating plan").performTouchInput { longClick() }
+        touch("More"); tap("Labels"); shown("Red category"); tap("Cancel")
+        row("Paper samples").performClick()
+        touch("More"); tap("Labels"); rule.onNodeWithText("Follow-up").assertIsDisplayed()
+        rule.onNodeWithText("Red category").assertDoesNotExist()
+    }
+
+    @Test fun licensesOpenFromSettings() {
+        start()
+        touch("More"); tap("Settings")
+        rule.onNode(hasText("Open-source licenses") and hasClickAction()).performScrollTo().performClick()
+        rule.waitUntil(10_000) { rule.onAllNodesWithText("Third-party notices for Spoke on Android", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Apache License", substring = true) and hasText("Version 2.0", substring = true))
+        back()
+        rule.onNode(hasText("Settings") and isHeading()).assertIsDisplayed()
+    }
+
+    @Test fun setupStaysUsableAtTheLargestTextSize() {
+        RuntimeEnvironment.setFontScale(2f)
+        start { settings = Settings(sample = false) }
+        tap("Add other account"); check("address")
+        input("Email address").onFirst().performTextInput("sam@studio.example")
+        tap("Continue"); check("servers")
+        input("Server")[0].performScrollTo().performTextInput("imap.studio.example")
+        input("Server")[1].performScrollTo().performTextInput("smtp.studio.example")
+        tap("Continue"); check("connect")
+        shown("imap.studio.example")
+        rule.onNodeWithText("smtp.studio.example").performScrollTo().assertIsDisplayed()
+        input("App password").onFirst().performScrollTo().assertIsDisplayed()
+        rule.onNode(hasText("Edit servers") and hasClickAction()).assertIsDisplayed()
+        rule.onNode(hasText("Connect") and hasClickAction()).assertIsDisplayed()
+    }
+
+    @Test fun failedSignInDoesNotClaimThatItExpired() {
+        start { settings = Settings(sample = false); google.asking = { Grant("home") }; fake.failures["connect"] = "unauthorized" }
+        tap("Add Google account")
+        shown("Sign-in failed. Try again.")
+        assertTrue(fake.accounts.isEmpty())
+    }
+
+    @Test fun mailboxThatNowBelongsToSomeoneElseLeadsToItsSettings() {
+        start { fake.install(sample = false); ledger.microsoft.secrets["work"] = "w"; settings = Settings(sample = false); fake.failures["sync"] = "wrongAccount" }
+        shown("Northwind: This sign-in belongs to a different account than the mailbox.")
+        rule.onAllNodes(hasText("Open settings") and hasClickAction()).onFirst().performClick()
+        rule.onAllNodesWithText("Sign in again").onFirst().assertIsDisplayed()
+    }
+
+    @Test fun removingAnAccountSaysWhatIsDeleted() {
+        start { fake.install(sample = false); settings = Settings(sample = false); fake.drafts["d"] = Draft("d", "work", revision = 1) }
+        touch("More"); tap("Settings")
+        rule.onAllNodesWithText("Remove account")[0].performScrollTo().performClick()
+        shown("Remove alex@northwind.example?")
+        tap("Remove")
+        shown("have not reached the provider")
+        assertEquals(2, fake.accounts.size)
+        tap("Delete and remove")
+        assertEquals(listOf("personal"), fake.accounts.map { it.id })
+        shown("alex@northwind.example removed")
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
+    @Test fun wideWindowKeepsTheListBesideTheThread() {
+        start()
+        shown("No message selected")
+        quote.performClick()
+        rule.onNode(hasContentDescription("Back")).assertDoesNotExist()
+        rule.onNode(hasText("Reply") and hasClickAction()).assertIsDisplayed()
+        quote.assertIsSelected().assert(hasStateDescription("Open, Unread"))
+        weekend.assertIsDisplayed().performClick()
+        // The list shows the start of the message too, but only the thread is not a button.
+        rule.onNode(hasText("I booked the 10 am wheel class", substring = true) and hasClickAction().not()).assertIsDisplayed()
+        rule.onNode(hasContentDescription("Compose") and hasClickAction()).assertIsDisplayed()
+    }
+
+    @Test fun controlsAreLargeEnoughToTouch() {
+        start()
+        check("list")
+        tap("Inbox"); check("mailboxes"); tap("Drafts"); check("drafts")
+        tap("Drafts"); tap("Outbox"); check("outbox"); back()
+        touch("Search"); check("search"); back()
+        quote.performTouchInput { longClick() }; check("selection"); back()
+        quote.performClick(); check("thread")
+        tap("Reply"); check("composer"); back(); back()
+        touch("More"); tap("Settings"); check("settings")
+    }
+
+    @Test fun everythingStaysReachableAtTheLargestTextSize() {
+        RuntimeEnvironment.setFontScale(2f)
+        start()
+        check("list")
+        tap("Inbox"); check("mailboxes")
+        rule.onNode(hasText("Reminders") and hasClickAction()).performScrollTo().assertIsDisplayed().performClick()
+        shown("Nothing in Reminders")
+        back()
+        quote.performClick(); check("thread")
+        rule.onNode(hasText("Reply") and hasClickAction()).assertIsDisplayed().performClick()
+        check("composer")
+        shown("From alex@northwind.example")
+        rule.onNode(hasText("Suggest reply") and hasClickAction()).assertIsDisplayed()
+        // The button has a line of its own now. It and the fields keep to the text edge.
+        rule.onNode(hasText("Simulate send") and hasClickAction()).assertIsDisplayed().assertLeftPositionInRootIsEqualTo(Edge)
+        val page = rule.onAllNodes(isRoot()).onFirst().getUnclippedBoundsInRoot()
+        field("Subject").getUnclippedBoundsInRoot().right.assertIsEqualTo(page.right - Edge, "right edge", 1.dp)
+    }
+
+    @Config(qualifiers = "w411dp-h891dp-night-420dpi")
+    @Test fun darkThemeFollowsTheSystem() {
+        start()
+        activity.onActivity {
+            assertEquals(Configuration.UI_MODE_NIGHT_YES, it.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK)
+        }
+        quote.assertIsDisplayed()
+    }
+
+    /** Every control is at least 48dp in both directions, unless something cuts it off. */
+    private fun check(screen: String) {
+        val nodes = rule.onAllNodes(hasClickAction() or hasSetTextAction()).fetchSemanticsNodes()
+        assertTrue(nodes.isNotEmpty())
+        for (node in nodes) {
+            val least = with(rule.density) { 48.dp.toPx() } - 1
+            val area = node.touchBoundsInRoot
+            val window = node.root()!!.boundsInRoot
+            // A page that scrolls can also cut it off at its own edge.
+            val cut = area.left <= window.left || area.right >= window.right || area.top <= window.top || area.bottom >= window.bottom ||
+                area.height < node.size.height - 1 || area.width < node.size.width - 1
+            if (!cut) assertTrue("$screen: ${node.name()} is ${area.width} x ${area.height}", area.width >= least && area.height >= least)
+        }
+    }
+    private fun SemanticsNode.root(): SemanticsNode? = generateSequence(this) { it.parent }.lastOrNull()
+    private fun SemanticsNode.name() = config.getOrNull(SemanticsProperties.Text)?.joinToString() ?: config.getOrNull(SemanticsProperties.ContentDescription)
+}

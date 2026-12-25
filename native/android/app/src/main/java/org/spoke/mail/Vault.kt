@@ -15,16 +15,24 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
-/** Sign-in cleanup that is still owed: whether to check Microsoft's stored sign-ins, and Google addresses to clear. */
+/** Check Microsoft's stored sign-ins. Legacy Google addresses are read only to discard them on upgrade. */
 @Serializable internal data class Cleanup(val microsoft: Boolean = false, val google: Set<String> = emptySet())
 
-/** Which stored Microsoft sign-in belongs to which mailbox, and the cleanup that is still owed. */
+/** Secrets of one kind, each stored for one mailbox. */
+internal interface Shelf {
+    /** The mailboxes that have one. Does not read the secrets. */
+    fun ids(): Set<String>
+    fun read(id: String): String
+    fun write(id: String, secret: String)
+    /** Deletes the secrets of all mailboxes except [ids]. */
+    fun keepOnly(ids: Set<String>)
+}
+
 internal interface Ledger {
-    /** Mailboxes with a stored identifier. Does not read the identifiers. */
-    fun bound(): Set<String>
-    fun identifier(id: String): String
-    fun bind(id: String, identifier: String)
-    fun forget(id: String)
+    /** Which stored Microsoft sign-in belongs to which mailbox. */
+    val microsoft: Shelf
+    /** App passwords for mail servers. */
+    val passwords: Shelf
     var cleanup: Cleanup
 }
 
@@ -61,16 +69,29 @@ internal class Vault(context: Context, sample: Boolean) : Ledger {
         } finally { bytes.fill(0) }
     }
 
-    private val prefix = "account-"
-    private fun entry(id: String) = AtomicFile(File(directory, prefix +
-        Base64.getUrlEncoder().withoutPadding().encodeToString(id.toByteArray())))
-    override fun bound(): Set<String> = directory.list().orEmpty().filter { it.startsWith(prefix) }
-        // An interrupted first write leaves only a .new file, which was never a binding.
-        .map { it.removePrefix(prefix).removeSuffix(".bak") }.filterNot { it.endsWith(".new") }
-        .mapTo(mutableSetOf()) { Base64.getUrlDecoder().decode(it).decodeToString() }
-    override fun identifier(id: String) = read(entry(id), "account:$id").decodeToString()
-    override fun bind(id: String, identifier: String) = write(entry(id), "account:$id", identifier.toByteArray())
-    override fun forget(id: String) = entry(id).delete()
+    override val microsoft: Shelf = Files("account")
+    override val passwords: Shelf = Files("password")
+    val endpointKeys: Shelf = Files("endpoint")
+
+    private inner class Files(private val kind: String) : Shelf {
+        private val prefix = "$kind-"
+        private fun entry(id: String) = AtomicFile(File(directory, prefix +
+            Base64.getUrlEncoder().withoutPadding().encodeToString(id.toByteArray())))
+        /** Every file and its mailbox. An interrupted write can leave a second file. */
+        private fun files() = directory.listFiles().orEmpty().filter { it.name.startsWith(prefix) }.associateWith {
+            Base64.getUrlDecoder().decode(it.name.removePrefix(prefix).removeSuffix(".bak").removeSuffix(".new")).decodeToString()
+        }
+        // An interrupted first write leaves only a .new file, which was never an entry.
+        override fun ids() = files().filterKeys { !it.name.endsWith(".new") }.values.toSet()
+        override fun read(id: String) = read(entry(id), "$kind:$id").let { bytes ->
+            try { bytes.decodeToString() } finally { bytes.fill(0) }
+        }
+        override fun write(id: String, secret: String) {
+            val bytes = secret.toByteArray()
+            try { write(entry(id), "$kind:$id", bytes) } finally { bytes.fill(0) }
+        }
+        override fun keepOnly(ids: Set<String>) = files().filterValues { it !in ids }.keys.forEach { check(it.delete()) }
+    }
 
     private val owed = AtomicFile(File(directory, "cleanup"))
     override var cleanup: Cleanup

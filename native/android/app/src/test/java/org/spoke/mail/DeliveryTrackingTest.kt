@@ -1,0 +1,440 @@
+package org.spoke.mail
+
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.*
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Test
+
+private const val SERVICE = "https://images.example.org"
+private const val OTHER = "https://other.example.com"
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class DeliveryTrackingTest {
+    private class Setup(val host: TestHost, sample: Boolean) {
+        val fake = host.fake.install(sample)
+        val tracking = fake.tracking
+        val client = host.engine.tracking
+        val account = fake.accounts.first { it.id == "work" }
+        val notices = mutableListOf<Notice>()
+        /** The page in a window of its own. */
+        fun window() = TrackingPages(host, client, host.scope).of(account).also { page -> page.load() }
+        fun edit(draft: Draft) = Editor(host, host.engine, host.scope, account, draft) { notices += it }
+        fun captured(editor: Editor) = tracking.queued["work" to editor.draft.id]
+        fun calls(action: String) = fake.operations("tracking").filter { it["action"] == JsonPrimitive(action) }
+        /** Everything the engine was asked, in order. */
+        fun order() = fake.calls.map { ((it["action"] as? JsonPrimitive) ?: it.getValue("op")).jsonPrimitive.content }
+    }
+    private fun TestScope.setup(sample: Boolean = true) = Setup(testHost(), sample)
+    /** A new draft that is ready to be sent. */
+    private suspend fun TestScope.compose(on: Setup): Editor {
+        val editor = on.edit(on.host.engine.compose("work", Mode.new))
+        editor.edit { copy(to = "maya@paper.example", subject = "Proofs", body = "Are these final?") }
+        runCurrent()
+        return editor
+    }
+    private fun settings(origin: String? = SERVICE, pixel: Boolean = false, receipt: Boolean = false) = TrackingSettings("work", true, origin, pixel, receipt)
+
+    // Contract
+
+    @Test fun everyActionSendsExactlyItsOwnFields() {
+        for ((command, fields) in listOf(
+            TrackingCommand.Status() to """{"action":"status"}""",
+            TrackingCommand.Status("d") to """{"action":"status","draftId":"d"}""",
+            TrackingCommand.Configure(SERVICE, pixel = true, receipt = false, confirmed = true) to
+                """{"action":"configure","origin":"$SERVICE","pixel":true,"receipt":false,"confirmed":true}""",
+            // Without a service the origin is null, not left out.
+            TrackingCommand.Configure(null, pixel = false, receipt = true, confirmed = true) to
+                """{"action":"configure","origin":null,"pixel":false,"receipt":true,"confirmed":true}""",
+            TrackingCommand.Choose("d", null, pixel = false, receipt = true) to
+                """{"action":"choose","draftId":"d","origin":null,"pixel":false,"receipt":true}""",
+            TrackingCommand.Events() to """{"action":"events"}""",
+            TrackingCommand.Events(100) to """{"action":"events","offset":100}""",
+            TrackingCommand.Refresh("e", SERVICE) to """{"action":"refresh","eventId":"e","origin":"$SERVICE"}""",
+            TrackingCommand.Revoke("e", SERVICE) to """{"action":"revoke","eventId":"e","origin":"$SERVICE"}""",
+        )) assertEquals(Json.parseToJsonElement(fields), command.fields)
+    }
+
+    @Test fun answersAboutSomethingElseAreRefused() = runTest {
+        val it = setup(sample = false)
+        suspend fun code(answer: String, call: suspend () -> Any): String? {
+            it.fake.answers["tracking"] = Json.parseToJsonElement(answer)
+            return runCatching { call() }.exceptionOrNull()?.code
+        }
+        fun settings(account: String = "work", sample: Boolean = false, receipt: Boolean = true) =
+            """{"accountId":"$account","sample":$sample,"origin":null,"pixel":false,"receipt":$receipt}"""
+        val wanted = TrackingSettings("work", sample = false, pixel = false, receipt = true)
+        assertNull(code(settings()) { it.client.defaults(it.account) })
+        assertEquals("wrongAccount", code(settings("personal")) { it.client.defaults(it.account) })
+        assertEquals("wrongAccount", code(settings(sample = true)) { it.client.choice(it.account, "d") })
+        assertEquals("internal", code(settings(receipt = false)) { it.client.choose(it.account, "d", wanted) })
+        val image = it.tracking.image("e")
+        fun event(id: String, origin: String = SERVICE) =
+            """{"eventId":"$id","subject":"Proofs","origin":"$origin","createdAt":1,"expiresAt":2,"firstLoadAt":null,"state":"active"}"""
+        assertNull(code(event("e")) { it.client.check(it.account, image) })
+        assertEquals("internal", code(event("other")) { it.client.check(it.account, image) })
+        assertEquals("internal", code(event("e", OTHER)) { it.client.stop(it.account, image) })
+    }
+
+    @Test fun changesOfServiceWaitForASyncButDraftsDoNot() = runBlocking {
+        val (syncing, release) = List(2) { CountDownLatch(1) }
+        val fake = FakeEngine().install()
+        val engine = Engine(object : Bridge by fake {
+            override fun call(handle: Long, requestId: Long, json: String): String {
+                if ("\"op\":\"sync\"" in json) { syncing.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+                return fake.call(handle, requestId, json)
+            }
+        }, 1)
+        fun count(action: String) = fake.operations("tracking").count { it["action"] == JsonPrimitive(action) }
+        val account = fake.accounts.first { it.id == "work" }
+        withTimeout(20_000) {
+            val sync = launch(Dispatchers.Default) { engine.sync("work", "token") }
+            withContext(Dispatchers.IO) { check(syncing.await(10, TimeUnit.SECONDS)) }
+            val seen = engine.tracking.defaults(account)
+            val change = launch(Dispatchers.Default) { engine.tracking.configure(account, seen, seen.copy(receipt = true)) }
+            while (count("status") < 2) delay(5)
+            engine.tracking.choose(account, engine.compose("work", Mode.new).id, seen.copy(receipt = true))
+            delay(100)
+            // The engine would refuse it now, so it has not been asked yet.
+            assertEquals(0, count("configure"))
+            assertFalse(change.isCompleted)
+            release.countDown()
+            sync.join(); change.join()
+            assertTrue(engine.tracking.defaults(account).receipt)
+        }
+        engine.close()
+    }
+
+    // Settings of a mailbox
+
+    @Test fun receiptsNeedNoServiceAndStayWhenItIsDisconnected() = runTest {
+        val it = setup()
+        val page = it.window(); runCurrent()
+        page.requestReceipts(true); runCurrent()
+        assertEquals(settings(origin = null, receipt = true), page.settings)
+        var done = 0
+        page.connect("HTTPS://Images.Example.org/", pixel = true) { done++ }; runCurrent()
+        assertEquals(settings(pixel = true, receipt = true), page.settings)
+        page.trackImages(false); runCurrent()
+        assertEquals(settings(receipt = true), page.settings)
+        page.disconnect { done++ }; runCurrent()
+        assertEquals(settings(origin = null, receipt = true), page.settings)
+        assertEquals(2, done)
+        assertTrue(it.calls("configure").all { call -> call["confirmed"] == JsonPrimitive(true) && "origin" in call })
+        assertEquals(setOf("work"), it.tracking.defaults.keys)
+    }
+
+    @Test fun refusedAddressChangesNothing() = runTest {
+        val it = setup()
+        val page = it.window(); runCurrent()
+        for (address in listOf("http://images.example.org", "images.example.org", "$SERVICE/v1", "https://")) {
+            var done = false
+            page.connect(address, pixel = true) { done = true }; runCurrent()
+            assertFalse(address, done)
+            assertEquals("invalid", page.unsaved)
+            assertEquals(settings(origin = null), page.settings)
+            assertNull(page.saving)
+        }
+        assertTrue(it.tracking.defaults.isEmpty())
+    }
+
+    @Test fun outdatedWindowCannotBringBackAServiceThatWasRemoved() = runTest {
+        val it = setup()
+        it.tracking.connect("work")
+        val (first, second) = List(2) { _ -> it.window() }; runCurrent()
+        first.disconnect {}; runCurrent()
+        second.requestReceipts(true); runCurrent()
+        assertEquals("conflict", second.unsaved)
+        assertEquals(1, it.calls("configure").size)
+        // It shows what is true now, and works from there.
+        assertEquals(settings(origin = null), second.settings)
+        second.requestReceipts(true); runCurrent()
+        assertNull(second.unsaved)
+        assertEquals(FakeTracking.Saved(receipt = true), it.tracking.defaults["work"])
+    }
+
+    // Drafts
+
+    @Test fun draftStartsFromItsMailboxAndKeepsItsOwnChoice() = runTest {
+        val it = setup()
+        it.tracking.connect("work")
+        val editor = compose(it)
+        val before = editor.draft
+        assertEquals(settings(pixel = true), editor.tracking.shown)
+        editor.tracking.trackImages(false); editor.tracking.requestReceipt(true); runCurrent()
+        assertEquals(null to true, it.tracking.choices["work" to before.id])
+        // The message and its sender have nothing to do with it.
+        assertEquals(before, editor.draft)
+        assertEquals("alex@northwind.example", editor.from)
+        editor.close {}; runCurrent()
+        val again = it.edit(it.host.engine.openDraft("work", before.id)); runCurrent()
+        assertEquals(settings(receipt = true), again.tracking.shown)
+        assertEquals(settings(pixel = true), compose(it).tracking.shown)
+        assertEquals(FakeTracking.Saved(SERVICE, pixel = true), it.tracking.defaults["work"])
+    }
+
+    @Test fun imagesCannotBeTrackedWithoutAService() = runTest {
+        val it = setup()
+        val editor = compose(it)
+        editor.tracking.trackImages(true); editor.tracking.requestReceipt(true); runCurrent()
+        assertEquals(settings(origin = null, receipt = true), editor.tracking.shown)
+        assertNull(editor.tracking.problem)
+        editor.send {}; runCurrent()
+        assertEquals(FakeTracking.Saved(receipt = true), it.captured(editor))
+    }
+
+    @Test fun messageIsQueuedWithWhatIsOnScreen() = runTest {
+        val it = setup()
+        it.tracking.connect("work")
+        val editor = compose(it)
+        editor.tracking.requestReceipt(true)
+        // Nothing chosen while the message is on its way out counts for it.
+        it.tracking.before = { action -> if (action == "choose" && editor.busy) editor.tracking.trackImages(false) }
+        var queued = 0
+        editor.send { queued++ }; runCurrent()
+        assertEquals(1, queued)
+        assertEquals(FakeTracking.Saved(SERVICE, pixel = true, receipt = true), it.captured(editor))
+        assertEquals(settings(pixel = true, receipt = true), editor.tracking.shown)
+        assertEquals(listOf("save", "choose", "queue"), it.order().takeLast(3))
+    }
+
+    @Test fun messageIsNotSentWhenItsChoiceCannotBeStored() = runTest {
+        val it = setup()
+        it.tracking.connect("work")
+        val editor = compose(it)
+        val before = editor.draft
+        it.tracking.failures["choose"] = "storage"
+        var queued = 0
+        editor.send { queued++ }; runCurrent()
+        assertEquals(0, queued)
+        assertTrue(it.fake.operations("queue").isEmpty())
+        assertEquals("Not sent. Delivery options not saved. ${MailError("storage").description}", it.notices.single().text)
+        assertEquals("storage", editor.tracking.problem)
+        assertEquals(before, editor.draft)
+        assertEquals("alex@northwind.example", editor.from)
+        assertFalse(editor.busy)
+        it.tracking.failures.clear()
+        editor.tracking.retry(); runCurrent()
+        assertNull(editor.tracking.problem)
+        // Only a person sends it.
+        assertTrue(it.fake.operations("queue").isEmpty())
+        editor.send { queued++ }; runCurrent()
+        assertEquals(1, queued)
+    }
+
+    @Test fun anotherServiceIsNeverUsedUnseen() = runTest {
+        val it = setup()
+        it.tracking.connect("work")
+        val editor = compose(it)
+        val plain = compose(it)
+        editor.tracking.requestReceipt(true); plain.tracking.trackImages(false); runCurrent()
+        it.window().also { page -> runCurrent(); page.connect(OTHER, pixel = true) {} }; runCurrent()
+        editor.send {}; runCurrent()
+        assertTrue(it.fake.operations("queue").isEmpty())
+        assertEquals("Not sent. The image service changed, so this message no longer has a tracked image.", it.notices.single().text)
+        assertEquals(settings(OTHER, receipt = true), editor.tracking.shown)
+        // It goes out as it is shown now.
+        editor.send {}; runCurrent()
+        assertEquals(FakeTracking.Saved(OTHER, receipt = true), it.captured(editor))
+        // A message without an image loses nothing, so there is nothing to ask.
+        plain.send {}; runCurrent()
+        assertEquals(FakeTracking.Saved(OTHER), it.captured(plain))
+        assertEquals(1, it.notices.size)
+    }
+
+    @Test fun choicesThatDidNotLoadKeepAMessageFromBeingSent() = runTest {
+        val it = setup()
+        // An engine without this command answers `invalid`. That must not read like a mistake in an address.
+        for ((code, meaning) in listOf("storage" to "storage", "invalid" to "internal")) {
+            it.tracking.failures["status"] = code
+            val editor = compose(it)
+            assertNull(editor.tracking.shown)
+            assertFalse(editor.check())
+            assertEquals("Delivery options did not load. ${MailError(meaning).description}", editor.tracking.trouble)
+            it.tracking.failures.clear()
+            editor.tracking.retry(); runCurrent()
+            assertNull(editor.tracking.trouble)
+            assertTrue(editor.check())
+        }
+    }
+
+    @Test fun closingAsksFirstWhenAChoiceIsNotStored() = runTest {
+        val it = setup()
+        val editor = compose(it)
+        it.tracking.failures["choose"] = "storage"
+        editor.tracking.requestReceipt(true); runCurrent()
+        assertEquals("storage", editor.tracking.problem)
+        var closed = false
+        editor.close { closed = true }; runCurrent()
+        assertTrue(editor.unsaved && !closed)
+        // The text itself is safe.
+        assertNull(editor.problem)
+        assertEquals("Are these final?", it.fake.drafts.getValue(editor.draft.id).body)
+        it.tracking.failures.clear()
+        editor.close { closed = true }; runCurrent()
+        assertTrue(closed)
+        assertEquals(null to true, it.tracking.choices["work" to editor.draft.id])
+    }
+
+    @Test fun copyAndUndoKeepWhatAMessageAsksFor() = runTest {
+        val it = setup()
+        it.tracking.connect("work")
+        val vm = Mailbox(it.host, it.host.engine, it.host.scope, Settings(sample = true), it.fake.accounts.toList()) { _, _ -> }
+        vm.compose("work", Mode.new); runCurrent()
+        val original = vm.editor!!
+        original.edit { copy(to = "maya@paper.example", subject = "Proofs", body = "Are these final?") }
+        original.tracking.trackImages(false); original.tracking.requestReceipt(true); runCurrent()
+        // Someone changed the draft in another window.
+        it.fake.drafts[original.draft.id] = original.draft.copy(body = "Other", revision = 9)
+        vm.copyDraft(); runCurrent()
+        val copy = vm.editor!!
+        assertNotEquals(original.draft.id, copy.draft.id)
+        assertEquals("Are these final?", copy.draft.body)
+        assertEquals(settings(receipt = true), copy.tracking.shown)
+        assertEquals(null to true, it.tracking.choices["work" to copy.draft.id])
+        vm.send(); runCurrent()
+        assertNull(vm.editor)
+        vm.notice!!.perform(); runCurrent()
+        assertEquals(copy.draft.id, vm.editor!!.draft.id)
+        assertEquals(settings(receipt = true), vm.editor!!.tracking.shown)
+    }
+
+    // History
+
+    @Test fun openingTheHistoryContactsNoService() = runTest {
+        val it = setup(sample = false)
+        it.tracking.images["work"] = listOf(it.tracking.image("b", load = NOW - 60), it.tracking.image("a", state = ImageState.unavailable))
+        it.tracking.service = { error("contacted") }
+        val page = it.window(); runCurrent()
+        assertEquals(listOf("b", "a"), page.images!!.map { image -> image.eventId })
+        advanceTimeBy(3_600_000); runCurrent()
+        assertEquals(setOf("status", "events"), it.order().toSet())
+    }
+
+    @Test fun failedCheckKeepsTheLastResultUntilOneIsAnswered() = runTest {
+        val it = setup(sample = false)
+        it.tracking.images["work"] = listOf(it.tracking.image("a"))
+        it.tracking.service = { throw MailError("offline") }
+        val page = it.window(); runCurrent()
+        val before = page.images!!.single()
+        page.check(before); page.check(before); runCurrent()
+        assertEquals(listOf(before), page.images)
+        assertEquals("offline" to false, page.failures.getValue("a").run { code to stop })
+        assertNull(page.checked["a"])
+        advanceTimeBy(600_000); runCurrent()
+        assertEquals(1, it.calls("refresh").size)
+        it.tracking.service = { image -> image.copy(firstLoadAt = NOW + 30) }
+        page.check(before); runCurrent()
+        assertEquals(NOW + 30, page.images!!.single().firstLoadAt)
+        assertTrue(page.failures.isEmpty())
+        assertEquals(it.host.now(), page.checked["a"])
+        // The service lost it. The load that was recorded still happened.
+        it.tracking.service = { image -> image.copy(state = ImageState.missing) }
+        page.check(page.images!!.single()); runCurrent()
+        assertEquals(ImageState.missing to NOW + 30, page.images!!.single().run { state to firstLoadAt })
+    }
+
+    @Test fun unconfirmedStopIsShownAndCanBeRepeated() = runTest {
+        val it = setup(sample = false)
+        it.tracking.images["work"] = listOf(it.tracking.image("a", load = NOW - 60))
+        it.tracking.service = { throw MailError("offline") }
+        val page = it.window(); runCurrent()
+        page.stop(page.images!!.single()); runCurrent()
+        // The engine remembers it, so another window would show the same.
+        assertEquals(ImageState.removing, page.images!!.single().state)
+        assertEquals("offline" to true, page.failures.getValue("a").run { code to stop })
+        it.tracking.service = { image -> image }
+        page.stop(page.images!!.single()); runCurrent()
+        assertEquals(ImageState.revoked to null, page.images!!.single().run { state to firstLoadAt })
+        assertTrue(page.failures.isEmpty())
+        assertEquals(2, it.calls("revoke").size)
+    }
+
+    @Test fun checkShowsWhatBecameOfAnImageInAnotherWindow() = runTest {
+        val it = setup(sample = false)
+        it.tracking.images["work"] = listOf(it.tracking.image("a"), it.tracking.image("b"))
+        val (first, second) = List(2) { _ -> it.window() }; runCurrent()
+        it.tracking.service = { throw MailError("offline") }
+        // Without an answer at first, so there is an explanation that is no longer true afterwards.
+        second.check(second.images!!.first()); runCurrent()
+        assertEquals(setOf("a"), second.failures.keys.toSet())
+        first.stop(first.images!!.first()); runCurrent()
+        second.check(second.images!!.first()); runCurrent()
+        // Its deletion can still be repeated here.
+        assertEquals(listOf(ImageState.removing, ImageState.active), second.images!!.map { image -> image.state })
+        assertTrue(second.failures.isEmpty())
+        // The other one has expired by now.
+        it.tracking.images["work"] = it.tracking.images.getValue("work").take(1)
+        second.stop(second.images!!.last()); runCurrent()
+        assertEquals(listOf("a"), second.images!!.map { image -> image.eventId })
+        assertTrue(second.failures.isEmpty())
+    }
+
+    @Test fun offersWhatTheEngineAcceptsForEveryState() = runTest {
+        val it = setup(sample = false)
+        for (state in ImageState.entries) {
+            val image = it.tracking.image("a", state = state)
+            suspend fun accepted(request: suspend () -> TrackedImage): Boolean {
+                it.tracking.images["work"] = listOf(image)
+                return runCatching { request() }.isSuccess
+            }
+            assertEquals("check $state", accepted { it.client.check(it.account, image) }, state.canCheck)
+            assertEquals("stop $state", accepted { it.client.stop(it.account, image) }, state.canStop)
+        }
+    }
+
+    @Test fun sampleMailNeverLeadsToARequest() = runTest {
+        val it = setup()
+        it.tracking.connect("work")
+        val image = it.tracking.image("a")
+        it.tracking.images["work"] = listOf(image)
+        val page = it.window(); runCurrent()
+        page.check(image); runCurrent()
+        assertEquals("denied", page.failures.getValue("a").code)
+        page.stop(image); runCurrent()
+        assertTrue(it.calls("refresh").isEmpty() && it.calls("revoke").isEmpty())
+    }
+
+    @Test fun longHistoryGrowsByPagesWithoutRepeatingAnImage() = runTest {
+        val it = setup(sample = false)
+        it.tracking.images["work"] = List(230) { index -> it.tracking.image("i$index", sent = NOW - index) }
+        val page = it.window(); runCurrent()
+        assertEquals(100 to true, page.images!!.size to page.more)
+        assertFalse("offset" in it.calls("events").single())
+        // A message goes out between the two pages and moves the rest down by one.
+        it.tracking.before = { action ->
+            if (action == "events" && "offset" in it.calls("events").last()) {
+                it.tracking.before = {}
+                it.tracking.images["work"] = listOf(it.tracking.image("new", sent = NOW + 1)) + it.tracking.images.getValue("work")
+            }
+        }
+        page.loadMore(); page.loadMore(); runCurrent()
+        assertEquals(List(199) { index -> "i$index" }, page.images!!.map { image -> image.eventId })
+        assertEquals(listOf(null, null, 100), it.calls("events").map { call -> call["offset"]?.jsonPrimitive?.int })
+
+        it.tracking.failures["events"] = "storage"
+        page.loadMore(); runCurrent()
+        assertEquals("storage", page.unlisted)
+        assertEquals(199 to true, page.images!!.size to page.more)
+        it.tracking.failures.clear()
+        page.load(); runCurrent()
+        assertNull(page.unlisted)
+        assertEquals(listOf("new", "i0"), page.images!!.take(2).map { image -> image.eventId })
+        assertEquals(231 to false, page.images!!.size to page.more)
+    }
+
+    @Test fun removalNoticesActiveImagesHoweverOldTheyAre() = runTest {
+        val it = setup(sample = false)
+        val page = it.window()
+        val stopped = List(100) { index -> it.tracking.image("i$index", state = ImageState.revoked) }
+        it.tracking.images["work"] = stopped + it.tracking.image("old", state = ImageState.removing)
+        assertTrue(page.anyLive())
+        it.tracking.images["work"] = stopped + it.tracking.image("old", state = ImageState.unavailable)
+        assertFalse(page.anyLive())
+    }
+}

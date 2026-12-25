@@ -1,0 +1,259 @@
+package org.spoke.mail
+
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ActivityScenario
+import kotlinx.serialization.json.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/** Setting up an image service, writing with it and looking at the history, through the real activity. */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(application = TestApp::class, qualifiers = "w411dp-h891dp-420dpi")
+class DeliveryTrackingScreenTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private val host get() = (RuntimeEnvironment.getApplication() as TestApp).host
+    private val fake get() = host.fake
+    private val tracking get() = fake.tracking
+    private lateinit var activity: ActivityScenario<MainActivity>
+    private fun start(sample: Boolean = true) {
+        fake.install(sample); host.settings = Settings(sample = sample)
+        activity = ActivityScenario.launch(MainActivity::class.java); rule.waitForIdle()
+    }
+    @After fun stop() { if (::activity.isInitialized) activity.close() }
+
+    private fun back() { activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }; rule.waitForIdle() }
+    private fun button(text: String) = rule.onNode(hasText(text) and hasClickAction())
+    private fun tap(text: String) = button(text).performClick()
+    private fun touch(description: String) = rule.onNode(hasContentDescription(description) and hasClickAction()).performClick()
+    /** The button of the dialog that is on top. */
+    private fun confirm(text: String) = rule.onAllNodes(hasText(text) and hasClickAction()).onLast().performClick()
+    private fun switch(text: String) = rule.onNode(hasText(text) and isToggleable())
+    private fun input(description: String) = rule.onNode(hasContentDescription(description) and hasSetTextAction())
+    private val address get() = rule.onNode(hasText("Service address") and hasSetTextAction())
+    private fun shown(text: String) = rule.onNodeWithText(text, substring = true).assertIsDisplayed()
+    private fun gone(text: String) = rule.onNodeWithText(text, substring = true).assertDoesNotExist()
+    private fun line(detail: String, account: String = "Northwind") = rule.onNode(hasText(account) and hasText(detail) and hasClickAction()).performScrollTo()
+    private fun settings() { touch("More"); tap("Settings") }
+    private fun open(detail: String = "Image loads") { settings(); line(detail).performClick() }
+    private fun reach(text: String) = rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(text))
+    private fun asked(action: String) = fake.operations("tracking").filter { it["action"] == JsonPrimitive(action) }
+    private fun write() {
+        touch("Compose"); tap("alex@northwind.example")
+        input("To").performTextInput("maya@paper.example")
+        input("Subject").performTextInput("Proofs")
+        input("Message").performTextInput("Are these final?")
+    }
+
+    @Test fun serviceStartsWithImagesSelectedAndReceiptsOff() {
+        start(); open("Nothing tracked")
+        shown("New messages from alex@northwind.example")
+        gone("Track image loads")
+        button("Image service").assert(hasText("Not set up")).performClick()
+        // Who learns what is said before anything is stored.
+        shown("The service can see when an image is requested")
+        switch("Track image loads in new messages").assertIsOn()
+        button("Connect").assertIsNotEnabled()
+        address.performTextInput("images.example.org")
+        assertTrue(asked("configure").isEmpty())
+        button("Connect").performScrollTo().performClick()
+        assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
+            "origin":"https://images.example.org","pixel":true,"receipt":false,"confirmed":true}"""), asked("configure").single())
+        button("Image service").assert(hasText("images.example.org"))
+        switch("Track image loads").assertIsOn()
+        switch("Request read receipts").assertIsOff().performClick().assertIsOn()
+        reach("Sample mail is simulated and never contacts the image service.")
+        back()
+        line("Image loads and read receipts").assertIsDisplayed()
+        // The other mailbox keeps its own settings.
+        line("Nothing tracked", "Harbor").assertIsDisplayed()
+    }
+
+    @Test fun refusedAddressIsExplainedWhereItIsTyped() {
+        start(); open("Nothing tracked"); tap("Image service")
+        address.performTextReplacement("http://images.example.org")
+        button("Connect").performScrollTo().performClick()
+        shown("Enter an HTTPS address without a path")
+        address.assertTextContains("http://images.example.org")
+        button("Cancel").performScrollTo().performClick()
+        gone("Enter an HTTPS address")
+        button("Image service").assert(hasText("Not set up"))
+    }
+
+    @Test fun disconnectingAsksFirstAndKeepsReceipts() {
+        tracking.connect("work", receipt = true)
+        start(); open("Image loads and read receipts"); tap("Image service")
+        button("Disconnect").performScrollTo().performClick()
+        shown("Disconnect images.example.org?")
+        shown("Images in mail you already sent stay active for up to 14 days.")
+        assertTrue(asked("configure").isEmpty())
+        confirm("Disconnect")
+        assertEquals(JsonNull, asked("configure").single()["origin"])
+        button("Image service").assert(hasText("Not set up"))
+        switch("Request read receipts").assertIsOn()
+    }
+
+    @Test fun messageAsksForWhatTheComposerShows() {
+        tracking.connect("work")
+        start(); write()
+        shown("From alex@northwind.example")
+        shown("Tracks image loads through images.example.org (simulated)")
+        gone("Requests a read receipt")
+        touch("More"); gone("Track image loads"); tap("Request read receipt")
+        shown("Requests a read receipt")
+        touch("Do not track image loads")
+        gone("Tracks image loads")
+        tap("Simulate send")
+        assertEquals(FakeTracking.Saved("https://images.example.org", receipt = true), tracking.queued.values.single())
+        shown("Sending (simulated)")
+        tap("Undo")
+        shown("Requests a read receipt"); gone("Tracks image loads")
+        input("Message").assertTextContains("Are these final?", substring = true)
+        touch("More"); tap("Track image loads")
+        shown("Tracks image loads through")
+    }
+
+    @Test fun choiceThatIsNotStoredKeepsTheMessageOpen() {
+        tracking.connect("work")
+        start(); write()
+        tracking.failures["choose"] = "storage"
+        tap("Simulate send")
+        shown("Not sent. Delivery options not saved.")
+        assertTrue(fake.outbox.isEmpty())
+        input("Message").assertTextContains("Are these final?", substring = true)
+        touch("Do not track image loads")
+        touch("Save and close")
+        rule.onNodeWithText("Delivery options not saved").assertIsDisplayed()
+        tap("Keep editing")
+        tracking.failures.clear()
+        tap("Try again")
+        rule.onNodeWithText("Try again").assertDoesNotExist()
+        touch("Save and close")
+        rule.onNode(hasText("Inbox") and isHeading()).assertIsDisplayed()
+        assertEquals(null to false, tracking.choices.values.single())
+    }
+
+    @Test fun historyChangesOnRequestOnlyAndKeepsAResultThatCouldNotBeChecked() {
+        tracking.connect("work"); tracking.images["work"] = listOf(tracking.image("a", "Proofs"))
+        tracking.service = { throw MailError("offline") }
+        start(sample = false); open()
+        shown("A load does not prove that someone read the message.")
+        reach("Check now")
+        shown("Proofs"); shown("No image load recorded")
+        assertTrue(asked("refresh").isEmpty())
+        tap("Check now")
+        reach("Try again")
+        shown("This result may be out of date. The image service did not answer.")
+        shown("No image load recorded")
+        tracking.service = { it.copy(firstLoadAt = NOW - 60) }
+        tap("Try again")
+        shown("Images loaded. First request"); gone("out of date"); gone("No image load recorded")
+        assertEquals(2, asked("refresh").size)
+
+        tap("Stop tracking")
+        shown("The service is asked to delete the image.")
+        assertTrue(asked("revoke").isEmpty())
+        confirm("Stop tracking")
+        shown("Tracking stopped"); gone("Images loaded"); gone("Check now")
+    }
+
+    @Test fun unconfirmedStopSaysSoAndIsRepeatedWithoutAskingAgain() {
+        tracking.connect("work"); tracking.images["work"] = listOf(tracking.image("a", "Proofs"))
+        tracking.service = { throw MailError("offline") }
+        start(sample = false); open()
+        reach("Stop tracking"); tap("Stop tracking"); confirm("Stop tracking")
+        reach("Try again")
+        shown("Deletion not confirmed"); shown("The image service did not answer."); gone("Check now")
+        tracking.service = { it }
+        tap("Try again")
+        shown("Tracking stopped")
+        assertEquals(2, asked("revoke").size)
+    }
+
+    @Test fun imageOfAMessageThatMayNotBeSentCanOnlyBeStopped() {
+        tracking.connect("work"); tracking.images["work"] = listOf(tracking.image("a", "Proofs", ImageState.reserved))
+        start(sample = false); open()
+        reach("Stop tracking")
+        shown("Image registered"); gone("Check now")
+        tap("Stop tracking")
+        shown("If the message has not been sent yet, it goes out without an image.")
+        tap("Cancel")
+        assertTrue(asked("revoke").isEmpty())
+    }
+
+    @Test fun everyStateIsNamed() {
+        tracking.connect("work")
+        tracking.images["work"] = ImageState.entries.map { tracking.image(it.name, it.name, it, load = if (it == ImageState.missing) NOW - 60 else null) }
+        start(sample = false); open()
+        val list = rule.onNode(hasScrollToIndexAction())
+        for ((state, label) in mapOf("active" to "No image load recorded", "reserved" to "Image registered", "unavailable" to "Image omitted",
+            "missing" to "Image not found", "removing" to "Deletion not confirmed", "revoked" to "Tracking stopped")) {
+            list.performScrollToNode(hasText(state) and hasText(label))
+            // A load from before stays in view after the service lost the image.
+            rule.onNode(hasText(state) and hasText(label)).assert(hasText("Images loaded.", substring = true).let { if (state == "missing") it else it.not() })
+        }
+    }
+
+    @Test fun longHistoryOffersMore() {
+        tracking.connect("work")
+        tracking.images["work"] = List(101) { tracking.image("i$it", "Message $it", sent = NOW - it) }
+        start(sample = false); open()
+        reach("Load more"); tap("Load more")
+        reach("Message 100")
+        gone("Load more")
+    }
+
+    @Test fun removingAnAccountMentionsItsActiveImages() {
+        tracking.connect("work"); tracking.images["work"] = listOf(tracking.image("a", "Proofs"))
+        start(sample = false); settings()
+        rule.onAllNodesWithText("Remove account")[0].performScrollTo().performClick()
+        shown("Remove alex@northwind.example?")
+        shown("Sent messages still have active tracked images.")
+        tap("Cancel")
+        rule.onAllNodesWithText("Remove account")[1].performScrollTo().performClick()
+        shown("Remove alex@harbor.example?")
+        gone("active tracked images")
+    }
+
+    @Test fun trackingStaysUsableAtTheLargestTextSize() {
+        RuntimeEnvironment.setFontScale(2f)
+        tracking.connect("work", receipt = true); tracking.images["work"] = listOf(tracking.image("a", "Proofs for the second print run"))
+        start(sample = false); open("Image loads and read receipts"); check("page")
+        shown("New messages from alex@northwind.example")
+        reach("Check now"); check("history")
+        reach("Image service"); tap("Image service"); check("service")
+        button("Save").performScrollTo().assertIsDisplayed()
+        button("Cancel").performScrollTo().performClick()
+        back(); back()
+        touch("Compose"); tap("alex@northwind.example"); check("composer")
+        shown("Tracks image loads through images.example.org")
+        shown("Requests a read receipt")
+    }
+
+    /** Every control is at least 48dp in both directions, unless something cuts it off. */
+    private fun check(screen: String) {
+        val least = with(rule.density) { 48.dp.toPx() } - 1
+        val nodes = rule.onAllNodes(hasClickAction() or hasSetTextAction()).fetchSemanticsNodes()
+        assertTrue(nodes.isNotEmpty())
+        for (node in nodes) {
+            val area = node.touchBoundsInRoot
+            val window = generateSequence(node) { it.parent }.last().boundsInRoot
+            val cut = area.left <= window.left || area.right >= window.right || area.top <= window.top || area.bottom >= window.bottom ||
+                area.height < node.size.height - 1 || area.width < node.size.width - 1
+            if (!cut) assertTrue("$screen: ${node.name()} is ${area.width} x ${area.height}", area.width >= least && area.height >= least)
+        }
+    }
+    private fun SemanticsNode.name() = config.getOrNull(SemanticsProperties.Text)?.joinToString() ?: config.getOrNull(SemanticsProperties.ContentDescription)
+}

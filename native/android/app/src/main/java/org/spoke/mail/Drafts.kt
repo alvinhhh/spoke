@@ -64,7 +64,10 @@ internal fun changes(old: String, new: String): List<Change> {
     val result = mutableListOf<Change>()
     fun add(edit: Edit, text: String) {
         val last = result.lastOrNull()
-        if (last?.edit == edit) result[result.lastIndex] = last.copy(text = last.text + text) else result += Change(edit, text)
+        if (last?.edit == edit) { result[result.lastIndex] = last.copy(text = last.text + text); return }
+        // Nothing follows the last word of either text, but something can follow it here.
+        if (last != null && !last.text.last().isWhitespace()) result[result.lastIndex] = last.copy(text = last.text + " ")
+        result += Change(edit, text)
     }
     var i = 0
     var j = 0

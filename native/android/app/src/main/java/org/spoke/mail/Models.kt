@@ -2,11 +2,27 @@ package org.spoke.mail
 
 import kotlinx.serialization.Serializable
 
-@Serializable enum class Provider { gmail, graph }
+@Serializable enum class Provider {
+    gmail, graph, imap, pop3;
+    /** Read at its own mail servers with an app password, not through a provider's sign-in. */
+    val standard get() = this == imap || this == pop3
+}
 @Serializable data class Account(
     val id: String, val provider: Provider, val email: String, val name: String,
     val aliases: List<String>, val signature: String, val sample: Boolean,
 ) { val addresses get() = listOf(email) + aliases }
+/** Where a mailbox is read and where its mail is sent. Both servers get the app password, and only over TLS. */
+@Serializable data class MailServerSettings(
+    val provider: Provider, val email: String,
+    val username: String, val incomingHost: String, val incomingPort: Int,
+    val smtpUsername: String, val smtpHost: String, val smtpPort: Int,
+    /** The outgoing connection changes to TLS before anything is sent, instead of starting with it. */
+    val startTls: Boolean,
+)
+/** What an address leads to. Mail servers that are not known have blank names. [restriction] is oauth, bridge or closed. */
+@Serializable data class MailSettings(
+    val provider: Provider? = null, val settings: MailServerSettings? = null, val restriction: String? = null,
+)
 @Serializable data class ThreadKey(val accountId: String, val threadId: String)
 @Serializable data class Row(
     val accountId: String, val threadId: String, val sender: String, val subject: String,
@@ -19,6 +35,7 @@ import kotlinx.serialization.Serializable
     val offline: Boolean, val version: Long,
 )
 @Serializable data class Attachment(val name: String, val mime: String, val data: String = "")
+@Serializable data class BodyRun(val start: Int, val length: Int, val style: Int)
 @Serializable data class Message(
     val accountId: String, val id: String, val threadId: String, val internetId: String = "",
     val inReplyTo: String = "", val references: List<String> = emptyList(),
@@ -27,6 +44,8 @@ import kotlinx.serialization.Serializable
     val replyTo: String = "", val subject: String, val body: String, val at: Long,
     val unread: Boolean, val starred: Boolean, val folder: String,
     val labels: List<String>, val attachments: List<Attachment>, val revision: String,
+    val bodyRuns: List<BodyRun> = emptyList(), val remoteImages: Int = 0,
+    val suspectedTrackers: Int = 0, val receiptRequested: Boolean = false,
 ) { val sender get() = senderName.ifBlank { from } }
 @Serializable data class Draft(
     val id: String, val accountId: String, val threadId: String? = null,
@@ -64,16 +83,35 @@ enum class Group(val title: String) {
 )
 @Serializable data class Changes(val version: Long, val keys: List<ThreadKey>, val reset: Boolean)
 @Serializable data class SyncResult(val more: Boolean, val changed: Int)
+/** [failed] counts changes the provider refused. [retryAfter] is when the provider accepts requests again. */
 @Serializable data class Status(
-    val incomplete: Boolean, val offline: Boolean, val pending: Int = 0, val failed: Int = 0,
-    val conflicts: List<String> = emptyList(), val localAI: Boolean = false, val retryAfter: Long? = null,
+    val failed: Int, val localAI: Boolean, val retryAfter: Long? = null, val outgoingError: String? = null,
+    val lostEdits: Int = 0, val addressChange: AddressChange? = null,
 )
 @Serializable data class Reminder(val draftId: String, val threadId: String, val due: Long, val state: String)
-/** [proposalId] binds a reply suggestion to one account, thread and draft revision. Summaries have none. */
-@Serializable data class Suggestion(
-    val text: String, val sourceIds: List<String>, val revision: Long,
-    val proposalId: String? = null, val expiresAt: Long? = null,
+
+/** What the drafts list shows. The message and its files load when a draft is opened. */
+@Serializable data class DraftRow(
+    val id: String, val accountId: String, val updated: Long, val subject: String, val to: String, val hasAttachments: Boolean,
 )
+@Serializable data class DraftPage(val rows: List<DraftRow>, val more: Boolean)
+/** Why the newest version of a draft is not at the provider: conflict, missing, rejected, unconfirmed or retrying. */
+@Serializable data class DraftTrouble(val draftId: String, val state: String)
+/** A send that may have been delivered. [replied] means that a recipient has answered it. */
+@Serializable data class UncertainSend(
+    val accountId: String, val draftId: String, val internetId: String, val replied: Boolean,
+)
+/** A version that was delivered although its draft was taken back. [unchanged] means the draft still says the same. */
+@Serializable data class EarlierSend(val draftId: String, val sentAt: Long, val unchanged: Boolean)
+@Serializable data class DeliveryIssues(
+    val drafts: List<DraftTrouble>, val uncertain: List<UncertainSend>, val earlier: List<EarlierSend>,
+)
+
+/** A suggested message without the signature. The engine knows by [proposalId] which draft and thread it was made for. */
+@Serializable data class Proposal(
+    val proposalId: String, val message: String, val sourceIds: List<String>, val revision: Long, val expiresAt: Long,
+)
+@Serializable data class Summary(val text: String, val sourceIds: List<String>)
 /** One name and query, stored with every account it covers. */
 data class SavedSearch(val name: String, val query: String, val accounts: Set<String>)
 
@@ -82,27 +120,44 @@ class MailError(val code: String) : Exception() {
         "invalid" -> "Check the addresses, dates and attachments."
         "search" -> "Search not understood. Write dates as 2026-12-31."
         "conflict" -> "Mail changed. Reopen the thread or draft."
-        "draftConflict" -> "The provider has a different version of this draft, so this one cannot be sent or deleted. Copy it to a new draft."
-        "uncertain", "ambiguous" -> "Delivery unconfirmed. Check Sent before trying again."
+        "draftConflict" -> "This draft was also changed on another device. Decide which version to keep, then send it."
+        "uncertain", "ambiguous" -> "Delivery unconfirmed. Look in Outbox before trying again."
         "sending" -> "Too late to undo. This message is already being sent."
         "cancelled" -> "Canceled."
         "wrongAccount" -> "Account mismatch. Choose the receiving account."
+        "otherAccount" -> "This sign-in belongs to a different account than the mailbox. Use the original account."
+        "syncBusy" -> "Sync is in progress. Try again when it finishes."
+        "addressChanged" -> "The mailbox address changed. Review it in Settings."
         "chooseSender" -> "Choose the address to reply from."
         "offline" -> "Offline. Showing cached mail."
-        "unauthorized" -> "Sign-in expired. Reconnect the account."
-        "denied" -> "Access denied. Allow mail access when you reconnect, or ask your administrator."
+        "smtpLogin" -> "Sending paused. Sign in again to the outgoing server."
+        "smtpUnavailable" -> "Outgoing server unavailable. Queued messages will retry."
+        "unauthorized" -> "Sign-in expired. Sign in again to get new mail."
+        "denied" -> "Access denied. Sign in again and allow mail access, or ask your administrator."
+        "appPassword" -> "The mail server did not accept the saved app password. Enter a new one to get new mail."
+        "serverLogin" -> "The mail server did not accept the user name or app password. Check them, or create a new app password."
+        "serverDenied" -> "The mail server refused access, or its certificate is not valid. Check the server names, or ask your provider."
+        "certificate" -> "The mail server’s certificate is not valid. Check the server names, or ask your provider."
+        "servers" -> "Check the server names, ports and user names."
+        "unreachable" -> "Cannot reach the mail servers. Check their names and ports, and your connection."
+        "unsupported" -> "Spoke cannot use these servers. Google and Microsoft accounts need their own sign-in."
+        "addressTaken" -> "This address already has an account in Spoke."
+        "email" -> "Enter a complete email address."
+        "suggestionsOff" -> "Suggestions are off for this account."
+        "instruction" -> "Spoke cannot write that. Try “ask for an invoice”, “ask about timing” or “hold the quote through Friday”."
         "rateLimited" -> "Provider limit reached. Spoke will try again later."
+        "tooManyLogins" -> "Too many sign-ins. Wait a few minutes, then try again."
         "signin" -> "Sign-in failed. Try again."
         "unregistered" -> "Sign-in is not set up in this build."
-        "unsent" -> "This account has unsent mail."
+        "unsent" -> "This account has mail or changes that have not reached the provider."
         "storage" -> "Cannot open local mail. Check device storage and unlock the device."
         "credentials" -> "Mailbox removed. Its saved sign-in is not cleared yet. Spoke will try again."
         "attachment" -> "Cannot open file. Choose a readable file."
         "attachmentLimit" -> "Files can total 24 MB per message. Remove one or choose a smaller file."
         "graphLimit" -> "Files can total 2 MB per message from a Microsoft account. Remove one or choose a smaller file."
         "memory" -> "Not enough memory for these files. Remove one and try again."
-        "native" -> "Mail engine missing for this device."
-        "unavailable" -> "Unavailable for this account."
+        "native" -> "A compatible mail engine is missing. Reinstall Spoke for this device."
+        "unavailable" -> "No longer available. Refresh and try again."
         else -> "Operation failed. Try again."
     }
 }

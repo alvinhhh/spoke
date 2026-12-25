@@ -9,6 +9,7 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
+import java.time.temporal.WeekFields
 import java.util.Locale
 
 /** Dates in the reader's own order and clock. [pattern] localizes a skeleton such as MMMd. */
@@ -20,11 +21,14 @@ internal class Clock(
     private val weekday = DateTimeFormatter.ofPattern("EEE", locale)
     private val day = localized("MMMd", year)
     private val long = localized("EEEMMMdyyyy", year)
+    private val month = localized("LLLL", year)
+    private val monthOfYear = localized("LLLLyyyy", year)
     // Some locales use pattern letters that older Android versions cannot format.
     private fun localized(skeleton: String, otherwise: DateTimeFormatter) =
         try { DateTimeFormatter.ofPattern(pattern(skeleton), locale) } catch (_: IllegalArgumentException) { otherwise }
 
     fun at(seconds: Long): ZonedDateTime = Instant.ofEpochSecond(seconds).atZone(zone)
+    private fun ZonedDateTime.date(today: LocalDate) = (if (year == today.year) day else this@Clock.year).format(this)
     /** The least that still places a message: a time today, a weekday this week, otherwise a date. */
     fun brief(at: Long, now: Long): String {
         val value = at(at)
@@ -32,14 +36,33 @@ internal class Clock(
         return when (ChronoUnit.DAYS.between(value.toLocalDate(), today)) {
             0L -> time.format(value)
             in 1..6 -> weekday.format(value)
-            else -> (if (value.year == today.year) day else year).format(value)
+            else -> value.date(today)
         }
     }
     /** As [brief], but always with the time. */
     fun sent(at: Long, now: Long): String =
         if (at(at).toLocalDate() == at(now).toLocalDate()) brief(at, now) else "${brief(at, now)}, ${time.format(at(at))}"
     fun full(at: Long): String = at(at).let { "${long.format(it)}, ${time.format(it)}" }
+
+    /** The heading a message belongs under, and what its own line still has to add. */
+    fun place(at: Long, now: Long): Pair<String, String> {
+        val value = at(at)
+        val sent = value.toLocalDate()
+        val today = at(now).toLocalDate()
+        val week = today.with(TemporalAdjusters.previousOrSame(WeekFields.of(locale).firstDayOfWeek))
+        return when {
+            sent > today -> "Today" to value.date(today)
+            sent == today -> "Today" to time.format(value)
+            sent == today.minusDays(1) -> "Yesterday" to time.format(value)
+            sent >= week -> "Earlier this week" to weekday.format(value)
+            sent >= week.minusWeeks(1) -> "Last week" to value.date(today)
+            else -> (if (sent.year == today.year) month else monthOfYear).format(value) to value.date(today)
+        }
+    }
 }
+
+/** Who wrote a message and when. The marks keep a name in another script from pulling the time apart. */
+internal fun Message.byline(clock: Clock, now: Long) = "\u2068$sender\u2069, ${clock.sent(at, now)}"
 
 internal data class TimeOption(val title: String, val at: Long)
 private fun LocalDate.hour(hour: Int, zone: ZoneId) = atTime(hour, 0).atZone(zone).toEpochSecond()
@@ -58,14 +81,6 @@ internal fun reminderTimes(sent: ZonedDateTime): List<TimeOption> =
         TimeOption("$title after sending", sent.plusDays(days).toEpochSecond())
     }
 
-private fun String.first(): String = if (isEmpty()) "" else String(Character.toChars(codePointAt(0)))
-/** Up to two letters for a sender's avatar. */
-internal fun initials(sender: String): String {
-    val words = sender.substringBefore('@').split(Regex("""[\s._-]+""")).filter { it.first().any(Char::isLetterOrDigit) || it.first().length == 2 }
-    if (words.isEmpty()) return "?"
-    return (words.first().first() + if (words.size > 1) words.last().first() else "").uppercase()
-}
-
 /** A short name per mailbox. Mailboxes that would share one show the whole address. */
 internal fun accountLabels(accounts: List<Account>): Map<String, String> {
     val short = accounts.associate { account ->
@@ -83,3 +98,25 @@ private val GMAIL_SYSTEM = setOf("INBOX", "UNREAD", "STARRED", "SENT", "DRAFT", 
 internal fun visibleLabels(labels: Collection<String>) = labels.filterNot {
     it in GMAIL_SYSTEM || it.startsWith("CATEGORY_") || it.startsWith("spoke:") || it.matches(Regex("Label_\\d+"))
 }.distinct()
+
+/** Keywords that mail programs set by themselves. The engine does not treat them as labels. */
+private val RESERVED = setOf("junk", "nonjunk", "notjunk", "forwarded", "redirected", "mdnsent")
+/** Longest label an IMAP account accepts. */
+internal const val IMAP_LABEL = 100
+/** Why an IMAP account refuses [label], which its server stores as a keyword. The engine checks the same rules. */
+internal fun labelProblem(label: String) = when {
+    label.startsWith('$') || label.any { it !in '!'..'~' || it in "(){%*\"\\]" } ->
+        "On IMAP accounts, use only letters A–Z, digits, hyphens and underscores."
+    label.lowercase() in RESERVED || label.startsWith("spoke:") -> "Mail programs use this name themselves. Choose another."
+    else -> null
+}
+
+// Filters the engine refuses, or that match nothing, until their value is typed.
+private val UNFINISHED = Regex("""(?:from|sender|to|recipient|subject|file|filename|in|folder|label|has|is):"*""" +
+    """|(?:after|since|before|date):[\d-]{0,9}""", RegexOption.IGNORE_CASE)
+/** The part of a query that can be searched while its last filter is still being typed. */
+internal fun searchable(query: String): String {
+    val text = query.trim()
+    val last = text.substringAfterLast(' ')
+    return if (UNFINISHED.matches(last)) text.dropLast(last.length).trimEnd() else text
+}

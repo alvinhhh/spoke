@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import com.google.android.gms.auth.api.identity.AuthorizationClient
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.ClearTokenRequest
@@ -44,9 +45,11 @@ internal interface SignIn {
     /** Every sign-in the library keeps for this app. */
     suspend fun stored(): List<String>
     suspend fun clear(identifier: String)
+    /** The provider turned this token down, so the library must not hand it out again. */
+    suspend fun refused(token: String)
 }
 
-/** Pairs mailboxes with provider sign-ins, and removes sign-ins that belong to no mailbox. */
+/** Pairs mailboxes with provider sign-ins or app passwords, and removes those that belong to no mailbox. */
 internal class Authorization(
     private val ledger: Ledger, private val libraries: Map<Provider, SignIn>,
     private val scope: CoroutineScope, private val io: CoroutineDispatcher = Dispatchers.IO,
@@ -55,7 +58,8 @@ internal class Authorization(
     /** Mailboxes and their sign-ins change together, one at a time. */
     private val lock = Mutex()
 
-    fun available(provider: Provider) = libraries.getValue(provider).available
+    /** Mail servers need no registration, so every build can use them. */
+    fun available(provider: Provider) = provider.standard || libraries.getValue(provider).available
 
     suspend fun connect(engine: Engine, provider: Provider, expected: Account? = null,
                         ask: suspend SignIn.(late: () -> Unit) -> Grant): Account = attempt.withLock {
@@ -70,32 +74,116 @@ internal class Authorization(
                 scope.launch { if (microsoft) runCatching { owe { copy(microsoft = true) } }; settle(engine) }
             }
             lock.withLock {
-                val account = engine.connect(provider, grant.token, expected?.id)
-                if (microsoft) withContext(io) { ledger.bind(account.id, grant.identifier) }
-                account
+                enroll(engine, provider, expected, if (microsoft) ledger.microsoft else null, grant.identifier) {
+                    library.offer(grant) { engine.connect(provider, grant.token, expected?.id) }
+                }
             }
-        } finally {
+        } catch (failure: Exception) {
             withContext(NonCancellable) { lock.withLock { reconcile(engine) } }
+            throw failure
         }
     }
 
-    suspend fun refresh(engine: Engine, account: Account, query: String? = null): SyncResult = lock.withLock {
-        val current = engine.accounts().find { it.id == account.id && !it.sample } ?: throw MailError("wrongAccount")
-        val library = libraries.getValue(current.provider)
+    /** Signs in at both mail servers, and stores the app password once they have accepted it. Without a [password], the stored one is tried again. */
+    suspend fun connect(engine: Engine, servers: MailServerSettings, password: String?, expected: Account? = null): Account = lock.withLock {
+        val secret = password ?: password(requireNotNull(expected).id)
+        enroll(engine, servers.provider, expected, ledger.passwords, secret) {
+            engine.connectStandard(servers, secret, expected?.id)
+        }
+    }
+
+    /** Called under [lock]. JNI can commit a mailbox even when cancellation prevents delivery of its ID. */
+    private suspend fun enroll(engine: Engine, provider: Provider, expected: Account?, shelf: Shelf?,
+                               secret: String, connect: suspend () -> Account): Account {
+        val before = mailboxIds(engine)
+        var connectedId: String? = null
+        try {
+            val account = connect()
+            connectedId = account.id
+            currentCoroutineContext().ensureActive()
+            if (shelf != null) withContext(io) {
+                try { shelf.write(account.id, secret) } catch (_: Exception) { throw MailError("storage") }
+            }
+            if (!provider.standard) reconcile(engine)
+            currentCoroutineContext().ensureActive()
+            return account
+        } catch (failure: Exception) {
+            withContext(NonCancellable) {
+                try {
+                    // Only one enrollment can run. If the result was lost, require one unambiguous new mailbox.
+                    val id = connectedId ?: engine.accounts().singleOrNull {
+                        !it.sample && it.provider == provider && it.id !in before && (expected == null || it.id == expected.id)
+                    }?.id
+                    if (id != null && id !in before) {
+                        // Cancellation may have arrived as reconciliation finished clearing the original record.
+                        if (provider == Provider.graph && connectedId != null) runCatching { owe { copy(microsoft = true) } }
+                        engine.remove(id, discardUnsent = false)
+                    }
+                } catch (cleanup: Exception) {
+                    failure.addSuppressed(cleanup)
+                }
+                if (provider.standard && connectedId != null) runCatching {
+                    val kept = mailboxIds(engine)
+                    withContext(io) { ledger.passwords.keepOnly(kept) }
+                }
+            }
+            throw failure
+        }
+    }
+    private suspend fun password(id: String) = withContext(io) {
+        runCatching { ledger.passwords.read(id) }.getOrElse { throw MailError("appPassword") }
+    }
+
+    /** A sync already in flight may replace the offer. Wait for it to finish,
+     * then validate the original mailbox and challenge under the same lock. */
+    suspend fun confirmAddress(engine: Engine, expected: Account, change: AddressChange, now: () -> Long): Account =
+        lock.withLock {
+            val current = connected(engine, expected)
+            if (current.provider != expected.provider || current.email != expected.email) throw MailError("conflict")
+            engine.confirmAddress(current, change, now)
+        }
+
+    /** Sends what is due and fetches new mail. With [background], one call fetches several pages in a short time. */
+    suspend fun refresh(engine: Engine, account: Account, background: Boolean = false): SyncResult = lock.withLock {
+        val current = connected(engine, account)
+        val id = current.id
+        if (current.provider.standard) {
+            val password = password(id)
+            try { engine.syncStandard(id, password, background) } catch (e: MailError) {
+                throw when (e.code) { "unauthorized" -> MailError("appPassword"); "denied" -> MailError("serverDenied"); else -> e }
+            }
+        } else withToken(current) { token -> if (background) engine.backgroundSync(id, token) else engine.sync(id, token) }
+    }
+    /** Asks the provider for matches that are not on this device yet. Mail servers offer no such search. */
+    suspend fun search(engine: Engine, account: Account, query: String): SyncResult = lock.withLock {
+        val current = connected(engine, account)
+        withToken(current) { token -> engine.remoteSearch(current.id, token, query) }
+    }
+    private suspend fun connected(engine: Engine, account: Account) =
+        engine.accounts().find { it.id == account.id && !it.sample } ?: throw MailError("wrongAccount")
+    /** Makes one provider call with a current token for the mailbox. */
+    private suspend fun <T> withToken(account: Account, use: suspend (String) -> T): T {
+        val library = libraries[account.provider] ?: throw MailError("wrongAccount")
         if (!library.available) throw MailError("unregistered")
-        val identifier = if (current.provider == Provider.gmail) current.email else withContext(io) {
-            runCatching { ledger.identifier(current.id) }.getOrElse { throw MailError("unauthorized") }
+        val identifier = if (account.provider == Provider.gmail) account.email else withContext(io) {
+            runCatching { ledger.microsoft.read(account.id) }.getOrElse { throw MailError("unauthorized") }
         }
         val grant = library.silent(identifier)
-        if (current.provider == Provider.graph && grant.identifier != identifier) throw MailError("wrongAccount")
-        if (query == null) engine.sync(current.id, grant.token) else engine.remoteSearch(current.id, grant.token, query)
+        if (account.provider == Provider.graph && grant.identifier != identifier) throw MailError("otherAccount")
+        return library.offer(grant) { use(grant.token) }
     }
 
-    /** Returns whether the saved sign-in is gone too. If not, the debt is on disk and [settle] can finish it later. */
+    /** Lets the engine [use] a token, and says what it means when the engine turns it down. */
+    private suspend fun <T> SignIn.offer(grant: Grant, use: suspend () -> T): T = try { use() } catch (e: MailError) {
+        // Otherwise trying again could use the same token until it expires.
+        if (e.code == "unauthorized" || e.code == "denied") runCatching { refused(grant.token) }
+        throw if (e.code == "wrongAccount") MailError("otherAccount") else e
+    }
+
+    /** Returns whether local credential cleanup is complete. [settle] retries unfinished work. */
     suspend fun remove(engine: Engine, account: Account, discardUnsent: Boolean): Boolean {
         lock.withLock {
             if (account.provider == Provider.graph) owe { copy(microsoft = true) }
-            else owe { copy(google = google + account.email) }
             try { engine.remove(account.id, discardUnsent) }
             catch (e: MailError) {
                 // Deleting files can fail after the mailbox itself is gone.
@@ -111,30 +199,25 @@ internal class Authorization(
         try { return lock.withLock { reconcile(engine) } } finally { attempt.unlock() }
     }
 
+    private suspend fun mailboxIds(engine: Engine) = engine.accounts().mapTo(mutableSetOf()) { it.id }
+
     private suspend fun reconcile(engine: Engine): Boolean {
         try {
-            val owed = withContext(io) { ledger.cleanup }
+            val ids = mailboxIds(engine)
+            val owed = withContext(io) { ledger.passwords.keepOnly(ids); ledger.cleanup }
             if (owed == Cleanup()) return true
-            val accounts = engine.accounts()
             if (owed.microsoft && available(Provider.graph)) {
                 val library = libraries.getValue(Provider.graph)
                 val kept = withContext(io) {
-                    val (current, removed) = ledger.bound().partition { id -> accounts.any { it.id == id } }
-                    removed.forEach(ledger::forget)
+                    ledger.microsoft.keepOnly(ids)
                     // One unreadable binding stops the check. Its sign-in must not look unused.
-                    current.map(ledger::identifier)
+                    ledger.microsoft.ids().map(ledger.microsoft::read)
                 }
                 library.stored().filterNot { it in kept }.forEach { library.clear(it) }
                 owe { copy(microsoft = false) }
             }
-            for (email in owed.google) {
-                if (accounts.none { it.provider == Provider.gmail && it.email.equals(email, true) }) {
-                    try { libraries.getValue(Provider.gmail).clear(email) }
-                    // Any other answer means Google has no token left for this app.
-                    catch (e: MailError) { if (e.code == "offline") continue }
-                }
-                owe { copy(google = google - email) }
-            }
+            // Older versions queued addresses for token eviction. Never request a token to clear it.
+            if (owed.google.isNotEmpty()) owe { copy(google = emptySet()) }
             return withContext(io) { ledger.cleanup } == Cleanup()
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { return false }
@@ -145,32 +228,40 @@ internal class Authorization(
     }
 }
 
-internal class Google(private val app: Context) : SignIn {
+internal class Google(private val client: () -> AuthorizationClient) : SignIn {
+    constructor(app: Context) : this({ Identity.getAuthorizationClient(app) })
+
     private val mail = "https://www.googleapis.com/auth/gmail.modify"
-    private val client get() = Identity.getAuthorizationClient(app)
+    /** Google's standard pair for identifying an account. The engine needs its permanent ID, because an address can pass to someone else. */
+    private val identity = listOf("openid", "email")
     override val available = BuildConfig.GOOGLE_REGISTERED
 
     private suspend fun authorize(email: String?): AuthorizationResult {
-        val builder = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(mail)))
+        val builder = AuthorizationRequest.builder().setRequestedScopes((identity + mail).map { Scope(it) })
             .setOptOutIncludingGrantedScopes(true)
         if (email != null) builder.setAccount(android.accounts.Account(email, "com.google"))
         else builder.setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT)
-        return client.authorize(builder.build()).await()
+        return client().authorize(builder.build()).await()
     }
     private suspend fun grant(result: AuthorizationResult): Grant {
         val token = result.accessToken?.takeIf(String::isNotBlank) ?: throw MailError("unauthorized")
+        // Only mail access is required here. The engine reads the ID itself and refuses a token without one.
         if (mail in result.grantedScopes) return Grant(token)
-        forget(token)
+        runCatching { refused(token) }
         throw MailError("denied")
     }
-    private suspend fun forget(token: String) {
-        client.clearToken(ClearTokenRequest.builder().setToken(token).build()).await()
+    override suspend fun refused(token: String) {
+        client().clearToken(ClearTokenRequest.builder().setToken(token).build()).await()
     }
 
     override suspend fun ask(activity: Activity, email: String?, resolve: suspend (PendingIntent) -> Intent?, late: () -> Unit) =
         translate("signin") {
-            val result = authorize(email)
-            grant(if (!result.hasResolution()) result else client.getAuthorizationResultFromIntent(
+            val result = try { authorize(email) } catch (e: ApiException) {
+                // The address can have changed or left this device. The engine checks whichever account is chosen instead.
+                if (email == null || signInError(e, "signin").code in setOf("offline", "cancelled")) throw e
+                authorize(null)
+            }
+            grant(if (!result.hasResolution()) result else client().getAuthorizationResultFromIntent(
                 resolve(requireNotNull(result.pendingIntent)) ?: throw MailError("cancelled")))
         }
     override suspend fun silent(identifier: String) = translate("unauthorized") {
@@ -178,11 +269,9 @@ internal class Google(private val app: Context) : SignIn {
         if (result.hasResolution()) throw MailError("unauthorized")
         grant(result)
     }
-    /** Google keeps tokens in Play services, where an app cannot list them. */
+    /** Play services owns the tokens. Spoke stores no Google sign-in to clear. */
     override suspend fun stored() = emptyList<String>()
-    override suspend fun clear(identifier: String) = translate("unauthorized") {
-        authorize(identifier).accessToken?.let { forget(it) } ?: Unit
-    }
+    override suspend fun clear(identifier: String) = Unit
 }
 
 internal class Microsoft(private val app: Context) : SignIn {
@@ -240,6 +329,8 @@ internal class Microsoft(private val app: Context) : SignIn {
     override suspend fun clear(identifier: String) = withContext(Dispatchers.IO) {
         client.getAccount(identifier)?.let { check(it.id == identifier && client.removeAccount(it)) } ?: Unit
     }
+    /** Signing in again replaces the token here, and a rejected sign-in is cleared as a whole. */
+    override suspend fun refused(token: String) {}
 }
 
 private inline fun <T> translate(otherwise: String, action: () -> T): T =

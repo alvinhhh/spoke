@@ -1,0 +1,236 @@
+package org.spoke.mail
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Row as HStack
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+
+private const val SCHEME = "https://"
+/** What a person recognizes an image service by. */
+private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
+
+@Composable private fun TrackingNote(text: String, modifier: Modifier = Modifier) =
+    Text(text, modifier, MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+
+@Composable private fun TrackingSwitch(title: String, on: Boolean, enabled: Boolean, detail: String? = null, inset: Dp = Edge, change: (Boolean) -> Unit) =
+    Line(title, Modifier.toggleable(on, enabled, Role.Switch, onValueChange = change), detail, inset = inset, trailing = {
+        Switch(on, onCheckedChange = null, Modifier.padding(start = 16.dp), enabled = enabled)
+    })
+
+// Settings
+
+/** One mailbox in the list of settings. */
+@Composable internal fun TrackingLine(vm: Mailbox, account: Account, open: () -> Unit) {
+    val state = vm.tracking.of(account)
+    LaunchedEffect(state) { state.load() }
+    val settings = state.settings
+    Line(vm.labels.getValue(account.id), detail = when {
+        settings == null -> state.unread?.let { MailError(it).description }
+        settings.pixel && settings.receipt -> "Image loads and read receipts"
+        settings.pixel -> "Image loads"
+        settings.receipt -> "Read receipts"
+        else -> "Nothing tracked"
+    }, onClick = open)
+}
+
+/** What new mail from one mailbox asks for, and what was recorded for mail it has sent. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable internal fun TrackingPage(vm: Mailbox, account: Account, messages: SnackbarHostState, modifier: Modifier = Modifier, close: () -> Unit) {
+    val state = vm.tracking.of(account)
+    val clock = rememberClock()
+    val list = rememberLazyListState()
+    var connecting by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state) { state.load() }
+    BackHandler(onBack = close)
+    Scaffold(modifier, topBar = {
+        Bar(list.canScrollBackward) {
+            TopAppBar(title = { Text("Delivery tracking", Modifier.semantics { heading() }) }, navigationIcon = {
+                Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = close)
+            })
+        }
+    }, snackbarHost = { SnackbarHost(messages) }) { padding ->
+        LazyColumn(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()), list, PaddingValues(bottom = padding.calculateBottomPadding() + 24.dp)) {
+            item("defaults") { TrackingDefaults(state, account, sheet = connecting) { state.forgetProblem(); connecting = true } }
+            item("about") {
+                Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 24.dp), Arrangement.spacedBy(4.dp)) {
+                    Heading("Tracked messages")
+                    TrackingNote("A load does not prove that someone read the message. Scanners, privacy proxies and forwarded copies can load the image. " +
+                        "Mail apps can block or cache it.")
+                    TrackingNote(if (account.sample) "Sample mail is simulated and never contacts the image service." else "Results change only when you check them.")
+                }
+            }
+            val images = state.images
+            if (images?.isEmpty() == true) item("empty") { Empty("No tracked messages") }
+            items(images.orEmpty(), { it.eventId }) { ImageRow(state, it, clock, vm.minute) }
+            // One problem at a time. If the settings could not be read either, the top of the page says so.
+            val problem = state.unlisted.takeIf { state.unread == null }
+            if (problem != null) item("problem") {
+                Problem("The list may be out of date. ${MailError(problem).description}", Modifier.padding(horizontal = Edge), "Try again", perform = state::load)
+            } else if (state.more) item("more") {
+                TextButton(state::loadMore, Modifier.padding(horizontal = Edge - 12.dp, vertical = 8.dp), !state.reading) {
+                    Text(if (state.reading) "Loading…" else "Load more")
+                }
+            }
+        }
+    }
+    if (connecting) ServiceSheet(state) { state.forgetProblem(); connecting = false }
+}
+
+@Composable private fun TrackingDefaults(state: MailboxTracking, account: Account, sheet: Boolean, service: () -> Unit) {
+    val edge = Modifier.padding(horizontal = Edge)
+    Column(Modifier.fillMaxWidth()) {
+        // The address stays complete here, because these settings belong to this mailbox only.
+        Heading("New messages from ${account.email}", edge.padding(top = 8.dp, bottom = 4.dp))
+        state.unread?.let { Problem(MailError(it).description, edge, "Try again", perform = state::load) }
+        val shown = state.saving ?: state.settings
+        if (shown != null) {
+            val origin = shown.origin
+            Line("Image service", detail = origin?.let(::serviceName) ?: "Not set up", onClick = service)
+            if (origin != null) TrackingSwitch("Track image loads", shown.pixel, !state.slow, "Adds an invisible image to each message", change = state::trackImages)
+            TrackingSwitch("Request read receipts", shown.receipt, !state.slow, "Recipients or their mail apps can decline", change = state::requestReceipts)
+        }
+        val live = edge.semantics { liveRegion = LiveRegionMode.Polite }
+        if (state.slow) TrackingNote("Saving…", live)
+        // The sheet shows it while it is open.
+        if (!sheet) state.unsaved?.let { Problem("Not saved. ${settingsTrouble(it)}", live) }
+        TrackingNote("You can change this for each message while writing. In mail you receive, Spoke loads no remote images and sends no read receipts.",
+            edge.padding(top = 4.dp))
+    }
+}
+
+/** Nothing is stored before the main button is pressed. Storing does not contact the service. */
+@Composable private fun ServiceSheet(state: MailboxTracking, close: () -> Unit) {
+    val current = state.settings ?: return
+    val known = current.origin
+    val address = rememberTextFieldState(known ?: SCHEME)
+    // Selected for a new service. Another address keeps what was chosen before.
+    var pixel by rememberSaveable { mutableStateOf(known == null || current.pixel) }
+    var leaving by remember { mutableStateOf(false) }
+    val typed = address.text.trim().toString()
+    val ready = state.saving == null
+    Sheet(close, "Image service") {
+        Column(Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(horizontal = Edge), Arrangement.spacedBy(12.dp)) {
+            Heading(state.account.email)
+            Text("Tracking image loads needs a service that you run or trust. Spoke does not include one.")
+            OutlinedTextField(address, Modifier.fillMaxWidth(), enabled = ready, label = { Text("Service address") },
+                supportingText = { Text("HTTPS, without a path") }, lineLimits = TextFieldLineLimits.SingleLine,
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri))
+            TrackingSwitch("Track image loads in new messages", pixel, ready, inset = 0.dp) { pixel = it }
+            TrackingNote("The service can see when an image is requested and from which network address, including requests from this device. " +
+                "Spoke sends it no account, message text or recipient address.")
+            if (known != null) TrackingNote("If you change the address, messages waiting to be sent go out without an image.")
+            val live = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+            if (state.slow) TrackingNote("Saving…", live)
+            state.unsaved?.let { Problem(settingsTrouble(it), live) }
+            MainButton(if (known == null) "Connect" else "Save", enabled = ready && typed.isNotEmpty() && typed != SCHEME) {
+                state.connect(typed, pixel, close)
+            }
+            if (known != null) TextButton(onClick = { leaving = true }, Flush, ready) { Text("Disconnect") }
+            TextButton(onClick = close, Flush) { Text("Cancel") }
+        }
+    }
+    if (leaving && known != null) Confirm("Disconnect ${serviceName(known)}?",
+        "New messages and messages waiting to be sent go out without an image. Images in mail you already sent stay active for up to 14 days. " +
+            "You can still stop them under Tracked messages.", "Disconnect", { leaving = false }) { state.disconnect(close) }
+}
+
+/** One message. What was recorded last stays in view when a request fails. */
+@Composable private fun ImageRow(state: MailboxTracking, image: TrackedImage, clock: Clock, now: Long) {
+    var stopping by remember { mutableStateOf(false) }
+    val removing = image.state == ImageState.removing
+    val load = image.firstLoadAt?.let { "Images loaded. First request ${clock.sent(it, now)}" }
+    val (result, note) = when (image.state) {
+        ImageState.active -> (load ?: "No image load recorded") to "${serviceName(image.origin)}, active until ${clock.brief(image.expiresAt, now)}."
+        ImageState.reserved -> "Image registered" to "It is not confirmed that the message went out with it."
+        ImageState.unavailable -> "Image omitted" to "The service did not confirm the image, so it was left out of the message."
+        ImageState.missing -> "Image not found" to "The service cannot find it, so new loads may not be recorded."
+        ImageState.removing -> "Deletion not confirmed" to "The image may still be active."
+        ImageState.revoked -> "Tracking stopped" to null
+    }
+    val answered = state.checked[image.eventId]
+    val failure = state.failures[image.eventId].takeIf { image.state.canStop }
+    val busy = state.asking
+    val own = busy?.takeIf { it.eventId == image.eventId }
+    Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 16.dp)) {
+        Column(Modifier.semantics(mergeDescendants = true) {}) {
+            HStack(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Rest(image.subject.ifBlank { "No subject" }, MaterialTheme.typography.titleMedium, Modifier.alignByBaseline())
+                Text(clock.brief(image.createdAt, now), Modifier.alignByBaseline().semantics { contentDescription = clock.full(image.createdAt) },
+                    MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"), maxLines = 1)
+            }
+            // Only an answer that someone just asked for is announced.
+            Text(result, if (answered == null) Modifier else Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
+            // A load that was recorded before stays true.
+            if (load != null && result != load) Text(load, style = MaterialTheme.typography.bodyMedium)
+            if (note != null) TrackingNote(note + answered?.takeIf { image.state.canCheck }?.let { " Checked ${clock.sent(it, now)}." }.orEmpty())
+        }
+        if (failure != null) Problem(when {
+            !failure.stop -> "This result may be out of date. "
+            removing -> ""
+            else -> "Tracking not stopped. "
+        } + imageTrouble(failure.code), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        if (image.state.canStop) FlowRow(Flush) {
+            if (image.state.canCheck) TextButton(enabled = busy == null, onClick = { state.check(image) }) {
+                Text(if (own?.stop == false) "Checking…" else if (failure?.stop == false) "Try again" else "Check now")
+            }
+            // Someone has already agreed to delete it if that is only not confirmed yet.
+            TextButton(enabled = busy == null, onClick = { if (removing) state.stop(image) else stopping = true }) {
+                Text(if (own?.stop == true) "Stopping…" else if (removing) "Try again" else "Stop tracking")
+            }
+        }
+    }
+    if (stopping) Confirm("Stop tracking this message?",
+        "The service is asked to delete the image. " + (if (image.state.sent) "A load recorded here is deleted too. The message itself does not change."
+            else "If the message has not been sent yet, it goes out without an image.") + " This cannot be undone.",
+        "Stop tracking", { stopping = false }) { state.stop(image) }
+}
+
+/** What else is lost with a mailbox, or nothing if no image in its sent mail is active. */
+@Composable internal fun trackedImagesNote(vm: Mailbox, account: Account): String {
+    val live by produceState(false, account.id) { value = vm.tracking.of(account).anyLive() }
+    return if (live) "\n\nSent messages still have active tracked images. Once the account is removed, Spoke cannot stop them. " +
+        "To stop them first, cancel and open Delivery tracking." else ""
+}
+
+// Composer
+
+/** What this message asks for, like its files and times. */
+@Composable internal fun TrackingRows(tracking: DraftTracking, enabled: Boolean) {
+    val shown = tracking.shown ?: return
+    val origin = shown.origin
+    if (shown.pixel && origin != null) Extra("Tracks image loads through ${serviceName(origin)}" + if (shown.sample) " (simulated)" else "",
+        "Do not track image loads", enabled) { tracking.trackImages(false) }
+    if (shown.receipt) Extra("Requests a read receipt", "Do not request a read receipt", enabled) { tracking.requestReceipt(false) }
+}
+
+/** Menu entries for what this message does not ask for yet. */
+internal fun trackingItems(tracking: DraftTracking): Array<Item> {
+    val shown = tracking.shown ?: return emptyArray()
+    return listOfNotNull(
+        if (shown.origin != null && !shown.pixel) Item("Track image loads") { tracking.trackImages(true) } else null,
+        if (!shown.receipt) Item("Request read receipt") { tracking.requestReceipt(true) } else null,
+    ).toTypedArray()
+}
+
+@Composable internal fun TrackingProblem(tracking: DraftTracking) {
+    val text = tracking.trouble ?: return
+    // A message that lost its image can still be sent as it is now.
+    Problem(text, Modifier.padding(horizontal = Edge).semantics { liveRegion = LiveRegionMode.Polite },
+        if (tracking.problem == "service") null else "Try again", perform = tracking::retry)
+}

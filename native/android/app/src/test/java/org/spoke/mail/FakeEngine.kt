@@ -1,0 +1,354 @@
+package org.spoke.mail
+
+import java.time.Instant
+import kotlinx.serialization.json.*
+
+/** A Tuesday morning, so weekdays in the sample mail stay believable. */
+internal val NOW = Instant.parse("2026-12-15T10:05:00Z").epochSecond
+
+/** Stands in for the Rust engine. It holds the shared sample mail in memory and follows docs/bindings.md. */
+internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
+    private val codec = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
+    val calls = mutableListOf<JsonObject>()
+    /** Error codes to answer with instead, by operation. */
+    val failures = mutableMapOf<String, String>()
+    /** Fixed answers, by operation. */
+    val answers = mutableMapOf<String, JsonElement>()
+
+    val accounts = mutableListOf<Account>()
+    val messages = mutableListOf<Message>()
+    val drafts = linkedMapOf<String, Draft>()
+    val outbox = linkedMapOf<String, Outbox>()
+    val issues = mutableMapOf<String, DeliveryIssues>()
+    val reminders = mutableListOf<Pair<String, Reminder>>()
+    val assisted = mutableSetOf<String>()
+    /** Answers a sync of the given mailbox. */
+    var sync: (String) -> SyncResult = { SyncResult(more = false, changed = 0) }
+    /** The app password that mail servers accept here. */
+    var accepted = "abcd-efgh"
+    val servers = mutableMapOf<String, MailServerSettings>()
+    /** Mailboxes whose app password was refused. The engine does not try these again unasked. */
+    val refused = mutableSetOf<String>()
+    var retryAfter: Long? = null
+    var incomplete = false
+    val tracking = FakeTracking(this)
+
+    val organization = FakeOrganization(this)
+
+    private val searches = mutableMapOf<String, MutableMap<String, String>>()
+    val snoozed = mutableMapOf<ThreadKey, Long>()
+    private val groups = mutableMapOf<ThreadKey, String>()
+    private val receipts = mutableMapOf<String, Pair<List<ThreadKey>, () -> Unit>>()
+    private class Made(val basis: Draft, val thread: List<Message>, val text: String)
+    private val proposals = mutableMapOf<String, Made>()
+    private val history = mutableListOf<List<ThreadKey>>()
+    private var ids = 0
+
+    fun operations(name: String) = synchronized(this) { calls.filter { it.text("op") == name } }
+    /** Mail that arrives by syncing. */
+    fun deliver(message: Message) { messages.removeAll { it.id == message.id }; messages += message; changed(listOf(message.key)) }
+    fun thread(key: ThreadKey) = messages.filter { it.key == key }.sortedBy { it.at }
+    fun changed(keys: List<ThreadKey>) { history += keys }
+
+    fun install(sample: Boolean = true) = apply {
+        val blank = Json.parseToJsonElement("""{"senderName":"","to":[],"cc":[],"subject":"","body":"","unread":false,
+            "starred":false,"labels":[],"attachments":[],"revision":"1"}""").jsonObject
+        fun file(name: String) = checkNotNull(javaClass.getResource("/$name")).readText()
+        accounts += codec.decodeFromString<List<Account>>(file("accounts.json")).map { it.copy(sample = sample) }
+        messages += Json.parseToJsonElement(file("messages.json")).jsonArray.map { entry ->
+            val mail = codec.decodeFromJsonElement<Message>(JsonObject(blank + entry.jsonObject))
+            mail.copy(at = now() + mail.at, to = mail.to.ifEmpty { listOf(accounts.first { it.id == mail.accountId }.email) })
+        }
+    }
+
+    override fun open(directory: String, key: String) = 1L
+    override fun cancel(handle: Long, requestId: Long) {}
+    override fun close(handle: Long) {}
+    override fun call(handle: Long, requestId: Long, json: String): String = synchronized(this) {
+        val request = Json.parseToJsonElement(json).jsonObject
+        calls += request
+        val op = request.text("op")
+        try {
+            failures[op]?.let { throw MailError(it) }
+            buildJsonObject { put("ok", true); put("data", answers[op] ?: answer(op, request)) }
+        } catch (e: MailError) { buildJsonObject { put("ok", false); put("error", e.code) } }.toString()
+    }
+
+    private val Message.key get() = ThreadKey(accountId, threadId)
+    private fun JsonObject.maybe(name: String) = this[name]?.jsonPrimitive?.contentOrNull
+    private fun JsonObject.text(name: String) = maybe(name) ?: throw MailError("invalid")
+    private fun JsonObject.long(name: String) = this[name]?.jsonPrimitive?.long ?: throw MailError("invalid")
+    private fun JsonObject.thread() = ThreadKey(text("accountId"), text("threadId"))
+    private fun JsonObject.keys() = codec.decodeFromJsonElement<List<ThreadKey>>(getValue("keys"))
+    private fun JsonObject.draft() = codec.decodeFromJsonElement<Draft>(getValue("draft"))
+    private fun account(id: String) = accounts.find { it.id == id } ?: throw MailError("unavailable")
+    private inline fun <reified T> json(value: T) = codec.encodeToJsonElement(value)
+
+    private fun answer(op: String, request: JsonObject): JsonElement = when (op) {
+        "accounts" -> json(accounts)
+        "confirmAddress" -> {
+            val current = account(request.text("accountId"))
+            if (current.email != request.text("previousAddress")) throw MailError("conflict")
+            val updated = current.copy(email = request.text("newAddress"))
+            accounts[accounts.indexOf(current)] = updated
+            answers.remove("status")
+            json(updated)
+        }
+        "sample" -> { if (accounts.isEmpty()) install(); json(accounts) }
+        "list" -> list(request)
+        "thread" -> json(thread(request.thread()).ifEmpty { throw MailError("unavailable") }
+            .map { mail -> mail.copy(attachments = mail.attachments.map { it.copy(data = "") }) })
+        "attachment" -> json(messages.first { it.id == request.text("messageId") }.attachments[request.long("index").toInt()])
+        "mutate" -> mutate(request.keys(), request.getValue("action").jsonObject)
+        "snooze" -> {
+            val keys = request.keys()
+            val before = keys.associateWith { snoozed[it] ?: 0 }
+            receipt(keys, keys.size) { snoozed += before }.also { keys.forEach { snoozed[it] = request.long("until") } }
+        }
+        "undo" -> {
+            val (keys, revert) = receipts.remove(request.text("receipt")) ?: throw MailError("unavailable")
+            revert(); organization.reversed(request.text("receipt")); changed(keys); JsonNull
+        }
+        "rules", "cleanupArchive", "achievements" -> organization.answer(op, request)
+        "compose" -> compose(request)
+        "identity" -> json(account(request.text("accountId")).email)
+        "save" -> json(save(request.draft()))
+        "draftRows" -> json(DraftPage(waiting().asReversed().map { DraftRow(it.id, it.accountId, now(), it.subject, it.to, it.attachments.isNotEmpty()) }, more = false))
+        "openDraft" -> json(waiting().find { it.id == request.text("draftId") } ?: throw MailError("unavailable"))
+        "keepLocal" -> { settle(request); json(drafts.getValue(request.text("draftId"))) }
+        "retryDraft" -> { settle(request); JsonNull }
+        "discard" -> { if (request.text("draftId") in outbox) throw MailError("conflict"); settle(request); drafts -= request.text("draftId"); JsonNull }
+        "deliveryIssues" -> json(issues[account(request.text("accountId")).id] ?: DeliveryIssues(emptyList(), emptyList(), emptyList()))
+        "queue" -> {
+            val draft = save(request.draft())
+            if (issues[draft.accountId]?.drafts.orEmpty().any { it.draftId == draft.id && it.state == "conflict" }) throw MailError("conflict")
+            tracking.capture(draft)
+            json(Outbox(draft.accountId, draft.id, draft.subject, maxOf(draft.sendAt ?: 0, now() + 10), "queued").also { outbox[draft.id] = it })
+        }
+        "outbox" -> json(outbox.values.filter { request.maybe("accountId") in setOf(null, it.accountId) })
+        "cancelSend" -> {
+            if (outbox[request.text("draftId")]?.state !in setOf("queued", "failed")) throw MailError("uncertain")
+            outbox -= request.text("draftId"); json(drafts.getValue(request.text("draftId")))
+        }
+        "abandon" -> {
+            if (request["confirmed"] != JsonPrimitive(true)) throw MailError("uncertain")
+            outbox -= request.text("draftId"); json(drafts.getValue(request.text("draftId")))
+        }
+        "tick" -> { outbox.values.filter { it.due <= now() && account(it.accountId).sample }.forEach(::sent); JsonNull }
+        "changes" -> {
+            val since = request.long("since").toInt()
+            val version = history.size + 1
+            val recent = history.drop((since - 1).coerceAtLeast(0))
+            // A change without keys can concern any thread.
+            json(Changes(version.toLong(), recent.flatten().distinct(), reset = since > version || recent.any { it.isEmpty() }))
+        }
+        "remove" -> {
+            val id = account(request.text("accountId")).id
+            if (drafts.values.any { it.accountId == id } && request["discardUnsent"] != JsonPrimitive(true)) throw MailError("unsent")
+            accounts.removeAll { it.id == id }; messages.removeAll { it.accountId == id }
+            drafts.values.removeAll { it.accountId == id }; outbox.values.removeAll { it.accountId == id }
+            changed(emptyList()); JsonNull
+        }
+        // A test token names the mailbox it belongs to.
+        "connect" -> {
+            val id = request.text("token")
+            if (request.maybe("expectedId").let { it != null && it != id }) throw MailError("wrongAccount")
+            val account = Account(id, Provider.valueOf(request.text("provider")), "$id@example.org", id, emptyList(), "", false)
+            if (accounts.none { it.id == id }) accounts += account
+            json(accounts.first { it.id == id })
+        }
+        "sync", "backgroundSync", "remoteSearch" -> {
+            if (account(request.text("accountId")).provider.standard) throw MailError("wrongAccount")
+            json(sync(request.text("accountId")))
+        }
+        "mailSettings" -> json(route(request.text("email").trim()))
+        "connectStandard" -> {
+            val wanted = codec.decodeFromJsonElement<MailServerSettings>(request.getValue("settings"))
+            val id = "${wanted.provider}-${wanted.hashCode()}"
+            if (request.maybe("expectedId").let { it != null && it != id } || accounts.any { it.email == wanted.email && it.id != id }) throw MailError("wrongAccount")
+            if (request.text("appPassword") != accepted) throw MailError("unauthorized")
+            if (accounts.none { it.id == id }) accounts += Account(id, wanted.provider, wanted.email, wanted.email, emptyList(), "", false)
+            servers[id] = wanted; refused -= id
+            json(account(id))
+        }
+        "serverSettings" -> json(servers[request.text("accountId")] ?: throw MailError("unavailable"))
+        "syncStandard" -> {
+            val id = account(request.text("accountId")).id
+            if (request.text("appPassword") != accepted) refused += id
+            if (id in refused) throw MailError("unauthorized")
+            json(sync(id))
+        }
+        "setLocalAI" -> { if (request["enabled"] == JsonPrimitive(true)) assisted += request.text("accountId") else assisted -= request.text("accountId"); JsonNull }
+        "suggest" -> suggest(request)
+        "applySuggestion" -> apply(request)
+        "cancelSuggestion" -> { proposals.remove(request.text("proposalId")) ?: throw MailError("unavailable"); JsonNull }
+        "summary" -> {
+            if (request.text("accountId") !in assisted) throw MailError("denied")
+            json(Summary("Maya Patel (maya@paper.example)\n- The new quote is USD 650.", listOf(thread(request.thread()).last().id)))
+        }
+        "status" -> json(Status(0, request.text("accountId") in assisted, retryAfter))
+        "retry" -> JsonNull
+        "classify" -> {
+            val category = request.maybe("category")
+            if (category == null) groups -= request.thread() else groups[request.thread()] = category
+            changed(listOf(request.thread())); JsonNull
+        }
+        "saveSearch" -> {
+            val saved = searches.getOrPut(request.text("accountId")) { mutableMapOf() }
+            val query = request.maybe("query")
+            if (query == null) saved -= request.text("name") else saved[request.text("name")] = query
+            JsonNull
+        }
+        "searches" -> json(searches[request.text("accountId")].orEmpty())
+        "reminders" -> json(reminders.filter { it.first == request.text("accountId") }.map { it.second })
+        "dismiss" -> { reminders.removeAll { it.second.draftId == request.text("draftId") }; JsonNull }
+        "tracking" -> tracking.answer(request)
+        else -> throw MailError("invalid")
+    }
+
+    private fun route(email: String): MailSettings {
+        val domain = email.substringAfter('@', "")
+        if (email.startsWith('@') || '.' !in domain) throw MailError("invalid")
+        fun imap(host: String, smtp: String, port: Int, user: String = email) =
+            MailServerSettings(Provider.imap, email, user, host, 993, email, smtp, port, startTls = port == 587)
+        return when (domain) {
+            "gmail.com" -> MailSettings(Provider.gmail, restriction = "oauth")
+            "outlook.com" -> MailSettings(Provider.graph, restriction = "oauth")
+            "pm.me" -> MailSettings(restriction = "bridge")
+            "tuta.com" -> MailSettings(restriction = "closed")
+            "fastmail.com" -> MailSettings(Provider.imap, imap("imap.fastmail.com", "smtp.fastmail.com", 465))
+            "icloud.com" -> MailSettings(Provider.imap, imap("imap.mail.me.com", "smtp.mail.me.com", 587, email.substringBefore('@')))
+            else -> MailSettings(settings = imap("", "", 465))
+        }
+    }
+
+    private fun list(request: JsonObject): JsonElement {
+        val limit = request.long("limit").toInt()
+        val offset = request.long("offset").toInt()
+        if (limit !in 1..200) throw MailError("invalid")
+        val query = request.text("query").trim()
+        if ("after:" in query && !Regex("""after:\d{4}-\d\d-\d\d""").containsMatchIn(query)) throw MailError("invalid")
+        val view = if (query.isEmpty()) request.text("view") else "all"
+        val label = Regex("""label:(?:"([^"]+)"?|(\S+))""").find(query)
+        val words = query.replace(label?.value.orEmpty(), "").trim().lowercase()
+        val wanted = label?.run { groupValues[1] + groupValues[2] }
+        val rows = messages.groupBy { it.key }.mapNotNull { (key, unsorted) ->
+            val thread = unsorted.sortedBy { it.at }
+            val last = thread.last()
+            val category = groups[key] ?: when {
+                "newsletter" in last.labels -> "newsletters"
+                last.folder == "sent" -> "waiting"
+                last.starred -> "important"
+                '?' in last.body -> "needsReply"
+                else -> "other"
+            }
+            val asleep = (snoozed[key] ?: 0) > now()
+            val shown = when (view) {
+                "inbox" -> thread.any { it.folder == "inbox" } && !asleep
+                "all" -> thread.any { mail ->
+                    words in "${mail.from} ${mail.senderName} ${mail.subject} ${mail.body}".lowercase() &&
+                        (wanted == null || (mail.labels + organization.labels(mail)).any { it.equals(wanted, true) })
+                }
+                "starred" -> thread.any { it.starred }
+                "unread" -> thread.any { it.unread }
+                "snoozed" -> asleep
+                "sent", "trash", "archive", "spam" -> thread.any { it.folder == view }
+                "reminders" -> reminders.any { it.first == key.accountId && it.second.threadId == key.threadId && it.second.due <= now() }
+                else -> category == view
+            }
+            if (!shown || request.maybe("accountId").let { it != null && it != key.accountId }) null
+            else Row(key.accountId, key.threadId, last.sender, last.subject, last.body.take(260).replace(Regex("\\s+"), " "), last.at,
+                thread.any { it.unread }, thread.any { it.starred }, thread.size, thread.any { it.attachments.isNotEmpty() },
+                category, if (key in groups) "You chose this group" else "The latest message contains a question", last.folder)
+        }.sortedByDescending { it.at }
+        return json(Page(rows.drop(offset).take(limit), rows.size > offset + limit, incomplete, offline = false, version = history.size + 1L))
+    }
+
+    fun mutate(keys: List<ThreadKey>, action: JsonObject): JsonElement {
+        if (keys.isEmpty() || keys.size > 500) throw MailError("invalid")
+        if (keys.any { key -> messages.none { it.key == key } }) throw MailError("unavailable")
+        val value = action["value"] == JsonPrimitive(true)
+        val before = messages.filter { it.key in keys }
+        val after = before.map { mail ->
+            when (action.text("kind")) {
+                "archive" -> mail.copy(folder = if (mail.folder == "inbox") "archive" else mail.folder)
+                "trash" -> mail.copy(folder = "trash")
+                "move" -> mail.copy(folder = action.text("folder"))
+                "read" -> mail.copy(unread = !value)
+                "star" -> mail.copy(starred = value)
+                "label" -> mail.copy(labels = if (value) (mail.labels + action.text("label")).distinct() else mail.labels - action.text("label"))
+                else -> throw MailError("invalid")
+            }
+        }
+        messages.removeAll(before); messages += after
+        val moved = after.filter { it !in before }.map { it.key }.distinct()
+        val left = before.zip(after).filter { (was, now) -> was.folder == "inbox" && now.folder != "inbox" }.map { (was) -> was.accountId }.distinct()
+        return receipt(keys, moved.size) { messages.removeAll(after); messages += before }
+            .also { organization.cleared(left, it.jsonObject.text("receipt")) }
+    }
+    private fun receipt(keys: List<ThreadKey>, count: Int, revert: () -> Unit): JsonElement {
+        val id = "receipt-${++ids}"
+        if (count > 0) { receipts[id] = keys to revert; changed(keys) }
+        return json(Receipt(id, count))
+    }
+
+    private fun waiting() = drafts.values.filter { it.id !in outbox }
+    private fun settle(request: JsonObject) {
+        issues.computeIfPresent(request.text("accountId")) { _, was -> was.copy(drafts = was.drafts.filterNot { it.draftId == request.text("draftId") }) }
+    }
+    private fun compose(request: JsonObject): JsonElement {
+        val account = account(request.text("accountId"))
+        val signature = if (account.signature.isEmpty()) "" else "\n\n-- \n${account.signature}"
+        val draft = Draft("draft-${++ids}", account.id, body = signature)
+        if (request.text("mode") == "new") return json(draft)
+        val last = thread(request.thread()).last()
+        val own = last.to.filter { it in account.addresses }
+        if (own.size > 1 && request.maybe("sender") == null) throw MailError("chooseSender")
+        return json(when (request.text("mode")) {
+            "forward" -> draft.copy(subject = "Fwd: ${last.subject}", body = "$signature\n\n---------- Forwarded message ----------\n${last.body}", attachments = last.attachments)
+            else -> draft.copy(threadId = last.threadId, to = last.from, subject = "Re: ${last.subject}",
+                cc = if (request.text("mode") == "replyAll") (last.to + last.cc - account.addresses.toSet()).joinToString(", ") else "")
+        })
+    }
+    private fun save(draft: Draft): Draft {
+        val old = drafts[draft.id]
+        if (draft.id in outbox || old != null && (old.revision > draft.revision || old.revision == draft.revision && old != draft)) throw MailError("conflict")
+        return draft.also { drafts[it.id] = it }
+    }
+    /** A simulated delivery. */
+    private fun sent(item: Outbox) {
+        val draft = drafts.remove(item.draftId) ?: return
+        outbox -= item.draftId
+        deliver(Message(draft.accountId, "sent-${draft.id}", draft.threadId ?: draft.id, from = account(draft.accountId).email, senderName = "",
+            to = listOf(draft.to), cc = emptyList(), subject = draft.subject, body = draft.body, at = now(), unread = false, starred = false,
+            folder = "sent", labels = emptyList(), attachments = draft.attachments, revision = "1"))
+    }
+
+    private fun suggest(request: JsonObject): JsonElement {
+        val draft = request.draft()
+        if (draft.accountId !in assisted) throw MailError("denied")
+        val thread = draft.key?.let(::thread).orEmpty()
+        val own = BodyParts(draft.body).message.trim()
+        // The engine writes from fixed wording and refuses anything else.
+        val text = when (request.text("instruction")) {
+            "" -> if (thread.isEmpty()) throw MailError("unavailable") else "Thank you for the quote of USD 650. Could you confirm what it includes?"
+            "shorten" -> own.substringBefore('.') + "."
+            "ask for an invoice" -> "Could you please send an invoice?"
+            else -> throw MailError("unavailable")
+        }
+        val id = "proposal-${++ids}"
+        proposals[id] = Made(draft, thread, text)
+        return json(Proposal(id, text, if (own.isEmpty()) thread.takeLast(1).map { it.id } else emptyList(), draft.revision, now() + 900))
+    }
+    private fun apply(request: JsonObject): JsonElement {
+        val draft = request.draft()
+        val made = proposals[request.text("proposalId")] ?: throw MailError("unavailable")
+        fun Draft.bound() = listOf(id, accountId, to, cc, bcc, body)
+        val saved = drafts[draft.id]
+        if (made.basis.bound() != draft.bound() || draft.key?.let(::thread).orEmpty() != made.thread ||
+            saved != null && (saved.revision > draft.revision || saved.revision == draft.revision && saved != draft)) throw MailError("conflict")
+        proposals -= request.text("proposalId")
+        val text = request.maybe("editedBody") ?: made.text
+        return json(save(draft.copy(body = BodyParts(draft.body).with(text), revision = draft.revision + 1)))
+    }
+}

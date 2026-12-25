@@ -1,0 +1,341 @@
+package org.spoke.mail
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.*
+
+// docs/tracking.md is the contract. The engine stores every choice and result, decides what a message carries and makes every
+// request to an image service. The key that reads or deletes an image never reaches this side.
+
+/** What mail asks for: the defaults of a mailbox, or what applies to one draft. Without [origin] there is no image service. */
+@Serializable internal data class TrackingSettings(
+    val accountId: String, val sample: Boolean, val origin: String? = null, val pixel: Boolean, val receipt: Boolean,
+)
+
+/** What is known about the image of a message. */
+internal enum class ImageState {
+    /** Part of the message that went out. */
+    active,
+    /** Registered at the service. It is not confirmed that the message went out with it. */
+    reserved,
+    /** Never confirmed by the service, so it was left out of the message. */
+    unavailable,
+    /** The service cannot find it. A load from before stays on record. */
+    missing,
+    /** To be deleted, but the service has not confirmed that. */
+    removing,
+    /** Deleted at the service. */
+    revoked;
+
+    val canCheck get() = this == active || this == missing
+    val canStop get() = this != revoked
+    /** Whether the message that went out contains it. */
+    val sent get() = this == active || this == missing
+    /** Whether a message that went out can still lead to a request. */
+    val live get() = this == active || this == reserved || this == removing
+}
+
+/** The image of one message. A load does not say that someone read the message, or who loaded it. */
+@Serializable internal data class TrackedImage(
+    val eventId: String, val subject: String, val origin: String, val createdAt: Long, val expiresAt: Long,
+    val firstLoadAt: Long? = null, val state: ImageState,
+)
+
+/** One class per action, with exactly the fields that the engine accepts for it. */
+@Serializable internal sealed interface TrackingCommand {
+    @Serializable @SerialName("status") data class Status(val draftId: String? = null) : TrackingCommand
+    // The engine insists on an origin, even if it is null. Fields without a default are always written.
+    /** [confirmed] means that a person chose exactly this. */
+    @Serializable @SerialName("configure") data class Configure(
+        val origin: String?, val pixel: Boolean, val receipt: Boolean, val confirmed: Boolean,
+    ) : TrackingCommand
+    @Serializable @SerialName("choose") data class Choose(
+        val draftId: String, val origin: String?, val pixel: Boolean, val receipt: Boolean,
+    ) : TrackingCommand
+    @Serializable @SerialName("events") data class Events(val offset: Int = 0) : TrackingCommand
+    @Serializable @SerialName("refresh") data class Refresh(val eventId: String, val origin: String) : TrackingCommand
+    @Serializable @SerialName("revoke") data class Revoke(val eventId: String, val origin: String) : TrackingCommand
+
+    /** The action and its fields as the engine reads them. */
+    val fields get() = wire.encodeToJsonElement(this).jsonObject
+}
+private val wire = Json { classDiscriminator = "action"; ignoreUnknownKeys = true }
+/** The code of a request that contains nothing a person typed, so `invalid` must not send them looking for a mistake. */
+private val Exception.fault get() = code.takeIf { it != "invalid" } ?: "internal"
+
+/** Asks the engine, and refuses an answer that is about something else. One per engine, so windows change settings in turn. */
+internal class DeliveryTracking(private val engine: Engine) {
+    companion object {
+        /** The engine lists this many images at a time. */
+        const val PAGE = 100
+    }
+    private val changing = Mutex()
+
+    private suspend inline fun <reified T> ask(account: Account, command: TrackingCommand): T {
+        val answer = engine.track(account.id, command)
+        return try { wire.decodeFromJsonElement<T>(answer) } catch (_: IllegalArgumentException) { throw MailError("internal") }
+    }
+    private suspend fun settings(account: Account, command: TrackingCommand) = ask<TrackingSettings>(account, command).also {
+        if (it.accountId != account.id || it.sample != account.sample) throw MailError("wrongAccount")
+    }
+
+    /** What new mail in this mailbox starts with. */
+    suspend fun defaults(account: Account) = settings(account, TrackingCommand.Status())
+    suspend fun choice(account: Account, draftId: String) = settings(account, TrackingCommand.Status(draftId))
+
+    /**
+     * Call only for something a person just chose. [seen] is what they were looking at. If that is out of date nothing changes,
+     * because an old window could otherwise bring back a service that was removed.
+     */
+    suspend fun configure(account: Account, seen: TrackingSettings, wanted: TrackingSettings) = changing.withLock {
+        if (defaults(account) != seen) throw MailError("conflict")
+        settings(account, TrackingCommand.Configure(wanted.origin, wanted.pixel, wanted.receipt, confirmed = true)).also {
+            // The engine has its own way of writing an address.
+            if (it != wanted.copy(origin = it.origin) || (it.origin == null) != (wanted.origin == null)) throw MailError("internal")
+        }
+    }
+
+    /** Refused with `conflict` if the mailbox has another service by now, or the draft can no longer be edited. */
+    suspend fun choose(account: Account, draftId: String, wanted: TrackingSettings) =
+        settings(account, TrackingCommand.Choose(draftId, wanted.origin, wanted.pixel, wanted.receipt)).also {
+            if (it != wanted) throw MailError("internal")
+        }
+
+    /** What this device has recorded, newest first and a [PAGE] at a time. Contacts no service. */
+    suspend fun images(account: Account, offset: Int = 0) = ask<List<TrackedImage>>(account, TrackingCommand.Events(offset))
+    /** Whether mail from this mailbox can still lead to requests at an image service. */
+    suspend fun anyLive(account: Account): Boolean {
+        var offset = 0
+        do {
+            val page = images(account, offset)
+            if (page.any { it.state.live }) return true
+            offset += page.size
+        } while (page.size >= PAGE && offset < 10_000)
+        return false
+    }
+    /** Contacts the image's service once. */
+    suspend fun check(account: Account, image: TrackedImage) = contact(account, image, TrackingCommand.Refresh(image.eventId, image.origin))
+    /** Asks the image's service to delete it. Without an answer the engine remembers that it still has to be deleted. */
+    suspend fun stop(account: Account, image: TrackedImage) = contact(account, image, TrackingCommand.Revoke(image.eventId, image.origin))
+    private suspend fun contact(account: Account, image: TrackedImage, command: TrackingCommand): TrackedImage {
+        // Nothing in sample mail may lead to a request.
+        if (account.sample) throw MailError("denied")
+        return ask<TrackedImage>(account, command).also {
+            if (it.eventId != image.eventId || it.origin != image.origin) throw MailError("internal")
+        }
+    }
+}
+
+/**
+ * What one open draft asks for. It keeps the account and draft it was opened with, and never touches the draft's text, revision
+ * or sender. [free] says whether the draft can be changed at the moment.
+ */
+internal class DraftTracking(
+    private val host: Host, private val client: DeliveryTracking, private val scope: CoroutineScope,
+    private val account: Account, private val draftId: String, private val free: () -> Boolean,
+) {
+    /** What the composer shows. A message is sent with exactly this or not at all. Null until the engine has answered. */
+    var shown by mutableStateOf<TrackingSettings?>(null); private set
+    /** Why [shown] is missing or not stored: an error code, or `service` if the mailbox has another image service by now. */
+    var problem by mutableStateOf<String?>(null); private set
+    val loading get() = shown == null && problem == null
+    private var stored: TrackingSettings? = null
+    private val writing = Mutex()
+
+    /** [problem] in words. */
+    val trouble get() = when (val code = problem) {
+        null -> null
+        "service" -> "The image service changed, so this message no longer has a tracked image."
+        else -> (if (shown == null) "Delivery options did not load. " else "Delivery options not saved. ") + when (code) {
+            "conflict", "unavailable" -> "This draft was sent or deleted in another window."
+            else -> MailError(code).description
+        }
+    }
+
+    fun trackImages(on: Boolean) = change { copy(pixel = on && origin != null) }
+    fun requestReceipt(on: Boolean) = change { copy(receipt = on) }
+    private fun change(edit: TrackingSettings.() -> TrackingSettings) {
+        if (!free()) return
+        shown = (shown ?: return).edit()
+        save()
+    }
+    /** For a copy of a draft. It asks for the same as the original, if the mailbox still offers that. */
+    fun adopt(original: DraftTracking) { shown = original.shown ?: return; save() }
+    fun retry() { if (shown == null) load() else save() }
+
+    /** The write finishes even if the window closes. */
+    private fun save() { host.scope.launch { store() } }
+    private fun load() {
+        scope.launch {
+            writing.withLock {
+                try {
+                    val current = client.choice(account, draftId)
+                    stored = current
+                    // A copy already has what its original asked for.
+                    if (shown == null) shown = current
+                    problem = null
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { problem = e.fault }
+            }
+        }
+    }
+
+    /** Stores what is on screen, because queueing a message captures what is stored. Returns whether the two are the same now. */
+    suspend fun store(): Boolean = writing.withLock {
+        val wanted = shown ?: return false
+        try {
+            val saved = try { client.choose(account, draftId, wanted) } catch (e: MailError) {
+                if (e.code != "conflict") throw e
+                val now = client.defaults(account)
+                if (now.origin == wanted.origin) throw e
+                // Never track through a service that was not on screen.
+                client.choose(account, draftId, wanted.copy(origin = now.origin, pixel = false))
+            }
+            stored = saved
+            // Anything chosen in the meantime has its own write.
+            if (shown == wanted) shown = saved
+            problem = if (wanted.pixel && !saved.pixel) "service" else null
+            problem == null
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { problem = e.fault; false }
+    }
+    /** For closing the draft. Returns whether everything chosen is stored. */
+    suspend fun settle() = shown == stored || store()
+
+    // Last, because this reads the state declared above.
+    init { load() }
+}
+
+/** The tracking page of one mailbox. It shows what this device has stored. Only a press contacts a service. */
+internal class MailboxTracking(
+    private val host: Host, private val client: DeliveryTracking, private val scope: CoroutineScope, val account: Account,
+) {
+    class Request(val eventId: String, val stop: Boolean)
+    class Failure(val code: String, val stop: Boolean)
+
+    /** What the engine last said. */
+    var settings by mutableStateOf<TrackingSettings?>(null); private set
+    /** What is being stored, to show in place of [settings]. */
+    var saving by mutableStateOf<TrackingSettings?>(null); private set
+    /** Set when storing takes noticeably long. The engine finishes a sync first. */
+    var slow by mutableStateOf(false); private set
+    var images by mutableStateOf<List<TrackedImage>?>(null); private set
+    /** Whether there may be more than [images]. */
+    var more by mutableStateOf(false); private set
+    var reading by mutableStateOf(false); private set
+    /** Error codes: the settings or the images were not read, or the last change was not stored. What was there before stays. */
+    var unread by mutableStateOf<String?>(null); private set
+    var unlisted by mutableStateOf<String?>(null); private set
+    var unsaved by mutableStateOf<String?>(null); private set
+    /** The image whose service is being asked. The engine asks for one at a time in a mailbox. */
+    var asking by mutableStateOf<Request?>(null); private set
+    /** Requests without an answer, by image. The result from before stays, marked as possibly out of date. */
+    val failures = mutableStateMapOf<String, Failure>()
+    /** When a service last answered, by image. The engine does not keep this, so it lasts as long as the window. */
+    val checked = mutableStateMapOf<String, Long>()
+    private var reader: Job? = null
+    /** How far back the list goes. */
+    private var reach = DeliveryTracking.PAGE
+
+    fun load() {
+        reader?.cancel()
+        reading = true
+        reader = scope.launch {
+            unread = attempt { settings = client.defaults(account) }
+            unlisted = attempt { list() }
+            reading = false
+        }
+    }
+    /** Also reads the pages before it again, so the list never mixes old and new results. */
+    fun loadMore() { if (more && !reading) { reach += DeliveryTracking.PAGE; load() } }
+    private suspend fun list() {
+        val found = linkedMapOf<String, TrackedImage>()
+        var offset = 0
+        var full: Boolean
+        do {
+            val page = client.images(account, offset)
+            // Something sent in the meantime moves the rest down, so an image can come twice.
+            page.associateByTo(found) { it.eventId }
+            offset += page.size
+            full = page.size >= DeliveryTracking.PAGE
+        } while (full && offset < reach)
+        images = found.values.toList(); more = full
+    }
+    private suspend fun attempt(action: suspend () -> Unit): String? =
+        try { action(); null } catch (e: CancellationException) { throw e } catch (e: Exception) { e.fault }
+    /** Whether removing this mailbox would leave an image that nobody can stop. */
+    suspend fun anyLive(): Boolean {
+        var live = false
+        attempt { live = client.anyLive(account) }
+        return live
+    }
+
+    fun connect(origin: String, pixel: Boolean, done: () -> Unit) = change(done) { copy(origin = origin, pixel = pixel) }
+    fun disconnect(done: () -> Unit) = change(done) { copy(origin = null, pixel = false) }
+    fun trackImages(on: Boolean) = change { copy(pixel = on) }
+    fun requestReceipts(on: Boolean) = change { copy(receipt = on) }
+    private fun change(done: () -> Unit = {}, edit: TrackingSettings.() -> TrackingSettings) {
+        val seen = settings ?: return
+        if (saving != null) return
+        val wanted = seen.edit()
+        saving = wanted; unsaved = null
+        // A choice that was made is stored even if the window closes.
+        host.scope.launch {
+            val timer = launch { delay(400); slow = true }
+            try { settings = client.configure(account, seen, wanted); done() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { unsaved = e.code }
+            finally { timer.cancel(); slow = false; saving = null; load() }
+        }
+    }
+    fun forgetProblem() { unsaved = null }
+
+    fun check(image: TrackedImage) = ask(image, stop = false)
+    fun stop(image: TrackedImage) = ask(image, stop = true)
+    private fun ask(image: TrackedImage, stop: Boolean) {
+        if (asking != null) return
+        asking = Request(image.eventId, stop)
+        host.scope.launch {
+            try {
+                val answer = if (stop) client.stop(account, image) else client.check(account, image)
+                images = images?.map { if (it.eventId == answer.eventId) answer else it }
+                failures -= image.eventId; checked[image.eventId] = host.now()
+                // What is being read may be older than this answer.
+                if (reader?.isActive == true) load()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                // An image that is no longer available needs no explanation next to it. Its own state is one, once it is read again.
+                if (e.code == "unavailable") failures -= image.eventId else failures[image.eventId] = Failure(e.code, stop)
+                // The engine has also noted what is still to be deleted.
+                load()
+            } finally { asking = null }
+        }
+    }
+}
+
+/** The tracking pages of a window. Nothing is read before one is shown. */
+internal class TrackingPages(private val host: Host, private val client: DeliveryTracking, private val scope: CoroutineScope) {
+    private val pages = mutableMapOf<String, MailboxTracking>()
+    fun of(account: Account) = pages.getOrPut(account.id) { MailboxTracking(host, client, scope, account) }
+}
+
+/** Why the settings of a mailbox were not stored. */
+internal fun settingsTrouble(code: String) = when (code) {
+    "invalid" -> "Enter an HTTPS address without a path, such as https://images.example.org."
+    "conflict" -> "These settings were changed in another window. Check them and try again."
+    else -> MailError(code).description
+}
+/** Why a service did not answer about an image. */
+internal fun imageTrouble(code: String) = when (code) {
+    "offline" -> "The image service did not answer."
+    "invalid" -> "The image service gave no usable answer."
+    "conflict" -> "This mailbox is syncing. Wait a moment."
+    else -> MailError(code).description
+}

@@ -17,85 +17,94 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineBreak
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.sp
 
-/** One mailbox's color. It repeats on the mailbox name, its senders' initials and the address a reply comes from. */
-internal data class Accent(val text: Color, val container: Color, val onContainer: Color)
-
-/** Warm neutrals with one teal for actions. The first mailbox shares the teal and the second is periwinkle. */
-internal class Palette(val colors: ColorScheme, third: Accent, fourth: Accent) {
-    val accents = listOf(
-        Accent(colors.primary, colors.primaryContainer, colors.onPrimaryContainer),
-        Accent(colors.tertiary, colors.tertiaryContainer, colors.onTertiaryContainer), third, fourth,
-    )
+/**
+ * White or graphite surfaces with gray text. Teal marks what is new and what can be done, and nothing else.
+ * It never fills a large area, so the one filled button on a screen uses the secondary pair, which is close to the text color.
+ * The first mailbox is named in the ordinary quiet gray. [others] tell further mailboxes apart.
+ */
+internal class Palette(val colors: ColorScheme, others: List<Color>) {
+    val names = listOf(colors.onSurfaceVariant) + others
 }
 
 private val light = lightColorScheme(
-    primary = Color(0xff0f6259), onPrimary = Color.White, primaryContainer = Color(0xffd5e9e4), onPrimaryContainer = Color(0xff0a443d),
-    secondary = Color(0xff4f625e), onSecondary = Color.White, secondaryContainer = Color(0xffdce8e4), onSecondaryContainer = Color(0xff1f3b36),
-    tertiary = Color(0xff4a5a8c), onTertiary = Color.White, tertiaryContainer = Color(0xffe0e5f4), onTertiaryContainer = Color(0xff2b396a),
-    error = Color(0xffa3352b), onError = Color.White, errorContainer = Color(0xfff8ded9), onErrorContainer = Color(0xff5e1610),
-    background = Color(0xfffbf9f5), onBackground = Color(0xff1d1b17), surface = Color(0xfffbf9f5), onSurface = Color(0xff1d1b17),
-    surfaceVariant = Color(0xffe5e1d8), onSurfaceVariant = Color(0xff504b43), surfaceTint = Color(0xff0f6259),
-    outline = Color(0xff7b766c), outlineVariant = Color(0xffddd8ce),
-    inverseSurface = Color(0xff33302b), inverseOnSurface = Color(0xfff4f0e8), inversePrimary = Color(0xff8ccbc3),
-    surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xfff6f3ed), surfaceContainer = Color(0xfff1eee7),
-    surfaceContainerHigh = Color(0xffebe7df), surfaceContainerHighest = Color(0xffe5e1d8),
+    primary = Color(0xff0f6259), onPrimary = Color.White, primaryContainer = Color(0xffe0e9e7), onPrimaryContainer = Color(0xff0a443d),
+    secondary = Color(0xff2c2d30), onSecondary = Color.White, secondaryContainer = Color(0xffe9eaec), onSecondaryContainer = Color(0xff1b1c1e),
+    tertiary = Color(0xff4a5878), onTertiary = Color.White, tertiaryContainer = Color(0xffe4e7ef), onTertiaryContainer = Color(0xff2b3650),
+    error = Color(0xffa3352b), onError = Color.White, errorContainer = Color(0xfff9e1dd), onErrorContainer = Color(0xff5e1610),
+    background = Color.White, onBackground = Color(0xff1b1c1e), surface = Color.White, onSurface = Color(0xff1b1c1e),
+    surfaceVariant = Color(0xffe9eaec), onSurfaceVariant = Color(0xff5b5e64), surfaceTint = Color(0xff5b5e64),
+    outline = Color(0xff7a7d83), outlineVariant = Color(0xffe2e3e6),
+    inverseSurface = Color(0xff2c2d30), inverseOnSurface = Color(0xfff3f3f5), inversePrimary = Color(0xff8fcbc2),
+    surfaceBright = Color.White, surfaceDim = Color(0xffdcdde0),
+    surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xfffafafb), surfaceContainer = Color(0xfff5f5f6),
+    surfaceContainerHigh = Color(0xfff0f0f2), surfaceContainerHighest = Color(0xffe8e9eb),
 )
 private val dark = darkColorScheme(
-    primary = Color(0xff8ccbc3), onPrimary = Color(0xff05332e), primaryContainer = Color(0xff1f4843), onPrimaryContainer = Color(0xffbde7e0),
-    secondary = Color(0xffb5c9c4), onSecondary = Color(0xff20342f), secondaryContainer = Color(0xff2f403c), onSecondaryContainer = Color(0xffd3e6e1),
-    tertiary = Color(0xffb3bfe8), onTertiary = Color(0xff1b274f), tertiaryContainer = Color(0xff333e65), onTertiaryContainer = Color(0xffdae1fa),
-    error = Color(0xfff2b0a5), onError = Color(0xff5a140d), errorContainer = Color(0xff6e2a21), onErrorContainer = Color(0xfffbdad3),
-    background = Color(0xff171613), onBackground = Color(0xffe9e5dc), surface = Color(0xff171613), onSurface = Color(0xffe9e5dc),
-    surfaceVariant = Color(0xff37352f), onSurfaceVariant = Color(0xffc6c1b6), surfaceTint = Color(0xff8ccbc3),
-    outline = Color(0xff948f84), outlineVariant = Color(0xff3c3933),
-    inverseSurface = Color(0xffe9e5dc), inverseOnSurface = Color(0xff33302b), inversePrimary = Color(0xff0f6259),
-    surfaceContainerLowest = Color(0xff100f0d), surfaceContainerLow = Color(0xff1d1c18), surfaceContainer = Color(0xff22211c),
-    surfaceContainerHigh = Color(0xff2c2a25), surfaceContainerHighest = Color(0xff37352f),
+    primary = Color(0xff8fcbc2), onPrimary = Color(0xff05332e), primaryContainer = Color(0xff2c3b39), onPrimaryContainer = Color(0xffd3eae6),
+    secondary = Color(0xffdcdde1), onSecondary = Color(0xff1b1c1e), secondaryContainer = Color(0xff303236), onSecondaryContainer = Color(0xffe6e6e8),
+    tertiary = Color(0xffb1bddb), onTertiary = Color(0xff1e2940), tertiaryContainer = Color(0xff333c52), onTertiaryContainer = Color(0xffdce3f5),
+    error = Color(0xfff2b0a5), onError = Color(0xff5a140d), errorContainer = Color(0xff5e2a23), onErrorContainer = Color(0xfffbdad3),
+    background = Color(0xff17181a), onBackground = Color(0xffe6e6e8), surface = Color(0xff17181a), onSurface = Color(0xffe6e6e8),
+    surfaceVariant = Color(0xff303236), onSurfaceVariant = Color(0xffa9acb2), surfaceTint = Color(0xffa9acb2),
+    outline = Color(0xff8a8d93), outlineVariant = Color(0xff35373b),
+    inverseSurface = Color(0xffe6e6e8), inverseOnSurface = Color(0xff2c2d30), inversePrimary = Color(0xff0f6259),
+    surfaceBright = Color(0xff3a3c40), surfaceDim = Color(0xff17181a),
+    surfaceContainerLowest = Color(0xff101113), surfaceContainerLow = Color(0xff1d1e21), surfaceContainer = Color(0xff212225),
+    surfaceContainerHigh = Color(0xff2a2b2f), surfaceContainerHighest = Color(0xff35373b),
 )
 
-internal val LightPalette = Palette(light,
-    Accent(Color(0xff785316), Color(0xfff3e6cf), Color(0xff573a08)), Accent(Color(0xff7e4766), Color(0xfff4e1eb), Color(0xff5a2b47)))
-internal val DarkPalette = Palette(dark,
-    Accent(Color(0xffe2c08a), Color(0xff4e3b18), Color(0xfff6e1bb)), Accent(Color(0xffe3b3cb), Color(0xff55364a), Color(0xfff8dcea)))
+internal val LightPalette = Palette(light, listOf(light.tertiary, Color(0xff6b5434), Color(0xff6d4a60)))
+internal val DarkPalette = Palette(dark, listOf(dark.tertiary, Color(0xffd2bc98), Color(0xffd3b2c6)))
 /** Used when the system contrast setting is raised. Text reaches 7:1 and dividers become visible lines. */
 internal val LightContrastPalette = Palette(light.copy(
-    primary = Color(0xff06453e), primaryContainer = Color(0xffc3dfd8), onPrimaryContainer = Color(0xff04312c),
-    secondary = Color(0xff2f423e), secondaryContainer = Color(0xffc9dbd6), onSecondaryContainer = Color(0xff0f2a26),
-    tertiary = Color(0xff2a3868), tertiaryContainer = Color(0xffcdd5ee), onTertiaryContainer = Color(0xff18244f),
-    error = Color(0xff7a1d15), errorContainer = Color(0xfff3cbc4), onErrorContainer = Color(0xff430b07),
-    onSurfaceVariant = Color(0xff2f2b25), outline = Color(0xff4c483f), outlineVariant = Color(0xff7b766c)),
-    Accent(Color(0xff533806), Color(0xffebd8b4), Color(0xff3b2603)), Accent(Color(0xff5b2c48), Color(0xffeacddc), Color(0xff3f1a31)))
+    primary = Color(0xff06453e), onPrimaryContainer = Color(0xff04312c),
+    secondary = Color(0xff0e0f10), secondaryContainer = Color(0xffdcdde0), onSecondaryContainer = Color(0xff0e0f10),
+    tertiary = Color(0xff2b3650), onTertiaryContainer = Color(0xff18203a),
+    error = Color(0xff7a1d15), onErrorContainer = Color(0xff430b07),
+    onBackground = Color(0xff0e0f10), onSurface = Color(0xff0e0f10), onSurfaceVariant = Color(0xff35373b),
+    outline = Color(0xff4c4f54), outlineVariant = Color(0xff7a7d83)),
+    listOf(Color(0xff2b3650), Color(0xff4a3719), Color(0xff4c2d41)))
 internal val DarkContrastPalette = Palette(dark.copy(
-    primary = Color(0xffb9ece5), onPrimary = Color(0xff00211d), primaryContainer = Color(0xff2c6059), onPrimaryContainer = Color(0xffe6fbf7),
-    secondary = Color(0xffdaebe7), secondaryContainer = Color(0xff435753), onSecondaryContainer = Color(0xfff1fbf8),
-    tertiary = Color(0xffd8e0fc), onTertiary = Color(0xff0e193d), tertiaryContainer = Color(0xff46538a), onTertiaryContainer = Color(0xfff1f4ff),
-    error = Color(0xffffd9d2), onError = Color(0xff3a0703), errorContainer = Color(0xff8c3a2f), onErrorContainer = Color(0xfffff0ed),
-    onSurfaceVariant = Color(0xfff0ece2), outline = Color(0xffcdc8bc), outlineVariant = Color(0xff948f84)),
-    Accent(Color(0xfff8dfb3), Color(0xff68501f), Color(0xfffff5e2)), Accent(Color(0xfffad9e8), Color(0xff714a62), Color(0xfffff0f7)))
+    primary = Color(0xffbdebe3), onPrimary = Color(0xff00211d), onPrimaryContainer = Color(0xfff0fbf9),
+    secondary = Color.White, onSecondary = Color(0xff0e0f10), secondaryContainer = Color(0xff404247), onSecondaryContainer = Color.White,
+    tertiary = Color(0xffd8e0f5), onTertiary = Color(0xff101a30), onTertiaryContainer = Color.White,
+    error = Color(0xffffd9d2), onError = Color(0xff3a0703), onErrorContainer = Color(0xfffff0ed),
+    onBackground = Color.White, onSurface = Color.White, onSurfaceVariant = Color(0xffdcdde1),
+    outline = Color(0xffc4c6cb), outlineVariant = Color(0xff8a8d93)),
+    listOf(Color(0xffd8e0f5), Color(0xffefdcbd), Color(0xfff0d5e4)))
 
 private val LocalPalette = staticCompositionLocalOf { LightPalette }
 
-@Composable internal fun Mailbox.accent(accountId: String): Accent {
-    val accents = LocalPalette.current.accents
-    return accents[accounts.indexOfFirst { it.id == accountId }.coerceAtLeast(0) % accents.size]
+/** Repeats what the mailbox's name says, so it never has to be recognized on its own. */
+@Composable internal fun Mailbox.nameColor(accountId: String): Color {
+    val names = LocalPalette.current.names
+    return names[accounts.indexOfFirst { it.id == accountId }.coerceAtLeast(0) % names.size]
 }
 
-/** The device's own typeface, without Material's extra letter spacing. */
+/**
+ * The device's own typeface in five sizes: 28 names the mailbox, 22 the subject, 16 is for reading and people,
+ * 14 for everything about a message, and 12 for details at the edge.
+ */
 private val typography = Typography().run {
-    fun TextStyle.set(size: Int, line: Int, weight: FontWeight = FontWeight.Normal, breaks: LineBreak = LineBreak.Simple) =
-        copy(fontSize = size.sp, lineHeight = line.sp, fontWeight = weight, letterSpacing = 0.sp, lineBreak = breaks)
+    fun TextStyle.set(size: Int, line: Int, weight: FontWeight = FontWeight.Normal, breaks: LineBreak = LineBreak.Simple) = copy(
+        fontSize = size.sp, lineHeight = line.sp, fontWeight = weight, lineBreak = breaks,
+        // Mail runs in the direction of its own script, whatever the language of the device is.
+        textDirection = TextDirection.Content,
+        letterSpacing = if (size > 22) (-0.25).sp else if (size < 14) 0.2.sp else 0.sp)
     copy(
-        headlineSmall = headlineSmall.set(24, 30, FontWeight.Medium, LineBreak.Heading),
+        headlineMedium = headlineMedium.set(28, 36, FontWeight.Medium, LineBreak.Heading),
+        headlineSmall = headlineSmall.set(22, 28, FontWeight.Medium, LineBreak.Heading),
         titleLarge = titleLarge.set(22, 28, FontWeight.Medium, LineBreak.Heading),
-        titleMedium = titleMedium.set(16, 22, FontWeight.Medium),
-        titleSmall = titleSmall.set(14, 20, FontWeight.SemiBold),
-        bodyLarge = bodyLarge.set(16, 25, breaks = LineBreak.Paragraph),
+        titleMedium = titleMedium.set(16, 24, FontWeight.Medium),
+        titleSmall = titleSmall.set(14, 20, FontWeight.Medium),
+        bodyLarge = bodyLarge.set(16, 24, breaks = LineBreak.Paragraph),
         bodyMedium = bodyMedium.set(14, 20),
-        bodySmall = bodySmall.set(13, 18),
+        bodySmall = bodySmall.set(12, 16),
         labelLarge = labelLarge.set(14, 20, FontWeight.Medium),
-        labelMedium = labelMedium.set(13, 18, FontWeight.Medium),
+        labelMedium = labelMedium.set(12, 16, FontWeight.Medium),
         labelSmall = labelSmall.set(12, 16, FontWeight.Medium),
     )
 }

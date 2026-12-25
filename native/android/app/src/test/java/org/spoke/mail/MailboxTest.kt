@@ -1,0 +1,457 @@
+package org.spoke.mail
+
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MailboxTest {
+    private val quote = ThreadKey("work", "quote")
+    private val weekend = ThreadKey("personal", "weekend")
+    private fun TestScope.open(host: TestHost, sample: Boolean = true): Mailbox {
+        if (host.fake.accounts.isEmpty()) host.fake.install(sample)
+        return Mailbox(host, host.engine, host.scope, Settings(sample = sample), host.fake.accounts.toList()) { _, _ -> }.also { runCurrent() }
+    }
+    private fun JsonObject.keys() = getValue("keys").jsonArray.map { Json.decodeFromJsonElement<ThreadKey>(it) }
+    private fun Mailbox.keys() = page!!.rows.map { it.key }
+    private fun mail(index: Int, at: Long) = Message("work", "m$index", "t$index", from = "sender$index@example.org", senderName = "Sender $index",
+        to = listOf("alex@northwind.example"), cc = emptyList(), subject = "Subject $index", body = "Body", at = at, unread = false, starred = false,
+        folder = "inbox", labels = emptyList(), attachments = emptyList(), revision = "1")
+
+    // Selection
+
+    @Test fun bulkActionsReachOnlyMailThatIsStillListed() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val visible = launch { vm.foreground() }
+        vm.toggle(quote); vm.toggle(weekend)
+        // Another device archives one of the two.
+        host.fake.deliver(host.fake.thread(weekend).single().copy(folder = "archive"))
+        advanceTimeBy(3000); runCurrent()
+        assertFalse(weekend in vm.keys())
+        assertEquals(setOf(quote), vm.selected)
+        vm.act(Target.Selection, Mutation.trash); runCurrent()
+        assertEquals(listOf(quote), host.fake.operations("mutate").single().keys())
+        assertEquals("archive", host.fake.thread(weekend).single().folder)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun showingOtherMailEndsTheSelection() = runTest {
+        val vm = open(testHost())
+        val changes = listOf<Mailbox.() -> Unit>({ choose(null, Folder.starred) }, { narrow("personal") }, { search("quote", 0) }, { show(Place.Drafts) })
+        for (change in changes) {
+            vm.choose(null, Folder.inbox); runCurrent()
+            vm.toggle(quote)
+            vm.change(); runCurrent()
+            assertNull(vm.selected)
+            vm.act(Target.Selection, Mutation.trash); runCurrent()
+            assertEquals("The selected mail is no longer in this list.", vm.notice?.text)
+        }
+    }
+
+    @Test fun selectionIsAppliedInBatchesTheEngineAccepts() = runTest {
+        val host = testHost()
+        host.fake.install()
+        host.fake.messages.clear()
+        host.fake.messages += (1..620).map { mail(it, NOW - it) }
+        val vm = open(host)
+        while (vm.page!!.more) { vm.more(); runCurrent() }
+        vm.selectAll()
+        assertEquals(620, vm.selected?.size)
+        vm.act(Target.Selection, Mutation.archive); runCurrent()
+        assertEquals(listOf(500, 120), host.fake.operations("mutate").map { it.keys().size })
+        assertEquals("620 threads archived", vm.notice?.text)
+        vm.notice!!.perform(); runCurrent()
+        assertEquals(2, host.fake.operations("undo").size)
+        assertTrue(host.fake.messages.all { it.folder == "inbox" })
+    }
+
+    // List
+
+    @Test fun newMailDoesNotShortenAListThatWasExtended() = runTest {
+        val host = testHost()
+        host.fake.install()
+        host.fake.messages.clear()
+        host.fake.messages += (1..130).map { mail(it, NOW - it) }
+        val vm = open(host)
+        val visible = launch { vm.foreground() }
+        assertEquals(50, vm.page?.rows?.size)
+        vm.more(); runCurrent()
+        assertEquals(100, vm.page?.rows?.size)
+        host.fake.deliver(mail(500, NOW))
+        advanceTimeBy(3000); runCurrent()
+        assertEquals(100, vm.page?.rows?.size)
+        assertEquals("t500", vm.keys().first().threadId)
+        vm.more(); runCurrent()
+        assertEquals(131, vm.page?.rows?.size)
+        assertFalse(vm.page!!.more)
+        // Another view starts over.
+        vm.choose(null, Folder.all); runCurrent()
+        assertEquals(50, vm.page?.rows?.size)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun reachingTheEndDuringAReloadStillLoadsMore() = runTest {
+        val host = testHost()
+        host.fake.install()
+        host.fake.messages.clear()
+        host.fake.messages += (1..130).map { mail(it, NOW - it) }
+        val vm = open(host)
+        vm.reload(); vm.more(); runCurrent()
+        assertEquals(100, vm.page?.rows?.size)
+        // Asking twice does not start over.
+        host.fake.calls.clear()
+        vm.more(); vm.more(); runCurrent()
+        assertEquals(130, vm.page?.rows?.size)
+        assertEquals(1, host.fake.operations("list").size)
+    }
+
+    @Test fun oneListKeepsEveryRowWithItsMailbox() = runTest {
+        val vm = open(testHost())
+        assertEquals(mapOf("work" to "Northwind", "personal" to "Harbor"), vm.labels)
+        assertEquals(setOf("work", "personal"), vm.keys().map { it.accountId }.toSet())
+        vm.narrow("personal"); runCurrent()
+        assertEquals(setOf("personal"), vm.keys().map { it.accountId }.toSet())
+    }
+
+    @Test fun searchWaitsForAPauseAndExplainsWhatItCannotRead() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        host.fake.calls.clear()
+        for (text in listOf("r", "re", "renewal")) { vm.search(text); advanceTimeBy(50) }
+        advanceTimeBy(200); runCurrent()
+        assertEquals(listOf("renewal"), host.fake.operations("list").map { it.getValue("query").jsonPrimitive.content })
+        assertEquals(listOf(ThreadKey("personal", "renewal")), vm.keys())
+        vm.search("after:monday", 0); runCurrent()
+        assertEquals("search", vm.listProblem)
+    }
+
+    @Test fun halfTypedFiltersChangeNothingYet() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        fun asked() = host.fake.operations("list").map { it.getValue("query").jsonPrimitive.content }
+        vm.openSearch(); vm.search("renewal", 0); runCurrent()
+        vm.narrowSearch("from:"); runCurrent()
+        assertEquals("renewal from:", vm.query)
+        assertEquals(listOf(ThreadKey("personal", "renewal")), vm.keys())
+        host.fake.calls.clear()
+        vm.search("renewal from:registry", 0); runCurrent()
+        vm.narrowSearch("is:unread"); runCurrent()
+        assertEquals(listOf("renewal from:registry", "renewal from:registry is:unread"), asked())
+    }
+
+    @Test fun savedSearchesCoverTheMailboxesTheyWereSavedFor() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.search("quote", 0); vm.saveSearch("Quotes")
+        vm.narrow("work"); vm.search("proof", 0); vm.saveSearch("Proofs"); runCurrent()
+        assertEquals(listOf(SavedSearch("Proofs", "proof", setOf("work")), SavedSearch("Quotes", "quote", setOf("work", "personal"))), vm.searches)
+        vm.run(vm.searches.last()); runCurrent()
+        assertEquals(null to "quote", vm.filter to vm.query)
+        vm.deleteSearch(vm.searches.last()); runCurrent()
+        assertEquals(listOf("Proofs"), vm.searches.map { it.name })
+        vm.notice!!.perform(); runCurrent()
+        assertEquals(listOf("Proofs", "Quotes"), vm.searches.map { it.name })
+    }
+
+    @Test fun backLeavesOneThingAtATime() = runTest {
+        val vm = open(testHost())
+        val renewal = ThreadKey("personal", "renewal")
+        assertFalse(vm.inside)
+        vm.choose("personal", Folder.all); vm.openSearch(); vm.search("renewal", 0); runCurrent()
+        vm.open(renewal); runCurrent()
+        vm.compose("personal", Mode.reply); runCurrent()
+        assertNotNull(vm.editor)
+        vm.back(); runCurrent()
+        assertNull(vm.editor)
+        vm.show(Place.Settings); vm.back()
+        assertEquals(Place.Mail to renewal, vm.place to vm.opened)
+        vm.back()
+        assertEquals(null to "renewal", vm.opened to vm.query)
+        vm.toggle(renewal); vm.back()
+        assertEquals(null to "renewal", vm.selected to vm.query)
+        vm.back(); runCurrent()
+        assertEquals(Triple(false, "", Folder.all), Triple(vm.searching, vm.query, vm.folder))
+        vm.back(); runCurrent()
+        assertEquals("personal" to Folder.inbox, vm.filter to vm.folder)
+        assertFalse(vm.inside)
+    }
+
+    // Actions
+
+    @Test fun actionsOfferToBeUndone() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.act(Target.One(quote), Mutation.archive)
+        assertFalse(quote in vm.keys())
+        runCurrent()
+        assertEquals("Archived" to "Undo", vm.notice!!.text to vm.notice!!.action)
+        vm.notice!!.perform(); runCurrent()
+        assertEquals(quote, vm.keys().first())
+        // Nothing changed, so there is nothing to undo.
+        vm.notice = null
+        vm.act(Target.One(weekend), Mutation.star(false)); runCurrent()
+        assertNull(vm.notice)
+    }
+
+    @Test fun swipesDoWhatSettingsSay() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val row = vm.page!!.rows.first()
+        mapOf(Swipe.Archive to """{"kind":"archive"}""", Swipe.Trash to """{"kind":"trash"}""",
+            Swipe.Read to """{"kind":"read","value":true}""", Swipe.Star to """{"kind":"star","value":false}""").forEach { (swipe, action) ->
+            host.fake.calls.clear()
+            vm.swipe(row, swipe); runCurrent()
+            assertEquals(Json.parseToJsonElement(action), host.fake.operations("mutate").single()["action"])
+        }
+        host.fake.calls.clear()
+        vm.swipe(row, Swipe.Off); runCurrent()
+        assertTrue(host.fake.operations("mutate").isEmpty())
+    }
+
+    @Test fun snoozedMailReturnsAtTheChosenTime() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.snooze(Target.One(quote), host.now() - 1, "earlier"); runCurrent()
+        assertEquals("Choose a future time.", vm.notice?.text)
+        vm.snooze(Target.One(quote), host.now() + 60, "10:06"); runCurrent()
+        assertFalse(quote in vm.keys())
+        assertEquals(NOW + 60, host.scheduled.last())
+        advanceTimeBy(61_000)
+        vm.reload(); runCurrent()
+        assertTrue(quote in vm.keys())
+    }
+
+    @Test fun choosingAGroupCanGoBackToAutomatic() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        fun row() = vm.page!!.rows.first { it.key == quote }
+        vm.classify(quote, Group.waiting); runCurrent()
+        assertEquals("waiting" to "You chose this group", row().category to row().reason)
+        vm.classify(quote, null); runCurrent()
+        assertEquals("important", row().category)
+    }
+
+    @Test fun visibleWindowSyncsConnectedMailAndShowsWhatArrives() = runTest {
+        val host = testHost()
+        val vm = open(host, sample = false)
+        host.ledger.microsoft.secrets["work"] = "w"
+        val visible = launch { vm.foreground() }
+        runCurrent()
+        assertEquals(setOf("work", "personal"), host.fake.operations("sync").map { it.getValue("accountId").jsonPrimitive.content }.toSet())
+        host.fake.sync = { host.fake.deliver(mail(9, host.now())); SyncResult(false, 1) }
+        advanceTimeBy(61_000); runCurrent()
+        assertEquals("t9", vm.keys().first().threadId)
+        visible.cancelAndJoin()
+    }
+
+    // Drafts and outbox
+
+    @Test fun draftsAndOutboxFollowTheChosenAccount() = runTest {
+        val host = testHost()
+        host.fake.install()
+        for (id in listOf("work", "personal")) {
+            host.fake.drafts["draft-$id"] = Draft("draft-$id", id, revision = 1)
+            host.fake.drafts["failed-$id"] = Draft("failed-$id", id, revision = 1)
+            host.fake.outbox["failed-$id"] = Outbox(id, "failed-$id", "Proofs", NOW, "failed")
+        }
+        val vm = open(host)
+        vm.narrow("personal"); vm.show(Place.Drafts); runCurrent()
+        assertEquals(listOf("draft-personal") to listOf("failed-personal"), vm.shownDrafts.map { it.id } to vm.shownOutbox.map { it.draftId })
+        // Mail that is stuck anywhere is counted, and the way to it shows all of it.
+        assertEquals(2, vm.stuck)
+        vm.showStuck(); runCurrent()
+        assertEquals(Place.Outbox to 2, vm.place to vm.shownOutbox.size)
+    }
+
+    @Test fun sendingCanBeUndoneUntilItStarts() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        vm.editor!!.edit { copy(body = "Yes, please." + body) }
+        vm.send(); runCurrent()
+        assertNull(vm.editor)
+        assertEquals("Sending (simulated)" to "Undo", vm.notice!!.text to vm.notice!!.action)
+        assertEquals(NOW + 10, host.scheduled.last())
+        vm.notice!!.perform(); runCurrent()
+        assertTrue(vm.editor!!.draft.body.startsWith("Yes, please."))
+        assertTrue(vm.outbox.isEmpty())
+
+        vm.send(); runCurrent()
+        val item = vm.outbox.single()
+        host.fake.outbox[item.draftId] = item.copy(state = "sending")
+        vm.recover(item); runCurrent()
+        assertNull(vm.editor)
+        assertEquals("Too late to undo. This message is already being sent.", vm.notice?.text)
+    }
+
+    @Test fun undoStopsAMessageWhileAnotherDraftIsOpen() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        vm.editor!!.edit { copy(body = "Too early." + body) }
+        vm.send(); runCurrent()
+        val undo = vm.notice!!
+        val sent = vm.outbox.single().draftId
+        vm.compose("personal", Mode.new); runCurrent()
+        val other = vm.editor
+        undo.perform(); runCurrent()
+        assertTrue(host.fake.outbox.isEmpty() && vm.outbox.isEmpty())
+        assertEquals(listOf(sent), vm.drafts.map { it.id })
+        assertSame(other, vm.editor)
+        assertEquals("Not sent. The message is in Drafts.", vm.notice?.text)
+    }
+
+    @Test fun messageThatAlreadyWentOutIsNotReportedAsSentAgain() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.compose("work", Mode.new); runCurrent()
+        vm.editor!!.edit { copy(to = "maya@paper.example", subject = "Hello", body = "Hello") }
+        val draft = vm.editor!!.draft
+        host.fake.answers["queue"] = Json.encodeToJsonElement(Outbox("work", draft.id, "Hello", NOW, "submitted"))
+        vm.send(); runCurrent()
+        assertEquals("This message had already been sent. It was not sent again." to null, vm.notice!!.text to vm.notice!!.action)
+    }
+
+    @Test fun unconfirmedMessageIsOnlyTakenBackByNameAndOnRequest() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        host.fake.drafts["d"] = Draft("d", "work", to = "maya@paper.example", subject = "Proofs", revision = 2)
+        host.fake.outbox["d"] = Outbox("work", "d", "Proofs", NOW, "uncertain")
+        host.fake.issues["work"] = DeliveryIssues(emptyList(), listOf(UncertainSend("work", "d", "id-1", replied = true)), emptyList())
+        vm.show(Place.Outbox); runCurrent()
+        val send = vm.uncertain(vm.outbox.single())!!
+        assertTrue(send.replied && host.fake.operations("abandon").isEmpty())
+        vm.editAgain(send); runCurrent()
+        val request = host.fake.operations("abandon").single()
+        assertEquals(listOf("work", "d", "id-1", "true"), listOf("accountId", "draftId", "internetId", "confirmed").map { request.getValue(it).jsonPrimitive.content })
+        assertEquals("Proofs", vm.editor?.draft?.subject)
+    }
+
+    @Test fun draftChangedOnAnotherDeviceWaitsForADecision() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        host.fake.drafts["d"] = Draft("d", "work", to = "maya@paper.example", subject = "Proofs", body = "Ready", revision = 2)
+        host.fake.issues["work"] = DeliveryIssues(listOf(DraftTrouble("d", "conflict")), emptyList(), emptyList())
+        vm.show(Place.Drafts); runCurrent()
+        assertEquals("conflict", vm.trouble("work", "d"))
+        vm.edit(vm.drafts.single()); runCurrent()
+        vm.send(); runCurrent()
+        assertEquals(MailError("draftConflict").description, vm.notice?.text)
+        assertNotNull(vm.editor)
+        vm.keepBoth(); runCurrent()
+        assertNull(vm.trouble("work", "d"))
+        vm.send(); runCurrent()
+        assertEquals("d", host.fake.outbox.keys.single())
+    }
+
+    @Test fun draftMissingAtTheProviderIsUploadedOnlyOnRequest() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        host.fake.drafts["d"] = Draft("d", "work", to = "maya@paper.example", subject = "Proofs", body = "Ready", revision = 2)
+        host.fake.issues["work"] = DeliveryIssues(listOf(DraftTrouble("d", "missing")), emptyList(), emptyList())
+        vm.show(Place.Drafts); runCurrent()
+        vm.edit(vm.drafts.single()); runCurrent()
+        vm.editor!!.edit { copy(body = "Ready on Thursday") }
+        vm.closeEditor(); runCurrent()
+        assertEquals("Ready on Thursday" to "missing", host.fake.drafts.getValue("d").body to vm.trouble("work", "d"))
+        assertTrue(host.fake.operations("retryDraft").isEmpty())
+        vm.upload("work", "d"); runCurrent()
+        assertEquals(listOf("work" to "d"), host.fake.operations("retryDraft").map { request ->
+            request.getValue("accountId").jsonPrimitive.content to request.getValue("draftId").jsonPrimitive.content
+        })
+        assertNull(vm.trouble("work", "d"))
+    }
+
+    @Test fun draftsWithoutAProviderCopyCanBeSentOrDiscarded() = runTest {
+        for (state in listOf("missing", "rejected")) {
+            val host = testHost()
+            val vm = open(host)
+            for (id in listOf("sent", "discarded")) host.fake.drafts[id] = Draft(id, "work", to = "maya@paper.example", subject = id, body = "Ready", revision = 2)
+            host.fake.issues["work"] = DeliveryIssues(listOf(DraftTrouble("sent", state), DraftTrouble("discarded", state)), emptyList(), emptyList())
+            vm.show(Place.Drafts); runCurrent()
+            assertEquals(state, vm.trouble("work", "sent"))
+            vm.edit(vm.drafts.first { it.id == "sent" }); runCurrent()
+            vm.send(); runCurrent()
+            assertEquals(setOf("sent"), host.fake.outbox.keys)
+            vm.edit(vm.drafts.single()); runCurrent()
+            vm.discardDraft(); runCurrent()
+            assertNull(vm.editor)
+            assertTrue(vm.drafts.isEmpty())
+        }
+    }
+
+    @Test fun passingProblemsWithDraftsNeedNoDecision() = runTest {
+        val host = testHost()
+        host.fake.install()
+        host.fake.issues["work"] = DeliveryIssues(listOf(DraftTrouble("a", "retrying"), DraftTrouble("b", "unconfirmed"), DraftTrouble("c", "rejected")), emptyList(), emptyList())
+        val vm = open(host)
+        assertEquals(listOf(null, null, "rejected"), listOf("a", "b", "c").map { vm.trouble("work", it) })
+        assertNull(vm.trouble("personal", "c"))
+    }
+
+    @Test fun replyAsksWhichAddressToUseOnlyWhenSeveralFit() = runTest {
+        val host = testHost()
+        host.fake.install()
+        val last = host.fake.thread(quote).last()
+        host.fake.deliver(last.copy(to = listOf("alex@northwind.example", "studio@northwind.example")))
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        assertNull(vm.editor)
+        assertEquals(listOf("alex@northwind.example", "studio@northwind.example"), vm.senderChoice?.options)
+        vm.compose("work", Mode.reply, "studio@northwind.example"); runCurrent()
+        assertNull(vm.senderChoice)
+        assertNotNull(vm.editor)
+        assertEquals("studio@northwind.example", host.fake.operations("compose").last()["sender"]?.jsonPrimitive?.content)
+    }
+
+    // Accounts
+
+    @Test fun removalAsksAgainBeforeDeletingUnsentMail() = runTest {
+        val host = testHost()
+        host.fake.install(sample = false)
+        host.fake.drafts["d"] = Draft("d", "work", revision = 1)
+        host.ledger.microsoft.secrets["work"] = "w"
+        var reopened: Notice? = null
+        val vm = Mailbox(host, host.engine, host.scope, Settings(), host.fake.accounts.toList()) { _, notice -> reopened = notice }
+        runCurrent()
+        vm.remove(vm.account("work")!!); runCurrent()
+        assertTrue(vm.removal!!.unsent)
+        assertEquals(2, host.fake.accounts.size)
+        vm.remove(vm.account("work")!!, discardUnsent = true); runCurrent()
+        assertEquals(listOf("personal"), host.fake.accounts.map { it.id })
+        assertEquals("alex@northwind.example removed", reopened?.text)
+    }
+
+    @Test fun removalSaysWhenTheSignInCouldNotBeClearedYet() = runTest {
+        val host = testHost()
+        host.fake.install(sample = false)
+        host.ledger.microsoft.secrets["work"] = "w"; host.microsoft.kept += "w"
+        host.microsoft.clearing = { throw MailError("offline") }
+        var reopened: Notice? = null
+        val vm = Mailbox(host, host.engine, host.scope, Settings(), host.fake.accounts.toList()) { _, notice -> reopened = notice }
+        runCurrent()
+        vm.remove(vm.account("work")!!); runCurrent()
+        assertEquals(MailError("credentials").description, reopened?.text)
+        assertTrue(host.ledger.debts.microsoft)
+    }
+
+    @Test fun everyErrorCodeHasItsOwnExplanation() {
+        val codes = listOf("invalid", "conflict", "uncertain", "wrongAccount", "otherAccount", "chooseSender", "offline", "unauthorized", "denied", "rateLimited",
+            "unsent", "storage", "unavailable", "cancelled", "suggestionsOff", "instruction", "draftConflict", "attachmentLimit", "graphLimit",
+            "appPassword", "serverLogin", "serverDenied", "certificate", "servers", "unreachable", "unsupported", "addressTaken", "email", "tooManyLogins")
+        assertEquals(codes.size, codes.map { MailError(it).description }.toSet().size)
+        assertFalse(codes.any { MailError(it).description == MailError("internal").description })
+        assertEquals(MailError("uncertain").description, MailError("ambiguous").description)
+    }
+}

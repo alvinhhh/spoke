@@ -26,6 +26,7 @@ internal interface Host {
     val auth: Authorization
     val resolver: ContentResolver
     suspend fun engine(sample: Boolean): Engine
+    fun alerts(sample: Boolean, engine: Engine): ReminderAlerts? = null
     suspend fun settings(): Settings
     fun save(settings: Settings)
     fun schedule(sample: Boolean, due: Long? = null)
@@ -36,7 +37,7 @@ internal interface Host {
     fun elapsed(): Long
 }
 
-class Spoke : Application(), Host {
+internal class Spoke : Application(), Host {
     override val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     override val auth by lazy {
         Authorization(Vault(this, false), mapOf(Provider.gmail to Google(this), Provider.graph to Microsoft(this)), scope)
@@ -44,6 +45,22 @@ class Spoke : Application(), Host {
     override val resolver: ContentResolver get() = contentResolver
     private val opening = Mutex()
     private val stores = mutableMapOf<Boolean, Engine>()
+    private val reminders = mutableMapOf<Boolean, ReminderAlerts>()
+
+    @Synchronized override fun alerts(sample: Boolean, engine: Engine): ReminderAlerts? {
+        if (!supportsAlerts) return null
+        return reminders.getOrPut(sample) {
+            ReminderAlerts(engine, sample, AndroidAlertCenter(this), scope) { enabled ->
+                // Sample mail already has a local worker. Connected mail waits for a network.
+                if (!sample) {
+                    val work = WorkManager.getInstance(this)
+                    if (enabled) work.enqueueUniquePeriodicWork(LOCAL_ALERTS, ExistingPeriodicWorkPolicy.KEEP,
+                        PeriodicWorkRequestBuilder<ReminderWorker>(30, TimeUnit.MINUTES).build())
+                    else work.cancelUniqueWork(LOCAL_ALERTS)
+                }
+            }
+        }
+    }
 
     // Share exactly one engine per store between windows and WorkManager in this process.
     override suspend fun engine(sample: Boolean) = withContext(Dispatchers.IO) {
@@ -51,7 +68,7 @@ class Spoke : Application(), Host {
             stores[sample] ?: run {
                 val vault = Vault(this@Spoke, sample)
                 val key = try { vault.databaseKey() } catch (_: Exception) { throw MailError("storage") }
-                Engine.open(vault.store, key).also { stores[sample] = it }
+                Engine.open(vault.store, key, vault.endpointKeys.takeIf { sample }).also { stores[sample] = it }
             }
         }
     }
@@ -86,6 +103,21 @@ class Spoke : Application(), Host {
     override fun elapsed() = SystemClock.elapsedRealtime() / 1000
 }
 
+private const val LOCAL_ALERTS = "follow-up-live"
+private val supportsAlerts get() = BuildConfig.BUILD_TYPE != "probe" && BuildConfig.BUILD_TYPE != "benchmark"
+
+class ReminderWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
+    override suspend fun doWork(): Result {
+        if (!supportsAlerts) return Result.success()
+        val host = applicationContext as Host
+        return try {
+            host.alerts(false, host.engine(false))?.reconcile()
+            Result.success()
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
+    }
+}
+
 class MailWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result {
         val host = applicationContext as Host
@@ -97,16 +129,27 @@ class MailWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
     }
 }
 
+/** Problems that waiting does not fix. */
+private val NEEDS_PERSON = setOf("unauthorized", "denied", "unregistered", "wrongAccount", "otherAccount", "addressChanged", "appPassword", "serverDenied", "certificate")
+
 /** One background pass over a store. Returns whether trying again soon could help. */
 internal suspend fun Host.catchUp(sample: Boolean): Boolean {
     val engine = engine(sample)
+    return try { catchUpMail(sample, engine) } finally { alerts(sample, engine)?.reconcile() }
+}
+
+private suspend fun Host.catchUpMail(sample: Boolean, engine: Engine): Boolean {
     engine.tick()
     if (sample) return false
     var again = !auth.settle(engine)
     for (account in engine.accounts()) {
-        try { auth.refresh(engine, account) }
-        // Signing in again needs the person. Waiting does not fix it.
-        catch (e: MailError) { if (e.code !in setOf("unauthorized", "denied", "unregistered", "wrongAccount")) again = true }
+        if (engine.windows.subscriptionCount.value > 0) { engine.windows.emit(Unit); return again }
+        try {
+            // Each call sends one message at most, and only a plain sync leaves enough time for large files.
+            repeat(engine.outbox(account.id).count { it.state == "queued" && it.due <= now() }) { auth.refresh(engine, account) }
+            auth.refresh(engine, account, background = true)
+        }
+        catch (e: MailError) { if (e.code !in NEEDS_PERSON) again = true }
     }
     if (!again && engine.accounts().isEmpty()) unschedule(false)
     return again

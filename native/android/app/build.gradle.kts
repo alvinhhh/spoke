@@ -1,3 +1,6 @@
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Base64
 import java.util.UUID
 import java.util.zip.ZipFile
 plugins {
@@ -7,12 +10,29 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization") version "2.2.21"
 }
 
+val benchmarking = providers.gradleProperty("spoke.benchmark").orNull == "true"
+val probing = providers.gradleProperty("spoke.probe").orNull == "true"
+
 val googleRegistered = providers.gradleProperty("spoke.googleRegistered").orNull == "true"
 val msClient = providers.gradleProperty("spoke.microsoftClientId").orNull.orEmpty()
 val msSignature = providers.gradleProperty("spoke.microsoftSignature").orNull.orEmpty()
+val distribution = providers.gradleProperty("spoke.distribution").orNull?.toBooleanStrict() ?: false
+if (probing) {
+    require(!benchmarking && !distribution) { "The callback probe requires a separate debug build." }
+    require(!googleRegistered && msClient.isEmpty() && msSignature.isEmpty()) {
+        "Remove provider registration properties before building the callback probe."
+    }
+}
+if (distribution) {
+    require(!benchmarking) { "Distribution cannot include benchmarks." }
+    require(googleRegistered && msClient.isNotEmpty()) { "Register Google and Microsoft before preparing a distribution build." }
+}
 if (msClient.isNotEmpty() || msSignature.isNotEmpty()) {
-    require(UUID.fromString(msClient).toString() == msClient.lowercase())
-    require(msSignature.matches(Regex("[a-zA-Z0-9+/]{27}=")))
+    val client = runCatching { UUID.fromString(msClient) }.getOrNull()
+    require(client != null && client != UUID(0, 0) && client.toString() == msClient.lowercase()) { "Invalid Microsoft public client ID." }
+    val signature = runCatching { Base64.getDecoder().decode(msSignature) }.getOrNull()
+    require(signature != null && signature.size == 20 && signature.any { it != 0.toByte() }
+        && Base64.getEncoder().encodeToString(signature) == msSignature) { "Expected the signing certificate SHA-1 in standard Base64." }
 }
 
 android {
@@ -26,6 +46,8 @@ android {
         versionCode = 1
         versionName = "0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // The engine is built for this ABI only. Other devices refuse the APK instead of opening it without an engine.
+        ndk { abiFilters += "arm64-v8a" }
         buildConfigField("boolean", "GOOGLE_REGISTERED", "$googleRegistered")
         buildConfigField("String", "MS_CLIENT", "\"$msClient\"")
         buildConfigField("String", "MS_SIGNATURE", "\"$msSignature\"")
@@ -45,6 +67,53 @@ android {
 
 kotlin { jvmToolchain(21); compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 
+// Check both the original library and the copy that will be loaded. Android
+// 15 and later can use 16 KiB pages, including on an arm64-only installation.
+fun verifyElf(bytes: ByteArray, name: String) {
+    val elf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    check(bytes.size >= 64 && elf.getInt(0) == 0x464c457f && bytes[4].toInt() == 2 && bytes[5].toInt() == 1 &&
+        elf.getShort(18).toInt() == 183) { "Expected an ARM64 ELF library in $name." }
+    val start = elf.getLong(32)
+    val size = elf.getShort(54).toInt()
+    val count = elf.getShort(56).toInt()
+    check(start in 64L..bytes.size.toLong() && size >= 56 && count > 0 && start + size.toLong() * count <= bytes.size) {
+        "Invalid program headers in $name."
+    }
+    val segments = (0 until count).map { start.toInt() + it * size }.filter { elf.getInt(it) == 1 }
+    check(segments.isNotEmpty() && segments.all { elf.getLong(it + 48) >= 16384L }) {
+        "Rebuild $name with at least 16 KiB alignment."
+    }
+}
+
+fun verifyLibrary(bytes: ByteArray, variant: String) {
+    verifyElf(bytes, "libspoke.so")
+    val contents = bytes.toString(Charsets.ISO_8859_1)
+    check(contents.contains("spoke.v1.$variant") && contents.contains("Java_org_spoke_mail_Native_buildKind") &&
+        contents.contains("benchmarkSeed") == (variant == "benchmark") &&
+        contents.contains("synthetic-probe-client") == (variant == "callback")) {
+        "Build the $variant library for this app variant."
+    }
+}
+
+fun verifyPackage(file: File, variant: String, original: File? = null) {
+    val prefix = if (file.extension == "aab") "base/lib/" else "lib/"
+    ZipFile(file).use { zip ->
+        val entries = zip.entries().asSequence().filter { it.name.startsWith(prefix) && !it.isDirectory }.toList()
+        check(entries.all { it.name.startsWith(prefix + "arm64-v8a/") }) { "Found an ABI without a mail engine." }
+        val engine = checkNotNull(entries.singleOrNull { it.name == prefix + "arm64-v8a/libspoke.so" }) {
+            "Missing or repeated libspoke.so in " + file.name
+        }
+        val contents = zip.getInputStream(engine).use { it.readBytes() }
+        verifyLibrary(contents, variant)
+        if (original != null) check(contents.contentEquals(original.readBytes())) {
+            "The packaged engine differs from the isolated test library."
+        }
+        for (entry in entries) if (entry !== engine && entry.name.endsWith(".so")) {
+            verifyElf(zip.getInputStream(entry).use { it.readBytes() }, entry.name)
+        }
+    }
+}
+
 // Use an explicitly staged library when present. Otherwise package Cargo's arm64 output.
 val staged = file("src/main/jniLibs/arm64-v8a/libspoke.so")
 val cargoJni = tasks.register<Sync>("copyCargoJni") {
@@ -53,12 +122,74 @@ val cargoJni = tasks.register<Sync>("copyCargoJni") {
     }
     into(layout.buildDirectory.dir("generated/cargoJni"))
 }
-if (!staged.exists()) {
+if (!benchmarking && !probing && !staged.exists()) {
     android.sourceSets["main"].jniLibs.srcDir(cargoJni.map { it.destinationDir })
     tasks.named("preBuild").configure { dependsOn(cargoJni) }
 }
 
+// -Pspoke.probe=true :app:assembleProbe only builds the local browser-return test.
+if (probing) {
+    android.buildTypes.create("probe") {
+        initWith(android.buildTypes.getByName("debug"))
+        matchingFallbacks += "debug"
+        applicationIdSuffix = ".probe"
+        signingConfig = android.signingConfigs.getByName("debug")
+        isDebuggable = true
+    }
+    androidComponents.beforeVariants { variant ->
+        if (variant.buildType != "probe") variant.enable = false
+    }
+    android.packaging.jniLibs.keepDebugSymbols += "**/libspoke.so"
+    android.sourceSets["main"].jniLibs.setSrcDirs(emptyList<File>())
+    val library = rootProject.file("../../target/probe-rust/aarch64-linux-android/release/libspoke.so")
+    val checkProbeJni = tasks.register("checkProbeJni") {
+        inputs.file(library)
+        doLast {
+            verifyLibrary(library.readBytes(), "callback")
+        }
+    }
+    val probeJni = tasks.register<Sync>("copyProbeJni") {
+        dependsOn(checkProbeJni)
+        from(library) { into("arm64-v8a") }
+        into(layout.buildDirectory.dir("generated/probeJni"))
+    }
+    android.sourceSets["probe"].jniLibs.setSrcDirs(listOf(probeJni.map { it.destinationDir }))
+    tasks.matching { it.name == "preProbeBuild" }.configureEach { dependsOn(probeJni) }
+    val aapt = androidComponents.sdkComponents.aapt2.flatMap { it.executable }
+    tasks.register("verifyProbeNative") {
+        group = "verification"
+        description = "Check the isolated browser-return APK and its original Rust engine"
+        dependsOn("assembleProbe", checkProbeJni)
+        val apk = layout.buildDirectory.file("outputs/apk/probe/app-probe.apk")
+        inputs.file(apk)
+        inputs.file(library)
+        inputs.file(aapt)
+        doLast {
+            val artifact = apk.get().asFile
+            verifyPackage(artifact, "callback", library)
+            val permissions = providers.exec {
+                commandLine(aapt.get().asFile, "dump", "permissions", artifact)
+            }.standardOutput.asText.get().trim().lines()
+            check(permissions == listOf(
+                "package: org.spoke.mail.probe",
+                "uses-permission: name='android.permission.INTERNET'",
+            )) { "The isolated browser test must declare only internet access." }
+        }
+    }
+}
+
+// People open this file from Settings. The build stops if it is missing.
+val notices = tasks.register<Sync>("copyNotices") {
+    val file = rootProject.file("../../notices/android/ThirdPartyNotices.txt")
+    inputs.file(file)
+    from(file)
+    into(layout.buildDirectory.dir("generated/notices"))
+}
+android.sourceSets["main"].assets.srcDir(notices.map { it.destinationDir })
+tasks.named("preBuild").configure { dependsOn(notices) }
+
 dependencies {
+    implementation("com.google.zxing:core:3.5.4")
     implementation(platform("androidx.compose:compose-bom:2025.10.01"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
@@ -68,7 +199,10 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
     implementation("com.google.android.gms:play-services-auth:21.6.0")
-    implementation("com.microsoft.identity.client:msal:8.7.1")
+    implementation("com.microsoft.identity.client:msal:8.7.1") {
+        // A stub without a license. MSAL's sign-in screens call it only on Surface Duo and do without it if it is missing.
+        exclude(group = "com.microsoft.device.display", module = "display-mask")
+    }
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
     testImplementation("org.robolectric:robolectric:4.16.1")
@@ -90,23 +224,92 @@ tasks.withType<Test>().configureEach {
     maxHeapSize = "2g"
 }
 
-// Keep source-only compilation possible on hosts without an Android Rust toolchain.
-tasks.register("verifyDebugNative") {
-    group = "verification"
-    description = "Check that the debug APK includes the ARM64 Rust library"
-    dependsOn("assembleDebug")
-    val apk = layout.buildDirectory.file("outputs/apk/debug/app-debug.apk")
-    inputs.file(apk)
-    doLast {
-        ZipFile(apk.get().asFile).use { zip ->
-            val entry = checkNotNull(zip.getEntry("lib/arm64-v8a/libspoke.so")) {
-                "Missing libspoke.so. Build the aarch64-linux-android release library first."
-            }
-            val header = zip.getInputStream(entry).use { it.readNBytes(20) }
-            check(header.size == 20 && header.take(6).map { it.toInt() } == listOf(127, 69, 76, 70, 2, 1)
-                && (header[18].toInt() and 255) == 183 && header[19].toInt() == 0) {
-                "Expected a little-endian ARM64 ELF library."
-            }
+// Keep JVM tests available without an Android toolchain for Rust.
+if (!probing && !benchmarking) {
+    if (distribution) {
+        val engine = if (staged.exists()) staged else rootProject.file("../../target/aarch64-linux-android/release/libspoke.so")
+        val validate = tasks.register("checkDistributionEngine") {
+            inputs.file(engine)
+            doLast { verifyLibrary(engine.readBytes(), "mail") }
         }
+        tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(validate) }
+    }
+    tasks.register("verifyDebugNative") {
+        group = "verification"
+        description = "Check the debug APK for an ARM64 mail engine"
+        dependsOn("assembleDebug")
+        val apk = layout.buildDirectory.file("outputs/apk/debug/app-debug.apk")
+        inputs.file(apk)
+        doLast { verifyPackage(apk.get().asFile, "mail") }
+    }
+    tasks.register("verifyReleaseNative") {
+        group = "verification"
+        description = "Check the unsigned APK and app bundle for an ARM64 mail engine"
+        dependsOn("assembleRelease", "bundleRelease")
+        val apk = layout.buildDirectory.file("outputs/apk/release/app-release-unsigned.apk")
+        val bundle = layout.buildDirectory.file("outputs/bundle/release/app-release.aab")
+        inputs.files(apk, bundle)
+        doLast {
+            verifyPackage(apk.get().asFile, "mail")
+            verifyPackage(bundle.get().asFile, "mail")
+        }
+    }
+}
+
+// Only with -Pspoke.benchmark=true. See docs/android-benchmark.md.
+if (benchmarking) {
+    android {
+        buildTypes.create("benchmark") {
+            initWith(buildTypes.getByName("release"))
+            matchingFallbacks += "release"
+            applicationIdSuffix = ".benchmark"
+            signingConfig = signingConfigs.getByName("debug")
+            // No registered providers.
+            buildConfigField("boolean", "GOOGLE_REGISTERED", "false")
+            buildConfigField("String", "MS_CLIENT", "\"\"")
+            buildConfigField("String", "MS_SIGNATURE", "\"\"")
+            manifestPlaceholders["msEnabled"] = false
+            manifestPlaceholders["msPath"] = "/disabled"
+        }
+        testBuildType = "benchmark"
+    }
+    android.packaging.jniLibs.keepDebugSymbols += "**/libspoke.so"
+    // This invocation packages only the isolated benchmark engine, never main's staged library.
+    android.sourceSets.getByName("main").jniLibs.setSrcDirs(emptyList<File>())
+    val benchmarkLibrary = rootProject.file("../../target/benchmark-rust/aarch64-linux-android/release/libspoke.so")
+    val checkBenchmarkJni = tasks.register("checkBenchmarkJni") {
+        inputs.file(benchmarkLibrary)
+        doLast {
+            check(benchmarkLibrary.isFile) { "Missing benchmark release library. Run SPOKE_BENCHMARK=1 scripts/build-rust.sh android." }
+            verifyLibrary(benchmarkLibrary.readBytes(), "benchmark")
+        }
+    }
+    val benchmarkJni = tasks.register<Sync>("copyBenchmarkJni") {
+        dependsOn(checkBenchmarkJni)
+        from(benchmarkLibrary) { into("arm64-v8a") }
+        into(layout.buildDirectory.dir("generated/benchmarkJni"))
+    }
+    android.sourceSets.getByName("benchmark").jniLibs.srcDir(benchmarkJni.map { it.destinationDir })
+    tasks.matching { it.name == "preBenchmarkBuild" }.configureEach { dependsOn(benchmarkJni) }
+    tasks.register("verifyBenchmarkNative") {
+        group = "verification"
+        description = "Check that the benchmark APK has exactly the isolated release engine"
+        dependsOn("assembleBenchmark", checkBenchmarkJni)
+        val apk = layout.buildDirectory.file("outputs/apk/benchmark/app-benchmark.apk")
+        inputs.file(apk)
+        inputs.file(benchmarkLibrary)
+        doLast { verifyPackage(apk.get().asFile, "benchmark", benchmarkLibrary) }
+    }
+}
+
+if (benchmarking) {
+    val reportForHostTests = tasks.register<Sync>("copyBenchmarkReportForHostTests") {
+        from("src/androidTest/java/org/spoke/mail/InboxPerformanceReport.kt")
+        into(layout.buildDirectory.dir("generated/benchmarkHostTests"))
+    }
+    android.sourceSets["test"].java.srcDir(reportForHostTests.map { it.destinationDir })
+    android.sourceSets["test"].java.srcDir("src/benchmarkHostTest/java")
+    tasks.matching { it.name.startsWith("compile") && it.name.endsWith("UnitTestKotlin") }.configureEach {
+        dependsOn(reportForHostTests)
     }
 }

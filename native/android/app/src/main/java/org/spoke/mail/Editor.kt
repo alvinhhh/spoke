@@ -13,21 +13,23 @@ import kotlinx.coroutines.sync.withLock
 /** [action] is the button's label. [perform] runs when it is pressed. */
 internal class Notice(val text: String, val action: String? = null, val perform: () -> Unit = {})
 
-/** A proposed reply. It belongs to exactly one version of the draft and thread, and changes neither until used. */
-internal class Review(val suggestion: Suggestion, val basis: Draft, val thread: List<Message>) {
-    var text by mutableStateOf(suggestion.text)
-    /** Why the proposal can no longer be used. */
+/** A suggested message next to the draft and thread it was made for. It changes neither until someone uses it. */
+internal class Review(val proposal: Proposal, basis: Draft, val thread: List<Message>) {
+    var text by mutableStateOf(proposal.message)
+    /** Why the suggestion can no longer be used. */
     var stale by mutableStateOf<String?>(null)
-    val sources = suggestion.sourceIds.mapNotNull { id -> thread.find { it.id == id } }
+    /** What the person had already written. The suggestion replaces it. */
+    val own = BodyParts(basis.body).message.trim()
+    val sources = proposal.sourceIds.mapNotNull { id -> thread.find { it.id == id } }
     /** Figures that neither the thread nor the person's own text contains. */
-    val unsupported get() = unsupported(text, thread.flatMap { listOf(it.subject, it.body) } + basis.body)
+    val unsupported get() = unsupported(text, thread.flatMap { listOf(it.subject, it.body) } + own)
 }
 
 internal enum class Assist { Closed, Asking, Writing, Reviewing }
 
 /** One open draft. It keeps the account and thread it was created with. */
 internal class Editor(
-    private val host: Host, private val engine: Engine, private val scope: CoroutineScope,
+    private val host: Host, val engine: Engine, private val scope: CoroutineScope,
     val account: Account, draft: Draft, private val notify: (Notice) -> Unit,
 ) {
     var draft by mutableStateOf(draft); private set
@@ -35,30 +37,35 @@ internal class Editor(
     var from by mutableStateOf(account.email); private set
     var busy by mutableStateOf(false); private set
     var importing by mutableIntStateOf(0); private set
-    /** An error code. */
+    /** The error code of the last failed save. */
     var problem by mutableStateOf<String?>(null); private set
     /** Set once a send was tried, so half-typed addresses are not reported while typing. */
     var checked by mutableStateOf(false); private set
     private var stored by mutableLongStateOf(draft.revision)
-    val saved get() = draft.revision > 0 && stored == draft.revision
     private val writing = Mutex()
     private var timer: Job? = null
+    private var working: Job? = null
 
-    init {
-        scope.launch { from = try { engine.identity(draft) } catch (_: MailError) { account.email } }
-    }
+    /** Image tracking and the read receipt request. They belong to this draft, but are not part of its text. */
+    val tracking = DraftTracking(host, engine.tracking, scope, account, draft.id) { !busy }
+
+    /** The newest mail in the draft's thread, to read while writing. A reply can answer an earlier one. */
+    var latest by mutableStateOf<Message?>(null); private set
 
     fun edit(change: Draft.() -> Draft) {
         if (busy) return
-        replace(draft.change())
-        if (assist == Assist.Writing) cancelSuggestion()
-        review?.let { it.stale = "You changed the draft after this was written." }
+        val before = draft
+        draft = before.change().copy(id = before.id, accountId = before.accountId, threadId = before.threadId, revision = before.revision + 1)
+        writer?.changed()
+        pairedWriter?.changed()
+        // A suggestion depends on the message and its recipients. The rest can change during a review.
+        if (listOf(draft.to, draft.cc, draft.bcc, draft.body) != listOf(before.to, before.cc, before.bcc, before.body)) {
+            if (assist == Assist.Writing) cancelSuggestion()
+            review?.let { it.stale = "You changed the message or its recipients." }
+        }
         timer?.cancel()
         // Every save carries the files again, so wait for a longer pause when there are some.
         timer = scope.launch { delay(if (draft.attachments.sumOf { it.data.length } > 1_000_000) 1500 else 240); flush() }
-    }
-    private fun replace(next: Draft, after: Long = draft.revision) {
-        draft = next.copy(id = draft.id, accountId = draft.accountId, threadId = draft.threadId, revision = after + 1)
     }
 
     /** Saves without waiting. The write finishes even if the window closes. */
@@ -77,18 +84,11 @@ internal class Editor(
         catch (e: Exception) { problem = e.code; false }
     }
 
-    /** Keeps this version over the one that was saved elsewhere. */
-    fun keepMine() = resolve { other -> replace(draft, maxOf(draft.revision, other.revision)); store() }
-    fun useOther() = resolve { other -> draft = other; stored = other.revision; problem = null }
-    private fun resolve(action: suspend (Draft) -> Unit) = work {
-        action(engine.drafts(account.id).find { it.id == draft.id } ?: draft)
-    }
-
     private fun work(action: suspend () -> Unit) {
         if (busy) return
         busy = true
         timer?.cancel()
-        host.scope.launch {
+        working = host.scope.launch {
             try { action() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { notify(Notice(e.description())) }
@@ -99,44 +99,40 @@ internal class Editor(
     /** Set when closing failed because the draft could not be saved. */
     var unsaved by mutableStateOf(false)
     fun close(closed: () -> Unit) = work {
-        if (store()) { dismiss(); closed() } else unsaved = true
+        if (store() && tracking.settle()) { dismiss(); closed() } else unsaved = true
     }
     fun discard(closed: () -> Unit) = work {
-        writing.withLock { if (stored > 0) whenIdle { engine.discard(account.id, draft.id) } }
+        writing.withLock { engine.discard(account.id, draft.id) }
         dismiss(); closed()
     }
 
     val problems get() = draft.problems(account, host.now())
     /** Returns whether the draft can be queued. The screen shows [problems] if not. */
-    fun check(): Boolean { checked = true; return problems.isEmpty() && importing == 0 && !busy }
+    fun check(): Boolean { checked = true; return problems.isEmpty() && importing == 0 && !busy && tracking.shown != null }
 
     fun send(queued: (Outbox) -> Unit) = work {
-        if (draft.tidied() != draft) replace(draft.tidied())
+        val tidy = draft.tidied()
+        if (tidy != draft) draft = tidy.copy(revision = draft.revision + 1)
         if (!store()) return@work
-        val item = whenIdle { engine.queue(draft) }
+        if (!tracking.store()) { notify(Notice("Not sent. ${tracking.trouble}")); return@work }
+        val item = try { engine.queue(draft, from) } catch (e: MailError) {
+            // This version was just stored, so only the provider's copy can be in the way.
+            throw if (e.code == "conflict") MailError("draftConflict") else e
+        }
         dismiss(); queued(item)
     }
 
-    /** Uploading a draft to the provider holds it for a moment. Only a lasting conflict is worth reporting. */
-    private suspend fun <T> whenIdle(action: suspend () -> T): T {
-        repeat(6) {
-            try { return action() }
-            catch (e: MailError) {
-                if (e.code != "conflict") throw e
-                if (draft.id in engine.status(account.id).conflicts) throw MailError("draftConflict").also { problem = it.code }
-            }
-            delay(500)
-        }
-        return action()
-    }
-
-    fun attach(files: List<Uri>) {
+    fun attach(files: List<Uri>) = add(files.map { uri -> { room -> host.resolver.pick(uri, room) } })
+    /** Each entry reads one file of at most the given number of bytes. */
+    fun add(files: List<suspend (Long) -> Attachment>) {
         if (files.isEmpty()) return
         importing += files.size
         val limit = account.fileBudget
         scope.launch {
-            for (uri in files) try {
-                val file = host.resolver.pick(uri, draft.attachments.room(limit))
+            for (read in files) try {
+                val file = read(draft.attachments.room(limit))
+                // Edits are refused while the draft is being stored or replaced, and the file would be lost.
+                working?.join()
                 // The draft can have changed while the file was read.
                 if (!(draft.attachments + file).fits(limit)) throw account.fileLimit
                 edit { copy(attachments = attachments + file) }
@@ -144,6 +140,33 @@ internal class Editor(
             catch (e: Exception) { notify(Notice((if (e.code == "attachmentLimit") account.fileLimit else e).description())) }
             finally { importing-- }
         }
+    }
+
+    val canAskMac get() = account.sample && account.id == draft.accountId && draft.threadId != null
+    var pairedWriter by mutableStateOf<PairingWriter?>(null); private set
+    fun askMac() {
+        if (!canAskMac || busy || importing > 0 || writer != null || pairedWriter != null || assist != Assist.Closed) return
+        pairedWriter = PairingWriter(host, scope, engine.pairing, this, ::store, engine::thread, ::finishWriting)
+    }
+
+    val canUseEndpoint get() = account.sample && account.id == draft.accountId && engine.endpoints != null
+    var writer by mutableStateOf<EndpointWriter?>(null); private set
+    fun startWriting() {
+        if (!canUseEndpoint || busy || writer != null || pairedWriter != null || assist != Assist.Closed) return
+        writer = EndpointWriter(host, scope, checkNotNull(engine.endpoints), this)
+    }
+    fun stopWriting() {
+        writer?.cancel(); writer = null
+        pairedWriter?.cancel(); pairedWriter = null
+    }
+    fun finishWriting(body: String) {
+        val original = draft.body
+        stopWriting()
+        edit { copy(body = body) }
+        notify(Notice("Suggestion used", "Undo") {
+            if (draft.body == body) edit { copy(body = original) }
+            else notify(Notice("The message has changed since. Nothing was undone."))
+        })
     }
 
     // Suggestions
@@ -158,53 +181,57 @@ internal class Editor(
 
     fun suggest(text: String = instruction) {
         cancelSuggestion()
-        val value = draft
-        // The signature, forwarded mail and files stay out of the request, and stay as they are.
-        val basis = value.copy(body = BodyParts(value.body).message.trim(), attachments = emptyList())
+        val basis = draft
         assist = Assist.Writing
         suggestion = scope.launch {
             try {
-                val result = engine.suggest(basis, text.trim())
-                val next = Review(result, basis, value.key?.let { engine.thread(it) }.orEmpty())
+                val proposal = engine.suggest(basis, text.trim())
+                val next = Review(proposal, basis, basis.key?.let { engine.thread(it) }.orEmpty())
                 review = next; assist = Assist.Reviewing
-                delay(((result.expiresAt ?: return@launch) - host.now()).coerceAtLeast(0) * 1000)
+                delay((proposal.expiresAt - host.now()).coerceAtLeast(0) * 1000)
                 if (review === next && next.stale == null) next.stale = "This suggestion has expired."
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { assistProblem = e.description(); assist = Assist.Asking }
+            catch (e: Exception) { assistProblem = e.suggesting().description(); assist = Assist.Asking }
         }
     }
 
-    /** A proposal answers the thread as it was. New or edited mail makes it out of date. */
+    /** A suggestion answers the thread as it was. New or edited mail makes it out of date. */
+    private var threadRevisions: List<Pair<String, String>>? = null
     suspend fun threadChanged() {
-        val current = review ?: return
         val key = draft.key ?: return
-        fun content(messages: List<Message>) = messages.map { listOf(it.id, it.from, it.subject, it.body) }
+        fun received(messages: List<Message>) = messages.filter { it.folder != "drafts" }
+        fun content(messages: List<Message>) = received(messages).map { listOf(it.id, it.from, it.subject, it.body) }
         val now = try { engine.thread(key) } catch (_: MailError) { emptyList() }
+        val revisions = received(now).map { it.id to it.revision }
+        if (threadRevisions != null && revisions != threadRevisions) {
+            writer?.changed()
+            pairedWriter?.changed()
+        }
+        threadRevisions = revisions
+        latest = received(now).lastOrNull()
+        val current = review ?: return
         if (content(now) != content(current.thread) && current.stale == null) current.stale = "This thread has changed."
     }
 
-    /** Puts the reviewed text in the draft. The person's own version is stored first and can be restored. */
+    /** Puts the reviewed text in the draft. The engine checks it and stores the result in one step. */
     fun accept() {
         val current = review ?: return
         if (current.stale != null) return
         work {
-            val before = draft
-            if (!store()) return@work
-            val id = current.suggestion.proposalId
-            val applied = try {
-                if (id == null) current.basis.copy(body = current.text)
-                else engine.applySuggestion(id, current.basis, current.text.takeIf { it != current.suggestion.text })
-            } catch (e: MailError) {
-                if (e.code != "conflict") throw e
-                current.stale = "The draft or thread has changed."
-                return@work
+            // No save may run beside this one, or an older version could replace the result.
+            val (before, used) = writing.withLock {
+                val before = draft
+                val used = try {
+                    engine.applySuggestion(current.proposal.proposalId, before, current.text.takeIf { it != current.proposal.message })
+                } catch (e: MailError) {
+                    if (e.code !in setOf("conflict", "unavailable")) throw e.suggesting()
+                    current.stale = "The draft or thread has changed."
+                    return@work
+                }
+                draft = used; stored = used.revision; problem = null
+                before to used
             }
-            if (review !== current || draft != before) return@work
-            // Always newer than anything stored, so no earlier autosave can replace it.
-            replace(before.copy(body = BodyParts(before.body).with(applied.body)), maxOf(before.revision, applied.revision))
-            val used = draft
             review = null; assist = Assist.Closed; instruction = ""
-            store()
             notify(Notice("Suggestion used", "Undo") {
                 if (draft.body == used.body) edit { copy(body = before.body) }
                 else notify(Notice("The message has changed since. Nothing was undone."))
@@ -212,14 +239,27 @@ internal class Editor(
         }
     }
 
-    fun dismiss() { cancelSuggestion(); assist = Assist.Closed; instruction = "" }
+    fun dismiss() { stopWriting(); cancelSuggestion(); assist = Assist.Closed; instruction = "" }
     private fun cancelSuggestion() {
         suggestion?.cancel()
         assistProblem = null
-        val id = review?.suggestion?.proposalId
+        val id = review?.proposal?.proposalId
         review = null
         if (assist == Assist.Writing || assist == Assist.Reviewing) assist = Assist.Asking
-        // The proposal also expires on its own, so a failure here needs no report.
+        // The engine also drops it after a while, so a failure here needs no report.
         if (id != null) host.scope.launch { try { engine.cancelSuggestion(account.id, id) } catch (_: MailError) {} }
     }
+
+    // Last, because these read the state declared above.
+    init {
+        scope.launch { from = try { engine.identity(draft) } catch (_: MailError) { account.email } }
+        scope.launch { threadChanged() }
+    }
+}
+
+/** The engine uses these codes for more than suggestions, where they mean something else. */
+internal fun Throwable.suggesting(): Throwable = when (code) {
+    "denied" -> MailError("suggestionsOff")
+    "unavailable" -> MailError("instruction")
+    else -> this
 }

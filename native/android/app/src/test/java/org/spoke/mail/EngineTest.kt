@@ -71,15 +71,45 @@ class EngineTest {
         assertEquals(4, fake.ids.size)
     }
 
-    @Test fun rejectsCrossAccountRepliesBeforeEditingOrRequestingSuggestions() = runBlocking {
-        val fake = Fake { ok("""{"id":"r","accountId":"personal","threadId":"quote"}""") }
-        val engine = Engine(fake, 1)
-        val mismatch = runCatching { engine.compose("work", Mode.reply, "quote") }.exceptionOrNull()
-        assertEquals("wrongAccount", (mismatch as MailError).code)
-        val wrong = Draft("r", "personal", "quote")
-        val denied = runCatching { engine.suggest(ThreadKey("work", "quote"), "Reply", wrong) }.exceptionOrNull()
-        assertEquals("wrongAccount", (denied as MailError).code)
-        assertEquals(1, fake.ids.size)
+    @Test fun mailServersUseExactlyTheAgreedFields() = runBlocking {
+        val known = """{"provider":"imap","email":"name@icloud.com","username":"name","incomingHost":"imap.mail.me.com","incomingPort":993,
+            "smtpUsername":"name@icloud.com","smtpHost":"smtp.mail.me.com","smtpPort":587,"startTls":true}"""
+        fun account(id: String, provider: String) = ok("""{"id":"$id","provider":"$provider","email":"name@icloud.com","name":"","aliases":[],"signature":"","sample":false}""")
+        var connected = account("imap-1", "imap")
+        val requests = mutableListOf<JsonObject>()
+        val engine = Engine(Fake { request ->
+            requests += request
+            when (request.getValue("op").jsonPrimitive.content) {
+                "mailSettings" -> ok(if (requests.size == 1) """{"provider":"imap","settings":$known,"restriction":null}""" else """{"provider":null,"settings":null,"restriction":"bridge"}""")
+                "connectStandard" -> connected
+                "serverSettings" -> ok(known)
+                else -> ok("""{"more":true,"changed":3,"incomplete":true}""")
+            }
+        }, 1)
+        val servers = engine.mailSettings("name@icloud.com").settings!!
+        assertEquals(MailSettings(restriction = "bridge"), engine.mailSettings("name@pm.me"))
+        assertEquals(Provider.imap, engine.connectStandard(servers, "secret").provider)
+        engine.connectStandard(servers, "secret", "imap-1")
+        assertEquals(servers, engine.serverSettings("imap-1"))
+        assertEquals(SyncResult(more = true, changed = 3), engine.syncStandard("imap-1", "secret", background = false))
+        assertEquals(listOf("""{"op":"mailSettings","email":"name@icloud.com"}""", """{"op":"mailSettings","email":"name@pm.me"}""",
+            """{"op":"connectStandard","settings":$known,"appPassword":"secret"}""",
+            """{"op":"connectStandard","settings":$known,"appPassword":"secret","expectedId":"imap-1"}""",
+            """{"op":"serverSettings","accountId":"imap-1"}""",
+            """{"op":"syncStandard","accountId":"imap-1","appPassword":"secret","background":false}""").map(Json::parseToJsonElement), requests)
+        for ((id, provider) in listOf("imap-2" to "imap", "imap-1" to "pop3", "imap-1" to "gmail")) {
+            connected = account(id, provider)
+            try { engine.connectStandard(servers, "secret", "imap-1"); fail() } catch (e: MailError) { assertEquals("wrongAccount", e.code) }
+        }
+    }
+
+    @Test fun rejectsDraftsOfAnotherAccount() = runBlocking {
+        val engine = Engine(Fake { ok("""{"id":"r","accountId":"personal","threadId":"quote","revision":9}""") }, 1)
+        val draft = Draft("r", "work", "quote")
+        for (call in listOf<suspend () -> Any>({ engine.compose("work", Mode.reply, "quote") }, { engine.openDraft("work", "r") },
+            { engine.save(draft) }, { engine.applySuggestion("p", draft) })) {
+            assertEquals("wrongAccount", runCatching { call() }.exceptionOrNull()?.code)
+        }
         engine.close()
     }
 
@@ -133,12 +163,40 @@ class EngineTest {
             assertTrue(input.getValue("attachments").jsonArray.isEmpty())
             assertEquals(JsonPrimitive(8), input["revision"])
             assertEquals(JsonPrimitive("work"), request["accountId"])
-            ok("""{"text":"Proposed","sourceIds":["second"],"revision":8}""")
+            ok("""{"proposalId":"p","text":"Proposed\n\n-- \nAlex","message":"Proposed","sourceIds":["second"],"revision":8,"expiresAt":900}""")
         }, 1)
-        val result = engine.suggest(ThreadKey("work", "quote"), "Shorten", draft)
+        val result = engine.suggest(draft, "Shorten")
         assertEquals("Original", draft.body)
         assertEquals(listOf(file), draft.attachments)
-        assertEquals(listOf("second"), result.sourceIds)
+        assertEquals(Proposal("p", "Proposed", listOf("second"), 8, 900), result)
+        engine.close()
+    }
+
+    @Test fun appliedSuggestionCarriesTheWholeDraftAndMustBeNewer() = runBlocking {
+        val draft = Draft("reply", "work", "quote", body = "Original", attachments = listOf(Attachment("a.txt", "text/plain", "YWJj")), revision = 8)
+        var revision = 9
+        val engine = Engine(Fake { request ->
+            assertEquals(listOf("applySuggestion", "work", "p", "Edited"),
+                listOf("op", "accountId", "proposalId", "editedBody").map { request.getValue(it).jsonPrimitive.content })
+            val input = request.getValue("draft").jsonObject
+            assertEquals(1, input.getValue("attachments").jsonArray.size)
+            ok(JsonObject(input + mapOf("body" to JsonPrimitive("Edited"), "revision" to JsonPrimitive(revision))).toString())
+        }, 1)
+        assertEquals(draft.copy(body = "Edited", revision = 9), engine.applySuggestion("p", draft, "Edited"))
+        revision = 8
+        assertEquals("conflict", runCatching { engine.applySuggestion("p", draft, "Edited") }.exceptionOrNull()?.code)
+        engine.close()
+    }
+
+    @Test fun readsEveryPageOfDrafts() = runBlocking {
+        val engine = Engine(Fake { request ->
+            val offset = request.getValue("offset").jsonPrimitive.int
+            val rows = (offset until minOf(offset + 200, 450)).joinToString {
+                """{"id":"d$it","accountId":"work","updated":5,"revision":1,"subject":"","to":"","hasAttachments":false}"""
+            }
+            ok("""{"rows":[$rows],"more":${offset < 400}}""")
+        }, 1)
+        assertEquals(450, engine.draftRows().size)
         engine.close()
     }
 
@@ -164,17 +222,16 @@ class EngineTest {
         engine.close()
     }
 
-    @Test fun accountScopedDraftsAndOutboxRejectForeignData() = runBlocking {
+    @Test fun accountScopedListsRejectForeignData() = runBlocking {
         val fake = Fake { request ->
-            if (request["op"] == JsonPrimitive("drafts"))
-                ok("""[{"accountId":"work","id":"a"}]""")
+            if (request["op"] == JsonPrimitive("list"))
+                ok("""{"rows":[{"accountId":"work","threadId":"t","sender":"","subject":"","preview":"","at":1,"unread":false,"starred":false,
+                    "count":1,"hasAttachments":false,"category":"","reason":"","folder":"inbox"}],"more":false,"incomplete":false,"offline":false,"version":1}""")
             else ok("""[{"accountId":"work","draftId":"a","subject":"","due":5,"state":"uncertain"}]""")
         }
         val engine = Engine(fake, 1)
-        val drafts = runCatching { engine.drafts("personal") }.exceptionOrNull()
-        val outbox = runCatching { engine.outbox("personal") }.exceptionOrNull()
-        assertEquals("wrongAccount", (drafts as MailError).code)
-        assertEquals("wrongAccount", (outbox as MailError).code)
+        assertEquals("wrongAccount", runCatching { engine.list("personal") }.exceptionOrNull()?.code)
+        assertEquals("wrongAccount", runCatching { engine.outbox("personal") }.exceptionOrNull()?.code)
         engine.close()
     }
 }

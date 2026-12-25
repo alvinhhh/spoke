@@ -1,0 +1,296 @@
+package org.spoke.mail
+
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
+import android.view.FrameMetrics
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.PixelCopy
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
+import androidx.annotation.RequiresApi
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.core.view.children
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleCallback
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+internal fun <T> onMain(action: () -> T): T {
+    var result: Result<T>? = null
+    InstrumentationRegistry.getInstrumentation().runOnMainSync { result = runCatching(action) }
+    return checkNotNull(result).getOrThrow()
+}
+
+/**
+ * The frames after one input. [ready] cheaply asks whether the app has its result. [find] then looks for it on the screen
+ * and returns its place. Only the main thread changes a watch.
+ */
+internal class PerformanceWatch(val ready: () -> Boolean, val find: () -> Rect?) {
+    val shown = CountDownLatch(1)
+    var place: Rect? = null
+    /** The first frame with the content: its number, the end of its layout and when it was committed. */
+    var frame = 0L
+    var laidOut = 0L
+    var committed = 0L
+    var checks = 0L
+    var misses = 0
+    val copies = mutableListOf<Pair<Long, Bitmap>>()
+    var copying = false
+    var again = false
+    var last: CountDownLatch? = null
+}
+
+/** The app's window as a person has it: what is on it, where to touch it and when a frame reached it. */
+@RequiresApi(29)
+internal class PerformanceScreen {
+    private companion object {
+        /** Longer than any fade needs to become readable. */
+        const val COPIES = 400_000_000L
+        /** Longer than the fade itself. */
+        const val SETTLE = 500L
+        const val REST = 250_000_000L
+        const val PATIENCE = 10_000L
+    }
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val main = Handler(Looper.getMainLooper())
+    private val helper = Handler(HandlerThread("performance").apply { start() }.looper)
+    lateinit var activity: MainActivity; private set
+    private val decor get() = activity.window.decorView
+    val shell get() = ViewModelProvider(activity, Shell.Factory)[Shell::class.java]
+    val mail get() = checkNotNull(shell.mailbox) { "The mailbox is not open." }
+
+    // The monitor keeps only a weak reference.
+    private val created = ActivityLifecycleCallback { activity, stage ->
+        if (activity is MainActivity && stage == Stage.CREATED) attach(activity)
+    }
+    init { ActivityLifecycleMonitorRegistry.getInstance().addLifecycleCallback(created) }
+
+    @Volatile private var watch: PerformanceWatch? = null
+    @Volatile private var drawn = 0L
+    private var frames = 0L
+    private val metrics = ConcurrentLinkedQueue<FrameMetrics>()
+    /** When the window last got a finger that lifts or a key that goes down. */
+    @Volatile var received = 0L; private set
+
+    private fun attach(activity: MainActivity) {
+        this.activity = activity
+        val window = activity.window
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val app = window.callback
+        window.callback = object : Window.Callback by app {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked == MotionEvent.ACTION_UP) received = System.nanoTime()
+                return app.dispatchTouchEvent(event)
+            }
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (event.action == KeyEvent.ACTION_DOWN) received = System.nanoTime()
+                return app.dispatchKeyEvent(event)
+            }
+        }
+        window.decorView.viewTreeObserver.addOnPreDrawListener { beforeDraw(); true }
+        window.addOnFrameMetricsAvailableListener({ _, frame, _ -> if (watch != null) metrics += FrameMetrics(frame) }, helper)
+    }
+
+    // Frames
+
+    /** Compose lays out while it draws, which comes after this. Asking for the layout now does the same work a little earlier. */
+    private fun beforeDraw() {
+        drawn = System.nanoTime()
+        val watch = watch ?: return
+        val number = ++frames
+        if (watch.place == null && watch.ready()) {
+            compose().measureAndLayoutForTest()
+            val began = System.nanoTime()
+            val place = watch.find()
+            watch.laidOut = System.nanoTime()
+            watch.checks += watch.laidOut - began
+            if (place == null) watch.misses++
+            else { watch.frame = number; watch.place = Rect(place).apply { bottom = min(bottom, top + dp(96)) } }
+        }
+        decor.viewTreeObserver.registerFrameCommitCallback { committed(watch, number) }
+    }
+    private fun committed(watch: PerformanceWatch, number: Long) {
+        if (watch !== this.watch) return
+        val now = System.nanoTime()
+        if (watch.place == null || number < watch.frame) return
+        if (watch.committed == 0L) { watch.committed = now; watch.shown.countDown() }
+        if (now - watch.committed < COPIES) copy(watch)
+    }
+
+    /**
+     * Reads the content back from the screen without blocking the main thread. Callback completion is a conservative
+     * upper bound on when the copied content was visible.
+     */
+    private fun copy(watch: PerformanceWatch) {
+        if (watch.copying) { watch.again = true; return }
+        val place = checkNotNull(watch.place)
+        watch.copying = true
+        helper.post {
+            val bitmap = Bitmap.createBitmap(max(1, place.width() / 2), max(1, place.height() / 2), Bitmap.Config.ARGB_8888)
+            // PixelCopy can move the rectangle it is given.
+            try { PixelCopy.request(activity.window, Rect(place), bitmap, { result -> copied(watch, bitmap, result) }, main) }
+            catch (_: IllegalArgumentException) { main.post { copied(watch, bitmap, PixelCopy.ERROR_SOURCE_INVALID) } }
+        }
+    }
+    private fun copied(watch: PerformanceWatch, bitmap: Bitmap, result: Int) {
+        watch.copying = false
+        if (result == PixelCopy.SUCCESS) watch.copies += System.nanoTime() to bitmap else {
+            bitmap.recycle()
+            if (watch === this.watch) watch.again = true
+        }
+        if (watch.again) { watch.again = false; copy(watch) } else watch.last?.countDown()
+    }
+
+    fun watch(ready: () -> Boolean, find: () -> Rect?) = onMain {
+        metrics.clear(); received = 0
+        PerformanceWatch(ready, find).also { watch = it }
+    }
+    /** Lets animations finish, copies the result once more and stops watching. */
+    fun settle(watch: PerformanceWatch): List<PerformanceLook> {
+        if (watch.place != null) {
+            Thread.sleep(SETTLE)
+            val last = CountDownLatch(1)
+            onMain { watch.last = last; copy(watch) }
+            val copied = last.await(PATIENCE, TimeUnit.MILLISECONDS)
+            onMain { this.watch = null }
+            check(copied) { "The screen could not be copied." }
+        }
+        onMain { this.watch = null }
+        return watch.copies.map { (at, bitmap) ->
+            val pixels = IntArray(bitmap.width * bitmap.height)
+            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            bitmap.recycle()
+            PerformanceLook(at, pixels)
+        }
+    }
+    fun frame(at: Long, from: Long): PerformanceFrame? = metrics.firstOrNull { frame ->
+        val began = frame.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP)
+        at in began..began + frame.getMetric(FrameMetrics.TOTAL_DURATION)
+    }?.run {
+        val began = getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP) - from
+        PerformanceFrame(began, began + getMetric(FrameMetrics.TOTAL_DURATION), getMetric(FrameMetrics.UNKNOWN_DELAY_DURATION),
+            getMetric(FrameMetrics.INPUT_HANDLING_DURATION), getMetric(FrameMetrics.ANIMATION_DURATION),
+            getMetric(FrameMetrics.LAYOUT_MEASURE_DURATION), getMetric(FrameMetrics.DRAW_DURATION), getMetric(FrameMetrics.SYNC_DURATION),
+            getMetric(FrameMetrics.COMMAND_ISSUE_DURATION), getMetric(FrameMetrics.SWAP_BUFFERS_DURATION))
+    }
+
+    // What is on the screen. Call these on the main thread.
+
+    private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).roundToInt()
+    private fun compose(): ViewRootForTest {
+        fun find(view: View): ViewRootForTest? =
+            view as? ViewRootForTest ?: (view as? ViewGroup)?.children?.firstNotNullOfOrNull(::find)
+        return checkNotNull(find(decor)) { "The window has no Compose content." }
+    }
+    /** Every control, row and text, each with everything that belongs to it. */
+    private fun nodes(): Sequence<SemanticsNode> {
+        fun all(node: SemanticsNode): Sequence<SemanticsNode> =
+            sequenceOf(node) + node.children.asSequence().filter { it.layoutInfo.isPlaced }.flatMap(::all)
+        return all(compose().semanticsOwner.rootSemanticsNode)
+    }
+    private fun SemanticsNode.texts() = config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+    /** The part of a node that is inside the window and its list. */
+    private fun SemanticsNode.place(): Rect? = boundsInWindow.run { Rect(left.roundToInt(), top.roundToInt(), right.roundToInt(), bottom.roundToInt()) }
+        .takeUnless { it.isEmpty }
+
+    /** Where each conversation is. Null unless the rows on screen are a part of [expected], in order and without a gap. */
+    fun rows(expected: List<Row>): Map<ThreadKey, Rect>? {
+        val shown = nodes().filter { SemanticsActions.CustomActions in it.config }
+            .mapNotNull { node -> node.place()?.let { it to node.texts() } }.sortedBy { it.first.top }.toList()
+        fun matches(row: Row, texts: List<String>) = row.sender in texts && row.subject.ifBlank { "No subject" } in texts &&
+            (row.preview.isBlank() || row.preview in texts)
+        val start = (0..expected.size - shown.size).firstOrNull { start -> shown.indices.all { matches(expected[start + it], shown[it].second) } }
+        if (start == null || shown.isEmpty()) return null
+        return shown.withIndex().associate { (index, row) -> expected[start + index].key to row.first }
+    }
+    /** Where the text of the first message is, under the right subject. A closed message shows its text on one line. */
+    fun conversation(messages: List<Message>): Rect? {
+        val texts = nodes().filter { SemanticsProperties.Text in it.config }.toList()
+        val subject = messages.last().subject.ifBlank { "No subject" }
+        if (texts.none { SemanticsProperties.Heading in it.config && subject in it.texts() && it.place() != null }) return null
+        val first = messages.first()
+        val text = splitQuote(first.body).first
+        val open = first.unread || messages.size <= 3
+        return texts.firstOrNull { (if (open) text else text.replace(Regex("\\s+"), " ")) in it.texts() }?.place()
+    }
+    fun button(name: String): Rect? = nodes().firstOrNull { node ->
+        val config = node.config
+        SemanticsActions.OnClick in config && SemanticsProperties.Disabled !in config &&
+            (name in config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() || name in node.texts())
+    }?.place()
+    fun typing() = nodes().any { SemanticsActions.SetText in it.config && it.config.getOrNull(SemanticsProperties.Focused) == true }
+
+    // Between measurements. Call these on the test's own thread.
+
+    fun <T : Any> wait(what: String, find: () -> T?): T {
+        val limit = SystemClock.uptimeMillis() + PATIENCE
+        while (true) {
+            onMain(find)?.let { return it }
+            check(SystemClock.uptimeMillis() < limit) { "Waited too long for $what." }
+            Thread.sleep(20)
+        }
+    }
+    /** Waits until nothing loads, nothing moves and no other window is in front. */
+    fun rest() {
+        val from = System.nanoTime()
+        wait("the screen to come to rest") {
+            if (!mail.reading && decor.hasWindowFocus() && System.nanoTime() - max(drawn, from) > REST) Unit else null
+        }
+    }
+    /** Scrolls a conversation to about the third place, clear of bars and notices, and returns where it is. */
+    fun reveal(key: ThreadKey, rows: List<Row>): Rect {
+        onMain {
+            val (list, index) = nodes().map { it.config }.filter { SemanticsActions.ScrollToIndex in it }.firstNotNullOf { list ->
+                list.getOrNull(SemanticsProperties.IndexForKey)?.invoke(listOf(key.accountId, key.threadId))?.takeIf { it >= 0 }?.let { list to it }
+            }
+            checkNotNull(list[SemanticsActions.ScrollToIndex].action)(max(0, index - 2))
+        }
+        rest()
+        val place = checkNotNull(onMain { rows(rows)?.get(key) }) { "The row to touch is not on the screen." }
+        check(place.height() >= dp(48) && place.bottom < decor.height * 3 / 4) { "The row to touch is not clear of the edge." }
+        return place
+    }
+    fun close() {
+        val old = activity
+        onMain { old.finish() }
+        wait("the window to close") { if (old.isDestroyed) Unit else null }
+    }
+
+    // Input. Each returns the moment just before Android is asked to deliver it.
+
+    fun tap(place: Rect): Long {
+        val window = onMain { IntArray(2).also(decor::getLocationOnScreen) }
+        val began = SystemClock.uptimeMillis()
+        fun finger(action: Int) = MotionEvent.obtain(began, SystemClock.uptimeMillis(), action,
+            window[0] + place.exactCenterX(), window[1] + place.exactCenterY(), 0)
+        instrumentation.sendPointerSync(finger(MotionEvent.ACTION_DOWN))
+        Thread.sleep(60)
+        val lift = finger(MotionEvent.ACTION_UP)
+        val from = System.nanoTime()
+        instrumentation.sendPointerSync(lift)
+        return from
+    }
+    fun type(letter: Char): Long {
+        val from = System.nanoTime()
+        instrumentation.sendStringSync(letter.toString())
+        return from
+    }
+}

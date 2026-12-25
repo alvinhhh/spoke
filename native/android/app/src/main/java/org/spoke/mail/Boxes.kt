@@ -1,174 +1,271 @@
 package org.spoke.mail
 
 import android.app.Activity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
-/** A top-level screen other than mail. */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun Plain(title: String, messages: SnackbarHostState, modifier: Modifier = Modifier,
-                               navigation: @Composable () -> Unit = {}, content: @Composable () -> Unit) {
-    Scaffold(modifier, topBar = { TopAppBar(title = { Text(title, Modifier.semantics { heading() }) }) },
-        bottomBar = navigation, snackbarHost = { SnackbarHost(messages) }) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
-            Box(Modifier.widthIn(max = ReadingWidth)) { content() }
-        }
-    }
-}
+// Drafts and outbox
 
-@Composable internal fun Drafts(vm: Mailbox) {
-    LazyColumn(Modifier.fillMaxSize()) {
-        if (vm.drafts.isEmpty()) item { Empty("No drafts") }
-        items(vm.drafts, key = { it.id }) { draft ->
-            Column(Modifier.fillMaxWidth().clickable(onClickLabel = "Edit draft") { vm.edit(draft) }.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                Text(draft.to.ifBlank { "No recipient" }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(draft.subject.ifBlank { "No subject" }, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val text = BodyParts(draft.body).message.trim()
-                if (text.isNotEmpty()) Text(text.replace('\n', ' '), style = MaterialTheme.typography.bodyMedium, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                AccountName(vm, draft.accountId, Modifier.padding(top = 4.dp))
-                if (vm.conflicted(draft)) Problem("The provider has a different version of this draft.")
-            }
-            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-        }
-    }
-}
+/** Neither problem keeps a draft from being edited, sent or discarded. */
+internal const val MISSING_DRAFT = "The provider’s draft is missing. This copy is saved on this device."
+internal const val REJECTED_DRAFT = "The provider did not accept this draft. This copy is saved on this device."
 
-@Composable internal fun OutboxList(vm: Mailbox) {
-    val clock = rememberClock()
-    LazyColumn(Modifier.fillMaxSize()) {
-        if (vm.outbox.isEmpty()) item { Empty("Nothing waiting to send") }
-        else item {
-            Text("Mail leaves from this device while it is online. Android can delay it.", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        items(vm.outbox, key = { it.draftId }) { item ->
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-                Text(item.subject.ifBlank { "No subject" }, style = MaterialTheme.typography.titleMedium)
-                AccountName(vm, item.accountId)
-                when (item.state) {
-                    "queued" -> {
-                        Text("Sends ${clock.full(item.due)}", style = MaterialTheme.typography.bodyMedium)
-                        TextButton(onClick = { vm.recover(item) }) { Text("Stop and edit") }
-                    }
-                    "sending" -> Text("Sending now", style = MaterialTheme.typography.bodyMedium)
-                    "failed" -> Problem("Not sent. The provider did not accept this message.", action = "Edit and send again") { vm.recover(item) }
-                    // Sending it again could deliver it twice, so the only safe step is to look.
-                    else -> Problem("Delivery not confirmed. It may have been sent. Look in Sent before writing it again.", action = "Open Sent") {
-                        vm.choose(item.accountId, Folder.sent)
-                    }
+internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
+    problem(vm)
+    val drafts = vm.shownDrafts
+    if (drafts.isEmpty() && vm.boxProblem == null) item("empty") { Empty("No drafts") }
+    items(drafts, { arrayListOf(it.accountId, it.id) }) { draft ->
+        Column(Modifier.animateItem().fillMaxWidth().clickable(onClickLabel = "Edit draft") { vm.edit(draft) }.padding(horizontal = Edge)) {
+            Entry(vm, draft.accountId, draft.to.ifBlank { "No recipient" }, draft.subject.ifBlank { "No subject" },
+                time = clock.brief(draft.updated, vm.minute), fullTime = clock.full(draft.updated), files = draft.hasAttachments)
+            when (vm.trouble(draft.accountId, draft.id)) {
+                "conflict" -> Problem("Also changed on another device. Open it to choose a version.")
+                "missing" -> Problem(MISSING_DRAFT, action = "Upload again", other = "Open Sent" to { vm.openSent(draft.accountId) }) {
+                    vm.upload(draft.accountId, draft.id)
                 }
+                "rejected" -> Problem(REJECTED_DRAFT)
             }
-            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
         }
     }
 }
-/** Messages that need a decision. */
-internal val Mailbox.stuck get() = outbox.count { it.state == "failed" || it.state == "uncertain" }
 
-@Composable private fun Empty(text: String) = Text(text, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyLarge)
+internal fun LazyListScope.outbox(vm: Mailbox, clock: Clock) {
+    problem(vm)
+    val waiting = vm.shownOutbox
+    if (waiting.isEmpty() && vm.boxProblem == null) item("empty") { Empty("Nothing waiting to send") }
+    items(waiting, { it.draftId }) { item -> OutboxItem(vm, item, clock, Modifier.animateItem()) }
+}
 
-@Composable private fun Toggle(title: String, checked: Boolean, detail: String? = null, change: (Boolean) -> Unit) =
-    Line(title, Modifier.toggleable(checked, role = Role.Switch, onValueChange = change), detail, trailing = {
-        Switch(checked, onCheckedChange = null, Modifier.padding(start = 16.dp))
-    })
+private fun LazyListScope.problem(vm: Mailbox) {
+    val code = vm.boxProblem ?: return
+    item("problem") { Problem(MailError(code).description, Modifier.padding(horizontal = Edge), "Try again", perform = vm::loadBoxes) }
+}
 
-@Composable internal fun SettingsList(vm: Mailbox) {
+@Composable private fun OutboxItem(vm: Mailbox, item: Outbox, clock: Clock, modifier: Modifier) {
+    var again by remember { mutableStateOf(false) }
+    val send = vm.uncertain(item)
+    Column(modifier.fillMaxWidth().padding(horizontal = Edge)) {
+        Entry(vm, item.accountId, item.subject.ifBlank { "No subject" }, when (item.state) {
+            "queued" -> if (item.due > vm.minute) "Sends ${clock.sent(item.due, vm.minute)}" else "Waiting to send"
+            "sending" -> "Sending now"
+            "failed" -> "Not sent"
+            else -> "Delivery not confirmed"
+        })
+        when (item.state) {
+            "queued" -> TextButton(onClick = { vm.recover(item) }, Flush) { Text("Stop and edit") }
+            "sending" -> {}
+            "failed" -> Problem("The provider did not accept this message.", action = "Edit and send again") { vm.recover(item) }
+            else -> {
+                // Sending it again could deliver it twice, so looking comes first. Mail servers need not keep a copy in Sent.
+                val copied = vm.account(item.accountId)?.provider?.standard != true
+                val edit = send?.let { "Edit it again" to { again = true } }
+                val text = when {
+                    send?.replied == true -> "It may have been sent. A recipient has replied to it."
+                    copied -> "It may have been sent. Check Sent first."
+                    else -> "It may have been sent. Sent might not show it, so ask the recipient first."
+                }
+                if (copied) Problem(text, action = "Open Sent", other = edit) { vm.openSent(item.accountId) }
+                else Problem(text, action = edit?.first) { again = true }
+            }
+        }
+    }
+    if (again && send != null) Confirm("Edit this message again?",
+        "It may already have been delivered. If you send it again, people could receive it twice.", "Edit again", { again = false }) { vm.editAgain(send) }
+}
+
+// Settings
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable internal fun SettingsPage(vm: Mailbox, messages: SnackbarHostState, modifier: Modifier = Modifier) {
     val activity = LocalActivity.current
     val settings = vm.settings
+    val scroll = rememberScrollState()
     var left by remember { mutableStateOf(false) }
     var right by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-        Section("Accounts")
-        vm.accounts.forEach { AccountSettings(vm, it, activity) }
-        if (!vm.sample) SignInOptions(vm, activity, first = false)
-        Section("Mail list")
-        Toggle("Compact rows", settings.compact, "Hides message previews") { vm.change(settings.copy(compact = it)) }
-        Line("Swipe right", detail = settings.right.title) { right = true }
-        Line("Swipe left", detail = settings.left.title) { left = true }
-        Section("Sample mail")
-        if (vm.sample) Line("Close sample mail", detail = "You are using made-up mail. Nothing is sent.") { vm.leaveSample() }
-        else Line("Open sample mail", detail = "Made-up mail, kept apart from your accounts") { vm.openSample() }
+    var licenses by rememberSaveable { mutableStateOf(false) }
+    var pairing by rememberSaveable { mutableStateOf(false) }
+    if (pairing && vm.sample) { PairingPage(vm.pairing, messages, modifier, close = { pairing = false }); return }
+    var counting by rememberSaveable { mutableStateOf<String?>(null) }
+    val labeling = vm.labeling
+    val counted = counting?.let(vm::account)
+    if (licenses) { LicensesPage(modifier) { licenses = false }; return }
+    var tracked by rememberSaveable { mutableStateOf<String?>(null) }
+    tracked?.let(vm::account)?.let { TrackingPage(vm, it, messages, modifier) { tracked = null }; return }
+    if (labeling != null) { LabelsPage(vm, labeling, messages, modifier); return }
+    vm.writing.page?.let { WritingPage(vm, vm.writing, it, messages, modifier); return }
+    if (counted != null) { RecordPage(vm, counted, messages, modifier) { counting = null }; return }
+    if (vm.changingAddress) AlertDialog(onDismissRequest = {}, title = { Text("Updating address…") }, confirmButton = {})
+    Scaffold(modifier, topBar = {
+        Bar(scroll.canScrollBackward) {
+            TopAppBar(title = { Text("Settings", Modifier.semantics { heading() }) }, navigationIcon = {
+                Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = vm::back)
+            })
+        }
+    }, bottomBar = {
+        // Keep actions from the previous page clear of the last visible account.
+        if (messages.currentSnackbarData != null) SnackbarHost(messages, Modifier.navigationBarsPadding())
+    }) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll).padding(bottom = 24.dp)) {
+            Section("Accounts")
+            vm.accounts.forEach { AccountSettings(vm, it, activity) }
+            if (!vm.sample) SignInOptions(vm, activity)
+            Section("Suggestions")
+            Text("Summaries and replies, written on this device", Modifier.padding(horizontal = Edge, vertical = 4.dp),
+                MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            WritingSettings(vm, vm.writing)
+            if (vm.sample) PairingLine { pairing = true }
+            vm.endpoints?.let { client ->
+                Section("Composer endpoints")
+                vm.accounts.filter { it.sample }.forEach { account -> EndpointSettings(client, account) }
+            }
+            Section("Delivery tracking")
+            vm.accounts.forEach { TrackingLine(vm, it) { tracked = it.id } }
+            vm.alerts?.let { ReminderAlertSettings(vm, it) }
+            Section("Mail list")
+            Toggle("Compact rows", settings.compact) { vm.change(settings.copy(compact = it)) }
+            Line("Swipe right", detail = settings.right.title) { right = true }
+            Line("Swipe left", detail = settings.left.title) { left = true }
+            Section(ORGANIZE)
+            LabelSettings(vm)
+            Section("Inbox Zero")
+            RecordSettings(vm) { counting = it }
+            if (vm.signingIn == null && !vm.changingAddress) {
+                Section("Sample mail")
+                if (vm.sample) Line("Close sample mail", detail = "Mail delivery is simulated.") { vm.leaveSample() }
+                else Line("Open sample mail", detail = "Kept apart from your accounts") { vm.openSample() }
+            }
+            Section("About")
+            HelpLinks(vm)
+            Line("Open-source licenses") { licenses = true }
+        }
     }
     val swipes = Swipe.entries.map { it to it.title }
     if (left) Choice("Swipe left", swipes, settings.left, dismiss = { left = false }) { vm.change(settings.copy(left = it)) }
     if (right) Choice("Swipe right", swipes, settings.right, dismiss = { right = false }) { vm.change(settings.copy(right = it)) }
 }
 
-@Composable private fun Section(title: String) = Heading(title, Modifier.padding(horizontal = 16.dp).padding(top = 24.dp, bottom = 4.dp))
+/** The notices that the licenses of the software in this app ask for. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun LicensesPage(modifier: Modifier, close: () -> Unit) {
+    val assets = LocalContext.current.assets
+    val parts by produceState<List<String>?>(null, assets) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                assets.open("ThirdPartyNotices.txt").bufferedReader().use { it.readText() }
+                    .split(Regex("\n{2,}")).filter { it.isNotBlank() }
+            } catch (_: IOException) { emptyList() }
+        }
+    }
+    val list = rememberLazyListState()
+    BackHandler(onBack = close)
+    Scaffold(modifier, topBar = {
+        Bar(list.canScrollBackward) {
+            TopAppBar(title = { Text("Open-source licenses", Modifier.semantics { heading() }) }, navigationIcon = {
+                Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = close)
+            })
+        }
+    }) { padding ->
+        LazyColumn(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()), list, PaddingValues(Edge, 8.dp, Edge, padding.calculateBottomPadding() + 24.dp)) {
+            if (parts == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            else if (parts.isNullOrEmpty()) item { Text("Couldn’t open the bundled notices.") }
+            items(parts.orEmpty()) { SelectionContainer { Text(it, Modifier.padding(bottom = 12.dp), style = MaterialTheme.typography.bodySmall) } }
+        }
+    }
+}
+
+@Composable internal fun Section(title: String) = Heading(title, Modifier.padding(horizontal = Edge).padding(top = 24.dp, bottom = 4.dp))
+
+@Composable internal fun Toggle(title: String, checked: Boolean, modifier: Modifier = Modifier, change: (Boolean) -> Unit) =
+    Line(title, modifier.toggleable(checked, role = Role.Switch, onValueChange = change), trailing = {
+        Switch(checked, onCheckedChange = null, Modifier.padding(start = 16.dp))
+    })
 
 @Composable private fun AccountSettings(vm: Mailbox, account: Account, activity: Activity?) {
     val problem = vm.sync.health[account.id]?.problem
-    Column(Modifier.padding(horizontal = 16.dp).padding(top = 8.dp)) {
-        AccountName(vm, account.id)
-        Text(account.email, style = MaterialTheme.typography.bodyLarge)
-        if (problem != null) Problem(MailError(problem).description)
-    }
-    Toggle("Suggestions", account.id in vm.assisted, "Summaries and reply drafts, written on this device") { vm.allowSuggestions(account.id, it) }
-    if (!account.sample) FlowRow(Modifier.padding(horizontal = 4.dp)) {
+    val label = vm.labels.getValue(account.id)
+    Line(label, detail = account.email.takeIf { it != label })
+    if (problem != null && problem != "addressChanged") Problem(MailError(problem).description, Modifier.padding(horizontal = Edge))
+    if (account.canChangeAddress) AddressChangeSettings(vm, account)
+    if (!account.sample) FlowRow(CellInset) {
         val ready = vm.signingIn == null
         if (vm.available(account.provider)) TextButton(enabled = ready && activity != null, onClick = {
-            vm.signIn(activity!!, account.provider, account)
+            if (account.provider.standard) vm.connectServers(account) else vm.signIn(activity!!, account.provider, account)
         }) { Text("Sign in again") }
         TextButton(enabled = ready, onClick = { vm.removal = Removal(account, unsent = false) }) { Text("Remove account") }
     }
 }
 
-/** On first use the first option is the one filled button. In Settings these are ordinary actions. */
-@Composable private fun SignInOptions(vm: Mailbox, activity: Activity?, first: Boolean) {
-    val providers = listOf(Provider.gmail to "Google", Provider.graph to "Microsoft").filter { vm.available(it.first) }
+@Composable private fun SignInOptions(vm: Mailbox, activity: Activity?) {
+    val providers = listOf(Provider.gmail, Provider.graph).filter(vm::available)
+    @Composable fun Say(text: String) = Text(text, Modifier.padding(horizontal = Edge, vertical = 8.dp), MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodyMedium)
+    // Google wants an app to say this right before its sign-in opens.
+    Say("Spoke reads, organizes and sends mail for the account you choose, and keeps a copy on this device.")
     val pending = vm.signingIn
-    Column(Modifier.fillMaxWidth().padding(horizontal = if (first) 0.dp else 4.dp)) {
-        if (pending != null) HStack(Modifier.padding(start = if (first) 0.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Waiting for ${if (pending == Provider.gmail) "Google" else "Microsoft"}…", Modifier.weight(1f))
-            TextButton(onClick = vm::cancelSignIn) { Text("Cancel") }
-        } else providers.forEachIndexed { index, (provider, name) ->
-            val go = { if (activity != null) vm.signIn(activity, provider) }
-            val label = @Composable { Text("Connect a $name account") }
-            if (!first) TextButton(onClick = go) { label() }
-            else if (index == 0) Button(onClick = go, Modifier.fillMaxWidth()) { label() }
-            else OutlinedButton(onClick = go, Modifier.fillMaxWidth()) { label() }
+    if (pending != null) Line("Waiting for ${pending.company}…", trailing = {
+        TextButton(onClick = vm::cancelSignIn, Modifier.offset(x = 12.dp)) { Text("Cancel") }
+    }) else {
+        providers.forEach { Line("Add ${it.company} account", icon = Icons.Outlined.Add) { if (activity != null) vm.signIn(activity, it) } }
+        Line("Add other account", detail = "iCloud, Yahoo and other IMAP or POP3 mail", icon = Icons.Outlined.Add) { vm.connectServers() }
+    }
+    if (providers.isEmpty()) Say("Google and Microsoft sign-in are not set up in this build.")
+}
+
+@Composable private fun HelpLinks(vm: Mailbox) {
+    val browser = LocalUriHandler.current
+    fun read(page: String) {
+        try {
+            browser.openUri("https://github.com/alvinhhh/spoke/blob/main/docs/$page.md")
+        } catch (_: IllegalArgumentException) {
+            vm.notice = Notice("No browser found. See github.com/alvinhhh/spoke.")
+        } catch (_: SecurityException) {
+            vm.notice = Notice("This device blocks browser links.")
         }
-        if (providers.isEmpty()) Text("Google and Microsoft sign-in are not set up in this build.",
-            Modifier.padding(horizontal = if (first) 0.dp else 12.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    FlowRow(Modifier.padding(horizontal = Edge)) {
+        TextButton(onClick = { read("privacy") }) { Text("Privacy") }
+        TextButton(onClick = { read("support") }) { Text("Support") }
     }
 }
 
-@Composable internal fun Welcome(vm: Mailbox, messages: SnackbarHostState) {
+// First run
+
+@Composable internal fun Welcome(vm: Mailbox, messages: SnackbarHostState, modifier: Modifier = Modifier) {
     val activity = LocalActivity.current
-    val ready = Provider.entries.any(vm::available)
-    Scaffold(snackbarHost = { SnackbarHost(messages) }) { padding ->
-        BoxWithConstraints(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
-            Column(Modifier.widthIn(max = 420.dp).verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(24.dp)) {
-                Image(painterResource(R.drawable.spoke), null, Modifier.padding(top = 24.dp).size(56.dp).clip(MaterialTheme.shapes.medium))
-                Text("Spoke", Modifier.padding(top = 16.dp).semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
-                Text("Connect a mailbox to read, organize and send its mail. Mail is stored on this device and syncs directly with your provider.",
-                    Modifier.padding(top = 8.dp, bottom = 24.dp), style = MaterialTheme.typography.bodyLarge)
-                Spacer(Modifier.weight(1f))
-                SignInOptions(vm, activity, first = true)
-                if (ready) TextButton(onClick = vm::openSample, Modifier.fillMaxWidth()) { Text("Open sample mail") }
-                else Button(onClick = vm::openSample, Modifier.fillMaxWidth()) { Text("Open sample mail") }
-            }
+    Scaffold(modifier, snackbarHost = { SnackbarHost(messages) }) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())) {
+            Text("Spoke", Modifier.padding(horizontal = Edge).padding(top = 48.dp, bottom = 16.dp).semantics { heading() },
+                style = MaterialTheme.typography.headlineMedium)
+            SignInOptions(vm, activity)
+            if (vm.signingIn == null) Line("Open sample mail", icon = Icons.Outlined.Email, onClick = vm::openSample)
+            HelpLinks(vm)
         }
     }
 }

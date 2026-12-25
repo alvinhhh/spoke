@@ -1,0 +1,161 @@
+package org.spoke.mail
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.UUID
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Reopen the same sample store through JNI without reseeding it or running delivery. */
+@RunWith(AndroidJUnit4::class)
+class RecoverySmokeTest {
+    private val directory = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "recovery-" + UUID.randomUUID())
+    private val key = Base64.getEncoder().encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) })
+    private lateinit var engine: Engine
+
+    @Before fun open() = runBlocking {
+        engine = Engine.open(directory, key)
+        assertTrue(engine.accounts().isEmpty())
+        val accounts = engine.sample()
+        assertEquals(setOf("work", "personal"), accounts.map { it.id }.toSet())
+        assertTrue(accounts.all { it.sample })
+    }
+
+    private suspend fun reopen() {
+        engine.close()
+        engine = Engine.open(directory, key)
+    }
+
+    @After fun close() = runBlocking {
+        if (::engine.isInitialized) engine.close()
+        assertTrue(directory.deleteRecursively())
+    }
+
+    private suspend fun expectError(code: String, action: suspend () -> Unit) {
+        try {
+            action()
+            fail("Expected MailError($code)")
+        } catch (e: MailError) {
+            assertEquals(code, e.code)
+        }
+    }
+
+    @Test fun alertChoicesSurviveReopenAndRejectUnknownDeliveries() = runBlocking {
+        suspend fun checkAlerts(work: Boolean, personal: Boolean) {
+            assertEquals(setOf(
+                AlertMailbox("work", work, null, null, false),
+                AlertMailbox("personal", personal, null, null, false),
+            ), engine.alertList().validated().toSet())
+        }
+        checkAlerts(false, false)
+        engine.setAlerts("work", true)
+        reopen()
+        checkAlerts(true, false)
+        for (account in listOf("work", "personal")) {
+            expectError("conflict") { engine.acknowledgeAlert(account, "a".repeat(32), "b".repeat(32)) }
+        }
+        checkAlerts(true, false)
+        engine.setAlerts("personal", true)
+        engine.setAlerts("work", false)
+        reopen()
+        checkAlerts(false, true)
+    }
+
+    @Test fun savedSearchesAndArchiveStayWithTheirMailboxAcrossReopen() = runBlocking {
+        val quote = ThreadKey("work", "quote")
+        val weekend = ThreadKey("personal", "weekend")
+        engine.saveSearch("work", "Maya", "revised quote")
+        engine.saveSearch("personal", "Maya", "ceramics")
+        val receipt = engine.mutate(listOf(quote), Mutation.archive)
+        reopen()
+        assertTrue(engine.list("work").rows.none { it.key == quote })
+        assertTrue(engine.list("personal").rows.any { it.key == weekend })
+        val work = engine.searches("work").getValue("Maya")
+        val personal = engine.searches("personal").getValue("Maya")
+        val hit = engine.list("work", Folder.all, work).rows.single()
+        assertEquals(quote, hit.key)
+        assertEquals("archive", hit.folder)
+        assertEquals(weekend, engine.list("personal", Folder.all, personal).rows.single().key)
+        assertTrue(engine.list("personal", Folder.all, work).rows.isEmpty())
+        assertTrue(engine.list("work", Folder.all, personal).rows.isEmpty())
+        engine.undo(receipt.receipt)
+        engine.saveSearch("work", "Maya", null)
+        reopen()
+        assertTrue(engine.list("work").rows.any { it.key == quote })
+        assertFalse(engine.searches("work").containsKey("Maya"))
+        assertEquals("ceramics", engine.searches("personal")["Maya"])
+    }
+
+    @Test fun sameRecipientKeepsSeparateSendersAndRecoverableDrafts() = runBlocking {
+        val work = engine.compose("work", Mode.reply, "quote")
+        val personal = engine.compose("personal", Mode.reply, "weekend")
+        assertEquals("maya@paper.example", work.to)
+        assertEquals(work.to, personal.to)
+        assertTrue(work.body.contains("Northwind Studio") && !work.body.contains("Cheers,"))
+        assertTrue(personal.body.contains("Cheers,") && !personal.body.contains("Northwind Studio"))
+        val fromWork = engine.identity(work)
+        val fromPersonal = engine.identity(personal)
+        assertEquals("alex@northwind.example", fromWork)
+        assertEquals("alex@harbor.example", fromPersonal)
+
+        val coffee = engine.save(personal.copy(body = "Coffee sounds good." + personal.body, revision = personal.revision + 1))
+        val estimate = engine.save(work.copy(body = "Please confirm the estimate." + work.body, revision = work.revision + 1))
+        val corrected = engine.save(estimate.copy(
+            body = "Can you hold USD 650 through Friday?" + work.body,
+            revision = estimate.revision + 1,
+            sendAt = System.currentTimeMillis() / 1000 + 86400,
+        ))
+        expectError("conflict") { engine.queue(estimate, fromWork) }
+        expectError("wrongAccount") { engine.queue(corrected, fromPersonal) }
+        assertTrue(engine.outbox().isEmpty())
+        val queued = engine.queue(corrected, fromWork)
+        assertEquals("queued", queued.state)
+        assertEquals(requireNotNull(corrected.sendAt), queued.due)
+
+        reopen()
+        assertEquals(listOf(queued), engine.outbox("work"))
+        assertTrue(engine.outbox("personal").isEmpty())
+        assertEquals(listOf("personal" to coffee.id), engine.draftRows().map { it.accountId to it.id })
+        expectError("uncertain") { engine.cancelSend(queued.copy(accountId = "personal")) }
+        assertEquals(listOf(queued), engine.outbox())
+        assertEquals(corrected, engine.cancelSend(queued))
+        reopen()
+        assertTrue(engine.outbox().isEmpty())
+        for ((draft, sender) in listOf(corrected to fromWork, coffee to fromPersonal)) {
+            val recovered = engine.openDraft(draft.accountId, draft.id)
+            assertEquals(draft, recovered)
+            assertEquals(sender, engine.identity(recovered))
+        }
+    }
+
+    @Test fun correctedQuoteCitesWorkMailAndCannotReplaceANewerSavedEdit() = runBlocking {
+        engine.setLocalAI("work", true)
+        val draft = engine.compose("work", Mode.reply, "quote")
+        val proposal = engine.suggest(draft, "Reply asking whether they can hold the corrected quote through Friday.")
+        assertTrue(proposal.message.contains("USD 650"))
+        assertFalse(proposal.message.contains("800"))
+        assertEquals(listOf("q2"), proposal.sourceIds)
+        val source = proposal.sourceIds.single()
+        expectError("unavailable") { engine.attachment("personal", source, 0) }
+        val file = engine.attachment("work", source, 0)
+        assertTrue(Base64.getDecoder().decode(file.data).decodeToString().contains("USD 650"))
+        val edited = engine.save(draft.copy(
+            body = "I need another day to review." + draft.body,
+            attachments = listOf(file),
+            revision = draft.revision + 1,
+        ))
+        // The old window still has the exact revision that the suggestion was made for.
+        expectError("conflict") { engine.applySuggestion(proposal.proposalId, draft) }
+        reopen()
+        assertEquals(edited, engine.openDraft("work", edited.id))
+        expectError("unavailable") { engine.openDraft("personal", edited.id) }
+        assertTrue(engine.outbox().isEmpty())
+    }
+}

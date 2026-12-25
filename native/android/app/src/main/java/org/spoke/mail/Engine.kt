@@ -9,6 +9,7 @@ import kotlin.concurrent.write
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
@@ -21,7 +22,16 @@ internal interface Bridge {
 }
 
 internal object Native : Bridge {
-    init { System.loadLibrary("spoke") }
+    init {
+        System.loadLibrary("spoke")
+        val expected = when (BuildConfig.BUILD_TYPE) {
+            "benchmark" -> "spoke.v1.benchmark"
+            "probe" -> "spoke.v1.callback"
+            else -> "spoke.v1.mail"
+        }
+        if (buildKind() != expected) throw UnsatisfiedLinkError("Unexpected Spoke engine")
+    }
+    private external fun buildKind(): String?
     external override fun open(directory: String, key: String): Long
     external override fun call(handle: Long, requestId: Long, json: String): String
     external override fun cancel(handle: Long, requestId: Long)
@@ -30,14 +40,15 @@ internal object Native : Bridge {
 
 internal class Engine internal constructor(
     private val bridge: Bridge, private val handle: Long, private val io: CoroutineDispatcher = Dispatchers.IO,
+    endpointKeys: Shelf? = null,
 ) {
     companion object {
-        suspend fun open(directory: File, key: String) = withContext(Dispatchers.IO) {
+        suspend fun open(directory: File, key: String, endpointKeys: Shelf? = null) = withContext(Dispatchers.IO) {
             try {
                 directory.mkdirs()
                 val handle = Native.open(directory.absolutePath, key)
                 if (handle == 0L) throw MailError("storage")
-                Engine(Native, handle)
+                Engine(Native, handle, endpointKeys = endpointKeys)
             } catch (_: LinkageError) { throw MailError("native") }
         }
     }
@@ -50,6 +61,8 @@ internal class Engine internal constructor(
     private val refresh = Mutex()
     private val readers = io.limitedParallelism(3)
     private val cancels = CoroutineScope(SupervisorJob() + io)
+    /** Visible windows listen here. They sync this store themselves, so background work only asks them to do it now. */
+    val windows = MutableSharedFlow<Unit>()
 
     suspend fun close() = withContext(NonCancellable + io) {
         if (closing.compareAndSet(false, true)) {
@@ -106,6 +119,7 @@ internal class Engine internal constructor(
 
     private fun JsonObjectBuilder.account(id: String?) { if (id != null) put("accountId", id) }
     private fun JsonObjectBuilder.thread(key: ThreadKey) { account(key.accountId); put("threadId", key.threadId) }
+    private fun JsonObjectBuilder.draft(id: String, draftId: String) { account(id); put("draftId", draftId) }
     suspend fun accounts() = request<List<Account>>("accounts")
     suspend fun sample() = request<List<Account>>("sample", edits)
     suspend fun list(accountId: String? = null, view: Folder = Folder.inbox, query: String = "",
@@ -128,6 +142,14 @@ internal class Engine internal constructor(
         put("keys", codec.encodeToJsonElement(keys)); put("until", until)
     }
     suspend fun undo(receipt: String) = request<Unit>("undo", edits) { put("receipt", receipt) }
+    suspend fun snippets(accountId: String, command: SnippetCommand) =
+        request<List<Snippet>>("snippets", if (command is SnippetCommand.List) null else edits) {
+            account(accountId)
+            command.write(this, accountId)
+        }.also { rows ->
+            if (rows.any { it.accountId != accountId }) throw MailError("wrongAccount")
+        }
+
     suspend fun compose(id: String, mode: Mode, threadId: String? = null, sender: String? = null) = request<Draft>("compose", edits) {
         account(id); if (threadId != null) put("threadId", threadId); put("mode", mode.name)
         if (sender != null) put("sender", sender)
@@ -143,13 +165,27 @@ internal class Engine internal constructor(
             throw MailError("wrongAccount")
         if (it.revision != draft.revision) throw MailError("conflict")
     }
-    suspend fun drafts(id: String? = null) = request<List<Draft>>("drafts") { account(id) }.also { drafts ->
-        if (id != null && drafts.any { it.accountId != id }) throw MailError("wrongAccount")
+    /** Every draft that is not waiting to be sent, newest first. */
+    suspend fun draftRows(): List<DraftRow> {
+        val rows = mutableListOf<DraftRow>()
+        do {
+            val page = request<DraftPage>("draftRows") { put("limit", 200); put("offset", rows.size) }
+            rows += page.rows
+        } while (page.more && page.rows.isNotEmpty() && rows.size <= 10_000)
+        return rows.distinctBy { it.accountId to it.id }
     }
-    suspend fun discard(id: String, draftId: String) = request<Unit>("discard", edits) {
-        account(id); put("draftId", draftId)
-    }
-    suspend fun queue(draft: Draft) = request<Outbox>("queue", edits) {
+    private suspend fun stored(op: String, id: String, draftId: String, lane: Mutex? = null, fields: JsonObjectBuilder.() -> Unit = {}) =
+        request<Draft>(op, lane) { draft(id, draftId); fields() }.also {
+            if (it.accountId != id || it.id != draftId) throw MailError("wrongAccount")
+        }
+    suspend fun openDraft(id: String, draftId: String) = stored("openDraft", id, draftId)
+    /** Uploads this version as an additional draft and leaves the other device's version alone. */
+    suspend fun keepLocal(id: String, draftId: String) = stored("keepLocal", id, draftId, edits)
+    suspend fun retryDraft(id: String, draftId: String) = request<Unit>("retryDraft", edits) { draft(id, draftId) }
+    suspend fun discard(id: String, draftId: String) = request<Unit>("discard", edits) { draft(id, draftId) }
+    suspend fun deliveryIssues(id: String) = request<DeliveryIssues>("deliveryIssues") { account(id) }
+    suspend fun queue(draft: Draft, sender: String) = request<Outbox>("queue", edits) {
+        put("sender", sender)
         put("draft", codec.encodeToJsonElement(draft))
     }.also {
         if (it.accountId != draft.accountId || it.draftId != draft.id) throw MailError("wrongAccount")
@@ -157,21 +193,82 @@ internal class Engine internal constructor(
     suspend fun outbox(id: String? = null) = request<List<Outbox>>("outbox") { account(id) }.also { items ->
         if (id != null && items.any { it.accountId != id }) throw MailError("wrongAccount")
     }
-    suspend fun cancelSend(item: Outbox) = request<Draft>("cancelSend", edits) {
-        account(item.accountId); put("draftId", item.draftId)
-    }.also { if (it.accountId != item.accountId || it.id != item.draftId) throw MailError("wrongAccount") }
+    suspend fun cancelSend(item: Outbox) = stored("cancelSend", item.accountId, item.draftId, edits)
+    /** Only after a person was told that [send] may have been delivered and still wants to edit it. */
+    suspend fun abandon(send: UncertainSend) = stored("abandon", send.accountId, send.draftId, edits) {
+        put("internetId", send.internetId); put("confirmed", true)
+    }
     suspend fun tick() = request<Unit>("tick", refresh)
     suspend fun changes(since: Long) = request<Changes>("changes") { put("since", since) }
-    suspend fun remove(id: String, discardUnsent: Boolean) = request<Unit>("remove", edits) {
-        account(id); put("discardUnsent", discardUnsent)
+    // A peer may take minutes to approve a request. Leave readers and the
+    // edit queue available, including for a cancellation from the same window.
+    private val peers = io.limitedParallelism(4)
+    val pairing = Pairing { fields ->
+        withContext(peers) {
+            checkOpen()
+            try { invoke(fields.toString()).also { checkOpen() } }
+            catch (_: OutOfMemoryError) { throw MailError("memory") }
+        }
+    }
+
+    // Only the sample store has an endpoint vault.
+    val endpoints = endpointKeys?.let { Endpoints(this, it, io) }
+    suspend fun endpoint(id: String, action: String, fields: JsonObjectBuilder.() -> Unit) =
+        request<JsonElement>("endpoint") { account(id); put("action", action); fields() }
+    val tracking = DeliveryTracking(this)
+    suspend fun track(id: String, command: TrackingCommand) = request<JsonElement>("tracking", when (command) {
+        is TrackingCommand.Status, is TrackingCommand.Events -> null
+        is TrackingCommand.Choose -> edits
+        // The engine refuses these while a mailbox syncs, so they wait for their turn.
+        is TrackingCommand.Configure, is TrackingCommand.Refresh, is TrackingCommand.Revoke -> refresh
+    }) { account(id); command.fields.forEach { (name, value) -> put(name, value) } }
+    /** Local labels, sender cleanup and inbox history. */
+    val organizer = Organizer(this, io)
+    suspend fun organize(op: String, id: String, change: Boolean, fields: JsonObjectBuilder.() -> Unit) =
+        request<JsonElement>(op, if (change) edits else null) { account(id); fields() }
+
+    suspend fun remove(id: String, discardUnsent: Boolean) {
+        suspend fun removeMailbox() = request<Unit>("remove", edits) {
+            account(id); put("discardUnsent", discardUnsent)
+        }
+        endpoints?.remove(id, ::removeMailbox) ?: removeMailbox()
     }
     suspend fun connect(provider: Provider, token: String, expectedId: String? = null) = request<Account>("connect", refresh) {
         put("provider", provider.name); put("token", token); if (expectedId != null) put("expectedId", expectedId)
     }.also {
         if (it.sample || it.provider != provider || (expectedId != null && expectedId != it.id)) throw MailError("wrongAccount")
     }
+    suspend fun confirmAddress(expected: Account, change: AddressChange, now: () -> Long) = request<Account>("confirmAddress", refresh) {
+        if (!change.matches(expected)) throw MailError("wrongAccount")
+        if (change.expiresAt <= now()) throw MailError("conflict")
+        account(change.accountId)
+        put("previousAddress", change.previousAddress)
+        put("newAddress", change.newAddress)
+        put("challenge", change.challenge)
+    }.also {
+        if (it.sample || it.provider != expected.provider || it.id != expected.id || it.email != change.newAddress)
+            throw MailError("wrongAccount")
+    }
     suspend fun sync(id: String, token: String) = request<SyncResult>("sync", refresh) {
         account(id); put("token", token)
+    }
+    /** Several pages in one call, so that Outlook gets to the inbox among its folders. Other syncs have to wait for it. */
+    suspend fun backgroundSync(id: String, token: String) = request<SyncResult>("backgroundSync", refresh) {
+        account(id); put("token", token)
+    }
+    /** What this device knows about an address. Nothing is sent anywhere. */
+    suspend fun mailSettings(email: String) = request<MailSettings>("mailSettings") { put("email", email) }
+    /** Signs in at both servers before anything is stored. */
+    suspend fun connectStandard(settings: MailServerSettings, password: String, expectedId: String? = null) = request<Account>("connectStandard", refresh) {
+        put("settings", codec.encodeToJsonElement(settings)); put("appPassword", password)
+        if (expectedId != null) put("expectedId", expectedId)
+    }.also {
+        if (it.sample || it.provider != settings.provider || (expectedId != null && expectedId != it.id)) throw MailError("wrongAccount")
+    }
+    suspend fun serverSettings(id: String) = request<MailServerSettings>("serverSettings") { account(id) }
+    /** Like [sync], or like [backgroundSync] with [background]. */
+    suspend fun syncStandard(id: String, password: String, background: Boolean) = request<SyncResult>("syncStandard", refresh) {
+        account(id); put("appPassword", password); put("background", background)
     }
     suspend fun remoteSearch(id: String, token: String, query: String) = request<SyncResult>("remoteSearch", refresh) {
         account(id); put("token", token); put("query", query)
@@ -179,16 +276,19 @@ internal class Engine internal constructor(
     suspend fun setLocalAI(id: String, enabled: Boolean) = request<Unit>("setLocalAI", edits) {
         account(id); put("enabled", enabled)
     }
-    /** File contents never leave the draft for a suggestion. */
-    suspend fun suggest(draft: Draft, instruction: String) = request<Suggestion>("suggest") {
+    /** Files stay out of the request, because suggestions never read them. */
+    suspend fun suggest(draft: Draft, instruction: String) = request<Proposal>("suggest", edits) {
         account(draft.accountId); if (draft.threadId != null) put("threadId", draft.threadId)
         put("instruction", instruction)
         put("draft", codec.encodeToJsonElement(draft.copy(attachments = emptyList())))
     }.also { if (it.revision != draft.revision) throw MailError("conflict") }
-    /** Pass the same [draft] that was given to [suggest]. The engine refuses if it or the thread changed. */
+    /**
+     * Replaces the message in [draft], stores the result and returns it. Pass the whole current draft, with its files.
+     * The engine refuses if the recipients, the message or the thread changed after the suggestion was made.
+     */
     suspend fun applySuggestion(proposalId: String, draft: Draft, editedBody: String? = null) = request<Draft>("applySuggestion", edits) {
         account(draft.accountId); put("proposalId", proposalId)
-        put("draft", codec.encodeToJsonElement(draft.copy(attachments = emptyList())))
+        put("draft", codec.encodeToJsonElement(draft))
         if (editedBody != null) put("editedBody", editedBody)
     }.also {
         if (it.id != draft.id || it.accountId != draft.accountId || it.threadId != draft.threadId)
@@ -198,8 +298,9 @@ internal class Engine internal constructor(
     suspend fun cancelSuggestion(id: String, proposalId: String) = request<Unit>("cancelSuggestion", edits) {
         account(id); put("proposalId", proposalId)
     }
-    suspend fun summary(key: ThreadKey) = request<Suggestion>("summary") { thread(key) }
+    suspend fun summary(key: ThreadKey) = request<Summary>("summary") { thread(key) }
     suspend fun status(id: String) = request<Status>("status") { account(id) }
+    suspend fun dismissLostEdits(id: String) = request<Unit>("dismissLostEdits", edits) { account(id) }
     suspend fun retry(id: String) = request<Unit>("retry", edits) { account(id) }
     suspend fun classify(key: ThreadKey, group: Group?) = request<Unit>("classify", edits) {
         thread(key); if (group != null) put("category", group.name)
@@ -210,7 +311,12 @@ internal class Engine internal constructor(
         account(id); put("name", name); if (query != null) put("query", query)
     }
     suspend fun reminders(id: String) = request<List<Reminder>>("reminders") { account(id) }
-    suspend fun dismiss(id: String, draftId: String) = request<Unit>("dismiss", edits) {
-        account(id); put("draftId", draftId)
+    suspend fun alertList() = request<AlertList>("reminderAlerts") { put("action", "list") }
+    suspend fun setAlerts(accountId: String, enabled: Boolean) = request<Unit>("reminderAlerts", edits) {
+        put("action", "set"); account(accountId); put("enabled", enabled)
     }
+    suspend fun acknowledgeAlert(accountId: String, id: String, revision: String) = request<Unit>("reminderAlerts", edits) {
+        put("action", "acknowledge"); account(accountId); put("id", id); put("revision", revision)
+    }
+    suspend fun dismiss(id: String, draftId: String) = request<Unit>("dismiss", edits) { draft(id, draftId) }
 }

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -28,6 +29,7 @@ internal class Shell(private val host: Host) : ViewModel() {
     init { open() }
 
     fun open(sample: Boolean? = null, notice: Notice? = null) {
+        val returnToSettings = sample == null && mailbox?.changingAddress == true
         current?.cancel()
         mailbox = null; problem = null
         val job = SupervisorJob(viewModelScope.coroutineContext.job).also { current = it }
@@ -42,7 +44,10 @@ internal class Shell(private val host: Host) : ViewModel() {
                 host.save(settings)
                 if (accounts.isNotEmpty()) host.schedule(settings.sample)
                 if (!settings.sample) host.unschedule(true)
-                mailbox = Mailbox(host, engine, scope, settings, accounts, ::open).also { it.notice = notice }
+                mailbox = Mailbox(host, engine, scope, settings, accounts, ::open).also {
+                    if (returnToSettings) it.show(Place.Settings)
+                    it.notice = notice
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { problem = e.description() }
         }
@@ -54,7 +59,8 @@ internal class Shell(private val host: Host) : ViewModel() {
     override fun onCleared() = flush()
 }
 
-internal enum class Tab(val title: String) { Mail("Mail"), Drafts("Drafts"), Outbox("Outbox"), Settings("Settings") }
+/** What the list shows. Settings opens over whichever of the others was there. */
+internal enum class Place { Mail, Drafts, Outbox, Settings }
 
 /** The mail an action applies to. A selection is looked up again when the action runs. */
 internal sealed interface Target {
@@ -78,18 +84,48 @@ internal class Mailbox(
     }
 
     val sample = settings.sample
+    val alerts = host.alerts(sample, engine)
+    var savingAlert by mutableStateOf(false); private set
+    fun setAlerts(accountId: String, enabled: Boolean) {
+        val client = alerts ?: return
+        if (savingAlert || removing || account(accountId) == null) return
+        savingAlert = true
+        work(host.scope) {
+            try {
+                if (!client.set(accountId, enabled)) notice = Notice("Couldn’t change follow-up alerts.")
+            } finally { savingAlert = false }
+        }
+    }
+    val endpoints = engine.endpoints.takeIf { sample }
+    val tracking = TrackingPages(host, engine.tracking, scope)
     var settings by mutableStateOf(settings); private set
     var accounts by mutableStateOf(accounts); private set
     val labels by derivedStateOf { accountLabels(this.accounts) }
-    var tab by mutableStateOf(Tab.Mail); private set
+    var place by mutableStateOf(Place.Mail); private set
+    private var beneath = Place.Mail
     var notice by mutableStateOf<Notice?>(null)
     /** An error code for a local problem that is not tied to one account. */
     var problem by mutableStateOf<String?>(null); private set
-    val sync = Sync(host, engine, { this.accounts }) { if (!reading) reload() }
+    val pairing by lazy { PairingSetup(host, engine.pairing, scope) { accounts } }
+    val organizer = engine.organizer
+    val records = InboxRecords(host, organizer, scope) { this.accounts }
+    val sync = Sync(host, engine, { this.accounts }) {
+        if (!reading) reload()
+        loadBoxes(); records.refresh(); alerts?.refresh()
+    }
+
+    val writing = Writing(host, engine, scope, { notice = it }) { draft ->
+        if (editor == null) edit(draft) else {
+            refreshBoxes()
+            notice = Notice("The reply is in Drafts.")
+        }
+    }
 
     fun account(id: String) = accounts.find { it.id == id }
     fun change(settings: Settings) { this.settings = settings; host.save(settings) }
     fun now() = host.now()
+    /** The time to the minute. Reading it keeps labels such as Today right after midnight. */
+    var minute by mutableLongStateOf(host.now()); private set
 
     private fun work(on: CoroutineScope = scope, action: suspend () -> Unit) = on.launch {
         try { action() }
@@ -98,6 +134,7 @@ internal class Mailbox(
     }
 
     suspend fun foreground() = coroutineScope {
+        alerts?.refresh()
         launch { sync.run() }
         launch { watch() }
         Unit
@@ -108,11 +145,14 @@ internal class Mailbox(
         var seen = page?.version ?: 0
         while (true) {
             delay(POLL)
+            // A day can have ended. Sample mail has no sync that would notice.
+            if (now() / 60 != minute / 60) { minute = now(); records.refresh(); alerts?.refresh() }
             try {
                 if (sample) engine.tick()
                 val changes = engine.changes(seen)
                 if (changes.version != seen) {
                     seen = changes.version
+                    alerts?.refresh()
                     if (opened != null && (changes.reset || opened in changes.keys)) loadThread()
                     editor?.threadChanged()
                     loadBoxes()
@@ -126,11 +166,13 @@ internal class Mailbox(
 
     // List
 
-    /** Null shows every account. */
+    /** Null shows every account. It also applies to drafts and the outbox. */
     var filter by mutableStateOf<String?>(null); private set
     var folder by mutableStateOf(Folder.inbox); private set
     var searching by mutableStateOf(false); private set
     var query by mutableStateOf(""); private set
+    /** The part of [query] that is complete enough to search for. */
+    val terms get() = searchable(query)
     var page by mutableStateOf<Page?>(null); private set
     var reading by mutableStateOf(false); private set
     /** An error code. */
@@ -138,7 +180,7 @@ internal class Mailbox(
     /** Null outside selection mode. */
     var selected by mutableStateOf<Set<ThreadKey>?>(null); private set
     /** Changes whenever the list shows something else, so the screen returns to the top. */
-    val listing get() = listOf(filter, folder, query)
+    val listing get() = listOf(filter, folder, terms)
     private var window = PAGE
     private var loading: Job? = null
 
@@ -153,22 +195,24 @@ internal class Mailbox(
                 show(fetch(window))
                 listProblem = null
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { listProblem = if (e.code == "invalid" && query.isNotBlank()) "search" else e.code }
+            catch (e: Exception) { listProblem = if (e.code == "invalid" && terms.isNotEmpty()) "search" else e.code }
             reading = false
         }
     }
     fun more() {
         val rows = page?.takeIf { it.more }?.rows?.size ?: return
-        if (reading) return
+        // A reload that is under way would stop too early, so a longer one takes its place.
+        if (reading && window >= rows + PAGE) return
         window = rows + PAGE
         reload()
     }
     private suspend fun fetch(count: Int): Page {
-        val first = engine.list(filter, folder, query.trim(), minOf(count, CHUNK))
+        val text = terms
+        val first = engine.list(filter, folder, text, minOf(count, CHUNK))
         var last = first
         var rows = first.rows
         while (last.more && rows.size < count && last.rows.isNotEmpty()) {
-            last = engine.list(filter, folder, query.trim(), minOf(count - rows.size, CHUNK), rows.size)
+            last = engine.list(filter, folder, text, minOf(count - rows.size, CHUNK), rows.size)
             rows = rows + last.rows
         }
         // Mail can change between parts. Keeping the first version makes the next poll fetch again.
@@ -187,31 +231,69 @@ internal class Mailbox(
 
     fun choose(account: String?, view: Folder = folder) {
         stopProvider()
-        tab = Tab.Mail; filter = account; folder = view; query = ""; searching = false
+        place = Place.Mail; filter = account; folder = view; query = ""; searching = false
         closeThread(); restart()
     }
     /** Shows one account or all of them, and keeps the view and the search. */
     fun narrow(account: String?) { stopProvider(); filter = account; closeThread(); restart() }
-    fun show(tab: Tab) { this.tab = tab; selected = null; if (tab != Tab.Mail) loadBoxes() }
+    fun show(next: Place) {
+        selected = null
+        if (next == Place.Settings) {
+            if (place != next) beneath = place
+            accounts.filter { it.canChangeAddress }.forEach { work { sync.reread(it.id) } }
+        } else { closeSearch(); closeThread() }
+        place = next
+        if (next != Place.Mail) loadBoxes()
+    }
+    /** Something failed to send, perhaps from a mailbox that is not on screen. */
+    fun showStuck() { if (filter != null) narrow(null); show(Place.Outbox) }
+
+    /** Whether [back] stays inside the app. */
+    val inside get() = setup != null || editor != null || labeling != null || opened != null || selected != null || searching || place != Place.Mail || folder != Folder.inbox
+    fun back() {
+        when {
+            setup != null -> if (setup?.back() == false) setup = null
+            editor != null -> closeEditor()
+            labeling != null -> if (labeling?.back() == false) labeling = null
+            place == Place.Settings -> place = beneath
+            selected != null -> stopSelecting()
+            opened != null -> closeThread()
+            searching -> closeSearch()
+            else -> choose(filter, Folder.inbox)
+        }
+    }
+
     fun openSearch() { searching = true; selected = null }
     fun closeSearch() { searching = false; if (query.isNotEmpty()) search("", 0) }
-    fun search(text: String, wait: Long = 180) { stopProvider(); query = text; restart(wait) }
+    fun search(text: String, wait: Long = 180) {
+        val before = terms
+        query = text
+        // A space or half of a filter changes nothing yet.
+        if (terms != before) { stopProvider(); restart(wait) }
+    }
+    /** Adds a filter to what has been typed. One that ends in a colon still needs its value. */
+    fun narrowSearch(filter: String) = search("${query.trimEnd()} $filter".trimStart() + if (filter.endsWith(':')) "" else " ", 0)
 
     private var remote: Job? = null
     var searchingProvider by mutableStateOf(false); private set
     private fun stopProvider() { remote?.cancel(); searchingProvider = false }
+    /** The accounts on screen whose provider can also search mail that is not on this device. */
+    val elsewhere get() = accounts.filter { !it.sample && !it.provider.standard && (filter == null || it.id == filter) }
     /** Asks the providers for matches that are not on this device yet. */
     fun searchProvider() {
-        val text = query.trim()
+        val text = terms
         if (text.isEmpty()) return
         stopProvider()
         searchingProvider = true
         remote = scope.launch {
-            for (account in accounts.filter { !it.sample && (filter == null || it.id == filter) }) try {
-                host.auth.refresh(engine, account, text)
+            for (account in elsewhere) try {
+                host.auth.search(engine, account, text)
                 reload()
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { notice = Notice("${labels[account.id]}: ${e.description()}") }
+            catch (e: Exception) {
+                notice = Notice("${labels[account.id]}: ${e.description()}")
+                if (e.code == "addressChanged") work { sync.reread(account.id) }
+            }
             searchingProvider = false
         }
     }
@@ -256,13 +338,15 @@ internal class Mailbox(
         perform(target, "Snoozed until $label", "snoozed until $label", hides = true, closes = true) { engine.snooze(it, until) }
         host.schedule(sample, until)
     }
-    fun swipe(row: Row, swipe: Swipe) = act(Target.One(row.key), when (swipe) {
-        Swipe.Archive -> Mutation.archive
-        Swipe.Trash -> Mutation.trash
-        Swipe.Read -> Mutation.read(row.unread)
-        Swipe.Star -> Mutation.star(!row.starred)
-        Swipe.Off -> return
-    })
+    fun swipe(row: Row, swipe: Swipe) {
+        act(Target.One(row.key), when (swipe) {
+            Swipe.Archive -> Mutation.archive
+            Swipe.Trash -> Mutation.trash
+            Swipe.Read -> Mutation.read(row.unread)
+            Swipe.Star -> Mutation.star(!row.starred)
+            Swipe.Off -> return
+        })
+    }
 
     private fun perform(target: Target, one: String, many: String, hides: Boolean, closes: Boolean,
                         preview: (Row) -> Row = { it }, run: suspend (List<ThreadKey>) -> Receipt) {
@@ -272,7 +356,7 @@ internal class Mailbox(
         if (closes && opened in keys) closeThread()
         // Show the result at once. The reload below replaces this with the stored state.
         page = page?.let { shown ->
-            val leaves = hides && folder == Folder.inbox && query.isBlank()
+            val leaves = hides && folder == Folder.inbox && terms.isEmpty()
             shown.copy(rows = if (leaves) shown.rows.filterNot { it.key in keys }
                 else shown.rows.map { if (it.key in keys) preview(it) else it })
         }
@@ -283,7 +367,7 @@ internal class Mailbox(
                 val done = receipts.filter { it.changed > 0 }
                 val count = done.sumOf { it.changed }
                 if (count > 0) notice = Notice(if (count == 1) one else "$count threads $many", "Undo") { undo(done) }
-                reload(); if (opened in keys) loadThread()
+                reload(); if (opened in keys) loadThread(); records.refresh()
             }
         }
     }
@@ -292,7 +376,7 @@ internal class Mailbox(
         catch (e: MailError) {
             if (e.code != "conflict") throw e
             notice = Notice("This mail has changed since. It was not undone.")
-        } finally { reload(); if (opened != null) loadThread() }
+        } finally { reload(); if (opened != null) loadThread(); records.refresh() }
     }
 
     fun classify(key: ThreadKey, group: Group?) = work { engine.classify(key, group); reload() }
@@ -306,9 +390,10 @@ internal class Mailbox(
             .map { (search, ids) -> SavedSearch(search.first, search.second, ids.toSet()) }.sortedBy { it.name.lowercase() }
     }
     fun saveSearch(name: String) {
-        val text = query.trim()
+        val text = terms
+        val covered = filter?.let(::listOf) ?: accounts.map { it.id }
         work {
-            for (id in filter?.let(::listOf) ?: accounts.map { it.id }) engine.saveSearch(id, name.trim(), text)
+            for (id in covered) engine.saveSearch(id, name.trim(), text)
             loadSearches(); notice = Notice("Search saved")
         }
     }
@@ -320,8 +405,9 @@ internal class Mailbox(
         }
     }
     fun run(search: SavedSearch) {
-        filter = search.accounts.singleOrNull()
-        search(search.query, 0)
+        stopProvider()
+        filter = search.accounts.singleOrNull(); query = search.query
+        restart()
     }
 
     // Thread
@@ -330,7 +416,7 @@ internal class Mailbox(
     var messages by mutableStateOf(emptyList<Message>()); private set
     var threadProblem by mutableStateOf<String?>(null); private set
     var reminders by mutableStateOf(emptyList<Reminder>()); private set
-    var summary by mutableStateOf<Suggestion?>(null); private set
+    var summary by mutableStateOf<Summary?>(null); private set
     var summarizing by mutableStateOf(false); private set
     private var reader: Job? = null
     private var summarizer: Job? = null
@@ -340,7 +426,7 @@ internal class Mailbox(
     fun open(key: ThreadKey) { closeThread(); opened = key; loadThread() }
     fun closeThread() {
         reader?.cancel(); closeSummary()
-        opened = null; messages = emptyList(); reminders = emptyList(); threadProblem = null
+        opened = null; messages = emptyList(); reminders = emptyList(); localLabels = emptyList(); threadProblem = null
     }
     private fun loadThread() {
         val key = opened ?: return
@@ -351,6 +437,8 @@ internal class Mailbox(
                 if (messages.isNotEmpty() && loaded.map { it.id to it.body } != messages.map { it.id to it.body }) closeSummary()
                 messages = loaded; threadProblem = null
                 known.merge(key.accountId, visibleLabels(loaded.flatMap { it.labels }).toSet()) { a, b -> a + b }
+                // The mail can be read without them.
+                localLabels = try { organizer.labels(key) } catch (_: MailError) { emptyList() }
                 reminders = engine.reminders(key.accountId).filter { it.threadId == key.threadId && it.state == "active" }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { threadProblem = e.code }
@@ -359,7 +447,11 @@ internal class Mailbox(
     fun knownLabels(accountId: String) = known[accountId].orEmpty()
     fun dismiss(reminder: Reminder) {
         val key = opened ?: return
-        work { engine.dismiss(key.accountId, reminder.draftId); if (opened == key) loadThread() }
+        work(host.scope) {
+            engine.dismiss(key.accountId, reminder.draftId)
+            alerts?.refresh()
+            if (opened == key) loadThread()
+        }
     }
 
     fun summarize() {
@@ -369,7 +461,7 @@ internal class Mailbox(
         summarizer = scope.launch {
             try { summary = engine.summary(key) }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { notice = Notice(e.description()) }
+            catch (e: Exception) { notice = Notice((if (e.code == "denied") e.suggesting() else e).description()) }
             summarizing = false
         }
     }
@@ -380,20 +472,61 @@ internal class Mailbox(
         notice = Notice("File saved")
     }
 
+    // Rules, local labels and cleanup
+
+    /** What rules or a person labeled in the open thread. The provider knows nothing about it. */
+    var localLabels by mutableStateOf(emptyList<MessageLabels>()); private set
+    var labeling by mutableStateOf<Labeling?>(null); private set
+    /** Opens the page for one account, and for the thread on screen if there is one. */
+    fun organize(accountId: String) {
+        val account = account(accountId) ?: return
+        val thread = opened?.takeIf { it.accountId == accountId && place != Place.Settings }
+        labeling = Labeling(organizer, scope, account, thread, { notice = it }, { reload(); loadThread() }) { receipt, keys ->
+            if (opened in keys) closeThread()
+            if (receipt.changed > 0) notice = Notice(if (receipt.changed == 1) "Archived" else "${receipt.changed} threads archived", "Undo") { undo(listOf(receipt)) }
+            reload(); records.refresh()
+        }
+    }
+    /** Lists all mail with a label in one account. */
+    fun showLabel(accountId: String, label: String) {
+        labeling = null
+        choose(accountId); openSearch(); narrowSearch(labelQuery(label))
+    }
+
     // Drafts and outbox
 
-    var drafts by mutableStateOf(emptyList<Draft>()); private set
+    var drafts by mutableStateOf(emptyList<DraftRow>()); private set
     var outbox by mutableStateOf(emptyList<Outbox>()); private set
+    val shownDrafts get() = drafts.filter { filter == null || it.accountId == filter }
+    val shownOutbox get() = outbox.filter { filter == null || it.accountId == filter }
+    /** Messages in any mailbox that will not go out without a decision. */
+    val stuck get() = outbox.count { it.state == "failed" || it.state == "uncertain" }
+    /** The error code of the last failed look at drafts and outbox. */
+    var boxProblem by mutableStateOf<String?>(null); private set
+    private var issues by mutableStateOf(emptyMap<String, DeliveryIssues>())
     var editor by mutableStateOf<Editor?>(null); private set
     var senderChoice by mutableStateOf<SenderChoice?>(null)
     /** Mailboxes where suggestions are turned on. */
     var assisted by mutableStateOf(emptySet<String>()); private set
     private var boxes: Job? = null
 
-    private fun loadBoxes() {
+    fun loadBoxes() {
         if (boxes?.isActive == true) return
-        boxes = work { drafts = engine.drafts(); outbox = engine.outbox() }
+        boxes = scope.launch {
+            try {
+                drafts = engine.draftRows(); outbox = engine.outbox()
+                issues = accounts.associate { it.id to engine.deliveryIssues(it.id) }
+                boxProblem = null
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { boxProblem = e.code }
+        }
     }
+    private fun refreshBoxes() { boxes?.cancel(); boxes = null; loadBoxes() }
+    /** What keeps a draft from the provider, if a person has to do something about it. */
+    fun trouble(accountId: String, draftId: String) =
+        issues[accountId]?.drafts?.find { it.draftId == draftId }?.state?.takeIf { it in setOf("conflict", "missing", "rejected") }
+    fun uncertain(item: Outbox) = issues[item.accountId]?.uncertain?.find { it.draftId == item.draftId }
+    fun earlier(draft: Draft) = issues[draft.accountId]?.earlier?.lastOrNull { it.draftId == draft.id }
 
     fun compose(accountId: String, mode: Mode, sender: String? = null) {
         val account = account(accountId) ?: return
@@ -404,22 +537,24 @@ internal class Mailbox(
             catch (e: MailError) {
                 if (e.code != "chooseSender" || sender != null) throw e
                 val addressed = (received?.to.orEmpty() + received?.cc.orEmpty()).joinToString(" ")
-                senderChoice = SenderChoice(account, mode, key,
-                    account.addresses.filter { addressed.contains(it, true) }.ifEmpty { account.addresses })
+                // The engine sends connected mail from the main address only.
+                senderChoice = SenderChoice(account, mode, key, if (!account.sample) listOf(account.email)
+                    else account.addresses.filter { addressed.contains(it, true) }.ifEmpty { account.addresses })
             }
         }
     }
-    fun edit(draft: Draft) { account(draft.accountId)?.let { edit(it, draft) } }
+    fun edit(row: DraftRow) = work { edit(engine.openDraft(row.accountId, row.id)) }
+    private fun edit(draft: Draft) { account(draft.accountId)?.let { edit(it, draft) } }
     private fun edit(account: Account, draft: Draft) {
         senderChoice = null
+        editor?.stopWriting()
         editor = Editor(host, engine, scope, account, draft) { notice = it }
     }
-    private fun closed() { editor = null; refreshBoxes() }
-    private fun refreshBoxes() { boxes?.cancel(); boxes = null; loadBoxes() }
+    private fun closed() { editor?.stopWriting(); editor = null; refreshBoxes() }
 
     fun closeEditor(save: Boolean = true) { if (save) editor?.close(::closed) else closed() }
     fun discardDraft() { editor?.discard(::closed) }
-    /** The engine neither sends nor deletes a draft whose upload conflicted. A copy starts clean. */
+    /** For a draft that was changed, sent or deleted in another window. That version stays as it is. */
     fun copyDraft() {
         val current = editor ?: return
         val old = current.draft
@@ -427,15 +562,34 @@ internal class Mailbox(
             val fresh = engine.compose(old.accountId, if (old.threadId == null) Mode.new else Mode.reply, old.threadId, current.from)
             edit(current.account, fresh)
             editor?.edit { old }
+            editor?.tracking?.adopt(current.tracking)
         }
     }
-    fun conflicted(draft: Draft) = draft.id in sync.health[draft.accountId]?.status?.conflicts.orEmpty()
+    /** For a draft that was also changed on another device. */
+    fun keepBoth() {
+        val draft = editor?.draft ?: return
+        work { engine.keepLocal(draft.accountId, draft.id); refreshBoxes(); notice = Notice("Both versions kept") }
+    }
+    /** Shows what has gone out, in the mailbox on screen or in all of them. An open draft is saved first. */
+    fun openSent(accountId: String) {
+        val current = editor
+        fun show() = choose(filter.takeIf { it == accountId }, Folder.sent)
+        if (current == null) show() else current.close { closed(); show() }
+    }
+    /** Uploads a draft that the provider refused or no longer has. Nothing does this unasked. */
+    fun upload(accountId: String, draftId: String) {
+        work { engine.retryDraft(accountId, draftId); refreshBoxes(); sync.expect(accountId, now()) }
+    }
     fun send() {
         val current = editor ?: return
         if (!current.check()) return
         val reminder = current.draft.remindAt
         current.send { item ->
             closed()
+            if (item.state == "submitted") {
+                notice = Notice("This message had already been sent. It was not sent again.")
+                return@send
+            }
             host.schedule(sample, item.due)
             if (reminder != null) host.schedule(sample, reminder)
             if (!sample) sync.expect(item.accountId, item.due)
@@ -444,16 +598,20 @@ internal class Mailbox(
         }
     }
     /** Takes a message back out of the outbox, if it has not started sending. */
-    fun recover(item: Outbox) {
-        if (editor != null) return
-        work {
-            val draft = try { engine.cancelSend(item) } catch (e: MailError) {
-                refreshBoxes()
-                throw if (e.code == "uncertain") MailError("sending") else e
-            }
-            refreshBoxes(); edit(draft)
+    fun recover(item: Outbox) = work {
+        val draft = try { engine.cancelSend(item) } catch (e: MailError) {
+            refreshBoxes()
+            throw if (e.code == "uncertain") MailError("sending") else e
         }
+        refreshBoxes()
+        // Another draft can be open by now. It stays open.
+        if (editor == null) edit(draft) else notice = Notice("Not sent. The message is in Drafts.")
     }
+    /** For a message that may have been delivered. Call only after saying so. */
+    fun editAgain(send: UncertainSend) = work {
+        try { edit(engine.abandon(send)) } finally { refreshBoxes() }
+    }
+    fun dismissLostEdits(accountId: String) = work { engine.dismissLostEdits(accountId); sync.reread(accountId) }
     fun retry(accountId: String) = work { engine.retry(accountId); sync.expect(accountId, now()) }
 
     fun allowSuggestions(accountId: String, allow: Boolean) = work {
@@ -465,6 +623,9 @@ internal class Mailbox(
     // Accounts
 
     var signingIn by mutableStateOf<Provider?>(null); private set
+    var changingAddress by mutableStateOf(false); private set
+    /** The page for an account at its own mail servers, while it is open. */
+    var setup by mutableStateOf<Setup?>(null); private set
     var removal by mutableStateOf<Removal?>(null)
     var removing by mutableStateOf(false); private set
     /** Google's own consent window, waiting to be opened. */
@@ -476,26 +637,72 @@ internal class Mailbox(
     fun takeConsent() = consent.also { consent = null }
     fun answer(intent: Intent?) { answer?.complete(intent) }
 
-    fun signIn(activity: Activity, provider: Provider, expected: Account? = null) {
-        if (signingIn != null || sample) return
+    /** Adds a mailbox at its own mail servers, or takes a new app password for [expected]. */
+    fun connectServers(expected: Account? = null) {
+        if (signingIn == null && !sample) setup = Setup(host, engine, scope, expected) { setup = null; connected(it) }
+    }
+    private suspend fun connected(account: Account) {
+        accounts = engine.accounts()
+        host.schedule(false)
+        choose(account.id, Folder.inbox); loadSearches()
+        sync.refresh()
+    }
+
+    fun signIn(activity: Activity, provider: Provider, expected: Account? = null, address: String? = expected?.email) {
+        if (signingIn != null || sample || changingAddress) return
+        setup = null
         signingIn = provider
-        attempt = host.scope.launch {
+        // Consent results belong to this mailbox's activity launcher. Retain
+        // them over rotation, but release the sign-in lock on store switch
+        // or destruction of the view model that can receive the result.
+        attempt = scope.launch {
             try {
-                val account = host.auth.connect(engine, provider, expected) { late ->
-                    ask(activity, expected?.email, { window ->
+                connected(host.auth.connect(engine, provider, expected) { late ->
+                    ask(activity, address, { window ->
                         CompletableDeferred<Intent?>().also { answer = it; consent = window }.await()
                     }, late)
-                }
-                accounts = engine.accounts()
-                host.schedule(false)
-                choose(account.id, Folder.inbox); loadSearches()
-                sync.refresh()
+                })
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { notice = Notice(if (e.code == "cancelled") "Sign-in canceled." else e.description()) }
-            finally { signingIn = null; consent = null; answer = null }
+            catch (e: Exception) {
+                if (e.code == "addressChanged") {
+                    // An Add account attempt may also identify an existing mailbox.
+                    accounts.filter { it.provider == provider && (expected == null || it.id == expected.id) }
+                        .forEach { work { sync.reread(it.id) } }
+                }
+                notice = Notice(when (e.code) {
+                    "cancelled" -> "Sign-in canceled."
+                    // Nothing has expired this soon.
+                    "unauthorized" -> MailError("signin").description
+                    else -> e.description()
+                })
+            } finally { signingIn = null; consent = null; answer = null }
         }
     }
     fun cancelSignIn() { attempt?.cancel() }
+
+    fun confirmAddress(account: Account, change: AddressChange) {
+        if (sample || changingAddress || signingIn != null || removing || place != Place.Settings || editor != null) return
+        if (this.account(account.id) != account || sync.health[account.id]?.status?.addressChange != change) return
+        changingAddress = true
+        scope.launch {
+            val message = try {
+                host.auth.confirmAddress(engine, account, change, ::now)
+                "Address updated. Sign in again to resume sync."
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (e.code == "syncBusy") {
+                    // The engine makes no change on this error. Reopening
+                    // would immediately reschedule the work blocking review.
+                    changingAddress = false
+                    notice = Notice(e.description())
+                    return@launch
+                }
+                if (e.code == "conflict") "Address confirmation expired or changed. Sign in again." else e.description()
+            }
+            // A reply can be lost after the engine commits. Drop all cached senders and drafts either way.
+            reopen(null, Notice(message))
+        }
+    }
 
     fun remove(account: Account, discardUnsent: Boolean = false) {
         removal = null
@@ -504,6 +711,7 @@ internal class Mailbox(
         host.scope.launch {
             try {
                 val cleared = host.auth.remove(engine, account, discardUnsent)
+                alerts?.refresh()
                 reopen(null, if (cleared) Notice("${account.email} removed") else Notice(MailError("credentials").description))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -512,12 +720,13 @@ internal class Mailbox(
         }
     }
     fun leaveSample() = reopen(false, null)
-    fun openSample() = reopen(true, null)
+    fun openSample() { if (signingIn == null && !changingAddress) reopen(true, null) }
 
     // Last, because these read the state declared above.
     init {
-        reload(); loadBoxes(); loadSearches()
+        reload(); loadBoxes(); loadSearches(); records.refresh()
         for (account in accounts) work { if (engine.status(account.id).localAI) assisted = assisted + account.id }
         if (!sample) work { host.auth.settle(engine) }
+        endpoints?.let { work { it.reconcile() } }
     }
 }

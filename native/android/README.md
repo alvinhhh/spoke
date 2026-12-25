@@ -1,50 +1,79 @@
 # Spoke for Android
 
-Jetpack Compose client for Android 9 and later. The default build has no registered OAuth clients. **Try sample inbox** uses a separate Rust store with two synthetic mailboxes. It requires the native library. Sample sends are simulations.
+Jetpack Compose client for Android 9 and later. Mail, search, sending and suggestions come from the shared Rust engine through [the binding contract](../../docs/bindings.md). Every build can connect mailboxes over IMAP or POP3. Google and Microsoft need registered OAuth clients. **Open sample mail** opens two synthetic mailboxes in a store of their own, where sending is simulated.
 
 ## Build
 
-Use a JDK 21 installation and an Android SDK with platform 36 and build-tools 36.0.0 already installed. On macOS with Homebrew, run these commands from the repository root.
+Use JDK 21 and an installed Android SDK with platform 36 and build-tools 36.0.0. On macOS with Homebrew:
 
 ```sh
 export JAVA_HOME=/opt/homebrew/opt/openjdk@21
 export ANDROID_HOME="$HOME/Library/Android/sdk"
-cd native/android
-./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest
 ```
 
-The POSIX bootstrap downloads Gradle 8.13 and checks its SHA-256 before extraction. It requires curl, shasum and unzip. Gradle resolves AGP 8.13.2, Kotlin 2.2.21 and the Android dependencies from Google, Maven Central and the plugin portal. Microsoft's public Duo feed is restricted to MSAL's display-mask dependency. SDK auto-download is disabled.
-
-The preceding commands also work for Kotlin-only checks. A successful assembly alone does **not** verify the presence of the Rust engine.
-
-1. Build the shared Android library for the `aarch64-linux-android` release target using the workspace's Rust build. It must export the four JNI functions in [the binding contract](../../docs/bindings.md).
-2. Leave the output at `target/aarch64-linux-android/release/libspoke.so` relative to the repository root. Gradle copies this into the generated JNI source directory. An explicit `app/src/main/jniLibs/arm64-v8a/libspoke.so` under this module takes precedence. Remove stale staged copies before changing Rust builds.
-3. Run the packaging check, which rebuilds the debug APK and verifies the ARM64 ELF header in the ZIP. This checks presence and ABI. Instrumentation exercises the symbols and JSON contract.
+1. Build the engine for the `aarch64-linux-android` release target from the current source, and leave it at `target/aarch64-linux-android/release/libspoke.so` in the repository root. An older library answers `invalid` to operations it does not know, which this app shows as failed drafts, deliveries or suggestions. A library staged at `app/src/main/jniLibs/arm64-v8a/libspoke.so` takes precedence, so remove a stale one.
+2. Run the checks and builds from `native/android`:
 
 ```sh
-./gradlew :app:verifyDebugNative
+./gradlew :app:verifyDebugNative :app:testDebugUnitTest :app:lintDebug :app:assembleDebugAndroidTest :app:verifyReleaseNative
 ```
 
-On an isolated ARM64 Android test device or emulator, use Android Studio's **Run** for the app and the instrumentation class, or the following Gradle tasks. Choose a fresh test profile with no connected mailboxes. Instrumentation uses an ephemeral random key and a unique cache directory and removes that directory on completion.
+`verifyDebugNative` fails unless the debug APK contains an ARM64 ELF library and nothing for other ABIs. The engine is built for `arm64-v8a` only, so other devices refuse the APK. The JVM tests can run without an engine. `verifyReleaseNative` checks both the unsigned APK and the Android App Bundle. These checks reject test libraries and verify the 16 KiB alignment of every native library, following the [Android page size guide](https://developer.android.com/guide/practices/page-sizes). Every build copies [notices/android/ThirdPartyNotices.txt](../../notices/android/ThirdPartyNotices.txt) into the app's assets and stops if it is missing. People open it from **Settings > Open-source licenses**. The Gradle wrapper script downloads Gradle 8.13 and checks its SHA-256. It needs curl, shasum and unzip. Dependencies come from Google, Maven Central and the plugin portal.
 
-```sh
-./gradlew :app:installDebug
-./gradlew :app:connectedDebugAndroidTest \
-  -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest
-```
-
-Launch **Spoke** from the device launcher. The package is `org.spoke.mail` and the launch activity is `.MainActivity`. Debug artifacts appear under `app/build/outputs/apk/debug/` and `app/build/outputs/apk/androidTest/debug/`. JVM and lint reports appear under `app/build/reports/`. For a production build, supply a matching native library and registered signing identity. The repository provides no release signing credentials.
+APKs are written to `app/build/outputs/apk/`, bundles to `app/build/outputs/bundle/` and test and lint reports to `app/build/reports/`. Release builds are unsigned.
 
 ## Checks
 
-- Host tests use a fake JNI bridge. They exercise JSON field names, Unicode and opaque identifiers, revision and account boundaries, cancellation, concurrent refresh and edits, shutdown, suggestion payloads and error redaction.
-- `SampleSmokeTest` uses the packaged JNI engine. It checks the first page and thread order, corrected quote, renewal across accounts, archive and undo, receiving identity, saved draft after reopening, and cancellation of a queued simulation.
-- For a UI pass, open **Try sample inbox**, select the work quote, then **Reply**. Verify **From**, edit the message, leave the composer and reopen **Menu → Drafts** after a restart. Test local suggestion consent, review a source and dismiss without replacing the body. Archive using a swipe and undo. Repeat with the checkbox and **Actions**. Set each swipe to **Off** in **Preferences**. Check large text, TalkBack, dark theme and reduced animation settings.
-- With a registered test build, test each provider's denial, cancellation, revoked grant and reconnect with a different account. Check a query change and an account switch during a delayed search. Use synthetic test mail only. Live sending and external AI are separate checks.
+JVM tests need neither a device nor the engine. `FakeEngine` keeps the mail from [fixtures](../../fixtures) in memory and follows the binding contract.
+
+| Test | Covers |
+| --- | --- |
+| `EngineTest` | JSON fields, account and revision checks, cancellation, shutdown, errors without message content |
+| `AuthorizationTest` | Rejected, late and interrupted sign-ins, app passwords, cleanup that survives a restart, provider errors |
+| `SetupTest` | Known and unknown mail servers, addresses that need another sign-in, failed connections, signing in again |
+| `GoogleTest` | Exact scopes, partial consent, refused tokens, addresses that are gone |
+| `MicrosoftTest` | Sign-in screens without MSAL's `display-mask`, a stub for Surface Duo that states no license and is left out of the build |
+| `SyncTest` | Foreground sync, pauses after failures and rate limits, background passes |
+| `EditorTest` | Saving, files, applying and canceling suggestions, sending |
+| `MailboxTest` | Lists, selection, search, drafts, outbox, removal, back navigation |
+| `RulesTest` | File limits, addresses, dates, comparisons, contrast of every palette |
+| `ScreenTest` | The real activity under Robolectric: touches, accessibility actions, rotation, large text, touch sizes, wide windows |
+
+`SampleSmokeTest` and `RecoverySmokeTest` run the packaged engine on an ARM64 device or emulator. Each test uses its own key and temporary folder. They reopen encrypted mail, check that sender identities, saved searches and reminder alerts stay with each account, and reject an outdated suggested reply. `VaultTest` stores synthetic app passwords under a real Keystore key. Use a test profile without connected mailboxes:
+
+```sh
+./gradlew :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.VaultTest
+```
+
+By hand, check what these tests cannot see: TalkBack order, scrolling, swipes with haptics, predictive back, the keyboard over the composer, the file picker, and contrast and text size settings. A registered build also needs denial, cancellation, a revoked grant and a reconnect with another account for each provider. Use test mailboxes only.
+
+## Screens
+
+- The heading opens every account, with its full address, and every mailbox. Large windows show the list beside the thread from 840 dp.
+- Mail, drafts and the outbox share one row (`Entry` in `Common.kt`). Text starts 24 dp from the edge, and the unread dot hangs in the margin before it. From 1.5 times text size, the time and mailbox move to a line of their own.
+- Teal marks unread mail and actions, and never fills a large area. The one filled button on a screen (`MainButton`) is graphite. Mailboxes are told apart by name. The color of the name only repeats it.
+- Text runs in the direction of its own script, whatever the device language is. `Rest` still places it at the start of the line, so a Hebrew subject begins under an English sender.
+- Every gesture has a visible control and an accessibility action. Swipes can be changed or turned off in Settings.
+- Screen code takes colors, text styles and shapes from `Theme.kt`. `RulesTest` checks that new colors stay readable, also at the system's high contrast setting.
+
+## IMAP and POP3
+
+**Add other account** takes an address and asks the engine what this device knows about it. No server is contacted for that. The answer leads to one of three pages:
+
+- Google and Microsoft addresses go on to their own sign-in. Services without IMAP or POP3 get an explanation.
+- Servers that are not known are typed in, with a choice between IMAP and POP3.
+- The last page shows both servers with port and encryption, and takes the app password. **Connect** sends it to exactly these servers. The engine signs in at both before it stores the mailbox.
+
+The app password is encrypted under the mailbox's ID once both servers have accepted it. It is never part of saved window state or a log, and no other sign-in stands in for it. A password that belongs to no mailbox is deleted after a removal, at the next start and in background work.
+
+If a server refuses the password, the engine stops signing in by itself, because repeated failures can lock an account. The inbox then offers **Sign in again**, which shows the stored servers and takes a new password or tries the saved one. A mailbox belongs to its servers and user names. To change them, remove it and add it again.
+
+Drafts of these mailboxes stay on this device. So do all changes in a POP3 mailbox. Search covers only downloaded mail. An IMAP label is a keyword without spaces or accents, and the label dialog says so. Mail servers need not keep a copy in Sent, so the outbox does not send people there to check an unconfirmed message.
 
 ## Provider registration for maintainers
 
-Use public native registrations for the exact package and signing certificate of each build. Keep signing keys and confidential client secrets outside this module. Set the following Gradle properties in a private build environment or pass them with `-P`. Omission disables the corresponding option. Users of a registered build need no developer configuration.
+Register public native clients for the exact package and signing certificate of each build. Keep signing keys and client secrets outside this module. Set these Gradle properties in a private build environment or pass them with `-P`. Leaving one out hides that provider.
 
 | Property | Value |
 | --- | --- |
@@ -52,17 +81,26 @@ Use public native registrations for the exact package and signing certificate of
 | `spoke.microsoftClientId` | Public Microsoft Entra application UUID for personal and organizational accounts |
 | `spoke.microsoftSignature` | Raw standard Base64 SHA-1 of the Android signing certificate, including trailing `=`. Do not URL-encode this property. |
 
-Google uses [AuthorizationClient](https://developer.android.com/identity/authorization) through Google Play services, with the account picker and [gmail.modify](https://developers.google.com/workspace/gmail/api/auth/scopes). No desktop client, embedded login window or server authorization code is used. Silent requests select the previously verified Google email. Removal clears the app's cached Google access token when available. It does not revoke the user's Google grant or remove the Android system account.
+Google uses [AuthorizationClient](https://developer.android.com/identity/authorization) through Google Play services. There is no desktop client, embedded login window or server authorization code.
 
-For Microsoft, configure the Android redirect URI **msauth://org.spoke.mail/&lt;URL-encoded signature&gt;**. The manifest receives the decoded path and the [MSAL configuration](https://learn.microsoft.com/en-us/entra/msal/android/msal-configuration) receives the encoded URI. MSAL runs in multiple-account browser mode, without a broker. Requested Graph permissions are Mail.ReadWrite, Mail.Send, and [User.Read for the signed-in profile](https://learn.microsoft.com/en-us/graph/api/user-get). MSAL manages protocol scopes and its own token cache. The client stores the MSAL account identifier encrypted, uses it for silent acquisition and removes only that identity from MSAL on account removal. Reconnect supplies the previously verified Rust account ID as `expectedId`.
+- It requests [gmail.modify](https://developers.google.com/workspace/gmail/api/auth/scopes), `openid` and `email`, and no profile or contacts access. The app requires only mail access in Google's answer.
+- `openid` and `email` are Google's [standard pair](https://developers.google.com/identity/openid-connect/openid-connect) for identifying an account. With them the engine reads the permanent ID (`sub`) from UserInfo, because an address can pass to someone else. It refuses a token without one, and takes the address from Gmail.
+- A new mailbox opens the account picker. Later requests name the mailbox's address. If signing in again fails with that address, the picker opens and the engine checks the chosen account.
+- A token that is refused is cleared from the cache, so the next request gets another one.
 
-Production registrations, restricted-scope approval, tenant policy, release signing and device callback verification are external prerequisites for distribution.
+For Microsoft, configure the Android redirect URI **msauth://org.spoke.mail/&lt;URL-encoded signature&gt;**. The manifest receives the decoded path and the [MSAL configuration](https://learn.microsoft.com/en-us/entra/msal/android/msal-configuration) the encoded URI. MSAL runs in multiple-account browser mode, without a broker. The requested Graph permissions are Mail.ReadWrite, Mail.Send and [User.Read for the signed-in profile](https://learn.microsoft.com/en-us/graph/api/user-get).
+
+MSAL stores a sign-in before Spoke can judge it. Spoke therefore records an encrypted cleanup note first, and clears every stored sign-in that belongs to no mailbox when the attempt ends, at the next start and in background work. Removing a Google account works the same way. It clears tokens on this device. It does not revoke the grant at the provider.
+
+Production registrations, restricted-scope approval, tenant policy, release signing and checks of the device callback are prerequisites for distribution.
 
 ## Data and scheduling
 
-- Android Keystore protects an AES-GCM wrapping key per store. Separate random 32-byte database keys, provider bindings and saved searches live under the app's no-backup directory. Failure to decrypt an existing key stops opening that store. Backup and transfer are disabled. The client does not persist bearer tokens in its own preferences, logs or WorkManager data.
-- An application-scoped engine per store serves both UI and WorkManager. A mutex serializes edits. A separate mutex serializes bounded sync work. Read calls run on a limited IO dispatcher. A canceled coroutine requests JNI cancellation and drops late answers. Shutdown waits for outstanding calls. The process holds shared handles for its lifetime.
-- Local search is debounced. **Search provider** or **Search connected providers** requests a remote merge for the current query. Search syntax and coverage come from Rust. Saved searches are scoped to the active store and cleared on real account removal. Message bodies are displayed as selectable plain text. No HTML, scripts or remote image requests are rendered. The Android document picker handles attachment import and export. Input is capped at 8 MB per file.
-- Draft edits increment revision and debounce saves for 240 ms. Leaving the app requests an immediate save. Force termination before the save commits can lose the last edit. The send confirmation displays sender, recipients and files. Only queued items offer cancellation. Uncertain deliveries direct the user to check Sent. The Rust engine owns send availability, scheduling, reconciliation, snooze and follow-up rules.
-- WorkManager passes wake-ups for queued sends, reminders and snoozes to the engine, alongside a 30-minute periodic request. The foreground refresh runs up to three sync pages per mailbox. The background worker requests one. Android can defer work under battery restrictions or while offline. No exact alarms or notification permissions are requested.
-- Local AI requires an explicit per-mailbox action. Draft proposals appear separately and replace only the body after review. The suggestion request strips attachment data. Editing cancels pending suggestions. Available generation, source evidence and summary quality depend on the shared engine. The Android client has no cloud-model or desktop CLI integration.
+- Android Keystore protects an AES-GCM wrapping key per store. The random 32-byte database key, the Microsoft account identifiers, app passwords and the cleanup note are encrypted in the app's no-backup folder. If an existing key cannot be read, the store does not open and nothing is replaced. Backup and device transfer are off. Spoke does not store or log bearer tokens.
+- Each store has one engine per process, shared by windows and WorkManager. Changes run one at a time. Reads run beside them. Canceling a coroutine cancels its engine call.
+- While a window is visible, each connected mailbox syncs about once a minute, and shortly after a queued message is due. Failures wait longer each time, up to five minutes, or as long as the provider asks. WorkManager starts every 30 minutes and at due times, if there is a network. It asks a visible window to sync. Otherwise it sends what is due with one `sync` per message, and then calls `backgroundSync` once per mailbox. That call fetches several pages, inbox first, because Outlook is synced folder by folder. IMAP and POP3 mailboxes use `syncStandard` for both. Android can delay this work. There are no exact alarms and no notifications.
+- **Follow-up alerts** are optional for each mailbox. Android 13 or later asks for notification access when you enable alerts. An opted-in connected mailbox gets a local reminder check about every 30 minutes while the app is closed. Android can delay it. [Timing and privacy](../../docs/notifications.md#follow-up-alerts).
+- Drafts are saved 240 ms after typing stops, or 1.5 seconds when they carry more than about 750 KB of files, and at once when leaving. Files are part of the draft and share one total: 24 MB, or 2 MB from a connected Microsoft account.
+- A draft that is missing at the provider may have been sent or deleted on another device. It stays editable here, sending it asks first, and only **Upload again** creates a new copy.
+- Saved searches and suggestion settings live in the engine, per account. Message bodies are shown as plain text. HTML, scripts and remote images are never loaded.
+- Suggestions are off until someone turns them on for a mailbox. A suggestion appears beside the draft and names the messages it came from. The engine checks it against the current draft and thread, then replaces the text and saves the result in one step. A suggestion that no longer fits cannot be used.

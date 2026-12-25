@@ -5,12 +5,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** What the last sync of a mailbox left to show. [problem] is an error code. */
 internal data class Health(val problem: String? = null, val status: Status? = null)
 
-/** Keeps connected mailboxes current while a window is visible. WorkManager covers the rest of the time. */
+/**
+ * Keeps connected mailboxes current while a window is visible. WorkManager covers the rest of the time.
+ * [changed] runs after every part of a sync, because a sync also sends mail and uploads drafts.
+ */
 internal class Sync(
     private val host: Host, private val engine: Engine,
     private val accounts: () -> List<Account>, private val changed: () -> Unit,
@@ -21,7 +26,8 @@ internal class Sync(
         const val LONGEST = 300L
         const val PAGES = 3
     }
-    private class Turn(var due: Long = 0, var failures: Int = 0)
+    /** [mail] holds the times at which queued mail goes out. */
+    private class Turn(var due: Long = 0, var failures: Int = 0, val mail: MutableSet<Long> = mutableSetOf())
     private val turns = mutableMapOf<String, Turn>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private fun turn(id: String) = turns.getOrPut(id) { Turn() }
@@ -31,19 +37,32 @@ internal class Sync(
     var refreshing by mutableStateOf(false); private set
     var health by mutableStateOf(emptyMap<String, Health>()); private set
 
+    suspend fun reread(id: String) {
+        val latest = engine.status(id)
+        if (connected.none { it.id == id }) return
+        health = health + (id to Health(health[id]?.problem, latest))
+    }
+
     fun refresh() {
         if (connected.isEmpty()) return
-        turns.clear(); refreshing = true; wake.trySend(Unit)
+        refreshing = true; hurry()
+    }
+    private fun hurry() {
+        turns.values.forEach { it.due = 0; it.failures = 0 }
+        wake.trySend(Unit)
     }
     /** Brings a mailbox's next sync forward to when its queued mail goes out. */
     fun expect(id: String, at: Long) {
         val turn = turn(id)
-        if (turn.failures == 0) turn.due = minOf(turn.due, host.elapsed() + (at - host.now()).coerceAtLeast(0) + 1)
+        turn.mail += host.elapsed() + (at - host.now()).coerceAtLeast(0) + 1
+        if (turn.failures == 0) turn.due = minOf(turn.due, turn.mail.min())
         wake.trySend(Unit)
     }
 
-    suspend fun run() {
+    suspend fun run() = coroutineScope {
         turns.values.forEach { if (it.failures == 0) it.due = 0 }
+        // The network can be back long before a pause after failures ends.
+        launch { engine.windows.collect { hurry() } }
         try {
             while (true) {
                 for (account in connected) if (turn(account.id).due <= host.elapsed()) pass(account)
@@ -55,13 +74,13 @@ internal class Sync(
     }
 
     private suspend fun pass(account: Account) {
+        val started = host.elapsed()
         var problem: String? = null
         var more = false
         try {
             for (page in 1..PAGES) {
-                val result = host.auth.refresh(engine, account)
-                if (result.changed > 0) changed()
-                more = result.more
+                // Mail can go out or a draft can be refused before the rest of the sync fails.
+                try { more = host.auth.refresh(engine, account).more } finally { changed() }
                 if (!more) break
             }
         } catch (e: CancellationException) { throw e }
@@ -76,6 +95,8 @@ internal class Sync(
             else -> IDLE
         }
         turn.due = host.elapsed() + maxOf(pause, (status?.retryAfter ?: 0) - host.now())
-        health = health + (account.id to Health(problem, status))
+        turn.mail.removeAll { it <= started }
+        if (problem == null) turn.due = minOf(turn.due, turn.mail.minOrNull() ?: turn.due)
+        health = health + (account.id to Health(problem ?: status?.outgoingError, status))
     }
 }

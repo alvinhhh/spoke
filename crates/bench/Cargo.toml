@@ -1,0 +1,21 @@
+[package]
+name = "spoke-bench"
+description = "Release benchmark of the Spoke mail engine on 50,000 synthetic messages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+spoke-mail-fixture = { path = "../mail-fixture" }
+spoke-model.workspace = true
+spoke-store.workspace = true
+spoke-core.workspace = true
+# Adds the seed and backfill commands. The library in the apps is built without them.
+spoke-bridge = { path = "../bridge", features = ["benchmark"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

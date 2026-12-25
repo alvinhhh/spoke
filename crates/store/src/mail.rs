@@ -288,6 +288,8 @@ pub(crate) fn rebuild(db: &Connection, tid: &str) -> Result<()> {
 }
 // Only a sync page changes search coverage. Import and provider-search
 // checkpoints may update the cache while a separate sync is still in flight.
+type Supersedes<'a> = &'a dyn Fn(&str, &str) -> bool;
+
 enum PageSource<'a> {
     Import(Option<(&'a str, &'a str)>),
     Sync {
@@ -297,6 +299,7 @@ enum PageSource<'a> {
     PartialImap {
         cursor: &'a str,
         folders: &'a [String],
+        supersedes: Option<Supersedes<'a>>,
     },
 }
 
@@ -364,6 +367,18 @@ impl Mailbox {
         state: &str,
         folders: &[String],
     ) -> Result<Vec<String>> {
+        self.apply_imap_inventory(page, state, folders, None)
+    }
+
+    /// During a UIDVALIDITY reset the adapter can identify retired UIDs.
+    /// A new UID alone never authorizes discarding the old message.
+    pub fn apply_imap_inventory(
+        &mut self,
+        page: &Page,
+        state: &str,
+        folders: &[String],
+        supersedes: Option<Supersedes<'_>>,
+    ) -> Result<Vec<String>> {
         if self.account.provider != spoke_model::Provider::Imap {
             return Err(Error::WrongAccount);
         }
@@ -372,11 +387,16 @@ impl Mailbox {
             PageSource::PartialImap {
                 cursor: state,
                 folders,
+                supersedes,
             },
         )
     }
 
     fn apply_page(&mut self, page: &Page, source: PageSource<'_>) -> Result<Vec<String>> {
+        let supersedes = match source {
+            PageSource::PartialImap { supersedes, .. } => supersedes,
+            _ => None,
+        };
         let (checkpoint, covered, end_of_pass, incomplete) = match source {
             PageSource::Import(checkpoint) => (checkpoint, Some(&[][..]), false, None),
             PageSource::Sync { cursor, complete } => (
@@ -386,7 +406,9 @@ impl Mailbox {
                 Some(!complete),
             ),
             // The end of an IMAP listing pass can still leave other folders incomplete.
-            PageSource::PartialImap { cursor, folders } => (
+            PageSource::PartialImap {
+                cursor, folders, ..
+            } => (
                 Some(("sync", cursor)),
                 Some(folders),
                 page.next.is_none(),
@@ -446,6 +468,11 @@ impl Mailbox {
                 touched.insert(prior.thread_id.clone());
             }
             touched.insert(insert(&tx, &self.account, m, old.as_ref())?);
+            if old.is_none()
+                && let Some(replaces) = supersedes
+            {
+                operations::moves::retire_duplicate(&tx, m, replaces, &mut touched)?;
+            }
         }
         if imap && covered.is_none_or(|folders| !folders.is_empty()) {
             operations::moves::finish(&tx, &mut touched, covered, end_of_pass)?;
@@ -636,6 +663,101 @@ mod checkpoint_tests {
         }
         store.register(work).unwrap();
         store
+    }
+
+    #[test]
+    fn a_partial_imap_rebuild_only_retires_a_proven_unmodified_copy() {
+        for case in [
+            "copy",
+            "body",
+            "bytes",
+            "missing",
+            "ambiguous",
+            "queued",
+            "other_generation",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = mailbox(&dir, true);
+            let m = store.mailbox_mut("work").unwrap();
+            let old = Message {
+                id: "old".into(),
+                account_id: "work".into(),
+                internet_id: "<same@example.test>".into(),
+                thread_id: "shared".into(),
+                from: "a@example.test".into(),
+                folder: "inbox".into(),
+                unread: true,
+                body: "old text".into(),
+                at: 1700000000,
+                attachments: vec![Attachment {
+                    name: "invoice.txt".into(),
+                    mime: "text/plain".into(),
+                    data: STANDARD.encode(b"USD 650"),
+                }],
+                ..Default::default()
+            };
+            let mut page = Page {
+                messages: vec![old.clone()],
+                ..Default::default()
+            };
+            if case == "ambiguous" {
+                page.messages.push(Message {
+                    id: "other".into(),
+                    ..old.clone()
+                });
+            }
+            m.apply(&page, None).unwrap();
+            let mut incoming = Message {
+                id: "new".into(),
+                unread: false,
+                ..old
+            };
+            match case {
+                "body" => incoming.body = "revised text".into(),
+                "bytes" => incoming.attachments[0].data = STANDARD.encode(b"USD 800"),
+                "missing" => {
+                    m.db.execute("DELETE FROM files WHERE uid='old'", [])
+                        .unwrap();
+                }
+                "queued" => {
+                    m.mutate(
+                        &["shared".into()],
+                        &spoke_model::Mutation::Read { value: true },
+                        "r",
+                    )
+                    .unwrap();
+                }
+                _ => (),
+            }
+            let partial = Page {
+                messages: vec![incoming],
+                next: Some("more".into()),
+                ..Default::default()
+            };
+            m.apply_imap_inventory(
+                &partial,
+                "{}",
+                &[],
+                Some(&|new, old| new == "new" && old == "old" && case != "other_generation"),
+            )
+            .unwrap();
+            drop(store);
+            let mut reopened = Store::open(dir.path(), &[71; 32]).unwrap();
+            let m = reopened.mailbox_mut("work").unwrap();
+            let expected = match case {
+                "copy" => 1,
+                "ambiguous" => 3,
+                _ => 2,
+            };
+            assert_eq!(m.count().unwrap(), expected, "{case}");
+            assert!(!m.message("new").unwrap().unread);
+            if case != "copy" {
+                assert_eq!(m.message("old").unwrap().body, "old text", "{case}");
+            }
+            if case == "queued" {
+                assert_eq!(m.take_pending().unwrap().unwrap().uid, "old");
+            }
+        }
     }
 
     #[test]

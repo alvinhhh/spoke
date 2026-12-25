@@ -2,7 +2,7 @@
 mod connection;
 pub use connection::Server;
 mod imap;
-pub use imap::covered_folders as imap_covered_folders;
+pub use imap::{Inventory as ImapInventory, covered_folders as imap_covered_folders};
 mod pop3;
 mod settings;
 mod smtp;

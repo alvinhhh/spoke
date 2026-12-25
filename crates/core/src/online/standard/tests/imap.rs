@@ -400,3 +400,65 @@ fn an_imap_conflict_never_repeats_the_move_on_its_own() {
     assert_eq!(m.message(SOURCE).unwrap().folder, "inbox");
     assert_eq!(m.message(ARCHIVED).unwrap().folder, "archive");
 }
+
+#[test]
+fn a_reversed_imap_generation_keeps_both_messages_through_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let id = fake(Provider::Imap).register(&app);
+    let mut first = mail(SOURCE);
+    first.id = "imap:SU5CT1g:1:1".into();
+    let mut second = mail(SOURCE);
+    second.subject = "Other conversation".into();
+    second.internet_id = "other@example.test".into();
+    refresh(
+        &app,
+        &id,
+        [page(vec![first.clone(), second.clone()])],
+        false,
+        false,
+    );
+
+    // UID 2 used to be the second message. The first page now brings the
+    // first one under UID 2. The checkpoint retains generation 1, UIDs 1–2.
+    let cursor = r#"{"v":1,"g":[{"n":"INBOX","v":1,"u":"AQE"}]}"#;
+    first.id = "imap:SU5CT1g:2:2".into();
+    refresh(
+        &app,
+        &id,
+        [Pull(Page {
+            messages: vec![first.clone()],
+            next: Some(cursor.into()),
+            ..Page::default()
+        })],
+        true,
+        true,
+    );
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    {
+        let state = app.lock().unwrap();
+        let m = state.store.mailbox(&id).unwrap();
+        assert_eq!(m.count(), Ok(2));
+        assert_eq!(m.thread(THREAD).unwrap()[0].id, first.id);
+        assert_eq!(m.thread("other@example.test").unwrap()[0].id, SOURCE);
+    }
+    second.id = "imap:SU5CT1g:2:1".into();
+    refresh(
+        &app,
+        &id,
+        [Pull(Page {
+            messages: vec![second.clone()],
+            removed: vec![SOURCE.into(), "imap:SU5CT1g:1:1".into()],
+            cursor: Some("complete".into()),
+            ..Page::default()
+        })],
+        false,
+        false,
+    );
+    let state = app.lock().unwrap();
+    let m = state.store.mailbox(&id).unwrap();
+    assert_eq!(m.count(), Ok(2));
+    assert_eq!(m.thread(THREAD).unwrap()[0].id, first.id);
+    assert_eq!(m.thread("other@example.test").unwrap()[0].id, second.id);
+}

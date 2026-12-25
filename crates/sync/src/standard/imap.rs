@@ -10,9 +10,10 @@ mod change;
 mod content;
 mod cursor;
 mod folders;
+mod replacement;
 mod session;
 mod sync;
-pub use sync::covered as covered_folders;
+pub use replacement::{Inventory, covered as covered_folders};
 #[cfg(test)]
 mod tests;
 mod uids;

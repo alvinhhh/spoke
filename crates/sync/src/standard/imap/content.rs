@@ -77,6 +77,21 @@ impl Item {
         let flags = self.flags.as_deref().unwrap_or_default();
         flags.iter().any(|f| f.eq_ignore_ascii_case(flag))
     }
+
+    /// The order of FLAGS is immaterial. Store only a fixed-size fingerprint
+    /// for a message with visible keywords, regardless of how many it has.
+    pub fn keyword_digest(&self) -> Option<String> {
+        let mut labels: Vec<_> = self
+            .flags
+            .iter()
+            .flatten()
+            .filter(|f| is_label(f))
+            .map(String::as_str)
+            .collect();
+        labels.sort_unstable();
+        labels.dedup();
+        (!labels.is_empty()).then(|| digest(&labels.join(" ")))
+    }
 }
 
 /// The folder that messages are read from.

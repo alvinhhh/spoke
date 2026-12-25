@@ -13,18 +13,6 @@ use std::{
     io::{Read, Write},
 };
 
-/// IMAP destinations in which all potential copies have been enumerated.
-/// Older or invalid cursors never authorize a merge on a partial pass.
-pub fn covered(cursor: &str) -> Vec<String> {
-    #[derive(serde::Deserialize)]
-    struct Inventory {
-        complete: Vec<String>,
-    }
-    serde_json::from_str::<Inventory>(cursor)
-        .map(|i| i.complete)
-        .unwrap_or_default()
-}
-
 /// Content loaded by one call. A single message of the largest size still fits.
 const CALL_BYTES: u64 = MAX_MESSAGE as u64;
 /// Messages loaded by one command. Those that arrived are kept if it is cut off.
@@ -57,7 +45,6 @@ struct Now {
     due: bool,
     /// It cannot be opened at the moment.
     shut: bool,
-    returned: usize,
     /// Messages that could not be loaded.
     failed: Uids,
 }
@@ -459,6 +446,7 @@ impl<S: Read + Write> Run<'_, S> {
     fn flags(&mut self, i: usize, modseq: u64, due: bool, restored: bool) -> Result<()> {
         let folder = &self.state.folders[i];
         let before = folder.modseq;
+        let mut checkpoint = modseq;
         let mut stale = folder.stale.clone();
         if let (Some(first), Some(last)) = (folder.have.min(), folder.have.max()) {
             if restored {
@@ -467,16 +455,43 @@ impl<S: Read + Write> Run<'_, S> {
                 if modseq != before {
                     stale = stale.or(&self.session.existing(first, last, before)?);
                 }
+            } else if due && folder.keywords.is_none() {
+                // An older cursor cannot distinguish an unlabeled message from
+                // one that lost its last keyword. Revalidate once, in pages.
+                stale = folder.have.clone();
             } else if due {
-                for (flag, returned) in [
-                    ("UNSEEN", folder.unseen.clone()),
-                    ("FLAGGED", folder.flagged.clone()),
-                    ("DELETED", folder.deleted.clone()),
-                ] {
-                    let current = self.session.search(flag)?;
-                    let current = current.and(&self.state.folders[i].have);
-                    stale = stale.or(&current.differ(&returned));
+                let mut seen = Vec::new();
+                let mut changed = Vec::new();
+                let scan = self.session.scan_flags(first, last, 0, |item| {
+                    let uid = item.uid;
+                    if !folder.have.contains(uid) || item.flags.is_none() {
+                        return;
+                    }
+                    seen.push(uid);
+                    let prior = folder.keywords.as_ref().and_then(|map| map.get(&uid));
+                    if item.has("\\Seen") == folder.unseen.contains(uid)
+                        || item.has("\\Flagged") != folder.flagged.contains(uid)
+                        || item.has("\\Deleted") != folder.deleted.contains(uid)
+                        || item.keyword_digest().as_ref() != prior
+                    {
+                        changed.push(uid);
+                    }
+                });
+                // A refusal for one broken message must not block new mail.
+                // An omitted UID says nothing about its flags or presence.
+                match scan {
+                    Err(Error::Server | Error::Forbidden | Error::Unsupported)
+                        if !self.session.lost => {}
+                    other => other?,
                 }
+                if scan.is_err() || !folder.have.differ(&seen.into_iter().collect()).is_empty() {
+                    self.limited = true;
+                    self.now[i].mark = None;
+                    // If CONDSTORE just became available, missed changes can
+                    // predate its first checkpoint. Retry the baseline first.
+                    checkpoint = 0;
+                }
+                stale.extend(changed);
             } else {
                 // Not compared, so changes from now on cannot be told apart yet.
                 return Ok(());
@@ -484,11 +499,15 @@ impl<S: Read + Write> Run<'_, S> {
         }
         let folder = &mut self.state.folders[i];
         folder.stale = stale.and(&folder.have);
-        folder.modseq = modseq;
-        if modseq > 0 {
+        folder.modseq = checkpoint;
+        if checkpoint > 0 {
+            folder.keywords = None;
             for set in [&mut folder.unseen, &mut folder.flagged, &mut folder.deleted] {
                 *set = Uids::default();
             }
+        } else {
+            let keywords = folder.keywords.get_or_insert_with(Default::default);
+            keywords.retain(|uid, _| folder.have.contains(*uid));
         }
         Ok(())
     }
@@ -640,7 +659,6 @@ impl<S: Read + Write> Run<'_, S> {
         self.page.removed.retain(|id| *id != message.id);
         self.page.messages.retain(|m| m.id != message.id);
         self.page.messages.push(message);
-        self.now[i].returned += 1;
         self.note(i, item);
     }
 
@@ -668,6 +686,13 @@ impl<S: Read + Write> Run<'_, S> {
             folder.front = item.date.or(folder.front);
         }
         if folder.modseq == 0 {
+            if let Some(keywords) = &mut folder.keywords {
+                if let Some(value) = item.keyword_digest() {
+                    keywords.insert(item.uid, value);
+                } else {
+                    keywords.remove(&item.uid);
+                }
+            }
             for (set, on) in [
                 (&mut folder.unseen, !item.has("\\Seen")),
                 (&mut folder.flagged, item.has("\\Flagged")),
@@ -711,8 +736,9 @@ impl<S: Read + Write> Run<'_, S> {
         });
     }
 
-    /// Reports messages that are gone. When a folder was numbered again, its old
-    /// messages leave in step with the new ones, so it never looks empty meanwhile.
+    /// After renumbering, the same UID can belong to unrelated mail. Leave
+    /// old messages available until this folder has been fetched. During a
+    /// partial pass the store can retire a verified copy as its replacement arrives.
     /// Returns whether the page limit alone held back any removals.
     fn release(&mut self) -> bool {
         // A moved message is gone from one folder and new in another. It is returned
@@ -729,7 +755,6 @@ impl<S: Read + Write> Run<'_, S> {
         for mut gone in std::mem::take(&mut self.state.gone) {
             let at = self.state.folders.iter().position(|f| f.name == gone.name);
             let mut held = Uids::default();
-            let mut count = room;
             if let Some(i) = at {
                 let folder = &self.state.folders[i];
                 if folder.mark.is_none() {
@@ -745,12 +770,12 @@ impl<S: Read + Write> Run<'_, S> {
                     held = gone.uids.and(&folder.want);
                     gone.uids = gone.uids.minus(&held);
                 } else if self.now[i].due || !folder.want.is_empty() {
-                    count = count.min(self.now[i].returned);
-                    self.now[i].returned -= count.min(gone.uids.len() as usize);
+                    self.state.gone.push(gone);
+                    continue;
                 }
             }
-            more |= count == room && gone.uids.len() > room as u64;
-            for uid in gone.uids.take(count) {
+            more |= gone.uids.len() > room as u64;
+            for uid in gone.uids.take(room) {
                 let place = Place {
                     name: gone.name.clone(),
                     validity: gone.validity,

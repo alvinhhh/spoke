@@ -233,11 +233,58 @@ fn same(db: &Connection, a: &Message, b: &Message) -> Result<bool> {
         return Ok(true);
     }
     Ok(db.query_row(
-        "SELECT NOT EXISTS(SELECT position,data FROM files WHERE uid=?1
-          EXCEPT SELECT position,data FROM files WHERE uid=?2)",
-        params![a.id, b.id],
+        "SELECT COUNT(*)=?3 FROM files a JOIN files b ON a.position=b.position
+            WHERE a.uid=?1 AND b.uid=?2 AND a.position>=0 AND a.position<?3 AND a.data=b.data",
+        params![a.id, b.id, a.attachments.len() as i64],
         |r| r.get(0),
     )?)
+}
+
+/// Retire at most one exact copy during a partial folder rebuild. The old
+/// generation stays searchable until its replacements arrive. Never transfer
+/// queued actions to a UID inferred from message content.
+pub(crate) fn retire_duplicate(
+    db: &Connection,
+    incoming: &Message,
+    supersedes: &dyn Fn(&str, &str) -> bool,
+    touched: &mut BTreeSet<String>,
+) -> Result<()> {
+    if incoming.internet_id.trim().is_empty() || incoming.at <= 0 {
+        return Ok(());
+    }
+    let Some(old) = unique_copy(db, incoming, &incoming.folder)? else {
+        return Ok(());
+    };
+    if !supersedes(&incoming.id, &old)
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM changes WHERE uid=?1)
+          OR EXISTS(SELECT 1 FROM imap_moves WHERE uid=?1)
+          OR EXISTS(SELECT 1 FROM origins WHERE parent=?1)",
+            [&old],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(());
+    }
+    let Some(a) = load(db, &old)? else {
+        return Ok(());
+    };
+    let Some(b) = load(db, &incoming.id)? else {
+        return Ok(());
+    };
+    if a.thread_id != b.thread_id
+        || a.sender_name != b.sender_name
+        || a.body_runs != b.body_runs
+        || a.receipt_requested != b.receipt_requested
+        || a.remote_images != b.remote_images
+        || a.suspected_trackers != b.suspected_trackers
+        || !same(db, &a, &b)?
+    {
+        return Ok(());
+    }
+    merge(db, &old, &incoming.id)?;
+    touched.insert(a.thread_id);
+    Ok(())
 }
 
 /// Merge only a verified duplicate. Prefer the destination's current flags,
@@ -320,6 +367,10 @@ fn candidate(db: &Connection, m: &Message, folder: &str) -> Result<Option<String
     if peers != 1 {
         return Ok(None);
     }
+    unique_copy(db, m, folder)
+}
+
+fn unique_copy(db: &Connection, m: &Message, folder: &str) -> Result<Option<String>> {
     let matches = db
         .prepare_cached(
             "SELECT uid FROM messages WHERE internet_id=?1 AND sent_at=?2 AND folder=?3

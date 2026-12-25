@@ -10,9 +10,8 @@ fn disturb(server: &mut Server, random: &mut Random) {
     match (random.below(14), uid) {
         (0..=3, _) => _ = server.deliver(name, &format!("Mail {number}")),
         (4..=7, Some(uid)) => {
-            // Other flags are not compared if the server does not number its changes.
-            let flags = if server.has("CONDSTORE") { 4 } else { 3 };
-            let flag = ["\\Seen", "\\Flagged", "\\Deleted", "Work"][random.below(flags)];
+            let flags = ["\\Seen", "\\Flagged", "\\Deleted", "Work"];
+            let flag = flags[random.below(flags.len())];
             server.flag(name, uid, flag, random.below(2) == 0);
         }
         (8, Some(uid)) => server.expunge(name, uid),
@@ -172,6 +171,104 @@ fn a_refresh_opens_only_what_changed() {
     assert_same(&store, &server);
 }
 
+#[test]
+fn keyword_only_changes_without_condstore_fetch_only_changed_messages() {
+    let (server, mut store) = filled(&format!("{BASIC} MESSAGELIMIT=2"));
+    server.borrow_mut().limit = 2;
+    let start = store.received;
+    for (n, (label, on)) in [
+        ("Work", true),
+        ("Later", true),
+        ("Work", false),
+        ("Later", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The oldest UID requires following every MESSAGELIMIT response.
+        server.borrow_mut().flag("INBOX", 1, label, on);
+        store.sync(&server, 100);
+        assert_same(&store, &server);
+        assert_eq!(store.received, start + n + 1);
+        server.borrow_mut().log.clear();
+        store.sync(&server, 100);
+        assert!(server.borrow().log.iter().all(|c| !c.contains("BODY.")));
+    }
+    server.borrow_mut().flag("Sent", 4, "Later", true);
+    store.settle(&server);
+    assert_same(&store, &server);
+    assert_eq!(store.received, start + 5);
+}
+
+#[test]
+fn an_incomplete_flag_scan_preserves_cached_mail_until_the_next_check() {
+    let (server, mut store) = filled(BASIC);
+    server.borrow_mut().flag("INBOX", 1, "Work", true);
+    store.sync(&server, 100);
+    server.borrow_mut().flag("INBOX", 1, "Work", false);
+    let before = store.received;
+    let mut io = Connection::new(&server);
+    io.replace_reply = Some(("UID FETCH 1:9 (UID FLAGS)", "{tag} OK truncated"));
+    let (_, coverage) = store.call(io, 100, false).unwrap();
+    assert!(coverage.limited && store.done);
+    assert_eq!(store.received, before);
+    assert_eq!(store.mail[&id("INBOX", 11, 1)].labels, ["Work"]);
+
+    // A response containing only the newest UID is enough to retry below it.
+    let mut io = Connection::new(&server);
+    io.replace_reply = Some((
+        "UID FETCH 1:9 (UID FLAGS)",
+        "* 9 FETCH (UID 9 FLAGS ())\r\n{tag} OK truncated",
+    ));
+    let (_, coverage) = store.call(io, 100, false).unwrap();
+    assert!(coverage.is_complete() && store.done);
+    assert_eq!(store.received, before + 1);
+    assert_same(&store, &server);
+}
+
+#[test]
+fn keyword_order_and_private_flags_do_not_trigger_body_downloads() {
+    let (server, mut store) = filled(BASIC);
+    let initial_size = store.cursor.as_ref().unwrap().len();
+    let label = "Long".repeat(24);
+    server.borrow_mut().flag("INBOX", 1, &label, true);
+    server.borrow_mut().flag("INBOX", 1, "Work", true);
+    store.sync(&server, 100);
+    assert_same(&store, &server);
+    let before = store.received;
+    assert!(store.cursor.as_ref().unwrap().len() < initial_size + 64);
+    server.borrow_mut().mail("INBOX", 1).flags.reverse();
+    server.borrow_mut().flag("INBOX", 1, "$Forwarded", true);
+    store.sync(&server, 100);
+    assert_eq!(store.received, before);
+}
+
+#[test]
+fn an_older_basic_cursor_revalidates_once_and_resumes_between_pages() {
+    let server = shared(BASIC);
+    fill(&server, "INBOX", 5);
+    server.borrow_mut().flag("INBOX", 1, "Work", true);
+    let mut store = Store::default();
+    store.sync(&server, 100);
+    let mut old = cursor::State::read(store.cursor.as_deref()).unwrap();
+    old.folders[0].keywords = None;
+    store.cursor = Some(old.write().unwrap());
+    server.borrow_mut().flag("INBOX", 1, "Work", false);
+
+    store.call(Connection::new(&server), 2, false).unwrap();
+    assert!(!store.done);
+    assert_eq!(store.mail.len(), 5);
+    let saved = store.cursor.clone();
+    let mut io = Connection::new(&server);
+    io.cut_after = Some("UID FETCH");
+    assert!(store.call(io, 2, false).is_err());
+    assert_eq!(store.cursor, saved);
+    store.sync(&server, 2);
+    assert_same(&store, &server);
+    store.settle(&server);
+    assert_eq!(store.received, 10);
+}
+
 /// Repeats a sync with a connection that ends after each number of bytes.
 fn cut_everywhere(server: &Shared, before: &Store, error: Option<Error>) {
     let io = Connection::new(server);
@@ -207,6 +304,7 @@ fn a_connection_that_ends_anywhere_neither_loses_nor_repeats_mail() {
         {
             let mut server = server.borrow_mut();
             server.flag("INBOX", 3, "\\Flagged", true);
+            server.flag("INBOX", 1, "Work", true);
             server.expunge("INBOX", 5);
             server.shift("INBOX", 7, "Archive");
             server.deliver("INBOX", "New");
@@ -219,22 +317,32 @@ fn a_connection_that_ends_anywhere_neither_loses_nor_repeats_mail() {
 }
 
 #[test]
-fn a_folder_with_new_numbers_is_replaced_step_by_step() {
-    let server = shared(MODERN);
-    fill(&server, "INBOX", 40);
-    let mut store = Store::default();
-    store.sync(&server, 100);
-    server.borrow_mut().renumber("INBOX");
-    for calls in 1.. {
-        store.call(Connection::new(&server), 10, false).unwrap();
-        // It neither looks empty in between nor shows everything twice.
-        assert_eq!(store.mail.len(), 40);
-        if store.done {
-            assert_eq!(calls, 4);
-            break;
+fn a_renumbered_folder_keeps_each_message_until_its_replacement_arrives() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        fill(&server, "INBOX", 40);
+        let mut store = Store::default();
+        store.sync(&server, 100);
+        let old = store.mail.clone();
+        server.borrow_mut().folder("INBOX").mail.reverse();
+        server.borrow_mut().renumber("INBOX");
+        for calls in 1..=4 {
+            store.call(Connection::new(&server), 10, false).unwrap();
+            assert_eq!(store.done, calls == 4);
+            let inventory = Inventory::read(store.cursor.as_deref().unwrap());
+            let visible = store.mail.values().filter(|m| {
+                !store.mail.values().any(|new| {
+                    m.internet_id == new.internet_id && inventory.supersedes(&new.id, &m.id)
+                })
+            });
+            let mut ids = visible.map(|m| &m.internet_id).collect::<Vec<_>>();
+            let mut expected = old.values().map(|m| &m.internet_id).collect::<Vec<_>>();
+            ids.sort();
+            expected.sort();
+            assert_eq!(ids, expected, "page {calls}");
         }
+        assert_same(&store, &server);
     }
-    assert_same(&store, &server);
 }
 
 #[test]

@@ -2,8 +2,9 @@
 use super::{session::Mark, uids::Uids};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-const VERSION: u8 = 1;
+pub(super) const VERSION: u8 = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct State {
@@ -71,6 +72,10 @@ pub(super) struct Folder {
     pub flagged: Uids,
     #[serde(rename = "r", default, skip_serializing_if = "is_default")]
     pub deleted: Uids,
+    /// Only labeled UIDs have entries. An empty map means we checked, while
+    /// older cursors and folders using CONDSTORE have no map.
+    #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
+    pub keywords: Option<BTreeMap<u32, String>>,
 }
 
 /// Messages that were returned and have to be reported as removed.
@@ -126,6 +131,9 @@ impl Folder {
 
     /// Forgets a message that the server no longer has.
     pub fn forget(&mut self, uid: u32) {
+        if let Some(keywords) = &mut self.keywords {
+            keywords.remove(&uid);
+        }
         for set in [
             &mut self.have,
             &mut self.want,

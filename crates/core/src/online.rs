@@ -329,13 +329,19 @@ pub(super) fn commit_page(
     let m = state.store.mailbox_mut(id)?;
     let was_incomplete = m.get::<bool>("incomplete")?.unwrap_or(!m.account.sample);
     let touched = if more && m.account.provider == Provider::Imap {
-        let covered = page
+        let inventory = page
             .next
             .as_deref()
             .or(page.cursor.as_deref())
-            .map(spoke_sync::standard::imap_covered_folders)
+            .map(spoke_sync::standard::ImapInventory::read)
             .unwrap_or_default();
-        m.apply_imap_page(page, cursor, &covered)?
+        let replaces = |new: &str, old: &str| inventory.supersedes(new, old);
+        m.apply_imap_inventory(
+            page,
+            cursor,
+            &inventory.complete,
+            inventory.has_retirements().then_some(&replaces),
+        )?
     } else {
         m.apply_sync(page, cursor, !more)?
     };

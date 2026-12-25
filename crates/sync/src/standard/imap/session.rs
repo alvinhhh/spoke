@@ -524,21 +524,42 @@ impl<S: Read + Write> Session<S> {
     /// Lists the messages between two UIDs that exist, or only those that changed after
     /// `modseq` if that is not zero.
     pub fn existing(&mut self, first: u32, last: u32, modseq: u64) -> Result<Uids> {
+        let mut found = Vec::new();
+        self.scan_flags(first, last, modseq, |item| found.push(item.uid))?;
+        Ok(found.into_iter().collect())
+    }
+
+    /// Process flags one response at a time, following server message limits.
+    pub fn scan_flags(
+        &mut self,
+        first: u32,
+        last: u32,
+        modseq: u64,
+        mut each: impl FnMut(Item),
+    ) -> Result<()> {
         let mut query = "(UID FLAGS)".to_owned();
         if modseq > 0 {
             query += &format!(" (CHANGEDSINCE {modseq})");
         }
-        let mut found = Vec::new();
         let mut last = Some(last);
         while let Some(end) = last.filter(|&end| end >= first) {
+            let mut lowest = None;
             let status = self.fetch(&format!("{first}:{end}"), &query, 0, |item| {
-                found.push(item.uid);
+                if (first..=end).contains(&item.uid) && item.flags.is_some() {
+                    lowest = Some(lowest.unwrap_or(end).min(item.uid));
+                }
+                each(item);
                 Ok(())
             })?;
             accept(status, Error::Server)?;
             last = self.older(last)?;
+            // Some servers silently return only the newest results. A full
+            // scan expects the first UID, but CHANGEDSINCE need not return it.
+            if modseq == 0 && last.is_none() {
+                last = lowest.filter(|&uid| uid > first).map(|uid| uid - 1);
+            }
         }
-        Ok(found.into_iter().collect())
+        Ok(())
     }
 
     /// Fetches items by UID. Messages that do not exist are left out by the server.

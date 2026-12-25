@@ -220,14 +220,17 @@ struct MailColumns: View {
         #else
         NavigationStack {
             GeometryReader { g in
-                if size == .regular && g.size.width >= 780 {
-                    HStack(spacing: 0) {
-                        MailList().frame(width: min(390, g.size.width * 0.42))
+                let split = size == .regular && g.size.width >= 780
+                HStack(spacing: 0) {
+                    MailList(showsReadingPane: split)
+                        .frame(width: split ? min(390, g.size.width * 0.42) : nil)
+                    if split {
                         Divider()
                         ReadingPane()
                     }
-                } else {
-                    MailList()
+                }
+                .onChange(of: split) {
+                    model.mobileThread = !split && model.selectedRow != nil
                 }
             }
             .navigationDestination(isPresented: $model.mobileThread) { ReadingPane() }

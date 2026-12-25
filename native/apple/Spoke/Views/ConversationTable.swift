@@ -13,6 +13,26 @@ extension MailRow {
     }
 }
 
+/// Groups are slices of the page in its original order. Use local day boundaries,
+/// including daylight saving changes, without copying or sorting the mail.
+struct InboxDateGroup: Identifiable {
+    let id: Date
+    let rows: ArraySlice<MailRow>
+
+    static func group(_ rows: [MailRow], calendar: Calendar = .current) -> [Self] {
+        var groups = [Self]()
+        var start = rows.startIndex
+        while start < rows.endIndex {
+            let day = calendar.startOfDay(for: rows[start].date)
+            var end = start + 1
+            while end < rows.endIndex && rows[end].date >= day { end += 1 }
+            groups.append(Self(id: day, rows: rows[start..<end]))
+            start = end
+        }
+        return groups
+    }
+}
+
 struct InboxDay: View {
     let row: MailRow
     let first: Bool
@@ -87,26 +107,6 @@ extension MailAccount {
             }
         }
         return names
-    }
-}
-
-/// Groups are slices of the page in its original order. Use local day boundaries,
-/// including daylight saving changes, without copying or sorting the mail.
-struct InboxDateGroup: Identifiable {
-    let id: Date
-    let rows: ArraySlice<MailRow>
-
-    static func group(_ rows: [MailRow], calendar: Calendar = .current) -> [Self] {
-        var groups = [Self]()
-        var start = rows.startIndex
-        while start < rows.endIndex {
-            let day = calendar.startOfDay(for: rows[start].date)
-            var end = start + 1
-            while end < rows.endIndex && rows[end].date >= day { end += 1 }
-            groups.append(Self(id: day, rows: rows[start..<end]))
-            start = end
-        }
-        return groups
     }
 }
 

@@ -69,7 +69,7 @@ struct MailList: View {
     @FocusState private var search: Bool
     @State private var searchOpen = false
     #if os(iOS)
-    @Environment(\.horizontalSizeClass) private var size
+    var showsReadingPane = false
     #endif
 
     var body: some View {
@@ -102,8 +102,12 @@ struct MailList: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ComposerStyle.surface)
         #if os(iOS)
-        .onChange(of: model.searchFocus) {
-            if model.searchFocus { searchOpen = true; model.searchFocus = false }
+        .onChange(of: model.searchFocus, initial: true) {
+            if model.searchFocus {
+                searchOpen = true
+                search = true
+                model.searchFocus = false
+            }
         }
         .toolbar(.hidden, for: .navigationBar)
         #endif
@@ -168,23 +172,29 @@ struct MailList: View {
     private var conversations: some View {
         ScrollViewReader { scroll in
             List {
-                ForEach(Array(model.rows.enumerated()), id: \.element.id) { i, row in
-                    if i == 0 || model.rows[i - 1].day != row.day {
-                        InboxDay(row: row, first: i == 0)
+                // Each conversation produces one list row. Day boundaries are
+                // calculated once from the same page snapshot as the rows.
+                ForEach(InboxDateGroup.group(model.rows)) { day in
+                    if let first = day.rows.first {
+                        InboxDay(row: first, first: day.rows.startIndex == 0)
                             .listRowBackground(Color.clear).listRowSeparator(.hidden)
                             .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 22))
                     }
-                    messageRow(row)
-                        #if SPOKE_BENCHMARK
-                        .background { if i == 0 || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, model.query, first: i == 0)) } }
-                        #endif
-                        .id(row.id)
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                        .onAppear {
-                            if row.id == model.rows.last?.id && model.more && !model.fetching { model.reload(nextPage: true) }
-                        }
+                    ForEach(day.rows) { row in
+                        messageRow(row)
+                            #if SPOKE_BENCHMARK
+                            .background {
+                                let first = model.rows.first?.id == row.id
+                                if first || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, model.query, first: first)) }
+                            }
+                            #endif
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                            .onAppear {
+                                if row.id == model.rows.last?.id && model.more && !model.fetching { model.reload(nextPage: true) }
+                            }
+                    }
                 }
                 if model.more {
                     Button("Load more") { model.reload(nextPage: true) }.disabled(model.fetching)
@@ -193,11 +203,11 @@ struct MailList: View {
             }
             .listStyle(.plain).scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight, 0)
+            #if os(macOS)
             .onChange(of: model.selection) {
-                #if os(macOS)
                 if let key = model.selection { scroll.scrollTo(key) }
-                #endif
             }
+            #endif
             #if SPOKE_BENCHMARK
             .onChange(of: model.benchmarkVictim) {
                 if let key = model.benchmarkVictim { scroll.scrollTo(key, anchor: .center) }
@@ -217,7 +227,7 @@ struct MailList: View {
         #if os(macOS)
         let selected = row.id == model.selection && !model.selecting
         #else
-        let selected = size == .regular && row.id == model.selection && !model.selecting
+        let selected = showsReadingPane && row.id == model.selection && !model.selecting
         #endif
         return HStack(alignment: .top, spacing: 6) {
             if model.selecting {
@@ -235,7 +245,7 @@ struct MailList: View {
                 if NSEvent.modifierFlags.contains(.command) { mark(row); return }
                 model.open(row.id)
                 #else
-                model.open(row.id, showMobile: size != .regular || (UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.bounds.width ?? 0) < 780)
+                model.open(row.id, showMobile: !showsReadingPane)
                 #endif
             } label: {
                 ConversationLabel(row: row, account: account, previewLines: compact ? 0 : previewLines)

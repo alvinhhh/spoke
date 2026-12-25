@@ -261,6 +261,39 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testAConversationMovedElsewhereReturnsToTheList() async throws {
+        try await withInbox { mail, _ in
+            let engine = try XCTUnwrap(mail.engine)
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            XCTAssertTrue(mail.mobileThread)
+            let result: MailReceipt = try await engine.call(
+                MailRequest(op: "mutate", keys: [quote], action: .archive), lane: .write)
+            XCTAssertEqual(result.changed, 1)
+            mail.reload()
+            try await settle(mail)
+            XCTAssertFalse(mail.mobileThread)
+            XCTAssertNil(mail.selection)
+            XCTAssertTrue(mail.messages.isEmpty)
+            XCTAssertFalse(mail.rows.contains { $0.id == quote })
+        }
+    }
+
+    func testSearchLeavesTheCompactReader() async throws {
+        try await withInbox { mail, _ in
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            MailCommand.search.run(in: mail)
+            XCTAssertFalse(mail.mobileThread)
+            XCTAssertTrue(mail.searchFocus)
+            mail.search("filing renewal")
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.map(\.id), [renewal])
+            XCTAssertNil(mail.selection)
+            XCTAssertTrue(mail.messages.isEmpty)
+        }
+    }
+
     func testSwitchingAccountsReplacesASearchInProgress() async throws {
         try await withInbox { mail, _ in
             let keys = mail.rows.map(\.id)

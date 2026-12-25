@@ -437,6 +437,7 @@ final class Workspace {
         departing.removeAll()
         if query.isEmpty { previousSearchFocus = selection }
         readerPresented = false
+        mobileThread = false
         preparationTask?.cancel()
         query = input
         remoteLimited = false
@@ -486,7 +487,15 @@ final class Workspace {
                 offline = page.offline
                 if !departing.isEmpty { departing.formIntersection(rows.map(\.id)) }
                 if !marked.isEmpty { marked.formIntersection(rows.map(\.id)) }
-                if let key = selection, !rows.contains(where: { $0.id == key }) { selection = nil; messages = [] }
+                if let key = selection, !rows.contains(where: { $0.id == key }) {
+                    threadTask?.cancel()
+                    selection = nil
+                    messages = []
+                    summary = nil
+                    sourceID = nil
+                    mobileThread = false
+                    readerPresented = false
+                }
                 #if os(macOS)
                 if let focus, selectionVersion == focusVersion, rows.contains(where: { $0.id == focus }) {
                     open(focus)

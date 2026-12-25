@@ -2,6 +2,10 @@ import Foundation
 
 @main struct Smoke {
     static func main() async throws {
+        if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--interrupt-after" {
+            try await Recovery.interrupt(after: CommandLine.arguments[2])
+        }
+        try await Recovery.verify()
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
         let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()

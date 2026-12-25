@@ -73,7 +73,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .trash: model.perform(.trash, label: "Moved to Trash")
         case .move: model.sheet = .label
         case .undo: model.undoLast()
-        case .search: model.searchFocus = true
+        case .search:
+            model.mobileThread = false
+            model.searchFocus = true
         case .next: model.step(1)
         case .previous: model.step(-1)
         case .summarize: model.summarize()

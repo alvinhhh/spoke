@@ -17,7 +17,7 @@ using TextRun = Microsoft.UI.Xaml.Documents.Run;
 namespace Spoke.Desktop;
 
 // What benchmark.ps1 asked for. Only a name comes in, so this build cannot be pointed at a folder with real mail.
-internal sealed record BenchmarkRun(string Root, string Scenario, bool Smoke, string Build, long Requested)
+internal sealed record BenchmarkRun(string Root, string Scenario, bool Smoke, bool CompactProfile, string Build, long Requested)
 {
     public const string Marker = "synthetic.json";
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -48,8 +48,8 @@ internal sealed record BenchmarkRun(string Root, string Scenario, bool Smoke, st
             Environment.ExitCode = 0;
             return false;
         }
-        if (args is not ["run", var name, "idle" or "sync" or "start", "full" or "smoke", var build, var requested]) return false;
-        Current = new(Folder(name), args[2], args[3] == "smoke", build, BenchmarkClock.At(long.Parse(requested)));
+        if (args is not ["run", var name, "idle" or "sync" or "start", "full" or "smoke" or "compact", var build, var requested]) return false;
+        Current = new(Folder(name), args[2], args[3] == "smoke", args[3] == "compact", build, BenchmarkClock.At(long.Parse(requested)));
         return File.Exists(Path.Combine(Current.Root, Marker));
     }
 
@@ -92,7 +92,7 @@ internal sealed partial class Workspace
         private sealed record Sample(string Name, int Serial, int Trial, string Target, long StartNs, long ReceivedNs, long DrawnNs, long HiddenNs,
             long VisibleNs, long SettledNs, int Copies, int Ink, double Alike, bool Returned, Step[] Calls);
 
-        private const double Width = 1100, SmokeWidth = 960, Height = 640, Column = 360, Slide = 12;
+        private const double Width = 1100, CompactWidth = 960, Height = 640, Column = 360, Slide = 12;
         private const int Warm = 10, Rounds = 120, SmokeWarm = 2, SmokeRounds = 3, Start = -100;
         private readonly Workspace app;
         private readonly BenchmarkRun run = BenchmarkRun.Current;
@@ -122,8 +122,10 @@ internal sealed partial class Workspace
             var area = DisplayArea.Primary.WorkArea;
             app.AppWindow.Move(new PointInt32(area.X, area.Y));
             double scale = screen.Scale;
-            // The small workflow check also runs on virtual desktops with a 1024 px screen.
-            double width = run.Smoke && area.Width < (Width + 40) * scale ? SmokeWidth : Width;
+            // A compact profile exercises all 50,000 messages on a 1024 px virtual desktop.
+            // Keep the standard benchmark at its original width.
+            bool compact = run.CompactProfile || (run.Smoke && area.Width < (Width + 40) * scale);
+            double width = compact ? CompactWidth : Width;
             app.AppWindow.ResizeClient(new SizeInt32((int)(width * scale), (int)(Height * scale)));
             if (area.Width < (width + 40) * scale || area.Height < Height * scale)
                 failed = $"The screen has no room for a window of {width} by {Height}.";

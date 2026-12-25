@@ -70,6 +70,17 @@ pwsh native/windows/benchmark.ps1 report target/windows-benchmark/receipts/<time
 
 The fixed waits of ten launches alone take about 40 minutes.
 
+### Smaller screens
+
+The [Windows timing workflow](../.github/workflows/windows-timing.yml) runs the full 50,000-message workload in a 960 by 640 window. It runs on a standard Windows virtual desktop in a public repository. Each scenario has one launch with ten warm-up rounds and 120 measured rounds. Read the timing tables in the job log. The workflow keeps no pictures or mailboxes.
+
+```powershell
+pwsh native/windows/benchmark.ps1 run -CompactProfile -Launches 1
+pwsh native/windows/benchmark.ps1 report target/windows-benchmark/receipts/<time> -CompactProfile
+```
+
+Use this run to investigate slow steps. Compare it only with other compact runs. The report distinguishes this window size, refuses mixed widths and rejects `-RequireTargets` in this mode. A release measurement still requires five launches per scenario on a physical PC with a window 1100 units wide.
+
 | Command | Purpose |
 |---|---|
 | `run` | Builds, prepares the mailbox once, gives each launch a copy and reports |
@@ -128,5 +139,5 @@ Times ending in `Ns` are nanoseconds on the performance counter, except the dura
 - The measurement shares the processor with the app. One core is busy for up to 17 ms before an input, and the app compares its rows with the fixture after each frame until they fit.
 - The mailbox grows by 12 messages with each page of the sync.
 - `start` follows a fresh copy of the mailbox, so its files are cached. Only `cold` avoids that.
-- Only one window size and the standard layout are covered, not the reading pane.
+- Each run uses one window size with a single-line list and the reading pane closed.
 - There is no provider. An archive is stored, not sent.

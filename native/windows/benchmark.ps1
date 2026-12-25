@@ -8,6 +8,8 @@ param(
     [Parameter(ValueFromRemainingArguments)] [string[]] $Receipts = @(),
     # 800 messages and five rounds. Shows whether the steps work and measures nothing useful.
     [switch] $Smoke,
+    # Profile the full workload at 960 DIPs on a small display. Cannot qualify a release.
+    [switch] $CompactProfile,
     # Launches of each kind, idle and during a sync. A result needs five.
     [ValidateRange(1, 50)] [int] $Launches = 5,
     # The app from an earlier build, also from another computer. Without it the app is built first.
@@ -25,6 +27,9 @@ $coldPlan = Join-Path $work 'cold.json'
 # The app builds the same path from a name and accepts nothing else, so it never opens a store with real mail.
 $stores = Join-Path ([IO.Path]::GetTempPath()) 'SpokeBenchmark'
 $size = $Smoke ? 'smoke' : 'full'
+if ($CompactProfile -and ($Smoke -or $RequireTargets -or $Command -notin 'run', 'report')) {
+    throw 'Use -CompactProfile only on run or report, without -Smoke or -RequireTargets.'
+}
 
 $threads = 'typical', 'single', 'medium', 'long', 'longest'
 $searches = 'rare', 'common', 'subject', 'filter', 'unique', 'topic'
@@ -242,7 +247,7 @@ function Split-Sample($Sample) {
 }
 
 # Refuses a receipt that is incomplete, contradicts itself or comes from another kind of build. Returns its attempts.
-function Test-Receipt($Run, [bool] $Small, [string] $Launch = '') {
+function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Compact) {
     Assert-That ($Run.schema -eq 1 -and $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
     Assert-That ($null -eq $Run.failure) "The launch failed. $($Run.failure)"
     Assert-That ($Run.scenario -cin 'idle', 'sync', 'start') 'The scenario is unknown.'
@@ -253,7 +258,8 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '') {
     foreach ($digest in $Run.build, $Run.fixture) { Assert-That ($digest -cmatch '\A[0-9a-f]{64}\z') 'It does not say what was measured.' }
     $at = $Run.startHost
     Assert-That ((Get-HostKey $at) -ceq (Get-HostKey $Run.endHost)) 'The computer or the window changed during the launch.'
-    $standard = [Math]::Abs($at.width - 1100) -le 1 -or ($Small -and [Math]::Abs($at.width - 960) -le 1)
+    $narrow = [Math]::Abs($at.width - 960) -le 1
+    $standard = $Compact ? ($narrow -and -not $Small) : ([Math]::Abs($at.width - 1100) -le 1 -or ($Small -and $narrow))
     Assert-That ($standard -and $at.singleLine -and -not $at.readingPane) 'The window did not have the standard layout.'
     $moments = $Run.scenario -ceq 'start' ? 'start end' : 'start warm end'
     Assert-That (($Run.memory.ForEach({ $_.at }) -join ' ') -ceq $moments) 'Memory was not recorded.'
@@ -299,6 +305,7 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '') {
 
 # Conditions under which the times say little about the app.
 function Get-Flags($Run) {
+    if (-not $Run.smoke -and [Math]::Abs($Run.startHost.width - 960) -le 1) { 'in a compact window' }
     foreach ($at in $Run.startHost, $Run.endHost) {
         if ($at.battery) { 'on battery' }
         if ($at.saver) { 'saving power' }
@@ -381,7 +388,7 @@ function Write-Report([object[]] $Items) {
     $rows = @(foreach ($item in $Items) {
         try {
             Assert-Numbers $item.Json
-            Test-Receipt $item.Run $Smoke $item.Name
+            Test-Receipt $item.Run $Smoke $item.Name -Compact:$CompactProfile
         }
         catch { throw "$($item.Name) does not count. $($_.Exception.Message)" }
     })
@@ -503,6 +510,11 @@ function Test-Script {
     $smallScreen.rounds = 120
     $reason = try { [void] @(Test-Receipt $smallScreen $false); 'none' } catch { $_.Exception.Message }
     Assert-That ($reason.Contains('standard layout')) 'A full run accepted a small test window.'
+    [void] @(Test-Receipt $smallScreen $false -Compact)
+    Assert-That (@(Get-Flags $smallScreen) -ccontains 'in a compact window') 'The compact run was not flagged.'
+    $smallScreen.endHost.width = $smallScreen.startHost.width = 1100
+    $reason = try { [void] @(Test-Receipt $smallScreen $false -Compact); 'none' } catch { $_.Exception.Message }
+    Assert-That ($reason.Contains('standard layout')) 'A compact profile accepted a regular window.'
     $undo = $idle | Where-Object name -CEQ 'undo' | Select-Object -First 1
     $expected = [ordered]@{ received = 1; before = 2; queue = 2; encode = 2; engine = 10; bridge = 4; decode = 2; between = 1; apply = 4; screen = 9 }
     foreach ($phase in $phases) { Assert-That ($undo.$phase -eq $expected[$phase] * 1000000) "Self-test: $phase is $($undo.$phase)." }
@@ -601,12 +613,13 @@ switch ($Command) {
         $id = [guid]::NewGuid().ToString('N')
         try {
             Initialize-Store $folder "$id-new" $size
+            $layout = $CompactProfile ? 'compact' : $size
             foreach ($launch in 1..$Launches) {
                 foreach ($scenario in 'idle', 'sync') {
                     Write-Host "Launch $launch of ${Launches}, $scenario. Leave the computer alone."
                     $name = "$id-$scenario-$launch"
                     Copy-Item -LiteralPath "$stores/$id-new" -Destination "$stores/$name" -Recurse
-                    Measure-Launch $folder $name $scenario $size $build (Join-Path $output "$scenario-$launch.json")
+                    Measure-Launch $folder $name $scenario $layout $build (Join-Path $output "$scenario-$launch.json")
                     Remove-Item -LiteralPath "$stores/$name" -Recurse -Force
                 }
             }

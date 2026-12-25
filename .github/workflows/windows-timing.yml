@@ -1,0 +1,35 @@
+name: Windows mailbox timing
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-timing.yml
+      - native/windows/benchmark.ps1
+      - native/windows/**/Benchmark*.cs
+permissions:
+  contents: read
+concurrency:
+  group: windows-timing-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  profile:
+    if: github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '11.0.x'
+      - run: rustup update stable
+      - run: rustup default stable-x86_64-pc-windows-msvc
+      - run: ./native/windows/benchmark.ps1 check
+      - name: Measure 50,000 messages at rest and during sync
+        run: ./native/windows/benchmark.ps1 run -CompactProfile -Launches 1

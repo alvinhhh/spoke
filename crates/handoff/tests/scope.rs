@@ -157,6 +157,12 @@ fn only_new_text_is_kept_without_links_or_addresses() {
             "See (http://a:b@paper.example:81/x) now",
             "See [link: paper.example] now",
         ),
+        // A browser goes to the first host here, not to the one after the @.
+        (
+            "See https://paper.example\\@eve.example/ now",
+            "See [link: paper.example] now",
+        ),
+        ("See https:// now", "See [link] now"),
         ("Ask maya@paper.example now", "Ask [address] now"),
         (
             "Order 2026-12-24-001, call +1 415 555 0100",
@@ -171,6 +177,15 @@ fn only_new_text_is_kept_without_links_or_addresses() {
             assert!(!sent.contains(private), "{private}");
         }
     }
+}
+
+#[test]
+fn a_link_of_any_length_is_only_read_up_to_its_host() {
+    // Reading all of it took minutes for a message this size.
+    let endless = "https://".repeat(10_000);
+    assert_eq!(reduced(&endless).shared.messages[0].text, "[link: https]");
+    let no_host = format!("https://{}/", "a".repeat(400));
+    assert_eq!(reduced(&no_host).shared.messages[0].text, "[link]");
 }
 
 #[test]

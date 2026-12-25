@@ -23,7 +23,7 @@ const PATH: &str = "/auth/callback";
 /// Browsers open idle connections in advance, so one visitor must not block
 /// the next, and a flood must not grow without bound.
 const MAX_VISITORS: usize = 32;
-const VISIT_LIMIT: Duration = Duration::from_secs(5);
+const VISIT_LIMIT: Duration = Duration::from_secs(10);
 /// Large, because browsers share `127.0.0.1` cookies across every local port.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 

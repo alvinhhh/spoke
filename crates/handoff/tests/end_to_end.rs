@@ -319,6 +319,30 @@ fn a_narrower_selection_stays_narrow() {
 }
 
 #[test]
+fn the_longest_conversation_still_fits_in_one_reply() {
+    let (host, records) = host("longest");
+    let mut session = Session::stateless("longest");
+    // Few long messages and many tiny ones, in characters that need the most room on the way.
+    for (count, text) in [(4, "\u{1f58b}\"".repeat(2030)), (1360, "\"".into())] {
+        records.edit(|live| {
+            let one = |n: i64| message(&format!("m{n}"), n, MAYA, &[OWNER], &text);
+            live.messages = (0..count).map(one).collect();
+        });
+        approve(&host, &records);
+        let context = session.read().unwrap();
+        let messages = context["untrustedEmail"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len() as i64, count);
+        host.revoke();
+        records.edit(|live| {
+            let more = message("more", 9999, MAYA, &[OWNER], &"x".repeat(100));
+            live.messages.push(more);
+        });
+        let refused = host.preview(&records.now(), None).err();
+        assert_eq!(refused, Some(Refusal::Limited.into()));
+    }
+}
+
+#[test]
 fn a_bad_call_leaves_the_approval_open() {
     let (host, _records) = approved("mistakes", MINUTE);
     let mut session = Session::stateless("mistakes");

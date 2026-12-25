@@ -135,7 +135,7 @@ fn idle_and_slow_connections_do_not_block_the_browser() {
         .collect();
     let started = std::time::Instant::now();
     assert!(world.finish(pending, &[callback]).is_ok());
-    assert!(started.elapsed().as_secs() < 4, "waited for idle visitors");
+    assert!(started.elapsed() < PROMPT, "waited for idle visitors");
     drop(idle);
 }
 
@@ -196,9 +196,10 @@ fn a_late_callback_is_refused() {
     let world = World::new();
     let (pending, callback) = world.begin(SignIn::new(sample()));
     assert_eq!(pending.expires_at(), NOW + 900);
-    let worker = thread::spawn(move || pending.finish(&never()));
-    // Let `finish` read the clock first, as if the laptop then slept.
-    thread::sleep(std::time::Duration::from_millis(100));
+    // `finish` reads the clock, and then the laptop sleeps.
+    let worker = world
+        .clock
+        .until_read(|| thread::spawn(move || pending.finish(&never())));
     world.clock.advance(901);
     visit(&callback);
     let error = worker.join().unwrap().unwrap_err();

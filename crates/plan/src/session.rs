@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, mpsc},
     thread,
 };
@@ -488,7 +489,14 @@ impl Core {
         thread::Builder::new()
             .name("spoke-plan-renew".into())
             .spawn(move || {
-                let _ = done.send(core.renew(&target, &observed, forced));
+                // The cancel hook keeps the channel open, so a panic in the
+                // app's secret store must be reported or the caller would wait
+                // forever.
+                let renewal = AssertUnwindSafe(|| core.renew(&target, &observed, forced));
+                let result = catch_unwind(renewal).unwrap_or_else(|_| {
+                    Err(Error::because(ErrorKind::TemporarilyUnavailable, "renewal"))
+                });
+                let _ = done.send(result);
             })
             .map_err(|_| Error::because(ErrorKind::TemporarilyUnavailable, "thread"))?;
         let result = outcome
@@ -1017,7 +1025,7 @@ mod tests {
     use super::*;
     use crate::{PlanClient, SecretStore, StoreError, SystemClock, Transport, TransportError};
 
-    /// Holds one record and fails the test on any network use.
+    /// Holds one record. Any network use panics, without printing a report.
     struct Offline(SecretBytes);
 
     impl SecretStore for Offline {
@@ -1035,15 +1043,15 @@ mod tests {
     impl Transport for Offline {
         fn send(
             &self,
-            request: Request,
+            _: Request,
             _: &CancelToken,
         ) -> std::result::Result<Response, TransportError> {
-            panic!("unexpected {request:?}");
+            std::panic::resume_unwind(Box::new("network use"))
         }
     }
 
-    #[test]
-    fn a_renewal_scheduled_before_sign_out_does_not_reload_old_tokens() {
+    /// An expired session, both in the store and in memory.
+    fn expired() -> Session {
         let host = HostId::parse("urn:uuid:3f2b8c1e-9a4d-4f6b-8c2d-1e5a7b9c0d3f").unwrap();
         let account = LocalAccount::sample("sample").unwrap();
         let mut record = Record::new(
@@ -1052,30 +1060,40 @@ mod tests {
             host.clone(),
             "oaiapp_a".into(),
         );
-        let observed = Secret::new("old-access");
         record.session = Some(Tokens {
-            access: observed.clone(),
+            access: Secret::new("old-access"),
             refresh: Some(Secret::new("old-refresh")),
             id_token: Secret::new("id"),
-            scopes: Vec::new(),
+            scopes: vec!["resource.invoke".into(), "chatgpt.tokens.use.direct".into()],
             saved_at: 0,
             expires_at: 0,
             earliest_refresh_at: None,
         });
-        // Sign-out has cleared memory, but its write has not landed yet.
-        let stored = Arc::new(Offline(record.seal().unwrap()));
-        record.session = None;
-        let connection = Connection::new(record);
+        let store = Arc::new(Offline(record.seal().unwrap()));
         let client =
-            PlanClient::with_transport(host, stored.clone(), stored, Arc::new(SystemClock))
-                .unwrap();
+            PlanClient::with_transport(host, store.clone(), store, Arc::new(SystemClock)).unwrap();
+        Session {
+            core: client.core(),
+            connection: Arc::new(Connection::new(record)),
+        }
+    }
 
-        let error = client
-            .core()
-            .renew(&connection, &observed, false)
-            .unwrap_err();
+    #[test]
+    fn a_renewal_scheduled_before_sign_out_does_not_reload_old_tokens() {
+        let Session { core, connection } = expired();
+        // Sign-out has cleared memory, but its write has not landed yet.
+        lock(&connection.state).record.session = None;
+        let observed = Secret::new("old-access");
+        let error = core.renew(&connection, &observed, false).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::SignInRequired);
         assert!(lock(&connection.state).record.session.is_none());
+    }
+
+    #[test]
+    fn a_panic_during_renewal_is_reported() {
+        let error = expired().models(&CancelToken::new()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TemporarilyUnavailable);
+        assert_eq!(error.reason(), Some("renewal"));
     }
 
     #[test]

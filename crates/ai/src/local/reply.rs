@@ -61,10 +61,8 @@ pub(crate) fn shorten(text: &str) -> String {
 
 /// Splits off a closing such as "Thanks,\nAlex".
 fn closing(text: &str) -> (&str, &str) {
-    let starts = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1));
-    let last = starts
-        .filter(|&at| text[at..].lines().next().is_some_and(signoff))
-        .last();
+    let mut starts = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1));
+    let last = starts.rfind(|&at| text[at..].lines().next().is_some_and(signoff));
     match last {
         Some(at) if text[at..].lines().filter(|s| !s.trim().is_empty()).count() < 5 => {
             (text[..at].trim_end(), &text[at..])

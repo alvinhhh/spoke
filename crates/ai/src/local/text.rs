@@ -18,6 +18,9 @@ fn hidden(c: char) -> bool {
 
 /// Lowercase text for matching. Look-alike punctuation becomes ASCII.
 pub(crate) fn plain(text: &str) -> String {
+    if text.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return text.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(text.len());
     for c in text.chars().filter(|c| !hidden(*c)) {
         let c = match c {
@@ -50,12 +53,32 @@ pub(crate) fn display(text: &str, limit: usize) -> String {
 
 /// A line such as "Kind regards," that ends the message above it.
 pub(crate) fn signoff(line: &str) -> bool {
-    const PHRASES: &str = "best|best regards|best wishes|all the best|regards|kind regards|\
-        warm regards|warmest regards|many thanks|thanks|thanks again|thanks so much|thank you|\
-        cheers|sincerely|yours sincerely|yours truly|yours|warmly|respectfully|take care|talk soon";
     let line = plain(line);
-    let line = line.trim_matches([' ', ',', '.', '!', '-']);
-    PHRASES.split('|').any(|phrase| phrase == line)
+    matches!(
+        line.trim_matches([' ', ',', '.', '!', '-']),
+        "best"
+            | "best regards"
+            | "best wishes"
+            | "all the best"
+            | "regards"
+            | "kind regards"
+            | "warm regards"
+            | "warmest regards"
+            | "many thanks"
+            | "thanks"
+            | "thanks again"
+            | "thanks so much"
+            | "thank you"
+            | "cheers"
+            | "sincerely"
+            | "yours sincerely"
+            | "yours truly"
+            | "yours"
+            | "warmly"
+            | "respectfully"
+            | "take care"
+            | "talk soon"
+    )
 }
 
 pub(crate) fn quoted(line: &str) -> bool {
@@ -99,8 +122,11 @@ pub(crate) fn attribution(lines: &[&str]) -> Option<usize> {
 /// The header block that some clients put above unmarked history.
 pub(crate) fn header(lines: &[&str]) -> bool {
     let starts = |line: &str, names: &[&str]| {
-        let lower = line.trim().trim_start_matches('*').to_ascii_lowercase();
-        names.iter().any(|name| lower.starts_with(name))
+        let line = line.trim().trim_start_matches('*').as_bytes();
+        names.iter().any(|name| {
+            line.get(..name.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(name.as_bytes()))
+        })
     };
     lines.first().is_some_and(|s| starts(s, &["from:"]))
         && lines[1..]
@@ -137,7 +163,9 @@ pub(crate) fn written<'a>(text: &'a str, signature: &str, own: bool) -> Written<
     let mut at = 0;
     while at < lines.len() {
         let line = lines[at];
-        if quoted(line) {
+        if line.is_empty() {
+            out.lines.push(line);
+        } else if quoted(line) {
             out.rest.push(line);
         } else if let Some(count) = attribution(&lines[at..]) {
             let below = lines[at + count..].iter().find(|s| !s.is_empty());

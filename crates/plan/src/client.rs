@@ -194,8 +194,8 @@ impl PlanClient {
     }
 
     #[cfg(test)]
-    pub(crate) fn core(&self) -> &Core {
-        &self.0
+    pub(crate) fn core(&self) -> Arc<Core> {
+        Arc::clone(&self.0)
     }
 
     fn build(

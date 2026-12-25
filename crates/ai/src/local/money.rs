@@ -46,50 +46,66 @@ impl Reading {
 }
 
 /// Words for a price. "Correction" is one, as in "Correction: USD 650".
-static NOUNS: Words = LazyLock::new(|| set("quote quotation price pricing estimate total cost offer amount correction"));
-static ALSO_NOUNS: Words = LazyLock::new(|| set("quotes quoted prices priced estimates costs offers rate rates charge charges bid figure"));
-static ADJECTIVES: Words = LazyLock::new(|| set("new updated corrected revised correct final full current latest first best fixed overall"));
+static NOUNS: Words = LazyLock::new(|| {
+    set("quote quotation price pricing estimate total cost offer amount correction")
+});
+static ALSO_NOUNS: Words = LazyLock::new(|| {
+    set("quotes quoted prices priced estimates costs offers rate rates charge charges bid figure")
+});
+static ADJECTIVES: Words = LazyLock::new(|| {
+    set("new updated corrected revised correct final full current latest first best fixed overall")
+});
 static CORRECTED: Words = LazyLock::new(|| set("new updated corrected revised correct correction"));
 static DETERMINERS: Words = LazyLock::new(|| set("the our my a an this"));
 const LINKS: &str = "is now|now is|is|:|-|=|comes to|comes out to|will be";
 
 /// Words that take a price back, limit it, or make it depend on something.
-static DOUBT: Words = LazyLock::new(|| set(concat!(
-    // Negation, contrast and conditions
-    "not no never none nor neither nothing cannot without unable but however although though ",
-    "unless except if assuming provided depends depending otherwise subject pending until till ",
-    "valid ",
-    // Guesses
-    "approximately approx roughly rough ballpark circa ca est might may maybe perhaps probably ",
-    "possibly tentative tentatively provisional preliminary indicative placeholder draft tbd tbc ",
-    "tba example hypothetical hypothetically suppose ",
-    // Ranges and choices
-    "or either between range ranges ranging minimum maximum min max least option options ",
-    "alternative alternatively tier tiers versus vs ",
-    // Parts and extras
-    "per each apiece hourly daily weekly monthly yearly annual annually deposit deposits retainer ",
-    "installment installments instalment instalments upfront discount discounts discounted rebate ",
-    "tax taxes vat gst duty duties surcharge fee fees extra extras additional plus excluding ",
-    "excludes excl exclusive only ",
-    // Changes
-    "actually instead unfortunately sadly regret withdraw withdrew withdrawn withdrawing cancel ",
-    "cancels canceled cancelled cancelling disregard ignore retract retracted revoke revoked ",
-    "rescind rescinded void expire expires expired expiring lapsed replace replaced replaces ",
-    "superseded supersedes change changed changes changing increase increased increases ",
-    "increasing raise raised raising rise risen rose higher lower lowered reduce reduced drop ",
-    "dropped up down off gone revisit reconsider recalculate requote ",
-    // Old, internal or settled amounts
-    "previous previously former formerly old older outdated original originally last used budget ",
-    "budgets ceiling cap capped limit limits target internal internally confidential competitor ",
-    "competitors invoice invoices invoiced paid refund refunded credit credited balance owed ",
-    "overdue outstanding",
-)));
+static DOUBT: Words = LazyLock::new(|| {
+    set(concat!(
+        // Negation, contrast and conditions
+        "not no never none nor neither nothing cannot without unable but however although though ",
+        "unless except if assuming provided depends depending otherwise subject pending until till ",
+        "valid ",
+        // Guesses
+        "approximately approx roughly rough ballpark circa ca est might may maybe perhaps probably ",
+        "possibly tentative tentatively provisional preliminary indicative placeholder draft tbd tbc ",
+        "tba example hypothetical hypothetically suppose ",
+        // Ranges and choices
+        "or either between range ranges ranging minimum maximum min max least option options ",
+        "alternative alternatively tier tiers versus vs ",
+        // Parts and extras
+        "per each apiece hourly daily weekly monthly yearly annual annually deposit deposits retainer ",
+        "installment installments instalment instalments upfront discount discounts discounted rebate ",
+        "tax taxes vat gst duty duties surcharge fee fees extra extras additional plus excluding ",
+        "excludes excl exclusive only ",
+        // Changes
+        "actually instead unfortunately sadly regret withdraw withdrew withdrawn withdrawing cancel ",
+        "cancels canceled cancelled cancelling disregard ignore retract retracted revoke revoked ",
+        "rescind rescinded void expire expires expired expiring lapsed replace replaced replaces ",
+        "superseded supersedes change changed changes changing increase increased increases ",
+        "increasing raise raised raising rise risen rose higher lower lowered reduce reduced drop ",
+        "dropped up down off gone revisit reconsider recalculate requote ",
+        // Old, internal or settled amounts
+        "previous previously former formerly old older outdated original originally last used budget ",
+        "budgets ceiling cap capped limit limits target internal internally confidential competitor ",
+        "competitors invoice invoices invoiced paid refund refunded credit credited balance owed ",
+        "overdue outstanding",
+    ))
+});
 /// Next to a word for a price, these announce that another one may follow.
-static LATER: Words = LazyLock::new(|| set("another different better will soon shortly later tomorrow next send sending \
-    check checking review reviewing"));
+static LATER: Words = LazyLock::new(|| {
+    set(
+        "another different better will soon shortly later tomorrow next send sending \
+    check checking review reviewing",
+    )
+});
 /// These explain a corrected price that follows, and question one that came before.
-static FAULT: Words = LazyLock::new(|| set("sorry apologies apologize apologise mistake mistakes mistaken error errors \
-    wrong typo incorrect incorrectly"));
+static FAULT: Words = LazyLock::new(|| {
+    set(
+        "sorry apologies apologize apologise mistake mistakes mistaken error errors \
+    wrong typo incorrect incorrectly",
+    )
+});
 /// Polite phrases that would otherwise look like negation or a condition.
 const IDIOMS: &str = "don't hesitate|do not hesitate|let me know if|let us know if|if you have any|\
     if you need any|if you're happy|if you are happy|if that works|if this works|\
@@ -97,20 +113,40 @@ const IDIOMS: &str = "don't hesitate|do not hesitate|let me know if|let us know 
     no worries|no rush|sorry for the delay|apologies for the delay|whether or not|following up|\
     follow up|set up|pick up";
 /// Costs that are usually one part of a price.
-static PARTS: Words = LazyLock::new(|| set("shipping delivery postage freight setup sample samples proof proofs labor \
-    labour materials"));
-static COUNTED: Words = LazyLock::new(|| set("copies copy units unit pieces pcs items sets pages sheets boxes prints books \
+static PARTS: Words = LazyLock::new(|| {
+    set(
+        "shipping delivery postage freight setup sample samples proof proofs labor \
+    labour materials",
+    )
+});
+static COUNTED: Words = LazyLock::new(|| {
+    set(
+        "copies copy units unit pieces pcs items sets pages sheets boxes prints books \
     booklets posters cards people guests seats minutes hours hour day days business working week \
-    weeks month months years am pm st nd rd th"));
-static MONTHS: Words = LazyLock::new(|| set("january february march april may june july august september october november \
-    december jan feb mar apr jun jul aug sep sept oct nov dec"));
+    weeks month months years am pm st nd rd th",
+    )
+});
+static MONTHS: Words = LazyLock::new(|| {
+    set(
+        "january february march april may june july august september october november \
+    december jan feb mar apr jun jul aug sep sept oct nov dec",
+    )
+});
 /// Words that never name what is being counted, as in "it is 720 with covers".
-static JOINERS: Words = LazyLock::new(|| set("and or if with in on at to is total now instead altogether overall flat net \
-    more less"));
+static JOINERS: Words = LazyLock::new(|| {
+    set(
+        "and or if with in on at to is total now instead altogether overall flat net \
+    more less",
+    )
+});
 /// A bare "$" is unknown as well, but it may stand next to "USD".
-static FOREIGN: Words = LazyLock::new(|| set("eur euro euros gbp pound pounds sterling cad aud nzd sgd hkd twd jpy yen cny \
+static FOREIGN: Words = LazyLock::new(|| {
+    set(
+        "eur euro euros gbp pound pounds sterling cad aud nzd sgd hkd twd jpy yen cny \
     rmb yuan krw thb inr rs rupee rupees chf franc francs sek nok dkk pln czk huf ils aed mxn \
-    peso pesos brl zar dollar dollars bucks btc bitcoin eth usdt usdc"));
+    peso pesos brl zar dollar dollars bucks btc bitcoin eth usdt usdc",
+    )
+});
 
 #[derive(Debug, Clone, Copy)]
 struct Token<'a> {
@@ -470,15 +506,16 @@ fn message(lines: &[&str]) -> Reading {
             for m in &amounts {
                 known[m.start..m.end].fill(true);
             }
-            out.stray |= words.iter().zip(&known).enumerate().any(|(at, (t, known))| {
-                t.number() && !known && !explained(words, at, found.is_some())
-            });
-            corrected |= words.iter().any(|t| {
-                matches!(
-                    t.text,
-                    "correction" | "corrected" | "revised" | "revision"
-                )
-            });
+            out.stray |= words
+                .iter()
+                .zip(&known)
+                .enumerate()
+                .any(|(at, (t, known))| {
+                    t.number() && !known && !explained(words, at, found.is_some())
+                });
+            corrected |= words
+                .iter()
+                .any(|t| matches!(t.text, "correction" | "corrected" | "revised" | "revision"));
             if let Some(mut price) = found {
                 price.corrected |= corrected;
                 fault &= !price.corrected;
@@ -500,9 +537,18 @@ fn message(lines: &[&str]) -> Reading {
 /// Reads the new text of each message in order. Quoted history may only repeat
 /// amounts from earlier messages. Anything else there could be a late addition.
 pub(crate) fn read(account: &Account, thread: &[&Message]) -> Vec<Reading> {
+    // An amount needs a number somewhere in the conversation. Test the
+    // entire thread: a later reply with no digits can still retract a price.
+    // Non-ASCII text needs the full normalizer for full-width digits.
+    if thread
+        .iter()
+        .all(|m| m.body.is_ascii() && !m.body.bytes().any(|b| b.is_ascii_digit()))
+    {
+        return thread.iter().map(|_| Reading::default()).collect();
+    }
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(thread.len());
-    for m in thread {
+    for (at, m) in thread.iter().enumerate() {
         let own = mailbox(&m.from).is_some_and(|a| own_address(account, a));
         let new = written(&m.body, &account.signature, own);
         let mut reading = message(&new.lines);
@@ -517,7 +563,8 @@ pub(crate) fn read(account: &Account, thread: &[&Message]) -> Vec<Reading> {
             reading.money.push(None);
             reading.talk = true;
         }
-        for line in m.body.lines() {
+        let later = if at + 1 < thread.len() { &*m.body } else { "" };
+        for line in later.lines() {
             let text = plain(line);
             let numbers = tokens(&text).into_iter().filter(Token::number);
             seen.extend(numbers.map(|t| t.text.to_owned()));

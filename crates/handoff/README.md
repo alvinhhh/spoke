@@ -10,7 +10,8 @@ provider's data terms have been cleared for this use.
 
 1. The user picks Claude Code for a sample account (`Route::ClaudeCode`) and adds the connector to
    Claude Code once, with the command from `setup_command`. Show the command. Never run it for them
-   or change Claude Code's settings.
+   or change Claude Code's settings. It works in the folder where they run it. With `--scope user`
+   it works in every folder.
 2. In a reply, they choose to hand it off. The app shows everything in `Host::preview`.
 3. They accept, and `Host::approve` opens the approval. It lasts five minutes, can be read once and
    takes one draft.
@@ -90,10 +91,12 @@ data out. That also removes the joiners some scripts and emoji use, and flattens
 - The session can read the approved text and return one draft. There is no tool to search, send, open
   a file or run a command, and nothing it passes can select other mail.
 - Both sides check through the OS that the other runs as the same user. The channel exists only while
-  an approval is open. There is no password or token to steal, log or pass on a command line.
+  an approval is open. No password or key is stored, logged or passed on a command line. The ID that
+  ties a draft to its approval is worthless once that approval ends.
 - The host reads current records again before it shares text and before it accepts a draft.
 - **Programs of the same OS user are trusted.** One could read an approved conversation before Claude
-  Code does, or pose as the app. The approval, its single use and its short life limit that.
+  Code does, or pose as the app. The approval, its single use and its short life limit that. If
+  something else reads it first, the session is told that the approval was already used.
 - **The session's other tools are out of Spoke's hands.** An email can still try to instruct the AI.
   The text is marked as untrusted, and Claude Code's own permissions apply.
 

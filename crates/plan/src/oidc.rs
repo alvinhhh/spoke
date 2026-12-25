@@ -46,6 +46,10 @@ const DIRECT: &str = "chatgpt.tokens.use.direct";
 /// laptops drift further, and RFC 7519 allows up to a few minutes.
 const CLOCK_SKEW_SECS: i64 = 60;
 
+/// Longest URL the system browser can be given. Windows refuses to open more
+/// than 2,081 characters.
+const MAX_URL_BYTES: usize = if cfg!(windows) { 2_081 } else { 32 * 1024 };
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Revocation {
     revocation_endpoint: RevocationUrl,
@@ -322,7 +326,7 @@ impl Provider {
     }
 
     pub(crate) fn authorize(&self, ask: Ask<'_>) -> Result<(url::Url, Attempt)> {
-        let redirect = RedirectUrl::new(ask.redirect)
+        let redirect = RedirectUrl::new(ask.redirect.clone())
             .map_err(|_| Error::because(ErrorKind::Loopback, "redirect"))?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let client = self
@@ -351,6 +355,13 @@ impl Provider {
             request = request.add_prompt(CoreAuthPrompt::Consent);
         }
         let (url, state, nonce) = request.url();
+        if url.as_str().len() > MAX_URL_BYTES && ask.id_token_hint.is_some() {
+            // The hint only skips the account picker. Sign-in works without it.
+            return self.authorize(Ask {
+                id_token_hint: None,
+                ..ask
+            });
+        }
         Ok((
             url,
             Attempt {
@@ -565,6 +576,41 @@ mod tests {
             "resource.invoke chatgpt.tokens.use.direct.extra",
         ] {
             assert!(!grants_plan_use(&scopes(missing)), "{missing}");
+        }
+    }
+
+    #[test]
+    fn a_hint_that_makes_the_url_too_long_is_left_out() {
+        let on_issuer = |path: &str| format!("{}{path}", endpoints::ISSUER);
+        let provider = Provider {
+            loaded_at: 0,
+            issuer: IssuerUrl::new(endpoints::ISSUER.into()).unwrap(),
+            authorize: AuthUrl::new(on_issuer("/authorize")).unwrap(),
+            token: TokenUrl::new(on_issuer("/token")).unwrap(),
+            revoke: RevocationUrl::new(on_issuer("/revoke")).unwrap(),
+            keys_url: JsonWebKeySetUrl::new(on_issuer("/keys")).unwrap(),
+            keys: Mutex::default(),
+        };
+        let host_id = HostId::parse("urn:uuid:3f2b8c1e-9a4d-4f6b-8c2d-1e5a7b9c0d3f").unwrap();
+        for (hint, kept) in [("x".repeat(800), true), ("x".repeat(MAX_URL_BYTES), false)] {
+            let ask = Ask {
+                host_id: &host_id,
+                redirect: "http://127.0.0.1:5000/auth/callback".into(),
+                client_id: Some("oaiapp_a"),
+                id_token_hint: Some(&hint),
+                login_hint: Some("alex@sample.example"),
+                consent: false,
+            };
+            let (url, attempt) = provider.authorize(ask).unwrap();
+            assert!(url.as_str().len() <= MAX_URL_BYTES);
+            let sent = |name: &str| {
+                url.query_pairs()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.into_owned())
+            };
+            assert_eq!(sent("id_token_hint").is_some(), kept);
+            assert_eq!(sent("login_hint").as_deref(), Some("alex@sample.example"));
+            assert_eq!(sent("state").as_ref(), Some(attempt.state.secret()));
         }
     }
 

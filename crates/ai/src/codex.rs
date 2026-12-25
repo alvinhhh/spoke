@@ -1,7 +1,54 @@
-//! Single-use, synthetic app-server transcript. No child-process launcher.
+//! Whether local Codex can be offered, its launch arguments, and a single-use,
+//! synthetic app-server transcript. No child-process launcher.
 //! Read-only sandboxing alone cannot prevent file reads or tool invocation.
+//! `crates/codex-adapter` holds the real transport, which stays off for the
+//! reasons in [`availability`]. See `docs/local-codex.md`.
 use super::*;
 use serde_json::{Value, json};
+
+/// Something Spoke requires that Codex app-server cannot confirm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum Blocker {
+    /// Given a plan token, app-server names neither the account nor who pays.
+    AccountAndBilling,
+    /// A saved Codex sign-in comes with the settings, instructions, tools and
+    /// history kept beside it.
+    SavedSession,
+    /// The only switch that removes tools and instructions is experimental.
+    ExperimentalIsolation,
+    /// App-server does not report the processes it starts itself.
+    ProcessActivity,
+}
+
+/// Whether local Codex can be used, for display in settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Availability {
+    /// True only when nothing is blocking. No setting overrides it.
+    pub available: bool,
+    pub blockers: &'static [Blocker],
+    /// One sentence for the user.
+    pub reason: &'static str,
+    /// What to offer instead, as a separate choice with its own consent.
+    /// Never switch to it automatically.
+    pub instead: Route,
+}
+
+pub const fn availability() -> Availability {
+    Availability {
+        available: false,
+        blockers: &[
+            Blocker::AccountAndBilling,
+            Blocker::SavedSession,
+            Blocker::ExperimentalIsolation,
+            Blocker::ProcessActivity,
+        ],
+        reason: "Codex on this computer can't confirm which account pays, or that your mail stays separate from its tools and settings.",
+        instead: Route::ChatGptPlan,
+    }
+}
 
 pub const ARGS: &[&str] = &[
     "app-server",
@@ -145,4 +192,42 @@ fn nonempty(value: &Value) -> Result<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .ok_or(Error::Protocol)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_until_nothing_blocks_and_never_a_fallback() {
+        let codex = availability();
+        assert_eq!(codex.available, codex.blockers.is_empty());
+        assert_eq!(codex.instead, Route::ChatGptPlan);
+        assert_eq!(
+            serde_json::to_value(codex).unwrap(),
+            json!({
+                "available": false,
+                "blockers": [
+                    "accountAndBilling",
+                    "savedSession",
+                    "experimentalIsolation",
+                    "processActivity"
+                ],
+                "reason": codex.reason,
+                "instead": "chatGptPlan"
+            })
+        );
+        // Neither choosing Codex nor its suggested alternative enables a route.
+        let account: Account = serde_json::from_value(json!({
+            "id": "sample", "provider": "gmail", "email": "", "name": "",
+            "aliases": [], "signature": "", "sample": true
+        }))
+        .unwrap();
+        for route in [Route::Codex, codex.instead] {
+            let mut settings = Settings::new(&account.id);
+            settings.route = route;
+            assert_eq!(settings.check(&account), Err(Error::Unavailable));
+            assert_eq!(settings.route, route);
+        }
+    }
 }

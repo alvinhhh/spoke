@@ -6,7 +6,7 @@ use spoke_plan::*;
 use std::{
     sync::{Arc, atomic::Ordering},
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 fn refreshes(world: &World) -> usize {
@@ -136,15 +136,12 @@ fn cancelling_does_not_lose_a_rotated_token() {
         thread::spawn(move || session.models(&cancel).map(|_| ()))
     };
     // The service has used up the old token and is about to answer.
-    arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+    arrived.recv_timeout(PATIENCE).unwrap();
     let asked = Instant::now();
     cancel.cancel();
     let error = worker.join().unwrap().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Cancelled);
-    assert!(
-        asked.elapsed() < Duration::from_secs(2),
-        "cancel must be prompt"
-    );
+    assert!(asked.elapsed() < PROMPT, "cancel must be prompt");
     release.send(()).unwrap();
 
     // The next request uses the token that arrived after the cancel.

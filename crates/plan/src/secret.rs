@@ -74,6 +74,7 @@ pub enum StoreError {
 /// `save` must replace the whole value atomically and return only when it is
 /// durable: refresh tokens rotate, so losing a write signs the user out.
 /// `load` must report a locked store as an error, never as a missing record.
+/// Do not call back into this crate from these methods: a lock may be held.
 pub trait SecretStore: Send + Sync {
     /// Read a record, or `None` when it was never saved or was removed.
     fn load(&self, key: &str) -> Result<Option<SecretBytes>, StoreError>;

@@ -25,6 +25,11 @@ use std::{
 use url::Url;
 
 pub const NOW: i64 = 1_800_000_000;
+/// How long a test waits for another thread. Only a broken test gets there.
+pub const PATIENCE: Duration = Duration::from_secs(60);
+/// Longest acceptable reaction to a cancel. Far below `PATIENCE`, which is how
+/// long a call that ignores the cancel would take, and roomy for a busy machine.
+pub const PROMPT: Duration = Duration::from_secs(15);
 pub const HOST_ID: &str = "urn:uuid:3f2b8c1e-9a4d-4f6b-8c2d-1e5a7b9c0d3f";
 pub const PLAN_SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
@@ -81,17 +86,32 @@ pub fn signing_input(header: &Value, claims: &Value) -> String {
 }
 
 #[derive(Default)]
-pub struct FakeClock(AtomicI64);
+pub struct FakeClock {
+    now: AtomicI64,
+    reads: AtomicU32,
+}
 
 impl FakeClock {
     pub fn advance(&self, secs: i64) {
-        self.0.fetch_add(secs, Ordering::SeqCst);
+        self.now.fetch_add(secs, Ordering::SeqCst);
+    }
+
+    /// Do `start`, then wait until something has read the clock.
+    pub fn until_read<T>(&self, start: impl FnOnce() -> T) -> T {
+        let before = self.reads.load(Ordering::SeqCst);
+        let started = start();
+        while self.reads.load(Ordering::SeqCst) == before {
+            thread::sleep(Duration::from_millis(1));
+        }
+        started
     }
 }
 
 impl Clock for FakeClock {
     fn now(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
+        let now = self.now.load(Ordering::SeqCst);
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        now
     }
 }
 
@@ -120,7 +140,7 @@ pub fn arm(gate: &Gate) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
 fn pass(gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>) {
     if let Some((arrived, release)) = gate {
         arrived.send(()).unwrap();
-        release.recv_timeout(Duration::from_secs(20)).unwrap();
+        release.recv_timeout(PATIENCE).unwrap();
     }
 }
 
@@ -270,7 +290,7 @@ impl Body for Scripted {
                     let _ = wake.send(());
                 });
                 woken
-                    .recv_timeout(Duration::from_secs(20))
+                    .recv_timeout(PATIENCE)
                     .expect("a stalled stream was never cancelled");
                 Err(TransportError::Cancelled)
             }
@@ -654,7 +674,8 @@ pub fn never() -> CancelToken {
 
 impl World {
     pub fn new() -> Self {
-        let clock = Arc::new(FakeClock(AtomicI64::new(NOW)));
+        let clock = Arc::new(FakeClock::default());
+        clock.advance(NOW);
         let api = Arc::new(FakeOpenAi::new(Arc::clone(&clock)));
         let store = Arc::new(MemoryStore::default());
         let client = connect(&api, &store, HOST_ID);
@@ -758,9 +779,7 @@ pub fn visit(url: &Url) -> String {
 /// Send exact bytes to the loopback port and read the whole reply.
 pub fn raw(url: &Url, request: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", url.port().unwrap())).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     let _ = stream.write_all(request.as_bytes());
     let mut reply = String::new();
     let _ = stream.read_to_string(&mut reply);

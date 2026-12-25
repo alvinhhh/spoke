@@ -155,9 +155,13 @@ fn automated(m: &Message, lines: &[&str]) -> Option<&'static str> {
     let from = mailbox(&m.from).unwrap_or(&m.from).to_ascii_lowercase();
     let local = from.split('@').next().unwrap_or_default();
     let name = local.replace(['-', '_', '.'], "");
-    if contains_any(&name, &["noreply", "donotreply", "mailerdaemon", "postmaster"])
-        || matches!(name.as_str(), "newsletter" | "notification" | "notifications")
-    {
+    if contains_any(
+        &name,
+        &["noreply", "donotreply", "mailerdaemon", "postmaster"],
+    ) || matches!(
+        name.as_str(),
+        "newsletter" | "notification" | "notifications"
+    ) {
         return Some("Sender address looks automated");
     }
     let labelled = m.labels.iter().any(|l| {

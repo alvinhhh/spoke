@@ -59,6 +59,11 @@ fn only_a_consistent_result_is_accepted() {
     ] {
         assert_eq!(read(query, registered), Ok("oaiapp_a".into()));
     }
+    for name in ["code", "client_id", "iss", "error"] {
+        let query = format!("code=c&client_id=oaiapp_a&{name}=x&{name}=x");
+        let expected = (ErrorKind::CallbackRejected, Some("repeated_parameter"));
+        assert_eq!(read(&query, known), Err(expected), "{name}");
+    }
     let long = format!("code=c&client_id={}", "a".repeat(201));
     for (query, registered, kind, reason) in [
         (

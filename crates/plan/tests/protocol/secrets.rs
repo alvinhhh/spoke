@@ -118,3 +118,69 @@ fn a_token_that_could_split_a_header_is_refused() {
     assert_eq!(error.reason(), Some("access_token"));
     assert!(hold(&world.store.items).is_empty());
 }
+
+#[test]
+fn results_serialize_for_the_native_app() {
+    let world = World::new();
+    let done = world.try_sign_in(SignIn::new(sample())).unwrap();
+    let id = done.connection.id.clone();
+    let account = json!({"id": "sample-inbox", "kind": "sample"});
+    let tokens = json!({"input_tokens": 11, "output_tokens": 3});
+    assert_eq!(
+        json!(done),
+        json!({
+            "connection": {
+                "id": id, "account": account, "label": "alex@sample.example", "tag": "AAAA",
+                "email": "alex@sample.example", "email_verified": true, "name": "Alex Rivera",
+                "status": "ready"
+            },
+            "show_plan_welcome": true
+        })
+    );
+    let session = world.session(&id);
+    assert_eq!(
+        json!(session.models(&never()).unwrap()[0]),
+        json!({"slug": "model-a", "display_name": "Model A"})
+    );
+    assert_eq!(
+        json!(session.verify_model("model-a", &never()).unwrap()),
+        json!({"slug": "model-a", "served_model": "model-a-2026-12-01", "verified_at": NOW, "tokens": tokens})
+    );
+    assert_eq!(
+        json!(session.usage()),
+        json!({
+            "status": {"state": "ready"},
+            "controls": {"paused": false, "max_requests": 20},
+            "requests_started": 1,
+            "last_request": tokens,
+            "manage_usage_url": "https://chatgpt.com/settings/usage"
+        })
+    );
+    let (draft, events) = draft(&session, &never());
+    assert_eq!(
+        json!(events),
+        json!([{"type": "started"}, {"type": "text", "delta": "O"}, {"type": "text", "delta": "K"}])
+    );
+    assert_eq!(
+        json!(draft.unwrap()),
+        json!({
+            "connection": id, "account": account, "model": "model-a",
+            "thread": "venue_booking", "text": "OK", "tokens": tokens
+        })
+    );
+    assert_eq!(
+        json!([
+            UsageStatus::LimitReached,
+            UsageStatus::WaitUntil { unix: 5 }
+        ]),
+        json!([{"state": "limit_reached"}, {"state": "wait_until", "unix": 5}])
+    );
+    assert_eq!(
+        json!(real_mail_gate()),
+        json!({"enabled": false, "pending": ["retention", "training", "mail_provider_terms"]})
+    );
+    assert_eq!(
+        json!(world.client.sign_out(&sample(), &id, &never()).unwrap()),
+        json!({"revocation": "confirmed"})
+    );
+}

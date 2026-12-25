@@ -1,18 +1,18 @@
 # spoke-plan
 
-Direct ChatGPT plan sign-in and gated drafting for Spoke, in Rust. It follows OpenAI's [token sharing for open-source apps](https://developers.openai.com/siwc/token-sharing-open-source), as published on 24 December 2026.
+Direct ChatGPT plan sign-in and gated drafting for Spoke, in Rust. It follows OpenAI's [token sharing for open-source apps](https://developers.openai.com/siwc/token-sharing-open-source), as read on 24 December 2026.
 
-**Status:** tested against a synthetic OpenAI that enforces the protocol. No real sign-in or model request has been made. Real mail is disabled, with no switch to enable it.
+**Status:** tested against a synthetic OpenAI that enforces the protocol. The production client has only fetched OpenAI's public sign-in metadata. No real sign-in or model request has been made. Real mail is disabled, with no switch to enable it.
 
 ## What the app supplies
 
 - **Host ID.** Create `urn:uuid:` plus a version 4 UUID once, save it before the first sign-in, and pass the same value to `HostId::parse` on every launch. This crate never creates or replaces it.
-- **Secret store.** Implement `SecretStore` over protected, device-only storage that is excluded from backup and sync.
+- **Secret store.** Implement `SecretStore` over protected, device-only storage that is excluded from backup and sync. This crate does not encrypt records itself.
   - `save` must be atomic and durable before it returns. Refresh tokens rotate, so a lost write signs the user out.
   - Report a locked store as `StoreError::Locked`. Returning `None` means the record does not exist.
   - Don't call back into this crate from inside the store.
   - Records are several kilobytes. A Windows Credential Manager entry holds 2,560 bytes, so use a DPAPI-protected file there.
-- **System browser.** Never use an embedded web view, and never log the authorization URL.
+- **System browser.** Never use an embedded web view, and never log the authorization URL. On Windows it is kept under the 2,081 characters the system can open.
 - **Worker thread.** Every call that takes a `CancelToken` blocks. `cancel()` works from any thread.
 - **macOS sandbox entitlements.** The local callback needs both `network.client` and `network.server`.
 
@@ -93,8 +93,9 @@ Choose what to show from `recovery`:
 | `explain` | Explain the restriction. Repeating the request won't help |
 | `report` | An integration problem. Report it with `request_id` |
 
-Three cases need their own handling:
+Some cases need their own handling:
 
+- If `reason` is `not_sent`, a local control or an earlier limit stopped the request before anything left the device. `usage()` says what is blocking it, and until when.
 - `identity_rejected` with reason `time` usually means the device clock is wrong. Ask the user to check it.
 - If `sign_out` or `forget` returns `secret_store`, call it again. The stored record still holds tokens until that succeeds.
 - If revocation is `unconfirmed`, the tokens are gone from this device but may still work. Point the user to the app's entry in ChatGPT settings.
@@ -117,12 +118,14 @@ From OpenAI's [interface guidelines](https://developers.openai.com/siwc/ui-ux-gu
 - Identity and plan permission are separate. Both plan scopes must be in the token response.
 
 **Credentials**
-- Each record is sealed to one connection, Spoke account, account kind, and host ID. Opening it for anything else fails.
+- Each record belongs to one connection, Spoke account, and account kind. Opening it for another fails.
+- A record copied to a device with another host ID keeps its registration but loses its session.
 - A different ChatGPT account or workspace never replaces the saved one.
 - A renewal runs to the end and is saved before use, even if the caller cancels.
 - Requests go only to `auth.openai.com` and `api.openai.com`, over HTTPS, without following redirects.
 - Nothing reads API keys, other apps' sign-ins, or their files.
-- The crate never logs. Errors carry fixed text plus codes that match known shapes, never text written by the server.
+- The crate never logs. Its network library can log host names at debug level, but not headers or bodies.
+- Errors carry fixed text plus codes that match known shapes, never text written by the server.
 
 **Model requests**
 - Only `LocalAccount::sample` accounts can make them, including the access check.

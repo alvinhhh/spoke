@@ -125,13 +125,14 @@ impl Scope {
             return Err(Error::Empty);
         }
         scope.shared.subject = reduce(subject, "", &mut scope.withheld);
-        let texts = scope.shared.messages.iter().map(|m| &m.text);
-        if texts
+        // Counting the labels too keeps thousands of tiny messages within one reply.
+        let shared = scope.shared.messages.iter();
+        let length: usize = shared
+            .flat_map(|m| [&m.author, &m.text])
             .chain([&scope.shared.subject])
-            .map(|t| t.chars().count())
-            .sum::<usize>()
-            > MAX_TEXT
-        {
+            .map(|text| text.chars().count())
+            .sum();
+        if length > MAX_TEXT {
             return Err(Error::Limited);
         }
         Ok(scope)
@@ -318,10 +319,8 @@ fn mask(line: &str) -> String {
             .find(|c: char| !c.is_ascii_graphic())
             .unwrap_or(rest.len());
         let (word, tail) = rest.split_at(end);
-        if let Some(at) = word.find("://") {
-            let scheme = word[..at].rfind(|c: char| !c.is_ascii_alphanumeric());
-            let link = url::Url::parse(&word[scheme.map_or(0, |i| i + 1)..]).ok();
-            match link.as_ref().and_then(|u| u.host_str()) {
+        if word.contains("://") {
+            match host(word) {
                 Some(host) => out.push_str(&format!("[link: {host}]")),
                 None => out.push_str("[link]"),
             }
@@ -340,6 +339,19 @@ fn mask(line: &str) -> String {
         rest = &tail[next..];
     }
     out
+}
+
+/// Where a link leads. Parses only that part, because a hostile message can hold a link of any
+/// length.
+fn host(word: &str) -> Option<String> {
+    let (scheme, rest) = word.split_once("://")?;
+    let scheme = scheme.rsplit(|c: char| !c.is_ascii_alphanumeric()).next()?;
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    if scheme.len() + end > 300 {
+        return None;
+    }
+    let link = url::Url::parse(&format!("{scheme}://{}", &rest[..end])).ok()?;
+    link.host_str().map(str::to_owned)
 }
 
 fn check_scope(c: &Current<'_>) -> Result<[u8; 32]> {
@@ -423,7 +435,7 @@ impl Handoff {
         self.proposal = Some(Suggestion {
             body,
             sources: self.scope.sources.clone(),
-            original: self.scope.snapshot,
+            original: self.scope.review,
             route: Route::ClaudeCode,
             created_at: now,
             // The same time to review as any other suggestion. Nothing more leaves the app.

@@ -9,8 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PROMPT: Duration = Duration::from_secs(2);
-
 #[test]
 fn cancelling_the_browser_step_closes_the_port() {
     let world = World::new();
@@ -79,7 +77,7 @@ fn stalled(
             }
         })
     });
-    seen.recv_timeout(Duration::from_secs(10)).unwrap();
+    seen.recv_timeout(PATIENCE).unwrap();
     worker
 }
 
@@ -151,7 +149,7 @@ fn signing_out_during_a_renewal_revokes_the_token_that_arrives() {
         let session = session.clone();
         thread::spawn(move || session.models(&never()).map(|_| ()))
     };
-    arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+    arrived.recv_timeout(PATIENCE).unwrap();
     let sign_out = {
         let (client, id) = (world.client.clone(), id.clone());
         thread::spawn(move || client.sign_out(&sample(), &id, &never()))
@@ -187,7 +185,7 @@ fn a_late_write_cannot_restore_a_signed_out_session() {
         let session = session.clone();
         thread::spawn(move || session.models(&never()).map(|_| ()))
     };
-    arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+    arrived.recv_timeout(PATIENCE).unwrap();
     let sign_out = {
         let (client, id) = (world.client.clone(), id.clone());
         thread::spawn(move || client.sign_out(&sample(), &id, &never()))

@@ -422,9 +422,17 @@ fn malformed_messages_get_an_error_and_the_program_goes_on() {
     session.send(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
     assert_eq!(session.request("ping", json!({}))["result"], json!({}));
 
-    session.send(&"x".repeat(1 << 20));
+    // The input limit includes the newline. The largest legal frame still works.
+    const LIMIT: usize = 1 << 20;
+    let ping = r#"{"jsonrpc":"2.0","id":22,"method":"ping"}"#;
+    session.send(&(ping.to_owned() + &" ".repeat(LIMIT - 1 - ping.len())));
+    assert_eq!(session.receive()["id"], 22);
+
+    // The connector closes immediately after reading this many bytes without a
+    // newline. A separate write for the newline can race the closed input pipe.
+    session.send_unterminated(&vec![b'x'; LIMIT]);
     assert!(session.closed());
-    assert!(!session.finish().success());
+    assert_eq!(session.finish().code(), Some(1));
 }
 
 #[test]

@@ -477,16 +477,39 @@ fn a_conversation_of_quotes_alone_is_not_read_to_the_end() {
 #[test]
 fn credentials_links_and_addresses_stay_out() {
     let app = App::new();
-    let prompt = app.prompt(
-        "Your password is below.\n\nhunter2\n\
+    let body = "Your password is below.\n\nhunter2\n\
         The pin is 4711.\n\
         Key: sk4f9example000000000000\n\
         Card 4111 1111 1111 1111, thanks\n\
         Number 123-45-6789\n\
         Pass\u{200b}word: swordfish\n\
         See https://paper.example/reset?id=abc123 or mail maya@paper.example, room 12.\n\
-        詳細はhttps://paper.example/aをご覧ください",
-    );
+        詳細はhttps://paper.example/aをご覧ください";
+    app.deliver(vec![mail("only", 0, body)]);
+    // A random boundary around a user instruction can itself contain a four-digit PIN.
+    // Ask for a reply without one so the entire prompt can be checked verbatim.
+    let request = app
+        .run(
+            json!({"op":"deviceModel","action":"begin","accountId":"work",
+                    "draft":app.reply("plans"),"task":"write","instruction":""}),
+        )
+        .unwrap();
+    assert_eq!(request["sourceIds"], json!(["only"]));
+    let prompt = request["prompt"].as_str().unwrap();
+    let preview = request["sources"][0]["text"].as_str().unwrap();
+    let instructions = request["instructions"].as_str().unwrap();
+    let quoted = preview
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                ">".into()
+            } else {
+                format!("> {line}")
+            }
+        })
+        .collect::<Vec<String>>()
+        .join("\n");
+    assert!(!preview.is_empty() && prompt.contains(&quoted));
     for secret in [
         "hunter2",
         "4711",
@@ -497,13 +520,17 @@ fn credentials_links_and_addresses_stay_out() {
         "abc123",
         "maya@",
     ] {
-        assert!(!prompt.contains(secret), "{secret}\n---\n{prompt}");
+        for text in [prompt, preview, instructions] {
+            assert!(
+                !text.contains(secret),
+                "sensitive text reached model input or review"
+            );
+        }
     }
     assert!(prompt.contains("\n> [left out]\n>\n> [left out]\n> See [link] or mail [address]"));
     assert!(prompt.contains(" room 12."));
     assert!(prompt.contains("詳細は[link]をご覧ください"));
     // Seven lines, however few notes stand in for them.
-    let request = app.begin(&app.reply("plans"));
     assert_eq!(request["withheld"], 7);
 }
 

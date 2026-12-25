@@ -161,9 +161,16 @@ impl Session {
         writeln!(self.stdin.as_mut().unwrap(), "{line}").unwrap();
     }
 
+    pub fn send_unterminated(&mut self, bytes: &[u8]) {
+        self.stdin.as_mut().unwrap().write_all(bytes).unwrap();
+    }
+
     /// Whether the program has closed its output without writing more.
     pub fn closed(&self) -> bool {
-        self.lines.recv_timeout(Duration::from_secs(5)).is_err()
+        matches!(
+            self.lines.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        )
     }
 
     pub fn receive(&self) -> Value {

@@ -43,9 +43,14 @@ jobs:
       - run: scripts/build-rust.sh simulator && scripts/build-apple.sh simulator Release
       - name: Run the hosted iPhone mail tests
         run: |
-          destinations=$(xcodebuild -project native/apple/Spoke.xcodeproj -scheme SpokeMobileTest -showdestinations)
-          export SPOKE_SIMULATOR_ID=$(printf '%s\n' "$destinations" |
-            sed -nE '/platform: *iOS Simulator,.*name: *iPhone/ s/.* id: *([0-9A-Fa-f-]{36}),.*/\1/p' | sed -n '1p')
+          # Use the installed devices instead of parsing Xcode's localized destination list.
+          id=$(xcrun simctl list devices available --json | jq -er '
+            [.devices | to_entries[] | select(.key | contains(".SimRuntime.iOS-")) |
+              (.key | split("iOS-")[1] | split("-") | map(tonumber)) as $version |
+              .value[] | select(.isAvailable and (.name | startswith("iPhone"))) |
+              {version: $version, preferred: (.name == "iPhone 17 Pro"), name, udid}]
+            | max_by(.version, .preferred, .name) | .udid // error("No available iPhone simulator")')
+          export SPOKE_SIMULATOR_ID="$id"
           scripts/build-apple.sh test-simulator Debug
       - run: scripts/build-rust.sh ios && scripts/build-apple.sh ios Release
       - run: SPOKE_APPLE_SPEC=registered.yml scripts/build-apple.sh simulator Release

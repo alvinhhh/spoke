@@ -142,7 +142,7 @@ fn same_correspondent_does_not_allow_switching_sender_or_mailbox() {
     for invalid in [
         json!({"op":"compose","accountId":"work","threadId":"quote","mode":"reply","sender":"alex@harbor.example"}),
         json!({"op":"thread","accountId":"personal","threadId":"quote"}),
-        json!({"op":"attachment","accountId":"personal","messageId":"q2","index":0}),
+        json!({"op":"attachment","accountId":"personal","messageId":"q2","index":0,"fileVersion":"stale"}),
         json!({"op":"identity","accountId":"personal","draft":work}),
     ] {
         assert!(app.execute(request(invalid)).is_err());
@@ -304,4 +304,31 @@ fn reminder_alerts_are_local_opt_in_and_never_address_another_mailbox() {
     check(&app, true);
     run(&app, setting(false));
     check(&app, false);
+}
+
+#[test]
+fn only_the_reviewed_attachment_is_returned_to_the_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    let messages = run(
+        &app,
+        json!({"op":"thread","accountId":"work","threadId":"quote"}),
+    );
+    let latest = &messages[1];
+    let part = &latest["attachmentInfo"][0];
+    assert!(part["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(latest["attachments"][0]["data"], "");
+    let mut read = json!({"op":"attachment","accountId":"work","messageId":"q2","index":0});
+    assert!(serde_json::from_value::<Request>(read.clone()).is_err());
+    read["fileVersion"] = json!("stale");
+    assert!(matches!(
+        app.execute(request(read.clone())),
+        Err(Error::Store(spoke_store::Error::Conflict))
+    ));
+    read["fileVersion"] = part["version"].clone();
+    let file = run(&app, read.clone());
+    assert_eq!(file["name"], latest["attachments"][0]["name"]);
+    assert!(!file["data"].as_str().unwrap().is_empty());
+    read["accountId"] = json!("personal");
+    assert!(app.execute(request(read)).is_err());
 }

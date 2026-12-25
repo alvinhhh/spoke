@@ -61,6 +61,7 @@ pub enum Request {
         account_id: String,
         message_id: String,
         index: usize,
+        file_version: String,
     },
     Achievements {
         account_id: String,

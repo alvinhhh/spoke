@@ -988,9 +988,14 @@ fn a_buried_renewal_found_by_search_survives_an_outage_before_sync_is_complete()
         (&json!(true), &json!(true))
     );
     let thread = f.ask(json!({"op":"thread","threadId":renewal.thread}));
-    let body = thread.unwrap()[0]["body"].clone();
+    let thread = thread.unwrap();
+    let body = &thread[0]["body"];
     assert!(body.as_str().unwrap().contains("due on 31 January"));
-    let file = f.ask(json!({"op":"attachment","messageId":renewal.id,"index":0}));
+    let part = &thread[0]["attachmentInfo"][0];
+    assert_eq!(part["bytes"], 8);
+    let file = f.ask(
+        json!({"op":"attachment","messageId":renewal.id,"index":0,"fileVersion":part["version"]}),
+    );
     let expected = json!({"name":"notice.pdf","mime":"application/pdf","data":"JVBERi0xLjQ="});
     assert_eq!(file, Ok(expected));
 

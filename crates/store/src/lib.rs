@@ -12,7 +12,7 @@ mod query;
 pub mod rules;
 pub mod tracking;
 
-pub use mail::Row;
+pub use mail::{AttachmentInfo, ReaderMessage, Row};
 pub use operations::Pending;
 pub use outbox::{
     Delivery, DraftOutcome, DraftSync, DraftTrouble, EarlierSend, Outbox, Reminder, SendOutcome,

@@ -29,8 +29,8 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | accounts | | Account[] (empty shows login) |
 | sample | | Account[] (idempotent, never real sends) |
 | list | accountId?, view? (inbox, all, starred, sent, trash, snoozed, important, needsReply, waiting, newsletters, reminders), query?, limit? (1–200), offset? | Page below. Any nonempty search covers all mail. |
-| thread | accountId, threadId | Message[] oldest first. Attachment data omitted as empty string. |
-| attachment | accountId, messageId, index | Attachment with base64 data |
+| thread | accountId, threadId | Message[] oldest first. Files have empty data and matching `attachmentInfo` entries. |
+| attachment | accountId, messageId, index, fileVersion | The selected version of one file with base64 data |
 | mutate | keys:ThreadKey[], action:Mutation | Receipt below |
 | snooze | keys:ThreadKey[], until | Receipt |
 | undo | receipt:String | null |
@@ -80,6 +80,10 @@ For first-run smoke tests, use an isolated directory. Call sample, list(limit 2)
 ## Draft recovery and sending identity
 
 An inbox row has `hasDraft` when the same mailbox has a reply in Drafts for that conversation. Queuing or discarding the last such reply removes the mark. Inbox previews never use the text of an unsent draft. A mark can refer to a reply to an older message or a draft that needs attention.
+
+When a message has attachments, `attachmentInfo` contains a byte count (`bytes`) and an opaque `version` for each attachment in the same order. A `null` entry means the file is unavailable. Keep its position, disable Save for that file and leave the other files accessible. A zero-byte file has a version and can still be saved. Keep the selected version, account, message ID and zero-based index together while a file chooser is open. Pass the original version as `fileVersion`. If the message changes, do not substitute a new file at the same index. The engine returns `conflict` for replaced contents and `unavailable` if the file is gone. Reopen the message and ask the user to select the file again. Do not write to the destination on failure.
+
+The version covers the account, position, name, media type and decoded bytes. Read flags and folder changes alone do not change it. A version is a consistency check. Access still requires an open mailbox. Use matching native apps and engine libraries. Older clients that omit `fileVersion` need an update to save files.
 
 Use `beginReply` for Reply and Reply All. The engine first resolves the sending identity for the latest message, excluding provider drafts. If it returns `chooseSender`, ask which address to use and retry with that address. One matching saved reply reopens with all its edits, files, signature, revision and scheduled times. A change to a read flag alone does not prevent resuming. The destination account, sender, reply mode, parent and message content must still match. The sender may have moved the original to a different folder. A changed provider ID is acceptable only in the same account and thread with a matching nonempty Message-ID and content stamp. The stamp covers the sender, recipients, references, date, subject, text and attachment names and types. Downloaded file bytes are stored separately. Older drafts without this information, ambiguous matches and sync conflicts require individual review.
 

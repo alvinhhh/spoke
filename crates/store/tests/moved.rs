@@ -67,6 +67,13 @@ fn message(id: &str, tid: &str) -> Message {
 fn check_copy(m: &Mailbox, uid: &str) {
     assert_eq!(m.thread("order").unwrap()[0].id, uid);
     assert_eq!(m.attachment(uid, 0).unwrap().data, "MTIz");
+    let view = m.reader_thread("order").unwrap();
+    let file = view[0].attachment_info[0].as_ref().unwrap();
+    assert_eq!(file.bytes, 3);
+    assert_eq!(
+        m.selected_attachment(uid, 0, &file.version).unwrap().data,
+        "MTIz"
+    );
     let hits = m
         .list(
             View::All,

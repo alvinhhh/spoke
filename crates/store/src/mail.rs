@@ -1,6 +1,7 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use spoke_model::{Attachment, Message, Page};
 use std::collections::BTreeSet;
 
@@ -23,6 +24,37 @@ pub struct Row {
     pub reason: String,
     pub folder: String,
 }
+/// Only the reader needs sizes and file versions. Keep these out of provider
+/// payloads, message identity, suggestions and shared context.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderMessage {
+    #[serde(flatten)]
+    pub message: Message,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachment_info: Vec<Option<AttachmentInfo>>,
+}
+
+#[derive(Serialize)]
+pub struct AttachmentInfo {
+    pub bytes: i64,
+    pub version: String,
+}
+
+// A provider can replace an attachment without changing its name, MIME type
+// or length. A flag or folder change alone must not interrupt a save.
+fn file_version(
+    account: &str,
+    position: usize,
+    file: &Attachment,
+    data: &[u8],
+) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(json(&(account, position, &file.name, &file.mime))?);
+    hash.update(data);
+    Ok(hash.finalize().into())
+}
+
 fn thread_id(db: &Connection, m: &Message) -> Result<String> {
     if !m.thread_id.is_empty() {
         return Ok(m.thread_id.clone());
@@ -198,6 +230,9 @@ pub(crate) fn insert(
     for (idx, bytes) in data.into_iter().enumerate() {
         db.prepare_cached("INSERT INTO files VALUES(?1,?2,?3)")?
             .execute(params![mail.id, idx as i64, bytes])?;
+        let version = file_version(&account.id, idx, &mail.attachments[idx], &bytes)?;
+        db.prepare_cached("INSERT INTO file_versions(uid,position,version) VALUES(?1,?2,?3)")?
+            .execute(params![mail.id, idx as i64, &version[..]])?;
     }
     db.prepare_cached("INSERT OR REPLACE INTO search(rowid,sender,recipients,subject,body,filename) VALUES(?1,?2,?3,?4,?5,?6)")?
         .execute(params![rid,format!("{} {}",mail.from,sender),format!("{} {}",mail.to.join(" "),mail.cc.join(" ")),mail.subject,mail.body,mail.attachments.iter().map(|a|a.name.as_str()).collect::<Vec<_>>().join(" ")])?;
@@ -461,13 +496,85 @@ impl Mailbox {
         }
         Ok(result)
     }
-    pub fn attachment(&self, id: &str, index: usize) -> Result<Attachment> {
-        let (body,data):(String,Vec<u8>)=self.db.query_row("SELECT payload,data FROM messages JOIN files USING(uid) WHERE uid=?1 AND position=?2",params![id,index as i64],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::Unavailable)?;
-        let mut m: Message = parse(&body)?;
-        let a = m.attachments.get_mut(index).ok_or(Error::Storage)?;
-        a.data = STANDARD.encode(data);
-        Ok(a.clone())
+    pub fn reader_thread(&self, tid: &str) -> Result<Vec<ReaderMessage>> {
+        self.thread(tid)?
+            .into_iter()
+            .map(|message| {
+                let attachment_info = self.file_info(&message)?;
+                Ok(ReaderMessage {
+                    message,
+                    attachment_info,
+                })
+            })
+            .collect()
     }
+
+    fn file_info(&self, message: &Message) -> Result<Vec<Option<AttachmentInfo>>> {
+        if message.attachments.is_empty() {
+            return Ok(Vec::new());
+        }
+        // SQLite can read the length of a BLOB without loading its contents.
+        // Only old caches lack a stored version. Compute those on demand until
+        // the next sync of this message writes its version.
+        let mut stmt = self.db.prepare_cached(
+            "SELECT f.position,length(f.data),v.version,
+                    CASE WHEN v.version IS NULL THEN f.data END
+             FROM files f LEFT JOIN file_versions v USING(uid,position)
+             WHERE f.uid=?1 ORDER BY f.position",
+        )?;
+        let mut rows = stmt.query([&message.id])?;
+        // A missing cache entry must not hide the letter or shift the next
+        // file into this slot. A genuinely empty file still has a version.
+        let mut info: Vec<_> = message.attachments.iter().map(|_| None).collect();
+        while let Some(row) = rows.next()? {
+            let Ok(index) = usize::try_from(row.get::<_, i64>(0)?) else {
+                continue;
+            };
+            let Some(file) = message.attachments.get(index) else {
+                continue;
+            };
+            let version = match row.get::<_, Option<Vec<u8>>>(2)? {
+                Some(data) if data.len() == 32 => hex(&data),
+                Some(_) => continue,
+                None => hex(&file_version(
+                    &self.account.id,
+                    index,
+                    file,
+                    &row.get::<_, Vec<u8>>(3)?,
+                )?),
+            };
+            info[index] = Some(AttachmentInfo {
+                bytes: row.get(1)?,
+                version,
+            });
+        }
+        Ok(info)
+    }
+
+    pub fn attachment(&self, id: &str, index: usize) -> Result<Attachment> {
+        self.read_file(id, index, None)
+    }
+
+    pub fn selected_attachment(&self, id: &str, index: usize, version: &str) -> Result<Attachment> {
+        self.read_file(id, index, Some(version))
+    }
+
+    fn read_file(&self, id: &str, index: usize, expected: Option<&str>) -> Result<Attachment> {
+        let (body, data): (String, Vec<u8>) = self.db.query_row(
+            "SELECT payload,data FROM messages JOIN files USING(uid) WHERE uid=?1 AND position=?2",
+            params![id,index as i64], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?.ok_or(Error::Unavailable)?;
+        let mut message: Message = parse(&body)?;
+        let item = message.attachments.get_mut(index).ok_or(Error::Storage)?;
+        if let Some(version) = expected
+            && version != hex(&file_version(&self.account.id, index, item, &data)?)
+        {
+            return Err(Error::Conflict);
+        }
+        item.data = STANDARD.encode(data);
+        Ok(std::mem::take(item))
+    }
+
     pub fn correct(&self, tid: &str, category: Option<&str>) -> Result<()> {
         if let Some(cat) = category
             && !matches!(
@@ -527,6 +634,106 @@ mod checkpoint_tests {
         }
         store.register(work).unwrap();
         store
+    }
+
+    #[test]
+    fn missing_file_does_not_hide_text_or_reassign_a_valid_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = mailbox(&dir, false);
+        let m = store.mailbox_mut("work").unwrap();
+        let messages: Vec<Message> =
+            serde_json::from_str(include_str!("../../../fixtures/messages.json")).unwrap();
+        let mut message = messages.into_iter().find(|m| m.id == "q2").unwrap();
+        let empty = Attachment {
+            data: String::new(),
+            ..message.attachments[0].clone()
+        };
+        message.attachments.push(empty.clone());
+        let page = Page {
+            messages: vec![message.clone()],
+            ..Default::default()
+        };
+        m.apply(&page, None).unwrap();
+        let old = m.reader_thread("quote").unwrap()[0]
+            .attachment_info
+            .remove(0)
+            .unwrap();
+        m.db.execute("DELETE FROM files WHERE uid='q2' AND position=0", [])
+            .unwrap();
+        let view = m.reader_thread("quote").unwrap();
+        assert_eq!(view[0].message.body, message.body);
+        let files = &view[0].attachment_info;
+        assert_eq!(files.len(), 2);
+        assert!(files[0].is_none());
+        assert!(serde_json::to_value(&view[0]).unwrap()["attachmentInfo"][0].is_null());
+        assert_eq!(
+            m.selected_attachment("q2", 0, &old.version),
+            Err(Error::Unavailable)
+        );
+        let current = files[1].as_ref().unwrap();
+        assert_eq!(current.bytes, 0);
+        assert_eq!(
+            m.selected_attachment("q2", 1, &current.version).unwrap(),
+            empty
+        );
+        m.apply(&page, None).unwrap();
+        assert_eq!(
+            m.selected_attachment("q2", 0, &old.version).unwrap(),
+            message.attachments[0]
+        );
+    }
+
+    #[test]
+    fn old_files_are_readable_without_rewriting_the_cache_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = mailbox(&dir, false);
+        let m = store.mailbox_mut("work").unwrap();
+        let messages: Vec<Message> =
+            serde_json::from_str(include_str!("../../../fixtures/messages.json")).unwrap();
+        let message = messages.into_iter().find(|m| m.id == "q2").unwrap();
+        let page = Page {
+            messages: vec![message.clone()],
+            ..Default::default()
+        };
+        m.apply(&page, None).unwrap();
+        let version = m.reader_thread("quote").unwrap()[0]
+            .attachment_info
+            .remove(0)
+            .unwrap()
+            .version;
+        m.db.execute_batch("DROP TABLE file_versions").unwrap();
+        drop(store);
+
+        let mut store = Store::open(dir.path(), &[71; 32]).unwrap();
+        let m = store.mailbox_mut("work").unwrap();
+        let view = m.reader_thread("quote").unwrap();
+        assert_eq!(
+            view[0].attachment_info[0].as_ref().unwrap().version,
+            version
+        );
+        assert_eq!(
+            m.selected_attachment("q2", 0, &version).unwrap(),
+            message.attachments[0]
+        );
+        assert_eq!(
+            m.db.query_row("SELECT count(*) FROM file_versions", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+
+        m.apply(&page, None).unwrap();
+        assert_eq!(
+            m.db.query_row("SELECT count(*) FROM file_versions", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        m.db.execute("UPDATE files SET data=x'ff'", []).unwrap();
+        assert_eq!(
+            m.selected_attachment("q2", 0, &version),
+            Err(Error::Conflict)
+        );
     }
 
     #[test]

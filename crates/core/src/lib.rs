@@ -553,18 +553,25 @@ impl Engine {
             Thread {
                 account_id,
                 thread_id,
-            } => return value(&state.store.mailbox(&account_id)?.thread(&thread_id)?),
-            Attachment {
-                account_id,
-                message_id,
-                index,
             } => {
                 return value(
                     &state
                         .store
                         .mailbox(&account_id)?
-                        .attachment(&message_id, index)?,
+                        .reader_thread(&thread_id)?,
                 );
+            }
+            Attachment {
+                account_id,
+                message_id,
+                index,
+                file_version,
+            } => {
+                return value(&state.store.mailbox(&account_id)?.selected_attachment(
+                    &message_id,
+                    index,
+                    &file_version,
+                )?);
             }
             Achievements {
                 account_id,

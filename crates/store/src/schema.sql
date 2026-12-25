@@ -18,6 +18,12 @@ CREATE TABLE IF NOT EXISTS files (
     uid TEXT NOT NULL REFERENCES messages(uid) ON DELETE CASCADE,
     position INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(uid,position)
 );
+-- Kept beside the file so older mail stores work without a foreground rewrite.
+CREATE TABLE IF NOT EXISTS file_versions (
+    uid TEXT NOT NULL, position INTEGER NOT NULL, version BLOB NOT NULL,
+    PRIMARY KEY(uid,position),
+    FOREIGN KEY(uid,position) REFERENCES files(uid,position) ON UPDATE CASCADE ON DELETE CASCADE
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS threads (
     tid TEXT PRIMARY KEY, newest INTEGER NOT NULL, sent_at INTEGER NOT NULL,
     total INTEGER NOT NULL, unread INTEGER NOT NULL, starred INTEGER NOT NULL,

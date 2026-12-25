@@ -181,6 +181,70 @@ fn only_a_new_incoming_message_wakes_snoozed_mail() {
 }
 
 #[test]
+fn save_checks_the_selected_file_even_if_the_name_length_and_message_id_match() {
+    let (_dir, mut store) = fixture();
+    let work = store.mailbox_mut("work").unwrap();
+    let mut original = message("q2");
+    original.attachments[0].data = "YWJj".into();
+    original.attachments.push(original.attachments[0].clone());
+    work.apply(&page(original.clone()), None).unwrap();
+    let view = work.reader_thread("quote").unwrap();
+    let files = &view[0].attachment_info;
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].as_ref().unwrap().bytes, 3);
+    assert_ne!(
+        files[0].as_ref().unwrap().version,
+        files[1].as_ref().unwrap().version
+    );
+    assert!(
+        view[0]
+            .message
+            .attachments
+            .iter()
+            .all(|file| file.data.is_empty())
+    );
+    let selected = &files[0].as_ref().unwrap().version;
+    assert_eq!(
+        work.selected_attachment("q2", 1, selected),
+        Err(Error::Conflict)
+    );
+    let mut partial = original.clone();
+    partial.unread = !partial.unread;
+    partial.attachments[0].data.clear();
+    work.apply(&page(partial), None).unwrap();
+    assert_eq!(
+        work.selected_attachment("q2", 0, selected).unwrap(),
+        original.attachments[0]
+    );
+
+    let mut replacement = original.clone();
+    replacement.attachments[0].data = "ZGVm".into();
+    work.apply(&page(replacement.clone()), None).unwrap();
+    assert_eq!(
+        work.selected_attachment("q2", 0, selected),
+        Err(Error::Conflict)
+    );
+    let latest = work.reader_thread("quote").unwrap();
+    let next = &latest[0].attachment_info[0].as_ref().unwrap().version;
+    assert_ne!(selected, next);
+    assert_eq!(
+        work.selected_attachment("q2", 0, next).unwrap().data,
+        "ZGVm"
+    );
+    replacement.attachments[0].name = "another-name.txt".into();
+    work.apply(&page(replacement), None).unwrap();
+    assert_eq!(
+        work.selected_attachment("q2", 0, next),
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        work.selected_attachment("q2", 1, &files[1].as_ref().unwrap().version)
+            .unwrap(),
+        original.attachments[1]
+    );
+}
+
+#[test]
 fn partial_fetch_is_visible_and_preserves_full_body_and_attachment() {
     let (_dir, mut store) = fixture();
     let work = store.mailbox_mut("work").unwrap();

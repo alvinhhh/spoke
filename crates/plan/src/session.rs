@@ -310,7 +310,10 @@ impl Connection {
     }
 
     pub(crate) fn info(&self) -> ConnectionInfo {
-        let state = lock(&self.state);
+        self.info_from(&lock(&self.state))
+    }
+
+    fn info_from(&self, state: &State) -> ConnectionInfo {
         let record = &state.record;
         let identity = record.identity.as_ref();
         let email = identity.and_then(|identity| identity.email.clone());
@@ -796,6 +799,14 @@ impl Session {
     /// Current display facts.
     pub fn info(&self) -> ConnectionInfo {
         self.connection.info()
+    }
+
+    /// Read the identity and usage of one session together. A reconnect
+    /// can replace both while the account screen is polling.
+    pub fn display_snapshot(&self) -> (ConnectionInfo, UsageSnapshot) {
+        let now = self.core.clock.now();
+        let state = lock(&self.connection.state);
+        (self.connection.info_from(&state), state.usage.snapshot(now))
     }
 
     /// Current usage state.

@@ -237,6 +237,38 @@ impl Shared {
         PlanClient::with_transport(host, store, transport, clock)
     }
 
+    /// Reading a connection can touch the protected store. Never hold
+    /// the job lock across it. If the callback finished in the meantime,
+    /// read again before publishing its result alongside the session.
+    fn status_snapshot<T, R>(
+        &self,
+        generation: &str,
+        mut read: impl FnMut(Option<Failure>) -> super::Result<T>,
+        render: impl FnOnce(&Live, T) -> super::Result<R>,
+    ) -> super::Result<R> {
+        let stamp = |live: &Live| {
+            (
+                live.sign_in.as_ref().map(|job| (job.id.clone(), job.phase)),
+                live.revocation,
+            )
+        };
+        for _ in 0..4 {
+            let (before, blocked) = {
+                let mut all = lock(&self.live);
+                let live = all.entry(generation.to_owned()).or_default();
+                (stamp(live), live.blocked.clone())
+            };
+            let snapshot = read(blocked)?;
+            let all = lock(&self.live);
+            let live = all.get(generation).ok_or(Error::Unavailable)?;
+            if stamp(live) == before {
+                return render(live, snapshot);
+            }
+        }
+        // Multiple concurrent changes. Let the host's next poll retry.
+        Err(Error::Unavailable)
+    }
+
     /// Record how a sign-in ended.
     fn signed_in(&self, generation: &str, id: &str, result: Result<Connected, Failure>) {
         let mut all = lock(&self.live);
@@ -812,10 +844,14 @@ impl Call<'_> {
         view
     }
 
-    fn view(&self, failure: Option<Failure>, page: Option<Page>) -> super::Result<Value> {
+    fn connection_view(
+        &self,
+        failure: Option<Failure>,
+        blocked: Option<Failure>,
+    ) -> super::Result<(Value, Option<UsageSnapshot>)> {
         let mut view = self.blank("notConnected");
         // Never ask the OS again just to draw the page.
-        let opened = match self.live(|live| live.blocked.clone()) {
+        let opened = match blocked {
             Some(blocked) => Err(blocked),
             None => match self.open(false) {
                 Ok(opened) => Ok(opened),
@@ -828,7 +864,7 @@ impl Call<'_> {
         match opened {
             Ok(None) => {}
             Ok(Some((_, session))) => {
-                let info = session.info();
+                let (info, snapshot) = session.display_snapshot();
                 view["status"] = camel(info.status).into();
                 view["identity"] = json!({
                     "label": info.label,
@@ -837,7 +873,6 @@ impl Call<'_> {
                     "emailVerified": info.email_verified,
                     "name": info.name,
                 });
-                let snapshot = session.usage();
                 view["usage"] = usage_view(&snapshot);
                 usage = (info.status == ConnectionStatus::Ready).then_some(snapshot);
             }
@@ -848,26 +883,34 @@ impl Call<'_> {
             }
         }
         view["error"] = failure.as_ref().map(Failure::view).into();
-        self.live(|live| {
-            if let Some(usage) = &usage {
-                view["models"] = json!(live.models);
-                view["preview"] = live
-                    .preview
-                    .as_ref()
-                    .map(|preview| preview_view(preview, usage))
-                    .into();
-            }
-            if let Some(job) = &live.sign_in {
-                // Another request may have replaced the attempt this page belongs to.
-                let page = page.as_ref().filter(|page| page.sign_in == job.id);
-                view["signIn"] = job.view(page.map(|page| page.url.as_str()));
-            }
-            view["revocation"] = live.revocation.map(camel).into();
-            if let Some(job) = &live.draft {
-                view["draft"] = job.view(None)?;
-            }
-            Ok(view)
-        })
+        Ok((view, usage))
+    }
+
+    fn view(&self, failure: Option<Failure>, page: Option<Page>) -> super::Result<Value> {
+        self.shared.status_snapshot(
+            &self.owner.generation,
+            |blocked| self.connection_view(failure.clone(), blocked),
+            |live, (mut view, usage)| {
+                if let Some(usage) = &usage {
+                    view["models"] = json!(live.models);
+                    view["preview"] = live
+                        .preview
+                        .as_ref()
+                        .map(|preview| preview_view(preview, usage))
+                        .into();
+                }
+                if let Some(job) = &live.sign_in {
+                    // Another request may have replaced the attempt this page belongs to.
+                    let page = page.as_ref().filter(|page| page.sign_in == job.id);
+                    view["signIn"] = job.view(page.map(|page| page.url.as_str()));
+                }
+                view["revocation"] = live.revocation.map(camel).into();
+                if let Some(job) = &live.draft {
+                    view["draft"] = job.view(None)?;
+                }
+                Ok(view)
+            },
+        )
     }
 }
 
@@ -931,4 +974,48 @@ fn preview_view(preview: &SamplePreview, usage: &UsageSnapshot) -> Value {
             "summary": COST,
         },
     })
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn a_completed_callback_cannot_be_paired_with_the_preceding_signed_out_session() {
+        let shared = Shared::default();
+        let mut job = SignInJob::new("signed-in".into(), CancelToken::new());
+        job.phase = Phase::Waiting;
+        lock(&shared.live).entry("work".into()).or_default().sign_in = Some(job);
+        let mut reads = 0;
+        let view = shared
+            .status_snapshot(
+                "work",
+                |_| {
+                    reads += 1;
+                    if reads == 1 {
+                        // The browser callback completes just after the first read.
+                        let mut all = shared
+                            .live
+                            .try_lock()
+                            .expect("reading the store must not block the callback");
+                        all.get_mut("work").unwrap().sign_in.as_mut().unwrap().phase =
+                            Phase::Completed;
+                        Ok("signedOut")
+                    } else {
+                        Ok("ready")
+                    }
+                },
+                |live, status| {
+                    assert!(
+                        live.sign_in
+                            .as_ref()
+                            .is_some_and(|job| job.phase == Phase::Completed)
+                    );
+                    Ok(status)
+                },
+            )
+            .unwrap();
+        assert_eq!(view, "ready");
+        assert_eq!(reads, 2);
+    }
 }

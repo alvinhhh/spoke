@@ -17,7 +17,9 @@ struct SuggestionReviewView: View {
     /// The second value is the text the user was shown when they accepted.
     let onAccept: (SuggestionPlacement, String) -> Void
     let onOpenSource: (SuggestionSource) -> Void
+    let onConversation: (() -> Void)?
     let onClose: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     @State private var showsChanges = true
     @State private var messageToReplace: String?
@@ -34,30 +36,52 @@ struct SuggestionReviewView: View {
     private var hasText: Bool { !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Suggested draft").font(.headline).accessibilityAddTraits(.isHeader)
-                    if let source = WritingSource(assistance) { WritingSourceLine(source: source) }
+        GeometryReader { area in
+            #if os(iOS)
+            let pinned = area.size.height >= 336 && area.size.width >= 318 && typeSize <= .xxLarge
+            let scrollHeader = area.size.height < 245 || typeSize.isAccessibilitySize
+            #else
+            let pinned = false
+            let scrollHeader = false
+            #endif
+            VStack(alignment: .leading, spacing: 0) {
+                if !scrollHeader { heading }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if scrollHeader { heading }
+                            content(pinned: pinned)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .id("reviewStart")
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .onChange(of: session.phase) {
+                        if session.phase == .ready { proxy.scrollTo("reviewStart", anchor: .top) }
+                    }
                 }
-                Spacer()
-                Button(action: onClose) { Image(systemName: "xmark").touchTarget() }
-                    .accessibilityLabel("Close suggestion")
-                    .buttonStyle(.borderless)
-                    .help("Close suggestion. Your message is not changed.")
-            }
-            .padding(12)
-            ComposerRule()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) { content }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
+                if pinned && access.isAllowed && (session.phase == .idle || session.isAcceptable) {
+                    ComposerRule()
+                    HStack {
+                        if session.phase == .idle {
+                            Button("Dismiss", action: onClose).foregroundStyle(MailColor.ink).touchTarget()
+                            Spacer()
+                            requestButton
+                        } else {
+                            decision
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                }
             }
         }
         .background(ComposerStyle.quietSurface)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Suggested draft")
+        #if os(macOS)
         .onAppear { if session.phase == .idle { isInstructionFocused.wrappedValue = true } }
+        #endif
         .confirmationDialog(
             "Replace the text you edited?",
             isPresented: Binding(get: { messageToReplace != nil }, set: { if !$0 { messageToReplace = nil } }),
@@ -72,7 +96,33 @@ struct SuggestionReviewView: View {
         }
     }
 
-    @ViewBuilder private var content: some View {
+    private var heading: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Suggested draft").font(.headline).accessibilityAddTraits(.isHeader)
+                    if let source = WritingSource(assistance) { WritingSourceLine(source: source) }
+                }
+                Spacer(minLength: 0)
+                #if os(iOS)
+                if let onConversation {
+                    Button("Conversation", action: onConversation)
+                        .font(.callout).touchTarget()
+                        .accessibilityHint("View the messages without changing this draft")
+                }
+                #endif
+                Button(action: onClose) { Image(systemName: "xmark").touchTarget() }
+                    .accessibilityLabel("Close suggestion")
+                    .foregroundStyle(MailColor.secondary)
+                    .buttonStyle(.borderless)
+                    .help("Close suggestion. Your message is not changed.")
+            }
+            .padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 9)
+            ComposerRule()
+        }
+    }
+
+    @ViewBuilder private func content(pinned: Bool) -> some View {
         if assistance.tools.count > 1, let select = assistance.select {
             Picker("Write with", selection: Binding(get: { assistance.tool }, set: { tool in
                 guard tool != assistance.tool else { return }
@@ -93,19 +143,52 @@ struct SuggestionReviewView: View {
         case .unavailable(let reason):
             ComposerNotice(symbol: "exclamationmark.circle", text: reason)
         case .allowed:
-            if session.phase != .idle { review }
-            if session.phase != .streaming { form }
+            if session.phase != .idle { review(pinned: pinned) }
+            if session.phase != .streaming { form(pinned: pinned) }
         }
     }
 
     // MARK: Request
 
-    @ViewBuilder private var form: some View {
-        if session.phase != .idle { Divider() }
+    private var templates: Bool { assistance.tool == .templates && assistance.tools.contains(.templates) }
+
+    @ViewBuilder private func form(pinned: Bool) -> some View {
+        if session.phase != .idle {
+            Divider()
+            DisclosureGroup("Ask again") { requestFields(pinned: pinned) }
+                .font(.callout)
+        } else {
+            requestFields(pinned: pinned)
+        }
+    }
+
+    @ViewBuilder private func requestFields(pinned: Bool) -> some View {
         Picker("Action", selection: $action) {
-            ForEach(SuggestionAction.allCases) { Text($0.title).tag($0) }
+            ForEach(templates ? SuggestionAction.available(for: .templates) : SuggestionAction.allCases) { item in
+                Text(templates && item == .changeTone ? "More formal" : item.title).tag(item)
+            }
         }
         .pickerStyle(.menu)
+        .onChange(of: templates, initial: true) {
+            if templates && action == .translate { action = .write }
+        }
+        if !templates || action == .write {
+            instructionField
+        }
+        if templates && action == .write && hasOwnText {
+            Text("This writes a new reply. To edit the existing draft, choose Shorten or More formal.")
+                .font(.callout).foregroundStyle(MailColor.secondary)
+        }
+        Text(access.disclosure(for: message) ?? "")
+            .font(.caption).foregroundStyle(MailColor.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        if action.needsText, !hasText {
+            Text("Write some text first.").font(.callout).foregroundStyle(MailColor.secondary)
+        }
+        if !pinned || session.phase != .idle { requestButton }
+    }
+
+    private var instructionField: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(action.instructionLabel).font(.callout).accessibilityHidden(true)
             TextField("", text: $instruction, axis: .vertical)
@@ -114,32 +197,34 @@ struct SuggestionReviewView: View {
                 .focused(isInstructionFocused)
                 .accessibilityLabel(action.instructionLabel)
         }
-        Text(access.disclosure(for: message) ?? "")
-            .font(.caption).foregroundStyle(MailColor.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        if action.needsText, !hasText {
-            Text("Write some text first.").font(.callout).foregroundStyle(MailColor.secondary)
-        }
+    }
+
+    private var requestButton: some View {
         Button(session.phase == .idle ? "Get suggestion" : "Get another suggestion") {
             onRequest()
         }
         .disabled(!canRequest)
+        #if os(iOS)
+        .buttonStyle(.borderedProminent).tint(MailColor.ink).touchTarget()
+        #else
         .buttonStyle(.bordered)
+        #endif
     }
 
     private var canRequest: Bool {
         let hasInstruction = !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return canAccept && (hasText || !action.needsText) && (hasInstruction || !action.needsInstruction)
+        if templates && action == .translate { return false }
+        return canAccept && (hasText || !action.needsText) && (hasInstruction || !action.needsInstruction || templates)
     }
 
     // MARK: Review
 
-    @ViewBuilder private var review: some View {
+    @ViewBuilder private func review(pinned: Bool) -> some View {
         phaseStatus
 
         if !session.text.isEmpty {
             if showsComparison {
-                Toggle("Show changes to my text", isOn: $showsChanges).font(.callout)
+                Toggle("Show changes", isOn: $showsChanges).font(.callout)
             }
             SuggestionText(
                 text: session.text.trimmingCharacters(in: .newlines),
@@ -161,8 +246,8 @@ struct SuggestionReviewView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: source.label).underline().foregroundStyle(ComposerStyle.accent)
                             if !source.excerpt.isEmpty {
-                                Text(verbatim: "“\(source.excerpt)”")
-                                    .font(.caption).foregroundStyle(MailColor.secondary).lineLimit(3)
+                                Text(verbatim: source.excerpt.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+                                    .font(.callout).foregroundStyle(MailColor.secondary).lineLimit(3)
                             }
                         }
                         .multilineTextAlignment(.leading)
@@ -173,7 +258,7 @@ struct SuggestionReviewView: View {
                 }
             }
         }
-        if session.isAcceptable { decision }
+        if session.isAcceptable && !pinned { decision }
     }
 
     @ViewBuilder private var phaseStatus: some View {
@@ -223,74 +308,131 @@ struct SuggestionReviewView: View {
         secondary: String?,
         onSecondary: @escaping () -> Void
     ) -> some View {
-        // Not filled like Send, because these only change the draft.
         WrappingLayout(spacing: 8) {
             Button { onAccept(placement, ownText) } label: { Text(primary).fontWeight(.semibold) }
+                #if os(iOS)
+                .buttonStyle(.borderedProminent).tint(MailColor.ink).touchTarget()
+                #else
                 .buttonStyle(.bordered)
+                #endif
                 .keyboardShortcut(
                     ComposerCommand.acceptSuggestion.key,
                     modifiers: ComposerCommand.acceptSuggestion.modifiers)
                 .help("\(primary) (\(ComposerCommand.acceptSuggestion.shortcutText))")
             if let secondary {
-                Button(secondary, action: onSecondary).buttonStyle(.bordered)
+                Button(secondary, action: onSecondary).buttonStyle(.bordered).tint(MailColor.ink).touchTarget()
             }
         }
         .disabled(!canAccept)
-        Text(afterwards)
-            .font(.caption).foregroundStyle(MailColor.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var afterwards: String {
-        let text = "This only changes your draft. You still choose when to send it."
         #if os(macOS)
-        return text + " Shortcut: \(ComposerCommand.acceptSuggestion.shortcutText)."
-        #else
-        return text
+        Text("Changes the draft only. \(ComposerCommand.acceptSuggestion.shortcutText)")
+            .font(.caption).foregroundStyle(MailColor.secondary)
         #endif
     }
 }
 
-/// Shows a suggestion, optionally as changes to the original. Removed words are struck through
-/// and added words underlined, so the difference does not rely on color.
+/// Shows a suggestion, optionally set against the original. Every sentence reads whole. Changed
+/// sentences are labeled and changed words underlined, so the difference does not rely on color.
 struct SuggestionText: View {
     let text: String
     let original: String?
+    @State private var result: (input: SuggestionComparison.Input, comparison: SuggestionComparison)?
 
     var body: some View {
-        let changes = original.map { TextChange.between($0, text) }
-        Text(changes.map(attributed) ?? AttributedString(text))
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityLabel(changes.map(spoken) ?? text)
+        if let original {
+            let input = SuggestionComparison.Input(original: original, suggestion: text)
+            VStack(alignment: .leading, spacing: 12) {
+                if let result, result.input == input {
+                    let blocks = result.comparison.blocks
+                    if case .same? = blocks.first, blocks.count == 1 {
+                        Text("No changes").font(.callout).foregroundStyle(MailColor.secondary)
+                    }
+                    ForEach(Array(blocks.enumerated()), id: \.offset) { ComparisonBlock(block: $0.element) }
+                } else {
+                    ComparisonBlock(block: .whole(original, text))
+                }
+            }
+            .task(id: input) {
+                guard result?.input != input else { return }
+                let worker = Task.detached(priority: .userInitiated) {
+                    SuggestionComparison(original: input.original, suggestion: input.suggestion)
+                }
+                let comparison = await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                guard !Task.isCancelled else { return }
+                result = (input, comparison)
+            }
+        } else {
+            Text(verbatim: text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
+}
 
-    private func attributed(_ changes: [TextChange]) -> AttributedString {
-        changes.reduce(into: AttributedString()) { result, change in
-            switch change {
-            case .same(let text):
-                result += AttributedString(text)
-            case .removed(let text):
-                var part = AttributedString(text)
-                part.strikethroughStyle = .single
-                part.foregroundColor = MailColor.secondary
-                result += part
-            case .added(let text):
-                var part = AttributedString(text)
-                part.underlineStyle = .single
-                part.foregroundColor = ComposerStyle.accent
-                result += part
+private struct ComparisonBlock: View {
+    let block: SuggestionComparison.Block
+
+    var body: some View {
+        switch block {
+        case .same(let text):
+            passage(nil, text)
+        case .removed(let text):
+            passage("Removed", text, isOriginal: true)
+        case .added(let text):
+            passage("Added", text)
+        case .changed(let original, let suggested, let isRespaced):
+            VStack(alignment: .leading, spacing: 8) {
+                passage("Original", original, isOriginal: true)
+                passage(isRespaced ? "Suggested, spacing changed" : "Suggested", suggested)
             }
         }
     }
 
-    private func spoken(_ changes: [TextChange]) -> String {
-        changes.map { change in
-            switch change {
-            case .same(let text): return text
-            case .removed(let text): return "Removed: \(text). "
-            case .added(let text): return "Added: \(text). "
-            }
-        }.joined()
+    private func passage(_ title: String?, _ text: String, isOriginal: Bool = false) -> some View {
+        passage(title, .init(parts: [.init(text: text, isChanged: false)]), isOriginal: isOriginal)
     }
+
+    private func passage(
+        _ title: String?, _ passage: SuggestionComparison.Passage, isOriginal: Bool = false
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if let title {
+                Text(title).font(.caption.weight(.semibold)).foregroundStyle(MailColor.secondary)
+                    .accessibilityHidden(true)
+            }
+            let changes = passage.changes
+            let text = passage.text
+            let content = changes.isEmpty ? Text(verbatim: text) : Text(marked(passage))
+            content
+                .foregroundStyle(isOriginal ? MailColor.secondary : Color.primary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                // Names the version with its text, for anyone who does not start at the label.
+                .accessibilityLabel(Text(verbatim: title.map { "\($0): \(text)" } ?? text))
+                .accessibilityCustomContent(.changedWords, changes.isEmpty ? nil : Text(verbatim: changes.joined(separator: "; ")))
+        }
+        .padding(.leading, title == nil ? 0 : 10)
+        .overlay(alignment: .leading) {
+            if title != nil { Rectangle().fill(MailColor.line).frame(width: 2) }
+        }
+    }
+
+    private func marked(_ passage: SuggestionComparison.Passage) -> AttributedString {
+        passage.parts.reduce(into: AttributedString()) { result, part in
+            var text = AttributedString(part.text)
+            if part.isChanged {
+                text.underlineStyle = .single
+                text.inlinePresentationIntent = .stronglyEmphasized
+            }
+            result += text
+        }
+    }
+}
+
+private extension AccessibilityCustomContentKey {
+    static let changedWords = AccessibilityCustomContentKey("Changed words")
 }

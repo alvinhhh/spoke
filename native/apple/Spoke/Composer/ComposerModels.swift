@@ -169,15 +169,18 @@ enum ComposerAIAccess: Equatable, Sendable {
     /// Says what a request for this message would hand over, or nil if suggestions cannot be used.
     func disclosure(for message: String) -> String? {
         guard case .allowed(let destination, let sharedContext) = self else { return nil }
-        let context = sharedContext.map { ", and also \($0)" } ?? ""
-        var parts = [
-            "Uses your text, the subject and what you ask for here\(context).",
-            "Processed by \(destination).",
-            "Recipients and attachments are not added.",
-            "Your text stops at a “--” line or at a quoted message at the end. A signature without that line counts as your text.",
-        ]
+        let context = sharedContext.map { ", \($0)" } ?? ""
+        var parts: [String]
+        if destination == "local templates" {
+            parts = ["Local templates use your draft, its subject\(context) and instructions. Recipients help match the reply. Files stay out."]
+        } else {
+            parts = [
+                "\(destination) uses the subject, draft text\(context) and instructions.",
+                "Recipient fields and files stay out. Mark signatures with “--” to exclude them."
+            ]
+        }
         if MessageBody(message).messageHasQuotedLines {
-            parts.append("Your text has quoted lines in it, and those are included.")
+            parts.append("Inline quotes are included.")
         }
         return parts.joined(separator: " ")
     }
@@ -205,6 +208,10 @@ enum SuggestionAction: String, CaseIterable, Codable, Equatable, Sendable, Ident
         case .changeTone: return "Tone, such as warmer or more direct"
         case .translate: return "Language"
         }
+    }
+
+    static func available(for tool: WritingTool) -> [Self] {
+        tool == .templates ? [.write, .shorten, .expand, .changeTone] : allCases
     }
 
     var needsInstruction: Bool { self == .changeTone || self == .translate }

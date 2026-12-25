@@ -93,10 +93,24 @@ struct ReplyReader: View {
     @State private var retry = 0
 
     var body: some View {
-        SheetFrame(mode == .original ? "Original message" : "Cached conversation", done: { dismiss() }) {
+        SheetFrame(mode == .original ? "Original message" : "Conversation", done: { dismiss() }) {
             switch mode {
             case .original: original
-            case .conversation: ReplyConversation(session: session)
+            case .conversation:
+                ReplyConversation(session: session)
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        HStack {
+                            Button("Show original") { mode = .original }
+                                .buttonStyle(.borderless).touchTarget()
+                                .accessibilityHint("The message being answered")
+                            Spacer()
+                            Text("Newest first").foregroundStyle(MailColor.secondary)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 18).padding(.vertical, 6)
+                        .background(MailColor.paper)
+                        .overlay(alignment: .bottom) { Divider() }
+                    }
             }
         }
         .background(MailColor.paper)
@@ -214,10 +228,12 @@ private struct ReplyConversation: View {
     private func messages(_ page: ReplyPage) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
-                ForEach(page.messages) { message in
-                    if message.id != page.messages.first?.id { Divider() }
-                    Text(verbatim: message.subject.isEmpty ? "(No subject)" : message.subject)
-                        .font(.headline).accessibilityAddTraits(.isHeader)
+                ForEach(Array(page.messages.enumerated()), id: \.element.id) { index, message in
+                    if index != 0 { Divider() }
+                    if index == 0 || page.messages[index - 1].subject != message.subject {
+                        Text(verbatim: message.subject.isEmpty ? "(No subject)" : message.subject)
+                            .font(.headline).accessibilityAddTraits(.isHeader)
+                    }
                     MessageCard(record: message)
                 }
             }

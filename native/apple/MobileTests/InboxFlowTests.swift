@@ -136,6 +136,7 @@ final class InboxFlowTests: XCTestCase {
             let session = try await reply(to: quote, in: mail)
             let draft = session.draft
             let original = try await session.original()
+            XCTAssertEqual(original.earlier, 1)
             let page = try await session.conversation()
             XCTAssertEqual(page.messages.map(\.id), ["q2", "q1"])
             XCTAssertFalse(page.more)
@@ -340,6 +341,65 @@ final class InboxFlowTests: XCTestCase {
             XCTAssertNil(mail.selection)
             XCTAssertTrue(mail.messages.isEmpty)
             XCTAssertFalse(mail.rows.contains { $0.id == quote })
+        }
+    }
+
+    func testEmptyFailedAndMismatchedReadsCanRetryBeforeAndAfterPresentation() async throws {
+        try await withInbox { mail, _ in
+            mail.open(weekend)
+            try await settle(mail)
+            let otherAccount = mail.messages
+            XCTAssertFalse(otherAccount.isEmpty)
+            let errors: [Result<[MailMessage], Error>] = [.success([]), .failure(MailFailure(code: "offline")), .success(otherAccount)]
+            for wait in [false, true] {
+                for response in errors {
+                    mail.mobileThread = false
+                    let generation = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: true))
+                    if wait { try await until { mail.mobileThread } }
+                    mail.finishThreadRead(response, for: quote, generation: generation)
+                    XCTAssertTrue(mail.mobileThread)
+                    XCTAssertNotNil(mail.threadFailure)
+                    XCTAssertTrue(mail.messages.isEmpty)
+                    XCTAssertNil(mail.failure)
+                }
+            }
+            mail.open(quote)
+            try await settle(mail)
+            XCTAssertNil(mail.threadFailure)
+            XCTAssertEqual(mail.messages.last?.id, "q2")
+            let stale = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+            let refresh = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+            mail.finishThreadRead(.success(otherAccount), for: quote, generation: stale)
+            XCTAssertNil(mail.threadFailure)
+            mail.finishThreadRead(.failure(MailFailure(code: "offline")), for: quote, generation: refresh)
+            XCTAssertNotNil(mail.threadFailure)
+            XCTAssertEqual(mail.messages.last?.id, "q2")
+            mail.open(weekend)
+            try await settle(mail)
+            XCTAssertNil(mail.threadFailure)
+            XCTAssertEqual(mail.messages, otherAccount)
+        }
+    }
+
+    func testPendingReaderCannotReopenAfterLeavingOrSwitching() async throws {
+        try await withInbox { mail, _ in
+            mail.open(quote, showMobile: true)
+            mail.mobileThread = false
+            try await settle(mail)
+            try await Task.sleep(for: .milliseconds(35))
+            XCTAssertFalse(mail.mobileThread)
+            mail.open(renewal, showMobile: true)
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            XCTAssertTrue(mail.mobileThread)
+            XCTAssertEqual(mail.selection, quote)
+            XCTAssertTrue(mail.messages.allSatisfy { $0.threadId == quote.threadId && $0.accountId == quote.accountId })
+            mail.mobileThread = false
+            mail.open(renewal, showMobile: true)
+            MailCommand.search.run(in: mail)
+            try await settle(mail)
+            try await Task.sleep(for: .milliseconds(35))
+            XCTAssertFalse(mail.mobileThread)
         }
     }
 

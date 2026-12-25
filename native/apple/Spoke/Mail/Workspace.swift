@@ -40,12 +40,14 @@ final class Workspace {
         didSet {
             guard selection != oldValue else { return }
             selectionVersion &+= 1
+            threadFailure = nil
             replyReview = nil
             if pendingMode != .new && sheet == .chooseFrom { sheet = nil }
         }
     }
     var marked = Set<MailKey>()
     var messages: [MailMessage] = []
+    private(set) var threadFailure: String?
     var editor: EditorSession?
     struct PendingEditor {
         let session: EditorSession
@@ -139,7 +141,9 @@ final class Workspace {
         return sheet
     }
     var afterSheet: MailCommand?
-    var mobileThread = false
+    var mobileThread = false {
+        didSet { cancelReaderDelay() }
+    }
     var readerPresented = false
     var enabledAI = Set<String>()
     var deviceMailboxes = Set<String>()
@@ -187,6 +191,7 @@ final class Workspace {
     @ObservationIgnored private(set) lazy var access = AccountAccess()
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var threadTask: Task<Void, Never>?
+    @ObservationIgnored private var readerDelay: Task<Void, Never>?
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var remoteTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
@@ -517,27 +522,65 @@ final class Workspace {
     }
 
     func open(_ key: MailKey, showMobile: Bool = false) {
-        guard let engine, !departing.contains(key), rows.contains(where: { $0.id == key }) else { return }
+        guard let engine, let generation = beginThreadRead(key, showMobile: showMobile) else { return }
+        let request = MailRequest(op: "thread", accountId: key.accountId, threadId: key.threadId)
+        threadTask = engine.read(request) { [weak self] response in
+            self?.finishThreadRead(response, for: key, generation: generation)
+        }
+    }
+
+    // A refresh can replace a read before or after navigation. Only the most
+    // recent read for the current selection may finish presenting the thread.
+    func beginThreadRead(_ key: MailKey, showMobile: Bool) -> Int? {
+        guard !departing.contains(key), rows.contains(where: { $0.id == key }) else { return nil }
+        let requested = showMobile || (readerDelay != nil && selection == key)
+        cancelReaderDelay()
         threadTask?.cancel()
         messageGeneration += 1
         let generation = messageGeneration
         preparationTask?.cancel()
         if selection != key { messages = []; summary = nil; sourceID = nil }
         selection = key
-        if showMobile { presentMobileReader() }
-        let request = MailRequest(op: "thread", accountId: key.accountId, threadId: key.threadId)
-        threadTask = engine.read(request) { [weak self] (response: Result<[MailMessage], Error>) in
-            guard let self else { return }
-            do {
-                let result = try response.get()
-                guard !Task.isCancelled, generation == messageGeneration, key == selection, result.allSatisfy({ $0.accountId == key.accountId && $0.threadId == key.threadId }) else { return }
-                if messages != result {
-                    summary = nil
-                    preparedReplies[key] = nil
-                    messages = result
+        if threadFailure != nil { threadFailure = nil }
+        if requested && !mobileThread {
+            if messages.isEmpty {
+                // A cached read normally finishes within a frame. Coalesce
+                // that result with navigation so there is no empty reader
+                // to lay out first. Slow reads still show a loading state.
+                readerDelay = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(14))
+                    guard !Task.isCancelled, let self, generation == messageGeneration,
+                          selection == key, selectedRow != nil else { return }
+                    presentMobileReader()
                 }
-                prepareReplies()
-            } catch { if generation == messageGeneration { show(error) } }
+            } else {
+                presentMobileReader()
+            }
+        }
+        return generation
+    }
+
+    func finishThreadRead(_ response: Result<[MailMessage], Error>, for key: MailKey, generation: Int) {
+        guard !Task.isCancelled, generation == messageGeneration, key == selection else { return }
+        if readerDelay != nil { presentMobileReader() }
+        switch response {
+        case .failure:
+            threadFailure = messages.isEmpty ? "Couldn’t open this conversation." : "Couldn’t refresh. Showing the last saved copy."
+        case .success(let result):
+            guard !result.isEmpty else {
+                threadFailure = messages.isEmpty ? "This conversation is no longer available on this device." : "No messages found. Showing the last saved copy."
+                return
+            }
+            guard result.allSatisfy({ $0.accountId == key.accountId && $0.threadId == key.threadId }) else {
+                threadFailure = "The messages didn’t match this conversation."
+                return
+            }
+            if messages != result {
+                summary = nil
+                preparedReplies[key] = nil
+                messages = result
+            }
+            prepareReplies()
         }
     }
 
@@ -548,6 +591,11 @@ final class Workspace {
         #else
         presentMobileReader()
         #endif
+    }
+
+    private func cancelReaderDelay() {
+        readerDelay?.cancel()
+        readerDelay = nil
     }
 
     private func presentMobileReader() {

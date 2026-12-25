@@ -140,6 +140,7 @@ final class InboxWindowTests: XCTestCase {
         let original = try XCTUnwrap(mail.editor)
         let originalSource = try await original.original()
         XCTAssertEqual(originalSource.newer, 0)
+        XCTAssertEqual(originalSource.earlier, 1)
         XCTAssertEqual(originalSource.message.accountId, "work")
         XCTAssertEqual(originalSource.message.threadId, "quote")
         XCTAssertTrue(originalSource.message.body.contains("650"))
@@ -1097,6 +1098,15 @@ final class InboxWindowTests: XCTestCase {
         let caret = NSRange(location: 12, length: 0)
         view.setSelectedRange(caret)
         try await record(window, "reply")
+        let target = try await session.original()
+        XCTAssertEqual(target.earlier, 1)
+        session.expandedHistory = ReplyBoundary(target.message)
+        try await record(window, "reply-history")
+        XCTAssertTrue(view === message(in: root))
+        XCTAssertTrue(window.firstResponder === view)
+        XCTAssertEqual(view.selectedRange(), caret)
+        XCTAssertEqual(session.draft.body, question + draft.body)
+        session.expandedHistory = nil
         let folded = try XCTUnwrap(view.enclosingScrollView?.frame.height)
         session.expandedReply = true
         try await ready { (view.enclosingScrollView?.frame.height ?? 0) > folded + 80 }
@@ -1181,6 +1191,7 @@ final class InboxWindowTests: XCTestCase {
         let exact = try await restored.original()
         XCTAssertEqual(exact.message, newest)
         XCTAssertEqual(exact.newer, 0)
+        XCTAssertEqual(exact.earlier, 1)
         await engine.shutdown()
     }
 
@@ -1252,6 +1263,26 @@ final class InboxWindowTests: XCTestCase {
         mail.sheet = .commands
         try await record(window, "commands")
         mail.sheet = nil
+
+        // Keep the window preferences for this check separate from the app.
+        let storeName = "Spoke.ReaderTests." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: storeName))
+        defer { settings.removePersistentDomain(forName: storeName) }
+        settings.set(true, forKey: "readerBesideList")
+        window.contentViewController = NSHostingController(rootView:
+            RootView().environment(mail).defaultAppStorage(settings))
+        window.setContentSize(NSSize(width: 1216, height: 772))
+        try await record(window, "split")
+        window.appearance = NSAppearance(named: .darkAqua)
+        try await record(window, "split-dark")
+        window.appearance = NSAppearance(named: .aqua)
+        mail.search("filing renewal")
+        try await ready { !mail.fetching && mail.rows.count == 1 && mail.messages.last?.threadId == "renewal" }
+        XCTAssertEqual(mail.currentAccount?.id, "personal")
+        try await record(window, "search")
+        mail.search("")
+        try await ready { !mail.fetching && mail.rows.count == 24 && mail.messages.last?.id == "q2" }
+
         window.contentViewController = nil
         // Standalone captures of sheets should not acquire window controls.
         window.styleMask = [.borderless, .resizable]

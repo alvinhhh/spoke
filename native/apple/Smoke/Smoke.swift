@@ -35,6 +35,17 @@ import Foundation
         precondition(undone.rows.first?.id == id)
         var draft: ComposeDraft = try await engine!.call(.init(op: "compose", accountId: "work", threadId: "quote", mode: .reply))
         precondition(draft.accountId == "work" && draft.to == "maya@paper.example")
+        try await engine!.perform(.init(op: "setLocalAI", accountId: "work", enabled: true))
+        let proposal: MailProposal = try await engine!.call(.init(op: "suggest", accountId: "work", threadId: "quote", draft: draft, instruction: ""))
+        precondition(proposal.sourceIds == [messages.last!.id] && proposal.text.contains("USD 650"))
+        precondition(proposal.warnings?.isEmpty == true && proposal.proposalId != nil)
+        let check = MailRequest(op: "suggestionWarnings", accountId: "work", draft: draft, proposalId: proposal.proposalId,
+                                editedBody: "Could you hold EUR 650 until Monday?", hasAttachments: false)
+        let warnings: [WritingWarning] = try await engine!.call(check)
+        precondition(warnings.contains(.init(kind: "amount", text: "EUR 650")))
+        precondition(warnings.contains(.init(kind: "detail", text: "Monday")))
+        try await engine!.perform(.init(op: "cancelSuggestion", accountId: "work", proposalId: proposal.proposalId))
+        try await engine!.perform(.init(op: "setLocalAI", accountId: "work", enabled: false))
         draft.body = "Check the updated price — café ✓"
         draft.revision += 1
         let saved: ComposeDraft = try await engine!.call(.init(op: "save", draft: draft), lane: .write)
@@ -56,6 +67,6 @@ import Foundation
         let restored: ComposeDraft = try await reopened.call(replacement.cancellation, lane: .write)
         precondition(restored == saved)
         await reopened.shutdown()
-        print("Swift sample passed: paging, messages, search, archive, undo, identity, recovery and outbox.")
+        print("Swift sample passed: paging, messages, search, archive, undo, identity, suggestion review, recovery and outbox.")
     }
 }

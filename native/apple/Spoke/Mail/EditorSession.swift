@@ -11,6 +11,7 @@ final class EditorSession: Identifiable {
     let replyThread: String?
     var reading: ReplyReading?
     private(set) var replyVersion: UInt64 = 0
+    var expandedHistory: ReplyBoundary?
 
     func observeReplyChanges(_ changes: MailChange) {
         guard let replyThread, draft.threadId == replyThread,
@@ -38,6 +39,7 @@ final class EditorSession: Identifiable {
     struct ReplySource: Decodable, Sendable {
         let message: MailMessage
         let newer: Int
+        let earlier: Int
     }
 
     func original() async throws -> ReplySource {
@@ -49,7 +51,7 @@ final class EditorSession: Identifiable {
         try Task.checkCancellation()
         guard draft.accountId == account.id, draft.id == id, draft.threadId == tid,
               result.message.accountId == account.id, result.message.threadId == tid,
-              result.message.reviewable, result.newer >= 0 else {
+              result.message.reviewable, result.newer >= 0, result.earlier >= 0 else {
             throw MailFailure(code: "conflict")
         }
         return result
@@ -347,12 +349,14 @@ final class EditorSession: Identifiable {
         let instruction: String
         switch request.action {
         case .shorten, .expand: instruction = request.action.rawValue
-        case .changeTone, .write: instruction = request.instruction
-        case .translate: instruction = "translate " + request.instruction
+        case .changeTone: instruction = "formal"
+        case .write: instruction = request.instruction
+        case .translate: throw MailFailure(code: "unavailable")
         }
         cancelSuggestion()
         requestID = request.id
         var snapshot = draft
+        let hasFiles = !snapshot.attachments.isEmpty
         snapshot.attachments.removeAll()
         let result: MailProposal
         if let prepared, instruction.isEmpty, request.action == .write {
@@ -360,7 +364,7 @@ final class EditorSession: Identifiable {
             result = prepared
         } else {
             result = try await engine.call(.init(op: "suggest", accountId: account.id, threadId: snapshot.threadId,
-                                                 draft: snapshot, instruction: instruction))
+                                                 draft: snapshot, instruction: instruction, hasAttachments: hasFiles))
         }
         guard !Task.isCancelled, requestID == request.id, result.revision == snapshot.revision else { throw CancellationError() }
         proposalId = result.proposalId
@@ -388,6 +392,9 @@ final class EditorSession: Identifiable {
             } else {
                 continuation.yield(.text(MessageBody(result.text).message))
             }
+            for warning in result.warnings ?? [] {
+                continuation.yield(.question(warning.description))
+            }
             for mail in sources {
                 continuation.yield(.source(.init(messageId: mail.id, label: mail.sender + " · " + mail.date.formatted(date: .abbreviated, time: .shortened),
                                                   excerpt: String(mail.body.prefix(500)))))
@@ -403,7 +410,9 @@ final class EditorSession: Identifiable {
         if let proposalSplit, !proposalSplit.fits(snapshot.body) || !proposalSplit.makes(body) {
             throw MailFailure(code: "conflict")
         }
-        try await engine.perform(.init(op: "checkSuggestion", accountId: account.id, draft: snapshot, proposalId: proposalId))
+        var textOnly = snapshot
+        textOnly.attachments.removeAll()
+        try await engine.perform(.init(op: "checkSuggestion", accountId: account.id, draft: textOnly, proposalId: proposalId))
         guard requestID == request, self.proposalId == proposalId, draft == snapshot, !inOutbox, !busy else {
             throw MailFailure(code: "conflict")
         }
@@ -434,6 +443,10 @@ struct ComposeHost: View {
     private var showOriginal: (() -> Void)? {
         guard session.draft.threadId != nil else { return nil }
         return { session.reading = .original }
+    }
+    private var reviewConversation: (() -> Void)? {
+        guard session.draft.threadId != nil else { return nil }
+        return { session.reading = .conversation }
     }
     @State private var deliveryOptions = false
     @State private var selection: DeliveryTracking.Selection?
@@ -492,7 +505,8 @@ struct ComposeHost: View {
             ComposerView(draft: $session.draft, identities: [identity], snippets: snippets, signatures: signatures,
                          status: session.status, assistance: tools.isEmpty ? .off : assistance,
                          sample: account.sample, configureAssistance: { setup = true }, handoff: offerHandoff,
-                         showOriginal: showOriginal, endpoint: session.endpointWriter, paired: session.pairedWriter,
+                         showOriginal: showOriginal, reviewConversation: reviewConversation,
+                         endpoint: session.endpointWriter, paired: session.pairedWriter,
                          actions: ComposerActions(autosave: session.autosave,
                             queueSend: { draft in
                                 try await session.queue(draft)

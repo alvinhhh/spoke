@@ -226,62 +226,259 @@ final class SuggestionSession {
     }
 }
 
-/// Word-by-word differences, in reading order.
-enum TextChange: Equatable, Sendable {
-    case same(String)
-    case removed(String)
-    case added(String)
+/// A suggestion set against the original in whole sentences, in reading order. Without the original
+/// sentences, the blocks add up to the suggestion, so all of it can be read before it is accepted.
+struct SuggestionComparison: Equatable, Sendable {
+    /// Swift String equality also matches canonically equivalent Unicode spellings.
+    /// A completed comparison belongs to the exact pair the user was reviewing.
+    struct Input: Equatable, Sendable {
+        let original: String
+        let suggestion: String
 
-    static func between(_ old: String, _ new: String) -> [TextChange] {
-        let oldWords = words(in: old), newWords = words(in: new)
-        // Beyond this size a word comparison is slow and hard to read.
-        guard oldWords.count + newWords.count <= 4_000 else {
-            return old == new ? [.same(old)] : [.removed(old), .added(new)]
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.original.utf8.elementsEqual(rhs.original.utf8) &&
+                lhs.suggestion.utf8.elementsEqual(rhs.suggestion.utf8)
         }
+    }
+
+    struct Passage: Equatable, Sendable {
+        struct Part: Equatable, Sendable {
+            var text: String
+            var isChanged: Bool
+        }
+
+        /// Nothing is marked if the passages have little in common, because nearly every word would be.
+        let parts: [Part]
+
+        var text: String { parts.count == 1 ? parts[0].text : parts.map(\.text).joined() }
+        var changes: [String] { parts.filter(\.isChanged).map(\.text) }
+    }
+
+    enum Block: Equatable, Sendable {
+        case same(String)
+        case removed(String)
+        case added(String)
+        case changed(original: Passage, suggested: Passage, isRespaced: Bool)
+
+        static func whole(_ original: String, _ suggestion: String, isRespaced: Bool = false) -> Self {
+            .changed(
+                original: Passage(parts: [.init(text: original, isChanged: false)]),
+                suggested: Passage(parts: [.init(text: suggestion, isChanged: false)]),
+                isRespaced: isRespaced)
+        }
+    }
+
+    // Bound segmentation first, then the worst case of each sequence alignment.
+    private static let maximumBytes = 24_000
+    private static let maximumSentences = 512
+    private static let maximumWords = 768
+
+    private(set) var blocks: [Block] = []
+
+    init(original: String, suggestion: String) {
+        if original.utf8.elementsEqual(suggestion.utf8) {
+            blocks = [.same(suggestion)]
+            return
+        }
+        guard original.utf8.count + suggestion.utf8.count <= Self.maximumBytes,
+              let old = Self.sentences(in: original), let new = Self.sentences(in: suggestion),
+              old.count + new.count <= Self.maximumSentences, !Task.isCancelled else {
+            blocks = [.whole(original, suggestion)]
+            return
+        }
+        let (removed, added) = Self.changes(from: old.map(\.words), to: new.map(\.words))
+
+        var i = 0, j = 0
+        while i < old.count || j < new.count {
+            let oldStart = i, newStart = j
+            while i < old.count, removed.contains(i) { i += 1 }
+            while j < new.count, added.contains(j) { j += 1 }
+            blocks += Self.replacements(old[oldStart..<i], new[newStart..<j])
+
+            // A sentence can line up by its words but have different indentation or line breaks.
+            while i < old.count, j < new.count, !removed.contains(i), !added.contains(j) {
+                let start = i, other = j
+                let same = old[i].text.utf8.elementsEqual(new[j].text.utf8)
+                repeat {
+                    i += 1
+                    j += 1
+                } while i < old.count && j < new.count && !removed.contains(i) && !added.contains(j)
+                    && old[i].text.utf8.elementsEqual(new[j].text.utf8) == same
+                let after = new[other..<j].map(\.text).joined()
+                blocks.append(same ? .same(after) : .whole(old[start..<i].map(\.text).joined(), after, isRespaced: true))
+            }
+        }
+    }
+
+    // MARK: Sentences
+
+    private struct Sentence {
+        let text: String
+        let words: [[UInt8]]
+
+        init(_ text: String) {
+            self.text = text
+            words = text.split(whereSeparator: \.isWhitespace).map { Array($0.utf8) }
+        }
+
+        var endsLine: Bool { text.last?.isNewline == true }
+    }
+
+    /// Keep the line break with the preceding sentence and indentation with the next.
+    private static func sentences(in text: String) -> [Sentence]? {
+        var starts = Set<String.Index>()
+        text.enumerateSubstrings(in: text.startIndex..., options: [.bySentences, .substringNotRequired]) { _, range, _, stop in
+            starts.insert(range.lowerBound)
+            if starts.count > maximumSentences || Task.isCancelled { stop = true }
+        }
+        guard starts.count <= maximumSentences, !Task.isCancelled else { return nil }
+        var sentences: [Sentence] = []
+        var start = text.startIndex, lineEnd: String.Index?
+        var hasContent = false, isBetween = false
+        for index in text.indices {
+            let character = text[index]
+            isBetween = isBetween || starts.contains(index)
+            if character.isWhitespace {
+                if character.isNewline { lineEnd = text.index(after: index) }
+                continue
+            }
+            if hasContent, lineEnd != nil || (isBetween && !endsInAbbreviation(text[start..<index])) {
+                let end = lineEnd ?? index
+                sentences.append(Sentence(String(text[start..<end])))
+                guard sentences.count < maximumSentences, !Task.isCancelled else { return nil }
+                start = end
+            }
+            hasContent = true
+            isBetween = false
+            lineEnd = nil
+        }
+        if start < text.endIndex { sentences.append(Sentence(String(text[start...]))) }
+        return sentences
+    }
+
+    /// "Dr. Ito", "p.m. Friday" and "1. Agenda" stay whole. Joining two short sentences does no harm.
+    private static func endsInAbbreviation(_ text: Substring) -> Bool {
+        let word = text.reversed().drop(while: \.isWhitespace).prefix(16).prefix { !$0.isWhitespace }.reversed()
+        guard word.last == ".", let first = word.first else { return false }
+        let letters = word.dropLast()
+        return letters.contains(".") || (letters.count <= 4 && (first.isUppercase || first.isNumber))
+    }
+
+    // MARK: Changed sentences
+
+    private static func replacements(_ old: ArraySlice<Sentence>, _ new: ArraySlice<Sentence>) -> [Block] {
+        if old.isEmpty { return new.isEmpty ? [] : [.added(new.map(\.text).joined())] }
+        if new.isEmpty { return [.removed(old.map(\.text).joined())] }
+        // Keeps both versions of a paragraph close together in a long message.
+        let oldParagraphs = paragraphs(old), newParagraphs = paragraphs(new)
+        guard oldParagraphs.count == newParagraphs.count else { return [pair(old, new)] }
+        return zip(oldParagraphs, newParagraphs).map { pair($0.0, $0.1) }
+    }
+
+    private static func paragraphs(_ sentences: ArraySlice<Sentence>) -> [ArraySlice<Sentence>] {
+        var paragraphs: [ArraySlice<Sentence>] = []
+        var start = sentences.startIndex
+        for index in sentences.indices where sentences[index].endsLine || index == sentences.endIndex - 1 {
+            paragraphs.append(sentences[start...index])
+            start = index + 1
+        }
+        return paragraphs
+    }
+
+    private static func pair(_ old: ArraySlice<Sentence>, _ new: ArraySlice<Sentence>) -> Block {
+        let before = old.map(\.text).joined(), after = new.map(\.text).joined()
+        if old.flatMap(\.words) == new.flatMap(\.words) { return .whole(before, after, isRespaced: true) }
+        let oldWords = words(in: before), newWords = words(in: after)
+        let isRespaced = before.prefix(while: \.isWhitespace) != after.prefix(while: \.isWhitespace)
+            || oldWords.last?.space != newWords.last?.space
+            || (oldWords.count == newWords.count && oldWords.map(\.space) != newWords.map(\.space))
+        let unmarked = Block.whole(before, after, isRespaced: isRespaced)
+        guard oldWords.count + newWords.count <= maximumWords, !Task.isCancelled else { return unmarked }
+        let (removed, added) = changes(from: oldWords.map { Array($0.text.utf8) }, to: newWords.map { Array($0.text.utf8) })
+
+        func length(_ words: [Word]) -> Int { words.reduce(0) { $0 + $1.text.count } }
+        let shared = oldWords.indices.reduce(0) { removed.contains($1) ? $0 : $0 + oldWords[$1].text.count }
+        guard shared * 3 >= max(length(oldWords), length(newWords)) else { return unmarked }
+        return .changed(
+            original: passage(oldWords, changed: removed), suggested: passage(newWords, changed: added),
+            isRespaced: isRespaced)
+    }
+
+    private static func passage(_ words: [Word], changed: Set<Int>) -> Passage {
+        var parts: [Passage.Part] = []
+        func append(_ text: String, _ isChanged: Bool) {
+            if text.isEmpty { return }
+            if parts.last?.isChanged == isChanged {
+                parts[parts.count - 1].text += text
+            } else {
+                parts.append(.init(text: text, isChanged: isChanged))
+            }
+        }
+        for (index, word) in words.enumerated() {
+            append(word.text, changed.contains(index))
+            // Marks run through a phrase but not past its end.
+            append(word.space, changed.contains(index) && changed.contains(index + 1))
+        }
+        return Passage(parts: parts)
+    }
+
+    // MARK: Words
+
+    private struct Word {
+        var text = ""
+        var space = ""
+    }
+
+    private static func words(in text: String) -> [Word] {
+        var words: [Word] = []
+        var current = Word()
+        for character in text {
+            if character.isWhitespace {
+                current.space.append(character)
+            } else {
+                if !current.space.isEmpty {
+                    words += split(current)
+                    current = Word()
+                }
+                current.text.append(character)
+            }
+        }
+        return words + split(current)
+    }
+
+    /// Divides a run of text in a script that has no spaces between words.
+    private static func split(_ word: Word) -> [Word] {
+        let text = word.text
+        guard text.unicodeScalars.contains(where: isUnspaced) else { return [word] }
+        var starts = Set<String.Index>()
+        text.enumerateSubstrings(in: text.startIndex..., options: [.byWords, .substringNotRequired]) { _, range, _, _ in
+            starts.formUnion([range.lowerBound, range.upperBound])
+        }
+        var words = [Word()]
+        for index in text.indices {
+            if starts.contains(index), !words[words.count - 1].text.isEmpty { words.append(Word()) }
+            words[words.count - 1].text.append(text[index])
+        }
+        words[words.count - 1].space = word.space
+        return words
+    }
+
+    private static func isUnspaced(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        // Thai and Lao, Myanmar, Khmer, Japanese kana.
+        case 0x0E00...0x0EFF, 0x1000...0x109F, 0x1780...0x17FF, 0x3040...0x30FF: return true
+        default: return scalar.properties.isIdeographic
+        }
+    }
+
+    private static func changes<Item: Hashable>(from old: [Item], to new: [Item]) -> (removed: Set<Int>, added: Set<Int>) {
         var removed = Set<Int>(), added = Set<Int>()
-        for change in newWords.difference(from: oldWords) {
+        for change in new.difference(from: old) {
             switch change {
             case .remove(let offset, _, _): removed.insert(offset)
             case .insert(let offset, _, _): added.insert(offset)
             }
         }
-
-        var result: [TextChange] = []
-        var oldIndex = 0, newIndex = 0
-        while oldIndex < oldWords.count || newIndex < newWords.count {
-            if oldIndex < oldWords.count, removed.contains(oldIndex) {
-                result.append(.removed(oldWords[oldIndex]))
-                oldIndex += 1
-            } else if newIndex < newWords.count, added.contains(newIndex) {
-                result.append(.added(newWords[newIndex]))
-                newIndex += 1
-            } else {
-                result.append(.same(newWords[newIndex]))
-                oldIndex += 1
-                newIndex += 1
-            }
-        }
-        return result.reduce(into: []) { merged, change in
-            switch (merged.last, change) {
-            case (.same(let a), .same(let b)): merged[merged.count - 1] = .same(a + b)
-            case (.removed(let a), .removed(let b)): merged[merged.count - 1] = .removed(a + b)
-            case (.added(let a), .added(let b)): merged[merged.count - 1] = .added(a + b)
-            default: merged.append(change)
-            }
-        }
-    }
-
-    /// Each word carries the space after it, so whole phrases stay together.
-    private static func words(in text: String) -> [String] {
-        var words: [String] = []
-        var current = ""
-        for character in text {
-            if !character.isWhitespace, current.last?.isWhitespace == true {
-                words.append(current)
-                current = ""
-            }
-            current.append(character)
-        }
-        return current.isEmpty ? words : words + [current]
+        return (removed, added)
     }
 }

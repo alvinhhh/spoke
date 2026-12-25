@@ -419,8 +419,9 @@ struct ConversationLabel: View {
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     sender
-                    if textSize < .xxLarge { status }
+                    if textSize < .xxLarge { count }
                     Spacer(minLength: 0)
+                    if textSize < .xxLarge { draftMark }
                     time.fixedSize()
                 }
             }
@@ -462,14 +463,23 @@ struct ConversationLabel: View {
     }
 
     @ViewBuilder private var status: some View {
+        count
+        draftMark
+    }
+
+    @ViewBuilder private var count: some View {
         if row.count > 1 {
-            Text("\(row.count)").monospacedDigit().font(.caption.weight(.medium))
+            Text("(\(row.count))").monospacedDigit().font(.caption.weight(.medium))
                 .foregroundStyle(MailColor.secondary).fixedSize()
                 .accessibilityLabel("\(row.count) messages")
         }
+    }
+
+    @ViewBuilder private var draftMark: some View {
         if row.hasDraft == true {
-            Text("Draft").font(.caption.weight(.medium))
-                .foregroundStyle(MailColor.secondary).fixedSize()
+            Text("Draft").font(.caption.weight(.semibold))
+                .foregroundStyle(MailColor.read).fixedSize()
+                .padding(.trailing, 3)
         }
     }
 

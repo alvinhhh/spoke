@@ -278,7 +278,7 @@ struct WritingSource: Equatable {
         if assistance.tools.contains(assistance.tool) {
             name = assistance.tool.rawValue
             switch assistance.tool {
-            case .templates: (place, symbol) = ("On this device, no AI model", "internaldrive")
+            case .templates: (place, symbol) = ("On device", "internaldrive")
             case .device: (place, symbol) = ("On this device", "cpu")
             }
         } else if case .allowed(let destination, _) = assistance.access {
@@ -357,6 +357,14 @@ struct ComposerNotice<Trailing: View>: View {
 extension ComposerNotice where Trailing == EmptyView {
     init(symbol: String, text: String, isProblem: Bool = false) {
         self.init(symbol: symbol, text: text, isProblem: isProblem) { EmptyView() }
+    }
+}
+
+/// On phones the review and the editable draft share the height above the keyboard.
+/// When the keyboard leaves very little space the review gets the full height.
+enum PhoneReviewSpace {
+    static func editorHeight(_ available: CGFloat) -> CGFloat {
+        max(0, min(available - 350, (available * 0.31).rounded(.down)))
     }
 }
 

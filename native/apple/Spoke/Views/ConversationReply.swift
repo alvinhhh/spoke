@@ -12,14 +12,17 @@ struct ConversationReply: View {
     @State private var failure: ReplyReadFailure?
     @State private var retry: UInt64 = 0
 
-    static func editorHeight(in height: CGFloat) -> CGFloat {
-        min(height, max(342, min(550, floor(height * 0.5))))
+    static func editorHeight(in height: CGFloat, comparing: Bool) -> CGFloat {
+        // Leave the corrected lines visible as well as the previous quote
+        // when opening the history in a short reply.
+        min(height, max(332, min(550, floor(height * (comparing ? 0.41 : 0.5)))))
     }
 
     var body: some View {
         GeometryReader { area in
             let columns = InboxColumns(width: area.size.width, locale: locale)
-            let originalHeight = expanded ? 0 : max(0, area.size.height - Self.editorHeight(in: area.size.height))
+            let comparing = source.map { $0.earlier > 0 && session.expandedHistory == ReplyBoundary($0.message) } ?? false
+            let originalHeight = expanded ? 0 : max(0, area.size.height - Self.editorHeight(in: area.size.height, comparing: comparing))
             VStack(spacing: 0) {
                 if originalHeight > 0 {
                     ReplyOriginal(session: session, columns: columns, compact: originalHeight < 290,
@@ -66,15 +69,40 @@ private struct ReplyOriginal: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: compact ? 8 : 17) {
+            VStack(alignment: .leading, spacing: compact ? 6 : (session.expandedHistory == nil ? 17 : 10)) {
                 if let source {
                     let record = source.message
-                    Text(verbatim: record.subject.isEmpty ? "(No subject)" : record.subject)
-                        .font(.system(size: compact ? 18 : 22, weight: .semibold))
-                        .foregroundStyle(MailColor.ink).textSelection(.enabled)
-                        .accessibilityAddTraits(.isHeader)
-                    if source.newer > 0 {
-                        NewerMail(count: source.newer) { session.reading = .conversation }
+                    let boundary = ReplyBoundary(record)
+                    let expanded = session.expandedHistory == boundary
+                    HStack(alignment: .firstTextBaseline, spacing: 0) {
+                        if source.earlier > 0 {
+                            Button {
+                                session.expandedHistory = expanded ? nil : boundary
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                        .font(.caption.weight(.semibold)).frame(width: 10)
+                                    Text(source.earlier == 1 ? "1 earlier message" : "\(source.earlier) earlier messages")
+                                        .font(.callout.weight(.medium))
+                                }
+                                .foregroundStyle(MailColor.read)
+                                .frame(minHeight: 24).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                            .accessibilityIdentifier("reply.earlier")
+                            .frame(width: columns.subject - columns.time - columns.afterSender, alignment: .trailing)
+                            .padding(.trailing, columns.afterSender)
+                        }
+                        Text(verbatim: record.subject.isEmpty ? "(No subject)" : record.subject)
+                            .font(.system(size: compact ? 18 : 22, weight: .semibold))
+                            .foregroundStyle(MailColor.ink).textSelection(.enabled)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    .padding(.leading, source.earlier > 0 ? columns.time - columns.subject : 0)
+                    if source.earlier > 0 && expanded {
+                        EarlierReplyMessages(session: session, original: record, columns: columns)
+                            .id(boundary)
                     }
                     MessageCard(record: record, showsAttachments: false)
                         .environment(\.inboxColumns, columns)
@@ -96,6 +124,14 @@ private struct ReplyOriginal: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollIndicatorsFlash(trigger: source?.message.id)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let source, source.newer > 0 {
+                NewerMail(count: source.newer) { session.reading = .conversation }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, columns.subject).padding(.vertical, 6)
+                    .background(MailColor.paper)
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let record = source?.message, !record.attachments.isEmpty {
                 // A long original must not hide the file the writer is answering.
@@ -118,10 +154,67 @@ private struct ReplyOriginal: View {
                 }
                 .id(record.id)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .leading) {
+                    HStack(spacing: 26) {
+                        EnvelopeClock(message: record, columns: columns)
+                        Text(verbatim: record.sender)
+                            .font(.caption).foregroundStyle(MailColor.secondary)
+                            .lineLimit(1).truncationMode(.tail)
+                            .frame(width: columns.senderWidth, alignment: .leading)
+                    }
+                    .offset(x: columns.time - columns.subject)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Attachment from \(record.sender), \(record.date.formatted(date: .complete, time: .shortened))")
+                }
                 .padding(.leading, columns.subject).padding(.trailing, columns.trailing)
                 .padding(.vertical, 4)
                 .background(MailColor.paper)
                 .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
+            }
+        }
+    }
+}
+
+/// Pull the preceding page only on disclosure. The reply editor stays
+/// mounted, with its selection and undo chain, below this scroll view.
+private struct EarlierReplyMessages: View {
+    let session: EditorSession
+    let original: MailMessage
+    let columns: InboxColumns
+    @State private var page: ReplyPage?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let page {
+                if page.more {
+                    Button("Review full conversation") { session.reading = .conversation }
+                }
+                ForEach(page.messages.reversed()) { item in
+                    if item.subject != original.subject {
+                        Text(verbatim: item.subject).font(.headline)
+                    }
+                    MessageCard(record: item)
+                        .environment(\.inboxColumns, columns)
+                        .accessibilityIdentifier("reply.history." + item.id)
+                    Divider()
+                }
+            } else if failed {
+                Button("Review conversation") { session.reading = .conversation }
+            } else {
+                MailProgress()
+            }
+        }
+        .task(id: session.replyVersion) {
+            let version = session.replyVersion
+            page = nil
+            failed = false
+            do {
+                let result = try await session.conversation(before: ReplyBoundary(original))
+                guard !Task.isCancelled, version == session.replyVersion else { return }
+                page = result
+            } catch {
+                if !Task.isCancelled { failed = true }
             }
         }
     }

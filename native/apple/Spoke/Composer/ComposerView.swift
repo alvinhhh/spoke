@@ -39,6 +39,7 @@ struct ComposerView: View {
     let configureAssistance: (() -> Void)?
     let handoff: (() -> Void)?
     let showOriginal: (() -> Void)?
+    let reviewConversation: (() -> Void)?
     /// Only for sample accounts.
     let endpoint: EndpointWriter?
     /// Only for sample replies on a phone.
@@ -58,6 +59,7 @@ struct ComposerView: View {
         configureAssistance: (() -> Void)? = nil,
         handoff: (() -> Void)? = nil,
         showOriginal: (() -> Void)? = nil,
+        reviewConversation: (() -> Void)? = nil,
         endpoint: EndpointWriter? = nil,
         paired: PairedWriter? = nil,
         attachmentLimit: Int = 18_000_000,
@@ -74,6 +76,7 @@ struct ComposerView: View {
         self.configureAssistance = configureAssistance
         self.handoff = handoff
         self.showOriginal = showOriginal
+        self.reviewConversation = reviewConversation
         self.endpoint = endpoint
         self.paired = paired
         self.attachmentLimit = attachmentLimit
@@ -181,8 +184,14 @@ private struct ComposerContent: View {
         if host.status.senderUnavailable { return .senderUnavailable }
         if let openEndpoint { return ComposerSendHold(openEndpoint.step) }
         if let openPaired { return ComposerSendHold(openPaired.step) }
-        return checking != nil ? .reviewing : ComposerSendHold(
-            suggestion.phase, isShown: suggestionsVisible, hasText: !suggestion.text.isEmpty)
+        if checking != nil { return .reviewing }
+        if let pending = ComposerSendHold(suggestion.phase, isShown: suggestionsVisible, hasText: !suggestion.text.isEmpty) {
+            return pending
+        }
+        #if os(iOS)
+        if suggestionsVisible { return .requesting }
+        #endif
+        return nil
     }
 
     private var layout: some View {
@@ -208,8 +217,19 @@ private struct ComposerContent: View {
                             }
                         }
                         #else
-                        // A phone has no room to pin the fields, so they scroll with the message.
-                        writingArea(text, height: column.size.height, panelHeight: panelHeight)
+                        // Keep the draft editable above its own review, with independent scrolling.
+                        let available = column.size.height
+                        let pinned = suggestionsVisible && !isWide
+                        let editorHeight = pinned ? PhoneReviewSpace.editorHeight(available) : available
+                        VStack(spacing: 0) {
+                            writingArea(text, height: editorHeight, panelHeight: pinned ? nil : panelHeight)
+                                .frame(height: editorHeight)
+                                .clipped()
+                            if pinned {
+                                ComposerRule()
+                                panel
+                            }
+                        }
                         #endif
                     }
                     if panelVisible, isWide {
@@ -217,8 +237,15 @@ private struct ComposerContent: View {
                         panel.frame(width: panelWidth)
                     }
                 }
+                #if os(iOS)
+                if !suggestionsVisible || isWide {
+                    ComposerRule()
+                    bottomBar(insets: bars)
+                }
+                #else
                 ComposerRule()
                 bottomBar(insets: bars)
+                #endif
             }
             #if os(macOS)
             .ignoresSafeArea(.container, edges: .top)
@@ -1122,6 +1149,10 @@ private struct ComposerContent: View {
     }
 
     @ViewBuilder private var moreItems: some View {
+        if let review = host.reviewConversation {
+            Button("Review conversation", systemImage: "bubble.left.and.text.bubble.right", action: review)
+                .accessibilityIdentifier("compose.conversation")
+        }
         #if os(iOS)
         if let show = host.showOriginal {
             Button("Show original", systemImage: "text.quote", action: show)
@@ -1444,13 +1475,18 @@ private struct ComposerContent: View {
             onRequest: requestSuggestion,
             onAccept: acceptSuggestion,
             onOpenSource: host.actions.openSource,
+            onConversation: host.reviewConversation,
             onClose: closeSuggestion)
             .disabled(checking != nil)
     }
 
     private func requestSuggestion() {
         guard canEdit, host.assistance.access.isAllowed, let handler = host.assistance.request else { return }
+        #if os(iOS)
+        isInstructing = false
+        #else
         if isInstructing { bodyHandle.focus() }
+        #endif
         suggestion.start(
             SuggestionRequest(
                 draft: draft, threadVersion: host.assistance.threadVersion,

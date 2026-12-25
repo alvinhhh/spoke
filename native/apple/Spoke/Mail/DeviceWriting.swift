@@ -21,8 +21,7 @@ private struct DeviceCommand: Encodable, Sendable {
 private struct DeviceConsent: Decodable, Sendable { let enabled: Bool }
 
 /// Something in a model's text that the engine found no support for.
-struct WritingWarning: Decodable, Hashable, Sendable {
-    let kind, text: String
+extension WritingWarning {
     var description: String {
         switch kind {
         case "amount": "Check the amount “\(text)” against the latest message."

@@ -234,7 +234,11 @@ struct MailStatus: Decodable, Sendable {
     let conflicts: [String]
     let retryAfter: Int64?
 }
+struct WritingWarning: Decodable, Hashable, Sendable {
+    let kind, text: String
+}
 struct MailProposal: Decodable, Sendable {
+    let warnings: [WritingWarning]?
     let text: String
     let message: String?
     let sourceIds: [String]
@@ -342,6 +346,7 @@ struct MailRequest: Encodable, Sendable {
     var provider: MailProvider?
     var token, expectedId, session, clientId, refreshToken, instruction, category, name, text: String?
     var sender, proposalId, editedBody, internetId: String?
+    var hasAttachments: Bool?
     var confirmed: Bool?
     var settings: MailServerSettings?
     var appPassword: String?

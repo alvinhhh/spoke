@@ -285,7 +285,7 @@ final class ComposerPresentationTests: XCTestCase {
         func text(_ tool: WritingTool, _ tools: [WritingTool]) -> String? {
             WritingSource(ComposerAssistance(access: access, tool: tool, tools: tools))?.text
         }
-        XCTAssertEqual(text(.templates, [.templates, .device]), "Local templates · On this device, no AI model")
+        XCTAssertEqual(text(.templates, [.templates, .device]), "Local templates · On device")
         XCTAssertEqual(text(.device, [.templates, .device]), "Apple Intelligence · On this device")
         XCTAssertEqual(text(.templates, []), "Example AI", "The default tool did not write this")
         XCTAssertNil(WritingSource(.off))

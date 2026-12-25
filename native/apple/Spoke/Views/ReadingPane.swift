@@ -104,7 +104,14 @@ struct ReadingPane: View {
                             }
                         }.padding(.top, 22)
                     }
-                    if model.messages.isEmpty {
+                    if let issue = model.threadFailure {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(issue).foregroundStyle(MailColor.secondary)
+                            Button("Try again") { model.open(row.id) }
+                                .accessibilityIdentifier("reader.retry")
+                        }
+                        .padding(.vertical, 22)
+                    } else if model.messages.isEmpty {
                         MailProgress().frame(maxWidth: .infinity).padding(24)
                     }
                     #if os(macOS)
@@ -280,7 +287,7 @@ struct ReadingPane: View {
 }
 
 #if os(macOS)
-private struct EnvelopeClock: View {
+struct EnvelopeClock: View {
     let message: MailMessage
     let columns: InboxColumns
 

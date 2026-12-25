@@ -60,6 +60,15 @@ struct BodyRun: Codable, Equatable, Sendable {
     let start, length, style: Int
 }
 
+struct AttachmentInfo: Codable, Equatable, Sendable {
+    let bytes: Int64
+    let version: String
+
+    var displaySize: String {
+        bytes.formatted(.byteCount(style: .file, spellsOutZero: false))
+    }
+}
+
 struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     let id, accountId, threadId, internetId, inReplyTo: String
     let references: [String]
@@ -68,8 +77,22 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     var bcc: [String]? = nil
     let at: Int64
     let attachments: [ComposeAttachment]
+    var attachmentInfo: [AttachmentInfo?]? = nil
     let labels: [String]
     let unread, starred: Bool
+
+    func file(at index: Int) -> AttachmentInfo? {
+        guard let attachmentInfo, attachmentInfo.count == attachments.count,
+              attachmentInfo.indices.contains(index), let file = attachmentInfo[index],
+              file.bytes >= 0, !file.version.isEmpty else { return nil }
+        return file
+    }
+
+    func attachmentRequest(at index: Int) throws -> MailRequest {
+        guard let file = file(at: index) else { throw MailFailure(code: "conflict") }
+        return MailRequest(op: "attachment", accountId: accountId, messageId: id,
+                           index: index, fileVersion: file.version)
+    }
 
     /// Share only the delivered message in view. Other messages, headers and
     /// draft text never become part of the system share item.
@@ -275,6 +298,7 @@ struct MailRequest: Encodable, Sendable {
     var view: MailView?
     var query: String?
     var index, limit, offset: Int?
+    var fileVersion: String?
     var includePreview: Bool?
     var keys: [MailKey]?
     var action: MailAction?

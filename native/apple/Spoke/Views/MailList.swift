@@ -136,7 +136,7 @@ struct MailList: View {
                     }
                 } label: {
                     HStack(spacing: 7) {
-                        Text(model.heading).font(.title2.weight(.semibold)).lineLimit(1)
+                        Text(model.heading).font(.headline).lineLimit(1).layoutPriority(1)
                         Image(systemName: "chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
                         if let account = model.selectedAccount {
                             Text(account.shortName).font(.footnote).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
@@ -161,7 +161,7 @@ struct MailList: View {
             }
         }
         .foregroundStyle(.primary)
-        .padding(.leading, 21).padding(.trailing, 13).padding(.top, 5).padding(.bottom, 6)
+        .padding(.leading, 22).padding(.trailing, 13).padding(.vertical, 2)
     }
     #endif
 
@@ -223,6 +223,9 @@ struct MailList: View {
             if model.selecting {
                 Button { mark(row) } label: {
                     Image(systemName: checked ? "checkmark.circle.fill" : "circle").font(.title3)
+                        #if os(iOS)
+                        .frame(minWidth: 44, minHeight: 56).contentShape(Rectangle())
+                        #endif
                 }.buttonStyle(.plain).accessibilityLabel(checked ? "Deselect" : "Select")
             }
             Button {
@@ -236,14 +239,23 @@ struct MailList: View {
                 #endif
             } label: {
                 ConversationLabel(row: row, account: account, previewLines: compact ? 0 : previewLines)
+                    #if os(iOS)
+                    .padding(.leading, model.selecting ? 0 : 8).padding(.trailing, 22)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 56)
+                    #endif
                     .contentShape(Rectangle())
             }.buttonStyle(RowPress())
             .accessibilityIdentifier("thread." + row.accountId + "." + row.threadId)
             .accessibilityAddTraits(checked || selected ? .isSelected : [])
         }
+        #if os(macOS)
         .padding(.leading, 8).padding(.trailing, 22).padding(.vertical, compact ? 9 : 10)
+        #endif
         .background((selected || checked) ? MailColor.selected : Color.clear)
+        #if os(macOS)
         .overlay(alignment: .bottom) { if !selected && !checked { Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.horizontal, 22) } }
+        #endif
         .contextMenu {
             Button(checked ? "Deselect" : "Select") { mark(row) }
             ForEach(SwipeCommand.allCases) { item in
@@ -297,6 +309,9 @@ struct ConversationLabel: View {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
             Circle().fill(row.unread ? MailColor.focus : .clear).frame(width: 7, height: 7)
                 .alignmentGuide(.firstTextBaseline) { d in d[.bottom] + 1.5 }
+            #if os(iOS)
+            mobileSummary
+            #else
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(row.sender).font(.body.weight(row.unread ? .semibold : .regular))
@@ -323,10 +338,70 @@ struct ConversationLabel: View {
                 }
                 if large { HStack { identity; indicators } }
             }
+            #endif
         }.frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityValue([row.unread ? "Unread" : "", row.starred ? "Starred" : "", row.hasAttachments ? "Has attachments" : ""].filter { !$0.isEmpty }.joined(separator: ", "))
     }
+    #if os(iOS)
+    private var mobileSummary: some View {
+        VStack(alignment: .leading, spacing: large ? 4 : 1) {
+            if large {
+                sender
+                if row.count > 1 || row.hasDraft == true {
+                    HStack(alignment: .firstTextBaseline) { status }
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    sender
+                    status
+                    Spacer(minLength: 0)
+                    if textSize < .xxLarge { accountName }
+                    HStack(alignment: .firstTextBaseline, spacing: 5) { indicators }
+                        .fixedSize()
+                }
+            }
+            Text(row.subject.isEmpty ? "(No subject)" : row.subject)
+                .font(.subheadline)
+                .foregroundStyle(row.unread ? MailColor.ink : MailColor.read)
+                .lineLimit(large ? nil : 1)
+            if previewLines > 0, !row.preview.isEmpty {
+                Text(verbatim: row.preview)
+                    .font(.footnote).foregroundStyle(MailColor.secondary)
+                    .lineLimit(min(2, previewLines))
+            }
+            if textSize >= .xxLarge { accountName }
+            if large { HStack(alignment: .firstTextBaseline) { indicators } }
+        }
+    }
+
+    private var sender: some View {
+        Text(row.sender)
+            .font(.callout.weight(row.unread ? .semibold : .regular))
+            .foregroundStyle(MailColor.ink)
+            .lineLimit(large ? nil : 1)
+    }
+
+    @ViewBuilder private var status: some View {
+        if row.count > 1 {
+            Text("\(row.count)").monospacedDigit().font(.caption.weight(.medium))
+                .foregroundStyle(MailColor.secondary).fixedSize()
+                .accessibilityLabel("\(row.count) messages")
+        }
+        if row.hasDraft == true {
+            Text("Draft").font(.caption.weight(.semibold))
+                .foregroundStyle(MailColor.focus).fixedSize()
+        }
+    }
+
+    @ViewBuilder private var accountName: some View {
+        if let account {
+            Text(account.shortName).font(.caption).foregroundStyle(MailColor.secondary)
+                .lineLimit(large ? nil : 1).truncationMode(.middle)
+                .frame(maxWidth: account.sample || textSize >= .xxLarge ? nil : 105, alignment: .trailing)
+        }
+    }
+    #else
     @ViewBuilder private var identity: some View {
         if let account {
             Text(account.shortName).font(.caption).foregroundStyle(MailColor.secondary)
@@ -334,9 +409,15 @@ struct ConversationLabel: View {
                 .layoutPriority(1)
         }
     }
+    #endif
     @ViewBuilder private var indicators: some View {
-        if row.hasAttachments { Image(systemName: "paperclip").font(.caption).foregroundStyle(MailColor.secondary) }
-        if row.starred { Image(systemName: "star.fill").font(.caption).foregroundStyle(MailColor.flag) }
+        Group {
+            if row.hasAttachments { Image(systemName: "paperclip").font(.caption).foregroundStyle(MailColor.secondary) }
+            if row.starred { Image(systemName: "star.fill").font(.caption).foregroundStyle(MailColor.flag) }
+        }
+        #if os(iOS)
+        .accessibilityHidden(true)
+        #endif
         Text(row.date, format: .dateTime.hour().minute())
             .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary)
     }

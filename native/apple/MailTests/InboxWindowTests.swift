@@ -53,6 +53,33 @@ final class InboxWindowTests: XCTestCase {
         return mail
     }
 
+    func testSavingAFileRequiresTheVersionInTheReader() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        var message = try XCTUnwrap(mail.messages.last)
+        let info = try XCTUnwrap(message.file(at: 0))
+        XCTAssertTrue(message.attachments[0].data.isEmpty)
+        XCTAssertGreaterThan(info.bytes, 0)
+        XCTAssertFalse(info.displaySize.isEmpty)
+        let saved: ComposeAttachment = try await engine.call(message.attachmentRequest(at: 0))
+        XCTAssertEqual(info.bytes, Int64(saved.byteCount))
+        XCTAssertEqual(saved.name, message.attachments[0].name)
+        XCTAssertThrowsError(try message.attachmentRequest(at: -1))
+        message.attachmentInfo = [AttachmentInfo(bytes: info.bytes, version: "stale")]
+        do {
+            let _: ComposeAttachment = try await engine.call(message.attachmentRequest(at: 0))
+            XCTFail("A replaced file was returned to the reader")
+        } catch let error as MailFailure {
+            XCTAssertEqual(error.code, "conflict")
+        }
+        message.attachmentInfo = [nil]
+        XCTAssertThrowsError(try message.attachmentRequest(at: 0))
+        message.attachmentInfo = nil
+        XCTAssertThrowsError(try message.attachmentRequest(at: 0))
+    }
+
     func testSearchSelectionAndRecoverableDraft() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

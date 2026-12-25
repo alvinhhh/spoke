@@ -864,7 +864,7 @@ private struct ComposerContent: View {
             if delivery.enabled {
                 // The image service can still refuse, so this is not yet a fact about the message.
                 add(strong("\(delivery.summary) requested"))
-            } else if delivery.isKnown {
+            } else if delivery.isKnown && !host.sample {
                 add(AttributedString("No tracking or read receipt"))
             }
         }
@@ -934,7 +934,9 @@ private struct ComposerContent: View {
 
     /// Display the shortcut here. Only the shared keyboard handler may register it.
     private var sendButton: some View {
-        let title = draft.sendAt == nil ? "Send" : "Schedule"
+        let title = host.sample
+            ? (draft.sendAt == nil ? "Simulate send" : "Schedule sample")
+            : (draft.sendAt == nil ? "Send" : "Schedule")
         #if os(macOS)
         let button = Button { send(.button) } label: {
             HStack(spacing: 10) {
@@ -955,7 +957,8 @@ private struct ComposerContent: View {
     }
 
     private var sendExplanation: String {
-        draft.sendAt == nil
+        if host.sample { return "Adds to the sample outbox without delivering mail." }
+        return draft.sendAt == nil
             ? "Goes to the outbox first. You can cancel for \(host.undoSendSeconds) seconds."
             : "Waits in the outbox on this device. You can cancel until it is sent."
     }

@@ -120,9 +120,9 @@ struct DesktopMail: View {
                     .accessibilityLabel("View options")
                 separator
                 Button { model.compose() } label: {
-                    HStack(spacing: 7) {
-                        Text("Compose").font(.system(size: 13, weight: .medium))
+                    HStack(spacing: 5) {
                         KeyCap("C")
+                        Text("Compose").font(.system(size: 13, weight: .medium))
                     }.frame(height: 30).padding(.horizontal, 8).contentShape(Rectangle())
                 }.buttonStyle(QuietButton()).help("New message  C").accessibilityIdentifier("compose")
             }
@@ -143,7 +143,9 @@ struct DesktopMail: View {
 
     private var searchField: some View {
         HStack(spacing: 7) {
-            SearchFilterIcon(onApply: activateSearch)
+            if activatingSearch || !model.query.isEmpty {
+                SearchFilterIcon(onApply: activateSearch)
+            }
             // An idle text field takes first responder from the inbox at launch.
             if activatingSearch {
                 TextField("Search", text: Binding(get: { model.query }, set: { model.search($0) }),
@@ -155,12 +157,15 @@ struct DesktopMail: View {
                     .onExitCommand { model.search(""); searching = false }
             } else {
                 Button(action: activateSearch) {
-                    Text(model.query.isEmpty ? "Search" : model.query)
-                        .foregroundStyle(model.query.isEmpty ? MailColor.secondary : Color.primary)
-                        .font(.system(size: 13)).lineLimit(1).truncationMode(.head)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityIdentifier("mail.search")
+                    HStack(spacing: 5) {
+                        if model.query.isEmpty { KeyCap("/") }
+                        Text(model.query.isEmpty ? "Search" : model.query)
+                            .foregroundStyle(model.query.isEmpty ? MailColor.secondary : Color.primary)
+                            .font(.system(size: 13)).lineLimit(1).truncationMode(.head)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                    .contentShape(Rectangle())
+                }.buttonStyle(QuietButton()).accessibilityIdentifier("mail.search")
                     .accessibilityLabel(model.query.isEmpty ? "Search" : "Edit search, " + model.query)
             }
             if !model.query.isEmpty {
@@ -170,11 +175,9 @@ struct DesktopMail: View {
                 }
                 Button { model.search(""); searching = false } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).foregroundStyle(MailColor.secondary).accessibilityLabel("Clear search")
-            } else {
-                KeyCap("/")
             }
         }
-        .padding(.horizontal, 8).frame(width: activatingSearch || !model.query.isEmpty ? 272 : 108, height: 26)
+        .padding(.horizontal, 8).frame(width: activatingSearch || !model.query.isEmpty ? 272 : 74, height: 26)
         .background(activatingSearch || !model.query.isEmpty ? MailColor.field : .clear, in: RoundedRectangle(cornerRadius: 6))
         .overlay { RoundedRectangle(cornerRadius: 7).stroke(searching ? MailColor.focus : .clear, lineWidth: 1).allowsHitTesting(false) }
         .contentShape(Rectangle()).onTapGesture { if !activatingSearch { activateSearch() } }

@@ -46,8 +46,25 @@ struct RecipientField: View {
         _state = State(initialValue: RecipientFieldState(text))
     }
 
+    #if os(iOS)
+    private var showsSingleAddress: Bool {
+        focus.wrappedValue != field && typed.isEmpty && state.entry.isEmpty &&
+            state.recipients.count == 1 && state.recipients[0].isValid
+    }
+    #endif
+
+    private var layout: some Layout {
+        let wrapping = WrappingLayout(lastItemMinimum: focus.wrappedValue == field || !typed.isEmpty ? 80 : 24)
+        #if os(iOS)
+        // Keep the same text field mounted when tapping Add or tabbing into the line.
+        return showsSingleAddress ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(wrapping)
+        #else
+        return wrapping
+        #endif
+    }
+
     var body: some View {
-        WrappingLayout(lastItemMinimum: focus.wrappedValue == field || !typed.isEmpty ? 80 : 24) {
+        layout {
             ForEach(Array(state.recipients.enumerated()), id: \.element.id) { index, recipient in
                 chip(recipient, position: index + 1)
             }
@@ -91,9 +108,23 @@ struct RecipientField: View {
             .accessibilityLabel("Add \(title) recipient")
             .accessibilityHint("Separate addresses with commas")
             .padding(.vertical, 4)
+            #if os(iOS)
+            .frame(width: showsSingleAddress ? 44 : nil)
+            .frame(minHeight: showsSingleAddress ? 44 : nil)
+            .overlay {
+                if showsSingleAddress && isEditable {
+                    Image(systemName: "plus.circle")
+                        .foregroundStyle(MailColor.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture { focus.wrappedValue = field }
+                        .accessibilityHidden(true)
+                }
+            }
+            #endif
     }
 
-    private func chip(_ recipient: Recipient, position: Int) -> some View {
+    private func token(_ recipient: Recipient) -> some View {
         HStack(spacing: 4) {
             if !recipient.isValid {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MailColor.flag)
@@ -117,33 +148,60 @@ struct RecipientField: View {
         .padding(.trailing, isEditable ? 4 : 8)
         .padding(.vertical, 3)
         .background(MailColor.field, in: RoundedRectangle(cornerRadius: 6))
-        .help(recipient.isValid ? recipient.address : "Not one complete email address")
-        .contextMenu {
-            #if os(iOS)
-            Section(recipient.isValid ? recipient.address : "Not one complete email address") {
-                recipientActions(recipient)
-            }
-            #else
-            recipientActions(recipient)
-            #endif
-        }
-        .onTapGesture(count: 2) { edit(recipient) }
-        // Adjacent static labels merge into a single item on macOS. Each address
-        // needs its own edit action and a Remove action for that address alone.
-        .accessibilityRepresentation {
+    }
+
+    @ViewBuilder private func recipientLabel(_ recipient: Recipient) -> some View {
+        #if os(iOS)
+        if showsSingleAddress {
             Button { edit(recipient) } label: {
-                Text(verbatim: recipient.spokenLabel)
+                Text(verbatim: recipient.displayName)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .disabled(!isEditable)
-            .accessibilityIdentifier("recipient.\(title).\(position)")
-            .accessibilityValue("\(title) recipient \(position) of \(state.recipients.count)")
-            .accessibilityHint(isEditable ? "Edit address" : "")
-            .accessibilityActions {
-                if isEditable {
-                    Button("Remove") { remove(recipient) }
+        } else {
+            token(recipient)
+                .onTapGesture(count: 2) { edit(recipient) }
+        }
+        #else
+        token(recipient)
+        #endif
+    }
+
+    private func chip(_ recipient: Recipient, position: Int) -> some View {
+        recipientLabel(recipient)
+            .help(recipient.isValid ? recipient.address : "Not one complete email address")
+            .contextMenu {
+                #if os(iOS)
+                Section(recipient.isValid ? recipient.address : "Not one complete email address") {
+                    recipientActions(recipient)
+                }
+                #else
+                recipientActions(recipient)
+                #endif
+            }
+            #if !os(iOS)
+            .onTapGesture(count: 2) { edit(recipient) }
+            #endif
+            // Adjacent static labels merge into a single item on macOS. Each address
+            // needs its own edit action and a Remove action for that address alone.
+            .accessibilityRepresentation {
+                Button { edit(recipient) } label: {
+                    Text(verbatim: recipient.spokenLabel)
+                }
+                .disabled(!isEditable)
+                .accessibilityIdentifier("recipient.\(title).\(position)")
+                .accessibilityValue("\(title) recipient \(position) of \(state.recipients.count)")
+                .accessibilityHint(isEditable ? "Edit address" : "")
+                .accessibilityActions {
+                    if isEditable {
+                        Button("Remove") { remove(recipient) }
+                    }
                 }
             }
-        }
     }
 
     @ViewBuilder private func recipientActions(_ recipient: Recipient) -> some View {

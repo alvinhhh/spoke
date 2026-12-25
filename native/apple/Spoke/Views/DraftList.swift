@@ -128,10 +128,12 @@ struct DraftList: View {
             }
         }
         .padding(.leading, 18).padding(.trailing, 12)
+        #if os(macOS)
         .background(selected ? MailColor.inboxSelection : Color.clear)
         .overlay(alignment: .leading) {
-            if selected { Rectangle().fill(MailColor.ink).frame(width: 2).padding(.vertical, 9) }
+            if selected { Rectangle().fill(MailColor.ink).frame(width: 2) }
         }
+        #endif
         .overlay(alignment: .bottom) {
             Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.leading, 18)
         }
@@ -176,6 +178,9 @@ private struct DraftLine: View {
     let account: MailAccount?
     let selected: Bool
     let open, discard: () -> Void
+    #if os(macOS)
+    @State private var hovering = false
+    #endif
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -191,7 +196,7 @@ private struct DraftLine: View {
             Button(action: open) {
                 VStack(alignment: .leading, spacing: 3) {
                     detail {
-                        Text(verbatim: recipient).font(.body.weight(.semibold))
+                        Text(verbatim: recipient).font(.body.weight(.medium))
                             .lineLimit(1).truncationMode(.middle)
                         if !draft.to.isEmpty, let copies = draft.copies {
                             Text(copies).font(.caption).foregroundStyle(MailColor.secondary)
@@ -208,8 +213,8 @@ private struct DraftLine: View {
                         if draft.hasAttachments { Image(systemName: "paperclip").font(.caption).foregroundStyle(MailColor.secondary) }
                         if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
                         if let account {
-                            Text(account.shortName).font(.caption.weight(.medium))
-                                .foregroundStyle(MailColor.read).lineLimit(1).truncationMode(.middle)
+                            Text(account.shortName).font(.caption)
+                                .foregroundStyle(MailColor.secondary).lineLimit(1).truncationMode(.middle)
                         }
                     }
                     if let preview = draft.preview, !preview.isEmpty {
@@ -224,11 +229,24 @@ private struct DraftLine: View {
             .buttonStyle(.plain)
             .accessibilityLabel(Text(verbatim: description))
             .accessibilityAddTraits(selected ? .isSelected : [])
+            #if os(macOS)
+            .accessibilityAction(named: "Discard draft") { discard() }
+            #endif
             Button(action: discard) {
                 Image(systemName: "trash").foregroundStyle(MailColor.secondary).frame(width: 28, height: 28).touchTarget()
             }
             .buttonStyle(.plain).help("Discard draft").accessibilityLabel("Discard draft").accessibilityValue(Text(verbatim: description))
+            #if os(macOS)
+            .opacity(selected || hovering ? 1 : 0)
+            .allowsHitTesting(selected || hovering)
+            .disabled(!selected && !hovering)
+            .accessibilityHidden(!selected && !hovering)
+            #endif
         }
+        #if os(macOS)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        #endif
     }
 }
 

@@ -169,6 +169,17 @@ struct ReadingPane: View {
                     if split || !showShortcuts || model.selecting || !model.marked.isEmpty {
                         Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.top, 16)
                         ReplyTools(row: row).padding(.top, 7)
+                    } else if !delivered.isEmpty {
+                        Button { MailCommand.reply.run(in: model) } label: {
+                            Label("Reply", systemImage: "arrowshape.turn.up.left")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(MailColor.ink)
+                                .padding(.horizontal, 7).frame(height: 30).contentShape(Rectangle())
+                        }
+                        .buttonStyle(QuietButton()).help("Reply  R")
+                        .accessibilityIdentifier("reply.inline")
+                        .disabled(model.working || model.selection != row.id || !MailCommand.reply.available(in: model))
+                        .padding(.leading, -7).padding(.top, 18)
                     }
                     #endif
                 }
@@ -403,20 +414,27 @@ struct ReplyTools: View {
     private func actions(_ account: MailAccount?, showAll: Bool) -> some View {
         HStack(spacing: 12) {
             Button { model.compose(.reply) } label: {
-                VStack(spacing: 1) {
-                    ViewThatFits(in: .horizontal) {
-                        Label("Reply", systemImage: "arrowshape.turn.up.left").labelStyle(.titleAndIcon)
-                        Text("Reply")
-                    }.fontWeight(.semibold)
+                ViewThatFits(in: .horizontal) {
                     if let account {
-                        Text(verbatim: account.shortName).font(.caption)
-                            .lineLimit(1).truncationMode(.middle)
+                        HStack(spacing: 6) {
+                            Label("Reply", systemImage: "arrowshape.turn.up.left")
+                                .labelStyle(.titleAndIcon).fontWeight(.semibold)
+                            Text(verbatim: "· " + account.shortName).foregroundStyle(MailColor.secondary)
+                        }.fixedSize(horizontal: true, vertical: false)
+                    }
+                    VStack(spacing: 2) {
+                        Text("Reply").fontWeight(.semibold)
+                        if let account {
+                            Text(verbatim: account.shortName).font(.caption)
+                                .foregroundStyle(MailColor.secondary)
+                                .lineLimit(2).truncationMode(.middle)
+                        }
                     }
                 }
-                .padding(.horizontal, 8).padding(.vertical, 5)
+                .padding(.horizontal, 10).padding(.vertical, 5)
                 .frame(minWidth: 90, maxWidth: .infinity, minHeight: 48)
-                .foregroundStyle(MailColor.paper)
-                .background(MailColor.focus, in: RoundedRectangle(cornerRadius: 12))
+                .foregroundStyle(MailColor.ink)
+                .background(MailColor.field, in: RoundedRectangle(cornerRadius: 12))
                 .contentShape(Rectangle())
             }
             .accessibilityIdentifier("reply").accessibilityLabel("Reply")
@@ -600,11 +618,19 @@ struct MessageCard: View {
             #if os(macOS)
             if let columns { wideHeader(columns) } else { narrowHeader() }
             #else
-            ViewThatFits(in: .horizontal) {
-                narrowHeader()
-                VStack(alignment: .leading, spacing: 0) {
-                    narrowHeader(inlineTime: false)
-                    MessageTime(date: record.date)
+            VStack(alignment: .leading, spacing: 0) {
+                ViewThatFits(in: .horizontal) {
+                    narrowHeader()
+                    VStack(alignment: .leading, spacing: 0) {
+                        narrowHeader(inlineTime: false)
+                        MessageTime(date: record.date)
+                    }
+                }
+                if !showDetails, !record.from.isEmpty, record.sender != record.from {
+                    Text(verbatim: record.from)
+                        .font(.footnote).foregroundStyle(MailColor.secondary)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityHidden(true)
                 }
             }
             #endif
@@ -634,12 +660,20 @@ struct MessageCard: View {
                 .foregroundStyle(MailColor.ink).textSelection(.enabled).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             ForEach(record.attachments.indices, id: \.self) { index in
+                let file = record.file(at: index)
                 Button { save(index) } label: {
                     #if os(macOS)
                     HStack(spacing: 9) {
                         Image(systemName: "doc.text").foregroundStyle(MailColor.secondary)
-                        Text(record.attachments[index].name).lineLimit(1).truncationMode(.middle)
-                        Text("Save").foregroundStyle(MailColor.ink)
+                        Text(verbatim: record.attachments[index].name).lineLimit(1).truncationMode(.middle)
+                            .foregroundStyle(MailColor.read)
+                        if let file {
+                            Text(file.displaySize).font(.caption).foregroundStyle(MailColor.secondary)
+                                .lineLimit(1).fixedSize()
+                        }
+                        Text(file == nil ? "Unavailable" : "Save")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(file == nil ? MailColor.secondary : MailColor.ink).fixedSize()
                     }.font(.callout.weight(.medium)).frame(minHeight: 32).touchTarget()
                         .contentShape(Rectangle())
                     #else
@@ -651,17 +685,22 @@ struct MessageCard: View {
                             .foregroundStyle(MailColor.read).multilineTextAlignment(.leading)
                             .lineLimit(3).truncationMode(.middle)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Text("Save").foregroundStyle(MailColor.focus).fixedSize()
+                        if let file {
+                            Text(file.displaySize).font(.caption).foregroundStyle(MailColor.secondary).fixedSize()
+                        }
+                        Text(file == nil ? "Unavailable" : "Save")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(file == nil ? MailColor.secondary : MailColor.ink).fixedSize()
                     }
                     .font(.callout.weight(.medium)).padding(.horizontal, 12).padding(.vertical, 8)
                     .frame(minHeight: 48)
                     .background(MailColor.field, in: RoundedRectangle(cornerRadius: 10))
                     .contentShape(Rectangle())
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Save " + record.attachments[index].name)
                     #endif
-                }.buttonStyle(.plain).disabled(downloading || model.engine == nil)
-                    .accessibilityHint("Save attachment to a location you choose")
+                }.buttonStyle(.plain).disabled(file == nil || downloading || model.engine == nil)
+                    .accessibilityLabel(Text(verbatim: (file == nil ? "" : "Save ") + record.attachments[index].name))
+                    .accessibilityValue(Text(verbatim: file?.displaySize ?? "Unavailable"))
+                    .accessibilityHint(file == nil ? "" : "Save attachment to a location you choose")
             }
             let visibleLabels = record.labels.filter { !$0.hasPrefix("spoke:") }
             if !visibleLabels.isEmpty {
@@ -680,7 +719,7 @@ struct MessageCard: View {
         Task {
             defer { downloading = false }
             do {
-                let attachment: ComposeAttachment = try await engine.call(.init(op: "attachment", accountId: record.accountId, messageId: record.id, index: index))
+                let attachment: ComposeAttachment = try await engine.call(record.attachmentRequest(at: index))
                 guard let data = await Task.detached(operation: { Data(base64Encoded: attachment.data) }).value else {
                     throw MailFailure(code: "invalid")
                 }

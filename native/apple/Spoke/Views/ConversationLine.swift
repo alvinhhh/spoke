@@ -161,19 +161,23 @@ struct ConversationLine: NSViewRepresentable {
             if let account = content.account {
                 text(account, mailboxX, content.accountWidth - 12, Self.metadataFont, Self.secondary, Self.address)
             }
-            var trailing = bounds.maxX
+            // Keep a paperclip and a star in the same columns even when only
+            // one is present. Hover actions replace both.
+            let slot: CGFloat = 21
             if !content.showTools {
-                for image in [row.starred ? Self.star : nil, row.hasAttachments ? Self.attachment : nil].compactMap({ $0 }) {
-                    trailing -= image.size.width
-                    let rect = NSRect(x: trailing, y: bounds.midY - image.size.height * 0.5,
+                func accessory(_ image: NSImage?, offset: CGFloat) {
+                    guard let image else { return }
+                    let rect = NSRect(x: (bounds.maxX - offset - image.size.width * 0.5).rounded(),
+                                      y: bounds.midY - image.size.height * 0.5,
                                       width: image.size.width, height: image.size.height)
                     image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-                    trailing -= 7
                 }
+                if row.starred { accessory(Self.star, offset: slot * 0.5) }
+                if row.hasAttachments { accessory(Self.attachment, offset: slot * 1.5) }
             }
 
             var start = mailboxX + content.accountWidth
-            let right = content.showTools ? bounds.maxX - 122 : trailing - 8
+            let right = bounds.maxX - (content.showTools ? 122 : slot * 2 + 6)
             if row.hasDraft == true {
                 let label = "Draft"
                 let width = ceil((label as NSString).size(withAttributes: [.font: Self.metadataFont]).width)

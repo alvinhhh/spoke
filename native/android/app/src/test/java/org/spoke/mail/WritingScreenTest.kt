@@ -40,7 +40,7 @@ class WritingScreenTest {
         if (allowed) fake.assisted += "work"
         answer("getStyle", "null"); answer("getAI", """{"accountId":"work","predraft":{}}"""); answer("setPredraft", "null")
         vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), fake.accounts.toList()) { _, _ -> }
-        writing = Writing(host, host.engine, host.scope, { vm.notice = it }) { opened += it }
+        writing = Writing(host, host.engine, host.scope, vm::account, { vm.notice = it }) { draft, _ -> opened += draft }
         activity = ActivityScenario.launch(MainActivity::class.java)
         activity.onActivity { it.setContent { SpokeTheme { Surface { content() } } } }
         rule.waitForIdle()

@@ -201,9 +201,32 @@ internal class Engine internal constructor(
                 previous = ReplyCursor(message.id, message.at)
             }
         }
+    suspend fun senderOptions(mailbox: Account, draftId: String? = null): SenderOptions {
+        if (!mailbox.usesGmailSenders) return SenderOptions(mailbox.id, mailbox.email,
+            if (mailbox.sample) mailbox.addresses else listOf(mailbox.email))
+        return request<SenderOptions>("senderOptions") {
+            account(mailbox.id)
+            if (draftId != null) put("draftId", draftId)
+        }.also { options ->
+            if (options.accountId != mailbox.id || !options.email.equals(mailbox.email, true) ||
+                !options.addresses.firstOrNull().equals(mailbox.email, true)) throw MailError("wrongAccount")
+            val all = options.addresses + listOfNotNull(options.previousSender)
+            if (draftId == null && options.previousSender != null || options.addresses.size > 256 ||
+                all.any { '<' in it || it.length > 254 || !validRecipient(it) } || all.distinctBy { it.lowercase() }.size != all.size)
+                throw MailError("internal")
+        }
+    }
     /** The address this draft is sent from, which can be an alias. */
     suspend fun identity(draft: Draft) = request<String>("identity") {
         account(draft.accountId); put("draft", codec.encodeToJsonElement(draft.copy(attachments = emptyList())))
+    }
+    /** The old sender and revision must still match. The original stays in Drafts. */
+    suspend fun copyFromPrimary(original: Draft, sender: String) = request<Draft>("copyFromPrimary", edits) {
+        draft(original.accountId, original.id); put("sender", sender); expected(original.revision)
+    }.also { copy ->
+        if (copy.accountId != original.accountId || copy.threadId != original.threadId) throw MailError("wrongAccount")
+        if (copy.id.isBlank() || copy.id == original.id ||
+            copy != original.copy(id = copy.id, sendAt = null, remindAt = null, revision = 1)) throw MailError("internal")
     }
     private fun JsonObjectBuilder.expected(revision: Long?) {
         if (revision != null) put("expectedRevision", revision)

@@ -11,6 +11,12 @@ import kotlinx.serialization.Serializable
     val id: String, val provider: Provider, val email: String, val name: String,
     val aliases: List<String>, val signature: String, val sample: Boolean,
 ) { val addresses get() = listOf(email) + aliases }
+internal val Account.usesGmailSenders get() = !sample && provider == Provider.gmail
+
+/** Sending permission is separate from the addresses used to recognize a person's own mail. */
+@Serializable internal class SenderOptions(
+    val accountId: String, val email: String, val addresses: List<String>, val previousSender: String? = null,
+)
 /** Where a mailbox is read and where its mail is sent. Both servers get the app password, and only over TLS. */
 @Serializable data class MailServerSettings(
     val provider: Provider, val email: String,
@@ -173,6 +179,7 @@ class MailError(val code: String) : Exception() {
         "syncBusy" -> "Sync is in progress. Try again when it finishes."
         "addressChanged" -> "The mailbox address changed. Review it in Settings."
         "chooseSender" -> "Choose the address to reply from."
+        "senderUnavailable" -> "This From address is no longer available. Check the draft before sending."
         "offline" -> "Offline. Showing cached mail."
         "smtpLogin" -> "Sending paused. Sign in again to the outgoing server."
         "smtpUnavailable" -> "Outgoing server unavailable. Queued messages will retry."

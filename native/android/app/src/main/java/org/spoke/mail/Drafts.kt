@@ -36,6 +36,17 @@ internal fun validRecipient(entry: String): Boolean {
     return entry.substring(0, bracket).none { it in ">@" } && entry.endsWith('>') &&
         ADDRESS.matches(entry.substring(bracket + 1, entry.length - 1).trim())
 }
+
+/** After the engine reports ambiguity, offer the receiving addresses of this mailbox only.
+ * If the visible headers do not explain the ambiguity, let the engine check the selection. */
+internal suspend fun Engine.replySenders(account: Account, thread: List<Message>): List<String> {
+    val options = senderOptions(account).addresses
+    val reached = thread.lastOrNull { it.folder != "drafts" }?.run { to + cc }.orEmpty().map {
+        it.substringAfter('<').removeSuffix(">").trim()
+    }
+    val matches = options.filter { address -> reached.any { it.equals(address, true) } }
+    return if (matches.size < 2 && account.usesGmailSenders) options else matches.ifEmpty { options }
+}
 /** The engine rejects empty entries, such as the one after a trailing comma. */
 internal fun Draft.tidied(): Draft {
     fun tidy(text: String) = recipients(text).joinToString(", ")

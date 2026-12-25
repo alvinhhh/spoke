@@ -112,7 +112,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable private fun Questions(vm: Mailbox) {
     vm.senderChoice?.let { choice ->
-        Choice("Reply from", choice.options.map { it to it }, null, "This mail reached more than one of your addresses.",
+        Choice("Send from", choice.options.map { it to it }, null, null,
             { if (vm.senderChoice === choice) vm.senderChoice = null }, choice.choose)
     }
     vm.savedReply?.let { choice ->

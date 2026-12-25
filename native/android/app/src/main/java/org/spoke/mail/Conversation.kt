@@ -100,6 +100,9 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
                     Item(if (starred) "Remove star" else "Star") { vm.act(target, Mutation.star(!starred)) },
                     Item("Snooze") { more.snoozing = true },
                 ) + moveItems(vm, target) + labelItem(vm, listOf(account.id), more) + listOfNotNull(
+                    if (account.usesGmailSenders) Item("Reply from another address…", thread.isNotEmpty()) { vm.chooseAddress(account.id, Mode.reply) } else null,
+                    if (account.usesGmailSenders) Item("Reply all from another address…", thread.isNotEmpty()) { vm.chooseAddress(account.id, Mode.replyAll) } else null,
+                    if (account.usesGmailSenders) Item("Forward from another address…", thread.isNotEmpty()) { vm.chooseAddress(account.id, Mode.forward) } else null,
                     Item(ORGANIZE) { vm.organize(account.id) },
                     row?.let { Item("Change group") { more.grouping = true } },
                     Item("Summarize", thread.isNotEmpty()) { if (account.id in vm.assisted) vm.summarize() else allow = true },

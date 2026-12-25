@@ -67,8 +67,7 @@ internal sealed interface Target {
     data object Selection : Target
     data class One(val key: ThreadKey) : Target
 }
-/** A reply that could come from more than one of the person's addresses. */
-internal class SenderChoice(val options: List<String>, val choose: (String) -> Unit)
+internal class SenderChoice(val options: List<String>, val newMessage: Boolean = false, val choose: (String) -> Unit)
 internal class SavedReplyChoice(val resume: () -> Unit, val startNew: () -> Unit, val cancel: () -> Unit)
 internal class OtherReplyChoice(
     val reason: OtherReply, val open: () -> Unit, val startNew: () -> Unit, val cancel: () -> Unit,
@@ -140,8 +139,8 @@ internal class Mailbox(
         }
     }
 
-    val writing = Writing(host, engine, scope, { notice = it }) { draft ->
-        if (editor == null) edit(draft) else {
+    val writing = Writing(host, engine, scope, ::account, { notice = it }) { draft, sender ->
+        if (editor == null) account(draft.accountId)?.let { edit(it, draft, expectedSender = sender) } else {
             refreshBoxes()
             notice = Notice("The reply is in Drafts.")
         }
@@ -658,7 +657,11 @@ internal class Mailbox(
     fun compose(accountId: String, mode: Mode, sender: String? = null) =
         startEditor(accountId, mode, sender)
 
-    private fun startEditor(accountId: String, mode: Mode, sender: String?, fresh: Boolean = false, reviewed: Draft? = null) {
+    fun chooseAddress(accountId: String, mode: Mode) {
+        if (account(accountId)?.usesGmailSenders == true) startEditor(accountId, mode, null, choose = true)
+    }
+
+    private fun startEditor(accountId: String, mode: Mode, sender: String?, fresh: Boolean = false, reviewed: Draft? = null, choose: Boolean = false) {
         if (editor != null || removing) return
         val account = account(accountId) ?: return
         val key = if (mode == Mode.new) null else opened?.takeIf { it.accountId == accountId } ?: return
@@ -667,9 +670,19 @@ internal class Mailbox(
         val version = composeVersion
         fun current() = scope.isActive && version == composeVersion && editor == null &&
             this.account(accountId) == account && (key == null || opened == key)
-        val received = messages.lastOrNull { it.folder != "drafts" }
+        fun ask(options: List<String>) {
+            if (!current()) return
+            senderChoice = SenderChoice(options, newMessage = mode == Mode.new) {
+                if (current() && it in options) compose(accountId, mode, it)
+            }
+        }
         work {
             if (!current()) return@work
+            if ((mode == Mode.new || choose) && sender == null && account.usesGmailSenders) {
+                val options = engine.senderOptions(account).addresses
+                if (!current()) return@work
+                if (choose || options.size > 1) { ask(options); return@work }
+            }
             try {
                 val reply = if (!fresh && key != null && (mode == Mode.reply || mode == Mode.replyAll))
                     engine.beginReply(key, mode, sender) else null
@@ -695,16 +708,12 @@ internal class Mailbox(
                         startNew = { if (current()) startEditor(accountId, mode, sender, fresh = true) },
                         cancel = { if (current()) clearCompose() },
                     )
-                } else edit(account, draft, alreadySaved = reply?.resumed == true)
+                } else edit(account, draft, alreadySaved = reply?.resumed == true, expectedSender = sender)
             } catch (e: MailError) {
                 if (!current()) return@work
                 if (e.code == "chooseSender" && (fresh || reviewed != null)) throw MailError("conflict")
                 if (e.code != "chooseSender" || sender != null) throw e
-                val addressed = received?.to.orEmpty() + received?.cc.orEmpty()
-                // The engine sends connected mail from the main address only.
-                val options = if (!account.sample) listOf(account.email)
-                    else account.addresses.filter { address -> addressed.any { it.equals(address, ignoreCase = true) } }.ifEmpty { account.addresses }
-                senderChoice = SenderChoice(options) { if (current()) compose(accountId, mode, it) }
+                ask(engine.replySenders(account, messages))
             }
         }
     }
@@ -744,13 +753,23 @@ internal class Mailbox(
     fun copyDraft(current: Editor? = editor, revision: Long? = current?.draft?.revision) {
         if (current == null || editor !== current || current.draft.revision != revision) return
         val old = current.draft
+        val address = current.previousSender ?: current.from
         current.recover { copy ->
             if (!scope.isActive || editor !== current || current.draft !== old) return@recover
-            edit(current.account, copy, expectedSender = current.from)
-            editor?.tracking?.adopt(current.tracking)
+            edit(current.account, copy, expectedSender = address)
+            if (copy.threadId == old.threadId && current.previousSender == null) editor?.tracking?.adopt(current.tracking)
             refreshBoxes()
             if (old.threadId != null && copy.threadId == null)
                 notice = Notice("Saved as a new message outside the original conversation. Check Sent before sending.")
+        }
+    }
+    fun copyFromPrimary(current: Editor, revision: Long) {
+        if (editor !== current || current.draft.revision != revision || account(current.account.id) != current.account) return
+        current.copyFromPrimary { copy ->
+            if (scope.isActive && editor === current && account(current.account.id) == current.account) {
+                edit(current.account, copy, expectedSender = current.account.email)
+                refreshBoxes()
+            }
         }
     }
     /** For a draft that was also changed on another device. */

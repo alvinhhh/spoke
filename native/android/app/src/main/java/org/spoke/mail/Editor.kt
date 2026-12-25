@@ -31,28 +31,41 @@ internal enum class Assist { Closed, Asking, Writing, Reviewing }
 internal class Editor(
     private val host: Host, val engine: Engine, private val scope: CoroutineScope,
     val account: Account, draft: Draft, alreadySaved: Boolean = draft.revision > 0,
-    private val expectedSender: String? = null, private val notify: (Notice) -> Unit,
+    private var expectedSender: String? = null, private val notify: (Notice) -> Unit,
 ) {
     var draft by mutableStateOf(draft); private set
     /** The address the engine will send from. */
     var from by mutableStateOf(""); private set
     var senderUnavailable by mutableStateOf(false); private set
+    /** Only a saved draft with a confirmed, unavailable address can be copied from the primary. */
+    var previousSender by mutableStateOf<String?>(null); private set
 
     private fun resolveSender() {
+        from = ""
+        previousSender = null
         senderUnavailable = false
         scope.launch {
             try {
                 if (draft.accountId != account.id) throw MailError("wrongAccount")
                 val address = engine.identity(draft)
-                if (expectedSender != null && !expectedSender.equals(address, ignoreCase = true)) throw MailError("wrongAccount")
-                from = account.addresses.firstOrNull { it.isNotBlank() && it.equals(address, ignoreCase = true) }
-                    ?: throw MailError("wrongAccount")
+                if (expectedSender != null && !address.equals(expectedSender, ignoreCase = true)) throw MailError("wrongAccount")
+                val options = engine.senderOptions(account, draft.id.takeIf { stored >= 0 })
+                if (options.previousSender != null) {
+                    if (!address.equals(options.previousSender, true)) throw MailError("wrongAccount")
+                    expectedSender = address
+                    previousSender = address
+                    senderUnavailable = true
+                    return@launch
+                }
+                if (address.isBlank() || options.addresses.none { it.equals(address, true) }) throw MailError("wrongAccount")
+                from = address
+                expectedSender = address
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { senderUnavailable = true }
         }
     }
 
-    fun retrySender() { if (senderUnavailable) resolveSender() }
+    fun retrySender() { if (senderUnavailable && !finished && !busy) resolveSender() }
 
     var busy by mutableStateOf(false); private set
     var importing by mutableIntStateOf(0); private set
@@ -166,7 +179,8 @@ internal class Editor(
     /** Keep the local edits, even if the original has been sent or deleted. */
     fun recover(open: (Draft) -> Unit) {
         if (finished || busy) return
-        if (from.isEmpty()) { retrySender(); return }
+        val address = previousSender ?: from
+        if (address.isEmpty()) { retrySender(); return }
         if (importing > 0) { notify(Notice("Wait for files to finish loading before copying.")); return }
         if (tracking.loading) { notify(Notice("Wait for delivery options to load before copying.")); return }
         // Block flushes already scheduled on the host, then wait for any write in flight.
@@ -175,9 +189,25 @@ internal class Editor(
             try {
                 writing.withLock {
                     if (finished) return@work
-                    val copy = engine.recoverDraft(draft, from)
+                    val copy = engine.recoverDraft(draft, address)
                     if (!finished) open(copy)
                 }
+            } finally { recovering = false }
+        }
+    }
+
+    fun copyFromPrimary(open: (Draft) -> Unit) {
+        val sender = previousSender ?: return
+        if (finished || busy || stored < 0) return
+        if (importing > 0) { notify(Notice("Wait for files to finish loading before copying.")); return }
+        work {
+            if (!store()) return@work
+            if (!tracking.settle()) { notify(Notice("Couldn’t save delivery options.")); return@work }
+            if (finished || importing > 0) return@work
+            recovering = true
+            try {
+                val copy = engine.copyFromPrimary(draft, sender)
+                if (!finished) open(copy)
             } finally { recovering = false }
         }
     }
@@ -197,6 +227,7 @@ internal class Editor(
         if (!store()) return@work
         if (!tracking.store()) { notify(Notice("Not sent. ${tracking.trouble}")); return@work }
         val item = try { engine.queue(draft, from, expectedRevision = stored) } catch (e: MailError) {
+            if (e.code == "senderUnavailable") resolveSender()
             if (e.code != "conflict") throw e
             // Another window can also have committed an edit since our save.
             val provider = try { engine.deliveryIssues(account.id).drafts.any { it.draftId == draft.id && it.state == "conflict" } }

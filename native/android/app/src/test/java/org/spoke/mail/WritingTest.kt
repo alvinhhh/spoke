@@ -113,7 +113,8 @@ class WritingTest {
         val engine = Engine(bridge, 1, StandardTestDispatcher(scope.testScheduler))
         val notices = mutableListOf<String>()
         val opened = mutableListOf<Draft>()
-        val writing = Writing(host, engine, host.scope, { notices += it.text }) { opened += it }
+        val writing = Writing(host, engine, host.scope, { id -> fake.accounts.find { it.id == id } },
+            { notices += it.text }) { draft, _ -> opened += draft }
         val work = fake.accounts.first { it.id == "work" }
         /** The one sample message that this account sent. */
         val sent = fake.messages.first { it.id == "w4" }
@@ -329,6 +330,24 @@ class WritingTest {
         assertNull(f.writing.asking)
         assertEquals("studio@northwind.example", f.fake.operations("compose").last().text("sender"))
         assertEquals(quote, f.opened.single().key)
+    }
+
+    @Test fun preparedGmailReplyOffersVerifiedReceivingAddressesOnly() = runTest {
+        val f = Fixture(this)
+        val alternate = "prints@press.example"
+        val gmail = f.work.copy(provider = Provider.gmail, sample = false)
+        f.fake.accounts[f.fake.accounts.indexOf(f.work)] = gmail
+        f.fake.gmailAlternates["work"] = listOf(alternate, "other@press.example")
+        f.fake.deliver(f.fake.thread(quote).last().copy(to = listOf(gmail.email), cc = listOf(alternate)))
+        val reply = ready(f)
+        f.writing.use(reply); runCurrent()
+        assertSame(reply, f.writing.asking)
+        assertEquals(listOf(gmail.email, alternate), reply.senders)
+        assertTrue(f.bridge.asked("applySuggestion").isEmpty())
+        f.writing.use(reply, alternate); runCurrent()
+        assertEquals(alternate, f.engine.identity(f.opened.single()))
+        assertEquals(quote, f.opened.single().key)
+        assertTrue(f.fake.operations("queue").isEmpty())
     }
 
     @Test fun dismissedReplyStaysUntilTheEngineKnowsAndDoesNotReturn() = runTest {

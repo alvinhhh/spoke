@@ -19,7 +19,8 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val messages = mutableListOf<Message>()
     val drafts = linkedMapOf<String, Draft>()
     private val retired = mutableSetOf<String>()
-    private val recoveredSenders = mutableMapOf<String, String>()
+    val gmailAlternates = mutableMapOf<String, List<String>>()
+    val draftSenders = mutableMapOf<String, String>()
     val outbox = linkedMapOf<String, Outbox>()
     val issues = mutableMapOf<String, DeliveryIssues>()
     val reminders = mutableListOf<Pair<String, Reminder>>()
@@ -121,14 +122,34 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             put("resumed", false)
             put("recipientsChanged", false)
         }
-        "identity" -> json(recoveredSenders[request.draft().id] ?: account(request.text("accountId")).email)
+        "identity" -> json(draftSenders[request.draft().id] ?: account(request.text("accountId")).email)
+        "senderOptions" -> {
+            val mailbox = account(request.text("accountId"))
+            if (!mailbox.usesGmailSenders) throw MailError("invalid")
+            val addresses = listOf(mailbox.email) + gmailAlternates[mailbox.id].orEmpty()
+            val previous = request.maybe("draftId")?.let { id ->
+                if (drafts[id]?.accountId != mailbox.id) throw MailError("wrongAccount")
+                draftSenders[id]?.takeUnless { it in addresses }
+            }
+            json(SenderOptions(mailbox.id, mailbox.email, addresses, previous))
+        }
+        "copyFromPrimary" -> {
+            val id = request.text("draftId")
+            val original = drafts[id] ?: throw MailError("unavailable")
+            val mailbox = account(request.text("accountId"))
+            val sender = request.text("sender")
+            if (original.accountId != mailbox.id || sender != draftSenders[id] ||
+                sender == mailbox.email || sender in gmailAlternates[mailbox.id].orEmpty()) throw MailError("wrongAccount")
+            request.checkRevision(id)
+            json(save(original.copy(id = "copy-${++ids}", sendAt = null, remindAt = null, revision = 1)))
+        }
         "recoverDraft" -> {
             val old = request.draft()
             val sender = request.text("sender")
-            if (sender !in account(old.accountId).addresses) throw MailError("wrongAccount")
+            if (sender !in account(old.accountId).addresses && sender != draftSenders[old.id]) throw MailError("wrongAccount")
             val saved = save(old.copy(id = "copy-${++ids}", threadId = old.threadId.takeUnless { old.id in retired },
                 sendAt = null, remindAt = null, revision = 1))
-            recoveredSenders[saved.id] = sender
+            draftSenders[saved.id] = sender
             json(saved)
         }
         "save" -> {
@@ -345,14 +366,18 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         val account = account(request.text("accountId"))
         val signature = if (account.signature.isEmpty()) "" else "\n\n-- \n${account.signature}"
         val draft = Draft("draft-${++ids}", account.id, body = signature)
+        request.maybe("sender")?.let { draftSenders[draft.id] = it }
         if (request.text("mode") == "new") return json(draft)
         val last = thread(request.thread()).last()
-        val own = last.to.filter { it in account.addresses }
+        val addresses = if (account.usesGmailSenders) listOf(account.email) + gmailAlternates[account.id].orEmpty() else account.addresses
+        val own = if (account.usesGmailSenders) (last.to + last.cc).filter { it in addresses }.distinct()
+            else last.to.filter { it in addresses }
         if (own.size > 1 && request.maybe("sender") == null) throw MailError("chooseSender")
+        if (account.usesGmailSenders && own.size == 1 && request.maybe("sender") == null) draftSenders[draft.id] = own.single()
         return json(when (request.text("mode")) {
             "forward" -> draft.copy(subject = "Fwd: ${last.subject}", body = "$signature\n\n---------- Forwarded message ----------\n${last.body}", attachments = last.attachments)
             else -> draft.copy(threadId = last.threadId, to = last.from, subject = "Re: ${last.subject}",
-                cc = if (request.text("mode") == "replyAll") (last.to + last.cc - account.addresses.toSet()).joinToString(", ") else "")
+                cc = if (request.text("mode") == "replyAll") (last.to + last.cc - addresses.toSet()).joinToString(", ") else "")
         })
     }
     private fun JsonObject.checkRevision(id: String) {

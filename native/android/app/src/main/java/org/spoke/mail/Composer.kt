@@ -150,6 +150,10 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)) {
+            if (!editor.account.sample && editor.from.isNotEmpty() && !editor.from.equals(editor.account.email, true)) {
+                Text("Through ${editor.account.email}", Modifier.padding(horizontal = Edge, vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            }
             Problems(vm, editor)
             TrackingProblem(editor.tracking)
             Fields(editor, enabled)
@@ -224,12 +228,18 @@ private object AddressSize : TextAutoSize {
 @Composable private fun Sender(editor: Editor, sample: Boolean) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val style = MaterialTheme.typography.titleMedium.copy(lineHeight = 1.3.em)
-    val status = if (editor.senderUnavailable) "Sender unavailable" else if (editor.from.isEmpty()) "Checking sender…" else null
+    val status = when {
+        editor.previousSender != null -> null
+        editor.senderUnavailable -> "Sender unavailable"
+        editor.from.isEmpty() -> "Checking sender…"
+        else -> null
+    }
+    val address = editor.previousSender ?: editor.from
     val column = valueColumn()
     if (column == null) {
         Text(buildAnnotatedString {
             if (status == null) withStyle(SpanStyle(quiet)) { append("From ") }
-            append(status ?: editor.from)
+            append(status ?: address)
         }, Modifier.heightIn(max = 64.dp).semantics {
             heading()
             // Large text leaves the bar no second line, so here only a screen reader says it.
@@ -237,7 +247,7 @@ private object AddressSize : TextAutoSize {
         }, autoSize = TextAutoSize.StepBased(10.sp, 16.sp), maxLines = 2, style = style)
         return
     }
-    val spoken = status ?: "From ${editor.from}"
+    val spoken = status ?: "From $address"
     // As tall as the bar. The address gets what the line above it leaves.
     Column(Modifier.heightIn(max = 64.dp)) {
         if (sample) Text(SAMPLE, Modifier.padding(start = column - BarText), quiet, style = MaterialTheme.typography.bodySmall,
@@ -246,7 +256,7 @@ private object AddressSize : TextAutoSize {
         HStack(Modifier.clearAndSetSemantics { heading(); text = AnnotatedString(spoken) }) {
             Text("From", Modifier.alignByBaseline().widthIn(min = column - BarText).padding(end = 8.dp), quiet,
                 style = MaterialTheme.typography.bodyMedium, maxLines = 1)
-            Text(status ?: editor.from, Modifier.weight(1f).alignByBaseline(), autoSize = AddressSize, maxLines = 2, style = style)
+            Text(status ?: address, Modifier.weight(1f).alignByBaseline(), autoSize = AddressSize, maxLines = 2, style = style)
         }
     }
 }
@@ -255,12 +265,16 @@ private object AddressSize : TextAutoSize {
     val edge = Modifier.padding(horizontal = Edge)
     val draft = editor.draft
     var deleting by remember(editor, draft.revision) { mutableStateOf(false) }
-    if (editor.senderUnavailable) {
+    if (editor.previousSender != null && editor.problem != "conflict") {
+        Problem("This From address is no longer available. A copy keeps the original in Drafts and drops scheduling, reminders and tracking.",
+            edge, "Copy using ${editor.account.email}", "Check again" to editor::retrySender) { vm.copyFromPrimary(editor, draft.revision) }
+    } else if (editor.senderUnavailable && editor.previousSender == null) {
         Problem("Couldn’t verify the From address.", edge, "Try again", perform = editor::retrySender)
     }
     when (val code = editor.problem) {
         null -> {}
-        "conflict" -> Problem("Not saved. This draft was changed, sent or deleted in another window.", edge, "Copy to new draft") {
+        "conflict" -> Problem("Not saved. This draft was changed, sent or deleted in another window.", edge,
+            "Copy to new draft") {
             vm.copyDraft(editor, draft.revision)
         }
         else -> Problem("Not saved. ${MailError(code).description}", edge, "Try again", perform = editor::flush)
@@ -268,7 +282,7 @@ private object AddressSize : TextAutoSize {
     when (vm.trouble(draft.accountId, draft.id)) {
         "conflict" -> Problem("This draft was also changed on another device.", edge, "Keep both versions", "Delete this version" to { deleting = true }, vm::keepBoth)
         "missing" -> Problem(MISSING_DRAFT, edge, "Upload again", "Open Sent" to { vm.openSent(draft.accountId) }) { vm.upload(draft.accountId, draft.id) }
-        "rejected" -> Problem(REJECTED_DRAFT, edge, "Try again") { vm.upload(draft.accountId, draft.id) }
+        "rejected" -> if (editor.previousSender == null) Problem(REJECTED_DRAFT, edge, "Try again") { vm.upload(draft.accountId, draft.id) }
     }
     if (deleting) Confirm("Delete this version?", "The version from the other device stays in your drafts at the provider.", "Delete",
         { deleting = false }) { vm.discardDraft(editor, draft.revision) }

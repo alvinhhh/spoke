@@ -12,12 +12,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** A reply that was written before anyone asked. It can only become a draft in the account and thread of [key]. */
-internal class PreparedReply(val key: ThreadKey, val review: Review)
+internal class PreparedReply(val key: ThreadKey, val review: Review) {
+    var senders: List<String> = emptyList()
+}
 
 /** Writing help for one open store. [open] shows a draft that was just made. */
 internal class Writing(
     private val host: Host, private val engine: Engine, private val scope: CoroutineScope,
-    private val notify: (Notice) -> Unit, private val open: (Draft) -> Unit,
+    private val account: (String) -> Account?, private val notify: (Notice) -> Unit, private val open: (Draft, String?) -> Unit,
 ) {
     val search = SearchDescription(engine, scope)
 
@@ -59,19 +61,27 @@ internal class Writing(
 
     /** Puts the reply in a new draft of its own thread and opens that. No other draft changes. */
     fun use(reply: PreparedReply, sender: String? = null) {
-        if (using) return
+        if (using || prepared !== reply || sender != null && sender !in reply.senders) return
+        val mailbox = account(reply.key.accountId) ?: return
         using = true; asking = null
         host.scope.launch {
             try {
-                val blank = engine.compose(reply.key.accountId, Mode.reply, reply.key.threadId, sender)
-                val draft = engine.applySuggestion(reply.review.proposal.proposalId, blank, expectedRevision = -1)
-                remove(reply); open(draft)
-            } catch (e: MailError) {
-                when {
-                    e.code == "chooseSender" && sender == null -> asking = reply
-                    e.code in setOf("conflict", "unavailable") -> { remove(reply); notify(Notice("This reply is out of date. No draft was created.")) }
-                    else -> notify(Notice(e.writing()))
+                val blank = try { engine.compose(reply.key.accountId, Mode.reply, reply.key.threadId, sender) }
+                catch (e: MailError) {
+                    if (e.code != "chooseSender" || sender != null) throw e
+                    val options = engine.replySenders(mailbox, reply.review.thread)
+                    if (prepared === reply && account(reply.key.accountId) == mailbox) {
+                        reply.senders = options
+                        asking = reply
+                    }
+                    return@launch
                 }
+                val draft = engine.applySuggestion(reply.review.proposal.proposalId, blank, expectedRevision = -1)
+                remove(reply); open(draft, sender)
+            } catch (e: MailError) {
+                if (e.code in setOf("conflict", "unavailable")) {
+                    remove(reply); notify(Notice("This reply is out of date. No draft was created."))
+                } else notify(Notice(e.writing()))
             } finally { using = false }
         }
     }
@@ -86,19 +96,13 @@ internal class Writing(
     }
 }
 
-/** The addresses a reply can come from. The engine sends connected mail from the main address only. */
-private fun Account.senders(thread: List<Message>): List<String> {
-    val reached = thread.lastOrNull { it.folder != "drafts" }?.run { to + cc }.orEmpty()
-    return if (!sample) listOf(email) else addresses.filter { own -> reached.any { it.contains(own, true) } }.ifEmpty { addresses }
-}
-
 /** Asks for a reply while a thread is on screen and its mailbox allows suggestions. */
 @Composable internal fun PrepareReply(vm: Mailbox, writing: Writing, account: Account, key: ThreadKey) {
     val thread = vm.messages
     val allowed = account.id in vm.assisted
     LaunchedEffect(key, thread, allowed) { if (allowed) writing.prepare(key, thread) }
     writing.asking?.takeIf { it.key == key }?.let { reply ->
-        Choice("Reply from", account.senders(reply.review.thread).map { it to it }, null, "This mail reached more than one of your addresses.",
+        Choice("Reply from", reply.senders.map { it to it }, null, null,
             { writing.asking = null }) { writing.use(reply, it) }
     }
 }

@@ -80,3 +80,25 @@ internal suspend fun ContentResolver.export(uri: Uri, file: Attachment) = withCo
         requireNotNull(openOutputStream(uri, "wt")).use { it.write(Base64.getDecoder().decode(file.data)) }
     } catch (_: OutOfMemoryError) { throw MailError("memory") }
 }
+
+/** The picker can return after a rotation, a sync or a change of mailbox. Only the
+ * random request ID goes into Android saved state. A process restart cancels it. */
+internal class FilePicker {
+    private var pending: Choice? = null
+    private class Choice(val request: String, val account: String, val message: String, val index: Int, val version: String)
+
+    fun begin(message: Message, index: Int): String? {
+        val file = message.fileAt(index) ?: return null
+        val request = java.util.UUID.randomUUID().toString()
+        pending = Choice(request, message.accountId, message.id, index, file.version)
+        return request
+    }
+
+    fun take(request: String?, message: Message): Int? {
+        val choice = pending?.takeIf { it.request == request } ?: return null
+        pending = null
+        if (choice.account != message.accountId || choice.message != message.id ||
+            choice.version != message.fileAt(choice.index)?.version) return null
+        return choice.index
+    }
+}

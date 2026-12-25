@@ -25,6 +25,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import android.text.format.Formatter
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -271,21 +272,39 @@ internal fun Message.route() = buildString {
 }
 
 @Composable private fun Files(vm: Mailbox, message: Message) {
-    var saving by rememberSaveable { mutableStateOf<Int?>(null) }
+    var saving by rememberSaveable { mutableStateOf<String?>(null) }
     val destination = rememberLauncherForActivityResult(CreateDocument("application/octet-stream")) { uri ->
-        saving?.let { if (uri != null) vm.export(message, it, uri) }
+        vm.export(saving, message, uri)
         saving = null
     }
     val colors = MaterialTheme.colorScheme
     message.attachments.forEachIndexed { index, file ->
         val name = safeFileName(file.name)
+        val info = message.fileAt(index)
         HStack(Modifier.padding(horizontal = Edge, vertical = 4.dp).fillMaxWidth().clip(MaterialTheme.shapes.medium)
             .border(1.dp, colors.outlineVariant, MaterialTheme.shapes.medium)
-            .clickable(onClickLabel = "Save file") { saving = index; destination.launch(name) }
+            .clickable(enabled = info != null && saving == null, onClickLabel = "Save file") {
+                val request = vm.chooseFile(message, index) ?: return@clickable
+                saving = request
+                try { destination.launch(name) }
+                catch (_: android.content.ActivityNotFoundException) {
+                    vm.export(request, message, null)
+                    saving = null
+                    vm.notice = Notice("No file picker is available.")
+                }
+            }
             .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
             Icon(Symbols.Attach, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-            Rest(name, MaterialTheme.typography.bodyMedium)
-            Text("Save", color = colors.primary, style = MaterialTheme.typography.labelLarge)
+            Column(Modifier.weight(1f)) {
+                Text(name, style = MaterialTheme.typography.bodyMedium)
+                info?.let {
+                    Text(Formatter.formatShortFileSize(LocalContext.current, it.bytes),
+                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            Text(if (info == null) "Unavailable" else "Save",
+                color = if (info == null) colors.onSurfaceVariant else colors.primary,
+                style = MaterialTheme.typography.labelLarge)
         }
     }
 }

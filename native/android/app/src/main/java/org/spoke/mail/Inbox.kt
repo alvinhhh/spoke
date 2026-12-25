@@ -15,7 +15,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -95,7 +94,7 @@ import kotlinx.coroutines.launch
         // Keep keyed rows stable. Sliding neighbors would obscure a message restored by Undo.
         sections.entries.forEachIndexed { index, (title, group) ->
             item("section $title", "section") {
-                Heading(title, Modifier.padding(horizontal = Edge).padding(top = if (index == 0) 8.dp else 24.dp, bottom = 4.dp))
+                Heading(title, Modifier.padding(horizontal = Edge).padding(top = if (index == 0) 4.dp else 16.dp, bottom = 4.dp))
             }
             items(group, { arrayListOf(it.accountId, it.threadId) }, { "row" }) { row ->
                 MailRow(vm, row, clock.place(row.at, now).second, clock.full(row.at), split && row.key == vm.opened, Modifier)
@@ -146,15 +145,15 @@ private fun LazyListScope.end(vm: Mailbox) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun ListTitle(vm: Mailbox, choose: () -> Unit) {
     val mail = vm.place == Place.Mail
-    TopAppBar(title = {
+    TopAppBar(expandedHeight = 56.dp, title = {
         HStack(Modifier.clip(MaterialTheme.shapes.small).clickable(onClickLabel = "Choose an account or mailbox", role = Role.Button, onClick = choose)
             .semantics { heading() }.heightIn(min = 48.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             HStack(Modifier.weight(1f, fill = false).heightIn(max = 64.dp)) {
                 // Long names shrink to one line, because the bar cannot grow with the text.
                 Text(if (mail) vm.folder.title else vm.place.name, Modifier.weight(1f, fill = false).alignByBaseline(),
-                    autoSize = TextAutoSize.StepBased(14.sp, 28.sp), style = MaterialTheme.typography.headlineMedium.copy(lineHeight = 1.25.em), maxLines = 1)
+                    autoSize = TextAutoSize.StepBased(14.sp, 20.sp), style = MaterialTheme.typography.titleLarge.copy(lineHeight = 1.25.em), maxLines = 1)
             }
-            Icon(Icons.Default.ArrowDropDown, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.padding(start = 4.dp).size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }, actions = {
         if (mail) Action(Icons.Outlined.Search, "Search", onClick = vm::openSearch)
@@ -298,7 +297,7 @@ private fun Mailbox.notes(): List<Note> = buildList {
                 )
             }) {
             // The box itself has a 2dp margin, so its edge meets the text edge.
-            if (selecting) Checkbox(chosen, onCheckedChange = null, Modifier.padding(start = Edge - 2.dp, top = 12.dp))
+            if (selecting) Checkbox(chosen, onCheckedChange = null, Modifier.padding(start = Edge - 2.dp, top = 6.dp))
             Entry(vm, row.accountId, row.sender, row.subject.ifBlank { "No subject" }, Modifier.padding(start = start, end = Edge),
                 row.preview.takeUnless { settings.compact }, time, fullTime, row.unread, row.count, row.hasAttachments, row.starred, dot = !selecting, hasDraft = row.hasDraft)
         }

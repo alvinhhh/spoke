@@ -28,6 +28,28 @@ class MailboxTest {
         to = listOf("alex@northwind.example"), cc = emptyList(), subject = "Subject $index", body = "Body", at = at, unread = false, starred = false,
         folder = "inbox", labels = emptyList(), attachments = emptyList(), revision = "1")
 
+    @Test fun aFilePickerResultOnlyAppliesToTheOriginalPartOnce() {
+        val picker = FilePicker()
+        val message = mail(0, 1).copy(attachments = listOf(Attachment("terms.txt", "text/plain")),
+            attachmentInfo = listOf(AttachmentInfo(3, "version-a")))
+        assertNull(picker.begin(message, -1))
+        assertNull(picker.begin(message, 1))
+        assertNull(picker.begin(message.copy(attachmentInfo = emptyList()), 0))
+        assertNull(picker.begin(message.copy(attachmentInfo = listOf(null)), 0))
+        val old = picker.begin(message, 0)
+        val valid = picker.begin(message, 0)
+        assertNull(picker.take(old, message))
+        assertEquals(0, picker.take(valid, message.copy(unread = false, revision = "2")))
+        assertNull(picker.take(valid, message))
+        for (other in listOf(message.copy(accountId = "personal"), message.copy(id = "other"),
+            message.copy(attachmentInfo = listOf(AttachmentInfo(3, "version-b"))))) {
+            val key = picker.begin(message, 0)
+            assertNull(picker.take(key, other))
+            assertNull(picker.take(key, message))
+        }
+        assertNull(FilePicker().take(picker.begin(message, 0), message))
+    }
+
     // Selection
 
     @Test fun bulkActionsReachOnlyMailThatIsStillListed() = runTest {

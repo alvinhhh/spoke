@@ -83,7 +83,7 @@ internal fun Mailbox.listAccountName(id: String): String {
         rememberTooltipState(), modifier, content = content)
 
 @Composable internal fun Action(icon: ImageVector, name: String, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) =
-    Hint(name, modifier) { IconButton(onClick, enabled = enabled) { Icon(icon, name) } }
+    Hint(name, modifier) { IconButton(onClick, enabled = enabled) { Icon(icon, name, Modifier.size(22.dp)) } }
 
 /** A bar on the page's own surface. A line as wide as the text appears once something scrolls under it. */
 @Composable internal fun Bar(scrolled: Boolean, inset: Dp = Edge, content: @Composable () -> Unit) = Column {
@@ -93,7 +93,7 @@ internal fun Mailbox.listAccountName(id: String): String {
 
 /** The step that finishes what a screen is for. There is one at a time. */
 @Composable internal fun MainButton(text: String, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) =
-    Button(onClick, modifier, enabled, colors = ButtonDefaults.buttonColors(MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.onSecondary)) { Text(text) }
+    Button(onClick, modifier, enabled, shape = MaterialTheme.shapes.small, colors = ButtonDefaults.buttonColors(MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.onSecondary)) { Text(text) }
 
 /** Text that takes the rest of a line. It begins where the line does, even when it runs the other way. */
 @Composable internal fun RowScope.Rest(text: String, style: TextStyle, modifier: Modifier = Modifier, color: Color = Color.Unspecified, lines: Int = Int.MAX_VALUE) =
@@ -114,40 +114,41 @@ internal fun Mailbox.listAccountName(id: String): String {
     val lines = if (large) 2 else 1
     val name = if (vm.filter == null && vm.accounts.size > 1) vm.listAccountName(accountId) else ""
     // Split panes are at least 360dp wide. Keep the sender readable when the metadata would crowd it.
-    val separate = large || name.isNotEmpty() && (name.length > 12 || '@' in name ||
-        minOf(LocalConfiguration.current.screenWidthDp, 360) < 320 * scale)
+    val separate = large || name.length > 12 || '@' in name ||
+        minOf(LocalConfiguration.current.screenWidthDp, 360) < (if (hasDraft || copies != null) 340 else 320) * scale
     @Composable fun Time() { if (time.isNotEmpty()) Text(time, Modifier.semantics { contentDescription = fullTime }, quiet,
         style = type.bodySmall.copy(fontFeatureSettings = "tnum"), maxLines = 1) }
     @Composable fun Marks() {
-        if (files) Icon(Symbols.Attach, "Has files", Modifier.size(16.dp), tint = quiet)
+        if (files) Icon(Symbols.Attach, "Has files", Modifier.size(15.dp), tint = quiet)
         if (starred) Icon(Icons.Default.Star, "Starred", Modifier.size(16.dp), tint = LocalPalette.current.star)
     }
-    val end = Arrangement.spacedBy(8.dp)
-    Column(modifier.fillMaxWidth().padding(vertical = 12.dp)) {
-        HStack(if (unread && dot) Modifier.unreadDot(LocalPalette.current.unread) else Modifier, end) {
+    val end = Arrangement.spacedBy(6.dp)
+    Column(modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 6.dp)) {
+        HStack(if (unread && dot) Modifier.unreadDot(LocalPalette.current.unread) else Modifier, end,
+            verticalAlignment = Alignment.CenterVertically) {
             HStack(Modifier.weight(1f).alignByBaseline()) {
                 Text(title, Modifier.weight(1f, fill = false).alignByBaseline(), maxLines = lines, overflow = TextOverflow.Ellipsis,
-                    style = type.titleMedium.copy(fontWeight = if (unread) FontWeight.Bold else FontWeight.Normal))
+                    style = type.titleMedium.copy(fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal))
                 if (copies != null) Text(copies, Modifier.padding(start = 6.dp).alignByBaseline(), quiet, style = type.labelMedium)
                 if (count > 1) Text("$count", Modifier.padding(start = 6.dp).alignByBaseline().semantics { contentDescription = "$count messages" },
                     quiet, style = type.bodySmall)
+                if (hasDraft && !separate) Text("Draft", Modifier.padding(start = 6.dp).alignByBaseline(),
+                    LocalPalette.current.unread, style = type.labelMedium)
             }
             if (!separate) {
                 if (name.isNotEmpty()) Text(name, Modifier.alignByBaseline(), quiet, style = type.bodySmall)
+                Marks()
                 if (time.isNotEmpty()) Box(Modifier.alignByBaseline()) { Time() }
             }
         }
         if (separate) FlowRow(Modifier.fillMaxWidth(), end, itemVerticalAlignment = Alignment.CenterVertically) {
             if (name.isNotEmpty()) Text(name, color = quiet, style = type.bodySmall)
-            Time()
+            if (hasDraft) Text("Draft", color = LocalPalette.current.unread, style = type.labelMedium)
             Marks()
+            Time()
         }
-        HStack(horizontalArrangement = end, verticalAlignment = Alignment.CenterVertically) {
-            if (hasDraft) Text("Draft", color = quiet, style = type.labelMedium)
-            Rest(detail, type.bodyMedium, lines = lines)
-            if (!separate) Marks()
-        }
-        if (preview != null) Text(preview, color = quiet, style = type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
+        Text(detail, style = if (unread) type.titleSmall else type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
+        if (!preview.isNullOrBlank()) Text(preview, color = quiet, style = type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
     }
 }
 

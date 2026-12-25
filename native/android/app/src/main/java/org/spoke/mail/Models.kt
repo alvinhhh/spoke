@@ -35,6 +35,9 @@ import kotlinx.serialization.Serializable
     val offline: Boolean, val version: Long,
 )
 @Serializable data class Attachment(val name: String, val mime: String, val data: String = "")
+@Serializable data class AttachmentInfo(val bytes: Long, val version: String) {
+    override fun toString() = "AttachmentInfo(<redacted>)"
+}
 @Serializable data class BodyRun(val start: Int, val length: Int, val style: Int)
 @Serializable data class Message(
     val accountId: String, val id: String, val threadId: String, val internetId: String = "",
@@ -46,7 +49,13 @@ import kotlinx.serialization.Serializable
     val labels: List<String>, val attachments: List<Attachment>, val revision: String,
     val bodyRuns: List<BodyRun> = emptyList(), val remoteImages: Int = 0,
     val suspectedTrackers: Int = 0, val receiptRequested: Boolean = false,
-) { val sender get() = senderName.ifBlank { from } }
+    val attachmentInfo: List<AttachmentInfo?> = emptyList(),
+) {
+    val sender get() = senderName.ifBlank { from }
+    fun fileAt(index: Int): AttachmentInfo? = attachmentInfo.getOrNull(index)?.takeIf {
+        attachmentInfo.size == attachments.size && it.bytes >= 0 && it.version.isNotBlank()
+    }
+}
 @Serializable data class Draft(
     val id: String, val accountId: String, val threadId: String? = null,
     val to: String = "", val cc: String = "", val bcc: String = "",

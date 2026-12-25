@@ -140,8 +140,11 @@ internal class Engine internal constructor(
     suspend fun thread(key: ThreadKey) = request<List<Message>>("thread") { thread(key) }.also { messages ->
         if (messages.any { it.accountId != key.accountId || it.threadId != key.threadId }) throw MailError("wrongAccount")
     }
-    suspend fun attachment(id: String, messageId: String, index: Int) = request<Attachment>("attachment") {
-        account(id); put("messageId", messageId); put("index", index)
+    suspend fun attachment(message: Message, index: Int): Attachment {
+        val file = message.fileAt(index) ?: throw MailError("conflict")
+        return request<Attachment>("attachment") {
+            account(message.accountId); put("messageId", message.id); put("index", index); put("fileVersion", file.version)
+        }
     }
     suspend fun mutate(keys: List<ThreadKey>, action: Mutation) = request<Receipt>("mutate", edits) {
         put("keys", codec.encodeToJsonElement(keys)); put("action", codec.encodeToJsonElement(action))

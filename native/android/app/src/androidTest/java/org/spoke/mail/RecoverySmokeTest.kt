@@ -152,8 +152,15 @@ class RecoverySmokeTest {
         assertFalse(proposal.message.contains("800"))
         assertEquals(listOf("q2"), proposal.sourceIds)
         val source = proposal.sourceIds.single()
-        expectError("unavailable") { engine.attachment("personal", source, 0) }
-        val file = engine.attachment("work", source, 0)
+        val message = engine.thread(ThreadKey("work", "quote")).single { it.id == source }
+        val info = requireNotNull(message.fileAt(0))
+        assertTrue(message.attachments.first().data.isEmpty())
+        expectError("unavailable") { engine.attachment(message.copy(accountId = "personal"), 0) }
+        expectError("conflict") {
+            engine.attachment(message.copy(attachmentInfo = listOf(info.copy(version = "stale"))), 0)
+        }
+        val file = engine.attachment(message, 0)
+        assertEquals(info.bytes, Base64.getDecoder().decode(file.data).size.toLong())
         assertTrue(Base64.getDecoder().decode(file.data).decodeToString().contains("USD 650"))
         val edited = engine.save(draft.copy(
             body = "I need another day to review." + draft.body,

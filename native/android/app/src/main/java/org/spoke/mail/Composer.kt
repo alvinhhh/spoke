@@ -9,7 +9,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.foundation.text.modifiers.TextAutoSizeLayoutScope
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -18,13 +21,18 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.SpanStyle
@@ -37,8 +45,12 @@ import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -63,8 +75,17 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     return TextFieldValue(text, TextRange(start + snippet.length))
 }
 
+@Composable internal fun Composer(vm: Mailbox, editor: Editor, messages: SnackbarHostState, modifier: Modifier = Modifier) =
+    ComposerSelection { ComposerPage(vm, editor, messages, modifier) }
+
+@Composable private fun ComposerSelection(content: @Composable () -> Unit) {
+    val accent = LocalPalette.current.unread
+    val selection = remember(accent) { TextSelectionColors(accent, accent.copy(alpha = 0.24f)) }
+    CompositionLocalProvider(LocalTextSelectionColors provides selection, content = content)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun Composer(vm: Mailbox, editor: Editor, messages: SnackbarHostState, modifier: Modifier = Modifier) {
+@Composable private fun ComposerPage(vm: Mailbox, editor: Editor, messages: SnackbarHostState, modifier: Modifier) {
     val draft = editor.draft
     val clock = rememberClock()
     val scroll = rememberScrollState()
@@ -97,20 +118,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             TopAppBar(navigationIcon = {
                 Action(Icons.Outlined.Close, "Save and close", Modifier.padding(start = 4.dp), enabled) { vm.closeEditor() }
             }, title = {
-                // The sending address stays in view, in full, while the message scrolls.
-                val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-                Text(buildAnnotatedString {
-                    when {
-                        editor.senderUnavailable -> append("Sender unavailable")
-                        editor.from.isEmpty() -> append("Checking sender…")
-                        else -> {
-                            withStyle(SpanStyle(quiet)) { append("From ") }
-                            append(editor.from)
-                        }
-                    }
-                },
-                    Modifier.heightIn(max = 64.dp).semantics { heading() }, autoSize = TextAutoSize.StepBased(10.sp, 16.sp), maxLines = 2,
-                    style = MaterialTheme.typography.titleMedium.copy(lineHeight = 1.3.em))
+                Sender(editor, vm.sample)
             }, actions = {
                 Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
                 Overflow(listOfNotNull(
@@ -183,6 +191,62 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         { editor.unsaved = false }, "Keep editing") { if (vm.editor === editor && editor.draft === draft) vm.closeEditor(save = false) }
 }
 
+/** The name Settings uses for it. The send button says that sending is simulated. */
+private const val SAMPLE = "Sample mail"
+
+/** Where the title of a top bar starts, after its button. */
+private val BarText = 60.dp
+
+/** Where From, To and Subject put their values. Large text needs the width, so there each value follows its own label. */
+@Composable private fun valueColumn(): Dp? = with(LocalDensity.current) {
+    if (fontScale >= 1.3f) null else BarText + 14.sp.toDp() * 3
+}
+
+/** An address is easier to check on one line, so it gets slightly smaller before it wraps. */
+private object AddressSize : TextAutoSize {
+    private val wrapped = TextAutoSize.StepBased(10.sp, 16.sp)
+    override fun TextAutoSizeLayoutScope.getFontSize(constraints: Constraints, text: AnnotatedString): TextUnit {
+        for (size in 16 downTo 12) {
+            val layout = performLayout(constraints, text, size.sp)
+            if (layout.lineCount == 1 && !layout.hasVisualOverflow) return size.sp
+        }
+        return with(wrapped) { getFontSize(constraints, text) }
+    }
+    override fun equals(other: Any?) = other === this
+    override fun hashCode() = 1
+}
+
+/** The sending address stays in view, in full, while the message scrolls. */
+@Composable private fun Sender(editor: Editor, sample: Boolean) {
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    val style = MaterialTheme.typography.titleMedium.copy(lineHeight = 1.3.em)
+    val status = if (editor.senderUnavailable) "Sender unavailable" else if (editor.from.isEmpty()) "Checking sender…" else null
+    val column = valueColumn()
+    if (column == null) {
+        Text(buildAnnotatedString {
+            if (status == null) withStyle(SpanStyle(quiet)) { append("From ") }
+            append(status ?: editor.from)
+        }, Modifier.heightIn(max = 64.dp).semantics {
+            heading()
+            // Large text leaves the bar no second line, so here only a screen reader says it.
+            if (sample) stateDescription = SAMPLE
+        }, autoSize = TextAutoSize.StepBased(10.sp, 16.sp), maxLines = 2, style = style)
+        return
+    }
+    val spoken = status ?: "From ${editor.from}"
+    // As tall as the bar. The address gets what the line above it leaves.
+    Column(Modifier.heightIn(max = 64.dp)) {
+        if (sample) Text(SAMPLE, Modifier.padding(start = column - BarText), quiet, style = MaterialTheme.typography.bodySmall,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // Two texts on screen, one heading for a screen reader.
+        HStack(Modifier.clearAndSetSemantics { heading(); text = AnnotatedString(spoken) }) {
+            Text("From", Modifier.alignByBaseline().widthIn(min = column - BarText).padding(end = 8.dp), quiet,
+                style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+            Text(status ?: editor.from, Modifier.weight(1f).alignByBaseline(), autoSize = AddressSize, maxLines = 2, style = style)
+        }
+    }
+}
+
 @Composable private fun Problems(vm: Mailbox, editor: Editor) {
     val edge = Modifier.padding(horizontal = Edge)
     val draft = editor.draft
@@ -215,7 +279,10 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     LaunchedEffect(Unit) { if (!focused && draft.to.isBlank()) start.requestFocus(); focused = true }
     val address = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next)
     Field("To", draft.to, enabled, address, Modifier.focusRequester(start), if (copies) null else ({
-        TextButton(onClick = { copies = true }) { Text("Cc/Bcc") }
+        // As quiet as the labels, so the recipient beside it reads first.
+        TextButton(onClick = { copies = true }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
+            Text("Cc/Bcc", style = MaterialTheme.typography.bodyMedium)
+        }
     })) { editor.edit { copy(to = it) } }
     if (copies) {
         Field("Cc", draft.cc, enabled, address) { editor.edit { copy(cc = it) } }
@@ -227,7 +294,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
 @Composable private fun Input(value: String, label: String, enabled: Boolean, keyboard: KeyboardOptions, height: Dp, modifier: Modifier, change: (String) -> Unit) =
     BasicTextField(value, change, modifier.semantics { contentDescription = label }, enabled,
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary), keyboardOptions = keyboard, decorationBox = { text ->
+        cursorBrush = SolidColor(LocalPalette.current.unread), keyboardOptions = keyboard, decorationBox = { text ->
             // The padding is part of the field, so touching anywhere in it starts typing.
             Box(Modifier.heightIn(min = height).padding(vertical = 12.dp), propagateMinConstraints = true) { text() }
         })
@@ -235,10 +302,10 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
 @Composable private fun Field(label: String, value: String, enabled: Boolean, keyboard: KeyboardOptions, modifier: Modifier = Modifier,
                               trailing: (@Composable () -> Unit)? = null, change: (String) -> Unit) {
     HStack(Modifier.padding(start = Edge, end = if (trailing == null) Edge else Edge - 12.dp)) {
-        Text(label, Modifier.padding(vertical = 12.dp).widthIn(min = 40.dp).padding(end = 12.dp).clearAndSetSemantics {},
-            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(label, Modifier.alignByBaseline().padding(vertical = 12.dp).widthIn(min = valueColumn()?.minus(Edge) ?: 40.dp).padding(end = 12.dp)
+            .clearAndSetSemantics {}, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         // Addresses and subjects wrap so they can be checked, but never contain a line break.
-        Input(value, label, enabled, keyboard, 48.dp, modifier.weight(1f)) { change(it.replace(Regex("[\\r\\n]+"), " ")) }
+        Input(value, label, enabled, keyboard, 48.dp, modifier.weight(1f).alignByBaseline()) { change(it.replace(Regex("[\\r\\n]+"), " ")) }
         trailing?.invoke()
     }
     HorizontalDivider(Modifier.padding(horizontal = Edge))
@@ -253,7 +320,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         Modifier.fillMaxWidth().padding(horizontal = Edge).focusRequester(focus)
             .semantics { contentDescription = "Message" }, enabled,
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        cursorBrush = SolidColor(LocalPalette.current.unread),
         visualTransformation = remember(quiet) { bodyStyle(quiet) },
         keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),
         decorationBox = { text ->
@@ -283,7 +350,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             if (result == null) {
                 Text(problem ?: "Loading…", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             } else {
-                result.notice?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
+                result.notice?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
                 val message = result.message
                 SelectionContainer {
                     Column(Modifier.fillMaxWidth()) {
@@ -301,14 +368,20 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     }, confirmButton = { TextButton(onClick = dismiss) { Text("Back to draft") } })
 }
 
-/** What the thread says now, to read while writing. It is not sent along, so it stays outside the message field. */
+/**
+ * What the thread says now, to read while writing. It is not sent along, so it stays outside the message field.
+ * The line beside it sets it apart from the signature above.
+ */
 @Composable private fun Latest(message: Message, clock: Clock, now: Long) {
     val text = remember(message.body) { splitQuote(message.body).first }
-    HorizontalDivider(Modifier.padding(horizontal = Edge))
-    Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 12.dp, bottom = 24.dp)) {
+    val line = MaterialTheme.colorScheme.outline
+    Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 12.dp, bottom = 24.dp).drawBehind {
+        val width = 2.dp.toPx()
+        drawRect(line, Offset(if (layoutDirection == LayoutDirection.Ltr) 0f else size.width - width, 0f), Size(width, size.height))
+    }.padding(start = 16.dp)) {
         Heading("Latest message: ${message.byline(clock, now)}", Modifier.padding(bottom = 4.dp))
         SelectionContainer {
-            Text(text, Modifier.fillMaxWidth(), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            Text(text, Modifier.fillMaxWidth(), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
         }
     }
 }
@@ -371,6 +444,8 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     if (allow) AllowSuggestions(vm, account, { allow = false }) { editor.ask() }
 }
 
+@Composable private fun fieldColors() = OutlinedTextFieldDefaults.colors(cursorColor = LocalPalette.current.unread)
+
 @Composable private fun Suggestions(vm: Mailbox, editor: Editor, clock: Clock) {
     val focus = LocalFocusManager.current
     val review = editor.review
@@ -382,7 +457,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             OutlinedTextField(editor.instruction, { editor.instruction = it }, Modifier.fillMaxWidth(),
                 label = { Text(if (reply) "What should the reply say?" else "What should the message say?") },
                 supportingText = { Text("For example, “ask about timing”." + if (reply) " Leave it empty for a short reply." else "") },
-                maxLines = 4, keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences))
+                maxLines = 4, keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences), colors = fieldColors())
             if (BodyParts(editor.draft.body).message.isNotBlank()) FlowRow(Flush) {
                 listOf("Shorten" to "shorten", "Expand" to "expand", "More formal" to "formal").forEach { (name, instruction) ->
                     TextButton(onClick = { focus.clearFocus(); editor.suggest(instruction) }) { Text(name) }
@@ -401,7 +476,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     OutlinedTextField(review.text, { review.text = it }, Modifier.fillMaxWidth(), enabled = review.stale == null && !editor.busy,
         label = { Text("Suggested text") }, supportingText = {
             Text(if (own) "Replaces what you wrote. Your signature stays." else "Edit it here, or after you use it.")
-        }, keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences))
+        }, keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences), colors = fieldColors())
     review.stale?.let { Problem("$it Ask again for a new one.", Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     val missing = remember(review.text) { review.unsupported }
     if (missing.isNotEmpty()) Problem("Not found in this thread: ${missing.joinToString()}. Check before sending.")

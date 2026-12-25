@@ -535,9 +535,22 @@ internal class Mailbox(
     }
     fun closeSummary() { summarizer?.cancel(); summary = null; summarizing = false }
 
-    fun export(message: Message, index: Int, to: Uri) = work(host.scope) {
-        host.resolver.export(to, engine.attachment(message.accountId, message.id, index))
-        notice = Notice("File saved")
+    private val picker = FilePicker()
+    fun chooseFile(message: Message, index: Int): String? = picker.begin(message, index).also {
+        if (it == null) notice = Notice("Reopen the message to save this file.")
+    }
+
+    fun export(request: String?, message: Message, to: Uri?) {
+        val index = picker.take(request, message)
+        if (to == null) return
+        if (index == null) {
+            notice = Notice("The file selection expired. Choose the file again.")
+            return
+        }
+        work(host.scope) {
+            host.resolver.export(to, engine.attachment(message, index))
+            notice = Notice("File saved")
+        }
     }
 
     // Rules, local labels and cleanup

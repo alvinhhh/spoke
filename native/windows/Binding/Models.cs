@@ -20,12 +20,22 @@ public sealed record Attachment(string Name, string Mime, string Data)
 {
     public override string ToString() => "Attachment(<redacted>)";
 }
+public sealed record AttachmentVersion(long Bytes, string Version)
+{
+    public override string ToString() => "AttachmentVersion(<redacted>)";
+}
 public sealed record Message(string AccountId, string Id, string ThreadId, string InternetId, string InReplyTo,
     string[] References, string From, string SenderName, string[] To, string[] Cc, string ReplyTo,
     string Subject, string Body, long At, bool Unread, bool Starred, string Folder,
     string[] Labels, Attachment[] Attachments, string Revision, string[]? Bcc = null,
     [property: JsonConverter(typeof(BodyRunsConverter))] BodyRun[]? BodyRuns = null,
-    int RemoteImages = 0, int SuspectedTrackers = 0, bool ReceiptRequested = false);
+    int RemoteImages = 0, int SuspectedTrackers = 0, bool ReceiptRequested = false,
+    AttachmentVersion?[]? AttachmentInfo = null)
+{
+    public AttachmentVersion? FileAt(int index) =>
+        AttachmentInfo?.Length == Attachments.Length && (uint)index < Attachments.Length &&
+        AttachmentInfo[index] is { Bytes: >= 0 } file && !string.IsNullOrWhiteSpace(file.Version) ? file : null;
+}
 public sealed record Draft(string Id, string AccountId, string? ThreadId, string To, string Cc, string Bcc,
     string Subject, string Body, Attachment[] Attachments, long? SendAt, long? RemindAt, long Revision)
 {

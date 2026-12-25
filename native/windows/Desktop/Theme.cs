@@ -15,33 +15,36 @@ internal static class Theme
                             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
           <ResourceDictionary.ThemeDictionaries>
             <ResourceDictionary x:Key="Light">
-              <Color x:Key="SystemAccentColor">#007C7A</Color>
-              <Color x:Key="SystemAccentColorDark1">#006361</Color>
-              <Color x:Key="SystemAccentColorDark2">#005553</Color>
-              <Color x:Key="SystemAccentColorDark3">#003F3E</Color>
-              <Color x:Key="SystemAccentColorLight1">#2F9B98</Color>
-              <Color x:Key="SystemAccentColorLight2">#5CBDB9</Color>
-              <Color x:Key="SystemAccentColorLight3">#8ED8D4</Color>
-              <SolidColorBrush x:Key="CanvasBrush" Color="#F9F9F9" />
+              <Color x:Key="SystemAccentColor">#53514D</Color>
+              <Color x:Key="SystemAccentColorDark1">#403F3C</Color>
+              <Color x:Key="SystemAccentColorDark2">#31312F</Color>
+              <Color x:Key="SystemAccentColorDark3">#212220</Color>
+              <Color x:Key="SystemAccentColorLight1">#9C9A96</Color>
+              <Color x:Key="SystemAccentColorLight2">#C4C3BF</Color>
+              <Color x:Key="SystemAccentColorLight3">#EBEAE6</Color>
+              <SolidColorBrush x:Key="CanvasBrush" Color="#FFFEFC" />
               <SolidColorBrush x:Key="InkBrush" Color="#A72D38" />
-              <SolidColorBrush x:Key="PersonalMailboxBrush" Color="#44618C" />
+              <SolidColorBrush x:Key="UnreadBrush" Color="#B3402E" />
+              <SolidColorBrush x:Key="StarBrush" Color="#AC6800" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="Dark">
-              <Color x:Key="SystemAccentColor">#007C7A</Color>
-              <Color x:Key="SystemAccentColorDark1">#006361</Color>
-              <Color x:Key="SystemAccentColorDark2">#005553</Color>
-              <Color x:Key="SystemAccentColorDark3">#003F3E</Color>
-              <Color x:Key="SystemAccentColorLight1">#2F9B98</Color>
-              <Color x:Key="SystemAccentColorLight2">#5CBDB9</Color>
-              <Color x:Key="SystemAccentColorLight3">#8ED8D4</Color>
-              <SolidColorBrush x:Key="CanvasBrush" Color="#202020" />
+              <Color x:Key="SystemAccentColor">#53514D</Color>
+              <Color x:Key="SystemAccentColorDark1">#403F3C</Color>
+              <Color x:Key="SystemAccentColorDark2">#31312F</Color>
+              <Color x:Key="SystemAccentColorDark3">#212220</Color>
+              <Color x:Key="SystemAccentColorLight1">#9C9A96</Color>
+              <Color x:Key="SystemAccentColorLight2">#C4C3BF</Color>
+              <Color x:Key="SystemAccentColorLight3">#EBEAE6</Color>
+              <SolidColorBrush x:Key="CanvasBrush" Color="#191A1B" />
               <SolidColorBrush x:Key="InkBrush" Color="#FF9B9F" />
-              <SolidColorBrush x:Key="PersonalMailboxBrush" Color="#9DB8DC" />
+              <SolidColorBrush x:Key="UnreadBrush" Color="#FF9077" />
+              <SolidColorBrush x:Key="StarBrush" Color="#EEC069" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="HighContrast">
               <SolidColorBrush x:Key="CanvasBrush" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="InkBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
-              <SolidColorBrush x:Key="PersonalMailboxBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+              <SolidColorBrush x:Key="UnreadBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+              <SolidColorBrush x:Key="StarBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             </ResourceDictionary>
           </ResourceDictionary.ThemeDictionaries>
           <Style x:Key="WindowStyle" TargetType="Grid">
@@ -52,9 +55,6 @@ internal static class Theme
           </Style>
           <Style x:Key="SecondaryTextStyle" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
             <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
-          </Style>
-          <Style x:Key="PersonalMailboxTextStyle" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
-            <Setter Property="Foreground" Value="{ThemeResource PersonalMailboxBrush}" />
           </Style>
           <Style x:Key="LineStyle" TargetType="Rectangle">
             <Setter Property="Height" Value="1" />
@@ -129,9 +129,6 @@ internal static class Theme
             <Setter Property="TextWrapping" Value="NoWrap" />
             <Setter Property="VerticalAlignment" Value="Center" />
           </Style>
-          <Style x:Key="RowPersonalStyle" TargetType="TextBlock" BasedOn="{StaticResource RowNoteStyle}">
-            <Setter Property="Foreground" Value="{ThemeResource PersonalMailboxBrush}" />
-          </Style>
           <Style x:Key="RowMarkStyle" TargetType="TextBlock" BasedOn="{StaticResource RowNoteStyle}">
             <Setter Property="FontFamily" Value="{ThemeResource SymbolThemeFontFamily}" />
             <Setter Property="AutomationProperties.AccessibilityView" Value="Raw" />
@@ -159,15 +156,16 @@ internal static class Theme
             <Grid ColumnSpacing="10">
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="6" />
-                <ColumnDefinition Width="165" />
+                <ColumnDefinition Width="138" />
                 <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" MinWidth="164" />
+                <ColumnDefinition Width="Auto" MinWidth="148" />
               </Grid.ColumnDefinitions>
-              <Ellipse x:Name="Unread" Width="6" Height="6" VerticalAlignment="Center" Fill="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+              <Ellipse x:Name="Unread" Width="6" Height="6" VerticalAlignment="Center" Fill="{ThemeResource UnreadBrush}" />
               <TextBlock x:Name="From" Grid.Column="1" Style="{StaticResource RowTextStyle}" />
               <TextBlock x:Name="Subject" Grid.Column="2" Style="{StaticResource RowTextStyle}"><Run /><Run FontWeight="Normal" Foreground="{ThemeResource TextFillColorSecondaryBrush}" /></TextBlock>
-              <StackPanel x:Name="End" Grid.Column="3" Orientation="Horizontal" Spacing="12" HorizontalAlignment="Right">
-                <TextBlock x:Name="Marks" Style="{StaticResource RowMarkStyle}" />
+              <StackPanel x:Name="End" Grid.Column="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                <TextBlock x:Name="Marks" Style="{StaticResource RowMarkStyle}" Text="&#xE723;" />
+                <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
                 <TextBlock x:Name="Mailbox" Style="{StaticResource RowNoteStyle}" />
                 <TextBlock x:Name="Time" Style="{StaticResource RowNoteStyle}" TextAlignment="Right" Typography.NumeralAlignment="Tabular" />
               </StackPanel>
@@ -186,10 +184,11 @@ internal static class Theme
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
               </Grid.RowDefinitions>
-              <Ellipse x:Name="Unread" Width="6" Height="6" VerticalAlignment="Center" Fill="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+              <Ellipse x:Name="Unread" Width="6" Height="6" VerticalAlignment="Center" Fill="{ThemeResource UnreadBrush}" />
               <TextBlock x:Name="From" Grid.Column="1" Style="{StaticResource RowTextStyle}" />
               <StackPanel x:Name="End" Grid.Column="2" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-                <TextBlock x:Name="Marks" Style="{StaticResource RowMarkStyle}" />
+                <TextBlock x:Name="Marks" Style="{StaticResource RowMarkStyle}" Text="&#xE723;" />
+                <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
                 <TextBlock x:Name="Mailbox" Style="{StaticResource RowNoteStyle}" />
                 <TextBlock x:Name="Time" Style="{StaticResource RowNoteStyle}" TextAlignment="Right" Typography.NumeralAlignment="Tabular" />
               </StackPanel>
@@ -224,15 +223,4 @@ internal static class Theme
     }
 
     public static FontIcon Icon(string glyph) => new() { Glyph = glyph, FontSize = 16 };
-
-    // The mailbox is always named in words. The muted blue of a personal one only helps the eye.
-    public static string MailboxStyle(Account account) => Personal(account) ? "PersonalMailboxTextStyle" : Secondary;
-    public static string RowMailboxStyle(Account account) => Personal(account) ? "RowPersonalStyle" : "RowNoteStyle";
-
-    private static readonly HashSet<string> Consumer = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com"
-    };
-    private static bool Personal(Account account) => account.Sample
-        ? account.Id == "personal" : Consumer.Contains(account.Email[(account.Email.LastIndexOf('@') + 1)..]);
 }

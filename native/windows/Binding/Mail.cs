@@ -183,8 +183,11 @@ public sealed partial class Mail : IAsyncDisposable
         Call<MailPage>(new { op = "list", accountId, view, query, limit, offset }, ct);
     public Task<Message[]> Thread(ThreadKey key, CancellationToken ct = default) =>
         Call<Message[]>(new { op = "thread", key.AccountId, key.ThreadId }, ct);
-    public Task<Attachment> Attachment(string accountId, string messageId, int index, CancellationToken ct = default) =>
-        Call<Attachment>(new { op = "attachment", accountId, messageId, index }, ct);
+    public Task<Attachment> Attachment(Message message, int index, CancellationToken ct = default)
+    {
+        var file = message.FileAt(index) ?? throw new MailException("conflict");
+        return Call<Attachment>(new { op = "attachment", message.AccountId, messageId = message.Id, index, fileVersion = file.Version }, ct);
+    }
     public Task<Receipt> Mutate(ThreadKey[] keys, Mutation action) =>
         Call<Receipt>(new { op = "mutate", keys, action }, lane: edits);
     public Task<Receipt> Snooze(ThreadKey[] keys, long until) =>

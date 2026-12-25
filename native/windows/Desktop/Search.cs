@@ -98,7 +98,8 @@ internal sealed partial class Workspace
             search.ItemsSource = null;
         }
         finder.Visibility = Shown(on);
-        title.Visibility = Shown(!on);
+        title.Visibility = heading.Visibility = Shown(!on);
+        ArrangeList();
         find.Visibility = Shown(!on);
     }
 

@@ -13,7 +13,7 @@ public sealed class SpokeTestWindow
     public const int Button = 50000, Edit = 50004, ListItem = 50007, List = 50008, Text = 50020;
 
     private const int BoundingRectangle = 30001, ControlType = 30003, Name = 30005, IsEnabled = 30010, IsOffscreen = 30022;
-    private const int HasValue = 30043, Value = 30045;
+    private const int HasKeyboardFocus = 30008, HasValue = 30043, Value = 30045, ExpandCollapseState = 30070;
     private const int InvokePattern = 10000, Descendants = 4;
 
     private readonly IntPtr window;
@@ -87,6 +87,60 @@ public sealed class SpokeTestWindow
         });
     }
 
+    // Tab from the reader, allowing for a selectable subject with the same name. Never tab past the disclosure.
+    public bool ReachEarlier(string subject, string preview)
+    {
+        return Try(delegate
+        {
+            var focused = Focused();
+            if (focused == null) return false;
+            if (Disclosure(focused, preview, false)) return true;
+            if (focused.GetCurrentPropertyValue(Name) as string == subject) Key(focused, 0x09);
+            return false;
+        });
+    }
+
+    // The same button must retain focus through each change of its accessible name and state.
+    public bool EarlierKey(string namePart, bool expanded, string key)
+    {
+        if (key != "Space" && key != "R") throw new ArgumentException("Unexpected reader key.");
+        return Try(delegate
+        {
+            var focused = Focused();
+            return focused != null && Disclosure(focused, namePart, expanded) && Key(focused, key == "Space" ? (ushort)0x20 : (ushort)0x52);
+        });
+    }
+
+    private static bool Disclosure(IUIAutomationElement element, string part, bool expanded)
+    {
+        var name = element.GetCurrentPropertyValue(Name) as string;
+        return (int)element.GetCurrentPropertyValue(ControlType) == Button && name != null && name.Contains(part)
+            && Equals(element.GetCurrentPropertyValue(ExpandCollapseState), expanded ? 1 : 0) && Visible(element);
+    }
+
+    private IUIAutomationElement Focused()
+    {
+        CheckWindow();
+        if (GetForegroundWindow() != window)
+        {
+            SetForegroundWindow(window);
+            Problem = "The sample window is not in front.";
+            return null;
+        }
+        return automation.ElementFromHandle(window).FindFirst(Descendants, automation.CreatePropertyCondition(HasKeyboardFocus, true));
+    }
+
+    private bool Key(IUIAutomationElement target, ushort key)
+    {
+        // Reject modified shortcuts, then send one down/up pair together. No retry after a partial key press.
+        foreach (int modifier in new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C })
+            if (GetAsyncKeyState(modifier) < 0) return false;
+        var pair = new[] { new Input { Type = 1, Key = key }, new Input { Type = 1, Key = key, Flags = 2 } };
+        if (!(bool)target.GetCurrentPropertyValue(HasKeyboardFocus) || GetForegroundWindow() != window) return false;
+        if (SendInput(2, pair, Marshal.SizeOf(typeof(Input))) != 2) throw new System.IO.IOException("Windows could not send the reader key.");
+        return true;
+    }
+
     // The message editor is open and shows this sender, this one recipient and this subject.
     // It looks only inside the editor, because the list and the reader name the same people.
     public bool Writes(string from, string to, string subject)
@@ -98,6 +152,12 @@ public sealed class SpokeTestWindow
             if (Sender(editor, from) == null)
             {
                 Problem = "The message editor does not show the expected sender next to From.";
+                return false;
+            }
+            var body = Find(editor, Edit, n => n == "Message", true);
+            if (body == null || !(bool)body.GetCurrentPropertyValue(HasKeyboardFocus))
+            {
+                Problem = "The reply body does not have keyboard focus.";
                 return false;
             }
             foreach (var name in new[] { "Cc", "Bcc" })
@@ -318,6 +378,18 @@ public sealed class SpokeTestWindow
     [StructLayout(LayoutKind.Sequential)]
     private struct Bounds { public int Left, Top, Right, Bottom; }
 
+    // Windows x64 INPUT with the KEYBDINPUT member of its union.
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    private struct Input
+    {
+        [FieldOffset(0)] public uint Type;
+        [FieldOffset(8)] public ushort Key;
+        [FieldOffset(12)] public uint Flags;
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern uint SendInput(uint count, Input[] inputs, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -353,7 +425,8 @@ public sealed class SpokeTestWindow
     [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomationElement
     {
-        void Skip1(); void Skip2(); void Skip3();
+        void Skip1(); void Skip2();
+        IUIAutomationElement FindFirst(int scope, IUIAutomationCondition condition);
         IUIAutomationElementArray FindAll(int scope, IUIAutomationCondition condition);
         void Skip5(); void Skip6(); void Skip7();
         [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int property);

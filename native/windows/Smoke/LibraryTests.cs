@@ -650,9 +650,15 @@ internal static class LibraryTests
             Attachments.Size(draft) == bytes.Length, "File contents survive a restart");
         var row = (await store.Mail.List(view: View.All, query: "has:attachment")).Rows[0];
         var message = (await store.Mail.Thread(row.Key)).First(m => m.Attachments.Length > 0);
-        var saved = await store.Mail.Attachment(message.AccountId, message.Id, 0);
-        That(message.Attachments[0].Data == "" && Convert.FromBase64String(saved.Data).Length > 0 && saved.Name == message.Attachments[0].Name,
-            "Received files load on request");
+        var saved = await store.Mail.Attachment(message, 0);
+        var part = message.FileAt(0);
+        That(message.Attachments[0].Data == "" && part is { Bytes: > 0 } && part.Bytes == Convert.FromBase64String(saved.Data).Length
+            && saved.Name == message.Attachments[0].Name, "Received file sizes are available before their contents");
+        var stale = message.AttachmentInfo!.Select(info => info is null ? null : info with { Version = "stale" }).ToArray();
+        await Fails("conflict", () => store.Mail.Attachment(message with { AttachmentInfo = stale }, 0));
+        await Fails("conflict", () => store.Mail.Attachment(message with { AttachmentInfo = [null] }, 0));
+        await Fails("conflict", () => store.Mail.Attachment(message with { AttachmentInfo = null }, 0));
+        await Fails("conflict", () => store.Mail.Attachment(message, -1));
     }
 
     private static async Task State()

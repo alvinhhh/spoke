@@ -40,7 +40,7 @@ internal sealed partial class Workspace
     private readonly TextBlock heading = Theme.Text("Inbox", Theme.Heading), mailboxNote = Theme.Text("", Theme.Secondary);
     private readonly MenuFlyout folders = new() { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
     private readonly CommandBar tools = Toolbar();
-    private Button menu = null!, outbox = null!;
+    private Button menu = null!, outbox = null!, shortcuts = null!;
     private AppBarButton find = null!, pane = null!;
     private Appearance look = new();
     private Location place = Inbox;
@@ -131,8 +131,24 @@ internal sealed partial class Workspace
 
     private void BuildToolbar()
     {
-        menu = IconButton("\uE700", "Folders", "G");
-        menu.Flyout = folders;
+        var arrow = Theme.Icon("\uE70D");
+        arrow.FontSize = 12;
+        arrow.VerticalAlignment = VerticalAlignment.Center;
+        var location = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 9 };
+        location.Children.Add(heading);
+        location.Children.Add(arrow);
+        menu = new Button
+        {
+            Content = location, Style = Theme.Get<Style>(Theme.Subtle), Flyout = folders,
+            Padding = new(11, 0, 11, 0), MinHeight = 40, MinWidth = 40
+        };
+        Name(menu, "Folders", "G");
+        shortcuts = Action("", Palette, quiet: true);
+        var command = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        command.Children.Add(Theme.Text("Ctrl+K", Theme.Secondary));
+        command.Children.Add(Theme.Text("Commands"));
+        shortcuts.Content = command;
+        Name(shortcuts, "Commands and shortcuts", "Ctrl+K");
         folders.Opening += (_, _) => FillFolders();
         foreach (var note in new[] { heading, mailboxNote })
             (note.TextWrapping, note.VerticalAlignment) = (TextWrapping.NoWrap, VerticalAlignment.Center);
@@ -145,15 +161,15 @@ internal sealed partial class Workspace
             Command("Refresh", "\uE72C", "F5", Refresh), Command("Search filters…", "\uE71C", "", ChooseFilters),
             Command("Commands and shortcuts", "\uE765", "Ctrl+K", Palette), Command("Settings", "\uE713", "", ShowSettings)
         ]);
-        foreach (var grid in new[] { title, toolbar })
-        {
-            grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new());
-            grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        }
-        Place(title, heading, 0);
-        Place(title, mailboxNote, 0, 1);
-        Place(title, outbox, 0, 2);
+        toolbar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        toolbar.ColumnDefinitions.Add(new());
+        toolbar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        title.ColumnDefinitions.Add(new());
+        title.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        title.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        Place(title, mailboxNote, 0);
+        Place(title, outbox, 0, 1);
+        Place(title, shortcuts, 0, 2);
         Place(toolbar, menu, 0);
         Place(toolbar, title, 0, 1);
         Place(toolbar, BuildSearch(), 0, 1);
@@ -261,8 +277,9 @@ internal sealed partial class Workspace
         double width = listPane.ActualWidth, scale = display.TextScaleFactor;
         if (width <= 0) return;
         double side = Math.Max(width < 641 * scale ? 0 : 12, (width - ListWidth * scale) / 2);
-        // The title starts where the senders and date headings start. The menu button hangs out to the left of that line.
-        toolbar.Margin = new(Math.Max(4, side - 12), 0, side, 0);
+        // Align the folder with the first sender. Keep the menu reachable while searching.
+        toolbar.Margin = new(side + (searching ? 4 : 20), 0, side, 0);
+        shortcuts.Visibility = Shown(width - 2 * side >= 760 * scale);
         notes.Margin = new(side + 32, 0, side + 16, 0);
         list.Padding = new(side, 0, side, 24);
         UseLines(width - 2 * side >= 720 * scale);

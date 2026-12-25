@@ -21,7 +21,10 @@ internal sealed partial class Workspace
     private sealed record Entry(object Source, (string Account, string Id) Key, ThreadKey? Thread, string Heading, string From, string Subject,
         string Preview, string Time, bool Unread = false, bool Starred = false, bool Files = false,
         // Read aloud in place of the heading and time, where those say too little.
-        string Spoken = "");
+        string Spoken = "")
+    {
+        public string CountSuffix => Source is Row { Count: > 1 } row ? $" ({row.Count})" : "";
+    }
 
     private const string Attention = "Needs attention";
 
@@ -202,7 +205,8 @@ internal sealed partial class Workspace
         {
             var current = query == "" ? place : new("Search", View.All);
             heading.Text = current.Name;
-            mailboxNote.Text = AccountId is string id ? Owner(id).Email : "";
+            AutomationProperties.SetItemStatus(menu, current.Name);
+            mailboxNote.Text = AccountId is string id ? Owner(id).Email : sample ? "Sample" : accounts.Length > 1 ? "All accounts" : "";
             if (MailShown) Title = current.Name + " - Spoke";
             today = DateTime.Today;
             int offset = append ? nextOffset : 0, count = append ? 50 : Math.Max(50, nextOffset);
@@ -305,7 +309,7 @@ internal sealed partial class Workspace
             {
                 var at = Local(row.At);
                 entries.Add(new(row, (row.AccountId, row.ThreadId), row.Key, Timeline.Heading(at, today, culture), Flat(row.Sender),
-                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject) + (row.Count > 1 ? $" ({row.Count})" : ""), Flat(row.Preview), Timeline.Time(at, today, culture),
+                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject), Flat(row.Preview), Timeline.Time(at, today, culture),
                     row.Unread, row.Starred, row.HasAttachments));
             }
         } while (page.More && page.Rows.Length > 0 && entries.Count < count);
@@ -367,7 +371,7 @@ internal sealed partial class Workspace
         var owner = accounts.FirstOrDefault(a => a.Id == entry.Key.Account);
         AutomationProperties.SetName(item, string.Join(", ", new[]
         {
-            entry.Unread ? "Unread" : "", entry.From, entry.Subject,
+            entry.Unread ? "Unread" : "", entry.From, entry.Subject + entry.CountSuffix,
             entry.Spoken != "" ? entry.Spoken : $"{entry.Heading} {entry.Time}", entry.Starred ? "Starred" : "",
             entry.Files ? "Has attachments" : "", accounts.Length > 1 && owner != null ? "Mailbox " + owner.Email : "", entry.Preview
         }.Where(s => s.Length > 0)));
@@ -380,25 +384,25 @@ internal sealed partial class Workspace
         ((Ellipse)cell.FindName("Unread")).Visibility = Shown(entry.Unread);
         from.FontWeight = subject.FontWeight = entry.Unread ? FontWeights.SemiBold : FontWeights.Normal;
         from.Text = entry.From;
-        Text("Marks").Text = (entry.Files ? "\uE723" : "") + (entry.Starred ? "\uE735" : "");
+        Text("Marks").Visibility = Shown(entry.Files);
+        Text("Star").Visibility = Shown(entry.Starred);
         mailbox.Text = owner == null ? "" : labels.GetValueOrDefault(owner.Id, owner.Email);
-        if (owner != null) mailbox.Style = (Style)list.Resources[Theme.RowMailboxStyle(owner)];
         mailbox.Visibility = Shown(accounts.Length > 1 && AccountId == null);
-        (time.Text, time.MinWidth) = (entry.Time, 72 * scale);
+        (time.Text, time.MinWidth) = (entry.Time, 56 * scale);
         if (cell.FindName("Preview") is TextBlock preview)
         {
             double space = look.Compact ? 6 : 10;
             cell.Padding = new(0, space, 0, space);
-            subject.Text = entry.Subject;
+            subject.Text = entry.Subject + entry.CountSuffix;
             preview.Text = entry.Preview;
             // Without this line two replies to one message look the same, so a compact list keeps it for drafts.
             preview.Visibility = Shown((!look.Compact || entry.Source is DraftRow) && entry.Preview.Length > 0);
             time.MinWidth = 0;
             return;
         }
-        cell.ColumnDefinitions[1].Width = new(165 * scale);
+        cell.ColumnDefinitions[1].Width = new(138 * scale);
         ((TextRun)subject.Inlines[0]).Text = entry.Subject;
-        ((TextRun)subject.Inlines[1]).Text = entry.Preview.Length > 0 ? "  " + entry.Preview : "";
+        ((TextRun)subject.Inlines[1]).Text = entry.CountSuffix + (entry.Preview.Length > 0 ? "  " + entry.Preview : "");
     }
 
     private void Redraw()

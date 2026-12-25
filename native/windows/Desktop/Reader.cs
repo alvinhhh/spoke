@@ -46,7 +46,9 @@ internal sealed partial class Workspace
         var inbox = Command("Move to inbox", "\uE715", "", ToInbox);
         var summarize = Command("Summarize", "\uE8D2", "", Summarize);
         undo = Command("Undo", "\uE7A7", "Z", Undo);
-        Fill(commands, [reply, replyAll, forward, archive, trash, dismiss], [star, unread, snooze, category, label, cleanup, inbox, summarize, undo]);
+        Fill(commands, [archive, trash, dismiss], [replyAll, forward, star, unread, snooze, category, label, cleanup, inbox, summarize, undo]);
+        ToolTipService.SetToolTip(reply, Hint("Reply", "R"));
+        commands.PrimaryCommands.Insert(0, reply);
         conversation = [reply, replyAll, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
         single = [reply, replyAll, forward, cleanup, summarize];
         back = IconButton("\uE72B", "Back to the list", "Esc");
@@ -162,7 +164,7 @@ internal sealed partial class Workspace
         _ => ""
     };
 
-    // Older messages fold from this many on, as on the other platforms. A shorter exchange is easier to compare in full.
+    // Fold a short history one message at a time. Group longer histories behind a single disclosure.
     private const int LeastFolded = 3;
 
     // The newest mail. Only a draft counts for less, wherever its date puts it.
@@ -191,11 +193,28 @@ internal sealed partial class Workspace
                 history.Update(messages[..first]);
                 next.Add(history);
             }
-            foreach (var message in messages[first..])
+            for (var i = first; i < messages.Length; i++)
             {
-                if (next.Count > (below ? 0 : 1)) next.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle") });
-                bool kept = letters.TryGetValue((message.AccountId, message.Id), out var letter) && Same(letter.Message, message);
-                next.Add(kept ? letter! : MessagePanel(message));
+                var message = messages[i];
+                if (letters.TryGetValue((message.AccountId, message.Id), out var letter) && letter.Fold != null && i < newest)
+                {
+                    if (!Same(letter.Message, message))
+                    {
+                        letter.Message = message;
+                        Draw(letter);
+                    }
+                    next.Add(letter);
+                }
+                else if (letter == null && i < newest)
+                {
+                    next.Add(Folded(message));
+                }
+                else
+                {
+                    if (next.LastOrDefault() is Letter { Fold: null })
+                        next.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle") });
+                    next.Add(letter is { Fold: null } && Same(letter.Message, message) ? letter : MessagePanel(message));
+                }
             }
         }
         Put(reader, next);
@@ -207,9 +226,11 @@ internal sealed partial class Workspace
     {
         reading.UpdateLayout();
         var letters = reader.Children.OfType<Letter>().ToArray();
-        double top = letters.Length == 0 ? 0
-            : letters[Newest([.. letters.Select(l => l.Message)])].TransformToVisual(reader).TransformPoint(default).Y;
-        reading.ChangeView(null, top * 3 <= reading.ViewportHeight ? 0 : top, null, true);
+        int latest = Newest([.. letters.Select(l => l.Message)]);
+        double top = latest < 0 ? 0 : letters[latest].TransformToVisual(reader).TransformPoint(default).Y;
+        bool folded = letters.Take(latest).All(l => l.Fold is { Expanded: false });
+        double allowance = reading.ViewportHeight * (folded ? 0.60 : 0.33);
+        reading.ChangeView(null, top <= allowance ? 0 : top, null, true);
     }
 
     private StackPanel Header(string subject, Account owner, string note = "")
@@ -217,7 +238,8 @@ internal sealed partial class Workspace
         var name = Theme.Text(Named(subject), Theme.Heading);
         name.IsTextSelectionEnabled = true;
         var header = Column(4, name);
-        if (accounts.Length > 1) header.Children.Add(Theme.Text(owner.Email, Theme.MailboxStyle(owner)));
+        if (accounts.Length > 1 || owner.Sample)
+            header.Children.Add(Theme.Text(owner.Sample ? $"{owner.Email}  ·  {labels.GetValueOrDefault(owner.Id)}  ·  Sample" : owner.Email, Theme.Secondary));
         if (note.Length > 0) header.Children.Add(Theme.Text(note, Theme.Secondary));
         return header;
     }
@@ -260,9 +282,10 @@ internal sealed partial class Workspace
         foreach (var (file, index) in message.Attachments.Select((a, i) => (a, i)))
         {
             var save = Action("Save " + file.Name, () => Download(message, index), quiet: true);
-            // The label lines up with the text above it.
             save.Margin = new(-12, 0, 0, 0);
-            yield return save;
+            if (message.FileAt(index) is { } part)
+                yield return Line(save, Theme.Text(Size(part.Bytes), Theme.Secondary));
+            else yield return Line(Theme.Text(file.Name), Theme.Text("Unavailable", Theme.Secondary));
         }
     }
 
@@ -353,14 +376,15 @@ internal sealed partial class Workspace
 
     private async Task Download(Message message, int index)
     {
-        var name = string.Concat(message.Attachments[index].Name.Split(Path.GetInvalidFileNameChars()));
+        // Resolve the selected version before creating or replacing the destination.
+        var attachment = await mail.Attachment(message, index);
+        var name = string.Concat(attachment.Name.Split(Path.GetInvalidFileNameChars()));
         var extension = Path.GetExtension(name);
         var type = Documents.Contains(extension) ? extension : ".bin";
         var picker = new FileSavePicker { SuggestedFileName = Path.GetFileNameWithoutExtension(name) is { Length: > 0 } stem ? stem : "Attachment" };
         picker.FileTypeChoices.Add(type == ".bin" ? "Binary file" : type[1..].ToUpperInvariant() + " file", new List<string> { type });
         WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
         if (await picker.PickSaveFileAsync() is not StorageFile file) return;
-        var attachment = await mail.Attachment(message.AccountId, message.Id, index);
         await FileIO.WriteBytesAsync(file, await Task.Run(() => Convert.FromBase64String(attachment.Data)));
         try { await File.WriteAllTextAsync(file.Path + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n"); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { }

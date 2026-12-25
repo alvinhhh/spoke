@@ -372,6 +372,8 @@ internal static class ContractTests
         var hard = Mailboxes.Labels([At("a", "alex@gmail.com"), At("b", "studio@gmail.com"), At("c", "alex@work.example")]);
         That(hard["a"] == "alex@gmail.com" && hard.Values.Distinct().Count() == 3, "The whole address when no part is enough");
         That(Mailboxes.Labels([]).Count == 0, "No mailboxes");
+        var sample = Mailboxes.Labels([Work with { Sample = true, Id = "work" }, Home with { Sample = true, Id = "personal" }]);
+        That(sample["work"] == "Work" && sample["personal"] == "Personal", "Sample mailboxes have the same labels on each device");
         return Task.CompletedTask;
     }
 

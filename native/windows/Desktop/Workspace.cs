@@ -315,9 +315,11 @@ internal sealed partial class Workspace : Window
         var actions = new[] { (Provider.Gmail, "Connect Google"), (Provider.Graph, "Connect Microsoft") }
             .Where(p => Accounts.Configured(p.Item1)).Select(p => Action(p.Item2, () => SignIn(p.Item1))).ToArray();
         // What Spoke does with the account comes before any sign-in, whichever ones this build offers.
-        Page("Connect a mailbox", "Spoke reads the mail in the account you choose, keeps a copy on this device, organizes it and sends the messages you write." +
-            (actions.Length > 0 ? "" : "\n\nThis build isn’t registered with Google or Microsoft yet, so it can’t sign in there."),
-            [.. actions, Action("Connect another provider", ConnectOther), Action("Try sample inbox", () => Open(true), quiet: true), HelpLinks()]);
+        Page("Connect a mailbox", "Spoke reads and organizes mail, keeps a copy on this device and sends messages you write." +
+            (actions.Length > 0 ? "" : "\n\nThis build isn’t registered for Google or Microsoft sign-in."),
+            [.. actions, Action("Connect by email address", ConnectOther),
+             Action("Try sample inbox", () => Open(true), quiet: actions.Length != 0),
+             Theme.Text("The sample inbox uses fictional mail and can’t send messages.", Theme.Secondary), HelpLinks()]);
     }
 
     private async Task Home()

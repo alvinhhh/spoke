@@ -262,8 +262,9 @@ internal sealed partial class Workspace
             Notify(detached ? "Saved as a new message. Check Sent before sending."
                 : "Draft changed elsewhere. You’re editing a separate copy.", InfoBarSeverity.Warning);
         };
-        var send = Command("Send", "\uE724", "Ctrl+Enter", Send);
-        ToolTipService.SetToolTip(send, Hint("Send", "Ctrl+Enter"));
+        var sendLabel = account.Sample ? "Simulate send" : "Send";
+        var send = Command(sendLabel, "\uE724", "Ctrl+Enter", Send);
+        ToolTipService.SetToolTip(send, Hint(sendLabel, "Ctrl+Enter"));
         bar.PrimaryCommands.Add(send);
         ShowDetails();
 
@@ -472,7 +473,8 @@ internal sealed partial class Workspace
         summary.Children.Add(Theme.Text(draft.SendAt is long at ? $"Sends {When(at)}." : "You can undo this for a few seconds.", Theme.Secondary));
         if (open.Account.Sample) summary.Children.Add(Theme.Text("Sample mail won’t be delivered to recipients.", Theme.Secondary));
         if (AlreadySent(issues, draft.Id) is { Length: > 0 } earlier) summary.Children.Insert(0, Theme.Text(earlier));
-        if (!await Ask("Send this message?", summary, "Send") || composer != open) return;
+        var action = open.Account.Sample ? "Simulate send" : "Send";
+        if (!await Ask(open.Account.Sample ? "Simulate sending this message?" : "Send this message?", summary, action) || composer != open) return;
         finishing = true;
         open.Pane.IsEnabled = false;
         Outgoing item;
@@ -530,7 +532,13 @@ internal sealed partial class Workspace
         files.Children.Add(Theme.Text($"{Size(Attachments.Size(session.Current))} of {Size(Attachments.Limit)}", Theme.Secondary));
     }
 
-    private static string Size(long bytes) => bytes < 1_000_000 ? $"{Math.Max(1, bytes / 1000)} KB" : $"{bytes / 1_000_000.0:0.#} MB";
+    private static string Size(long bytes) => bytes switch
+    {
+        1 => "1 byte",
+        < 1000 => $"{bytes} bytes",
+        < 1_000_000 => $"{bytes / 1000.0:0.#} KB",
+        _ => $"{bytes / 1_000_000.0:0.#} MB"
+    };
 
     private async Task Attach()
     {

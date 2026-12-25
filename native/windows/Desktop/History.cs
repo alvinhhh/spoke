@@ -238,9 +238,11 @@ internal sealed partial class Workspace
         static bool Equal<T>(T[]? a, T[]? b) => (a ?? []).SequenceEqual(b ?? []);
         return a with
         {
-            References = b.References, To = b.To, Cc = b.Cc, Bcc = b.Bcc, Labels = b.Labels, Attachments = b.Attachments, BodyRuns = b.BodyRuns
+            References = b.References, To = b.To, Cc = b.Cc, Bcc = b.Bcc, Labels = b.Labels,
+            Attachments = b.Attachments, AttachmentInfo = b.AttachmentInfo, BodyRuns = b.BodyRuns
         } == b && Equal(a.References, b.References) && Equal(a.To, b.To) && Equal(a.Cc, b.Cc) && Equal(a.Bcc, b.Bcc) &&
-            Equal(a.Labels, b.Labels) && Equal(a.Attachments, b.Attachments) && Equal(a.BodyRuns, b.BodyRuns);
+            Equal(a.Labels, b.Labels) && Equal(a.Attachments, b.Attachments) &&
+            Equal(a.AttachmentInfo, b.AttachmentInfo) && Equal(a.BodyRuns, b.BodyRuns);
     }
 
     // What stays is never taken out, which would drop the focus or a text selection.

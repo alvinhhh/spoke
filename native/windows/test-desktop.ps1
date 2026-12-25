@@ -126,7 +126,7 @@ function Open-Quote {
 
     # The rows also contain subjects and previews. Once the list is gone, only the reader can show these.
     Wait-Until 'the list to give way to the reader' $StepSeconds { $script:ui.Absent($list, 'Conversations') }
-    Wait-Until 'the subject in the reader' $StepSeconds { $script:ui.Exists($text, $subject) }
+    Wait-Until 'the subject in the reader' $StepSeconds { $script:ui.Shows($text, $subject) }
     Wait-Until 'the sender in the reader' $StepSeconds { $script:ui.Shows($text, 'Maya Patel <maya@paper.example>') }
     Wait-Until 'the corrected price in the reader' $StepSeconds {
         $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The new quote is USD 650 for all 400 copies, including delivery.'))
@@ -134,11 +134,29 @@ function Open-Quote {
     Wait-Until 'the attachment in the reader' $StepSeconds { $script:ui.Exists($button, 'Save print-quote.txt') }
 }
 
-function Open-Reply {
+function Test-EarlierQuote {
+    $estimate = 'The first estimate for 400 copies of Field Notes is USD 800.'
+    Wait-Until 'Tab to reach the first estimate directly' $StepSeconds { $script:ui.ReachEarlier($subject, $estimate) }
+    Wait-Until 'Space on the folded estimate' $StepSeconds { $script:ui.EarlierKey($estimate, $false, 'Space') }
+    # The folded preview also contains the estimate. Check the expanded heading and its focus before folding it back.
+    Wait-Until 'the expanded estimate to stay focused for Space' $StepSeconds {
+        $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', $estimate)) -and
+            $script:ui.EarlierKey('Maya Patel <maya@paper.example>', $true, 'Space')
+    }
+    Wait-Until 'the corrected price to return with the first estimate focused for R' $StepSeconds {
+        $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The new quote is USD 650 for all 400 copies, including delivery.')) -and
+            $script:ui.EarlierKey($estimate, $false, 'R')
+    }
+}
+
+function Open-Reply([switch] $Keyboard) {
     # The personal mailbox knows Maya too, so the sender is what tells a right reply from a wrong one.
     $from = 'alex@northwind.example'
-    Wait-Until 'the reply button' $StepSeconds { $script:ui.Press('Reply') }
+    if ($Keyboard) { Test-EarlierQuote }
+    else { Wait-Until 'the reply button' $StepSeconds { $script:ui.Press('Reply') } }
     Wait-Until 'a reply from the work address to Maya' $StepSeconds { $script:ui.Writes($from, 'maya@paper.example', "Re: $subject") }
+
+    Wait-Until 'the sample send action' $StepSeconds { $script:ui.Shows($button, 'Simulate send') }
 
     # The editor loads more after it opens, which can move its fields. The picture waits until they stay in place.
     $still = @{ Layout = $null; Clock = $null }
@@ -152,7 +170,7 @@ function Open-Reply {
         }
         return $still.Clock.Elapsed.TotalSeconds -ge 2
     }
-    Save-Screenshot 'reply'
+    if (-not $Keyboard) { Save-Screenshot 'reply' }
     Wait-Until 'the reply to stay addressed to Maya from the work address' $StepSeconds {
         $script:ui.Writes($from, 'maya@paper.example', "Re: $subject")
     }
@@ -175,7 +193,7 @@ try {
 
     Start-Spoke $work
     Wait-Until 'the first-connect page' $StartSeconds {
-        $script:ui.Shows($text, 'Connect a mailbox') -and $script:ui.Shows($button, 'Connect another provider') -and
+        $script:ui.Shows($text, 'Connect a mailbox') -and $script:ui.Shows($button, 'Connect by email address') -and
             $script:ui.Shows($button, 'Try sample inbox')
     }
     Save-Screenshot 'first-connect'
@@ -202,8 +220,11 @@ try {
     Assert-SampleInbox $StartSeconds
     Open-Quote
     Save-Screenshot 'reopened'
-    Stop-Spoke
     Write-Output 'Passed: after a restart, Spoke returns to the sample inbox and opens the quote again.'
+    Open-Reply -Keyboard
+    Write-Output 'Passed: Tab reaches the first estimate, Space opens and closes it, and R focuses a work reply to Maya.'
+    Close-Reply
+    Stop-Spoke
 } catch {
     if ($script:app -and -not $script:app.HasExited) { Save-Screenshot 'failure' }
     throw

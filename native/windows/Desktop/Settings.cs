@@ -200,7 +200,7 @@ internal sealed partial class Workspace
         var actions = new List<UIElement>();
         if (Accounts.Configured(Provider.Gmail)) actions.Add(Action("Connect Google", () => FindAddress(() => SignIn(Provider.Gmail))));
         if (Accounts.Configured(Provider.Graph)) actions.Add(Action("Connect Microsoft", () => FindAddress(() => SignIn(Provider.Graph))));
-        actions.Add(Action("Connect another provider", () => FindAddress(ConnectOther)));
+        actions.Add(Action("Connect by email address", () => FindAddress(ConnectOther)));
         actions.Add(Action("Try sample inbox", () => Open(true)));
         section.Children.Add(Line([.. actions]));
         return section;

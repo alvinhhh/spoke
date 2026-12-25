@@ -21,7 +21,7 @@ internal sealed partial class Workspace
         content.MinWidth = DialogWidth;
         var form = new ContentDialog
         {
-            Title = "Connect another provider", Content = content, PrimaryButtonText = "Continue", CloseButtonText = "Cancel",
+            Title = "Connect by email address", Content = content, PrimaryButtonText = "Continue", CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary
         };
         (string Email, MailSettings Found)? known = null;

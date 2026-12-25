@@ -76,6 +76,8 @@ public static class Mailboxes
     // The shortest part of the addresses that tells the mailboxes apart, by account ID.
     public static Dictionary<string, string> Labels(Account[] accounts)
     {
+        if (accounts.All(a => a.Sample && a.Id is "work" or "personal"))
+            return accounts.ToDictionary(a => a.Id, a => a.Id == "work" ? "Work" : "Personal");
         static string Domain(string email) => email[(email.LastIndexOf('@') + 1)..];
         foreach (var part in new Func<string, string>[] { e => Domain(e).Split('.')[0], Domain, e => e[..Math.Max(0, e.LastIndexOf('@'))] })
             if (accounts.Select(a => part(a.Email)).Distinct(StringComparer.OrdinalIgnoreCase).Count() == accounts.Length)

@@ -28,6 +28,14 @@ First fix the [gaps in today's background sync](#needed-in-the-app-first), then 
 | Mac | About every minute while its window is active | Nothing runs otherwise |
 | Windows ([`Workspace.cs`](../native/windows/Desktop/Workspace.cs)) | Every minute, or every five minutes while inactive | Nothing runs once it is closed |
 
+### Follow-up alerts
+
+These are local alerts for sent messages with reminders. They do not require a relay or an extra mail permission. Turn on **Follow-up alerts** for a mailbox to allow them on this device. A platform permission request can appear when enabling alerts. Denying it leaves the Reminders view available.
+
+Spoke checks for due reminders while it can run. On iOS a background refresh is discretionary. On Android a local worker requests a check every 30 minutes for opted-in connected mail. The OS can defer it. Sample mail uses its own worker. No exact alarm is requested. On desktop the app needs to be open.
+
+A [local decision](bindings.md#follow-up-alerts) groups due reminders by mailbox and uses an opaque notification ID. A banner says “Follow-up due” without a name, address or subject. It means the local mailbox has a due reminder. A reply can already be at the provider when the device is offline. Once a qualifying reply syncs, the next check removes that reminder from the group and withdraws an empty group. Turning alerts off does not dismiss reminders.
+
 ### What happens on a short wake
 
 The phone requests `backgroundSync` once per mailbox. Rust checks the Microsoft inbox before continuing the interrupted folder rotation. A run can fetch up to eight pages, with a shared 20-second HTTP budget. Each page has its own durable checkpoint. Folder-specific failures keep results marked incomplete while other folders continue. An expired wake does not imply a pending send failed.
@@ -186,7 +194,7 @@ Test a locked launch and the next background refresh on a real iPhone. Retain th
 
 Only with notifications or a relay:
 
-4. Notifications made on the phone, with permission asked when the user turns them on. Neither phone app asks today.
+4. A separate switch for new mail alerts. Permission for follow-up alerts does not imply the user wants notifications about incoming mail.
 5. On iPhone the push entitlement and the `remote-notification` background mode.
 6. On Android a wake that only starts a WorkManager job, because the push handler has [about ten seconds](https://firebase.google.com/docs/cloud-messaging/android/receive).
 7. For Gmail an ID token. Neither phone app uses one today.

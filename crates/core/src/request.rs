@@ -15,6 +15,10 @@ pub enum Mode {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Request {
+    ReminderAlerts {
+        #[serde(flatten)]
+        command: ReminderAlertsCommand,
+    },
     #[cfg(feature = "benchmark")]
     BenchmarkSeed {
         per_account: Option<usize>,
@@ -319,5 +323,25 @@ pub enum Request {
     Handoff {
         #[serde(flatten)]
         command: crate::handoff::Command,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ReminderAlertsCommand {
+    List {},
+    Set {
+        account_id: String,
+        enabled: bool,
+    },
+    Acknowledge {
+        account_id: String,
+        id: String,
+        revision: String,
     },
 }

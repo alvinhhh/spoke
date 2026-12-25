@@ -833,6 +833,137 @@ mod evidence_of_sending {
         assert!(m.outbox().unwrap().is_empty());
     }
 
+    fn send_reminder(m: &mut Mailbox, id: &str, tid: &str) -> String {
+        let d = reminding(id);
+        compose(m, &d);
+        let job = pick_up(m, &d, 100);
+        m.settle(&job, SendOutcome::Submitted).unwrap();
+        receive(m, copy(&job.internet_id, tid, 111));
+        job.internet_id
+    }
+
+    #[test]
+    fn a_qualifying_reply_retracts_an_alert_while_it_is_being_posted() {
+        let mut m = mailbox();
+        let mid = send_reminder(&mut m, "first", "conversation");
+        assert!(!m.reminder_alert(100_000).unwrap().enabled);
+        m.set_reminder_alerts(true).unwrap();
+        assert!(m.reminder_alert(99_998).unwrap().id.is_none());
+        let alert = m.reminder_alert(99_999).unwrap();
+        assert!(alert.notify);
+        let id = alert.id.unwrap();
+        let revision = alert.revision.unwrap();
+        assert_ne!(id, revision);
+        receive(
+            &mut m,
+            message("other", "conversation", "else@paper.example", "inbox", 210),
+        );
+        assert_eq!(m.reminder_alert(100_000).unwrap().id.as_ref(), Some(&id));
+        let mut answer = message("reply", "conversation", MAYA, "archive", 213);
+        answer.in_reply_to = mid;
+        receive(&mut m, answer);
+        assert_eq!(state(&m, "first").as_deref(), Some("answered"));
+        assert_eq!(
+            m.acknowledge_reminder_alert(&id, &revision, 100_000),
+            Err(Error::Conflict)
+        );
+        let after = m.reminder_alert(100_000).unwrap();
+        assert!(after.enabled && !after.notify && after.id.is_none() && after.revision.is_none());
+    }
+
+    #[test]
+    fn an_alert_is_retryable_until_accepted_and_remains_quiet_after_restart() {
+        let mut m = mailbox();
+        let mid = send_reminder(&mut m, "dont-emit-this-id", "conversation");
+        m.set_reminder_alerts(true).unwrap();
+        let first = m.reminder_alert(100_000).unwrap();
+        let text = serde_json::to_string(&first).unwrap();
+        for private in [
+            MAYA,
+            mid.as_str(),
+            "dont-emit-this-id",
+            "conversation",
+            "\"due\"",
+        ] {
+            assert!(!text.contains(private));
+        }
+        assert!(first.notify);
+        let id = first.id.unwrap();
+        let rev = first.revision.unwrap();
+        for token in [&id, &rev] {
+            assert_eq!(token.len(), 32);
+            assert!(
+                token
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            );
+        }
+        reopen(&m);
+        m.set_reminder_alerts(true).unwrap();
+        let retry = m.reminder_alert(100_001).unwrap();
+        assert_eq!(retry.id.as_ref(), Some(&id));
+        assert_eq!(retry.revision.as_ref(), Some(&rev));
+        assert!(retry.notify);
+        for _ in 0..2 {
+            m.acknowledge_reminder_alert(&id, &rev, 100_001).unwrap();
+        }
+        reopen(&m);
+        let delivered = m.reminder_alert(100_002).unwrap();
+        assert_eq!(delivered.id.as_ref(), Some(&id));
+        assert!(!delivered.notify);
+        assert!(m.reminder_alert(99_998).unwrap().id.is_none());
+        assert!(!m.reminder_alert(100_003).unwrap().notify);
+    }
+
+    #[test]
+    fn new_alerts_replace_the_group_and_dismissing_one_does_not_repeat_the_others() {
+        let mut m = mailbox();
+        m.set_reminder_alerts(true).unwrap();
+        send_reminder(&mut m, "a", "one");
+        let first = m.reminder_alert(100_000).unwrap();
+        let id = first.id.unwrap();
+        let rev = first.revision.unwrap();
+        m.acknowledge_reminder_alert(&id, &rev, 100_000).unwrap();
+        send_reminder(&mut m, "b", "two");
+        assert_eq!(
+            m.acknowledge_reminder_alert(&id, &rev, 100_000),
+            Err(Error::Conflict)
+        );
+        let both = m.reminder_alert(100_000).unwrap();
+        assert_ne!(both.id.as_ref(), Some(&id));
+        assert!(both.notify);
+        m.dismiss("b").unwrap();
+        let one = m.reminder_alert(100_000).unwrap();
+        assert_ne!(one.revision, both.revision);
+        assert!(one.id.is_some() && !one.notify);
+        m.dismiss("a").unwrap();
+        assert!(m.reminder_alert(100_000).unwrap().id.is_none());
+    }
+
+    #[test]
+    fn disabling_alerts_clears_receipts_and_preserves_the_reminder() {
+        let mut m = mailbox();
+        send_reminder(&mut m, "a", "one");
+        m.set_reminder_alerts(true).unwrap();
+        let before = m.reminder_alert(100_000).unwrap();
+        let (id, rev) = (before.id.unwrap(), before.revision.unwrap());
+        m.set_reminder_alerts(false).unwrap();
+        assert!(!m.reminder_alert(100_000).unwrap().enabled);
+        assert_eq!(
+            m.acknowledge_reminder_alert(&id, &rev, 100_000),
+            Err(Error::Conflict)
+        );
+        assert_eq!(state(&m, "a").as_deref(), Some("active"));
+        m.set_reminder_alerts(true).unwrap();
+        let after = m.reminder_alert(100_000).unwrap();
+        assert_ne!(after.id.as_ref(), Some(&id));
+        assert!(after.notify);
+        assert_eq!(
+            m.acknowledge_reminder_alert(&id, &rev, 100_000),
+            Err(Error::Conflict)
+        );
+    }
+
     #[test]
     fn counts_only_replies_from_people_it_was_sent_to() {
         type Change = fn(&mut Message, &str);

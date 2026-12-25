@@ -25,6 +25,8 @@ Apple Keychain, Android Keystore-backed storage and Windows DPAPI protect keys o
 
 Selecting an attachment lets Spoke read the selected file. Files you export, text you copy, data sent through the share sheet, screenshots, OS backups and notification previews can remain outside the encrypted database. Choose notification visibility in system settings. Background refresh depends on the OS. No push relay is required.
 
+[Follow-up alerts](notifications.md#follow-up-alerts) are optional per mailbox. The system sees generic alert text, a random identifier and the time of the alert. A notification can reveal that a follow-up is due even on the lock screen. It contains no message text or address.
+
 Spoke does not send message text to product analytics or a crash reporting service. System crash diagnostics and reports you submit separately are outside the mail engine. Use synthetic data for bug reports. [Support](support.md)
 
 ## Optional writing features

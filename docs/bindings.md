@@ -42,6 +42,9 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | outbox | accountId? | Outbox item[] |
 | cancelSend | accountId, draftId | recovered Draft before pickup |
 | tick | | null. Process local due work. |
+| reminders | accountId | Local follow-ups with draftId, threadId, due and state |
+| dismiss | accountId, draftId | null. Dismiss an active follow-up |
+| reminderAlerts | action, action-specific fields | [Per-mailbox notification decisions](#follow-up-alerts) |
 | changes | since:Long | {version:Long,keys:ThreadKey[],reset:Bool} |
 | remove | accountId, discardUnsent?:Bool | null, error unsent requires explicit confirmation. Then remove tokens. |
 | connect | provider (gmail or graph), token:String, expectedId?:String | Account verified by profile. Token lives only in memory. |
@@ -76,6 +79,20 @@ Use `draftRows` with an optional accountId, limit and offset to get compact rows
 `deliveryIssues` with accountId returns drafts with upload problems, uncertain sends and earlier sends for a draft that has been edited. A conflicting draft can be kept as an additional copy with `keepLocal`, or discarded locally with `discard`. Resolve both using accountId and draftId. `retryDraft` retries sync after a transient error. The `missing` state means the provider no longer has the draft. It may have been sent or deleted elsewhere. Advise checking Sent. Keep the local copy editable, even after a restart. Create another copy only when the user explicitly chooses **Upload again** with `retryDraft`. A `rejected` draft remains editable. Another edit may fix it. An `unconfirmed` upload may already have succeeded and gets a lookup before any new write.
 
 Once the provider might have accepted a send, never offer undo. A negative Sent lookup is inconclusive. To return a specific unconfirmed message to editing, warn about duplicate delivery, then pass accountId, draftId, internetId and confirmed=true to `abandon` after explicit confirmation. A later Sent match can still appear as an earlier send. The `submitted` state covers acceptance by the provider or a confirmed match. It does not guarantee receipt.
+
+## Follow-up alerts
+
+Use `op: "reminderAlerts"` on the currently open store. These calls run locally. They never send or schedule a message.
+
+| action | Other fields | Success data |
+|---|---|---|
+| list | None | `{mailboxes:[{accountId, enabled, id, revision, notify}]}` |
+| set | accountId, enabled | null. Changing alert delivery leaves the reminders themselves intact |
+| acknowledge | accountId, id, revision | null. The OS accepted this exact group |
+
+`list` is a complete snapshot. Disabled accounts and accounts with no due items have null `id` and `revision`, and `notify` is false. Otherwise the two values are independent, opaque 32-character lowercase hex strings. A change to the due group rotates the revision. Newly due reminders also rotate the ID. Rust retains acknowledgement across restarts and clock changes. The account ID and revision must never appear in OS notification data.
+
+After a successful, validated list, withdraw the store's obsolete notification IDs. Preserve its live ones. For each `notify: true`, post one generic alert using the ID in a store-specific namespace, or reuse the matching notification if present. Acknowledge only after success. Reconcile again on a stale acknowledgement (`conflict`) or removal. Do not treat a failed read as an empty snapshot. The OS can discard an alert before a crash is recovered, so a retry can still be visible twice. Never schedule a speculative alert for a future time.
 
 ## Proposal review
 

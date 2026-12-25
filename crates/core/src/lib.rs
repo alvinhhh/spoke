@@ -725,6 +725,38 @@ impl Engine {
                 state.store.mailbox(&account_id)?.retry_failed()?;
                 state.changed(vec![]);
             }
+            ReminderAlerts { command } => {
+                use request::ReminderAlertsCommand;
+                match command {
+                    ReminderAlertsCommand::List {} => {
+                        let mailboxes = state
+                            .store
+                            .iter()
+                            .map(|m| m.reminder_alert(clock))
+                            .collect::<spoke_store::Result<Vec<_>>>()?;
+                        return Ok(json!({"mailboxes": mailboxes}));
+                    }
+                    ReminderAlertsCommand::Set {
+                        account_id,
+                        enabled,
+                    } => {
+                        state
+                            .store
+                            .mailbox(&account_id)?
+                            .set_reminder_alerts(enabled)?;
+                    }
+                    ReminderAlertsCommand::Acknowledge {
+                        account_id,
+                        id,
+                        revision,
+                    } => {
+                        state
+                            .store
+                            .mailbox(&account_id)?
+                            .acknowledge_reminder_alert(&id, &revision, clock)?;
+                    }
+                }
+            }
             Reminders { account_id } => {
                 return value(&state.store.mailbox(&account_id)?.reminders()?);
             }

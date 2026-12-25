@@ -1,6 +1,7 @@
 //! One SQLCipher catalog under the OS-protected root key, one independently
 //! keyed SQLCipher database per account. No plaintext sidecar search index.
 pub mod achievements;
+pub mod alerts;
 mod mail;
 mod operations;
 mod outbox;

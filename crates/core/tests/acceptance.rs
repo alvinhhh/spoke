@@ -262,3 +262,46 @@ fn cancelling_a_suggestion_for_untrusted_mail_preserves_the_draft() {
     assert_eq!(run(&app, json!({"op":"drafts"})), before);
     assert_eq!(run(&app, json!({"op":"outbox"})), json!([]));
 }
+
+#[test]
+fn reminder_alerts_are_local_opt_in_and_never_address_another_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    let setting = |enabled| json!({"op":"reminderAlerts","action":"set","accountId":"work","enabled":enabled});
+    let check = |app: &Engine, work: bool| {
+        let snapshot = run(app, json!({"op":"reminderAlerts","action":"list"}));
+        let rows = snapshot["mailboxes"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for account in ["work", "personal"] {
+            assert!(rows.contains(
+                &json!({"accountId":account,"enabled":work && account=="work",
+                "notify":false,"id":null,"revision":null})
+            ));
+        }
+    };
+    check(&app, false);
+    assert!(run(&app, setting(true)).is_null());
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    check(&app, true);
+    for target in ["work", "personal"] {
+        let e = app
+            .execute(request(
+                json!({"op":"reminderAlerts","action":"acknowledge",
+            "accountId":target,"id":"", "revision":""}),
+            ))
+            .unwrap_err();
+        assert_eq!(e.to_string(), "conflict");
+    }
+    for bad in [
+        json!({"op":"reminderAlerts","action":"list","accountId":"personal"}),
+        json!({"op":"reminderAlerts","action":"set","accountId":"work"}),
+        json!({"op":"reminderAlerts","action":"acknowledge","accountId":"work","id":"forged"}),
+    ] {
+        assert!(serde_json::from_value::<Request>(bad).is_err());
+    }
+    cancelled(&app, setting(false));
+    check(&app, true);
+    run(&app, setting(false));
+    check(&app, false);
+}

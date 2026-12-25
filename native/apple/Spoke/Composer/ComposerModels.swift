@@ -73,6 +73,14 @@ enum ComposerOutboxState: Equatable, Sendable {
     /// Definitely not sent. The draft can be edited and queued again.
     case failed(String)
 
+    var deliveryProblem: String? {
+        switch self {
+        case .failed(let reason): return "Not sent. \(reason) Your draft is still here."
+        case .unconfirmed: return "Delivery unconfirmed. Check Sent before trying again. This message may have been sent."
+        default: return nil
+        }
+    }
+
     var allowsEditing: Bool {
         switch self {
         case .editing, .failed: return true

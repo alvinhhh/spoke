@@ -34,7 +34,24 @@ internal class Editor(
 ) {
     var draft by mutableStateOf(draft); private set
     /** The address the engine will send from. */
-    var from by mutableStateOf(account.email); private set
+    var from by mutableStateOf(""); private set
+    var senderUnavailable by mutableStateOf(false); private set
+
+    private fun resolveSender() {
+        senderUnavailable = false
+        scope.launch {
+            try {
+                if (draft.accountId != account.id) throw MailError("wrongAccount")
+                val address = engine.identity(draft)
+                from = account.addresses.firstOrNull { it.isNotBlank() && it.equals(address, ignoreCase = true) }
+                    ?: throw MailError("wrongAccount")
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { senderUnavailable = true }
+        }
+    }
+
+    fun retrySender() { if (senderUnavailable) resolveSender() }
+
     var busy by mutableStateOf(false); private set
     var importing by mutableIntStateOf(0); private set
     /** The error code of the last failed save. */
@@ -51,6 +68,13 @@ internal class Editor(
 
     /** The newest mail in the draft's thread, to read while writing. A reply can answer an earlier one. */
     var latest by mutableStateOf<Message?>(null); private set
+
+    /** Read the message linked to this draft, even if newer messages have arrived. */
+    suspend fun original(): ReplySource {
+        val key = draft.key ?: throw MailError("unavailable")
+        if (key.accountId != account.id) throw MailError("wrongAccount")
+        return engine.replySource(key, draft.id)
+    }
 
     fun edit(change: Draft.() -> Draft) {
         if (busy) return
@@ -148,7 +172,7 @@ internal class Editor(
         }
     }
 
-    val canStartWriting get() = !busy && importing == 0 && writer == null && deviceWriter == null &&
+    val canStartWriting get() = from.isNotEmpty() && !busy && importing == 0 && writer == null && deviceWriter == null &&
         pairedWriter == null && assist == Assist.Closed
     val canWriteOnDevice get() = engine.device != null && account.id == draft.accountId
     var deviceWriter by mutableStateOf<DeviceWriter?>(null); private set
@@ -194,14 +218,14 @@ internal class Editor(
     private var suggestion: Job? = null
 
     fun ask() {
-        if (busy || writer != null || pairedWriter != null || deviceWriter != null) return
+        if (from.isEmpty() || busy || writer != null || pairedWriter != null || deviceWriter != null) return
         // Stop and Ask again both return to the instruction field.
         cancelSuggestion()
         assist = Assist.Asking
     }
 
     fun suggest(text: String = instruction) {
-        if (busy || writer != null || pairedWriter != null || deviceWriter != null) return
+        if (from.isEmpty() || busy || writer != null || pairedWriter != null || deviceWriter != null) return
         cancelSuggestion()
         val basis = draft
         assist = Assist.Writing
@@ -275,7 +299,7 @@ internal class Editor(
 
     // Last, because these read the state declared above.
     init {
-        scope.launch { from = try { engine.identity(draft) } catch (_: MailError) { account.email } }
+        resolveSender()
         scope.launch { threadChanged() }
     }
 }

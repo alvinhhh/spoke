@@ -37,6 +37,9 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(mail.rows.count, 24)
         let quote = try XCTUnwrap(mail.selectedRow)
         XCTAssertFalse(mail.readerPresented)
+        XCTAssertEqual(MailMessage.textForSharing(in: mail.messages, key: quote.id), mail.messages.last?.body)
+        XCTAssertNil(MailMessage.textForSharing(in: mail.messages, key: mail.rows[1].id))
+        XCTAssertNil(MailMessage.textForSharing(in: mail.messages, key: .init(accountId: "personal", threadId: quote.threadId)))
         mail.readSelection()
         XCTAssertTrue(mail.readerPresented)
         mail.step(1)
@@ -74,6 +77,238 @@ final class InboxWindowTests: XCTestCase {
         let recovered: ComposeDraft = try await reopened.call(.init(op: "openDraft", accountId: "work", draftId: editor.id))
         XCTAssertEqual(recovered, editor.draft)
         await reopened.shutdown()
+    }
+
+    func testReplyReturnsToASavedDraftAndAsksBeforeResumingChangedRecipients() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        let original = try XCTUnwrap(mail.editor)
+        let originalSource = try await original.original()
+        XCTAssertEqual(originalSource.newer, 0)
+        XCTAssertEqual(originalSource.message.accountId, "work")
+        XCTAssertEqual(originalSource.message.threadId, "quote")
+        XCTAssertTrue(originalSource.message.body.contains("650"))
+        original.draft.body = "Does that include delivery?"
+        original.draft.revision += 1
+        original.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil }
+
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        let resumed = try XCTUnwrap(mail.editor)
+        XCTAssertEqual(resumed.draft, original.draft)
+        XCTAssertEqual(resumed.sender, "alex@northwind.example")
+        XCTAssertNil(resumed.prepared)
+        let savedSource = try await resumed.original()
+        XCTAssertEqual(originalSource.message.id, savedSource.message.id)
+        XCTAssertEqual(resumed.draft, original.draft)
+        resumed.draft.bcc = "proof@print.example"
+        resumed.draft.revision += 1
+        resumed.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil }
+
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        XCTAssertNil(mail.editor)
+        let choice = try XCTUnwrap(mail.replyReview)
+        mail.resolveReply(choice, continueDraft: true)
+        try await ready { !mail.working }
+        let accepted = try XCTUnwrap(mail.editor)
+        XCTAssertEqual(accepted.draft, resumed.draft)
+        accepted.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil }
+
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        mail.resolveReply(try XCTUnwrap(mail.replyReview), continueDraft: false)
+        try await ready { !mail.working }
+        let fresh = try XCTUnwrap(mail.editor)
+        XCTAssertNotEqual(fresh.id, accepted.id)
+        XCTAssertEqual(fresh.draft.bcc, "")
+        XCTAssertEqual(fresh.draft.revision, 0)
+        let kept: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: "work", draftId: accepted.id))
+        XCTAssertEqual(kept, accepted.draft)
+        await engine.shutdown()
+    }
+
+    func testOnlyEditableRepliesAreMarkedDraftInTheInbox() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        func marked(_ expected: [MailKey]) async throws {
+            let page: MailPage = try await engine.call(.init(op: "list", view: .inbox))
+            XCTAssertEqual(page.rows.filter { $0.hasDraft == true }.map(\.id), expected)
+        }
+        let key = try XCTUnwrap(mail.selection)
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        let editor = try XCTUnwrap(mail.editor)
+        try await marked([])
+        editor.draft.body = "Is there a minimum print run?"
+        editor.draft.revision += 1
+        try await editor.flush()
+        try await marked([key])
+        let queued: MailQueue = try await engine.call(.init(op: "queue", draft: editor.draft, sender: editor.sender), lane: .write)
+        try await marked([])
+        let restored: ComposeDraft = try await engine.call(.init(op: "cancelSend", accountId: queued.accountId,
+                                                                draftId: queued.draftId), lane: .write)
+        try await marked([key])
+        try await engine.perform(.init(op: "discard", accountId: restored.accountId, draftId: restored.id), lane: .write)
+        try await marked([])
+        await engine.shutdown()
+    }
+
+    func testPendingReplyCannotSurviveLeavingAndReturningDuringDismissal() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let account = try XCTUnwrap(mail.currentAccount)
+        let original = mail.selection
+        mail.pendingMode = .reply
+        mail.sheet = .chooseFrom
+        mail.compose(.reply, from: account, address: account.email)
+        try await ready { !mail.working }
+        XCTAssertNotNil(mail.pendingEditor)
+        XCTAssertNil(mail.sheet)
+        mail.selection = mail.rows[1].id
+        mail.selection = original
+        mail.sheetDismissed()
+        XCTAssertNil(mail.pendingEditor)
+        XCTAssertNil(mail.editor)
+
+        // A new message has no dependency on which conversation was selected.
+        mail.pendingMode = .new
+        mail.sheet = .chooseFrom
+        mail.compose(.new, from: account, address: account.email)
+        try await ready { !mail.working }
+        XCTAssertNotNil(mail.pendingEditor)
+        mail.selection = mail.rows[1].id
+        mail.sheetDismissed()
+        XCTAssertEqual(mail.editor?.draft.accountId, account.id)
+        XCTAssertNil(mail.editor?.draft.threadId)
+        await engine.shutdown()
+    }
+
+    func testOpeningCommandsDuringReplyCannotStrandTheEditor() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        mail.compose(.reply)
+        mail.sheet = .commands
+        try await ready { !mail.working }
+        XCTAssertNil(mail.presentedSheet)
+        XCTAssertNil(mail.pendingEditor)
+        XCTAssertNil(mail.editor)
+        XCTAssertEqual(mail.sheet, .commands)
+        mail.sheet = nil
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        XCTAssertEqual(mail.editor?.draft.threadId, "quote")
+        await engine.shutdown()
+    }
+
+    func testPendingDeliveryOffersOutboxOrANewDraftWithoutChangingTheQueue() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let key = try XCTUnwrap(mail.selection)
+        var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: key.accountId,
+                                                                threadId: key.threadId, mode: .reply), lane: .write)
+        draft.body = "Will the new quote include delivery?"
+        draft.revision += 1
+        let queued: MailQueue = try await engine.call(.init(op: "queue", draft: draft), lane: .write)
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        let review = try XCTUnwrap(mail.replyReview)
+        XCTAssertEqual(review.other, .outbox)
+        XCTAssertNil(mail.editor)
+        mail.resolveReply(review, continueDraft: true)
+        try await ready { mail.sheet == .outbox && mail.outbox.contains { $0.draftId == queued.draftId } && !mail.fetching }
+        XCTAssertEqual(mail.accountId, "work")
+        mail.sheet = nil
+        mail.sheetDismissed()
+        try await ready { mail.selection == key }
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        mail.resolveReply(try XCTUnwrap(mail.replyReview), continueDraft: false)
+        try await ready { !mail.working }
+        let fresh = try XCTUnwrap(mail.editor)
+        XCTAssertNotEqual(fresh.id, draft.id)
+        XCTAssertEqual(fresh.draft.revision, 0)
+        XCTAssertEqual(fresh.draft.accountId, key.accountId)
+        let remaining: [MailQueue] = try await engine.call(.init(op: "outbox", accountId: key.accountId))
+        XCTAssertEqual(remaining.map(\.draftId), [draft.id])
+        await engine.shutdown()
+    }
+
+    func testSenderPickerClosesWhenTheReplyTargetChanges() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        mail.pendingMode = .reply
+        mail.sheet = .chooseFrom
+        mail.selection = mail.rows[1].id
+        XCTAssertNil(mail.sheet)
+        XCTAssertNil(mail.editor)
+        mail.pendingMode = .new
+        mail.sheet = .chooseFrom
+        mail.selection = mail.rows[0].id
+        XCTAssertEqual(mail.sheet, .chooseFrom)
+        await engine.shutdown()
+    }
+
+    func testChangingDraftOrSelectionInvalidatesRecipientConfirmation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        let session = try XCTUnwrap(mail.editor)
+        session.draft.cc = "press@print.example"
+        session.draft.revision += 1
+        session.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil }
+
+        let preparation = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
+        defer { preparation.cancel() }
+        mail.preparationTask = preparation
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        let old = try XCTUnwrap(mail.replyReview)
+        mail.replyReview = nil
+        XCTAssertFalse(preparation.isCancelled)
+        mail.replyReview = old
+        var changed = session.draft
+        changed.cc = "different@print.example"
+        changed.revision += 1
+        let _: ComposeDraft = try await engine.call(.init(op: "save", draft: changed), lane: .write)
+        mail.resolveReply(old, continueDraft: true)
+        try await ready { !mail.working }
+        XCTAssertNil(mail.editor)
+        XCTAssertNotNil(mail.failure)
+        mail.failure = nil
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        let choice = try XCTUnwrap(mail.replyReview)
+        mail.navigate(.inbox, account: "personal")
+        try await ready { !mail.fetching && mail.selectedRow?.accountId == "personal" }
+        XCTAssertNil(mail.replyReview)
+        mail.navigate(.inbox, account: "work")
+        try await ready { !mail.fetching && mail.selection == choice.key }
+        mail.resolveReply(choice, continueDraft: true)
+        XCTAssertFalse(mail.working)
+        XCTAssertNil(mail.editor)
+        await engine.shutdown()
     }
 
     func testRapidSelectionAndSearchKeepTheLastMailbox() async throws {
@@ -326,7 +561,6 @@ final class InboxWindowTests: XCTestCase {
         let handler = try XCTUnwrap(field.delegate as? PaletteInput.Coordinator)
         XCTAssertFalse(handler.control(field, textView: editor, doCommandBy: #selector(NSResponder.moveLeft(_:))))
         editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
-        editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
         editor.doCommand(by: #selector(NSResponder.moveUp(_:)))
         XCTAssertEqual(mail.selection, original)
         editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
@@ -334,7 +568,133 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertNil(mail.sheet)
         let reply = try XCTUnwrap(mail.editor)
         XCTAssertEqual(reply.draft.threadId, original?.threadId)
+        XCTAssertEqual(reply.draft.to, "maya@paper.example")
         XCTAssertEqual(reply.draft.accountId, original?.accountId)
+    }
+
+    func testInboxClockLeavesRoomForTheWholeTimeAndCheckbox() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        for locale in ["en_US", "en_GB", "zh_TW", "ko_KR"] {
+            let column = ConversationLine.ClockColumn(locale: Locale(identifier: locale), calendar: calendar)
+            for hour in 0..<24 {
+                let instant = Date(timeIntervalSince1970: Double(hour * 3600 + 59 * 60))
+                let text = instant.formatted(column.format)
+                let width = (text as NSString).size(withAttributes: [.font: font]).width
+                XCTAssertGreaterThanOrEqual(column.checkbox - width, 12, "\(locale) \(text)")
+                XCTAssertGreaterThanOrEqual(column.sender - column.checkbox, 24)
+            }
+        }
+    }
+
+    func testInboxAndReaderColumnsLeaveRoomForSubjectAndMailbox() {
+        let account = MailAccount(id: "a", provider: .imap, email: "alex@studio.example",
+                                  name: "Alex", aliases: [], signature: "", sample: false)
+        for width in [CGFloat(660), 760, 910, 1216, 1560] {
+            for locale in ["en_US", "en_GB", "zh_TW", "ko_KR"] {
+                let columns = InboxColumns(width: width, locale: Locale(identifier: locale))
+                XCTAssertGreaterThanOrEqual(columns.sender - columns.time, columns.clock.width + 24)
+                XCTAssertGreaterThanOrEqual(columns.senderWidth, 112)
+                XCTAssertGreaterThan(width - columns.subject - columns.trailing, 320)
+                let unified = InboxColumns(width: width, locale: Locale(identifier: locale), unified: [account])
+                XCTAssertEqual(unified.sender, columns.sender)
+                XCTAssertEqual(unified.subject - columns.subject, unified.accountWidth)
+                XCTAssertGreaterThanOrEqual(unified.accountWidth, 85)
+                XCTAssertGreaterThan(width - unified.subject - unified.trailing - 122, 136)
+            }
+        }
+    }
+
+    func testUnifiedLabelsResolveSharedDomainsAndNames() {
+        func real(_ key: String, _ email: String) -> MailAccount {
+            MailAccount(id: key, provider: .imap, email: email, name: "Alex", aliases: [], signature: "", sample: false)
+        }
+        let accounts = [real("a", "billing@studio.test"), real("b", "news@STUDIO.test"),
+                        real("c", "billing@museum.test"), real("d", "notes@news")]
+        XCTAssertEqual(MailAccount.inboxLabels(accounts),
+                       ["a": "billing@studio.test", "b": "news@STUDIO.test", "c": "museum.test", "d": "notes@news"])
+    }
+
+    func testPinnedDateHeadingsRespectRepeatedLocalHour() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let dates = ["2026-11-02T08:01:00Z", "2026-11-02T07:59:00Z", "2026-11-01T09:30:00Z",
+                     "2026-11-01T08:30:00Z", "2026-11-01T06:59:00Z"]
+        let rows = try dates.map { date in
+            MailRow(accountId: "work", threadId: date, sender: "Lena", subject: "Review", preview: "",
+                    at: Int64(try Date(date, strategy: .iso8601).timeIntervalSince1970), unread: true, starred: false,
+                    count: 1, hasAttachments: false, category: "", reason: "", folder: "inbox")
+        }
+        let groups = InboxDateGroup.group(rows, calendar: calendar)
+        XCTAssertEqual(groups.map { $0.rows.count }, [1, 3, 1])
+        XCTAssertEqual(groups.flatMap(\.rows), rows)
+    }
+
+    private func line(for id: MailKey, in view: NSView) -> ConversationLine.Line? {
+        if let line = view as? ConversationLine.Line, line.content?.row.id == id { return line }
+        for child in view.subviews {
+            if let found = line(for: id, in: child) { return found }
+        }
+        return nil
+    }
+
+    /// The same scroll view must stay mounted for Back. Hiding its host removes
+    /// both the mouse targets and the focus chain while the reader is open.
+    func testFullWidthReaderHidesInboxAndKeepsScrollPosition() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let suite = "inbox-test-" + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        settings.set(false, forKey: "readerBesideList")
+        let content = NSHostingView(rootView: DesktopMail().environment(mail).defaultAppStorage(settings))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 510),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = content
+        window.orderBack(nil)
+        defer { window.close() }
+        let first = try XCTUnwrap(mail.selection)
+        try await ready { self.line(for: first, in: content) != nil }
+        mail.step(mail.rows.count)
+        let last = try XCTUnwrap(mail.rows.last?.id)
+        try await ready { self.line(for: last, in: content)?.visibleRect.isEmpty == false }
+        let row = try XCTUnwrap(line(for: last, in: content))
+        let scroll = try XCTUnwrap(row.enclosingScrollView)
+        let position = scroll.contentView.bounds.origin
+        XCTAssertFalse(scroll.isHiddenOrHasHiddenAncestor)
+        let button = NSButton(title: "Focus probe", target: nil, action: nil)
+        row.addSubview(button)
+        defer { button.removeFromSuperview() }
+        XCTAssertTrue(window.makeFirstResponder(button))
+        XCTAssertTrue(window.firstResponder === button)
+        mail.readSelection()
+        try await ready { scroll.isHiddenOrHasHiddenAncestor }
+        XCTAssertTrue(row.isHiddenOrHasHiddenAncestor)
+        XCTAssertFalse(window.firstResponder === button)
+        if let focus = window.firstResponder as? NSView { XCTAssertFalse(focus.isDescendant(of: scroll)) }
+        mail.readerPresented = false
+        try await ready { !scroll.isHiddenOrHasHiddenAncestor }
+        XCTAssertTrue(line(for: last, in: content)?.enclosingScrollView === scroll)
+        XCTAssertEqual(scroll.contentView.bounds.origin, position)
+        XCTAssertEqual(mail.selection, last)
+        await mail.engine?.shutdown()
+    }
+
+    private func assertVisible(_ id: MailKey, in window: NSWindow,
+                               file: StaticString = #filePath, line number: UInt = #line) throws {
+        let content = try XCTUnwrap(window.contentView, file: file, line: number)
+        content.layoutSubtreeIfNeeded()
+        let row = try XCTUnwrap(line(for: id, in: content), file: file, line: number)
+        let clip = try XCTUnwrap(row.enclosingScrollView?.contentView, file: file, line: number)
+        let frame = row.convert(row.bounds, to: clip)
+        let top = clip.isFlipped ? frame.minY - clip.bounds.minY : clip.bounds.maxY - frame.maxY
+        XCTAssertGreaterThan(frame.height, 0, file: file, line: number)
+        XCTAssertGreaterThanOrEqual(top, ConversationTable.headingHeight - 0.5, "Under pinned heading", file: file, line: number)
+        XCTAssertLessThanOrEqual(top + frame.height, clip.bounds.height + 0.5, "Clipped below", file: file, line: number)
     }
 
     func testNativeInboxAndReader() async throws {
@@ -371,6 +731,19 @@ final class InboxWindowTests: XCTestCase {
         window.contentViewController = nil
         // Standalone captures of sheets should not acquire window controls.
         window.styleMask = [.borderless, .resizable]
+        try await capture(ConversationTable(compact: true).environment(mail)
+            .environment(\.locale, Locale(identifier: "en_US")).background(MailColor.paper),
+            window, "inbox-compact", 680, 395)
+        let original = mail.selection
+        mail.step(mail.rows.count)
+        try await Task.sleep(for: .milliseconds(170))
+        XCTAssertEqual(mail.selection, mail.rows.last?.id)
+        try assertVisible(XCTUnwrap(mail.selection), in: window)
+        mail.step(-14)
+        try await record(window, "inbox-compact-up")
+        XCTAssertEqual(mail.selection, mail.rows.dropLast(14).last?.id)
+        try assertVisible(XCTUnwrap(mail.selection), in: window)
+        if let original { mail.open(original) }
         let firstLaunch = Workspace()
         firstLaunch.engine = mail.engine
         try await capture(ConnectionPane().environment(firstLaunch).tint(ComposerStyle.accent)

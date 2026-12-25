@@ -113,6 +113,87 @@ class EngineTest {
         engine.close()
     }
 
+    @Test fun beginReplyRejectsAnUnrelatedDraftOrInconsistentFlags() = runBlocking {
+        val key = ThreadKey("work", "quote")
+        val draft = Draft("saved", key.accountId, key.threadId, revision = 2)
+        var result = ReplyStart(draft, resumed = false, recipientsChanged = true)
+        val engine = Engine(Fake { ok(Json.encodeToJsonElement(result).toString()) }, 1)
+        assertEquals("internal", runCatching { engine.beginReply(key, Mode.reply) }.exceptionOrNull()?.code)
+        for (other in listOf(draft.copy(accountId = "personal"), draft.copy(threadId = "other"), draft.copy(threadId = null))) {
+            result = ReplyStart(other, resumed = true, recipientsChanged = false)
+            assertEquals("wrongAccount", runCatching { engine.beginReply(key, Mode.replyAll) }.exceptionOrNull()?.code)
+        }
+        engine.close()
+    }
+
+    @Test fun otherReplyMustBeKnownAndCannotDescribeAResumedDraft() = runBlocking {
+        val key = ThreadKey("work", "quote")
+        val draft = Draft("fresh", key.accountId, key.threadId)
+        fun response(other: String, resumed: Boolean = false, changed: Boolean = false) =
+            ok("""{"draft":${Json.encodeToJsonElement(draft)},"resumed":$resumed,"recipientsChanged":$changed,"otherReply":"$other"}""")
+        var result = ok(Json.encodeToJsonElement(ReplyStart(draft, false, false)).toString())
+        val engine = Engine(Fake { result }, 1)
+        assertNull(engine.beginReply(key, Mode.reply).otherReply)
+        for (reason in listOf("drafts", "outbox", "uncertain", "withdrawn")) {
+            result = response(reason)
+            assertEquals(reason, engine.beginReply(key, Mode.replyAll).otherReply?.name)
+        }
+        for (invalid in listOf(response("unknown"), response(""), response("drafts", resumed = true),
+            response("outbox", changed = true), response("uncertain", resumed = true, changed = true))) {
+            result = invalid
+            assertEquals("internal", runCatching { engine.beginReply(key, Mode.reply) }.exceptionOrNull()?.code)
+        }
+        for (invalid in listOf(draft.copy(id = ""), draft.copy(revision = 4))) {
+            result = ok(Json.encodeToJsonElement(invalid).toString())
+            assertEquals("internal", runCatching { engine.compose("work", Mode.reply, "quote") }.exceptionOrNull()?.code)
+        }
+        engine.close()
+    }
+
+    @Test fun originalRejectsUnrelatedMessagesDraftsAndInvalidCounts() = runBlocking {
+        val key = ThreadKey("work", "quote")
+        val message = FakeEngine().install().thread(key).last()
+        var result = ReplySource(message, 2)
+        val engine = Engine(Fake { ok(Json.encodeToJsonElement(result).toString()) }, 1)
+        assertEquals("2 newer messages in this conversation", engine.replySource(key, "saved").notice)
+        result = ReplySource(message, 0)
+        assertNull(engine.replySource(key, "saved").notice)
+        for (other in listOf(message.copy(accountId = "personal"), message.copy(threadId = "other"))) {
+            result = ReplySource(other, 0)
+            assertEquals("wrongAccount", runCatching { engine.replySource(key, "saved") }.exceptionOrNull()?.code)
+        }
+        for (invalid in listOf(ReplySource(message.copy(folder = "drafts"), 0), ReplySource(message, -1))) {
+            result = invalid
+            assertEquals("internal", runCatching { engine.replySource(key, "saved") }.exceptionOrNull()?.code)
+        }
+        engine.close()
+    }
+
+    @Test fun cancelledOriginalCannotReplaceAnotherDraftInTheSameThread() = runBlocking {
+        val key = ThreadKey("work", "quote")
+        val messages = FakeEngine().install().thread(key)
+        val release = CountDownLatch(1)
+        val fake = Fake { request ->
+            val old = request["draftId"] == JsonPrimitive("first")
+            if (old) check(release.await(5, TimeUnit.SECONDS))
+            val source = if (old) ReplySource(messages.first(), 1) else ReplySource(messages.last(), 0)
+            ok(Json.encodeToJsonElement(source).toString())
+        }
+        val engine = Engine(fake, 1)
+        var visible: ReplySource? = null
+        val pending = launch(start = CoroutineStart.UNDISPATCHED) { visible = engine.replySource(key, "first") }
+        try {
+            assertTrue(fake.called.await(3, TimeUnit.SECONDS))
+            pending.cancel()
+            visible = engine.replySource(key, "second")
+        } finally {
+            release.countDown()
+            pending.join()
+            engine.close()
+        }
+        assertEquals(ReplySource(messages.last(), 0), visible)
+    }
+
     @Test fun noRawDiagnostics() = runBlocking {
         val engine = Engine(Fake { """{"ok":false,"error":"private diagnostic"}""" }, 1)
         val error = runCatching { engine.accounts() }.exceptionOrNull()!!

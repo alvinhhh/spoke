@@ -48,21 +48,22 @@ enum ComposerStyle {
     }
 }
 
-/// The sheet can be visible behind a file picker or another window.
-/// Keep text and fill together when macOS de-emphasizes inactive controls.
+/// Keep the primary action legible when the system dims an inactive sheet.
 struct DeliveryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var scheme
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            #if os(macOS)
+            .font(.system(size: 13, weight: .medium))
+            .padding(.horizontal, 13)
+            .frame(minHeight: 31)
+            #else
             .font(.body.weight(.semibold))
             .labelStyle(.titleAndIcon)
             .lineLimit(1)
             .padding(.horizontal, 15)
-            #if os(macOS)
-            .frame(minHeight: 32)
-            #else
             .frame(minHeight: 44)
             #endif
             .foregroundStyle(scheme == .dark ? Color.black : .white)
@@ -112,14 +113,16 @@ enum ComposerCommand: CaseIterable, Identifiable {
         case .snippets: return "Insert snippet"
         case .copyFields: return "Show Cc and Bcc"
         case .suggest: return "Suggest a draft"
-        case .acceptSuggestion: return "Accept suggestion"
+        case .acceptSuggestion: return "Use suggested text"
         case .close: return "Close and keep draft"
         }
     }
 
     var key: KeyEquivalent {
         switch self {
-        case .send, .acceptSuggestion: return .return
+        case .send: return .return
+        // Far from Return, so that taking a suggestion is never one key away from sending.
+        case .acceptSuggestion: return "u"
         case .sendLater: return "s"
         case .remind: return "r"
         case .delivery: return "o"
@@ -154,6 +157,166 @@ enum ComposerCommand: CaseIterable, Identifiable {
     }
 
     var help: String { "\(title) (\(shortcutText))" }
+}
+
+/// Where the text of a message starts and ends in the composer. The address fields share it, so
+/// that everything the user reads has one left edge and lines of a comfortable length.
+struct ComposerColumn: Equatable {
+    static let margin: CGFloat = 16
+    static let labelGap: CGFloat = 8
+    /// About 85 characters at the size of the Mac editor.
+    static let measure: CGFloat = 620
+    /// With less than this beside the labels, the message uses the full width instead.
+    static let minimum: CGFloat = 360
+
+    let leading: CGFloat
+    let trailing: CGFloat
+
+    init(width: CGFloat, labelWidth: CGFloat, stacksLabels: Bool = false) {
+        let indent = Self.margin + labelWidth + Self.labelGap
+        guard !stacksLabels, width - indent - Self.margin >= Self.minimum else {
+            leading = Self.margin
+            trailing = Self.margin
+            return
+        }
+        leading = indent
+        trailing = max(Self.margin, width - indent - Self.measure)
+    }
+}
+
+/// How many people a draft is addressed to, read the same way as the check before sending.
+struct ComposerAudience: Equatable {
+    /// Someone in two fields gets one message and counts once.
+    let recipients: Int
+    let singleAddress: String?
+    private let showsAddress: Bool
+    let incomplete: Int
+
+    init(_ draft: ComposeDraft) {
+        let all = [draft.to, draft.cc, draft.bcc].flatMap { RecipientFieldState($0).recipients }
+        recipients = Set(all.filter(\.isValid).map { $0.address.lowercased() }).count
+        incomplete = all.filter { !$0.isValid }.count
+        // Do not surface an address from a collapsed Bcc field in the footer.
+        singleAddress = recipients == 1 && incomplete == 0 && draft.bcc.isEmpty && draft.cc.isEmpty
+            ? all.first?.address : nil
+        showsAddress = all.count == 1 && all.first?.displayName == singleAddress
+    }
+
+    var text: String { recipients == 1 ? "1 recipient" : recipients == 0 ? "no recipients" : "\(recipients) recipients" }
+
+    /// The Mac keeps the recipient field on screen. Repeat the address only
+    /// if the field is showing a display name instead.
+    var summary: String {
+        if let singleAddress { return showsAddress ? "" : "To \(singleAddress)" }
+        return recipients == 0 ? "No recipients" : text
+    }
+
+    var problem: String? {
+        switch incomplete {
+        case 0: return nil
+        case 1: return "1 incomplete address"
+        default: return "\(incomplete) incomplete addresses"
+        }
+    }
+}
+
+/// Why a message cannot go out yet, although the draft itself is complete. While other text is on
+/// screen, Send could be taken to mean that text.
+enum ComposerSendHold: Equatable {
+    case generating, reviewing, requesting, incomplete
+
+    init?(_ phase: SuggestionSession.Phase, isShown: Bool, hasText: Bool) {
+        switch phase {
+        case .streaming: self = .generating
+        case .ready, .stopped:
+            guard isShown else { return nil }
+            self = .reviewing
+        case .failed:
+            guard isShown, hasText else { return nil }
+            self = .incomplete
+        case .idle: return nil
+        }
+    }
+
+    init?(_ step: EndpointWriter.Step) {
+        switch step {
+        case .task: return nil
+        case .preparing, .preview: self = .requesting
+        case .requesting: self = .generating
+        case .review, .checking: self = .reviewing
+        }
+    }
+
+    init?(_ step: PairedWriter.Step) {
+        switch step {
+        case .task: return nil
+        case .preparing, .preview: self = .requesting
+        case .sending: self = .generating
+        case .review, .adding: self = .reviewing
+        }
+    }
+
+    var text: String {
+        switch self {
+        case .generating: return "Can’t send while a suggestion is being written. Wait for it or stop it."
+        case .reviewing: return "Use or close the suggestion before you send."
+        case .requesting: return "Finish or close the writing request before you send."
+        case .incomplete: return "Close the incomplete suggestion before you send."
+        }
+    }
+}
+
+/// What wrote a suggestion and where it ran. Says no more than the app knows.
+struct WritingSource: Equatable {
+    let name: String
+    let place: String?
+    let symbol: String
+
+    /// Both built-in tools run on this device. Any other host only gives a destination.
+    init?(_ assistance: ComposerAssistance) {
+        if assistance.tools.contains(assistance.tool) {
+            name = assistance.tool.rawValue
+            switch assistance.tool {
+            case .templates: (place, symbol) = ("On this device, no AI model", "internaldrive")
+            case .device: (place, symbol) = ("On this device", "cpu")
+            }
+        } else if case .allowed(let destination, _) = assistance.access {
+            (name, place, symbol) = (destination, nil, "text.bubble")
+        } else {
+            return nil
+        }
+    }
+
+    init(_ route: Endpoint.Route) {
+        name = [route.target.provider.title, route.target.model].filter { !$0.isEmpty }.joined(separator: " ")
+        (place, symbol) = route.loopback
+            ? ("Local server, may use the cloud", "server.rack") : ("Cloud or remote server", "cloud")
+    }
+
+    /// The computer does not say which model wrote its answer.
+    init(_ computer: Pairing.Device) {
+        (name, place, symbol) = (computer.title, "Paired Mac, model not reported", "laptopcomputer")
+    }
+
+    var text: String { [name, place].compactMap { $0 }.joined(separator: " · ") }
+}
+
+/// Stays above a suggestion while it scrolls.
+struct WritingSourceLine: View {
+    let source: WritingSource
+
+    var body: some View {
+        Label {
+            Text(verbatim: source.text).lineLimit(2).truncationMode(.middle)
+        } icon: {
+            Image(systemName: source.symbol)
+        }
+        .font(ComposerStyle.detail)
+        .foregroundStyle(MailColor.secondary)
+        .help(source.text)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Written with \(source.text)")
+    }
 }
 
 /// A short message with an icon, so meaning never depends on color alone.
@@ -209,6 +372,32 @@ struct FillingLayout: Layout {
         subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
+
+#if os(macOS)
+/// Keeps the first view above the second, at its full height unless that leaves too little room to
+/// write. The first view must be able to scroll what no longer fits.
+struct PinnedHeaderLayout: Layout {
+    static let messageMinimum: CGFloat = 240
+
+    static func headerHeight(ideal: CGFloat, available: CGFloat) -> CGFloat {
+        min(ideal, max(available / 2, available - messageMinimum))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else { return }
+        let ideal = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil)).height
+        let height = Self.headerHeight(ideal: ideal, available: bounds.height)
+        subviews[0].place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: height))
+        subviews[1].place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY + height),
+            proposal: ProposedViewSize(width: bounds.width, height: max(0, bounds.height - height)))
+    }
+}
+#endif
 
 /// Lays items out in rows. The last item takes the rest of its row.
 struct WrappingLayout: Layout {

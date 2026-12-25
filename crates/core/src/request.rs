@@ -94,6 +94,17 @@ pub enum Request {
         mode: Mode,
         sender: Option<String>,
     },
+    BeginReply {
+        account_id: String,
+        thread_id: String,
+        mode: Mode,
+        sender: Option<String>,
+    },
+    ReplySource {
+        account_id: String,
+        thread_id: String,
+        draft_id: String,
+    },
     Identity {
         account_id: String,
         draft: Draft,

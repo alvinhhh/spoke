@@ -111,6 +111,11 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         }
         "rules", "cleanupArchive", "achievements" -> organization.answer(op, request)
         "compose" -> compose(request)
+        "beginReply" -> buildJsonObject {
+            put("draft", compose(request))
+            put("resumed", false)
+            put("recipientsChanged", false)
+        }
         "identity" -> json(account(request.text("accountId")).email)
         "save" -> json(save(request.draft()))
         "draftRows" -> json(DraftPage(waiting().asReversed().map { DraftRow(it.id, it.accountId, now(), it.subject, it.to, it.attachments.isNotEmpty()) }, more = false))

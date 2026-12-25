@@ -23,6 +23,8 @@ The app keeps a catalog and separate encrypted mailbox databases. They contain c
 
 Apple Keychain, Android Keystore-backed storage and Windows DPAPI protect keys or credential records on their respective platforms. The provider’s SDK or system browser may also retain a sign-in session. Keychain and browser state can survive an uninstall.
 
+On Apple devices and Android, **Share latest message** passes the plain text of the most recent non-draft message to the system share sheet. This can include quoted text and signatures within that message. Spoke excludes attachments, address fields, separate earlier messages and draft text.
+
 Selecting an attachment lets Spoke read the selected file. Files you export, text you copy, data sent through the share sheet, screenshots, OS backups and notification previews can remain outside the encrypted database. Choose notification visibility in system settings. Background refresh depends on the OS. No push relay is required.
 
 [Follow-up alerts](notifications.md#follow-up-alerts) are optional per mailbox. The system sees generic alert text, a random identifier and the time of the alert. A notification can reveal that a follow-up is due even on the lock screen. It contains no message text or address.

@@ -177,3 +177,130 @@ final class SplitReviewTests: XCTestCase {
         XCTAssertFalse(session.isAcceptable)
     }
 }
+
+/// What the composer shows around the draft, and when it lets a message go.
+@MainActor
+final class ComposerPresentationTests: XCTestCase {
+    private func draft(to: String = "", cc: String = "", bcc: String = "", subject: String = "", body: String = "") -> ComposeDraft {
+        ComposeDraft(id: "d1", accountId: "work", to: to, cc: cc, bcc: bcc, subject: subject, body: body)
+    }
+
+    func testFieldsAndMessageShareOneEdge() {
+        // The host's ideal width, its minimum, and the ideal width with a review beside the message.
+        let widths: [(CGFloat, CGFloat)] = [(860, 620), (650, 552), (516, 418), (1_600, 620)]
+        for (width, text) in widths {
+            let column = ComposerColumn(width: width, labelWidth: 58)
+            XCTAssertEqual(column.leading, 82, "\(width)")
+            XCTAssertEqual(width - column.leading - column.trailing, text, "\(width)")
+            XCTAssertGreaterThanOrEqual(column.trailing, ComposerColumn.margin, "\(width)")
+        }
+        let phone = ComposerColumn(width: 390, labelWidth: 58)
+        XCTAssertEqual([phone.leading, phone.trailing], [16, 16])
+        let largeText = ComposerColumn(width: 1_000, labelWidth: 140, stacksLabels: true)
+        XCTAssertEqual([largeText.leading, largeText.trailing], [16, 16])
+    }
+
+    func testTheMacEditorFollowsItsColumn() throws {
+        let view = MessageTextView(usingTextLayoutManager: false)
+        let container = try XCTUnwrap(view.textContainer)
+        container.widthTracksTextView = false
+        view.textContainerInset = NSSize(width: 0, height: 10)
+        view.isHorizontallyResizable = false
+        view.string = "Hi Maya"
+        for width: CGFloat in [860, 650, 1_600, 390] {
+            let column = ComposerColumn(width: width, labelWidth: 58)
+            view.setFrameSize(NSSize(width: width, height: 300))
+            view.setMargins(leading: column.leading, trailing: column.trailing)
+            let padding = container.lineFragmentPadding
+            XCTAssertEqual(view.textContainerOrigin.x + padding, column.leading, "\(width)")
+            XCTAssertEqual(container.size.width - 2 * padding, width - column.leading - column.trailing, "\(width)")
+        }
+        XCTAssertEqual(view.string, "Hi Maya")
+    }
+
+    func testEachPersonCountsOnce() {
+        let quoted = ComposerAudience(draft(to: "\"Reyes, Dana; Sales\" <dana@example.com>, sam@example.com"))
+        XCTAssertEqual([quoted.recipients, quoted.incomplete], [2, 0])
+        let repeated = ComposerAudience(draft(to: "dana@example.com", cc: "Dana <DANA@example.com>", bcc: "sam@example.com, "))
+        XCTAssertEqual([repeated.recipients, repeated.incomplete], [2, 0])
+        let one = ComposerAudience(draft(to: "dana@example.com"))
+        XCTAssertEqual(one.text, "1 recipient")
+        XCTAssertNil(one.problem)
+        XCTAssertEqual(one.singleAddress, "dana@example.com")
+        XCTAssertNil(ComposerAudience(draft(bcc: "private@example.com")).singleAddress)
+        XCTAssertNil(quoted.singleAddress)
+    }
+
+    func testOnlyTheAddressFieldsCount() {
+        let nobody = ComposerAudience(draft(subject: "Re: sam@example.com", body: "Hi,\n\n> To: dana@example.com"))
+        XCTAssertEqual(nobody.text, "no recipients")
+        let unfinished = ComposerAudience(draft(to: "dana@example.com, sam@", cc: "kim"))
+        XCTAssertEqual(unfinished.text, "1 recipient")
+        XCTAssertEqual(unfinished.problem, "2 incomplete addresses")
+    }
+
+    func testSendingWaitsForASuggestionOnScreen() {
+        XCTAssertNil(ComposerSendHold(.idle, isShown: true, hasText: false))
+        XCTAssertNil(ComposerSendHold(.failed("No answer"), isShown: true, hasText: false))
+        for phase in [SuggestionSession.Phase.ready, .stopped] {
+            XCTAssertEqual(ComposerSendHold(phase, isShown: true, hasText: true), .reviewing)
+            XCTAssertNil(ComposerSendHold(phase, isShown: false, hasText: true))
+        }
+        for isShown in [true, false] {
+            XCTAssertEqual(ComposerSendHold(.streaming, isShown: isShown, hasText: false), .generating)
+        }
+    }
+
+    func testShortcutAndSubjectConfirmationRespectTheSendChecks() {
+        var attempts = [ComposerSendAction]()
+        var problem: String?
+        func trySend(_ action: ComposerSendAction, importing: Bool = false, typing: Bool = false) {
+            action.perform(canEdit: true, importing: importing, hold: nil, isInstructing: typing,
+                           announce: { _ in XCTFail() }, problem: { problem = $0 }) { attempts.append(action) }
+        }
+        trySend(.shortcut, typing: true)
+        XCTAssertNotNil(problem)
+        for action in [ComposerSendAction.button, .shortcut, .confirmSubject] { trySend(action, importing: true) }
+        XCTAssertTrue(attempts.isEmpty)
+        trySend(.button, typing: true)
+        trySend(.shortcut)
+        trySend(.confirmSubject)
+        XCTAssertEqual(attempts, [.button, .shortcut, .confirmSubject])
+    }
+
+    func testSendingWaitsForOtherWriters() {
+        XCTAssertNil(ComposerSendHold(EndpointWriter.Step.task))
+        XCTAssertNil(ComposerSendHold(PairedWriter.Step.task))
+        // Someone who has just read a request may expect Send to mean that request.
+        XCTAssertEqual(ComposerSendHold(EndpointWriter.Step.preview), .requesting)
+        XCTAssertEqual(ComposerSendHold(PairedWriter.Step.preview), .requesting)
+        XCTAssertEqual(ComposerSendHold(EndpointWriter.Step.requesting), .generating)
+        XCTAssertEqual(ComposerSendHold(PairedWriter.Step.sending), .generating)
+        for step in [EndpointWriter.Step.review, .checking] { XCTAssertEqual(ComposerSendHold(step), .reviewing) }
+        for step in [PairedWriter.Step.review, .adding] { XCTAssertEqual(ComposerSendHold(step), .reviewing) }
+    }
+
+    func testTheSourceSaysWhereTheTextWasWritten() {
+        let access = ComposerAIAccess.allowed(destination: "Example AI", sharedContext: nil)
+        func text(_ tool: WritingTool, _ tools: [WritingTool]) -> String? {
+            WritingSource(ComposerAssistance(access: access, tool: tool, tools: tools))?.text
+        }
+        XCTAssertEqual(text(.templates, [.templates, .device]), "Local templates · On this device, no AI model")
+        XCTAssertEqual(text(.device, [.templates, .device]), "Apple Intelligence · On this device")
+        XCTAssertEqual(text(.templates, []), "Example AI", "The default tool did not write this")
+        XCTAssertNil(WritingSource(.off))
+
+        func route(loopback: Bool) -> Endpoint.Route {
+            Endpoint.Route(target: .init(provider: .ollama, baseUrl: "http://example.test", model: "small"), id: "r", loopback: loopback)
+        }
+        XCTAssertEqual(WritingSource(route(loopback: true)).text, "Ollama small · Local server, may use the cloud")
+        XCTAssertEqual(WritingSource(route(loopback: false)).text, "Ollama small · Cloud or remote server")
+    }
+
+    func testEveryCommandHasItsOwnShortcut() {
+        let shortcuts = ComposerCommand.allCases.map(\.shortcutText)
+        XCTAssertEqual(Set(shortcuts).count, shortcuts.count)
+        XCTAssertEqual(ComposerCommand.send.shortcutText, "⌘↩")
+        XCTAssertEqual(ComposerCommand.acceptSuggestion.shortcutText, "⌥⌘U")
+    }
+}

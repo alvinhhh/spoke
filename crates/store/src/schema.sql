@@ -115,3 +115,23 @@ CREATE TABLE IF NOT EXISTS reply_parents (
     draft TEXT PRIMARY KEY REFERENCES origins(id) ON DELETE CASCADE,
     internet_id TEXT NOT NULL, in_reply_to TEXT NOT NULL, ancestors TEXT NOT NULL
 );
+
+-- A reply and a reply-all are separate editing sessions. The content stamp
+-- survives flag changes and server moves, but not a replacement message.
+CREATE TABLE IF NOT EXISTS reply_targets (
+    draft TEXT PRIMARY KEY REFERENCES reply_parents(draft) ON DELETE CASCADE,
+    reply_all INTEGER NOT NULL, context BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS replies_to ON origins(tid,parent,sender);
+
+-- A definite refusal lets the user continue an edited draft. Keep the original
+-- attempt for reconciliation in case stronger delivery evidence arrives later.
+CREATE TABLE IF NOT EXISTS refused_replies (
+    internet_id TEXT PRIMARY KEY REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    started INTEGER NOT NULL
+);
+CREATE VIEW IF NOT EXISTS reply_risks AS
+SELECT a.draft FROM attempts a
+WHERE a.sent_at IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM refused_replies r WHERE r.internet_id=a.internet_id AND r.started=a.started
+);

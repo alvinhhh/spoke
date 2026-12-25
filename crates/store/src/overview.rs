@@ -14,7 +14,55 @@ pub struct DraftRow {
     pub has_attachments: bool,
 }
 
+#[derive(Debug, Serialize, Copy, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum OtherReply {
+    Drafts,
+    Outbox,
+    Withdrawn,
+    Uncertain,
+}
+
 impl Mailbox {
+    /// A new editor must not hide an earlier delivery attempt. Prefer the
+    /// warning with the greatest risk, without loading any draft text.
+    pub fn other_reply(&self, tid: &str) -> Result<Option<OtherReply>> {
+        let priority = self
+            .db
+            .prepare_cached(
+                "SELECT max(CASE
+                WHEN q.state IN ('sending','uncertain') THEN 4
+                WHEN q.id IS NULL AND d.conflict<>3 AND EXISTS (
+                    SELECT 1 FROM reply_risks a WHERE a.draft=o.id) THEN 3
+                WHEN q.state IN ('queued','failed') THEN 2
+                WHEN q.id IS NULL AND d.conflict<>3 THEN 1
+                ELSE 0 END)
+             FROM origins o LEFT JOIN drafts d ON d.id=o.id LEFT JOIN outbox q ON q.id=o.id
+             WHERE o.tid=?1",
+            )?
+            .query_row([tid], |row| row.get::<_, Option<u8>>(0))?;
+        Ok(match priority {
+            Some(4) => Some(OtherReply::Uncertain),
+            Some(3) => Some(OtherReply::Withdrawn),
+            Some(2) => Some(OtherReply::Outbox),
+            Some(1) => Some(OtherReply::Drafts),
+            _ => None,
+        })
+    }
+
+    /// Only reply drafts that can also be opened from the Drafts list.
+    pub fn draft_thread(&self, draft: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT o.tid FROM origins o JOIN drafts d ON d.id=o.id
+             WHERE o.id=?1 AND o.tid IS NOT NULL AND d.conflict<>3
+             AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=d.id)",
+            )?
+            .query_row([draft], |r| r.get(0))
+            .optional()?)
+    }
+
     pub fn draft_rows(&self, limit: usize) -> Result<Vec<DraftRow>> {
         if !(1..=10_201).contains(&limit) {
             return Err(Error::Invalid);

@@ -13,7 +13,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .star: return ("Toggle star", "star", "S")
         case .read: return ("Mark read or unread", "envelope", "U")
         case .snooze: return ("Snooze", "clock", "H")
-        case .trash: return ("Move to Trash", "trash", "")
+        case .trash: return ("Move to Trash", "trash", "⌘⌫")
         case .move: return ("Move or label", "folder", "L")
         case .undo: return ("Undo last action", "arrow.uturn.backward", "Z")
         case .search: return ("Search mail", "magnifyingglass", "/")
@@ -46,7 +46,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
 
     @MainActor func available(in model: Workspace) -> Bool {
         switch self {
-        case .reply, .replyAll, .forward, .summarize: return model.selection != nil && !model.messages.isEmpty
+        case .reply, .replyAll, .forward, .summarize:
+            guard let selected = model.selection else { return false }
+            return !model.messages.isEmpty && (model.marked.isEmpty || model.marked == [selected])
         case .archive, .star, .read, .snooze, .move, .trash: return !model.activeKeys.isEmpty
         case .undo: return !model.undo.isEmpty
         case .next, .previous: return !model.rows.isEmpty
@@ -99,8 +101,13 @@ struct KeyMonitor: NSViewRepresentable {
                 guard let self, let model = self.model, let window = self.window,
                       window.isKeyWindow, window.attachedSheet == nil, event.window == window,
                       model.connected, model.failure == nil, model.editor == nil, model.sheet == nil,
-                      !(window.firstResponder is NSText), !(window.firstResponder is NSTextField),
-                      !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control),
+                      !(window.firstResponder is NSText), !(window.firstResponder is NSTextField) else { return event }
+                if event.keyCode == 51 && event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command {
+                    guard MailCommand.trash.available(in: model) else { return event }
+                    if !event.isARepeat { MailCommand.trash.run(in: model) }
+                    return nil
+                }
+                guard !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control),
                       !event.modifierFlags.contains(.option), let raw = event.characters, !raw.isEmpty else { return event }
                 switch event.keyCode {
                 case 36, 76:
@@ -151,10 +158,26 @@ struct Palette: View {
     #endif
     private var filtered: [MailCommand] {
         let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return MailCommand.allCases.filter {
+        var commands = MailCommand.allCases
+        #if os(macOS)
+        if model.activeKeys.count == 1 {
+            // Keep the order stable while a selected conversation is loading.
+            commands.removeAll { $0 == .compose }
+            commands.insert(.compose, at: commands.firstIndex(of: .archive) ?? commands.endIndex)
+        }
+        #endif
+        return commands.filter {
             $0 != .help && (term.isEmpty || $0.label(in: model).localizedCaseInsensitiveContains(term)
                 || $0.spec.0.localizedCaseInsensitiveContains(term))
         }
+    }
+
+    private var selectionLabel: String? {
+        let keys = model.activeKeys
+        if keys.count > 1 { return "\(keys.count) conversations" }
+        guard let key = keys.first, let row = model.rows.first(where: { $0.id == key }) else { return nil }
+        let mailbox = model.accounts.first { $0.id == key.accountId }?.shortName ?? ""
+        return [mailbox, row.sender, row.subject].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     var body: some View {
@@ -186,6 +209,13 @@ struct Palette: View {
             }
             .padding(.horizontal, 16)
             .frame(minHeight: 46)
+            if let selectionLabel {
+                Text(selectionLabel)
+                    .font(.callout).foregroundStyle(MailColor.secondary)
+                    .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 46).padding(.trailing, 16).padding(.bottom, 10)
+                    .accessibilityLabel("Selected: \(selectionLabel)")
+            }
             Rectangle().fill(MailColor.line).frame(height: 0.5)
             ScrollViewReader { scroll in
                 ScrollView {
@@ -207,8 +237,13 @@ struct Palette: View {
         #endif
         .onChange(of: search) { selected = matches.firstIndex { $0.available(in: model) } ?? 0 }
         #if os(macOS)
+        .onAppear {
+            if let active, !active.available(in: model) {
+                selected = matches.firstIndex(of: .compose) ?? 0
+            }
+        }
         .onExitCommand { model.sheet = nil }
-        .frame(width: 492, height: min(409, max(112, 59 + CGFloat(matches.count) * 35)))
+        .frame(width: 492, height: min(433, max(112, (selectionLabel == nil ? 59 : 85) + CGFloat(matches.count) * 29)))
         .foregroundStyle(MailColor.ink)
         .background(MailColor.paper, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -219,21 +254,23 @@ struct Palette: View {
 
     private func row(_ command: MailCommand, active: Bool) -> some View {
         let name = command.label(in: model)
-        let (_, icon, hint) = command.spec
         let enabled = command.available(in: model)
         return Button { run(command) } label: {
             HStack(spacing: 10) {
-                Image(systemName: icon).frame(width: 20)
+                #if os(iOS)
+                Image(systemName: command.spec.1).frame(width: 20)
                     .foregroundStyle(enabled && active ? MailColor.focus : MailColor.secondary)
+                #endif
                 Text(name).foregroundStyle(enabled ? MailColor.ink : MailColor.secondary)
                 Spacer(minLength: 6)
                 #if os(macOS)
-                Text(hint).font(.system(size: 12, design: .monospaced)).foregroundStyle(MailColor.secondary)
+                Text(command.spec.2).font(.system(size: 12, design: .monospaced)).foregroundStyle(MailColor.secondary)
                 #endif
             }
             .padding(.horizontal, 10)
             #if os(macOS)
-            .frame(height: 35)
+            .padding(.leading, 30)
+            .frame(height: 29)
             #else
             .frame(minHeight: 46)
             #endif

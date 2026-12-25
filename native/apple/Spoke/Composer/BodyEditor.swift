@@ -5,11 +5,11 @@ import SwiftUI
 final class BodyEditorHandle {
     #if os(macOS)
     fileprivate weak var view: NSTextView?
-    /// Shift-Tab leaves the message for the field above it. Tab types a tab.
-    var onBacktab: (() -> Void)?
     #else
     fileprivate weak var view: UITextView?
     #endif
+    /// Shift-Tab leaves the message for the field above it.
+    var onBacktab: (() -> Void)?
     fileprivate var hasPlacedCaret = false
 
     /// Inserts at the caret and supports undo. Returns false if the user has not been in the
@@ -46,9 +46,42 @@ final class BodyEditorHandle {
 
 #if os(macOS)
 
-private final class MessageTextView: NSTextView {
+final class MessageTextView: NSTextView {
     var onFocus: (() -> Void)?
     var onBacktab: (() -> Void)?
+    private var leading: CGFloat = 0
+    private var trailing: CGFloat = 0
+
+    /// Space around the text. It belongs to the view, so a click beside a line still places the
+    /// caret and the scroll bar stays at the edge.
+    func setMargins(leading: CGFloat, trailing: CGFloat) {
+        guard leading != self.leading || trailing != self.trailing else { return }
+        self.leading = leading
+        self.trailing = trailing
+        fitColumn()
+        invalidateTextContainerOrigin()
+        needsDisplay = true
+    }
+
+    private var padding: CGFloat { textContainer?.lineFragmentPadding ?? 0 }
+
+    // AppKit's own inset is the same on both sides.
+    override var textContainerOrigin: NSPoint {
+        NSPoint(x: leading - padding, y: textContainerInset.height)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        fitColumn()
+    }
+
+    private func fitColumn() {
+        guard let textContainer else { return }
+        let width = max(40, bounds.width - leading - trailing + 2 * padding)
+        // Text that wraps again changes the height, which comes back here with the same width.
+        guard textContainer.size.width != width else { return }
+        textContainer.size = NSSize(width: width, height: .greatestFiniteMagnitude)
+    }
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
@@ -63,6 +96,9 @@ private final class MessageTextView: NSTextView {
 struct BodyEditor: NSViewRepresentable {
     let text: String
     let isEditable: Bool
+    /// From the edges of the view to the text.
+    let leading: CGFloat
+    let trailing: CGFloat
     let handle: BodyEditorHandle
     let onEdit: (String) -> Void
 
@@ -86,12 +122,13 @@ struct BodyEditor: NSViewRepresentable {
         view.defaultParagraphStyle = paragraph
         view.textColor = ComposerStyle.native(MailColor.ink)
         view.drawsBackground = false
-        view.textContainerInset = NSSize(width: 11, height: 10)
+        view.textContainerInset = NSSize(width: 0, height: 10)
         view.isVerticallyResizable = true
         view.isHorizontallyResizable = false
         view.autoresizingMask = [.width]
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
-        view.textContainer?.widthTracksTextView = true
+        view.textContainer?.widthTracksTextView = false
+        view.setMargins(leading: leading, trailing: trailing)
         view.string = text
         context.coordinator.markFooter(in: view)
         view.setSelectedRange(NSRange(location: 0, length: 0))
@@ -109,7 +146,8 @@ struct BodyEditor: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let view = scroll.documentView as? NSTextView else { return }
+        guard let view = scroll.documentView as? MessageTextView else { return }
+        view.setMargins(leading: leading, trailing: trailing)
         context.coordinator.onEdit = onEdit
         context.coordinator.apply(text, to: view)
         view.isEditable = isEditable
@@ -170,24 +208,43 @@ struct BodyEditor: NSViewRepresentable {
 
 #else
 
+private final class MessageTextView: UITextView {
+    var onBacktab: (() -> Void)?
+
+    override var keyCommands: [UIKeyCommand]? {
+        let back = UIKeyCommand(input: "\t", modifierFlags: .shift, action: #selector(backtab))
+        back.wantsPriorityOverSystemBehavior = true
+        return [back] + (super.keyCommands ?? [])
+    }
+
+    @objc private func backtab() { onBacktab?() }
+}
+
 /// A plain-text editor that keeps the caret and undo history when the text changes from outside.
 struct BodyEditor: UIViewRepresentable {
     let text: String
     let isEditable: Bool
+    /// From the edges of the view to the text.
+    let leading: CGFloat
+    let trailing: CGFloat
     let handle: BodyEditorHandle
     let onEdit: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(handle: handle, onEdit: onEdit) }
 
+    /// The text view adds 5 pt of its own on each side.
+    private var insets: UIEdgeInsets { UIEdgeInsets(top: 10, left: leading - 5, bottom: 10, right: trailing - 5) }
+
     func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
+        let view = MessageTextView()
+        view.onBacktab = { [weak handle] in handle?.onBacktab?() }
         view.delegate = context.coordinator
         view.font = .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
         view.backgroundColor = .clear
         view.smartDashesType = .no
         view.smartQuotesType = .no
-        view.textContainerInset = UIEdgeInsets(top: 10, left: 11, bottom: 10, right: 11)
+        view.textContainerInset = insets
         view.text = text
         view.selectedRange = NSRange(location: 0, length: 0)
         view.accessibilityLabel = "Message"
@@ -199,6 +256,7 @@ struct BodyEditor: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.onEdit = onEdit
         context.coordinator.apply(text, to: view)
+        if view.textContainerInset != insets { view.textContainerInset = insets }
         if view.isEditable != isEditable { view.isEditable = isEditable }
         handle.view = view
     }

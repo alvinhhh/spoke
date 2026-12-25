@@ -285,14 +285,17 @@ struct ConversationLabel: View {
                     if !large { identity; indicators }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if row.hasDraft == true {
+                        Text("Draft").font(.caption.weight(.medium)).foregroundStyle(MailColor.focus)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                     Text(row.subject.isEmpty ? "(No subject)" : row.subject)
                         .font(.subheadline.weight(row.unread ? .medium : .regular))
                         .lineLimit(large ? nil : 1)
-
                 }
                 if !compact {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text(verbatim: row.preview).lineLimit(large ? 3 : 1).font(.subheadline).foregroundStyle(MailColor.secondary)
+                        Text(verbatim: row.preview).lineLimit(large ? 3 : row.unread ? 2 : 1).font(.subheadline).foregroundStyle(MailColor.secondary)
                             .layoutPriority(-1)
                     }
                 }

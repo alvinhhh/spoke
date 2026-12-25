@@ -1,11 +1,68 @@
 #if os(macOS)
 import SwiftUI
 
+/// The list and the full-width reader share their time, sender and subject
+/// positions. Leave more room for the message on small windows.
+struct InboxColumns: Equatable {
+    let clock: ConversationLine.ClockColumn
+    let leading, trailing, senderWidth, accountWidth: CGFloat
+    var time: CGFloat { leading + ConversationLine.ClockColumn.inset }
+    var sender: CGFloat { leading + clock.sender }
+    var afterSender: CGFloat { Self.gap + accountWidth }
+    var subject: CGFloat { sender + senderWidth + afterSender }
+    static let gap: CGFloat = 16
+
+    init(width: CGFloat, locale: Locale, unified: [MailAccount] = []) {
+        clock = .init(locale: locale)
+        let extra = max(0, floor((width - 1390) * 0.5))
+        leading = max(extra, min(68, max(10, floor((width - 860) * 0.20))))
+        trailing = max(extra, 10) + 14
+        // Use one mailbox column for the page. Changing account on adjacent rows
+        // should never move the subject or displace a keyboard action.
+        if unified.isEmpty { accountWidth = 0 }
+        else if unified.allSatisfy({ $0.sample }) { accountWidth = 65 }
+        else { accountWidth = max(85, min(120, floor(width * 0.12))) }
+        senderWidth = min(134, max(112, floor(width * 0.15)))
+    }
+}
+
+private enum InboxColumnsKey: EnvironmentKey {
+    static let defaultValue: InboxColumns? = nil
+}
+extension EnvironmentValues {
+    var inboxColumns: InboxColumns? {
+        get { self[InboxColumnsKey.self] }
+        set { self[InboxColumnsKey.self] = newValue }
+    }
+}
+
 /// One baseline for the text columns. The enclosing SwiftUI button owns
 /// keyboard focus, the accessibility label, the menu and all mouse actions.
 struct ConversationLine: NSViewRepresentable {
+    /// A clock can start with a day period or end with one. Keep its full label and
+    /// the hit area of the checkbox clear of the gutter in both cases.
+    struct ClockColumn: Equatable {
+        static let inset: CGFloat = 12
+        let format: Date.FormatStyle
+        let width: CGFloat
+        var checkbox: CGFloat { Self.inset + width }
+        var sender: CGFloat { checkbox + 26 }
+
+        init(locale: Locale, calendar: Calendar = .current) {
+            let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+                .hour().minute()
+            format = style
+            let widths = [11, 23].compactMap { hour -> CGFloat? in
+                guard let sample = calendar.date(bySettingHour: hour, minute: 59, second: 0, of: Date()) else { return nil }
+                return (sample.formatted(style) as NSString).size(withAttributes: [.font: Line.timeFont]).width
+            }
+            width = max(40, ceil(widths.max() ?? 54) + 2)
+        }
+    }
+
     struct Content: Equatable {
         let row: MailRow
+        let clock: ClockColumn
         let time: String
         let account: String?
         let senderWidth, accountWidth: CGFloat
@@ -35,7 +92,7 @@ struct ConversationLine: NSViewRepresentable {
             needsDisplay = true
         }
 
-        private static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        fileprivate static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
         private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         private static let metadataFont = NSFont.systemFont(ofSize: 11.5)
         private static let previewFont = NSFont.systemFont(ofSize: 12.5)
@@ -51,7 +108,7 @@ struct ConversationLine: NSViewRepresentable {
         private static let star = symbol("star.fill", NSColor(MailColor.flag))
         private static let left = paragraph(.left)
         private static let right = paragraph(.right)
-        private static let address = paragraph(.right, .byTruncatingMiddle)
+        private static let address = paragraph(.left, .byTruncatingMiddle)
 
         private static func paragraph(_ alignment: NSTextAlignment, _ mode: NSLineBreakMode = .byTruncatingTail) -> NSParagraphStyle {
             let style = NSMutableParagraphStyle()
@@ -80,13 +137,13 @@ struct ConversationLine: NSViewRepresentable {
                 ])
             }
 
-            text(content.time, 0, 56, Self.timeFont, Self.muted, Self.right)
+            text(content.time, ClockColumn.inset, content.clock.width, Self.timeFont, Self.muted, Self.right)
             if row.unread && !content.showCheckbox {
                 Self.focus.setFill()
-                NSBezierPath(ovalIn: NSRect(x: 66, y: bounds.midY - 3, width: 6, height: 6)).fill()
+                NSBezierPath(ovalIn: NSRect(x: content.clock.checkbox + 10, y: bounds.midY - 3, width: 6, height: 6)).fill()
             }
             let senderFont = row.unread ? Self.strong : Self.medium
-            let senderX: CGFloat = 82
+            let senderX = content.clock.sender
             var senderWidth = content.senderWidth
             if row.count > 1 {
                 let count = String(row.count)
@@ -97,12 +154,12 @@ struct ConversationLine: NSViewRepresentable {
             }
             text(row.sender, senderX, senderWidth, senderFont, color)
 
-            let end = bounds.maxX - content.accountWidth
+            let mailboxX = senderX + content.senderWidth + InboxColumns.gap
             if let account = content.account {
-                text(account, end + 5, content.accountWidth - 5, Self.metadataFont, Self.muted, Self.address)
+                text(account, mailboxX, content.accountWidth - 12, Self.metadataFont, Self.secondary, Self.address)
             }
+            var trailing = bounds.maxX
             if !content.showTools {
-                var trailing = end
                 for image in [row.starred ? Self.star : nil, row.hasAttachments ? Self.attachment : nil].compactMap({ $0 }) {
                     trailing -= image.size.width
                     let rect = NSRect(x: trailing, y: bounds.midY - image.size.height * 0.5,
@@ -112,8 +169,15 @@ struct ConversationLine: NSViewRepresentable {
                 }
             }
 
-            let start = senderX + content.senderWidth + 16
-            let available = end - (content.showTools ? 122 : 44) - start
+            var start = mailboxX + content.accountWidth
+            let right = content.showTools ? bounds.maxX - 122 : trailing - 8
+            if row.hasDraft == true {
+                let label = "Draft"
+                let width = ceil((label as NSString).size(withAttributes: [.font: Self.metadataFont]).width)
+                text(label, start, min(width, right - start), Self.metadataFont, Self.focus)
+                start += width + 7
+            }
+            let available = right - start
             let subject = row.subject.isEmpty ? "(No subject)" : row.subject
             let subjectFont = row.unread ? Self.medium : Self.subject
             text(subject, start, available, subjectFont, color)

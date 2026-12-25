@@ -64,9 +64,57 @@ struct SelectionTools: View {
 }
 
 #if os(macOS)
+/// The inbox uses the shortest unambiguous mailbox label. The reader, help and
+/// accessibility text keep the address, as does the sending identity in a draft.
+extension MailAccount {
+    static func inboxLabels(_ accounts: [MailAccount]) -> [String: String] {
+        let parsed = accounts.compactMap { account -> (id: String, local: String, domain: String)? in
+            guard !account.sample, let at = account.email.lastIndex(of: "@") else { return nil }
+            let domain = String(account.email[account.email.index(after: at)...]).lowercased()
+            return (account.id, String(account.email[..<at]), domain)
+        }
+        let domains = Dictionary(grouping: parsed, by: \.domain)
+        let locals = Dictionary(grouping: parsed) { $0.local.lowercased() }
+        var names = Dictionary(accounts.map { ($0.id, $0.shortName) }, uniquingKeysWith: { first, _ in first })
+        for address in parsed where !address.domain.isEmpty && !address.local.isEmpty {
+            if domains[address.domain]?.count == 1 { names[address.id] = address.domain }
+            else if locals[address.local.lowercased()]?.count == 1 { names[address.id] = address.local }
+        }
+        let collisions = Dictionary(grouping: names.values) { $0.lowercased() }
+        for account in accounts where !account.sample {
+            if let name = names[account.id], collisions[name.lowercased()]?.count != 1 {
+                names[account.id] = account.email
+            }
+        }
+        return names
+    }
+}
+
+/// Groups are slices of the page in its original order. Use local day boundaries,
+/// including daylight saving changes, without copying or sorting the mail.
+struct InboxDateGroup: Identifiable {
+    let id: Date
+    let rows: ArraySlice<MailRow>
+
+    static func group(_ rows: [MailRow], calendar: Calendar = .current) -> [Self] {
+        var groups = [Self]()
+        var start = rows.startIndex
+        while start < rows.endIndex {
+            let day = calendar.startOfDay(for: rows[start].date)
+            var end = start + 1
+            while end < rows.endIndex && rows[end].date >= day { end += 1 }
+            groups.append(Self(id: day, rows: rows[start..<end]))
+            start = end
+        }
+        return groups
+    }
+}
+
 struct ConversationTable: View {
     @Environment(Workspace.self) private var model
+    @Environment(\.locale) private var locale
     let compact: Bool
+    static let headingHeight: CGFloat = 27
     var body: some View {
         VStack(spacing: 0) {
             CoverageNotice()
@@ -77,37 +125,44 @@ struct ConversationTable: View {
             } else {
                 GeometryReader { g in
                     let width = g.size.width
-                    let gutter = max(10, (width - 1080) / 2)
+                    let columns = InboxColumns(width: width, locale: locale, unified: model.accountId == nil ? model.accounts : [])
+                    let labels = MailAccount.inboxLabels(model.accounts)
                     ScrollViewReader { scroll in
                         ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 0) {
-                                let rows = model.rows
-                                ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
-                                    VStack(spacing: 0) {
-                                        if i == 0 || rows[i - 1].day != row.day {
-                                            HStack(spacing: 12) {
-                                                Text(row.dayName).font(.system(size: 11.5, weight: .semibold))
-                                                    .foregroundStyle(MailColor.secondary)
-                                                    .accessibilityAddTraits(.isHeader).fixedSize()
-                                                Rectangle().fill(MailColor.line).frame(height: 0.5)
-                                            }
-                                            .padding(.leading, gutter + 20).padding(.trailing, gutter + 14)
-                                            .padding(.top, i == 0 ? 12 : 15).padding(.bottom, 6)
+                            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                                ForEach(InboxDateGroup.group(model.rows)) { group in
+                                    Section {
+                                        ForEach(group.rows) { row in
+                                            TableEntry(row: row, compact: compact, columns: columns,
+                                                       account: model.accounts.first { $0.id == row.accountId },
+                                                       label: model.accountId == nil ? labels[row.accountId] : nil,
+                                                       selecting: model.selecting,
+                                                       selected: !model.selecting && model.selection == row.id,
+                                                       marked: model.marked.contains(row.id))
+                                                .equatable()
+                                                #if SPOKE_BENCHMARK
+                                                .background {
+                                                    let first = model.rows.first?.id == row.id
+                                                    if first || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, model.query, first: first)) }
+                                                }
+                                                #endif
+                                                .id(row.id)
+                                                .onAppear {
+                                                    if row.id == model.rows.last?.id && model.more && !model.fetching {
+                                                        model.reload(nextPage: true)
+                                                    }
+                                                }
                                         }
-                                        TableEntry(row: row, compact: compact, width: width, gutter: gutter,
-                                                   account: model.accounts.first { $0.id == row.accountId },
-                                                   unified: model.accountId == nil, selecting: model.selecting,
-                                                   selected: !model.selecting && model.selection == row.id,
-                                                   marked: model.marked.contains(row.id))
-                                            .equatable()
-                                            #if SPOKE_BENCHMARK
-                                            .background { if i == 0 || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, model.query, first: i == 0)) } }
-                                            #endif
-                                    }
-                                    .id(row.id)
-                                    .onAppear {
-                                        if row.id == model.rows.last?.id && model.more && !model.fetching {
-                                            model.reload(nextPage: true)
+                                    } header: {
+                                        if let first = group.rows.first {
+                                            Text(first.dayName)
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(MailColor.secondary)
+                                                .accessibilityAddTraits(.isHeader)
+                                                .padding(.leading, columns.time)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .frame(height: Self.headingHeight)
+                                                .background(MailColor.paper)
                                         }
                                     }
                                 }
@@ -120,9 +175,23 @@ struct ConversationTable: View {
                             .padding(.bottom, 28)
                             .frame(maxWidth: .infinity)
                         }
-                        .onChange(of: model.selection) { if let key = model.selection { scroll.scrollTo(key) } }
+                        .onChange(of: model.selection) { previous, selection in
+                            guard let selection else { return }
+                            // The pinned heading covers the top of the viewport.
+                            // Keep the preceding line in view when walking back up.
+                            if selection == model.rows.first?.id {
+                                scroll.scrollTo(selection, anchor: .bottom)
+                            } else if let previous,
+                               let from = model.rows.firstIndex(where: { $0.id == previous }),
+                               let to = model.rows.firstIndex(where: { $0.id == selection }),
+                               to > 0, to < from {
+                                scroll.scrollTo(model.rows[to - 1].id)
+                            } else {
+                                scroll.scrollTo(selection)
+                            }
+                        }
                         .onChange(of: model.rows.first?.id) {
-                            if !model.query.isEmpty, let key = model.rows.first?.id { scroll.scrollTo(key, anchor: .top) }
+                            if !model.query.isEmpty, let key = model.rows.first?.id { scroll.scrollTo(key, anchor: .bottom) }
                         }
                     }
                 }
@@ -136,26 +205,22 @@ private struct TableEntry: View, Equatable {
     @Environment(Workspace.self) private var model
     let row: MailRow
     let compact: Bool
-    let width: CGFloat
-    let gutter: CGFloat
+    let columns: InboxColumns
     let account: MailAccount?
-    let unified, selecting, selected, marked: Bool
+    let label: String?
+    private var clock: ConversationLine.ClockColumn { columns.clock }
+    let selecting, selected, marked: Bool
     @State private var hover = false
 
     // Moving the keyboard selection should only redraw the two affected rows.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.selected == rhs.selected && lhs.marked == rhs.marked
             && lhs.selecting == rhs.selecting && lhs.compact == rhs.compact
-            && lhs.unified == rhs.unified && lhs.width == rhs.width && lhs.gutter == rhs.gutter
+            && lhs.label == rhs.label && lhs.columns == rhs.columns
             && lhs.account == rhs.account && lhs.row == rhs.row
     }
 
-    private var height: CGFloat { compact ? 29 : 35 }
-    private var senderWidth: CGFloat { max(122, min(156, width * 0.15)) }
-    private var mailboxWidth: CGFloat {
-        guard unified, let account else { return 0 }
-        return account.sample ? 65 : max(85, min(145, width * 0.125))
-    }
+    private var height: CGFloat { compact ? 27 : 32 }
 
     private var rowTitle: String {
         let subject = row.subject.isEmpty ? "(No subject)" : row.subject
@@ -167,6 +232,7 @@ private struct TableEntry: View, Equatable {
         var flags = [String]()
         if row.unread { flags.append("Unread") }
         if row.starred { flags.append("Starred") }
+        if row.hasDraft == true { flags.append("Saved draft") }
         if row.hasAttachments { flags.append("Has attachments") }
         if row.count > 1 { flags.append("\(row.count) messages") }
         return flags.joined(separator: ", ")
@@ -174,9 +240,9 @@ private struct TableEntry: View, Equatable {
 
     private func entry(tools: Bool, checkbox: Bool) -> some View {
         Button(action: open) {
-            ConversationLine(content: .init(row: row, time: row.date.formatted(.dateTime.hour().minute()),
-                                            account: unified ? account?.shortName : nil,
-                                            senderWidth: senderWidth, accountWidth: mailboxWidth,
+            ConversationLine(content: .init(row: row, clock: clock, time: row.date.formatted(clock.format),
+                                            account: label,
+                                            senderWidth: columns.senderWidth, accountWidth: columns.accountWidth,
                                             showTools: tools, showCheckbox: checkbox))
                 .allowsHitTesting(false)
                 .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
@@ -206,7 +272,7 @@ private struct TableEntry: View, Equatable {
                         .frame(width: 26, height: height).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).accessibilityLabel((marked ? "Deselect " : "Select ") + row.sender)
-                .padding(.leading, 56).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, clock.checkbox).frame(maxWidth: .infinity, alignment: .leading)
             }
             if tools {
                 HStack(spacing: 0) {
@@ -215,24 +281,23 @@ private struct TableEntry: View, Equatable {
                     tool(.snooze, "Snooze")
                     tool(.archive, "Archive")
                 }
-                .padding(.trailing, mailboxWidth).frame(maxWidth: .infinity, alignment: .trailing)
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .frame(height: height)
-        .padding(.trailing, 14)
+        .padding(.leading, columns.leading)
+        .padding(.trailing, columns.trailing)
         .lineLimit(1)
         .contentShape(Rectangle())
-        .background(selected || marked ? MailColor.selected : hover ? MailColor.field : .clear, in: RoundedRectangle(cornerRadius: 5))
+        .background(selected || marked ? MailColor.inboxSelection : hover ? MailColor.field.opacity(0.52) : .clear)
         .overlay(alignment: .leading) {
             if selected {
-                Capsule().fill(MailColor.focus)
-                    .frame(width: 2.5, height: height - 12)
-                    .padding(.leading, 4)
+                Rectangle().fill(MailColor.focus).frame(width: 2, height: height - 9)
+                    .padding(.leading, columns.leading + 1)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
         .onHover { hover = $0 }
-        .padding(.horizontal, gutter)
         .contextMenu {
             Button(marked ? "Deselect" : "Select") { mark() }
             Button("Open") { model.open(row.id); model.readSelection() }

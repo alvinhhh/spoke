@@ -51,6 +51,7 @@ struct MailRow: Codable, Hashable, Identifiable, Sendable {
     var count: Int
     var hasAttachments: Bool
     var category, reason, folder: String
+    var hasDraft: Bool? = nil
     var id: MailKey { MailKey(accountId: accountId, threadId: threadId) }
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
 }
@@ -64,10 +65,21 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     let references: [String]
     let from, senderName, subject, body, revision: String
     let to, cc: [String]
+    var bcc: [String]? = nil
     let at: Int64
     let attachments: [ComposeAttachment]
     let labels: [String]
     let unread, starred: Bool
+
+    /// Share only the delivered message in view. Other messages, headers and
+    /// draft text never become part of the system share item.
+    static func textForSharing(in thread: [MailMessage], key: MailKey) -> String? {
+        guard let last = thread.last(where: { $0.folder != "drafts" }),
+              last.accountId == key.accountId, last.threadId == key.threadId,
+              !last.body.isEmpty, !last.labels.contains("spoke:body-unavailable") else { return nil }
+        return last.body
+    }
+
     var bodyRuns: [BodyRun]? = nil
     var remoteImages: Int? = nil
     var suspectedTrackers: Int? = nil
@@ -202,6 +214,26 @@ enum MailView: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 enum ComposeMode: String, Encodable, Sendable { case new, reply, replyAll, forward }
+enum OtherReply: String, Decodable, Sendable {
+    case drafts, outbox, uncertain, withdrawn
+
+    var inDrafts: Bool { self == .drafts || self == .withdrawn }
+    var explanation: String {
+        switch self {
+        case .drafts: "Another reply to this conversation is in Drafts."
+        case .outbox: "Another reply to this conversation is in Outbox."
+        case .uncertain: "A reply may already have been sent. Check Outbox before replying again."
+        case .withdrawn: "An earlier version may have been sent. Check Drafts and Sent before replying again."
+        }
+    }
+}
+
+struct MailReplyStart: Decodable, Sendable {
+    let draft: ComposeDraft
+    let resumed, recipientsChanged: Bool
+    let otherReply: OtherReply?
+}
+
 struct MailAction: Encodable, Sendable {
     let kind: String
     var value: Bool?

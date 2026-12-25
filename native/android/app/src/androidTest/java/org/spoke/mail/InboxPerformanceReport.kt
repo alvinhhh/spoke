@@ -74,6 +74,8 @@ import kotlinx.serialization.json.*
     /** Older messages added since the run began, and Android's thermal status. */
     val backfilled: Int, val thermal: Int,
     val tap: PerformanceTap? = null, val copies: List<PerformanceCopy> = emptyList(), val copyErrors: Int = 0,
+    /** Absolute monotonic input time, on the same clock as the Android sync commits. */
+    val inputAtNs: Long? = null,
 )
 
 /** Nearest ranks. Null if the rank falls on a failed attempt. */

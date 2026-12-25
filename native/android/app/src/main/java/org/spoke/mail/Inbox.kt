@@ -289,7 +289,7 @@ private fun Mailbox.notes(): List<Note> = buildList {
             // The box itself has a 2dp margin, so its edge meets the text edge.
             if (selecting) Checkbox(chosen, onCheckedChange = null, Modifier.padding(start = Edge - 2.dp, top = 12.dp))
             Entry(vm, row.accountId, row.sender, row.subject.ifBlank { "No subject" }, Modifier.padding(start = start, end = Edge),
-                row.preview.takeUnless { settings.compact }, time, fullTime, row.unread, row.count, row.hasAttachments, row.starred, dot = !selecting)
+                row.preview.takeUnless { settings.compact }, time, fullTime, row.unread, row.count, row.hasAttachments, row.starred, dot = !selecting, hasDraft = row.hasDraft)
         }
     }
 }

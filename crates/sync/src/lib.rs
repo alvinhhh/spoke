@@ -11,7 +11,7 @@ pub mod standard;
 mod transport;
 
 pub use coverage::{BODY_UNAVAILABLE, Coverage, body_unavailable};
-pub use drafts::same_draft;
+pub use drafts::{same_draft, same_envelope};
 pub use graph::MessageFilter;
 pub use mime::{DeliveryOptions, html_to_text, outgoing, outgoing_with_options, parse_mime};
 pub use transport::{Http, Method, Request, Response, Transport};

@@ -28,7 +28,7 @@ import kotlinx.serialization.Serializable
     val accountId: String, val threadId: String, val sender: String, val subject: String,
     val preview: String, val at: Long, val unread: Boolean, val starred: Boolean,
     val count: Int, val hasAttachments: Boolean, val category: String, val reason: String,
-    val folder: String,
+    val folder: String, val hasDraft: Boolean = false,
 ) { val key get() = ThreadKey(accountId, threadId) }
 @Serializable data class Page(
     val rows: List<Row>, val more: Boolean, val incomplete: Boolean,
@@ -54,6 +54,17 @@ import kotlinx.serialization.Serializable
     val attachments: List<Attachment> = emptyList(),
     val sendAt: Long? = null, val remindAt: Long? = null, val revision: Long = 0,
 ) { val key get() = threadId?.let { ThreadKey(accountId, it) } }
+@Serializable internal enum class OtherReply { drafts, outbox, uncertain, withdrawn }
+@Serializable internal class ReplyStart(
+    val draft: Draft, val resumed: Boolean, val recipientsChanged: Boolean, val otherReply: OtherReply? = null,
+)
+@Serializable internal data class ReplySource(val message: Message, val newer: Int) {
+    val notice get() = when (newer) {
+        0 -> null
+        1 -> "1 newer message in this conversation"
+        else -> "$newer newer messages in this conversation"
+    }
+}
 @Serializable class Mutation private constructor(
     val kind: String, val value: Boolean? = null, val folder: String? = null, val label: String? = null,
 ) {

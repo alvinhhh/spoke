@@ -4,7 +4,7 @@ public static class Review
 {
     public static void CheckIdentity(Draft draft, Account account, string? threadId)
     {
-        if (draft.AccountId != account.Id || draft.ThreadId != threadId || string.IsNullOrEmpty(draft.Id))
+        if (draft == null || draft.AccountId != account.Id || draft.ThreadId != threadId || string.IsNullOrWhiteSpace(draft.Id))
             throw new MailException("wrongAccount");
     }
 
@@ -32,14 +32,59 @@ public static class Composition
     public static async Task<Draft?> Start(Mail mail, Account account, ComposeMode mode, string? threadId,
         string? sender, Func<string[], Task<string?>> choose)
     {
+        var draft = await From(account, sender, choose, from => mail.Compose(account.Id, mode, threadId, from));
+        if (draft != null)
+        {
+            Review.CheckIdentity(draft, account, mode is ComposeMode.Reply or ComposeMode.ReplyAll ? threadId : null);
+            if (draft.Revision != 0) throw new MailException("conflict");
+        }
+        return draft;
+    }
+
+    // Continues the saved reply to this message, or starts one. Asks first if the saved one goes to other people,
+    // or if the conversation may already have another reply. Only a yes to that (another) starts a new one.
+    public static async Task<Draft?> Reply(Mail mail, Account account, ComposeMode mode, string threadId,
+        string? sender, Func<string[], Task<string?>> choose, Func<Task<SavedReply>> ask, Func<ReplyWarning, Task<bool>> another)
+    {
+        // An address chosen here also applies to a new reply.
+        async Task<string?> Remember(string[] addresses) => sender = await choose(addresses);
+        var start = await From(account, sender, Remember, from => mail.BeginReply(account.Id, mode, threadId, from));
+        if (start == null) return null;
+        Review.CheckIdentity(start.Draft, account, threadId);
+        if (!start.Resumed && start.Draft.Revision != 0) throw new MailException("conflict");
+        if (start.OtherReply is string other)
+        {
+            if (start.Resumed || start.RecipientsChanged) throw new MailException("conflict");
+            return await another(ReplyWarning.For(other)) ? await Start(mail, account, mode, threadId, sender, choose) : null;
+        }
+        if (!start.RecipientsChanged) return start.Draft;
+        if (!start.Resumed) throw new MailException("conflict");
+        switch (await ask())
+        {
+            case SavedReply.Continue:
+                // The answer was about this version. Mail that arrived or a draft that changed meanwhile needs a new look.
+                ReplyStart again;
+                try { again = await mail.BeginReply(account.Id, mode, threadId, sender); }
+                catch (MailException e) when (e.Code == "chooseSender") { throw new MailException("conflict"); }
+                var before = start.Draft;
+                var after = again.Draft;
+                if (!again.Resumed || again.OtherReply != null || (after.Id, after.Revision, after.AccountId, after.ThreadId) !=
+                    (before.Id, before.Revision, account.Id, threadId) ||
+                    (after.To, after.Cc, after.Bcc) != (before.To, before.Cc, before.Bcc))
+                    throw new MailException("conflict");
+                return after;
+            case SavedReply.New: return await Start(mail, account, mode, threadId, sender, choose);
+            default: return null;
+        }
+    }
+
+    // Null means that no address was chosen.
+    private static async Task<T?> From<T>(Account account, string? sender, Func<string[], Task<string?>> choose,
+        Func<string?, Task<T>> call) where T : class
+    {
         while (true)
         {
-            try
-            {
-                var draft = await mail.Compose(account.Id, mode, threadId, sender);
-                Review.CheckIdentity(draft, account, mode is ComposeMode.Reply or ComposeMode.ReplyAll ? threadId : null);
-                return draft;
-            }
+            try { return await call(sender); }
             catch (MailException e) when (e.Code == "chooseSender" && sender == null)
             {
                 sender = await choose([account.Email, .. account.Aliases]);

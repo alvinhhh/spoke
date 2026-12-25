@@ -172,7 +172,10 @@ impl Mailbox {
     }
     fn list_inner(&self, view: View, query: &str, now: i64, limit: usize) -> Result<Vec<Row>> {
         let mut sql=String::from("SELECT t.tid,m.sender,m.subject,m.preview,t.sent_at,t.unread,t.starred,t.total,t.has_files,
-             coalesce(t.corrected,t.category),CASE WHEN t.corrected IS NULL THEN t.reason ELSE 'You chose this group' END,m.folder
+             coalesce(t.corrected,t.category),CASE WHEN t.corrected IS NULL THEN t.reason ELSE 'You chose this group' END,m.folder,
+             EXISTS (SELECT 1 FROM origins o JOIN drafts d ON d.id=o.id
+                     WHERE o.tid=t.tid AND d.conflict<>3
+                     AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=d.id))
              FROM threads t");
         // For broad matches, fetching every matching preview before sorting
         // decrypts thousands of unnecessary pages. Visit the narrow timeline
@@ -264,6 +267,7 @@ impl Mailbox {
                 category: r.get(9)?,
                 reason: r.get(10)?,
                 folder: r.get(11)?,
+                has_draft: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

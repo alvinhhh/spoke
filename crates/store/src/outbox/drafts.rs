@@ -432,6 +432,7 @@ impl Mailbox {
                 generation: self.generation.clone(),
                 claim,
                 previous: None,
+                prior_refused: false,
             },
             remote,
             discard,

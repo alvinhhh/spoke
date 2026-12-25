@@ -8,7 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -24,14 +24,39 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 /** The widest comfortable column of text. Every page on a large window is this wide, bars included, so their edges agree. */
 internal val ReadingWidth = 640.dp
+
+/** Where the newest mail is. Only drafts can follow it. */
+internal fun latestIndex(thread: List<Message>) = thread.indexOfLast { it.folder != "drafts" }.let { if (it < 0) thread.lastIndex else it }
+/** Keep the newest body above the fold, including on a small phone. */
+internal fun foldSize(thread: List<Message>) = latestIndex(thread).let { if (it >= 3) it else 0 }
+
+/** Hide Reply all only for a direct, unambiguous incoming message.
+ * A longer address containing our address may belong to someone else.
+ * Rust resolves recipients when the composer opens. */
+internal fun Message.directTo(account: Account): Boolean {
+    val own = account.addresses
+    return from.isNotBlank() && own.none { it.equals(from, true) } &&
+        to.size == 1 && own.any { it.equals(to.first(), true) } && cc.isEmpty() && bcc.isEmpty()
+}
+
+/** Share the same delivered text the reader opened, without drafts, headers or the rest of the thread. */
+internal fun List<Message>.textForSharing(key: ThreadKey): String? {
+    val latest = lastOrNull { it.folder != "drafts" } ?: return null
+    if (latest.accountId != key.accountId || latest.threadId != key.threadId ||
+        "spoke:body-unavailable" in latest.labels) return null
+    return latest.body.takeIf { it.isNotEmpty() }
+}
 
 /** One thread. [back] is null while the list stays visible beside it. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -46,6 +71,12 @@ internal val ReadingWidth = 640.dp
     val starred = row?.starred ?: thread.any { it.starred }
     val unread = row?.unread ?: thread.any { it.unread }
     val list = rememberLazyListState()
+    val latest = latestIndex(thread)
+    // Chosen once per visit, so new mail never folds away what someone is reading.
+    val start = rememberSaveable(key, thread.isEmpty()) { thread.getOrNull(foldSize(thread))?.id.orEmpty() }
+    val fold = thread.indexOfFirst { it.id == start }.coerceAtLeast(0)
+    var unfolded by rememberSaveable(key) { mutableStateOf(false) }
+    val hidden = if (unfolded) 0 else fold
     val more = remember(key) { MoreState() }
     var allow by remember(key) { mutableStateOf(false) }
     val context = LocalContext.current
@@ -68,10 +99,18 @@ internal val ReadingWidth = 640.dp
                     Item(ORGANIZE) { vm.organize(account.id) },
                     row?.let { Item("Change group") { more.grouping = true } },
                     Item("Summarize", thread.isNotEmpty()) { if (account.id in vm.assisted) vm.summarize() else allow = true },
-                    Item("Share text", thread.isNotEmpty()) {
-                        val text = thread.joinToString("\n\n") { "${it.sender}, ${clock.full(it.at)}\n\n${it.body.trim()}" }
-                        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain")
-                            .putExtra(Intent.EXTRA_TEXT, text).putExtra(Intent.EXTRA_SUBJECT, thread.last().subject), null))
+                    Item("Share latest message", thread.textForSharing(key) != null) {
+                        if (vm.opened != key) return@Item
+                        val text = vm.messages.textForSharing(key) ?: return@Item
+                        // Leave room in Android's transaction buffer for the chooser and its metadata.
+                        if (text.length > 100_000) {
+                            vm.notice = Notice("Message too long to share. Select the text to copy instead.")
+                        } else try {
+                            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+                            context.startActivity(Intent.createChooser(send, null))
+                        } catch (_: RuntimeException) {
+                            vm.notice = Notice("Couldn’t open the share sheet. Select the text to copy instead.")
+                        }
                     },
                 ))
             })
@@ -81,7 +120,7 @@ internal val ReadingWidth = 640.dp
             item("subject") {
                 Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 8.dp, bottom = 8.dp)) {
                     HStack {
-                        Rest(thread.lastOrNull()?.subject?.ifBlank { "No subject" }.orEmpty(), MaterialTheme.typography.headlineSmall,
+                        Rest(thread.getOrNull(latest)?.subject?.ifBlank { "No subject" }.orEmpty(), MaterialTheme.typography.headlineSmall,
                             Modifier.semantics(mergeDescendants = true) { heading() })
                         if (starred) Icon(Icons.Default.Star, "Starred", Modifier.padding(start = 12.dp, top = 4.dp).size(20.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -101,10 +140,11 @@ internal val ReadingWidth = 640.dp
                     Summary(vm, clock)
                 }
             }
-            items(thread, key = { it.id }) { message ->
-                if (message.id != thread.first().id) HorizontalDivider(Modifier.padding(horizontal = Edge))
-                // A long thread opens at what is new. Earlier mail is one tap away.
-                MessageView(vm, message, clock, open = message.unread || thread.size <= 3 || message.id == thread.last().id)
+            if (fold > 0) item("earlier") { Earlier(fold, thread.take(fold).count { it.unread }, unfolded) { unfolded = !unfolded } }
+            itemsIndexed(thread.drop(hidden), key = { _, message -> "message:" + message.id }) { index, message ->
+                if (fold > 0 || index > 0) HorizontalDivider(Modifier.padding(horizontal = Edge))
+                // Only the newest mail starts open. Earlier mail says when it is unread, and is one tap away.
+                MessageView(vm, message, clock, open = hidden + index >= latest)
             }
             preparedReply(vm, vm.writing, key, clock)
         }
@@ -126,13 +166,21 @@ internal val ReadingWidth = 640.dp
 
 @Composable private fun ReplyBar(vm: Mailbox, account: Account) {
     val latest = vm.messages.lastOrNull { it.folder != "drafts" }
-    val others = latest?.run { (listOf(from) + to + cc).filter { entry -> account.addresses.none { entry.contains(it, true) } }.distinct().size } ?: 0
     val quiet = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
+    val name = if (vm.accounts.size > 1) vm.labels[account.id].orEmpty() else ""
+    // An address or large text would crowd the button or be cut off, so the name gets a line of its own.
+    val inside = '@' !in name && name.length <= 16 && LocalDensity.current.fontScale < 1.5f
     ActionBar(Arrangement.spacedBy(8.dp)) {
+        if (name.isNotEmpty() && !inside) Text("Account: $name", Modifier.fillMaxWidth().padding(horizontal = Edge - 12.dp),
+            vm.nameColor(account.id), style = MaterialTheme.typography.labelLarge)
         FilledTonalButton(enabled = latest != null, onClick = { vm.compose(account.id, Mode.reply) }, modifier = Modifier.padding(start = Edge - 12.dp)) {
             Icon(Symbols.Reply, null, Modifier.size(18.dp)); Text("Reply", Modifier.padding(start = 8.dp))
+            if (name.isNotEmpty() && inside) {
+                Text("·", Modifier.padding(horizontal = 6.dp).clearAndSetSemantics {})
+                Text(name, maxLines = 1)
+            }
         }
-        if (others > 1) TextButton(colors = quiet, onClick = { vm.compose(account.id, Mode.replyAll) }) { Text("Reply all") }
+        if (latest != null && !latest.directTo(account)) TextButton(colors = quiet, onClick = { vm.compose(account.id, Mode.replyAll) }) { Text("Reply all") }
         TextButton(colors = quiet, enabled = latest != null, onClick = { vm.compose(account.id, Mode.forward) }) { Text("Forward") }
     }
 }
@@ -144,24 +192,45 @@ internal fun Message.route() = buildString {
     if (bcc.isNotEmpty()) append(", bcc ${bcc.joinToString()}")
 }
 
+/** Stands for the oldest messages of a long thread, in their place above the others. */
+@Composable private fun Earlier(count: Int, unread: Int, shown: Boolean, toggle: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    FlowRow(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = toggle).heightIn(min = 48.dp)
+        .padding(horizontal = Edge, vertical = 12.dp), Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+        Text("${if (shown) "Hide" else "Show"} $count earlier messages", Modifier.padding(end = 12.dp), colors.primary, style = MaterialTheme.typography.labelLarge)
+        if (unread > 0) Text("$unread unread", color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
 @Composable private fun MessageView(vm: Mailbox, message: Message, clock: Clock, open: Boolean) {
     var expanded by rememberSaveable(message.id) { mutableStateOf(open) }
     var quoted by rememberSaveable(message.id) { mutableStateOf(false) }
+    val partial = "spoke:body-unavailable" in message.labels
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val type = MaterialTheme.typography
     val (text, quote) = remember(message.body) { splitQuote(message.body) }
     Column(Modifier.fillMaxWidth().padding(bottom = if (expanded) 12.dp else 0.dp)) {
         Column(Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Collapse" else "Expand", role = Role.Button) { expanded = !expanded }
+            .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
             .padding(horizontal = Edge, vertical = 12.dp)) {
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(message.sender, Modifier.padding(end = 12.dp).alignByBaseline(), style = type.titleMedium)
-                Text(clock.sent(message.at, vm.minute), Modifier.alignByBaseline(), quiet, style = type.bodySmall)
+                Text(message.sender, Modifier.padding(end = 12.dp).alignByBaseline(), style = type.titleMedium,
+                    fontWeight = if (message.unread) FontWeight.Bold else null)
+                HStack(Modifier.alignByBaseline(), Arrangement.spacedBy(8.dp)) {
+                    if (message.unread) Text("Unread", Modifier.alignByBaseline(), MaterialTheme.colorScheme.primary, style = type.labelMedium)
+                    Text(clock.sent(message.at, vm.minute), Modifier.alignByBaseline(), quiet, style = type.bodySmall)
+                }
             }
             if (expanded) Text(message.route(), color = quiet, style = type.bodyMedium)
-            else Text(text.replace(Regex("\\s+"), " "), color = quiet, style = type.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            else HStack(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                val preview = remember(text) { text.take(400).replace(Regex("\\s+"), " ").trim() }
+                Rest(if (partial) "This message could not be read completely." else preview, type.bodyMedium, color = quiet,
+                    lines = if (LocalDensity.current.fontScale >= 1.5f) 2 else 1)
+                if (message.attachments.isNotEmpty()) Icon(Symbols.Attach, "Has files", Modifier.size(16.dp), tint = quiet)
+            }
         }
         if (expanded) {
-            if ("spoke:body-unavailable" in message.labels) Problem("This message could not be read completely.", Modifier.padding(horizontal = Edge))
+            if (partial) Problem("This message could not be read completely.", Modifier.padding(horizontal = Edge))
             if (message.remoteImages > 0 || message.suspectedTrackers > 0) {
                 Text(if (message.suspectedTrackers > 0) "Possible tracking image blocked" else "Remote images blocked",
                     Modifier.padding(horizontal = Edge, vertical = 3.dp), color = quiet, style = type.bodySmall)

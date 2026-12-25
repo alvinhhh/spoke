@@ -40,12 +40,17 @@ pub fn same_draft(a: &Draft, b: &Draft) -> bool {
         let lines: Vec<&str> = s.lines().map(str::trim_end).collect();
         lines.join("\n").trim_end().to_owned()
     };
-    same_recipients(&a.to, &b.to)
-        && same_recipients(&a.cc, &b.cc)
-        && same_recipients(&a.bcc, &b.bcc)
+    same_envelope(a, b)
         && a.subject.trim() == b.subject.trim()
         && text(&a.body) == text(&b.body)
         && same_files(&a.attachments, &b.attachments)
+}
+
+/// Compare each visible and blind recipient field using the same parser as delivery.
+pub fn same_envelope(a: &Draft, b: &Draft) -> bool {
+    same_recipients(&a.to, &b.to)
+        && same_recipients(&a.cc, &b.cc)
+        && same_recipients(&a.bcc, &b.bcc)
 }
 
 fn same_recipients(a: &str, b: &str) -> bool {

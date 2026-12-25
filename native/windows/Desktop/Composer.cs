@@ -25,6 +25,7 @@ internal sealed partial class Workspace
         preparing = true;
         try
         {
+            var store = mail;
             var key = mode == ComposeMode.New ? null : Conversation;
             if (mode != ComposeMode.New && key == null) { Notify("Select one message first."); return; }
             if (!MailShown) await CloseSettings();
@@ -38,10 +39,54 @@ internal sealed partial class Workspace
                 account = owner;
                 sender = address == owner.Email ? null : address;
             }
-            var draft = await Composition.Start(mail, account, mode, key?.ThreadId, sender, ChooseSender);
-            // The person may have moved on while the draft was prepared.
-            if (draft == null || (key != null && Conversation != key)) return;
-            await Edit(draft, origin);
+            // The person may move on, or the mailbox or store may go, while the draft is prepared or a question is open.
+            bool Here() => !closing && store == mail && accounts.Any(a => a.Id == account.Id) && (key == null || Conversation == key);
+            async Task<string?> Choose(string[] addresses)
+            {
+                if (!Here()) return null;
+                var result = await ChooseSender(addresses);
+                return Here() ? result : null;
+            }
+            if (!Here()) return;
+            Draft? draft;
+            if (key != null && mode is ComposeMode.Reply or ComposeMode.ReplyAll)
+            {
+                // The engine finds only what is saved, so the reply that is open is saved first.
+                if (composer?.Session is DraftSession writing && writing.Current.AccountId == key.AccountId && writing.Current.ThreadId == key.ThreadId)
+                    await writing.Flush();
+                if (!Here()) return;
+                Kind? found = null;
+                draft = await Composition.Reply(store, account, mode, key.ThreadId, sender, Choose, async () =>
+                {
+                    if (!Here()) return SavedReply.Cancel;
+                    var answer = await AskSavedReply();
+                    return Here() ? answer : SavedReply.Cancel;
+                }, async warning =>
+                {
+                    if (!Here()) return false;
+                    var answer = await AskAnotherReply(warning);
+                    if (!Here()) return false;
+                    if (answer == ContentDialogResult.Primary) found = warning.Outbox ? Kind.Outbox : Kind.Drafts;
+                    return answer == ContentDialogResult.Secondary;
+                });
+                if (found is Kind kind)
+                {
+                    // The list there has to include the mailbox of the other reply.
+                    bool Listed() => Here() && Scope.Any(a => a.Id == account.Id);
+                    if (Listed() && await Leave(Listed)) await Go(kind);
+                    return;
+                }
+            }
+            else draft = await Composition.Start(store, account, mode, key?.ThreadId, sender, Choose);
+            if (draft == null || !Here()) return;
+            // It may be the draft that is open. That stays, with what was typed since, unless the stored one is newer.
+            if (composer is Editing open && (open.Account.Id, open.Session.Current.Id) == (draft.AccountId, draft.Id) &&
+                open.Session.Current.Revision >= draft.Revision)
+            {
+                ShowDetail(true);
+                Enter(open.Body);
+            }
+            else await Edit(draft, origin, here: Here);
         }
         finally { preparing = false; }
     }
@@ -49,13 +94,31 @@ internal sealed partial class Workspace
     private Task<string?> ChooseSender(string[] addresses) =>
         Pick("This conversation uses more than one of your addresses. Send from", addresses, a => a, "Continue");
 
+    private async Task<SavedReply> AskSavedReply() => await Show(new()
+    {
+        Title = "Continue saved reply?", Content = Theme.Text("The saved reply has different recipients. Check To, Cc and Bcc before sending."),
+        PrimaryButtonText = "Continue draft", SecondaryButtonText = "New reply", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close
+    }) switch
+    {
+        ContentDialogResult.Primary => SavedReply.Continue,
+        ContentDialogResult.Secondary => SavedReply.New,
+        _ => SavedReply.Cancel
+    };
+
+    private Task<ContentDialogResult> AskAnotherReply(ReplyWarning warning) => Show(new()
+    {
+        Title = "Start another reply?", Content = Theme.Text(warning.Text), PrimaryButtonText = warning.Outbox ? "Open Outbox" : "Open Drafts",
+        SecondaryButtonText = "New reply", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close
+    });
+
     // Opened by a row (source), the editor leaves the focus to it. Otherwise writing starts at once.
-    private async Task Edit(Draft draft, Entry? origin = null, CancellationTokenSource? source = null)
+    private async Task Edit(Draft draft, Entry? origin = null, CancellationTokenSource? source = null, Func<bool>? here = null)
     {
         var store = mail;
         var session = await DraftSession.Open(mail, draft);
         // The store can also change while the open draft is being saved. A draft must not open over a store that is gone.
-        if (store != mail || (source != null && !threads.Active(source)) || !await Leave() || store != mail) return;
+        bool Current() => store == mail && (source == null || threads.Active(source)) && here?.Invoke() != false;
+        if (!Current() || !await Leave(Current) || store != mail) return;
         var account = Owner(draft.AccountId);
 
         var form = new Grid { RowSpacing = 4, ColumnSpacing = 12, Padding = new(16, 4, 16, 16) };
@@ -175,6 +238,7 @@ internal sealed partial class Workspace
             Command("Insert a snippet…", "\uE70B", "Ctrl+Shift+K", InsertSnippet), Command("Suggest text…", "\uE8D2", "", Suggest),
             Command("Discard draft", "\uE74D", "", Discard)
         ]);
+        if (draft.ThreadId != null) bar.SecondaryCommands.Insert(0, Command("Show original", "\uE8A1", "", ShowOriginal));
         if (WindowsWriter.Packaged) bar.SecondaryCommands.Add(Command("Write on this PC…", "\uE70F", "Ctrl+Shift+L", WriteOnDevice));
         if (account.Sample) bar.SecondaryCommands.Add(Command("Ask a model…", "\uE8BD", "Ctrl+Shift+M", AskModel));
         if (account.Sample && draft.ThreadId != null) bar.SecondaryCommands.Add(Command("Hand off reply…", "\uE756", "", HandOff));
@@ -297,7 +361,7 @@ internal sealed partial class Workspace
     }
 
     // Text is saved while it is typed, so leaving a draft keeps it. False means it could not be saved and stays open.
-    private async Task<bool> Leave()
+    private async Task<bool> Leave(Func<bool>? current = null)
     {
         if (composer is not Editing open) return true;
         if (finishing) return false;
@@ -311,6 +375,7 @@ internal sealed partial class Workspace
             Notify("This draft couldn’t be saved, so it stays open. " + Explain(e), InfoBarSeverity.Error);
             return false;
         }
+        if (current?.Invoke() == false || (composer != null && composer != open)) return false;
         if (composer == open) CloseComposer();
         return true;
     }
@@ -320,6 +385,7 @@ internal sealed partial class Workspace
         modelWork.Cancel();
         suggestions.Cancel();
         handoffs.Cancel();
+        originals.Cancel();
         composer!.Autosave.Stop();
         readerPane.Children.Remove(composer.Pane);
         composer = null;

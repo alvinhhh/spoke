@@ -4,10 +4,7 @@ struct RootView: View {
     @Environment(Workspace.self) private var model
     private var presentedScreen: Binding<Workspace.Screen?> {
         Binding(get: {
-            #if os(macOS)
-            if model.sheet == .commands { return nil }
-            #endif
-            return model.sheet
+            model.presentedSheet
         }, set: { value in
             #if os(macOS)
             if value == nil && model.sheet == .commands { return }
@@ -54,7 +51,7 @@ struct RootView: View {
         .overlay(alignment: .top) {
             if model.sheet == .commands {
                 ZStack(alignment: .top) {
-                    Color.black.opacity(0.12).ignoresSafeArea()
+                    Color.black.opacity(0.08).ignoresSafeArea()
                         .onTapGesture { model.sheet = nil }
                         .accessibilityHidden(true)
                     Palette().padding(.top, 82)
@@ -63,15 +60,11 @@ struct RootView: View {
             }
         }
         #endif
-        .sheet(item: presentedScreen, onDismiss: {
-            model.labelContext = nil
-            if let action = model.afterSheet { model.afterSheet = nil; action.run(in: model) }
-            if let pending = model.pendingEditor { model.pendingEditor = nil; model.editor = pending }
-        }) { screen in
+        .sheet(item: presentedScreen, onDismiss: { model.sheetDismissed() }) { screen in
             MailSheet(screen: screen)
                 .environment(model)
                 .tint(ComposerStyle.accent)
-                .modifier(MailAlert())
+                .modifier(MailAlert(inSheet: true))
         }
         .sheet(item: $model.editor) { session in
             ComposeHost(session: session).environment(model)
@@ -82,10 +75,24 @@ struct RootView: View {
 
 struct MailAlert: ViewModifier {
     @Environment(Workspace.self) var model
+    var inSheet = false
+
     func body(content: Content) -> some View {
+        let reviewVisible = Binding(get: {
+            model.replyReview != nil && (model.presentedSheet != nil) == inSheet
+        }, set: { if !$0 { model.replyReview = nil } })
         content.alert("Spoke", isPresented: Binding(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } })) {
             Button("OK") { model.failure = nil }
         } message: { Text(model.failure ?? "") }
+        .alert(model.replyReview?.other == nil ? "Continue saved reply?" : "Start another reply?",
+               isPresented: reviewVisible, presenting: model.replyReview) { review in
+            let action = review.other.map { $0.inDrafts ? "Open Drafts" : "Open Outbox" } ?? "Continue draft"
+            Button(action) { model.resolveReply(review, continueDraft: true) }
+            Button("New reply") { model.resolveReply(review, continueDraft: false) }
+            Button("Cancel", role: .cancel) { model.replyReview = nil }
+        } message: { review in
+            Text(review.other?.explanation ?? "The saved reply has different recipients. Check To, Cc and Bcc before sending.")
+        }
     }
 }
 

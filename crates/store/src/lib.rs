@@ -18,7 +18,7 @@ pub use outbox::{
     Delivery, DraftOutcome, DraftSync, DraftTrouble, EarlierSend, Outbox, Reminder, SendOutcome,
     UncertainSend,
 };
-pub use overview::DraftRow;
+pub use overview::{DraftRow, OtherReply};
 pub use query::{Filter, SearchField, View};
 use rand::TryRngCore;
 use rusqlite::{Connection, OptionalExtension, params};

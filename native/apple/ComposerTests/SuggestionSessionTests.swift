@@ -158,6 +158,33 @@ final class SuggestionSessionTests: XCTestCase {
         XCTAssertFalse(session.isAcceptable)
     }
 
+    func testAStreamThatFailsAfterWritingKeepsSendBlockedUntilDismissed() async {
+        struct Interrupted: LocalizedError { var errorDescription: String? { "Interrupted." } }
+        let draft = reply("Original")
+        begin(draft)
+        feed.yield(.text("Incomplete reply"))
+        await wait { self.session.text == "Incomplete reply" }
+        feed.finish(throwing: Interrupted())
+        await wait { self.session.phase == .failed("Interrupted.") }
+        XCTAssertEqual(session.text, "Incomplete reply")
+        XCTAssertFalse(session.isAcceptable)
+
+        var queued = [ComposeDraft]()
+        var notices = [String]()
+        func trySend(_ action: ComposerSendAction) {
+            let hold = ComposerSendHold(session.phase, isShown: true, hasText: !session.text.isEmpty)
+            action.perform(canEdit: true, importing: false, hold: hold, isInstructing: false,
+                           announce: { notices.append($0) }, problem: { _ in XCTFail() }) { queued.append(draft) }
+        }
+        for action in [ComposerSendAction.button, .shortcut, .confirmSubject] { trySend(action) }
+        XCTAssertTrue(queued.isEmpty)
+        XCTAssertEqual(notices, Array(repeating: ComposerSendHold.incomplete.text, count: 3))
+        session.clear()
+        trySend(.shortcut)
+        XCTAssertEqual(queued, [draft])
+        XCTAssertEqual(queued.first?.body, "Original")
+    }
+
     func testEmptyAndOversizedSuggestionsFail() async {
         begin(reply(""))
         feed.finish()

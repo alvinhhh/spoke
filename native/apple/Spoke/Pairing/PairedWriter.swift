@@ -56,6 +56,8 @@ final class PairedWriter: PairingUser {
     private(set) var step = Step.task
     private(set) var preview: Pairing.Preview?
     private(set) var proposal: Pairing.Proposal?
+    /// Stays with the answer even if the user pairs another Mac before closing the review.
+    private(set) var answeredBy: Pairing.Device?
     /// The user's part of the draft, which the text can replace. What is below it stays.
     private(set) var ownText = ""
     /// The messages that the text was made from.
@@ -148,6 +150,7 @@ final class PairedWriter: PairingUser {
     /// Goes back to the start, also without text that was here to review.
     func restart() {
         proposal = nil
+        answeredBy = nil
         ownText = ""
         sources = []
         text = ""
@@ -249,6 +252,7 @@ final class PairedWriter: PairingUser {
             ownText = Self.withoutTrailingSpace(basis.body.dropLast(proposal.kept.count))
             self.sources = sources
             self.proposal = proposal
+            answeredBy = shown.device
             text = proposal.message
             wait(until: proposal.expiry)
             step = .review

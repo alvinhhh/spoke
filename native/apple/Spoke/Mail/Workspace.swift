@@ -33,12 +33,35 @@ final class Workspace {
     var working = false
     var signingIn = false
     var connected = false
-    var selection: MailKey?
+    @ObservationIgnored private var selectionVersion: UInt64 = 0
+    var selection: MailKey? {
+        didSet {
+            guard selection != oldValue else { return }
+            selectionVersion &+= 1
+            replyReview = nil
+            if pendingMode != .new && sheet == .chooseFrom { sheet = nil }
+        }
+    }
     var marked = Set<MailKey>()
     var messages: [MailMessage] = []
     var editor: EditorSession?
-    var pendingEditor: EditorSession?
+    struct PendingEditor {
+        let session: EditorSession
+        let selectionAtStart: UInt64?
+    }
+    private(set) var pendingEditor: PendingEditor?
     var pendingMode = ComposeMode.new
+    struct ReplyReview {
+        let engine: MailEngine
+        let key: MailKey
+        let selectionVersion: UInt64
+        let mode: ComposeMode
+        let sender: String?
+        let draft: ComposeDraft
+        let other: OtherReply?
+    }
+    var replyReview: ReplyReview?
+    private enum ReplyChoice { case check, resume(ComposeDraft), fresh }
     var syncIssues = [String: String]()
     var mailFailures = [String: MailStatus]()
     var addressChanges = [String: AddressChange]()
@@ -65,6 +88,13 @@ final class Workspace {
     var notice: Notice?
     var failure: String?
     var sheet: Screen?
+    // Commands use an overlay on the Mac. It never fires a sheet dismissal.
+    var presentedSheet: Screen? {
+        #if os(macOS)
+        if sheet == .commands { return nil }
+        #endif
+        return sheet
+    }
     var afterSheet: MailCommand?
     var mobileThread = false
     var readerPresented = false
@@ -316,7 +346,15 @@ final class Workspace {
 
     func navigate(_ view: MailView, account: String?, search: String = "") {
         scopeGeneration &+= 1
-        if accountId != account { notice = nil; noticeTask?.cancel() }
+        if accountId != account {
+            notice = nil
+            noticeTask?.cancel()
+            drafts = []
+            moreDrafts = false
+            outbox = []
+            delivery = [:]
+            savedSearches = [:]
+        }
         preparationTask?.cancel()
         preparedReplies.removeAll()
         previousSearchFocus = nil
@@ -814,9 +852,39 @@ extension Workspace {
     }
 
     func compose(_ mode: ComposeMode = .new, from chosen: MailAccount? = nil, address: String? = nil) {
-        guard let engine, editor == nil, !working else { return }
-        preparationTask?.cancel()
+        guard replyReview == nil else { return }
+        openComposer(mode, from: chosen, address: address, choice: .check)
+    }
+
+    func resolveReply(_ review: ReplyReview, continueDraft: Bool) {
+        guard selectionVersion == review.selectionVersion, review.engine === engine, selection == review.key,
+              let account = accounts.first(where: { $0.id == review.key.accountId }) else { return }
+        replyReview = nil
+        if continueDraft, let other = review.other {
+            let destination: MailCommand = other.inDrafts ? .drafts : .outbox
+            let dismissFirst = presentedSheet != nil
+            if accountId != account.id {
+                navigate(folder, account: account.id, search: query)
+            } else {
+                Task { do { try await loadSideLists() } catch { show(error) } }
+            }
+            if dismissFirst {
+                afterSheet = destination
+                sheet = nil
+            } else {
+                destination.run(in: self)
+            }
+            return
+        }
+        openComposer(review.mode, from: account, address: review.sender,
+                     choice: continueDraft ? .resume(review.draft) : .fresh)
+    }
+
+    private func openComposer(_ mode: ComposeMode, from chosen: MailAccount?, address: String?, choice: ReplyChoice) {
+        guard let engine, editor == nil, pendingEditor == nil, !working else { return }
+        let screen = sheet
         let key = mode == .new ? nil : selection
+        let version = selectionVersion
         guard mode == .new || key != nil else { return }
         let available = accounts.first { $0.id == (key?.accountId ?? accountId) }
         guard let account = chosen ?? available ?? (accounts.count == 1 ? accounts.first : nil) else {
@@ -829,21 +897,53 @@ extension Workspace {
         Task {
             defer { working = false }
             do {
-                let d: ComposeDraft = try await engine.call(.init(op: "compose", accountId: account.id, threadId: key?.threadId, mode: mode, sender: address), lane: .write)
-                if let key, key != selection { return }
-                let prepared = mode == .reply ? key.flatMap { preparedReplies.removeValue(forKey: $0) } : nil
-                try await present(d, existing: false, prepared: prepared)
+                let start: MailReplyStart
+                let checkSaved: Bool
+                if case .fresh = choice { checkSaved = false } else { checkSaved = mode == .reply || mode == .replyAll }
+                let request = MailRequest(op: checkSaved ? "beginReply" : "compose", accountId: account.id,
+                                          threadId: key?.threadId, mode: mode, sender: address)
+                if checkSaved {
+                    start = try await engine.call(request, lane: .write)
+                } else {
+                    let draft: ComposeDraft = try await engine.call(request, lane: .write)
+                    start = MailReplyStart(draft: draft, resumed: false, recipientsChanged: false, otherReply: nil)
+                }
+                guard self.engine === engine, editor == nil, pendingEditor == nil, sheet == screen,
+                      key == nil || (key == selection && version == selectionVersion), accounts.contains(account) else { return }
+                guard start.draft.accountId == account.id,
+                      start.draft.threadId == (mode == .forward ? nil : key?.threadId) else {
+                    throw MailFailure(code: "wrongAccount")
+                }
+                guard start.otherReply == nil || (!start.resumed && !start.recipientsChanged && start.draft.revision == 0) else {
+                    throw MailFailure(code: "conflict")
+                }
+                if case .resume(let reviewed) = choice {
+                    // A saved draft can change while the dialog is on screen.
+                    guard start.resumed, reviewed == start.draft else { throw MailFailure(code: "conflict") }
+                } else if start.recipientsChanged || start.otherReply != nil {
+                    guard start.resumed || start.otherReply != nil, let key else { throw MailFailure(code: "conflict") }
+                    replyReview = ReplyReview(engine: engine, key: key, selectionVersion: version, mode: mode, sender: address,
+                                              draft: start.draft, other: start.otherReply)
+                    return
+                }
+                let prepared = mode == .reply && !start.resumed ? key.flatMap { preparedReplies[$0] } : nil
+                try await present(start.draft, existing: start.resumed, prepared: prepared,
+                                  selectionAtStart: key == nil ? nil : version)
             } catch let failure as MailFailure where failure.code == "chooseSender" {
+                guard self.engine === engine, sheet == screen, key == nil || (key == selection && version == selectionVersion) else { return }
+                guard case .check = choice else { show(MailFailure(code: "conflict")); return }
                 pendingMode = mode
                 sheet = .chooseFrom
             } catch { show(error) }
         }
     }
 
-    func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil) async throws {
+    func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil,
+                 selectionAtStart: UInt64? = nil) async throws {
         guard let engine, let account = accounts.first(where: { $0.id == d.accountId }), editor == nil else {
             throw MailFailure(code: "wrongAccount")
         }
+        let screen = sheet
         let sender: String = try await engine.call(.init(op: "identity", accountId: d.accountId, draft: d))
         guard ([account.email] + account.aliases).contains(where: { $0.caseInsensitiveCompare(sender) == .orderedSame }) else {
             throw MailFailure(code: "wrongAccount")
@@ -857,12 +957,40 @@ extension Workspace {
                 session.prepared = prepared
             }
         }
-        guard editor == nil, accounts.contains(where: { $0.id == account.id }),
+        guard self.engine === engine, editor == nil, pendingEditor == nil, sheet == screen,
+              accounts.contains(account),
+              selectionAtStart == nil || selectionVersion == selectionAtStart,
               existing || d.threadId == nil || (selection?.accountId == d.accountId && selection?.threadId == d.threadId) else { return }
-        if sheet != nil {
-            pendingEditor = session
+        if presentedSheet != nil {
+            pendingEditor = PendingEditor(session: session, selectionAtStart: selectionAtStart)
             sheet = nil
-        } else { editor = session }
+        } else {
+            sheet = nil
+            activateEditor(session)
+        }
+    }
+
+    private func activateEditor(_ session: EditorSession) {
+        preparationTask?.cancel()
+        if let key = selection, let prepared = session.prepared,
+           preparedReplies[key]?.proposalId == prepared.proposalId {
+            preparedReplies[key] = nil
+        }
+        editor = session
+    }
+
+    func sheetDismissed() {
+        labelContext = nil
+        if let action = afterSheet {
+            afterSheet = nil
+            action.run(in: self)
+        }
+        guard let pending = pendingEditor else { return }
+        pendingEditor = nil
+        let session = pending.session
+        guard sheet == nil, editor == nil, session.engine === engine, accounts.contains(session.account),
+              pending.selectionAtStart == nil || pending.selectionAtStart == selectionVersion else { return }
+        activateEditor(session)
     }
 
     func closeEditor(_ id: String) {

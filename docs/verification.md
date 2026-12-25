@@ -4,20 +4,21 @@
 
 | Platform | Implemented | Built | Tested on device or host | Still required |
 |---|---|---|---|---|
-| macOS arm64 | SwiftUI inbox, split reading pane, shortcuts, composer, account settings, Apple Intelligence adapter, follow-up alerts | Native app, release Rust library and separate sample and timing builds | Ran on the Mac. Opened the corrected quote, navigated accounts, used commands and reviewed a draft. 397 hosted tests passed with the optimized engine. | Signed provider flows, real model availability, notification delivery, VoiceOver, distribution identity and notarization |
+| macOS arm64 | SwiftUI inbox, split reading pane, shortcuts, composer, account settings, Apple Intelligence adapter, follow-up alerts | Native app, release Rust library and separate sample and timing builds | Ran on the Mac. Opened the corrected quote, navigated accounts, used commands and reviewed a draft. 430 hosted tests passed with the optimized engine. | Signed provider flows, real model availability, notification delivery, VoiceOver, distribution identity and notarization |
 | iOS arm64 | SwiftUI navigation, gestures, attachment picker, review, native authorization, background refresh and local alerts | Release simulator app and unsigned device app. Separate callback test | iPhone 17 Pro simulator on iOS 26.3. Reopened a work reply after termination and checked the stored text and sender. Browser returned a synthetic result. | Physical signed phone, provider grants, locked launch, background scheduling, Dynamic Type, VoiceOver and latency |
-| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager, local alerts and optional CPU inference | ARM64 APK and AAB, with and without the local writer. Separate callback and benchmark builds | API 36 emulator. Passed 17 checks with the local writer, including download, inference, cancellation and recovery. The browser returned a synthetic result. Passed 441 host tests and lint with warnings. | Physical signed phone, provider account selection, process death under load, background restrictions, TalkBack and latency |
-| Windows x64 | C# binding, WinUI 3, DPAPI adapter, command palette, reply review, alerts and MSIX packaging tools | MSVC engine and WinUI ZIP built on Windows Server 2025. Also cross-built with GNU on Mac | [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/51774813762/job/160060414092) passed 126 contract and 154 native checks, opened the sample inbox and corrected quote, and restored selection after restart. Keyboard and screen checks passed on an 800-message fixture, along with unsigned MSIX extraction and test registration. | Saved-account DPAPI, notification behavior, signed MSIX installation, Narrator and latency on a Windows PC |
+| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager, local alerts and optional CPU inference | ARM64 APK and AAB, with and without the local writer. Separate callback and benchmark builds | API 36 emulator. Passed 17 checks with the local writer, including download, inference, cancellation and recovery. The browser returned a synthetic result. Passed 471 host tests and lint with warnings. | Physical signed phone, provider account selection, process death under load, background restrictions, TalkBack and latency |
+| Windows x64 | C# binding, WinUI 3, DPAPI adapter, command palette, reply review, alerts and MSIX packaging tools | MSVC engine and WinUI ZIP built on Windows Server 2025. Also cross-built with GNU on Mac | [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/51782454573/job/160084795079) passed 126 contract and 154 native checks, opened the sample inbox and corrected quote, and restored selection after restart. Keyboard and screen checks passed on an 800-message fixture, along with unsigned MSIX extraction and test registration. | Saved-account DPAPI, notification behavior, signed MSIX installation, Narrator and latency on a Windows PC |
 
 See the [setup guide](../README.md), [mobile browser test](mobile-authorization.md), [Android checks](../native/android/README.md#checks) and [Windows package guide](windows-installation.md). The [CI workflow](../.github/workflows/ci.yml) describes what a clean runner should do. Check each run for its actual result.
 
 ## Mail and recovery
 
-The shared workspace passed 949 tests, with four ignored cases including two that require Keychain access, a network discovery check and a recovery helper. Formatting and Clippy passed. The [acceptance tests](../crates/core/tests/acceptance.rs) exercise the command surface. The protocol fixtures exercise the following cases.
+The shared workspace passed 991 tests, with four ignored cases including two that require Keychain access, a network discovery check and a recovery helper. Formatting and Clippy passed. The [acceptance tests](../crates/core/tests/acceptance.rs) exercise the command surface. The protocol fixtures exercise the following cases.
 
 - Searching for a low-priority renewal during backfill, then finding it in the encrypted cache after restart.
 - Separating work and personal reply identities, rejecting a stale proposal, and linking the corrected USD 650 quote to its source.
 - Preserving offline edits and saved drafts through process termination. A timed-out send remains uncertain until reconciled.
+- Resuming an exact saved reply after a move and rejecting a replacement message, even one with the same identifier. Keeping changed recipients, older versions, pending sends and conflicting drafts available for review.
 - Cancelling a reminder after a reply on a different device, including a reply on a later change page. A receive-only refresh leaves queued mail, pending provider changes and drafts alone.
 - Refusing injected instructions, preserving the original draft after cancellation, and keeping mail available when optional model routes are unavailable.
 
@@ -33,6 +34,19 @@ An initial optimized macOS run used the [50,000-message fixture](benchmark.md) o
 | Sync, 1,120 pages | 117.0 | 65.8 | 57.5 | 124.1 | 884.2 | 163.4 MiB |
 
 Cached opening during sync exceeded 100 ms. The run reported host load or power flags and had fewer than 100 trials in some subgroups. This is a profiling baseline. Release checks need repeated clean runs, separate engine and binding measurements, and native screen timing for each target. See the [Apple](benchmark.md#visible-time), [Android](android-benchmark.md) and [Windows](windows-benchmark.md) methods.
+
+### Android emulator
+
+A full [inbox run](android-benchmark.md) on 25 December used Android 16, API 36, arm64, 411 × 914 dp at 60 Hz on the M2 host. The app used the speed compilation filter and a release Rust engine. Each of two synthetic accounts held 25,000 messages at the start. Backfill committed another 3,029 pages of 12 messages. The seed was `30980455441355`. All 1,011 measured attempts passed their content and timing integrity checks. The emulator and variable host load preclude a hardware performance claim.
+
+The first activity launch took 723 ms to show the inbox after test setup. This excludes starting the instrumentation process, loading the library (1.7 ms), creating the test key (5.8 ms) and the first database open (17.8 ms). Peak RSS was 243 MiB. Times below are input to visible result, p95 in milliseconds. There were 200 opens and 100 each of archive, undo and search per workload. The reader at this revision timed the first message under the subject. Subsequent builds time the latest expanded body.
+
+| Workload | Cached thread | Archive | Undo | Local search |
+|---|---:|---:|---:|---:|
+| Idle | 75.0 | 108.8 | 85.8 | 166.5 |
+| Backfill | 112.9 | 145.7 | 176.7 | 237.9 |
+
+Search met 250 ms overall, although some common prefixes took much longer. Archive exceeded 100 ms in both workloads. Opening and undo missed 100 ms during backfill. In the sync run, the p95 search components were 92.3 ms before the call, 88.5 ms in Rust including lock wait, 1.3 ms in the binding, 34.1 ms in UI preparation and 11.1 ms in rendering. The respective values for cached opens were 4.1, 11.7, 3.1, 59.0 and 18.2 ms. Screen readback adds a conservative delay to visible times. Component percentiles do not sum to an end-to-end percentile. No network was used.
 
 ## Release gates
 

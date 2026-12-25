@@ -34,6 +34,45 @@ class EditorTest {
     private fun JsonObject.revision() = getValue("revision").jsonPrimitive.long
     private suspend fun Setup.reviewed(scope: TestScope) = apply { editor.suggest(""); scope.runCurrent(); assertEquals(Assist.Reviewing, editor.assist) }
 
+    @Test fun anUnavailableSenderNeverFallsBackToThePrimaryAddress() = runTest {
+        val host = testHost()
+        host.fake.install()
+        val account = host.fake.accounts.first { it.id == "work" }
+        val alias = "studio@northwind.example"
+        val draft = host.engine.compose(account.id, Mode.new, sender = alias)
+        host.fake.failures["identity"] = "offline"
+        val editor = Editor(host, host.engine, host.scope, account, draft) {}
+        assertEquals("", editor.from)
+        assertFalse(editor.canStartWriting)
+        editor.send { fail("Cannot queue until the sender is known") }
+        runCurrent()
+        assertTrue(editor.senderUnavailable)
+        assertEquals("", editor.from)
+        editor.edit { copy(to = "press@print.example", body = "Please check the count.") }
+        editor.flush()
+        runCurrent()
+        assertEquals(editor.draft, host.fake.drafts[draft.id])
+        assertFalse(editor.check())
+        editor.send { fail("Cannot send without an identity") }
+        assertTrue(host.fake.operations("queue").isEmpty())
+
+        host.fake.failures.remove("identity")
+        host.fake.answers["identity"] = JsonPrimitive("alex@harbor.example")
+        editor.retrySender()
+        runCurrent()
+        assertEquals("", editor.from)
+        assertTrue(editor.senderUnavailable)
+        host.fake.answers["identity"] = JsonPrimitive(alias)
+        editor.retrySender()
+        editor.retrySender()
+        runCurrent()
+        assertEquals(alias, editor.from)
+        assertFalse(editor.senderUnavailable)
+        assertTrue(editor.canStartWriting)
+        assertEquals(3, host.fake.operations("identity").size)
+        assertTrue(host.fake.operations("queue").isEmpty())
+    }
+
     @Test fun stopDuringGenerationAndAskAgainAfterAStaleReviewBothReturnToInstructions() = runTest {
         val fixture = reply()
         val editor = fixture.editor
@@ -78,6 +117,36 @@ class EditorTest {
         val fresh = Editor(host, host.engine, host.scope, host.fake.accounts.first(), host.engine.compose("work", Mode.new)) {}
         runCurrent()
         assertNull(fresh.latest)
+        assertEquals("unavailable", runCatching { fresh.original() }.exceptionOrNull()?.code)
+        assertTrue(host.fake.operations("replySource").isEmpty())
+    }
+
+    @Test fun originalIsReadOnlyOnRequestAndNeverFallsBackToTheLatestMessage() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        val fake = fixture.fake
+        val original = checkNotNull(editor.latest)
+        fake.deliver(original.copy(id = "q3", body = "A later message", at = NOW))
+        editor.threadChanged()
+        assertEquals("q3", editor.latest?.id)
+        editor.edit { copy(body = "Unsaved text", attachments = listOf(file)) }
+        val draft = editor.draft
+        assertTrue(fake.operations("replySource").isEmpty())
+        val before = fake.calls.size
+        fake.answers["replySource"] = Json.encodeToJsonElement(ReplySource(original, 1))
+        val source = editor.original()
+        assertEquals(original, source.message)
+        assertEquals("1 newer message in this conversation", source.notice)
+        assertEquals("q3", editor.latest?.id)
+        for (error in listOf("conflict", "unavailable")) {
+            fake.failures["replySource"] = error
+            assertEquals(error, runCatching { editor.original() }.exceptionOrNull()?.code)
+        }
+        assertEquals(List(3) { buildJsonObject {
+            put("op", "replySource"); put("accountId", "work"); put("threadId", "quote"); put("draftId", draft.id)
+        } }, fake.calls.drop(before))
+        assertEquals(draft, editor.draft)
+        assertNull(fixture.stored)
     }
 
     @Test fun draftKeepsItsAccountAndThread() = runTest {

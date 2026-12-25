@@ -2,6 +2,18 @@ import SwiftUI
 
 enum ComposerField: Hashable {
     case to, cc, bcc, subject
+
+    static func correction(for issue: DraftIssue, in draft: ComposeDraft) -> ComposerField? {
+        switch issue {
+        case .noRecipients: return .to
+        case .incompleteAddress(let raw):
+            let fields: [(ComposerField, String)] = [(.to, draft.to), (.cc, draft.cc), (.bcc, draft.bcc)]
+            return fields.first { _, text in
+                RecipientFieldState(text).recipients.contains { !$0.isValid && $0.raw == raw }
+            }?.0
+        default: return nil
+        }
+    }
 }
 
 struct RecipientField: View {
@@ -71,9 +83,9 @@ struct RecipientField: View {
                 focus.wrappedValue = field
             }
             // The Backspace key sends U+007F on a Mac, which .delete does not match.
-            .onKeyPress(keys: [.delete, KeyEquivalent("\u{7F}")]) { _ in
-                guard state.entry.isEmpty, !state.recipients.isEmpty else { return .ignored }
-                update { $0.removeLast() }
+            .onKeyPress(keys: [.delete, KeyEquivalent("\u{7F}")], phases: .down) { _ in
+                guard isEditable, state.entry.isEmpty, let last = state.recipients.last else { return .ignored }
+                remove(last)
                 return .handled
             }
             .accessibilityLabel("Add \(title) recipient")
@@ -90,10 +102,10 @@ struct RecipientField: View {
             Text(verbatim: recipient.displayName).lineLimit(1).truncationMode(.middle)
             if isEditable {
                 Button {
-                    update { $0.remove(recipient.id) }
+                    remove(recipient)
                 } label: {
                     Image(systemName: "xmark").font(.caption2.weight(.semibold)).padding(4)
-                        .contentShape(Rectangle())
+                        .touchTarget()
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(MailColor.secondary)
@@ -107,26 +119,44 @@ struct RecipientField: View {
         .background(MailColor.field, in: RoundedRectangle(cornerRadius: 6))
         .help(recipient.isValid ? recipient.address : "Not one complete email address")
         .contextMenu {
-            if isEditable {
-                Button("Edit") { edit(recipient) }
-                Button("Remove") { update { $0.remove(recipient.id) } }
+            #if os(iOS)
+            Section(recipient.isValid ? recipient.address : "Not one complete email address") {
+                recipientActions(recipient)
             }
+            #else
+            recipientActions(recipient)
+            #endif
         }
         .onTapGesture(count: 2) { edit(recipient) }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label(for: recipient))
-        .accessibilityValue("\(title) recipient \(position) of \(state.recipients.count)")
-        .accessibilityActions {
-            if isEditable {
-                Button("Edit") { edit(recipient) }
-                Button("Remove") { update { $0.remove(recipient.id) } }
+        // Adjacent static labels merge into a single item on macOS. Each address
+        // needs its own edit action and a Remove action for that address alone.
+        .accessibilityRepresentation {
+            Button { edit(recipient) } label: {
+                Text(verbatim: recipient.spokenLabel)
+            }
+            .disabled(!isEditable)
+            .accessibilityIdentifier("recipient.\(title).\(position)")
+            .accessibilityValue("\(title) recipient \(position) of \(state.recipients.count)")
+            .accessibilityHint(isEditable ? "Edit address" : "")
+            .accessibilityActions {
+                if isEditable {
+                    Button("Remove") { remove(recipient) }
+                }
             }
         }
     }
 
-    private func label(for recipient: Recipient) -> String {
-        guard recipient.isValid else { return "\(recipient.raw), not one complete email address" }
-        return recipient.name.isEmpty ? recipient.address : "\(recipient.name), \(recipient.address)"
+    @ViewBuilder private func recipientActions(_ recipient: Recipient) -> some View {
+        if isEditable {
+            Button("Edit") { edit(recipient) }
+            Button("Remove") { remove(recipient) }
+        }
+    }
+
+    private func remove(_ recipient: Recipient) {
+        guard isEditable, state.recipients.contains(where: { $0.id == recipient.id }) else { return }
+        update { $0.remove(recipient.id) }
+        AccessibilityNotification.Announcement("Removed \(recipient.address) from \(title)").post()
     }
 
     private func edit(_ recipient: Recipient) {

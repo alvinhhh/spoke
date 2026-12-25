@@ -153,7 +153,26 @@ internal class Engine internal constructor(
     suspend fun compose(id: String, mode: Mode, threadId: String? = null, sender: String? = null) = request<Draft>("compose", edits) {
         account(id); if (threadId != null) put("threadId", threadId); put("mode", mode.name)
         if (sender != null) put("sender", sender)
-    }.also { if (it.accountId != id || (mode in listOf(Mode.reply, Mode.replyAll) && it.threadId != threadId)) throw MailError("wrongAccount") }
+    }.also {
+        if (it.accountId != id || (mode in listOf(Mode.reply, Mode.replyAll) && it.threadId != threadId)) throw MailError("wrongAccount")
+        if (it.id.isBlank() || it.revision != 0L) throw MailError("internal")
+    }
+    suspend fun beginReply(key: ThreadKey, mode: Mode, sender: String? = null): ReplyStart {
+        require(mode == Mode.reply || mode == Mode.replyAll)
+        return request<ReplyStart>("beginReply", edits) {
+            thread(key); put("mode", mode.name)
+            if (sender != null) put("sender", sender)
+        }.also {
+            if (it.draft.key != key) throw MailError("wrongAccount")
+            if (it.recipientsChanged && !it.resumed || it.otherReply != null && it.resumed) throw MailError("internal")
+        }
+    }
+    suspend fun replySource(key: ThreadKey, draftId: String) = request<ReplySource>("replySource") {
+        thread(key); put("draftId", draftId)
+    }.also {
+        if (it.message.accountId != key.accountId || it.message.threadId != key.threadId) throw MailError("wrongAccount")
+        if (it.message.id.isEmpty() || it.message.folder == "drafts" || it.newer < 0) throw MailError("internal")
+    }
     /** The address this draft is sent from, which can be an alias. */
     suspend fun identity(draft: Draft) = request<String>("identity") {
         account(draft.accountId); put("draft", codec.encodeToJsonElement(draft.copy(attachments = emptyList())))

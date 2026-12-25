@@ -8,7 +8,7 @@ The Android test opens the native inbox on 50,000 synthetic messages and measure
 
 | Action | Starts with | Ends with | Target for the p95 |
 |---|---|---|---|
-| `open` | the finger leaves a row | the subject and the text of the first message | below 100 ms |
+| `open` | the finger leaves a row | the subject and the open body of the latest delivered message | below 100 ms |
 | `archive` | the finger leaves **Archive** in an open conversation | the list without that row, its neighbors closed up | below 100 ms |
 | `undo` | the finger leaves **Undo** | the row back in its place | below 100 ms |
 | `search` | the last letter | the first matching row | below 250 ms |
@@ -170,7 +170,7 @@ adb shell am force-stop $app; adb shell am start -W -n $app/org.spoke.mail.MainA
 - Touches start in the test's process and not at the glass. Letters arrive as from a hardware keyboard, so the on-screen keyboard is not covered.
 - Copies start after the first frame with the content. They can delay later frames of a fade. Their callback timestamps include copy and scheduling overhead.
 - The test looks at the screen during a measurement. `checksNs` shows how long.
-- The store grows by 12 messages with each page of the sync. `backfilled` shows by how much.
+- The store grows by 12 messages with each page of the sync. `backfilled` shows by how much. Use `inputAtNs` to compare an input with `commitStartNs` and `commitEndNs` in `olderMail`. They use the device's monotonic clock. For a call, add `at` to `inputAtNs` for its start and then `ns` for its end. An action that never received an input has no input time. An overlapping commit by itself does not prove lock contention. Check `storeWaitNs` and `storeReadNs` separately.
 - There is no network, and the accounts are samples. An archive is stored, not sent to a provider.
 - An emulator shows whether the steps work. Its times say nothing about a phone.
 

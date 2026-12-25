@@ -68,7 +68,15 @@ internal sealed interface Target {
     data class One(val key: ThreadKey) : Target
 }
 /** A reply that could come from more than one of the person's addresses. */
-internal class SenderChoice(val account: Account, val mode: Mode, val key: ThreadKey?, val options: List<String>)
+internal class SenderChoice(val options: List<String>, val choose: (String) -> Unit)
+internal class SavedReplyChoice(val resume: () -> Unit, val startNew: () -> Unit, val cancel: () -> Unit)
+internal class OtherReplyChoice(
+    val reason: OtherReply, val open: () -> Unit, val startNew: () -> Unit, val cancel: () -> Unit,
+)
+internal val OtherReply.destination get() = when (this) {
+    OtherReply.drafts, OtherReply.withdrawn -> Place.Drafts
+    OtherReply.outbox, OtherReply.uncertain -> Place.Outbox
+}
 internal class Removal(val account: Account, val unsent: Boolean)
 
 /** Everything on screen for one open store. */
@@ -196,7 +204,13 @@ internal class Mailbox(
     /** An error code. */
     var listProblem by mutableStateOf<String?>(null); private set
     /** Null outside selection mode. */
-    var selected by mutableStateOf<Set<ThreadKey>?>(null); private set
+    private var selection by mutableStateOf<Set<ThreadKey>?>(null)
+    var selected: Set<ThreadKey>?
+        get() = selection
+        private set(value) {
+            if (selection != value) clearCompose()
+            selection = value
+        }
     /** Changes whenever the list shows something else, so the screen returns to the top. */
     val listing get() = listOf(filter, folder, terms)
     private var window = PAGE
@@ -261,6 +275,7 @@ internal class Mailbox(
     fun show(next: Place) {
         selected = null
         if (next == Place.Settings) {
+            clearCompose()
             if (place != next) beneath = place
             accounts.filter { it.canChangeAddress }.forEach { work { sync.reread(it.id) } }
         } else { closeSearch(); closeThread() }
@@ -441,6 +456,7 @@ internal class Mailbox(
     }
     fun run(search: SavedSearch) {
         stopProvider()
+        clearCompose()
         filter = search.accounts.singleOrNull(); query = search.query
         restart()
     }
@@ -460,6 +476,7 @@ internal class Mailbox(
 
     fun open(key: ThreadKey) { closeThread(); opened = key; loadThread() }
     fun closeThread() {
+        clearCompose()
         reader?.cancel(); closeSummary()
         opened = null; messages = emptyList(); reminders = emptyList(); localLabels = emptyList(); threadProblem = null
     }
@@ -541,6 +558,9 @@ internal class Mailbox(
     private var issues by mutableStateOf(emptyMap<String, DeliveryIssues>())
     var editor by mutableStateOf<Editor?>(null); private set
     var senderChoice by mutableStateOf<SenderChoice?>(null)
+    var savedReply by mutableStateOf<SavedReplyChoice?>(null); private set
+    var otherReply by mutableStateOf<OtherReplyChoice?>(null); private set
+    private var composeVersion = 0L
     /** Mailboxes where suggestions are turned on. */
     var assisted by mutableStateOf(emptySet<String>()); private set
     private var boxes: Job? = null
@@ -576,25 +596,71 @@ internal class Mailbox(
     fun uncertain(item: Outbox) = issues[item.accountId]?.uncertain?.find { it.draftId == item.draftId }
     fun earlier(draft: Draft) = issues[draft.accountId]?.earlier?.lastOrNull { it.draftId == draft.id }
 
-    fun compose(accountId: String, mode: Mode, sender: String? = null) {
+    // Invalidate late results and dialog callbacks even if the same thread is reopened.
+    private fun clearCompose() {
+        composeVersion++
+        senderChoice = null
+        savedReply = null
+        otherReply = null
+    }
+
+    fun compose(accountId: String, mode: Mode, sender: String? = null) =
+        startEditor(accountId, mode, sender)
+
+    private fun startEditor(accountId: String, mode: Mode, sender: String?, fresh: Boolean = false, reviewed: Draft? = null) {
+        if (editor != null || removing) return
         val account = account(accountId) ?: return
-        val key = if (mode == Mode.new) null else opened ?: return
+        val key = if (mode == Mode.new) null else opened?.takeIf { it.accountId == accountId } ?: return
+        if (key != null && filter != null && filter != accountId) return
+        clearCompose()
+        val version = composeVersion
+        fun current() = scope.isActive && version == composeVersion && editor == null &&
+            this.account(accountId) == account && (key == null || opened == key)
         val received = messages.lastOrNull { it.folder != "drafts" }
         work {
-            try { edit(account, engine.compose(accountId, mode, key?.threadId, sender)) }
-            catch (e: MailError) {
+            if (!current()) return@work
+            try {
+                val reply = if (!fresh && key != null && (mode == Mode.reply || mode == Mode.replyAll))
+                    engine.beginReply(key, mode, sender) else null
+                val draft = reply?.draft ?: engine.compose(accountId, mode, key?.threadId, sender)
+                if (!current()) return@work
+                // An envelope can change while the recipient warning is on screen.
+                if (reviewed != null && (reply?.resumed != true || reviewed != draft)) throw MailError("conflict")
+                val other = reply?.otherReply
+                if (other != null) {
+                    otherReply = OtherReplyChoice(other,
+                        open = {
+                            if (current()) {
+                                if (filter != accountId) narrow(accountId)
+                                show(other.destination)
+                            }
+                        },
+                        startNew = { if (current()) startEditor(accountId, mode, sender, fresh = true) },
+                        cancel = { if (current()) clearCompose() },
+                    )
+                } else if (reviewed == null && reply?.recipientsChanged == true) {
+                    savedReply = SavedReplyChoice(
+                        resume = { if (current()) startEditor(accountId, mode, sender, reviewed = draft) },
+                        startNew = { if (current()) startEditor(accountId, mode, sender, fresh = true) },
+                        cancel = { if (current()) clearCompose() },
+                    )
+                } else edit(account, draft)
+            } catch (e: MailError) {
+                if (!current()) return@work
+                if (e.code == "chooseSender" && (fresh || reviewed != null)) throw MailError("conflict")
                 if (e.code != "chooseSender" || sender != null) throw e
-                val addressed = (received?.to.orEmpty() + received?.cc.orEmpty()).joinToString(" ")
+                val addressed = received?.to.orEmpty() + received?.cc.orEmpty()
                 // The engine sends connected mail from the main address only.
-                senderChoice = SenderChoice(account, mode, key, if (!account.sample) listOf(account.email)
-                    else account.addresses.filter { addressed.contains(it, true) }.ifEmpty { account.addresses })
+                val options = if (!account.sample) listOf(account.email)
+                    else account.addresses.filter { address -> addressed.any { it.equals(address, ignoreCase = true) } }.ifEmpty { account.addresses }
+                senderChoice = SenderChoice(options) { if (current()) compose(accountId, mode, it) }
             }
         }
     }
     fun edit(row: DraftRow) = work { edit(engine.openDraft(row.accountId, row.id)) }
     private fun edit(draft: Draft) { account(draft.accountId)?.let { edit(it, draft) } }
     private fun edit(account: Account, draft: Draft) {
-        senderChoice = null
+        clearCompose()
         editor?.stopWriting()
         editor = Editor(host, engine, scope, account, draft) { notice = it }
     }
@@ -606,8 +672,10 @@ internal class Mailbox(
     fun copyDraft() {
         val current = editor ?: return
         val old = current.draft
+        if (current.from.isEmpty()) { current.retrySender(); return }
         work {
             val fresh = engine.compose(old.accountId, if (old.threadId == null) Mode.new else Mode.reply, old.threadId, current.from)
+            if (editor !== current || current.draft !== old) return@work
             edit(current.account, fresh)
             editor?.edit { old }
             editor?.tracking?.adopt(current.tracking)
@@ -755,6 +823,7 @@ internal class Mailbox(
     fun remove(account: Account, discardUnsent: Boolean = false) {
         removal = null
         if (removing || account.sample) return
+        clearCompose()
         removing = true
         host.scope.launch {
             try {

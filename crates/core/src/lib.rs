@@ -135,6 +135,26 @@ impl State {
             self.history.pop_front();
         }
     }
+    fn draft_changed(&mut self, draft: &model::Draft) {
+        if let Some(thread_id) = &draft.thread_id {
+            self.changed(vec![ThreadKey {
+                account_id: draft.account_id.clone(),
+                thread_id: thread_id.clone(),
+            }]);
+        }
+    }
+
+    fn save_draft(&mut self, draft: &model::Draft, now: i64) -> Result<()> {
+        let m = self.store.mailbox(&draft.account_id)?;
+        let first = draft.thread_id.is_some() && m.draft_thread(&draft.id)?.is_none();
+        m.save(draft, now)?;
+        // Typing changes the draft, but only the first save adds a mark to the inbox.
+        if first {
+            self.draft_changed(draft);
+        }
+        Ok(())
+    }
+
     fn changes(&self, since: u64) -> Value {
         let mut reset = since > self.version
             || self
@@ -624,14 +644,36 @@ impl Engine {
                     clock,
                 )?);
             }
+            BeginReply {
+                account_id,
+                thread_id,
+                mode,
+                sender,
+            } => {
+                return value(&compose::begin_reply(
+                    state.store.mailbox(&account_id)?,
+                    thread_id,
+                    mode,
+                    sender.as_deref(),
+                    clock,
+                )?);
+            }
+            ReplySource {
+                account_id,
+                thread_id,
+                draft_id,
+            } => {
+                let (message, newer) = state
+                    .store
+                    .mailbox(&account_id)?
+                    .reply_source(&thread_id, &draft_id)?;
+                return Ok(json!({"message":message,"newer":newer}));
+            }
             Identity { account_id, draft } => {
                 return value(&state.store.mailbox(&account_id)?.sender(&draft)?);
             }
             Save { draft } => {
-                state
-                    .store
-                    .mailbox(&draft.account_id)?
-                    .save(&draft, clock)?;
+                state.save_draft(&draft, clock)?;
                 return value(&draft);
             }
             DraftRows {
@@ -695,11 +737,13 @@ impl Engine {
                 internet_id,
                 confirmed,
             } => {
-                return value(&state.store.mailbox_mut(&account_id)?.abandon(
+                let draft = state.store.mailbox_mut(&account_id)?.abandon(
                     &draft_id,
                     &internet_id,
                     confirmed,
-                )?);
+                )?;
+                state.draft_changed(&draft);
+                return value(&draft);
             }
             Drafts { account_id } => {
                 let mut drafts = vec![];
@@ -711,7 +755,17 @@ impl Engine {
             Discard {
                 account_id,
                 draft_id,
-            } => state.store.mailbox_mut(&account_id)?.discard(&draft_id)?,
+            } => {
+                let m = state.store.mailbox_mut(&account_id)?;
+                let thread = m.draft_thread(&draft_id)?;
+                m.discard(&draft_id)?;
+                if let Some(thread_id) = thread {
+                    state.changed(vec![ThreadKey {
+                        account_id,
+                        thread_id,
+                    }]);
+                }
+            }
             Queue { draft, sender } => {
                 let m = state.store.mailbox_mut(&draft.account_id)?;
                 // A composer may have stayed open while the mailbox was renamed.
@@ -722,7 +776,9 @@ impl Engine {
                     _ => return Err(Error::WrongAccount),
                 }
                 compose::validate(m, &draft)?;
-                return value(&m.queue(&draft, clock)?);
+                let queued = m.queue(&draft, clock)?;
+                state.draft_changed(&draft);
+                return value(&queued);
             }
             Outbox { account_id } => {
                 let mut items = vec![];
@@ -734,7 +790,11 @@ impl Engine {
             CancelSend {
                 account_id,
                 draft_id,
-            } => return value(&state.store.mailbox_mut(&account_id)?.cancel(&draft_id)?),
+            } => {
+                let draft = state.store.mailbox_mut(&account_id)?.cancel(&draft_id)?;
+                state.draft_changed(&draft);
+                return value(&draft);
+            }
             Tick => {
                 let mut keys = vec![];
                 for m in state.store.iter_mut() {

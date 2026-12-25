@@ -16,6 +16,26 @@ final class EditorSession: Identifiable {
     var status = ComposerStatus()
     var busy = false
     var source: MailMessage?
+
+    struct ReplySource: Decodable, Sendable {
+        let message: MailMessage
+        let newer: Int
+    }
+
+    func original() async throws -> ReplySource {
+        guard let tid = draft.threadId, account.id == draft.accountId, draft.id == id else {
+            throw MailFailure(code: "unavailable")
+        }
+        let result: ReplySource = try await engine.call(.init(op: "replySource",
+            accountId: account.id, threadId: tid, draftId: id), lane: .read)
+        try Task.checkCancellation()
+        guard draft.accountId == account.id, draft.id == id, draft.threadId == tid,
+              result.message.accountId == account.id, result.message.threadId == tid,
+              !result.message.id.isEmpty, result.message.folder != "drafts", result.newer >= 0 else {
+            throw MailFailure(code: "conflict")
+        }
+        return result
+    }
     var deviceSource: SuggestionSource?
     var failure: String?
     var submitted = false
@@ -259,6 +279,11 @@ struct ComposeHost: View {
         #endif
         return nil
     }
+    @State private var originalVisible = false
+    private var showOriginal: (() -> Void)? {
+        guard session.draft.threadId != nil else { return nil }
+        return { originalVisible = true }
+    }
     @State private var deliveryOptions = false
     @State private var selection: DeliveryTracking.Selection?
     @State private var selectedTool: WritingTool?
@@ -305,7 +330,7 @@ struct ComposeHost: View {
             ComposerView(draft: $session.draft, identities: [identity], snippets: snippets, signatures: signatures,
                          status: session.status, assistance: tools.isEmpty ? .off : assistance,
                          sample: account.sample, configureAssistance: { setup = true }, handoff: offerHandoff,
-                         endpoint: session.endpointWriter, paired: session.pairedWriter,
+                         showOriginal: showOriginal, endpoint: session.endpointWriter, paired: session.pairedWriter,
                          actions: ComposerActions(autosave: session.autosave,
                             queueSend: { draft in
                                 try await session.queue(draft)
@@ -322,8 +347,12 @@ struct ComposeHost: View {
         .environment(\.composeDelivery, ComposeDelivery(
             summary: selection?.description ?? "Delivery options",
             enabled: selection?.pixel == true || selection?.receipt == true,
+            isKnown: selection != nil,
             show: { deliveryOptions = true }
         ))
+        .sheet(isPresented: $originalVisible) {
+            OriginalMessage(session: session)
+        }
         .sheet(isPresented: $deliveryOptions) {
             DeliveryOptionsSheet(engine: session.engine, account: account, draft: session.id) { selection = $0 }
         }
@@ -378,5 +407,64 @@ struct ComposeHost: View {
         .alert("Draft", isPresented: Binding(get: { session.failure != nil }, set: { if !$0 { session.failure = nil } })) {
             Button("OK") { session.failure = nil }
         } message: { Text(session.failure ?? "") }
+    }
+}
+
+/// Read only the message this draft answers. Other mail in the conversation
+/// may have arrived since the draft was started.
+private struct OriginalMessage: View {
+    let session: EditorSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var source: EditorSession.ReplySource?
+    @State private var failure: String?
+
+    var body: some View {
+        SheetFrame("Original message", done: { dismiss() }) {
+            if let source {
+                let message = source.message
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if source.newer > 0 {
+                            Text(source.newer == 1 ? "1 newer message in this conversation" :
+                                 "\(source.newer) newer messages in this conversation")
+                                .font(.callout.weight(.medium)).foregroundStyle(MailColor.focus)
+                        }
+                        Text(verbatim: message.subject.isEmpty ? "(No subject)" : message.subject)
+                            .font(.title3.weight(.semibold))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: message.senderName.isEmpty ? message.from :
+                                 "\(message.senderName) <\(message.from)>")
+                            Text(message.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.callout).foregroundStyle(MailColor.secondary)
+                        }
+                        Divider().padding(.vertical, 3)
+                        if message.labels.contains("spoke:body-unavailable") {
+                            Text("Part of this message is unavailable.").foregroundStyle(MailColor.secondary)
+                        }
+                        Text(verbatim: message.body).lineSpacing(3)
+                    }
+                    .textSelection(.enabled)
+                    .frame(maxWidth: 620, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                    .padding(20)
+                }
+            } else if let failure {
+                Text(failure).foregroundStyle(MailColor.secondary).padding()
+            } else {
+                ProgressView("Opening original…")
+            }
+        }
+        .background(MailColor.paper)
+        .task(id: session.id) {
+            source = nil
+            failure = nil
+            do { source = try await session.original() }
+            catch is CancellationError { return }
+            catch {
+                failure = (error as? MailFailure)?.code == "conflict"
+                    ? "The original message changed. Check the conversation before sending."
+                    : "The original message is unavailable. Check the conversation before sending."
+            }
+        }
     }
 }

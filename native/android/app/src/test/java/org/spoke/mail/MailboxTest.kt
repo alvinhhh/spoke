@@ -535,10 +535,199 @@ class MailboxTest {
         vm.compose("work", Mode.reply); runCurrent()
         assertNull(vm.editor)
         assertEquals(listOf("alex@northwind.example", "studio@northwind.example"), vm.senderChoice?.options)
-        vm.compose("work", Mode.reply, "studio@northwind.example"); runCurrent()
+        vm.senderChoice!!.choose("studio@northwind.example"); runCurrent()
         assertNull(vm.senderChoice)
         assertNotNull(vm.editor)
-        assertEquals("studio@northwind.example", host.fake.operations("compose").last()["sender"]?.jsonPrimitive?.content)
+        assertEquals("studio@northwind.example", host.fake.operations("beginReply").last()["sender"]?.jsonPrimitive?.content)
+    }
+
+    @Test fun replyOpensTheSavedRevisionWithoutSavingOrSending() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val draft = Draft("saved", "work", "quote", to = "test@example.org", body = "Notes", revision = 7)
+        host.fake.answers["beginReply"] = Json.encodeToJsonElement(ReplyStart(draft, resumed = true, recipientsChanged = false))
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        assertEquals(Json.parseToJsonElement("""{"op":"beginReply","accountId":"work","threadId":"quote","mode":"reply"}"""),
+            host.fake.operations("beginReply").single())
+        assertNull(vm.savedReply)
+        assertEquals(draft, vm.editor?.draft)
+        for (op in listOf("compose", "save", "queue")) assertTrue(host.fake.operations(op).isEmpty())
+    }
+
+    @Test fun changedRecipientsRequireAChoiceAndNewReplyKeepsTheSelectedSender() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val draft = Draft("saved", "work", "quote", bcc = "test@example.org", body = "Notes", revision = 7)
+        host.fake.drafts[draft.id] = draft
+        host.fake.answers["beginReply"] = Json.encodeToJsonElement(ReplyStart(draft, resumed = true, recipientsChanged = true))
+        vm.open(quote); runCurrent()
+        val sender = "studio@northwind.example"
+        vm.compose("work", Mode.replyAll, sender); runCurrent()
+        assertNull(vm.editor)
+        val canceled = vm.savedReply!!
+        canceled.cancel()
+        canceled.resume()
+        assertNull(vm.savedReply)
+        assertNull(vm.editor)
+
+        vm.compose("work", Mode.replyAll, sender); runCurrent()
+        vm.savedReply!!.resume(); runCurrent()
+        assertEquals(draft, vm.editor?.draft)
+        vm.closeEditor(save = false)
+        vm.compose("work", Mode.replyAll, sender); runCurrent()
+        val choice = vm.savedReply!!
+        choice.startNew(); choice.startNew(); runCurrent()
+        assertNull(vm.savedReply)
+        assertNotEquals(draft.id, vm.editor!!.draft.id)
+        assertEquals("", vm.editor!!.draft.bcc)
+        assertEquals(4, host.fake.operations("beginReply").size)
+        assertEquals(Json.parseToJsonElement("""{"op":"compose","accountId":"work","threadId":"quote","mode":"replyAll","sender":"$sender"}"""),
+            host.fake.operations("compose").single())
+        assertEquals(draft, host.fake.drafts[draft.id])
+        assertTrue(host.fake.operations("queue").isEmpty())
+    }
+
+    private fun FakeEngine.warnAbout(reason: OtherReply) {
+        answers["beginReply"] = Json.encodeToJsonElement(ReplyStart(
+            Draft("preview", "work", "quote"), resumed = false, recipientsChanged = false, otherReply = reason))
+    }
+
+    @Test fun anotherReplyOpensOnlyTheRelevantAccountAndFolder() = runTest {
+        for ((reason, destination) in listOf(OtherReply.drafts to Place.Drafts, OtherReply.outbox to Place.Outbox,
+            OtherReply.uncertain to Place.Outbox, OtherReply.withdrawn to Place.Drafts)) {
+            val host = testHost()
+            val vm = open(host)
+            host.fake.warnAbout(reason)
+            vm.open(quote); runCurrent()
+            vm.compose("work", Mode.reply); runCurrent()
+            assertNull(vm.editor)
+            assertNull(vm.savedReply)
+            val choice = vm.otherReply!!
+            assertEquals(reason, choice.reason)
+            choice.open(); choice.startNew(); runCurrent()
+            assertEquals(destination, vm.place)
+            assertEquals("work", vm.filter)
+            assertNull(vm.opened)
+            assertNull(vm.otherReply)
+            assertNull(vm.editor)
+            for (op in listOf("compose", "openDraft", "save", "queue", "cancelSend", "abandon"))
+                assertTrue(host.fake.operations(op).isEmpty())
+        }
+    }
+
+    @Test fun explicitNewReplyKeepsSenderAndLeavesPendingDeliveryAlone() = runTest {
+        val host = testHost()
+        val draft = Draft("waiting", "work", "quote", body = "Already queued", revision = 4)
+        val item = Outbox("work", draft.id, "Proofs", NOW, "uncertain")
+        host.fake.drafts[draft.id] = draft
+        host.fake.outbox[draft.id] = item
+        val vm = open(host)
+        host.fake.warnAbout(OtherReply.uncertain)
+        vm.open(quote); runCurrent()
+        val sender = "studio@northwind.example"
+        vm.compose("work", Mode.replyAll, sender); runCurrent()
+        val choice = vm.otherReply!!
+        choice.startNew(); choice.startNew(); choice.open(); runCurrent()
+        assertNull(vm.otherReply)
+        assertEquals(quote, vm.editor!!.draft.key)
+        assertNotEquals("preview", vm.editor!!.draft.id)
+        assertNotEquals(draft.id, vm.editor!!.draft.id)
+        assertEquals(1, host.fake.operations("beginReply").size)
+        assertEquals(Json.parseToJsonElement("""{"op":"compose","accountId":"work","threadId":"quote","mode":"replyAll","sender":"$sender"}"""),
+            host.fake.operations("compose").single())
+        assertEquals(draft, host.fake.drafts[draft.id])
+        assertEquals(item, host.fake.outbox[draft.id])
+        for (op in listOf("save", "queue", "cancelSend", "abandon")) assertTrue(host.fake.operations(op).isEmpty())
+    }
+
+    @Test fun staleWarningCannotNavigateOrCreateAReply() = runTest {
+        val host = testHost()
+        val other = Draft("other", "personal", body = "Unrelated", revision = 1)
+        host.fake.drafts[other.id] = other
+        val vm = open(host)
+        host.fake.warnAbout(OtherReply.withdrawn)
+        vm.open(quote); runCurrent()
+        fun warning(): OtherReplyChoice {
+            vm.compose("work", Mode.reply); runCurrent()
+            return vm.otherReply!!
+        }
+        fun stale(choice: OtherReplyChoice) {
+            assertNull(vm.otherReply)
+            choice.startNew(); choice.open(); runCurrent()
+            assertEquals(Place.Mail, vm.place)
+            assertTrue(host.fake.operations("compose").isEmpty())
+        }
+        val canceled = warning()
+        canceled.cancel(); stale(canceled)
+        val selection = warning()
+        vm.toggle(weekend); vm.stopSelecting(); stale(selection)
+        val reopened = warning()
+        vm.open(weekend); vm.open(quote); stale(reopened)
+        val changedAccount = warning()
+        vm.narrow("personal"); stale(changedAccount)
+        assertEquals("personal", vm.filter)
+        assertNull(vm.editor)
+        vm.narrow("work"); vm.open(quote); runCurrent()
+        val editing = warning()
+        vm.edit(vm.drafts.single()); runCurrent()
+        stale(editing)
+        assertEquals(other, vm.editor?.draft)
+    }
+
+    @Test fun recipientConfirmationCannotBypassANewDeliveryWarning() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val draft = Draft("saved", "work", "quote", revision = 3)
+        host.fake.answers["beginReply"] = Json.encodeToJsonElement(ReplyStart(draft, resumed = true, recipientsChanged = true))
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        host.fake.warnAbout(OtherReply.outbox)
+        vm.savedReply!!.resume(); runCurrent()
+        assertNull(vm.savedReply)
+        assertNull(vm.otherReply)
+        assertNull(vm.editor)
+        assertNotNull(vm.notice)
+        for (op in listOf("compose", "save", "queue")) assertTrue(host.fake.operations(op).isEmpty())
+    }
+
+    @Test fun aChangedDraftCannotInheritAnEarlierRecipientDecision() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val draft = Draft("saved", "work", "quote", bcc = "press@paper.example", revision = 2)
+        fun saved(value: Draft) {
+            host.fake.answers["beginReply"] = Json.encodeToJsonElement(ReplyStart(value, resumed = true, recipientsChanged = true))
+        }
+        saved(draft)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        val choice = vm.savedReply!!
+        saved(draft.copy(bcc = "someoneelse@paper.example", revision = 3))
+        choice.resume()
+        choice.startNew()
+        runCurrent()
+        assertNull(vm.editor)
+        assertNull(vm.savedReply)
+        assertNotNull(vm.notice)
+        assertEquals(2, host.fake.operations("beginReply").size)
+        for (op in listOf("compose", "save", "queue")) assertTrue(host.fake.operations(op).isEmpty())
+    }
+
+    @Test fun lateReplyCannotFollowNavigationOrReplaceAnotherEditor() = runTest {
+        val host = testHost()
+        val other = Draft("other", "personal", body = "Unrelated", revision = 1)
+        host.fake.drafts[other.id] = other
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply)
+        backgroundScope.launch { vm.open(weekend); vm.open(quote) }
+        runCurrent()
+        assertEquals(1, host.fake.operations("beginReply").size)
+        assertNull(vm.editor)
+        vm.edit(vm.drafts.single())
+        vm.compose("work", Mode.reply); runCurrent()
+        assertEquals(other, vm.editor?.draft)
+        assertNull(vm.savedReply)
     }
 
     // Accounts

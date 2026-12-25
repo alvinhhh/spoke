@@ -328,12 +328,15 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
             if !keeps_files(m, &draft)? {
                 return Err(Error::Conflict);
             }
-            m.save(&updated, clock)?;
+            state.save_draft(&updated, clock)?;
             proposals.open.retain(|p| match &p.draft_id {
                 Some(id) => *id != draft.id,
                 None => p.thread_id != draft.thread_id,
             });
-            m.set(PROPOSALS, &proposals)?;
+            state
+                .store
+                .mailbox(&account_id)?
+                .set(PROPOSALS, &proposals)?;
             return value(&updated);
         }
         CancelSuggestion {

@@ -56,6 +56,12 @@ struct Recipient: Equatable, Sendable, Identifiable {
     /// The name alone would be misleading if it looks like some other address.
     var displayName: String { name.isEmpty || name.contains("@") ? raw : name }
 
+    /// Two people with the same display name must still be distinguishable.
+    var spokenLabel: String {
+        guard isValid else { return "\(raw), not one complete email address" }
+        return name.isEmpty ? address : "\(name), \(address)"
+    }
+
     /// Catches typing mistakes. The provider has the final say.
     var isValid: Bool {
         let parts = address.split(separator: "@", omittingEmptySubsequences: false)
@@ -75,11 +81,15 @@ struct Recipient: Equatable, Sendable, Identifiable {
 struct RecipientFieldState: Equatable, Sendable {
     private(set) var recipients: [Recipient] = []
     private(set) var entry = ""
+    /// Keep a correction in the same place in the address list, including in autosaves.
+    private var insertion: Int?
 
     init(_ text: String = "") { load(text) }
 
     var serialized: String {
-        Self.join(recipients + [Recipient(entry)])
+        var all = recipients
+        all.insert(Recipient(entry), at: insertion ?? all.endIndex)
+        return Self.join(all)
     }
 
     /// Rewrites a recipient line with bare addresses. Leaves a value made by `serialized` as it
@@ -103,33 +113,39 @@ struct RecipientFieldState: Equatable, Sendable {
         let (complete, rest) = Self.split(text)
         complete.forEach { add($0) }
         entry = complete.isEmpty ? rest : String(rest.drop(while: \.isWhitespace))
+        if !complete.isEmpty && entry.isEmpty { insertion = nil }
         if entry.last == " ", Recipient(entry).isValid { commit() }
     }
 
     mutating func commit() {
         add(entry)
         entry = ""
+        insertion = nil
     }
 
     mutating func remove(_ id: Recipient.ID) {
-        recipients.removeAll { $0.id == id }
+        guard let index = recipients.firstIndex(where: { $0.id == id }) else { return }
+        recipients.remove(at: index)
+        if let insertion, index < insertion { self.insertion = insertion - 1 }
     }
 
     /// Puts a finished recipient back in the entry, keeping whatever was being typed.
     mutating func edit(_ id: Recipient.ID) {
-        guard let recipient = recipients.first(where: { $0.id == id }) else { return }
-        remove(id)
+        guard recipients.contains(where: { $0.id == id }) else { return }
         commit()
-        entry = recipient.raw
+        guard let index = recipients.firstIndex(where: { $0.id == id }) else { return }
+        insertion = index
+        entry = recipients.remove(at: index).raw
     }
 
     mutating func removeLast() {
-        if entry.isEmpty { _ = recipients.popLast() }
+        if entry.isEmpty, let last = recipients.last { remove(last.id) }
     }
 
     private mutating func load(_ text: String) {
         recipients = []
         entry = ""
+        insertion = nil
         let (complete, rest) = Self.split(text)
         (complete + [rest]).forEach { add($0) }
     }
@@ -140,7 +156,13 @@ struct RecipientFieldState: Equatable, Sendable {
         let isRepeat = recipients.contains {
             $0.address.caseInsensitiveCompare(recipient.address) == .orderedSame
         }
-        if !isRepeat { recipients.append(recipient) }
+        guard !isRepeat else { return }
+        if let insertion {
+            recipients.insert(recipient, at: insertion)
+            self.insertion = insertion + 1
+        } else {
+            recipients.append(recipient)
+        }
     }
 
     /// Splits on commas, semicolons and line breaks, except commas and semicolons inside

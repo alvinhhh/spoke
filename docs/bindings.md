@@ -34,7 +34,10 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | mutate | keys:ThreadKey[], action:Mutation | Receipt below |
 | snooze | keys:ThreadKey[], until | Receipt |
 | undo | receipt:String | null |
-| compose | accountId, threadId?, mode (new, reply, replyAll, forward) | Draft with unique ID, revision 0, correct sender account and signature |
+| compose | accountId, threadId?, mode (new, reply, replyAll, forward), sender? | A fresh Draft with a unique ID, revision 0, sending account and signature |
+| beginReply | accountId, threadId, mode (reply or replyAll), sender? | {draft:Draft,resumed:Bool,recipientsChanged:Bool,otherReply?:String}. Run on the edit queue for an interactive reply. |
+| replySource | accountId, threadId, draftId | {message:Message,newer:Int}. Read the original on demand. |
+| identity | accountId, draft | The sending address bound to this draft. Confirm it belongs to the account before enabling Send. |
 | save | draft:Draft | persisted Draft. Increment revision on every edit before saving. Stale revisions are rejected. |
 | drafts | accountId? | Draft[] |
 | discard | accountId, draftId | null |
@@ -66,11 +69,21 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | googleFinish | session:String | {accessToken:String,refreshToken:String,expiresAt:Long} waits for loopback on worker |
 | googleRefresh | clientId:String, refreshToken:String | same token object |
 
-A Page is {rows:Row[],more:Bool,incomplete:Bool,offline:Bool,version:Long}. A Row is {accountId:String,threadId:String,sender:String,subject:String,preview:String,at:Long,unread:Bool,starred:Bool,count:Int,hasAttachments:Bool,category:String,reason:String,folder:String}. A Receipt is {receipt:String,changed:Int}. An Outbox item is {accountId:String,draftId:String,subject:String,due:Long,state:String} where state is queued, sending, uncertain, failed or submitted. A Suggestion is {text:String,sourceIds:String[],revision:Long}. A Mutation is {"kind":"archive"}, {"kind":"trash"}, {"kind":"move","folder":"inbox"}, {"kind":"star","value":true}, {"kind":"read","value":true} or {"kind":"label","label":"Travel","value":true}.
+A Page is {rows:Row[],more:Bool,incomplete:Bool,offline:Bool,version:Long}. A Row is {accountId:String,threadId:String,sender:String,subject:String,preview:String,at:Long,unread:Bool,starred:Bool,count:Int,hasAttachments:Bool,hasDraft:Bool,category:String,reason:String,folder:String}. A Receipt is {receipt:String,changed:Int}. An Outbox item is {accountId:String,draftId:String,subject:String,due:Long,state:String} where state is queued, sending, uncertain, failed or submitted. A Suggestion is {text:String,sourceIds:String[],revision:Long}. A Mutation is {"kind":"archive"}, {"kind":"trash"}, {"kind":"move","folder":"inbox"}, {"kind":"star","value":true}, {"kind":"read","value":true} or {"kind":"label","label":"Travel","value":true}.
 
 For first-run smoke tests, use an isolated directory. Call sample, list(limit 2), thread, mutate(archive), undo, list, compose(reply), save, close and reopen, drafts. First row is work/quote, corrected price USD 650. Personal/renewal is in newsletters and searchable across accounts. Never pass real credentials into sample mode.
 
 ## Draft recovery and sending identity
+
+An inbox row has `hasDraft` when the same mailbox has a reply in Drafts for that conversation. Queuing or discarding the last such reply removes the mark. Inbox previews never use the text of an unsent draft. A mark can refer to a reply to an older message or a draft that needs attention.
+
+Use `beginReply` for Reply and Reply All. The engine first resolves the sending identity for the latest message, excluding provider drafts. If it returns `chooseSender`, ask which address to use and retry with that address. One matching saved reply reopens with all its edits, files, signature, revision and scheduled times. A change to a read flag alone does not prevent resuming. The destination account, sender, reply mode, parent and message content must still match. The sender may have moved the original to a different folder. A changed provider ID is acceptable only in the same account and thread with a matching nonempty Message-ID and content stamp. The stamp covers the sender, recipients, references, date, subject, text and attachment names and types. Downloaded file bytes are stored separately. Older drafts without this information, ambiguous matches and sync conflicts require individual review.
+
+If `otherReply` is present, both flags are false. Pause before opening an editor. Offer **Open Drafts** for `drafts` or `withdrawn`, **Open Outbox** for `outbox` or `uncertain`, plus **New reply** and **Cancel**. A reply in flight, an uncertain result or a withdrawn attempt may already have reached the recipient. For `withdrawn`, also advise checking Sent. A definite refusal permits resuming after the user cancels the queued send, provided no earlier delivery remains in doubt. Later proof of delivery takes precedence over a refusal. Reject unknown warnings and inconsistent flags.
+
+If `recipientsChanged` is true, obtain a decision before opening the saved reply. Address comparison ignores order, display names and case within a field. Moving someone between To, Cc and Bcc counts as a change. Continue reissues `beginReply` and verifies the same draft, revision and recipients. New reply calls `compose` once with the selected sender. Cancel leaves both the original draft and the mailbox alone. Ignore late responses after switching mailbox or conversation. Neither operation sends mail or saves a new draft on its own.
+
+`replySource` returns one verified cached message. The `newer` count excludes provider drafts and verified copies of the original and follows the same date and ID ordering as the thread. A missing original or an older draft with no saved link returns `unavailable`. A replacement with different content returns `conflict`. Never substitute the newest mail in either case. Display the sender and plain text separately from the editor. This request omits Bcc addresses and attachment data, makes no remote request and never changes the draft or the original's read state.
 
 A Gmail or Microsoft provider profile can return `addressChanged` for the original subject after a rename. Interactive sign-in is required to create the offer. Fetch `status` for that mailbox. If `addressChange` is present, display `previousAddress` and `newAddress` together. Only on explicit confirmation send `confirmAddress` with that same `accountId`, `previousAddress`, `newAddress` and `challenge`. The offer expires at `expiresAt`, 15 minutes after verification. Retry `syncBusy` once sync ends. A conflict needs a fresh sign-in. Reload the accounts and From addresses before reconnecting.
 

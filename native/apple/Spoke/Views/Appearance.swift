@@ -8,11 +8,12 @@ enum MailColor {
     static let field = adaptive(0xF4F3F0, 0x252627)
     static let fieldHint = adaptive(0x686966, 0xA6A8A7)
     static let sidebar = adaptive(0xFBFBFC, 0x202125)
+    static let inboxSelection = adaptive(0xEAE9E5, 0x343737)
     static let selected = adaptive(0xEEEBE5, 0x303131)
     static let line = adaptive(0xE4E2DD, 0x363838)
     static let read = adaptive(0x484A48, 0xCCCFCD)
     static let ink = adaptive(0x202220, 0xF6F6F2)
-    static let muted = adaptive(0x6A6B68, 0xA4A6A2)
+    static let muted = adaptive(0x60625F, 0xACAEAB)
     static let flag = adaptive(0xB26E00, 0xEEC069)
 
     private static func adaptive(_ day: UInt32, _ night: UInt32) -> Color {

@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 private fun bodyValue(body: String) = TextFieldValue(body, TextRange(BodyParts(body).message.length))
@@ -58,6 +59,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     var scheduling by remember { mutableStateOf(false) }
     var reminding by remember { mutableStateOf(false) }
     var inserting by remember(editor) { mutableStateOf(false) }
+    var showingOriginal by remember(editor, draft.key, draft.id) { mutableStateOf(false) }
     // The encrypted draft owns the text. Keep only this editor's selection and IME session in memory.
     var input by remember(editor) { mutableStateOf(bodyValue(draft.body)) }
     val body = if (input.text == draft.body) input else bodyValue(draft.body)
@@ -83,12 +85,22 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             }, title = {
                 // The sending address stays in view, in full, while the message scrolls.
                 val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-                Text(buildAnnotatedString { withStyle(SpanStyle(quiet)) { append("From ") }; append(editor.from) },
+                Text(buildAnnotatedString {
+                    when {
+                        editor.senderUnavailable -> append("Sender unavailable")
+                        editor.from.isEmpty() -> append("Checking sender…")
+                        else -> {
+                            withStyle(SpanStyle(quiet)) { append("From ") }
+                            append(editor.from)
+                        }
+                    }
+                },
                     Modifier.heightIn(max = 64.dp).semantics { heading() }, autoSize = TextAutoSize.StepBased(10.sp, 16.sp), maxLines = 2,
                     style = MaterialTheme.typography.titleMedium.copy(lineHeight = 1.3.em))
             }, actions = {
                 Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
                 Overflow(listOfNotNull(
+                    if (draft.threadId != null) Item("Show original") { showingOriginal = true } else null,
                     if (editor.canWriteOnDevice && editor.canStartWriting)
                         Item("Write on this device") { editor.startDeviceWriting() } else null,
                     if (editor.canAskMac && editor.canStartWriting)
@@ -134,6 +146,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         }
     }
 
+    if (showingOriginal && vm.editor === editor) OriginalMessage(editor, clock) { showingOriginal = false }
     editor.deviceWriter?.let { DeviceComposer(editor, it, clock) }
     editor.writer?.let { EndpointComposer(editor, it, clock) }
     editor.pairedWriter?.let { PairingComposer(editor, it, clock, vm.now(), editor::stopWriting) }
@@ -155,6 +168,9 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
 @Composable private fun Problems(vm: Mailbox, editor: Editor) {
     val edge = Modifier.padding(horizontal = Edge)
     var deleting by remember { mutableStateOf(false) }
+    if (editor.senderUnavailable) {
+        Problem("Couldn’t verify the From address.", edge, "Try again", perform = editor::retrySender)
+    }
     when (val code = editor.problem) {
         null -> {}
         "conflict" -> Problem("Not saved. This draft was changed, sent or deleted in another window.", edge, "Copy this text to a new draft", perform = vm::copyDraft)
@@ -223,6 +239,46 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         })
 }
 
+/** Keep the editor mounted and the read scoped to this dialog. Closing it cancels an unfinished lookup. */
+@Composable private fun OriginalMessage(editor: Editor, clock: Clock, dismiss: () -> Unit) {
+    var source by remember { mutableStateOf<ReplySource?>(null) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(editor) {
+        try { source = editor.original() }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            problem = when (e.code) {
+                "unavailable" -> "The original message is unavailable."
+                "conflict" -> "The original message has changed. Check the conversation before sending."
+                else -> "Couldn’t open the original message. Try again."
+            }
+        }
+    }
+    AlertDialog(onDismissRequest = dismiss, text = {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Heading("Original message")
+            val result = source
+            if (result == null) {
+                Text(problem ?: "Loading…", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            } else {
+                result.notice?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
+                val message = result.message
+                SelectionContainer {
+                    Column(Modifier.fillMaxWidth()) {
+                        Text(message.subject.ifBlank { "No subject" }, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                        if (message.senderName.isNotBlank()) Text(message.senderName, Modifier.padding(top = 8.dp))
+                        Text(message.from)
+                        Text(clock.full(message.at), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        HorizontalDivider(Modifier.padding(vertical = 12.dp))
+                        if ("spoke:body-unavailable" in message.labels) Text("Part of this message is unavailable.")
+                        Text(message.body.ifBlank { "No message text" }, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+            }
+        }
+    }, confirmButton = { TextButton(onClick = dismiss) { Text("Back to draft") } })
+}
+
 /** What the thread says now, to read while writing. It is not sent along, so it stays outside the message field. */
 @Composable private fun Latest(message: Message, clock: Clock, now: Long) {
     val text = remember(message.body) { splitQuote(message.body).first }
@@ -268,11 +324,11 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     ActionBar(Arrangement.SpaceBetween) {
         when (editor.assist) {
             Assist.Closed -> {
-                TextButton(enabled = !editor.busy, onClick = {
+                TextButton(enabled = editor.canStartWriting, onClick = {
                     if (account.id in vm.assisted) editor.ask() else allow = true
                 }) { Text(if (editor.draft.threadId == null) "Suggest text" else "Suggest reply") }
                 MainButton(if (vm.sample) "Simulate send" else if (editor.draft.sendAt != null) "Schedule" else "Send", edge,
-                    !editor.busy && editor.importing == 0 && !editor.tracking.loading, send)
+                    editor.canStartWriting && !editor.tracking.loading, send)
             }
             Assist.Asking -> {
                 TextButton(onClick = editor::dismiss) { Text("Cancel") }

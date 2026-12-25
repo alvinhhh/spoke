@@ -23,6 +23,8 @@ internal static class LibraryTests
     [
         ("model setup and preview in sample mail", "inferenceEndpoint", EndpointTests.Native),
         ("mail providers by address", "mailSettings", Providers),
+        ("saved reply in sample mail", "beginReply", SavedReply),
+        ("original of a reply in sample mail", "replySource", Original),
         ("local rules in a sample mailbox", "cleanupArchive", LocalRules),
         ("sample inbox achievements", "achievements", InboxDays),
         ("tracking choices in sample mail", "tracking_choices", TrackingTests.Native),
@@ -141,6 +143,67 @@ internal static class LibraryTests
         await form.Type(form.To, "kim@client.example");
         var sent = await form.Session.Queue(form.Session.Current);
         That(sent.State == "queued" && (await Drafts(mail)).Length == 0, "A forward can be sent");
+    }
+
+    private static async Task SavedReply()
+    {
+        await using var store = await Store.Sample();
+        int asked = 0;
+        // One entry per warning about another reply. True leads to Outbox, false to Drafts.
+        var warned = new List<bool>();
+        Task<Draft?> Begin(Spoke.SavedReply answer = Spoke.SavedReply.Cancel, ComposeMode mode = ComposeMode.Reply, bool another = false) =>
+            Composition.Reply(store.Mail, store.Work, mode, "quote", null, _ => Task.FromResult<string?>(null),
+                () => { asked++; return Task.FromResult(answer); }, warning => { warned.Add(warning.Outbox); return Task.FromResult(another); });
+        async Task<bool> Marked() => (await store.Mail.List("work")).Rows.Single(row => row.ThreadId == "quote").HasDraft;
+        var form = await Form.Open(store.Mail, (await Begin())!);
+        That(!await Marked(), "Opening a reply doesn't put a draft mark in the inbox");
+        That(form.Session.Saved == 0 && (await Drafts(store.Mail)).Length == 0, "Starting a reply stores nothing");
+        await form.Type(form.Body, "Saved text");
+        var saved = form.Session.Current;
+        await store.Restart();
+        That(await Marked(), "The saved reply is visible from the inbox");
+        var queued = await store.Mail.Queue(saved, await store.Mail.Identity(saved));
+        That(!await Marked(), "A queued reply is no longer marked Draft");
+        That(await Begin() == null && warned is [true], "Reply leads to the queued one in Outbox first");
+        That(await Begin(another: true) is { Revision: 0 } second && second.Id != saved.Id && warned is [true, true], "New reply starts beside it");
+        That((await store.Mail.Outbox("work")).Single().DraftId == queued.DraftId && (await Drafts(store.Mail)).Length == 0, "The queued reply stays as it is");
+        warned.Clear();
+        await store.Mail.CancelSend("work", queued.DraftId);
+        That(await Marked(), "Cancel puts the reply back in Drafts");
+        That(await Begin() is { Body: "Saved text" } same && (same.Id, same.Revision) == (saved.Id, saved.Revision) && asked == 0, "Reply continues it after a restart");
+        That(warned.Count == 0, "Without a warning");
+        That(await Begin(mode: ComposeMode.ReplyAll) == null && warned is [false] && asked == 0, "Reply all leads to it in Drafts first");
+        That(await Begin(mode: ComposeMode.ReplyAll, another: true) is { Revision: 0 } all && all.Id != saved.Id && warned is [false, false],
+            "New reply starts beside the saved one");
+        That((await Drafts(store.Mail)).Single() is { Body: "Saved text" } beside && (beside.Id, beside.Revision) == (saved.Id, saved.Revision),
+            "The saved reply is not replaced");
+        warned.Clear();
+
+        saved = await store.Mail.Save(saved with { To = "kim@client.example", Revision = saved.Revision + 1 });
+        That(await Begin() == null && asked == 1, "Other recipients are a question first");
+        That(await Begin(Spoke.SavedReply.Continue) is { To: "kim@client.example", Body: "Saved text" } kept && kept.Id == saved.Id, "Continue keeps them");
+        That(await Begin(Spoke.SavedReply.New) is { Revision: 0 } fresh && fresh.Id != saved.Id && fresh.To != saved.To, "New reply starts over");
+        await Fails("conflict", () => Composition.Reply(store.Mail, store.Work, ComposeMode.Reply, "quote", null, _ => Task.FromResult<string?>(null), async () =>
+        {
+            saved = await store.Mail.Save(saved with { Revision = saved.Revision + 1 });
+            return Spoke.SavedReply.Continue;
+        }, _ => throw new InvalidOperationException("Warned about another reply")));
+        That((await Drafts(store.Mail)).Single() is { Body: "Saved text", To: "kim@client.example" } left && left.Id == saved.Id, "The saved reply stays");
+
+        await store.Mail.Discard("work", saved.Id);
+        That(!await Marked(), "The discarded draft lost its mark");
+        That(await Begin() is { Revision: 0 } next && next.Id != saved.Id && asked == 3 && warned.Count == 0, "A discarded reply does not come back");
+    }
+
+    private static async Task Original()
+    {
+        await using var store = await Store.Sample();
+        var draft = await Reply(store);
+        var latest = (await store.Mail.Thread(Quote)).Last(m => m.Folder != "drafts");
+        var original = await store.Mail.ReplySource(Quote, draft.Id);
+        That(original.Newer == 0 && original.Message.Id == latest.Id && original.Message.Body == latest.Body, "A reply that isn't saved yet has its original");
+        That((await Drafts(store.Mail)).Length == 0, "Looking at it stores nothing");
+        await Fails("originalGone", () => store.Mail.ReplySource(Quote, "missing"));
     }
 
     private static async Task OpeningIsNotEditing()

@@ -279,7 +279,7 @@ class InboxPerformanceTest {
             parts,
             if (shown) screen.frame(watch.laidOut, from) else null, calls,
             pause, watch.checks, watch.misses, sync.messages, power.currentThermalStatus,
-            tap = watch.tap?.let { onMain { it.report(from) } }, copies = copies, copyErrors = watch.copyErrors))
+            tap = watch.tap?.let { onMain { it.report(from) } }, copies = copies, copyErrors = watch.copyErrors, inputAtNs = from))
         return problem == null
     }
     /** An attempt that an earlier failure made impossible. It counts as failed. */

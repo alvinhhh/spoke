@@ -8,6 +8,9 @@ struct SpokeApp: App {
     #if SPOKE_BENCHMARK
     private let started = DispatchTime.now().uptimeNanoseconds
     #endif
+    #if os(macOS)
+    @AppStorage("readerBesideList") private var split = false
+    #endif
     @State private var model = Workspace()
     @Environment(\.scenePhase) private var phase
 
@@ -24,6 +27,11 @@ struct SpokeApp: App {
                         .keyboardShortcut("k")
                         .disabled(!model.connected || model.editor != nil || (model.sheet != nil && model.sheet != .commands))
                     Button("Refresh mail") { model.refresh(); model.reload() }.keyboardShortcut("r").disabled(!model.connected)
+                }
+                CommandGroup(after: .toolbar) {
+                    Toggle("Reading pane", isOn: $split)
+                        .keyboardShortcut("2", modifiers: [.command, .option])
+                        .disabled(!model.connected || model.editor != nil || model.sheet != nil)
                 }
                 CommandGroup(replacing: .appSettings) {
                     Button("Accounts and settings…") { model.sheet = .options }.keyboardShortcut(",").disabled(!model.connected || model.editor != nil || model.sheet != nil)

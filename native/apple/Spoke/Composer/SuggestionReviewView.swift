@@ -36,12 +36,13 @@ struct SuggestionReviewView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("Suggested draft").font(.headline).accessibilityAddTraits(.isHeader)
+                    if let source = WritingSource(assistance) { WritingSourceLine(source: source) }
                 }
                 Spacer()
-                Button("Close suggestion", systemImage: "xmark", action: onClose)
-                    .labelStyle(.iconOnly)
+                Button(action: onClose) { Image(systemName: "xmark").touchTarget() }
+                    .accessibilityLabel("Close suggestion")
                     .buttonStyle(.borderless)
                     .help("Close suggestion. Your message is not changed.")
             }
@@ -146,7 +147,7 @@ struct SuggestionReviewView: View {
         }
         if !session.questions.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Check before sending").font(.subheadline.weight(.semibold))
+                Text("Check before sending").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 ForEach(session.questions, id: \.self) { question in
                     ComposerNotice(symbol: "questionmark.circle", text: question)
                 }
@@ -154,7 +155,7 @@ struct SuggestionReviewView: View {
         }
         if !session.sources.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Based on").font(.subheadline.weight(.semibold))
+                Text("Based on").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 ForEach(session.sources) { source in
                     Button { onOpenSource(source) } label: {
                         VStack(alignment: .leading, spacing: 2) {
@@ -216,16 +217,16 @@ struct SuggestionReviewView: View {
         }
     }
 
-    private func decisionButtons(
+    @ViewBuilder private func decisionButtons(
         primary: String,
         _ placement: SuggestionPlacement,
         secondary: String?,
         onSecondary: @escaping () -> Void
     ) -> some View {
+        // Not filled like Send, because these only change the draft.
         WrappingLayout(spacing: 8) {
-            Button(primary) { onAccept(placement, ownText) }
-                .buttonStyle(.borderedProminent)
-                .tint(ComposerStyle.accentFill)
+            Button { onAccept(placement, ownText) } label: { Text(primary).fontWeight(.semibold) }
+                .buttonStyle(.bordered)
                 .keyboardShortcut(
                     ComposerCommand.acceptSuggestion.key,
                     modifiers: ComposerCommand.acceptSuggestion.modifiers)
@@ -235,6 +236,18 @@ struct SuggestionReviewView: View {
             }
         }
         .disabled(!canAccept)
+        Text(afterwards)
+            .font(.caption).foregroundStyle(MailColor.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var afterwards: String {
+        let text = "This only changes your draft. You still choose when to send it."
+        #if os(macOS)
+        return text + " Shortcut: \(ComposerCommand.acceptSuggestion.shortcutText)."
+        #else
+        return text
+        #endif
     }
 }
 

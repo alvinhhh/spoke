@@ -17,6 +17,8 @@ pub struct Row {
     pub starred: bool,
     pub count: u32,
     pub has_attachments: bool,
+    #[serde(default)]
+    pub has_draft: bool,
     pub category: String,
     pub reason: String,
     pub folder: String,

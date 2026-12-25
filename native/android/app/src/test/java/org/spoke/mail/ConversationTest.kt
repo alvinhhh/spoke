@@ -1,0 +1,141 @@
+package org.spoke.mail
+
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.test.core.app.ActivityScenario
+import java.util.concurrent.TimeUnit
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowLooper
+
+/** What an open thread shows first, and which mailbox its reply bar names. All mail here is made up. */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(application = TestApp::class, qualifiers = "w411dp-h891dp-420dpi")
+class ConversationTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private val fake get() = (RuntimeEnvironment.getApplication() as TestApp).host.fake
+    private lateinit var activity: ActivityScenario<MainActivity>
+    private val key = ThreadKey("work", "quote")
+    @After fun stop() { if (::activity.isInitialized) activity.close() }
+
+    private fun open(prepare: FakeEngine.() -> Unit = {}) {
+        fake.install().prepare()
+        activity = ActivityScenario.launch(MainActivity::class.java); rule.waitForIdle()
+        rule.onNode(hasText("Revised quote", substring = true) and hasClickAction()).performClick()
+        rule.waitForIdle()
+    }
+    /** Message [n] of a thread, older than the sample's two when [n] is negative. */
+    private fun FakeEngine.add(n: Int, unread: Boolean = false, folder: String = "inbox") {
+        val last = thread(key).first { it.id == "q2" }
+        deliver(last.copy(id = "n$n", senderName = "Sender $n", body = "Body $n", unread = unread, folder = folder,
+            attachments = emptyList(), at = last.at + n * if (n < 0) 100_000 else 1))
+    }
+    private fun header(sender: String, state: String) = rule.onNode(hasText(sender) and hasClickAction() and hasStateDescription(state))
+    private val reply get() = rule.onNode(hasText("Reply") and hasClickAction())
+    private fun arrive(change: FakeEngine.() -> Unit) {
+        fake.change()
+        ShadowLooper.idleMainLooper(6_000, TimeUnit.MILLISECONDS); rule.waitForIdle()
+    }
+
+    @Test fun replyAllDependsOnCompleteAddresses() {
+        val message = fake.install().thread(key).first()
+        val account = fake.accounts.first { it.id == key.accountId }
+        val direct = message.copy(to = listOf(account.email.uppercase()), cc = emptyList(), bcc = emptyList())
+        assertTrue(direct.directTo(account))
+        assertFalse(direct.copy(to = listOf("other-" + account.email)).directTo(account))
+        assertFalse(direct.copy(from = account.email).directTo(account))
+        assertFalse(direct.copy(cc = listOf("studio@example.org")).directTo(account))
+        assertFalse(direct.copy(to = listOf(account.email, "studio@example.org")).directTo(account))
+    }
+
+    @Test fun sharingSkipsDraftsAndNeverAddsOtherMail() {
+        val delivered = fake.install().thread(key)
+        val draft = delivered.last().copy(folder = "drafts", body = "Private notes")
+        assertEquals(delivered.last().body, (delivered + draft).textForSharing(key))
+        assertNull(listOf(draft).textForSharing(key))
+        assertNull(delivered.textForSharing(key.copy(accountId = "personal")))
+        assertNull(delivered.textForSharing(key.copy(threadId = "different")))
+        assertNull(listOf(delivered.last().copy(labels = listOf("spoke:body-unavailable"))).textForSharing(key))
+    }
+
+    @Test fun latestIsTheNewestMailThatIsNotADraft() {
+        val one = fake.install().thread(key).first()
+        fun thread(vararg folders: String) = folders.mapIndexed { index, folder -> one.copy(id = "$index", folder = folder) }
+        assertEquals(-1, latestIndex(emptyList()))
+        assertEquals(1, latestIndex(thread("inbox", "sent", "drafts")))
+        assertEquals(1, latestIndex(thread("drafts", "drafts")))
+        assertEquals(listOf(0, 0, 0, 3, 4, 5), listOf(0, 1, 3, 4, 5, 6).map { count -> foldSize(List(count) { one.copy(id = "$it") }) })
+    }
+
+    @Test fun shortThreadOpensAtTheCorrectionAndItsFile() {
+        open()
+        rule.onNodeWithText("The new quote is USD 650", substring = true).assertIsDisplayed()
+        rule.onNodeWithText("print-quote.txt").assertIsDisplayed()
+        val earlier = header("Maya Patel", "Collapsed")
+        earlier.assertIsDisplayed().performClick()
+        rule.onAllNodes(hasText("Maya Patel") and hasStateDescription("Expanded")).assertCountEquals(2)
+        rule.onAllNodes(hasText("Maya Patel") and hasStateDescription("Expanded")).onFirst().performClick()
+        header("Maya Patel", "Collapsed").assertIsDisplayed()
+    }
+
+    @Test fun earlierUnreadMailSaysSoWhileCollapsed() {
+        open { add(-1, unread = true) }
+        header("Sender -1", "Collapsed").assert(hasText("Unread")).assert(hasText("Body -1"))
+    }
+
+    @Test fun longThreadFoldsItsOldestMailInPlace() {
+        open { (-6..-1).forEach { add(it, unread = it == -5) } }
+        rule.onNodeWithText("The new quote is USD 650", substring = true).assertIsDisplayed()
+        rule.onNodeWithText("Sender -6").assertDoesNotExist()
+        val fold = rule.onNode(hasText("Show 7 earlier messages") and hasClickAction())
+        fold.assert(hasText("1 unread")).performClick()
+        val top = header("Sender -6", "Collapsed").assertIsDisplayed().getBoundsInRoot().top
+        assertTrue(top < header("Sender -5", "Collapsed").getBoundsInRoot().top)
+        rule.onNode(hasText("Hide 7 earlier messages") and hasClickAction()).performClick()
+        rule.onNodeWithText("Sender -6").assertDoesNotExist()
+    }
+
+    @Test fun newMailOpensWithoutClosingWhatIsBeingRead() {
+        open()
+        arrive { add(1, unread = true) }
+        val list = rule.onNode(hasScrollToIndexAction())
+        for (sender in listOf("Sender 1", "Maya Patel")) list.performScrollToNode(hasText(sender) and hasStateDescription("Expanded"))
+        arrive { (2..5).forEach { add(it) } }
+        list.performScrollToIndex(0)
+        rule.onNodeWithText("earlier messages", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun replyNamesTheMailbox() {
+        open()
+        reply.assertIsDisplayed().assert(hasText("Northwind"))
+        rule.onNodeWithText("Account: ", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun replyShowsTheWholeAddressWhenMailboxesShareAName() {
+        open { accounts.replaceAll { if (it.id == "personal") it.copy(email = "sam@northwind.example") else it } }
+        rule.onNodeWithText("Account: alex@northwind.example").assertIsDisplayed()
+        reply.assertIsDisplayed().assert(hasText("Northwind").not())
+    }
+
+    @Test fun replyBarStaysUsableAtTheLargestTextSize() {
+        RuntimeEnvironment.setFontScale(2f)
+        open()
+        rule.onNodeWithText("Account: Northwind").assertIsDisplayed()
+        reply.assertIsDisplayed()
+        rule.onNode(hasText("Forward") and hasClickAction()).assertIsDisplayed()
+    }
+
+    @Test fun oneMailboxNeedsNoName() {
+        open { accounts.removeAll { it.id == "personal" }; messages.removeAll { it.accountId == "personal" } }
+        reply.assertIsDisplayed().assert(hasText("Northwind").not())
+        rule.onNodeWithText("Account: ", substring = true).assertDoesNotExist()
+    }
+}

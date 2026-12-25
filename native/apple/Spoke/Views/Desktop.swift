@@ -5,6 +5,7 @@ import SwiftUI
 /// mounted while reading preserves its scroll anchor and keyboard selection.
 struct DesktopMail: View {
     @Environment(Workspace.self) private var model
+    @Environment(\.locale) private var locale
     @AppStorage("readerBesideList") private var split = false
     @AppStorage("showMailShortcuts") private var showShortcuts = true
     @AppStorage("compactList") private var compact = false
@@ -24,10 +25,16 @@ struct DesktopMail: View {
                 }
             } else {
                 ZStack {
-                    ConversationTable(compact: compact)
-                        .opacity(reading ? 0 : 1).allowsHitTesting(!reading)
+                    DesktopInbox(model: model, compact: compact, covered: reading)
+                        .allowsHitTesting(!reading)
                         .accessibilityHidden(reading)
-                    if reading { ReadingPane() }
+                    if reading {
+                        GeometryReader { space in
+                            ReadingPane()
+                                .environment(\.inboxColumns, InboxColumns(width: space.size.width, locale: locale,
+                                                              unified: model.accountId == nil ? model.accounts : []))
+                        }
+                    }
                 }
             }
             if showShortcuts && model.marked.isEmpty && !model.selecting {
@@ -52,10 +59,14 @@ struct DesktopMail: View {
     private func navigation(_ reading: Bool) -> some View {
         HStack(spacing: 6) {
             if reading {
-                icon("Back to " + model.heading, "chevron.left") { model.readerPresented = false }
-                    .keyboardShortcut(.escape, modifiers: [])
-                Button(model.heading) { model.readerPresented = false }
-                    .font(.system(size: 13, weight: .medium)).buttonStyle(.plain)
+                Button { model.readerPresented = false } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
+                        Text(model.heading).font(.system(size: 13, weight: .medium))
+                    }.padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+                }
+                .buttonStyle(QuietButton()).accessibilityLabel("Back to " + model.heading)
+                .keyboardShortcut(.escape, modifiers: []).help("Back  Esc")
             } else {
                 Button { sidebar.toggle() } label: {
                     HStack(spacing: 7) {
@@ -85,7 +96,7 @@ struct DesktopMail: View {
                     icon("Next  J", "chevron.down") { model.step(1) }.disabled(index + 1 >= model.rows.count && !model.more)
                     separator
                 }
-                ReaderControls(row: row)
+                ReaderControls(row: row, includesFiling: !showShortcuts || model.selecting || !model.marked.isEmpty)
             } else {
                 searchField
                 if !model.outbox.isEmpty {
@@ -94,9 +105,6 @@ struct DesktopMail: View {
                             .padding(.horizontal, 6).frame(height: 28)
                     }.buttonStyle(QuietButton()).help("Outbox")
                 }
-                icon(split ? "Hide reading pane" : "Show reading pane", split ? "rectangle" : "rectangle.split.2x1") {
-                    split.toggle()
-                }.keyboardShortcut("2", modifiers: [.command, .option])
                 Menu {
                     Button("Select conversations") { model.selecting = true }
                     Button("Refresh") { model.reload(); model.refresh() }
@@ -113,8 +121,8 @@ struct DesktopMail: View {
                 separator
                 Button { model.compose() } label: {
                     HStack(spacing: 7) {
-                        Image(systemName: "square.and.pencil").font(.system(size: 14, weight: .medium))
-                        Text("Compose").font(.system(size: 12.5, weight: .semibold))
+                        Text("Compose").font(.system(size: 13, weight: .medium))
+                        KeyCap("C")
                     }.frame(height: 30).padding(.horizontal, 8).contentShape(Rectangle())
                 }.buttonStyle(QuietButton()).help("New message  C").accessibilityIdentifier("compose")
             }
@@ -166,8 +174,8 @@ struct DesktopMail: View {
                 KeyCap("/")
             }
         }
-        .padding(.horizontal, 8).frame(width: activatingSearch || !model.query.isEmpty ? 272 : 172, height: 24)
-        .background(MailColor.field, in: RoundedRectangle(cornerRadius: 7))
+        .padding(.horizontal, 8).frame(width: activatingSearch || !model.query.isEmpty ? 272 : 108, height: 26)
+        .background(activatingSearch || !model.query.isEmpty ? MailColor.field : .clear, in: RoundedRectangle(cornerRadius: 6))
         .overlay { RoundedRectangle(cornerRadius: 7).stroke(searching ? MailColor.focus : .clear, lineWidth: 1).allowsHitTesting(false) }
         .contentShape(Rectangle()).onTapGesture { if !activatingSearch { activateSearch() } }
         .onChange(of: searching) { if !searching { activatingSearch = false } }
@@ -186,8 +194,12 @@ struct DesktopMail: View {
                 .opacity(model.isSample ? 1 : 0).accessibilityHidden(!model.isSample)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if reading {
-                hint("esc", "Back") { model.readerPresented = false }
-                hint("R", "Reply") { MailCommand.reply.run(in: model) }
+                Group {
+                    hint("R", "Reply") { MailCommand.reply.run(in: model) }.accessibilityIdentifier("reply")
+                    hint("⇧R", "Reply all") { MailCommand.replyAll.run(in: model) }.accessibilityIdentifier("replyAll")
+                    hint("F", "Forward") { MailCommand.forward.run(in: model) }.accessibilityIdentifier("forward")
+                }
+                .disabled(model.working || !MailCommand.reply.available(in: model))
             } else {
                 hint("K", "Previous") { model.step(-1) }
                 hint("J", "Next") { model.step(1) }
@@ -203,7 +215,7 @@ struct DesktopMail: View {
                 }.buttonStyle(QuietButton()).help("Hide shortcut bar").accessibilityLabel("Hide shortcut bar")
             }.frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .padding(.horizontal, 15).frame(height: 27)
+        .padding(.horizontal, 15).frame(height: reading ? 34 : 28)
         .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
     }
 
@@ -214,6 +226,47 @@ struct DesktopMail: View {
                 Text(name).font(.system(size: 11)).foregroundStyle(MailColor.secondary)
             }.padding(.horizontal, 2).frame(height: 23).contentShape(Rectangle())
         }.buttonStyle(QuietButton()).accessibilityLabel(name)
+    }
+}
+
+/// SwiftUI opacity leaves the scroll view's buttons in the native accessibility tree.
+/// Hide the host as a unit, keeping the same scroll view and row views for Back.
+struct DesktopInbox: NSViewRepresentable {
+    let model: Workspace
+    let compact: Bool
+    let covered: Bool
+    @Environment(\.locale) private var locale
+
+    struct Content: View {
+        let model: Workspace
+        let compact: Bool
+        let locale: Locale
+
+        var body: some View {
+            ConversationTable(compact: compact).environment(model).environment(\.locale, locale)
+        }
+    }
+
+    func makeNSView(context: Context) -> NSHostingView<Content> {
+        let host = NSHostingView(rootView: Content(model: model, compact: compact, locale: locale))
+        host.sizingOptions = []
+        return host
+    }
+
+    func updateNSView(_ host: NSHostingView<Content>, context: Context) {
+        let current = host.rootView
+        if current.model !== model || current.compact != compact || current.locale != locale {
+            host.rootView = Content(model: model, compact: compact, locale: locale)
+        }
+        guard host.isHidden != covered else { return }
+        if covered, let focus = host.window?.firstResponder as? NSView, focus === host || focus.isDescendant(of: host) {
+            host.window?.makeFirstResponder(nil)
+        }
+        host.isHidden = covered
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSHostingView<Content>, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
 }
 

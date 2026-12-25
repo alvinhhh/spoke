@@ -192,6 +192,21 @@ public sealed partial class Mail : IAsyncDisposable
     public Task Undo(string receipt) => Call<Unit>(new { op = "undo", receipt }, lane: edits);
     public Task<Draft> Compose(string accountId, ComposeMode mode = ComposeMode.New, string? threadId = null, string? sender = null) =>
         Call<Draft>(new { op = "compose", accountId, mode, threadId, sender }, lane: edits);
+    // For a person who chose Reply or Reply all. Continues the reply they already saved for the latest message, if there is one.
+    public Task<ReplyStart> BeginReply(string accountId, ComposeMode mode, string threadId, string? sender = null) =>
+        Call<ReplyStart>(new { op = "beginReply", accountId, threadId, mode, sender }, lane: edits);
+    // Only reads what is stored here. The usual words for these codes are about connections and drafts.
+    public async Task<ReplySource> ReplySource(ThreadKey key, string draftId, CancellationToken ct = default)
+    {
+        ReplySource source;
+        try { source = await Call<ReplySource>(new { op = "replySource", key.AccountId, key.ThreadId, draftId }, ct).ConfigureAwait(false); }
+        catch (MailException e) when (e.Code == "unavailable") { throw new MailException("originalGone"); }
+        catch (MailException e) when (e.Code == "conflict") { throw new MailException("originalChanged"); }
+        if (source.Message is not { Id.Length: > 0 } message || message.AccountId != key.AccountId || message.ThreadId != key.ThreadId)
+            throw new MailException("wrongAccount");
+        if (message.Folder == "drafts" || source.Newer < 0) throw new MailException("originalChanged");
+        return source;
+    }
     public Task<string> Identity(Draft draft) => Call<string>(new { op = "identity", draft.AccountId, draft });
     public Task<Draft> Save(Draft draft) => Call<Draft>(new { op = "save", draft }, lane: edits);
     public Task<DraftPage> Drafts(string? accountId = null, int limit = 50, int offset = 0, CancellationToken ct = default) =>

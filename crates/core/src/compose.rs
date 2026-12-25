@@ -1,6 +1,6 @@
 use super::*;
 use spoke_model::{Account, Draft, Message};
-use spoke_store::Mailbox;
+use spoke_store::{Mailbox, OtherReply};
 
 fn canonical<'a>(account: &'a Account, email: &str) -> Option<&'a str> {
     std::iter::once(&account.email)
@@ -58,6 +58,29 @@ fn prefix(p: &str, s: &str) -> String {
         format!("{p}: {s}")
     }
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyStart {
+    draft: Draft,
+    resumed: bool,
+    recipients_changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other_reply: Option<OtherReply>,
+}
+
+pub fn begin_reply(
+    m: &Mailbox,
+    thread_id: String,
+    mode: Mode,
+    explicit: Option<&str>,
+    now: i64,
+) -> Result<ReplyStart> {
+    if !matches!(mode, Mode::Reply | Mode::ReplyAll) {
+        return Err(Error::Invalid);
+    }
+    start(m, Some(thread_id), mode, explicit, now, true)
+}
+
 pub fn compose(
     m: &Mailbox,
     thread_id: Option<String>,
@@ -65,6 +88,18 @@ pub fn compose(
     explicit: Option<&str>,
     now: i64,
 ) -> Result<Draft> {
+    // Copy and conflict recovery must always receive a new ID.
+    Ok(start(m, thread_id, mode, explicit, now, false)?.draft)
+}
+
+fn start(
+    m: &Mailbox,
+    thread_id: Option<String>,
+    mode: Mode,
+    explicit: Option<&str>,
+    now: i64,
+    resume: bool,
+) -> Result<ReplyStart> {
     let account = &m.account;
     let mut d = Draft {
         id: spoke_store::random_id(),
@@ -73,7 +108,7 @@ pub fn compose(
         ..Default::default()
     };
     let mut sender = account.email.clone();
-    let mut parent = None;
+    let mut other_reply = None;
     if mode == Mode::New {
         if thread_id.is_some() {
             return Err(Error::Invalid);
@@ -105,7 +140,6 @@ pub fn compose(
             }
             d.thread_id = None;
         } else {
-            parent = Some(mail.id.clone());
             d.subject = prefix("Re", &mail.subject);
             // An address may have belonged to this mailbox when the thread
             // began. Avoid copying the new owner on replies to older mail.
@@ -170,13 +204,34 @@ pub fn compose(
                 }
                 d.cc = cc.join(", ");
             }
+            if resume {
+                other_reply = m.other_reply(&mail.thread_id)?;
+            }
+            let may_resume = resume && matches!(other_reply, None | Some(OtherReply::Drafts));
+            if let Some(saved) =
+                m.start_reply(&d, &sender, mail, mode == Mode::ReplyAll, may_resume, now)?
+            {
+                return Ok(ReplyStart {
+                    recipients_changed: !spoke_sync::same_envelope(&saved, &d),
+                    other_reply: None,
+                    resumed: true,
+                    draft: saved,
+                });
+            }
         }
     }
     if !account.signature.is_empty() {
         d.body = format!("\n\n-- \n{}{}", account.signature, d.body)
     }
-    m.origin(&d, &sender, parent.as_deref(), now)?;
-    Ok(d)
+    if matches!(mode, Mode::New | Mode::Forward) {
+        m.origin(&d, &sender, None, now)?;
+    }
+    Ok(ReplyStart {
+        draft: d,
+        resumed: false,
+        recipients_changed: false,
+        other_reply,
+    })
 }
 /// Only the headers that a reply repeats. Another client may have moved or deleted the message.
 pub fn parent(m: &Mailbox, item: &spoke_store::Delivery) -> Result<Option<Message>> {

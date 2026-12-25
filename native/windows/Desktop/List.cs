@@ -300,7 +300,7 @@ internal sealed partial class Workspace
             {
                 var at = Local(row.At);
                 entries.Add(new(row, (row.AccountId, row.ThreadId), row.Key, Timeline.Heading(at, today, culture), Flat(row.Sender),
-                    Named(row.Subject) + (row.Count > 1 ? $" ({row.Count})" : ""), Flat(row.Preview), Timeline.Time(at, today, culture),
+                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject) + (row.Count > 1 ? $" ({row.Count})" : ""), Flat(row.Preview), Timeline.Time(at, today, culture),
                     row.Unread, row.Starred, row.HasAttachments));
             }
         } while (page.More && page.Rows.Length > 0 && entries.Count < count);

@@ -127,6 +127,7 @@ final class PairingWriterTests: PairingTestCase {
 
     func testRemovingTheComputerEndsAReview() async throws {
         let writer = try await reviewed()
+        let original = try XCTUnwrap(writer.preview?.device)
         let settings = PhonePairing(center: center, accounts: []) { .missing }
         settings.open()
         try await eventually("opens") { settings.computer != nil && !settings.isBusy }
@@ -135,6 +136,13 @@ final class PairingWriterTests: PairingTestCase {
         XCTAssertFalse(writer.canAccept)
         // What was written stays readable.
         XCTAssertEqual(writer.text, library.answer)
+        XCTAssertEqual(writer.answeredBy, original)
+        library.devices = [PairingLibrary.device("Mac456", name: "Another Mac")]
+        writer.reload()
+        try await eventually("pairs another computer") { writer.computer?.tag == "Mac456" }
+        XCTAssertEqual(writer.answeredBy, original)
+        writer.restart()
+        XCTAssertNil(writer.answeredBy)
     }
 
     // MARK: Request

@@ -95,7 +95,8 @@ internal val Edge = 24.dp
  */
 @Composable internal fun Entry(vm: Mailbox, accountId: String, title: String, detail: String, modifier: Modifier = Modifier,
                                preview: String? = null, time: String = "", fullTime: String = time, unread: Boolean = false,
-                               count: Int = 1, files: Boolean = false, starred: Boolean = false, dot: Boolean = true) {
+                               count: Int = 1, files: Boolean = false, starred: Boolean = false, dot: Boolean = true,
+                               hasDraft: Boolean = false) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val large = LocalDensity.current.fontScale >= 1.5f
@@ -120,6 +121,7 @@ internal val Edge = 24.dp
             if (!large) Box(Modifier.alignByBaseline()) { Time() }
         }
         HStack(horizontalArrangement = end, verticalAlignment = Alignment.CenterVertically) {
+            if (hasDraft) Text("Draft", color = MaterialTheme.colorScheme.primary, style = type.labelMedium)
             Rest(detail, type.bodyMedium, lines = lines)
             if (!large) { Marks(); if (preview == null) Account() }
         }

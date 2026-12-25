@@ -96,10 +96,39 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@Composable private fun ReplyDialog(
+    title: String, message: String, action: String, confirm: () -> Unit, startNew: () -> Unit, cancel: () -> Unit,
+) {
+    AlertDialog(onDismissRequest = cancel, title = { Text(title) },
+        text = { Text(message) },
+        confirmButton = { TextButton(onClick = confirm) { Text(action) } },
+        dismissButton = {
+            FlowRow(horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = cancel) { Text("Cancel") }
+                TextButton(onClick = startNew) { Text("New reply") }
+            }
+        })
+}
+
 @Composable private fun Questions(vm: Mailbox) {
     vm.senderChoice?.let { choice ->
         Choice("Reply from", choice.options.map { it to it }, null, "This mail reached more than one of your addresses.",
-            { vm.senderChoice = null }) { vm.compose(choice.account.id, choice.mode, it) }
+            { if (vm.senderChoice === choice) vm.senderChoice = null }, choice.choose)
+    }
+    vm.savedReply?.let { choice ->
+        ReplyDialog("Continue saved reply?", "The saved reply has different recipients. Check To, Cc and Bcc before sending.",
+            "Continue draft", choice.resume, choice.startNew, choice.cancel)
+    }
+    vm.otherReply?.let { choice ->
+        val message = when (choice.reason) {
+            OtherReply.drafts -> "Another reply to this conversation is in Drafts."
+            OtherReply.outbox -> "Another reply to this conversation is in Outbox."
+            OtherReply.uncertain -> "A reply may already have been sent. Check Outbox first."
+            OtherReply.withdrawn -> "A withdrawn reply may have been delivered. Check Drafts and Sent first."
+        }
+        ReplyDialog("Start another reply?", message,
+            if (choice.reason.destination == Place.Drafts) "Open Drafts" else "Open Outbox",
+            choice.open, choice.startNew, choice.cancel)
     }
     vm.removal?.let { removal ->
         val email = removal.account.email

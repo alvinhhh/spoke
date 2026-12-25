@@ -259,15 +259,14 @@ internal class PerformanceScreen {
         if (start == null || shown.isEmpty()) return null
         return shown.withIndex().associate { (index, row) -> expected[start + index].key to row.first }
     }
-    /** Where the text of the first message is, under the right subject. A closed message shows its text on one line. */
+    /** A collapsed preview cannot qualify. Require the latest delivered body under the correct subject. */
     fun conversation(messages: List<Message>): Rect? {
         val texts = nodes().filter { SemanticsProperties.Text in it.config }.toList()
-        val subject = messages.last().subject.ifBlank { "No subject" }
+        val latest = messages.lastOrNull { it.folder != "drafts" } ?: return null
+        val subject = latest.subject.ifBlank { "No subject" }
         if (texts.none { SemanticsProperties.Heading in it.config && subject in it.texts() && it.place() != null }) return null
-        val first = messages.first()
-        val text = splitQuote(first.body).first
-        val open = first.unread || messages.size <= 3
-        return texts.firstOrNull { (if (open) text else text.replace(Regex("\\s+"), " ")) in it.texts() }?.place()
+        val text = splitQuote(latest.body).first
+        return texts.firstOrNull { SemanticsActions.OnClick !in it.config && text in it.texts() }?.place()
     }
     fun button(name: String): Rect? = nodes().firstOrNull { node ->
         val config = node.config

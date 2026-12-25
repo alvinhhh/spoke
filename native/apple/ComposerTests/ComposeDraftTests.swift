@@ -24,11 +24,54 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertEqual(draft.attachments[0].byteCount, 2)
     }
 
+    /// The Mac pins the sender above the message, so the bar beside Send only says who gets it.
+    @MainActor
+    func testTheMacNamesTheRecipientAndKeepsRoomToWrite() {
+        func summary(to: String = "", cc: String = "", bcc: String = "") -> String {
+            ComposerAudience(ComposeDraft(id: "d", accountId: "work", to: to, cc: cc, bcc: bcc)).summary
+        }
+        XCTAssertEqual(summary(), "No recipients")
+        XCTAssertEqual(summary(to: "dana@b.co"), "", "The address is already visible")
+        XCTAssertEqual(summary(to: "Dana Reyes <dana@b.co>"), "To dana@b.co", "The field shows only the name")
+        XCTAssertEqual(summary(to: "a@b.co", cc: "c@b.co"), "2 recipients")
+        XCTAssertEqual(summary(bcc: "private@b.co"), "1 recipient")
+        XCTAssertEqual(summary(to: "dana"), "No recipients")
+
+        XCTAssertEqual(PinnedHeaderLayout.headerHeight(ideal: 130, available: 420), 130)
+        XCTAssertEqual(PinnedHeaderLayout.headerHeight(ideal: 900, available: 420), 210)
+        XCTAssertEqual(PinnedHeaderLayout.headerHeight(ideal: 900, available: 600), 360)
+    }
+
     func testIssuesBlockSending() {
         XCTAssertEqual(issues(ComposeDraft(id: "d", accountId: "")), [.noAccount, .noRecipients])
         XCTAssertEqual(issues(ComposeDraft(id: "d", accountId: "gone", to: "a@b.co")), [.accountUnavailable])
         XCTAssertEqual(issues(ComposeDraft(id: "d", accountId: "work", bcc: "a@b.co, dana")), [.incompleteAddress("dana")])
         XCTAssertEqual(issues(ComposeDraft(id: "d", accountId: "work", to: "a@b.co")), [])
+    }
+
+    func testSendIssuesChooseTheMatchingAddressField() throws {
+        var draft = ComposeDraft(id: "d", accountId: "work")
+        func target() throws -> ComposerField? {
+            ComposerField.correction(for: try XCTUnwrap(issues(draft).first), in: draft)
+        }
+        XCTAssertEqual(try target(), .to)
+        draft.to = "first, a@b.co"
+        draft.cc = "second, b@c.co"
+        draft.bcc = "third"
+        XCTAssertEqual(try target(), .to)
+        draft.to = "a@b.co"
+        XCTAssertEqual(try target(), .cc)
+        draft.cc = "b@c.co"
+        XCTAssertEqual(try target(), .bcc)
+        XCTAssertNil(ComposerField.correction(for: .incompleteAddress("other"), in: draft))
+        XCTAssertNil(ComposerField.correction(for: .sendTimePassed, in: draft))
+    }
+
+    func testDeliveryProblemsMatchTheirOutcome() {
+        XCTAssertNil(ComposerOutboxState.sending.deliveryProblem)
+        XCTAssertNil(ComposerOutboxState.editing.deliveryProblem)
+        XCTAssertTrue(ComposerOutboxState.unconfirmed.deliveryProblem?.contains("Check Sent") == true)
+        XCTAssertTrue(ComposerOutboxState.failed("Offline.").deliveryProblem?.contains("Offline.") == true)
     }
 
     func testTimesMustBeAheadAndInOrder() {
@@ -155,6 +198,58 @@ final class RecipientFieldStateTests: XCTestCase {
     func testLineBreaksNeverReachTheHeader() {
         let state = RecipientFieldState("\"a\r\nBcc: x@y.co\" <a@b.co>\u{0}")
         XCTAssertFalse(state.serialized.contains { $0.isNewline || $0 == "\0" })
+    }
+
+    func testEachAddressHasASeparateLabelAndStableActions() {
+        var state = RecipientFieldState("Dana <press@print.example>, Dana <proof@print.example>, front@print.example")
+        let recipients = state.recipients
+        XCTAssertEqual(recipients.map(\.spokenLabel), [
+            "Dana, press@print.example", "Dana, proof@print.example", "front@print.example",
+        ])
+        XCTAssertEqual(Recipient("unfinished").spokenLabel, "unfinished, not one complete email address")
+        state.remove(recipients[0].id)
+        state.edit(recipients[1].id)
+        XCTAssertEqual(state.entry, "Dana <proof@print.example>")
+        // A repeated action from an old accessibility element cannot affect its neighbor.
+        state.remove(recipients[1].id)
+        state.removeLast()
+        XCTAssertEqual(state.recipients, [recipients[2]])
+        XCTAssertEqual(state.entry, "Dana <proof@print.example>")
+    }
+
+    func testCorrectingAnAddressPreservesOrderThroughAutosaveAndTab() {
+        let initial = "front@print.example, proof@print.example, press@print.example"
+        var state = RecipientFieldState(initial)
+        let ids = state.recipients.map(\.id)
+        state.edit(ids[1])
+        XCTAssertEqual(state.serialized, initial)
+        state.type("correct")
+        XCTAssertEqual(state.serialized, "front@print.example, correct, press@print.example")
+        state.sync(from: state.serialized)
+        XCTAssertEqual(state.entry, "correct")
+        state.type("correct@print.example")
+        state.commit()
+        XCTAssertEqual(state.serialized, "front@print.example, correct@print.example, press@print.example")
+        XCTAssertEqual(state.recipients.first?.id, ids.first)
+        XCTAssertEqual(state.recipients.last?.id, ids.last)
+    }
+
+    func testAddressCorrectionTracksRemovalsAndAPastedList() {
+        var state = RecipientFieldState("first@a.co, second@a.co, third@a.co")
+        let ids = state.recipients.map(\.id)
+        state.edit(ids[1])
+        state.remove(ids[0])
+        state.type("a@b.co, b@b.co")
+        XCTAssertEqual(state.serialized, "a@b.co, b@b.co, third@a.co")
+        state.edit(ids[2])
+        state.type("last@b.co,")
+        state.type("next@b.co")
+        state.commit()
+        XCTAssertEqual(state.serialized, "a@b.co, b@b.co, last@b.co, next@b.co")
+        state.edit(state.recipients[0].id)
+        state.sync(from: "replacement@b.co")
+        state.type("after@b.co")
+        XCTAssertEqual(state.serialized, "replacement@b.co, after@b.co")
     }
 
     func testEditingKeepsBothTexts() {

@@ -26,7 +26,7 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
 public sealed record Draft(string Id, string AccountId, string? ThreadId, string To, string Cc, string Bcc,
     string Subject, string Body, Attachment[] Attachments, long? SendAt, long? RemindAt, long Revision);
 public sealed record Row(string AccountId, string ThreadId, string Sender, string Subject, string Preview,
-    long At, bool Unread, bool Starred, int Count, bool HasAttachments, string Category, string Reason, string Folder)
+    long At, bool Unread, bool Starred, int Count, bool HasAttachments, string Category, string Reason, string Folder, bool HasDraft = false)
 {
     [JsonIgnore] public ThreadKey Key => new(AccountId, ThreadId);
 }
@@ -72,6 +72,33 @@ public sealed record AddressChange(string AccountId, string PreviousAddress, str
 }
 public enum View { Inbox, All, Starred, Sent, Trash, Snoozed, Important, NeedsReply, Waiting, Newsletters, Reminders }
 public enum ComposeMode { New, Reply, ReplyAll, Forward }
+// Recipients can only have changed in a reply that is resumed.
+// OtherReply is only there for a new one, when the conversation may already have a reply.
+public sealed record ReplyStart([property: JsonRequired] Draft Draft, [property: JsonRequired] bool Resumed,
+    [property: JsonRequired] bool RecipientsChanged, string? OtherReply = null);
+// Where the other reply is, Outbox or else Drafts, and why a second one is a risk.
+public sealed record ReplyWarning(bool Outbox, string Text)
+{
+    // A state this version doesn't know is refused. Passing over it could send a second reply.
+    public static ReplyWarning For(string state) => state switch
+    {
+        "drafts" => new(false, "Another reply to this conversation is in Drafts."),
+        "outbox" => new(true, "Another reply to this conversation is in Outbox."),
+        "uncertain" => new(true, "A reply may already have been sent. Check Outbox first."),
+        "withdrawn" => new(false, "An earlier version may have been sent. Check Drafts and Sent first."),
+        _ => throw new MailException("native")
+    };
+}
+// The message a reply answers, and how many arrived in its conversation since. Both have to be there, so that a missing count
+// is not taken for none.
+public sealed record ReplySource([property: JsonRequired] Message Message, [property: JsonRequired] int Newer)
+{
+    [JsonIgnore] public string NewerNotice => Newer switch
+    {
+        <= 0 => "", 1 => "1 newer message in this conversation", _ => $"{Newer} newer messages in this conversation"
+    };
+}
+public enum SavedReply { Cancel, Continue, New }
 public enum Provider { Gmail, Graph, Imap, Pop3 }
 public sealed record Mutation
 {
@@ -110,6 +137,8 @@ public sealed class MailException(string code) : Exception(code switch
     "chooseSender" => "Choose which address to send from.",
     "tooLarge" => "Attachments can total 18 MB per message. Remove a file first.",
     "changed" => "The draft changed. Review it again.",
+    "originalGone" => "The original message for this reply isn’t available on this device.",
+    "originalChanged" => "The original message changed after this reply was started. Check the conversation.",
     "snippetName" => "Enter a name of up to 80 characters.",
     "snippetText" => "Enter a text of up to 10,000 characters.",
     "snippetHidden" => "There are hidden characters in this snippet, which can come along with pasted text. Remove them to save it.",

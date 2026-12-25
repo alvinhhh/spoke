@@ -10,6 +10,7 @@ mod fingerprint;
 pub(crate) mod local_sent;
 mod parents;
 mod recover;
+mod replies;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +48,8 @@ pub struct Delivery {
     pub(crate) claim: String,
     /// The pickup before this one.
     previous: Option<i64>,
+    /// A refusal only clears the risk when every earlier pickup was refused too.
+    prior_refused: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendOutcome {
@@ -222,20 +225,30 @@ impl Mailbox {
         address::own(&self.account, address)
     }
     pub fn origin(&self, d: &Draft, sender: &str, parent: Option<&str>, now: i64) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        self.bind_origin(&tx, d, sender, parent, now)?;
+        Ok(tx.commit()?)
+    }
+    fn bind_origin(
+        &self,
+        tx: &Connection,
+        d: &Draft,
+        sender: &str,
+        parent: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
         if d.account_id != self.account.id {
             return Err(Error::WrongAccount);
         }
         let sender = self.own_address(sender).ok_or(Error::WrongAccount)?;
-        if retired(&self.db, &d.id)? {
+        if retired(tx, &d.id)? {
             return Err(Error::Conflict);
         }
-        let tx = self.db.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO origins(id,tid,sender,parent,created) VALUES(?1,?2,?3,?4,?5)",
             params![d.id, d.thread_id, sender, parent, now],
         )?;
-        parents::capture(&tx, &d.id)?;
-        Ok(tx.commit()?)
+        parents::capture(tx, &d.id)
     }
     pub fn sender(&self, d: &Draft) -> Result<String> {
         if d.account_id != self.account.id {
@@ -466,6 +479,14 @@ impl Mailbox {
             evidence::prepare(&tx, &internet_id, &draft, &address::all_own(&self.account))?;
         }
         let claim = random_id();
+        let prior_refused = tx
+            .query_row(
+                "DELETE FROM refused_replies WHERE internet_id=?1 RETURNING started",
+                [&internet_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            == previous;
         tx.execute(
             "UPDATE outbox SET state='sending' WHERE internet_id=?1",
             [&internet_id],
@@ -487,6 +508,7 @@ impl Mailbox {
             generation: self.generation.clone(),
             claim,
             previous,
+            prior_refused,
         }))
     }
     /// Reports what became of a claimed send. `Conflict` means the claim no longer counts, because
@@ -573,6 +595,15 @@ impl Mailbox {
             SendOutcome::Conflict => drafts::dispute(&tx, draft)?,
             // Something may have been found out about the copy while the request was open.
             _ => drafts::hold(&tx, draft, job.copy.is_some())?,
+        }
+        if job.prior_refused
+            && job.draft.thread_id.is_some()
+            && matches!(outcome, SendOutcome::Failed | SendOutcome::Retry { .. })
+        {
+            tx.execute(
+                "INSERT INTO refused_replies(internet_id,started) VALUES(?1,?2)",
+                params![job.internet_id, attempt.started.ok_or(Error::Conflict)?],
+            )?;
         }
         if matches!(outcome, SendOutcome::Missing | SendOutcome::Conflict) {
             tx.execute(

@@ -8,6 +8,8 @@ struct ReadingPane: View {
     @Environment(Workspace.self) private var model
     #if os(macOS)
     @AppStorage("readerBesideList") private var split = false
+    @AppStorage("showMailShortcuts") private var showShortcuts = true
+    @Environment(\.inboxColumns) private var columns
     #endif
 
     var body: some View {
@@ -33,7 +35,9 @@ struct ReadingPane: View {
                     #endif
                     conversation(row)
                     #if os(iOS)
-                    ReplyTools(row: row).padding(.horizontal, 21).padding(.vertical, 4)
+                    ReplyTools(row: row).padding(.horizontal, 21).padding(.vertical, 8)
+                        .frame(maxWidth: 640)
+                        .frame(maxWidth: .infinity)
                         .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
                     #endif
                 }
@@ -58,9 +62,11 @@ struct ReadingPane: View {
         ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
+                    let delivered = model.messages.filter { $0.folder != "drafts" }
+                    let visible = delivered.isEmpty ? model.messages : delivered
                     Text(verbatim: row.subject.isEmpty ? "(No subject)" : row.subject)
                         #if os(macOS)
-                        .font(.system(size: split ? 19 : 22, weight: .semibold))
+                        .font(.system(size: 19, weight: .semibold))
                         #else
                         .font(.title2.weight(.semibold))
                         #endif
@@ -68,10 +74,16 @@ struct ReadingPane: View {
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityAddTraits(.isHeader)
-                    if let account = model.currentAccount {
-                        Text(verbatim: account.sample ? account.shortName + " · " + account.email : account.email)
+                    if let account = model.currentAccount, account.id == row.accountId {
+                        let direct = visible.last?.to.contains(where: { $0.caseInsensitiveCompare(account.email) == .orderedSame }) == true
+                        Text(verbatim: (direct ? "To " : "Mailbox  ") + account.email + (account.sample ? " · " + account.shortName : ""))
                             .font(.callout).foregroundStyle(MailColor.secondary)
-                            .lineLimit(2).truncationMode(.middle).padding(.top, 6)
+                            #if os(macOS)
+                            .lineLimit(2).truncationMode(.middle)
+                            #else
+                            .fixedSize(horizontal: false, vertical: true)
+                            #endif
+                            .padding(.top, 6)
                             .accessibilityLabel("Mailbox " + account.email)
                     }
                     if model.summaryLoading {
@@ -80,8 +92,10 @@ struct ReadingPane: View {
                     if let result = model.summary {
                         SummaryView(result: result) { ref in
                             model.sourceID = ref
-                            earlierOpen = true
-                            expanded.insert(ref)
+                            if ref != visible.last?.id {
+                                earlierOpen = true
+                                expanded.insert(ref)
+                            }
                             Task { @MainActor in
                                 await Task.yield()
                                 if model.selection == row.id { scroll.scrollTo(ref, anchor: .top) }
@@ -91,80 +105,153 @@ struct ReadingPane: View {
                     if model.messages.isEmpty {
                         ProgressView().frame(maxWidth: .infinity).padding(24)
                     }
-                    let delivered = model.messages.filter { $0.folder != "drafts" }
-                    let visible = delivered.isEmpty ? model.messages : delivered
-                    if visible.count > 3 {
+                    #if os(macOS)
+                    let groupHistory = visible.count > 3
+                    #else
+                    let groupHistory = visible.count > 1
+                    #endif
+                    if groupHistory {
+                        let count = visible.count - 1
                         Button {
                             earlierOpen.toggle()
+                            #if os(iOS)
+                            // Short exchanges need one tap. In a long thread, let
+                            // the reader choose which messages to expand.
+                            expanded = earlierOpen && count <= 2 ? Set(visible.dropLast().map(\.id)) : []
+                            #endif
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: earlierOpen ? "chevron.down" : "chevron.right")
                                     .font(.caption.weight(.medium))
-                                Text("\(visible.count - 1) earlier messages")
+                                    .accessibilityHidden(true)
+                                Text(count == 1 ? "1 earlier message" : "\(count) earlier messages")
                                     .font(.callout.weight(.medium))
                                 Spacer()
                             }
                             .foregroundStyle(MailColor.secondary).frame(minHeight: 38).touchTarget()
                             .contentShape(Rectangle())
-                        }.buttonStyle(.plain).padding(.top, 13)
+                        }.buttonStyle(.plain)
+                        .accessibilityValue(earlierOpen ? "Expanded" : "Collapsed")
+                        #if os(macOS)
+                        .padding(.top, 13)
+                        #else
+                        .accessibilityIdentifier(count == 1 && !earlierOpen ? "history." + visible[0].id : "history")
+                        .padding(.top, 4)
+                        #endif
+                        #if os(iOS)
+                        Divider()
+                        #endif
                     }
-                    if visible.count <= 3 || earlierOpen {
+                    if !groupHistory || earlierOpen {
                         ForEach(visible.dropLast()) { message in
                             earlier(message)
                                 .background(model.sourceID == message.id ? MailColor.selected : .clear)
                                 .id(message.id)
-                        }.padding(.top, visible.count <= 3 ? 12 : 0)
+                        }.padding(.top, groupHistory ? 0 : 12)
                     }
                     if let latest = visible.last {
+                        #if os(iOS)
+                        if earlierOpen {
+                            Text("Latest message")
+                                .font(.callout.weight(.medium)).foregroundStyle(MailColor.secondary)
+                                .accessibilityAddTraits(.isHeader).padding(.top, 12)
+                        }
+                        #endif
                         MessageCard(record: latest)
                             #if SPOKE_BENCHMARK
                             .background { BenchmarkMarker(.message(MailKey(accountId: latest.accountId, threadId: latest.threadId))) }
                             #endif
-                            .padding(.top, 20)
+                            .padding(.top, visible.count > 1 ? 12 : 20)
                             .background(model.sourceID == latest.id ? MailColor.selected : .clear)
                             .id(latest.id)
                     }
                     #if os(macOS)
-                    Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.top, 16)
-                    ReplyTools(row: row).padding(.top, 7)
+                    if split || !showShortcuts || model.selecting || !model.marked.isEmpty {
+                        Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.top, 16)
+                        ReplyTools(row: row).padding(.top, 7)
+                    }
                     #endif
                 }
                 #if os(macOS)
-                .padding(.top, split ? 20 : 30).padding(.horizontal, 32).padding(.bottom, 70)
+                .padding(.top, 22).padding(.bottom, 60)
+                .frame(maxWidth: 640, alignment: .leading)
+                .padding(.leading, columns?.subject ?? 32)
+                .padding(.trailing, columns?.trailing ?? 32)
+                .frame(maxWidth: .infinity, alignment: columns == nil ? .center : .leading)
                 #else
                 .padding(.top, 15).padding(.horizontal, 21).padding(.bottom, 32)
-                #endif
                 .frame(maxWidth: 640, alignment: .leading)
                 .frame(maxWidth: .infinity)
+                #endif
             }.id(row.id)
                 .onChange(of: row.id) { earlierOpen = false; expanded.removeAll() }
         }
     }
 
+    private func narrowHistory(_ message: MailMessage) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.medium)).frame(width: 18)
+            #if os(macOS)
+            Text(verbatim: message.sender).font(.callout.weight(.medium)).lineLimit(1)
+                .foregroundStyle(MailColor.read).layoutPriority(1)
+            Text(verbatim: message.body.prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " "))
+                .font(.callout).lineLimit(1)
+            Spacer(minLength: 0)
+            if !message.attachments.isEmpty { Image(systemName: "paperclip").imageScale(.small) }
+            MessageTime(date: message.date)
+            #else
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: message.sender).font(.callout.weight(.medium)).lineLimit(2)
+                    .foregroundStyle(MailColor.read)
+                MessageTime(date: message.date)
+            }
+            Spacer(minLength: 0)
+            if !message.attachments.isEmpty { Image(systemName: "paperclip").imageScale(.small) }
+            #endif
+        }
+        .foregroundStyle(MailColor.secondary).frame(minHeight: 35).touchTarget()
+        .contentShape(Rectangle())
+    }
+
     private func earlier(_ message: MailMessage) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if expanded.contains(message.id) {
-                MessageCard(record: message, collapse: { expanded.remove(message.id) })
-                    .padding(.vertical, 12)
+                MessageCard(record: message, collapse: {
+                    expanded.remove(message.id)
+                    #if os(iOS)
+                    if expanded.isEmpty && model.messages.count <= 3 { earlierOpen = false }
+                    #endif
+                }).padding(.vertical, 12)
             } else {
                 Button { expanded.insert(message.id) } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.medium)).frame(width: 18)
-                        Text(verbatim: message.sender).font(.callout.weight(.medium)).lineLimit(1)
-                            .foregroundStyle(MailColor.read).layoutPriority(1)
-                        Text(verbatim: message.body.prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " "))
-                            .font(.callout).lineLimit(1)
-                        Spacer(minLength: 0)
-                        if !message.attachments.isEmpty { Image(systemName: "paperclip").imageScale(.small) }
-                        MessageTime(date: message.date)
+                    #if os(macOS)
+                    if let columns {
+                        HStack(alignment: .firstTextBaseline, spacing: 0) {
+                            EnvelopeClock(message: message, columns: columns)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .medium)).frame(width: 26)
+                            Text(verbatim: message.sender).lineLimit(1).font(.body.weight(.medium))
+                                .frame(width: columns.senderWidth, alignment: .leading)
+                                .padding(.trailing, columns.afterSender)
+                            Text(verbatim: message.body.prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " "))
+                                .font(.callout).lineLimit(1)
+                            Spacer(minLength: 0)
+                            if !message.attachments.isEmpty { Image(systemName: "paperclip").imageScale(.small) }
+                        }
+                        .frame(minHeight: 39).foregroundStyle(MailColor.secondary)
+                        .padding(.leading, columns.time - columns.subject)
+                        .contentShape(Rectangle())
+                    } else {
+                        narrowHistory(message)
                     }
-                    .foregroundStyle(MailColor.secondary).frame(minHeight: 35).touchTarget()
-                    .contentShape(Rectangle())
+                    #else
+                    narrowHistory(message)
+                    #endif
                 }
                 .buttonStyle(.plain)
                 #if os(macOS)
-                .padding(.leading, -26)
+                .padding(.leading, columns == nil ? -26 : 0)
                 #endif
                 .accessibilityLabel("Expand message from " + message.sender)
                 .accessibilityIdentifier("history." + message.id)
@@ -174,22 +261,52 @@ struct ReadingPane: View {
     }
 }
 
+#if os(macOS)
+private struct EnvelopeClock: View {
+    let message: MailMessage
+    let columns: InboxColumns
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            Text(message.date.formatted(columns.clock.format))
+                .font(.system(size: 11.5).monospacedDigit())
+            if !Calendar.current.isDateInToday(message.date) {
+                Text(message.date, format: .dateTime.month(.abbreviated).day())
+                    .font(.system(size: 10.5))
+            }
+        }
+        .foregroundStyle(MailColor.secondary)
+        .frame(width: columns.clock.width, alignment: .trailing)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(message.date.formatted(date: .complete, time: .shortened))
+    }
+}
+#endif
+
 private struct MessageTime: View {
     let date: Date
     var body: some View {
         Text(date, format: Calendar.current.isDateInToday(date) ?
              .dateTime.hour().minute() : .dateTime.month(.abbreviated).day().hour().minute())
-            .font(.footnote.monospacedDigit()).foregroundStyle(MailColor.secondary).fixedSize()
+            .font(.footnote.monospacedDigit()).foregroundStyle(MailColor.secondary)
+            #if os(macOS)
+            .fixedSize()
+            #else
+            .fixedSize(horizontal: false, vertical: true)
+            #endif
     }
 }
 
 struct ReaderControls: View {
     @Environment(Workspace.self) private var model
     let row: MailRow
+    var includesFiling = true
     var body: some View {
         HStack(spacing: 6) {
-            tool("Archive", "archivebox", .archive)
-            tool("Snooze", "clock", .snooze)
+            if includesFiling {
+                tool("Archive", "archivebox", .archive)
+                tool("Snooze", "clock", .snooze)
+            }
             tool(row.starred ? "Remove star" : "Star", row.starred ? "star.fill" : "star", .star)
             Menu {
                 Button(row.unread ? "Mark as read" : "Mark as unread") { SwipeCommand.read.run(row, in: model) }
@@ -210,6 +327,11 @@ struct ReaderControls: View {
                     Button("Use automatic group") { model.classify(nil, key: row.id) }
                 }
                 Divider()
+                if model.selection == row.id, let text = MailMessage.textForSharing(in: model.messages, key: row.id) {
+                    ShareLink(item: text, preview: SharePreview("Message text")) {
+                        Label("Share latest message", systemImage: "square.and.arrow.up")
+                    }
+                }
                 Button("Summarize") { model.summarize() }.disabled(model.summaryLoading || model.messages.isEmpty)
                 Button("AI settings") { model.setupAccount = row.accountId; model.sheet = .ai }
                 Divider()
@@ -251,16 +373,67 @@ struct ReplyTools: View {
     @Environment(Workspace.self) private var model
     let row: MailRow
 
+    #if os(iOS)
+    var body: some View {
+        let account = model.accounts.first { $0.id == row.accountId }
+        let latest = model.messages.last { $0.folder != "drafts" }
+        let disabled = account == nil || model.engine == nil || latest == nil
+            || model.working || model.selection != row.id || model.replyReview != nil
+            || model.editor != nil || model.pendingEditor != nil
+        let showAll = !directReplyOnly(latest, account: account)
+        ViewThatFits(in: .horizontal) {
+            actions(account, showAll: showAll)
+            actions(account, showAll: showAll).labelStyle(.iconOnly)
+        }
+        .font(.callout.weight(.medium))
+        .foregroundStyle(MailColor.read).buttonStyle(.plain)
+        .disabled(disabled).opacity(disabled ? 0.45 : 1)
+    }
+
+    private func directReplyOnly(_ message: MailMessage?, account: MailAccount?) -> Bool {
+        guard let message, let account, message.folder != "sent",
+              message.to.count == 1, message.cc.isEmpty, message.bcc?.isEmpty != false,
+              message.to[0].caseInsensitiveCompare(account.email) == .orderedSame,
+              message.from.contains("@"), account.email.contains("@") else { return false }
+        return !([account.email] + account.aliases).contains {
+            $0.caseInsensitiveCompare(message.from) == .orderedSame
+        }
+    }
+
+    private func actions(_ account: MailAccount?, showAll: Bool) -> some View {
+        HStack(spacing: 12) {
+            Button { model.compose(.reply) } label: {
+                VStack(spacing: 1) {
+                    ViewThatFits(in: .horizontal) {
+                        Label("Reply", systemImage: "arrowshape.turn.up.left").labelStyle(.titleAndIcon)
+                        Text("Reply")
+                    }.fontWeight(.semibold)
+                    if let account {
+                        Text(verbatim: account.shortName).font(.caption)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .frame(minWidth: 90, maxWidth: .infinity, minHeight: 48)
+                .foregroundStyle(MailColor.paper)
+                .background(MailColor.focus, in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("reply").accessibilityLabel("Reply")
+            .accessibilityValue(account.map { $0.sample ? "\($0.shortName), \($0.email)" : $0.email } ?? "")
+            if showAll {
+                action("Reply all", icon: "arrowshape.turn.up.left.2", id: "replyAll") { model.compose(.replyAll) }
+            }
+            action("Forward", icon: "arrowshape.turn.up.right", id: "forward") { model.compose(.forward) }
+        }
+    }
+    #else
     var body: some View {
         ViewThatFits(in: .horizontal) {
             actions
             actions.labelStyle(.iconOnly)
         }
-        #if os(macOS)
         .font(.system(size: 13, weight: .medium))
-        #else
-        .font(.callout.weight(.medium))
-        #endif
         .foregroundStyle(.primary).buttonStyle(.plain)
         .disabled(model.messages.isEmpty || model.working || model.selection != row.id)
     }
@@ -272,6 +445,7 @@ struct ReplyTools: View {
             action("Forward", icon: "arrowshape.turn.up.right", id: "forward") { model.compose(.forward) }
         }
     }
+    #endif
 
     private func action(_ title: String, icon: String, id: String, run: @escaping () -> Void) -> some View {
         Button(action: run) {
@@ -281,7 +455,7 @@ struct ReplyTools: View {
                 .frame(height: 32).padding(.trailing, 22)
                 .foregroundStyle(id == "reply" ? MailColor.focus : MailColor.read)
                 #else
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .frame(minWidth: 44, minHeight: 44)
                 #endif
                 .contentShape(Rectangle())
         }
@@ -337,46 +511,102 @@ struct MessageCard: View {
     @State private var document: FileExport?
     @State private var fileName = ""
     @State private var exporting = false
-    var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                if let collapse {
-                    Button(action: collapse) {
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
-                            #if os(macOS)
-                            .frame(width: 18, height: 20)
-                            #else
-                            .frame(width: 44, height: 44)
-                            #endif
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Collapse message from " + record.sender)
-                    .accessibilityIdentifier("history." + record.id)
-                }
-                Button { showDetails.toggle() } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(verbatim: record.sender).lineLimit(2).font(.body.weight(.semibold))
-                            .foregroundStyle(MailColor.ink).layoutPriority(1)
-                        #if os(macOS)
-                        if record.sender != record.from {
-                            Text(verbatim: record.from).font(.callout)
-                                .lineLimit(1).truncationMode(.middle)
-                        }
-                        #endif
-                        Image(systemName: showDetails ? "chevron.up" : "chevron.down")
-                            .font(.caption.weight(.medium))
-                    }.foregroundStyle(MailColor.secondary).touchTarget().contentShape(Rectangle())
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var textSize
+    #endif
+    #if os(macOS)
+    @Environment(\.inboxColumns) private var columns
+
+    private func wideHeader(_ columns: InboxColumns) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            EnvelopeClock(message: record, columns: columns)
+            if let collapse {
+                Button(action: collapse) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .medium)).foregroundStyle(MailColor.secondary)
+                        .frame(width: 26, height: 22).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("From \(record.sender), \(record.from)")
-                .accessibilityHint(showDetails ? "Hide message details" : "Show message details")
-                Spacer(minLength: 0)
-                MessageTime(date: record.date)
+                .accessibilityLabel("Collapse message from " + record.sender)
+                .accessibilityIdentifier("history." + record.id)
+            } else {
+                Color.clear.frame(width: 26, height: 1)
             }
+            Button { showDetails.toggle() } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    Text(verbatim: record.sender).font(.body.weight(.semibold)).lineLimit(2)
+                        .foregroundStyle(MailColor.ink)
+                        .frame(width: columns.senderWidth, alignment: .leading)
+                        .padding(.trailing, columns.afterSender)
+                    Text(verbatim: record.from).font(.callout)
+                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: showDetails ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .medium)).padding(.leading, 6)
+                }
+                .foregroundStyle(MailColor.secondary).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("From \(record.sender), \(record.from)")
+            .accessibilityHint(showDetails ? "Hide message details" : "Show message details")
+        }
+        .padding(.leading, columns.time - columns.subject)
+    }
+    #endif
+
+    private func narrowHeader(inlineTime: Bool = true) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            if let collapse {
+                Button(action: collapse) {
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
+                        #if os(macOS)
+                        .frame(width: 18, height: 20)
+                        #else
+                        .frame(width: 44, height: 44)
+                        #endif
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Collapse message from " + record.sender)
+                .accessibilityIdentifier("history." + record.id)
+            }
+            Button { showDetails.toggle() } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: record.sender).lineLimit(2).font(.body.weight(.semibold))
+                        .foregroundStyle(MailColor.ink).layoutPriority(1)
+                    #if os(macOS)
+                    if record.sender != record.from {
+                        Text(verbatim: record.from).font(.callout)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    #endif
+                    Image(systemName: showDetails ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.medium))
+                }.foregroundStyle(MailColor.secondary).touchTarget().contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("From \(record.sender), \(record.from)")
+            .accessibilityHint(showDetails ? "Hide message details" : "Show message details")
+            Spacer(minLength: 0)
+            if inlineTime { MessageTime(date: record.date) }
+        }
+        #if os(macOS)
+        .padding(.leading, collapse == nil ? 0 : -26)
+        #endif
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
             #if os(macOS)
-            .padding(.leading, collapse == nil ? 0 : -26)
+            if let columns { wideHeader(columns) } else { narrowHeader() }
+            #else
+            ViewThatFits(in: .horizontal) {
+                narrowHeader()
+                VStack(alignment: .leading, spacing: 0) {
+                    narrowHeader(inlineTime: false)
+                    MessageTime(date: record.date)
+                }
+            }
             #endif
             if showDetails {
                 VStack(alignment: .leading, spacing: 6) {
@@ -405,13 +635,33 @@ struct MessageCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             ForEach(record.attachments.indices, id: \.self) { index in
                 Button { save(index) } label: {
+                    #if os(macOS)
                     HStack(spacing: 9) {
-                        Image(systemName: "doc.text").foregroundStyle(ComposerStyle.accent)
+                        Image(systemName: "doc.text").foregroundStyle(MailColor.secondary)
                         Text(record.attachments[index].name).lineLimit(1).truncationMode(.middle)
-                        Text("Save").foregroundStyle(MailColor.focus)
+                        Text("Save").foregroundStyle(MailColor.ink)
                     }.font(.callout.weight(.medium)).frame(minHeight: 32).touchTarget()
                         .contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(downloading).accessibilityHint("Save attachment to a location you choose")
+                    #else
+                    let layout = textSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                        : AnyLayout(HStackLayout(spacing: 10))
+                    layout {
+                        Label(record.attachments[index].name, systemImage: "doc.text")
+                            .foregroundStyle(MailColor.read).multilineTextAlignment(.leading)
+                            .lineLimit(3).truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("Save").foregroundStyle(MailColor.focus).fixedSize()
+                    }
+                    .font(.callout.weight(.medium)).padding(.horizontal, 12).padding(.vertical, 8)
+                    .frame(minHeight: 48)
+                    .background(MailColor.field, in: RoundedRectangle(cornerRadius: 10))
+                    .contentShape(Rectangle())
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Save " + record.attachments[index].name)
+                    #endif
+                }.buttonStyle(.plain).disabled(downloading || model.engine == nil)
+                    .accessibilityHint("Save attachment to a location you choose")
             }
             let visibleLabels = record.labels.filter { !$0.hasPrefix("spoke:") }
             if !visibleLabels.isEmpty {

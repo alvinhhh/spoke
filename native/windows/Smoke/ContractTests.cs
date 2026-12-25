@@ -20,7 +20,10 @@ internal static class ContractTests
         ("Google sign-in ends its session", GoogleSession),
         ("edits during a slow removal", SlowRemoval),
         ("interrupted mailbox removal", InterruptedRemoval), ("removal and sign-in", RemoveAndSignIn),
-        ("compose sender and thread", ComposeRules), ("proposal applied once", ProposalApplied),
+        ("compose sender and thread", ComposeRules), ("saved reply continued or replaced", SavedReplies),
+        ("saved reply after a sender choice", SavedReplySender), ("saved reply that is gone or foreign", SavedReplyRefused),
+        ("another reply in the conversation", OtherReplies), ("another reply that is unknown or foreign", OtherReplyRefused),
+        ("original of a reply", ReplyOriginal), ("proposal applied once", ProposalApplied),
         ("stale proposal", ProposalStale), ("edits during a proposal", ProposalRace), ("suggestion sources and access", SuggestionAccess),
         ("snippet requests stay in one mailbox", SnippetRequests), ("snippet text survives problems", SnippetProblems),
         ("snippet deletion and undo", SnippetUndo), ("snippet inserted as one edit", SnippetInserted)
@@ -115,6 +118,7 @@ internal static class ContractTests
     {
         string[] codes = ["invalid", "unavailable", "conflict", "uncertain", "wrongAccount", "offline", "unauthorized", "unsent",
             "storage", "internal", "denied", "rateLimited", "chooseSender", "tooLarge", "changed", "suggestionsOff", "snippetName", "snippetText",
+            "originalGone", "originalChanged",
             "snippetHidden", "snippetLimit", "snippetTaken", "snippetChanged", "snippetGone", "address", "unregistered", "providerBridge",
             "providerClosed", "providerSignIn", "addressInUse", "certificate", "serverNames", "serverUsers", "serverPassword", "serverOffline",
             "serverRefused", "serverDenied", "serverInvalid", "serverUnsupported", "trackingAddress", "trackingBusy", "trackingUnknown", "trackingUnsaved",
@@ -700,6 +704,242 @@ internal static class ContractTests
         await Fails("wrongAccount", () => Composition.Start(wrong, Work, ComposeMode.Reply, "t", null, _ => Task.FromResult<string?>(null)));
         await using var foreign = new Mail(new Script().On("compose", _ => NewDraft(null)));
         await Fails("wrongAccount", () => Composition.Start(foreign, Home, ComposeMode.New, null, null, _ => Task.FromResult<string?>(null)));
+    }
+
+    private static Task<string?> NoSender(string[] _) => throw new InvalidOperationException("Asked for a sender");
+    private static Task<SavedReply> NoQuestion() => throw new InvalidOperationException("Asked about a saved reply");
+    private static Task<bool> NoWarning(ReplyWarning _) => throw new InvalidOperationException("Warned about another reply");
+
+    private static async Task SavedReplies()
+    {
+        var stored = NewDraft(revision: 3) with { Body = "Saved text" };
+        var start = new ReplyStart(stored, true, false);
+        var calls = new List<string>();
+        JsonElement asked = default;
+        await using var mail = new Mail(new Script()
+            .On("beginReply", r => { calls.Add("beginReply"); asked = r.Clone(); return start; })
+            .On("compose", r =>
+            {
+                calls.Add("compose");
+                That(Field<ComposeMode>(r, "mode") == ComposeMode.ReplyAll && Field<string>(r, "threadId") == "t", "A new reply keeps the mode");
+                return NewDraft() with { Id = "d2" };
+            })
+            .On("identity", _ => "sam@work.example"));
+        Task<Draft?> Reply(Func<Task<SavedReply>> ask, ComposeMode mode = ComposeMode.ReplyAll)
+        {
+            calls.Clear();
+            return Composition.Reply(mail, Work, mode, "t", null, NoSender, ask, NoWarning);
+        }
+
+        var resumed = await Reply(NoQuestion, ComposeMode.Reply);
+        That(resumed is { Id: "d1", Body: "Saved text", Revision: 3 } && calls is ["beginReply"], "The same recipients open without a question");
+        That(asked.GetProperty("mode").GetString() == "reply" && Field<string>(asked, "accountId") == "w" && Field<string>(asked, "threadId") == "t" &&
+            !asked.TryGetProperty("sender", out _), "The request names the mailbox, thread and mode, and no sender");
+        var form = await Form.Open(mail, resumed!);
+        await Dispatcher.Settle();
+        That(form.Body.Text == "Saved text" && !form.Session.Dirty && form.Session.Saved == 3, "A resumed reply is already saved");
+
+        start = new(NewDraft(), false, false);
+        That(await Reply(NoQuestion) is { Revision: 0 } && calls is ["beginReply"] && asked.GetProperty("mode").GetString() == "replyAll",
+            "Without a saved reply a new one starts");
+
+        start = new(stored, false, true);
+        await Fails("conflict", () => Reply(NoQuestion));
+        start = new(stored, true, true);
+        That(await Reply(() => Task.FromResult(SavedReply.Cancel)) == null && calls is ["beginReply"], "Cancel opens nothing");
+        That(await Reply(() => Task.FromResult(SavedReply.New)) is { Id: "d2", Revision: 0 } && calls is ["beginReply", "compose"],
+            "New reply composes once");
+        That(await Reply(() => Task.FromResult(SavedReply.Continue)) is { Id: "d1", Body: "Saved text", Revision: 3 } &&
+            calls is ["beginReply", "beginReply"], "Continue checks the saved reply again and opens it");
+    }
+
+    private static async Task SavedReplySender()
+    {
+        var senders = new List<string?>();
+        object? Sent(JsonElement r, Func<object> reply)
+        {
+            var sender = r.TryGetProperty("sender", out var value) ? value.GetString() : null;
+            senders.Add(sender);
+            return sender == null ? throw new MailException("chooseSender") : reply();
+        }
+        await using var mail = new Mail(new Script()
+            .On("beginReply", r => Sent(r, () => new ReplyStart(NewDraft(revision: 1), true, true)))
+            .On("compose", r => Sent(r, () => NewDraft() with { Id = "d2" })));
+        int choices = 0;
+        Task<string?> Studio(string[] offered) { choices++; return Task.FromResult<string?>(offered[1]); }
+        const string studio = "studio@work.example";
+        var fresh = await Composition.Reply(mail, Work, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.New), NoWarning);
+        That(fresh?.Id == "d2" && choices == 1 && senders is [null, studio, studio], "A new reply keeps the chosen address");
+        choices = 0;
+        senders.Clear();
+        var kept = await Composition.Reply(mail, Work, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.Continue), NoWarning);
+        That(kept?.Id == "d1" && choices == 1 && senders is [null, studio, studio], "The second check uses it too");
+        senders.Clear();
+        fresh = await Composition.Reply(mail, Work, ComposeMode.Reply, "t", studio, NoSender, () => Task.FromResult(SavedReply.New), NoWarning);
+        That(fresh?.Id == "d2" && senders is [studio, studio], "So does one that was given");
+        senders.Clear();
+        That(await Composition.Reply(mail, Work, ComposeMode.Reply, "t", null, _ => Task.FromResult<string?>(null), NoQuestion, NoWarning) == null &&
+            senders is [null], "Without an address nothing opens");
+    }
+
+    private static async Task SavedReplyRefused()
+    {
+        var begun = NewDraft(revision: 1);
+        Func<ReplyStart>? later = null;
+        bool answered = false;
+        await using var mail = new Mail(new Script().On("beginReply", _ => answered ? later!() : new ReplyStart(begun, true, true)));
+        Task<Draft?> Reply(Account account, Func<Task<SavedReply>> ask) =>
+            Composition.Reply(mail, account, ComposeMode.Reply, "t", null, NoSender, ask, NoWarning);
+        async Task Refused(string code, Func<ReplyStart> then)
+        {
+            (later, answered) = (then, false);
+            await Fails(code, () => Reply(Work, () => { answered = true; return Task.FromResult(SavedReply.Continue); }));
+            answered = false;
+        }
+        await Fails("wrongAccount", () => Reply(Home, NoQuestion));
+        await Refused("conflict", () => new(begun, false, false));
+        await Refused("conflict", () => new(begun, false, false, "drafts"));
+        await Refused("conflict", () => new(begun, true, true, "outbox"));
+        await Refused("conflict", () => new(begun with { Id = "d9" }, true, true));
+        await Refused("conflict", () => new(begun with { Revision = 2 }, true, true));
+        await Refused("conflict", () => new(begun with { AccountId = "h" }, true, true));
+        await Refused("conflict", () => new(begun with { Bcc = "proof@print.example" }, true, true));
+        await Refused("conflict", () => new(begun with { ThreadId = "other" }, true, true));
+        await Refused("conflict", () => throw new MailException("chooseSender"));
+        await Refused("storage", () => throw new MailException("storage"));
+        begun = NewDraft("other", 1);
+        await Fails("wrongAccount", () => Reply(Work, NoQuestion));
+        await using var offline = new Mail(new Script().On("beginReply", _ => throw new MailException("storage")));
+        await Fails("storage", () => Composition.Reply(offline, Work, ComposeMode.Reply, "t", null, NoSender, NoQuestion, NoWarning));
+    }
+
+    private static async Task OtherReplies()
+    {
+        ReplyStart Decoded(object data) => Wire.Decode<ReplyStart>(Wire.Encode(new { ok = true, data }));
+        That(Decoded(new { draft = NewDraft(), resumed = false, recipientsChanged = false }).OtherReply == null &&
+            Decoded(new { draft = NewDraft(), resumed = false, recipientsChanged = false, otherReply = "outbox" }).OtherReply == "outbox",
+            "The other reply is optional");
+
+        const string studio = "studio@work.example";
+        string state = "";
+        var calls = new List<string>();
+        object? Sent(JsonElement r, Func<object> reply)
+        {
+            calls.Add(Field<string>(r, "op"));
+            That(Field<ComposeMode>(r, "mode") == ComposeMode.ReplyAll && Field<string>(r, "accountId") == "w" && Field<string>(r, "threadId") == "t",
+                "Every request names the mailbox, thread and mode");
+            if (!r.TryGetProperty("sender", out var sender)) throw new MailException("chooseSender");
+            That(sender.GetString() == studio, "The chosen address stays");
+            return reply();
+        }
+        await using var mail = new Mail(new Script()
+            .On("beginReply", r => Sent(r, () => new ReplyStart(NewDraft(), false, false, state)))
+            .On("compose", r => Sent(r, () => NewDraft() with { Id = "d2" })));
+        int choices = 0;
+        ReplyWarning? shown = null;
+        Task<Draft?> Reply(bool another)
+        {
+            (choices, shown) = (0, null);
+            calls.Clear();
+            return Composition.Reply(mail, Work, ComposeMode.ReplyAll, "t", null, offered =>
+            {
+                choices++;
+                return Task.FromResult<string?>(offered[1]);
+            }, NoQuestion, warning =>
+            {
+                That(shown == null, "One question");
+                shown = warning;
+                return Task.FromResult(another);
+            });
+        }
+
+        foreach (var (name, outbox, places) in new (string, bool, string[])[]
+        {
+            ("drafts", false, ["Drafts"]), ("outbox", true, ["Outbox"]), ("uncertain", true, ["Outbox"]), ("withdrawn", false, ["Drafts", "Sent"])
+        })
+        {
+            state = name;
+            That(await Reply(false) == null && calls is ["beginReply", "beginReply"] && choices == 1, $"Nothing opens without a yes ({name})");
+            That(shown is { } warning && warning.Outbox == outbox && places.All(warning.Text.Contains), $"The warning leads to the other reply ({name})");
+            That(await Reply(true) is { Id: "d2", Revision: 0 } && shown != null && calls is ["beginReply", "beginReply", "compose"] && choices == 1,
+                $"New reply composes once from the same address ({name})");
+        }
+    }
+
+    private static async Task OtherReplyRefused()
+    {
+        var start = new ReplyStart(NewDraft(), false, false);
+        int composed = 0;
+        var fresh = NewDraft() with { Id = "d2" };
+        await using var mail = new Mail(new Script().On("beginReply", _ => start).On("compose", _ => { composed++; return fresh; }));
+        Task<Draft?> Reply(Account account, Func<ReplyWarning, Task<bool>> another) =>
+            Composition.Reply(mail, account, ComposeMode.Reply, "t", null, NoSender, NoQuestion, another);
+        foreach (var unknown in new[] { "", "Drafts", "sent", "0", "drafts, outbox" })
+        {
+            start = start with { OtherReply = unknown };
+            await Fails("native", () => Reply(Work, NoWarning));
+        }
+        foreach (var state in new[] { "drafts", "outbox", "uncertain", "withdrawn" })
+        {
+            start = new(NewDraft(), true, false, state);
+            await Fails("conflict", () => Reply(Work, NoWarning));
+            start = new(NewDraft(), false, true, state);
+            await Fails("conflict", () => Reply(Work, NoWarning));
+            start = new(NewDraft(), false, false, state);
+            await Fails("wrongAccount", () => Reply(Home, NoWarning));
+            start = new(NewDraft("other"), false, false, state);
+            await Fails("wrongAccount", () => Reply(Work, NoWarning));
+        }
+        start = new(NewDraft(revision: 3), false, false, "outbox");
+        await Fails("conflict", () => Reply(Work, NoWarning));
+        That(composed == 0, "A refused start composes nothing");
+        start = new(NewDraft(), false, false, "drafts");
+        fresh = NewDraft(revision: 2);
+        await Fails("conflict", () => Reply(Work, _ => Task.FromResult(true)));
+        fresh = NewDraft() with { Id = "d2" };
+        foreach (var foreign in new[] { fresh with { AccountId = "h" }, fresh with { ThreadId = "other" } })
+        {
+            fresh = foreign;
+            await Fails("wrongAccount", () => Reply(Work, _ => Task.FromResult(true)));
+        }
+    }
+
+    private static async Task ReplyOriginal()
+    {
+        const string text = "<img src=\"https://images.example/a.png\"> Can you confirm?";
+        var asked = new List<string>();
+        Func<object> answer = () => new ReplySource(NewMessage("m1", text), 1);
+        await using var mail = new Mail(new Script().On("replySource", r => { asked.Add(r.GetRawText()); return answer(); }));
+        Task<ReplySource> Read() => mail.ReplySource(new("w", "t"), "d1");
+
+        var original = await Read();
+        That(asked is ["""{"op":"replySource","accountId":"w","threadId":"t","draftId":"d1"}"""], "One request names the mailbox, thread and draft");
+        That(original.Message is { Id: "m1", From: "kim@client.example", SenderName: "Kim", Subject: "Quote", At: Start } message &&
+            message.Body == text, "The message arrives whole, and markup stays text");
+        That(original.NewerNotice == "1 newer message in this conversation", "One newer message");
+        That((original with { Newer = 0 }).NewerNotice == "" && (original with { Newer = 3 }).NewerNotice == "3 newer messages in this conversation",
+            "None and several");
+
+        foreach (var foreign in new[] { NewMessage("m1") with { AccountId = "h" }, NewMessage("m1") with { ThreadId = "other" }, NewMessage("") })
+        {
+            answer = () => new ReplySource(foreign, 0);
+            await Fails("wrongAccount", Read);
+        }
+        answer = () => new ReplySource(NewMessage("m1") with { Folder = "drafts" }, 0);
+        await Fails("originalChanged", Read);
+        answer = () => new ReplySource(NewMessage("m1"), -1);
+        await Fails("originalChanged", Read);
+        answer = () => throw new MailException("unavailable");
+        await Fails("originalGone", Read);
+        answer = () => throw new MailException("conflict");
+        await Fails("originalChanged", Read);
+        answer = () => throw new MailException("storage");
+        await Fails("storage", Read);
+        answer = () => new { message = NewMessage("m1") };
+        bool refused = false;
+        try { await Read(); }
+        catch (JsonException) { refused = true; }
+        That(refused, "A missing count is not taken for none");
     }
 
     // Stores drafts by revision and binds one proposal, as applySuggestion is specified.

@@ -115,27 +115,27 @@ class ConversationTest {
 
     @Test fun replyNamesTheMailbox() {
         open()
-        reply.assertIsDisplayed().assert(hasText("Northwind"))
+        reply.assertIsDisplayed().assert(hasText("Work"))
         rule.onNodeWithText("Account: ", substring = true).assertDoesNotExist()
     }
 
     @Test fun replyShowsTheWholeAddressWhenMailboxesShareAName() {
         open { accounts.replaceAll { if (it.id == "personal") it.copy(email = "sam@northwind.example") else it } }
         rule.onNodeWithText("Account: alex@northwind.example").assertIsDisplayed()
-        reply.assertIsDisplayed().assert(hasText("Northwind").not())
+        reply.assertIsDisplayed().assert(hasText("Work").not())
     }
 
     @Test fun replyBarStaysUsableAtTheLargestTextSize() {
         RuntimeEnvironment.setFontScale(2f)
         open()
-        rule.onNodeWithText("Account: Northwind").assertIsDisplayed()
+        rule.onNodeWithText("Account: Work").assertIsDisplayed()
         reply.assertIsDisplayed()
         rule.onNode(hasText("Forward") and hasClickAction()).assertIsDisplayed()
     }
 
     @Test fun oneMailboxNeedsNoName() {
         open { accounts.removeAll { it.id == "personal" }; messages.removeAll { it.accountId == "personal" } }
-        reply.assertIsDisplayed().assert(hasText("Northwind").not())
+        reply.assertIsDisplayed().assert(hasText("Work").not())
         rule.onNodeWithText("Account: ", substring = true).assertDoesNotExist()
     }
 }

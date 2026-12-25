@@ -1,0 +1,71 @@
+package org.spoke.mail
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
+import org.junit.Assert.*
+import org.junit.Test
+
+class ComposerBodyTest {
+    private val quiet = Color.Gray
+    private val style = bodyStyle(quiet)
+
+    private fun checkBody(message: String, suffix: String = "") {
+        val input = AnnotatedString(message + suffix)
+        val result = style.filter(input)
+        assertEquals(input.text, result.text.text)
+        for (offset in 0..input.length) {
+            assertEquals(offset, result.offsetMapping.originalToTransformed(offset))
+            assertEquals(offset, result.offsetMapping.transformedToOriginal(offset))
+        }
+        if (suffix.isEmpty()) assertSame(input, result.text)
+        else {
+            val range = result.text.spanStyles.single()
+            assertEquals(message.length, range.start)
+            assertEquals(input.length, range.end)
+            assertEquals(SpanStyle(color = quiet), range.item)
+        }
+    }
+
+    @Test fun plainAndEmptyBodiesKeepTheirOriginalStyle() {
+        checkBody("")
+        checkBody("Hi Alex,\n\nPlease go ahead -- thanks.\n")
+        checkBody("Cafe\u0301 ☕ 🌱")
+    }
+
+    @Test fun longWhitespaceInAPasteDoesNotTurnPlainTextIntoASignature() {
+        val gap = " ".repeat(32_768)
+        val body = "Hi$gap\nMaya"
+        assertEquals(body.length, BodyParts.messageEnd(body))
+        assertEquals(body.length, BodyParts.messageEnd(body + gap + "\n\n-- \nAlex"))
+        assertEquals("Hi", BodyParts("Hi\n\n-- \nAlex").message)
+    }
+
+    @Test fun signatureColorBeginsAtTheEditableBoundary() {
+        checkBody("", "\n\n-- \nAlex")
+        checkBody("", "--\nAlex")
+        checkBody("Cafe\u0301 🌱", "\r\n\r\n-- \r\nAndre\u0301")
+        checkBody("Go ahead.", "\n\n—\nAlex")
+    }
+
+    @Test fun forwardedTextAndAnyPrecedingSignatureShareOneRange() {
+        val forward = "\n\n---------- Forwarded message ----------\nFrom: Maya\n\nQuote 🌻"
+        checkBody("See below.", forward)
+        checkBody("See below.", "\n\n-- \nAlex$forward")
+        checkBody("", "-----Original Message-----\nFrom: Maya")
+    }
+
+    @Test fun existingSpansSurviveAcrossTheBoundary() {
+        val input = buildAnnotatedString {
+            append("Hi\n\n-- \nAlex")
+            addStyle(SpanStyle(textDecoration = TextDecoration.Underline), 1, length)
+        }
+        val display = style.filter(input).text
+        assertEquals(input.text, display.text)
+        assertEquals(input.spanStyles.single(), display.spanStyles.first())
+        assertEquals(2, display.spanStyles.last().start)
+        assertEquals(quiet, display.spanStyles.last().item.color)
+    }
+}

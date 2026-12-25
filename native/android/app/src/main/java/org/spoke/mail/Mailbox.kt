@@ -173,22 +173,25 @@ internal class Mailbox(
         }
     }
 
+    // A list refresh can finish while paused without updating the open thread or editor.
+    private var watchedVersion: Long? = null
+
     /** Notices changes made by syncing, background work or another window. */
     private suspend fun watch() {
-        var seen = page?.version ?: 0
+        if (watchedVersion == null) watchedVersion = page?.version ?: 0
         while (true) {
             delay(POLL)
             // A day can have ended. Sample mail has no sync that would notice.
             if (now() / 60 != minute / 60) { minute = now(); records.refresh(); alerts?.refresh() }
             try {
                 if (sample) engine.tick()
-                val changes = engine.changes(seen)
-                if (changes.version != seen) {
-                    seen = changes.version
+                val changes = engine.changes(checkNotNull(watchedVersion))
+                if (changes.version != watchedVersion) {
                     alerts?.refresh()
                     if (opened != null && (changes.reset || opened in changes.keys)) loadThread()
                     editor?.threadChanged()
                     loadBoxes()
+                    watchedVersion = changes.version
                 } else if (outbox.isNotEmpty()) {
                     // Waiting for a scheduled send needn't reread every draft excerpt.
                     val view = draftView

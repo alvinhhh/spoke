@@ -49,31 +49,35 @@ internal val DraftRow.copies get() = when {
 private val DraftRow.recipient get() = to.ifBlank { copies ?: "No recipient" }
 private val DraftRow.title get() = subject.ifBlank { "No subject" }
 
-internal fun DraftRow.spokenParts(account: String?, time: String) = listOfNotNull(
+internal fun DraftRow.spokenLabel(account: String?, time: String) = listOfNotNull(
     account, recipient, copies?.takeIf { to.isNotBlank() }, title, preview, time, "Has files".takeIf { hasAttachments },
-)
+).joinToString(", ")
 
 internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
     problem(vm)
     val drafts = vm.shownDrafts
     if (drafts.isEmpty() && vm.boxProblem == null) item("empty") { Empty("No drafts") }
     items(drafts, { arrayListOf(it.accountId, it.id) }) { draft ->
-        Column(Modifier.animateItem(fadeOutSpec = null).fillMaxWidth().clickable(onClickLabel = "Edit draft") { vm.edit(draft) }.padding(horizontal = Edge)) {
+        Column(Modifier.animateItem(fadeOutSpec = null).fillMaxWidth()) {
             val fullTime = clock.full(draft.updated)
-            val account = vm.labels[draft.accountId]
+            val account = vm.listAccountName(draft.accountId)
             Entry(vm, draft.accountId, draft.recipient, draft.title,
-                Modifier.clearAndSetSemantics {
-                    // Merge with any delivery warning on the row instead of overriding it.
-                    this[SemanticsProperties.Text] = draft.spokenParts(account, fullTime).map { AnnotatedString(it) }
-                },
+                Modifier.clickable(onClickLabel = "Edit draft", role = Role.Button) { vm.edit(draft) }
+                    .padding(horizontal = Edge)
+                    .clearAndSetSemantics {
+                        // Android reads only the first text item. Keep the row in one utterance.
+                        this[SemanticsProperties.Text] = listOf(AnnotatedString(draft.spokenLabel(account, fullTime)))
+                    },
                 preview = draft.preview, copies = draft.copies?.takeIf { draft.to.isNotBlank() },
                 time = clock.brief(draft.updated, vm.minute), fullTime = fullTime, files = draft.hasAttachments)
+            // Warnings and their actions remain separate from the button that opens the draft.
+            val inset = Modifier.padding(horizontal = Edge)
             when (vm.trouble(draft.accountId, draft.id)) {
-                "conflict" -> Problem("Also changed on another device. Open it to choose a version.")
-                "missing" -> Problem(MISSING_DRAFT, action = "Upload again", other = "Open Sent" to { vm.openSent(draft.accountId) }) {
+                "conflict" -> Problem("Also changed on another device. Open it to choose a version.", inset)
+                "missing" -> Problem(MISSING_DRAFT, inset, action = "Upload again", other = "Open Sent" to { vm.openSent(draft.accountId) }) {
                     vm.upload(draft.accountId, draft.id)
                 }
-                "rejected" -> Problem(REJECTED_DRAFT)
+                "rejected" -> Problem(REJECTED_DRAFT, inset)
             }
         }
     }
@@ -83,7 +87,7 @@ internal fun LazyListScope.outbox(vm: Mailbox, clock: Clock) {
     problem(vm)
     val waiting = vm.shownOutbox
     if (waiting.isEmpty() && vm.boxProblem == null) item("empty") { Empty("Nothing waiting to send") }
-    items(waiting, { it.draftId }) { item -> OutboxItem(vm, item, clock, Modifier.animateItem()) }
+    items(waiting, { arrayListOf(it.accountId, it.draftId, it.ticket) }) { item -> OutboxItem(vm, item, clock, Modifier.animateItem()) }
 }
 
 private fun LazyListScope.problem(vm: Mailbox) {

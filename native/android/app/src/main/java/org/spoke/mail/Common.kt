@@ -61,10 +61,20 @@ internal val Edge = 24.dp
     Text(text, modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
 
-/** Names the mailbox that received or sends the mail. The color only repeats what the name says. */
+/** Keep full addresses when two mailboxes would have the same name, even in sample mail. */
+internal fun Mailbox.listAccountName(id: String): String {
+    val name = labels[id].orEmpty()
+    if (!sample || '@' in name || name.isEmpty()) return name
+    return when (id) {
+        "work" -> "Work"
+        "personal" -> "Personal"
+        else -> name
+    }
+}
+
 @Composable internal fun AccountName(vm: Mailbox, id: String, modifier: Modifier = Modifier,
-                                     style: TextStyle = MaterialTheme.typography.labelMedium) =
-    Text(vm.labels[id].orEmpty(), modifier, vm.nameColor(id), style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                     style: TextStyle = MaterialTheme.typography.bodySmall) =
+    Text(vm.listAccountName(id), modifier, MaterialTheme.colorScheme.onSurfaceVariant, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
 
 /** Shows the name of a control that is only an icon when someone holds it. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -99,19 +109,22 @@ internal val Edge = 24.dp
                                hasDraft: Boolean = false, copies: String? = null) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    val large = LocalDensity.current.fontScale >= 1.5f
+    val scale = LocalDensity.current.fontScale
+    val large = scale >= 1.5f
     val lines = if (large) 2 else 1
-    val named = vm.filter == null && vm.accounts.size > 1
+    val name = if (vm.filter == null && vm.accounts.size > 1) vm.listAccountName(accountId) else ""
+    // Split panes are at least 360dp wide. Keep the sender readable when the metadata would crowd it.
+    val separate = large || name.isNotEmpty() && (name.length > 12 || '@' in name ||
+        minOf(LocalConfiguration.current.screenWidthDp, 360) < 320 * scale)
     @Composable fun Time() { if (time.isNotEmpty()) Text(time, Modifier.semantics { contentDescription = fullTime }, quiet,
         style = type.bodySmall.copy(fontFeatureSettings = "tnum"), maxLines = 1) }
-    @Composable fun Account(modifier: Modifier = Modifier) { if (named) AccountName(vm, accountId, modifier) }
     @Composable fun Marks() {
         if (files) Icon(Symbols.Attach, "Has files", Modifier.size(16.dp), tint = quiet)
-        if (starred) Icon(Icons.Default.Star, "Starred", Modifier.size(16.dp), tint = quiet)
+        if (starred) Icon(Icons.Default.Star, "Starred", Modifier.size(16.dp), tint = LocalPalette.current.star)
     }
-    val end = Arrangement.spacedBy(12.dp)
+    val end = Arrangement.spacedBy(8.dp)
     Column(modifier.fillMaxWidth().padding(vertical = 12.dp)) {
-        HStack(if (unread && dot) Modifier.unreadDot(MaterialTheme.colorScheme.primary) else Modifier, end) {
+        HStack(if (unread && dot) Modifier.unreadDot(LocalPalette.current.unread) else Modifier, end) {
             HStack(Modifier.weight(1f).alignByBaseline()) {
                 Text(title, Modifier.weight(1f, fill = false).alignByBaseline(), maxLines = lines, overflow = TextOverflow.Ellipsis,
                     style = type.titleMedium.copy(fontWeight = if (unread) FontWeight.Bold else FontWeight.Normal))
@@ -119,18 +132,22 @@ internal val Edge = 24.dp
                 if (count > 1) Text("$count", Modifier.padding(start = 6.dp).alignByBaseline().semantics { contentDescription = "$count messages" },
                     quiet, style = type.bodySmall)
             }
-            if (!large) Box(Modifier.alignByBaseline()) { Time() }
+            if (!separate) {
+                if (name.isNotEmpty()) Text(name, Modifier.alignByBaseline(), quiet, style = type.bodySmall)
+                if (time.isNotEmpty()) Box(Modifier.alignByBaseline()) { Time() }
+            }
+        }
+        if (separate) FlowRow(Modifier.fillMaxWidth(), end, itemVerticalAlignment = Alignment.CenterVertically) {
+            if (name.isNotEmpty()) Text(name, color = quiet, style = type.bodySmall)
+            Time()
+            Marks()
         }
         HStack(horizontalArrangement = end, verticalAlignment = Alignment.CenterVertically) {
-            if (hasDraft) Text("Draft", color = MaterialTheme.colorScheme.primary, style = type.labelMedium)
+            if (hasDraft) Text("Draft", color = quiet, style = type.labelMedium)
             Rest(detail, type.bodyMedium, lines = lines)
-            if (!large) { Marks(); if (preview == null) Account() }
+            if (!separate) Marks()
         }
-        if (preview != null) HStack(horizontalArrangement = end) {
-            Rest(preview, type.bodyMedium, Modifier.alignByBaseline(), quiet, lines)
-            if (!large) Account(Modifier.alignByBaseline())
-        }
-        if (large) FlowRow(Modifier.padding(top = 4.dp), end, itemVerticalAlignment = Alignment.CenterVertically) { Time(); Account(); Marks() }
+        if (preview != null) Text(preview, color = quiet, style = type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
     }
 }
 

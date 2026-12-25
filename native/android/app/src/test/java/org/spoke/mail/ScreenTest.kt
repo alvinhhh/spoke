@@ -93,15 +93,31 @@ class ScreenTest {
         start()
         tap("Inbox"); tap("alex@harbor.example")
         quote.assertDoesNotExist()
-        // The heading names the account now, so the rows no longer do.
-        weekend.assert(hasText("Harbor").not())
-        rule.onNode(hasText("Inbox") and hasText("Harbor") and hasClickAction()).assertIsDisplayed()
+        // The bottom bar names the account now, so the rows no longer do.
+        weekend.assert(hasText("Personal").not())
+        rule.onNodeWithText("Personal").assertIsDisplayed()
         tap("Inbox"); tap("Archive")
         shown("Nothing in Archive")
         tap("Archive"); tap("All accounts")
         row("Forwarding request").assertIsDisplayed()
         back()
         quote.assertIsDisplayed()
+    }
+
+    @Test fun listStopsAboveComposeAndItsBarGivesWayToSearchAndSelection() {
+        start()
+        val list = rule.onNode(hasScrollToIndexAction())
+        val compose = rule.onNodeWithContentDescription("Compose")
+        assertTrue(list.getBoundsInRoot().bottom <= compose.assertIsDisplayed().getBoundsInRoot().top)
+        touch("Mailboxes"); tap("alex@harbor.example")
+        quote.assertDoesNotExist()
+        weekend.assertIsDisplayed()
+        touch("Search"); compose.assertDoesNotExist()
+        back()
+        weekend.performTouchInput { longClick() }
+        compose.assertDoesNotExist()
+        back()
+        compose.assertIsDisplayed()
     }
 
     @Test fun longPressSelectsAndActionsReachExactlyThatMail() {
@@ -164,7 +180,7 @@ class ScreenTest {
     @Test fun mailboxIsNamedOnEveryRowInBothDensities() {
         start()
         val preview = hasText("The new quote is USD 650", substring = true)
-        fun named() { quote.assert(hasText("Northwind")); weekend.assert(hasText("Harbor")) }
+        fun named() { quote.assert(hasText("Work")); weekend.assert(hasText("Personal")) }
         named(); quote.assert(preview)
         touch("More"); tap("Settings"); tap("Compact rows"); touch("Back")
         assertTrue(host.settings.compact)
@@ -295,10 +311,10 @@ class ScreenTest {
             fake.drafts["two"] = first.copy(id = "two", body = "Please confirm delivery.", bcc = "private@paper.example")
         }
         tap("Inbox"); tap("Drafts")
-        rule.onNode(hasText("Proofs") and hasText("Hold until Friday?") and hasClickAction()).assertIsDisplayed()
+        val first = row("Work, maya@paper.example, Proofs, Hold until Friday?").assertIsDisplayed()
+        assertEquals(1, first.fetchSemanticsNode().config[SemanticsProperties.Text].size)
         rule.onNode(hasText("private@paper.example", substring = true)).assertDoesNotExist()
-        rule.onNode(hasText("Proofs") and hasText("Bcc") and hasText("Please confirm delivery.") and hasClickAction())
-            .assertIsDisplayed().performClick()
+        row("Work, maya@paper.example, Bcc, Proofs, Please confirm delivery.").assertIsDisplayed().performClick()
         field("Message").assertTextContains("Please confirm delivery.")
     }
 
@@ -322,7 +338,8 @@ class ScreenTest {
         }
         tap("Inbox"); tap("Drafts")
         val problem = "The provider’s draft is missing. This copy is saved on this device."
-        rule.onNode(hasText(problem) and hasText("Proofs")).assertIsDisplayed().performClick()
+        rule.onNode(hasText(problem)).assertIsDisplayed().assertHasNoClickAction()
+        row("Work, maya@paper.example, Proofs").assertIsDisplayed().performClick()
         shown(problem)
         // It can have gone out from another device, so sending asks first and Sent is one step away.
         field("Message").performTextInput("Ready")

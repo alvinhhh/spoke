@@ -219,7 +219,8 @@ class RulesTest {
         for ((palette, least) in listOf(LightPalette to 4.5f, DarkPalette to 4.5f, LightContrastPalette to 7f, DarkContrastPalette to 7f)) with(palette.colors) {
             // Pages, sheets, menus and dialogs. The last one marks selected rows.
             for (surface in listOf(surface, surfaceContainerLow, surfaceContainer, surfaceContainerHigh, secondaryContainer)) {
-                for (text in listOf(onSurface, onSurfaceVariant, primary, error) + palette.names) assertTrue(contrast(text, surface) >= least)
+                for (text in listOf(onSurface, onSurfaceVariant, primary, error, palette.unread)) assertTrue(contrast(text, surface) >= least)
+                assertTrue(contrast(palette.star, surface) >= 3f)
                 assertTrue(contrast(outline, surface) >= 3f)
             }
             for ((text, fill) in listOf(onPrimary to primary, onSecondary to secondary, onSecondaryContainer to secondaryContainer, onSurface to surfaceContainerHighest,

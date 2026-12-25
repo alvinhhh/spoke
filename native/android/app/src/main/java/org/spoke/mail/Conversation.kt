@@ -17,6 +17,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -123,7 +125,7 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
                         Rest(thread.getOrNull(latest)?.subject?.ifBlank { "No subject" }.orEmpty(), MaterialTheme.typography.headlineSmall,
                             Modifier.semantics(mergeDescendants = true) { heading() })
                         if (starred) Icon(Icons.Default.Star, "Starred", Modifier.padding(start = 12.dp, top = 4.dp).size(20.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            tint = LocalPalette.current.star)
                     }
                     val local = vm.localLabels.byLabel().filter { it.on.isNotEmpty() }.map { it.name }
                     for ((kind, labels) in listOf("Labels" to visibleLabels(thread.flatMap { it.labels }), "Auto-labels" to local))
@@ -167,12 +169,12 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
 @Composable private fun ReplyBar(vm: Mailbox, account: Account) {
     val latest = vm.messages.lastOrNull { it.folder != "drafts" }
     val quiet = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
-    val name = if (vm.accounts.size > 1) vm.labels[account.id].orEmpty() else ""
+    val name = if (vm.accounts.size > 1) vm.listAccountName(account.id) else ""
     // An address or large text would crowd the button or be cut off, so the name gets a line of its own.
     val inside = '@' !in name && name.length <= 16 && LocalDensity.current.fontScale < 1.5f
     ActionBar(Arrangement.spacedBy(8.dp)) {
         if (name.isNotEmpty() && !inside) Text("Account: $name", Modifier.fillMaxWidth().padding(horizontal = Edge - 12.dp),
-            vm.nameColor(account.id), style = MaterialTheme.typography.labelLarge)
+            MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
         FilledTonalButton(enabled = latest != null, onClick = { vm.compose(account.id, Mode.reply) }, modifier = Modifier.padding(start = Edge - 12.dp)) {
             Icon(Symbols.Reply, null, Modifier.size(18.dp)); Text("Reply", Modifier.padding(start = 8.dp))
             if (name.isNotEmpty() && inside) {
@@ -192,13 +194,21 @@ internal fun Message.route() = buildString {
     if (bcc.isNotEmpty()) append(", bcc ${bcc.joinToString()}")
 }
 
+@Composable private fun Disclosure(expanded: Boolean) {
+    Icon(if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+        null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
 /** Stands for the oldest messages of a long thread, in their place above the others. */
 @Composable private fun Earlier(count: Int, unread: Int, shown: Boolean, toggle: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     FlowRow(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = toggle).heightIn(min = 48.dp)
         .padding(horizontal = Edge, vertical = 12.dp), Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
-        Text("${if (shown) "Hide" else "Show"} $count earlier messages", Modifier.padding(end = 12.dp), colors.primary, style = MaterialTheme.typography.labelLarge)
-        if (unread > 0) Text("$unread unread", color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+        HStack(Modifier.padding(end = 12.dp), Arrangement.spacedBy(4.dp), Alignment.CenterVertically) {
+            Text("${if (shown) "Hide" else "Show"} $count earlier messages", Modifier.weight(1f, fill = false), colors.primary, style = MaterialTheme.typography.labelLarge)
+            Disclosure(shown)
+        }
+        if (unread > 0) Text("$unread unread", color = LocalPalette.current.unread, style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -216,9 +226,10 @@ internal fun Message.route() = buildString {
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(message.sender, Modifier.padding(end = 12.dp).alignByBaseline(), style = type.titleMedium,
                     fontWeight = if (message.unread) FontWeight.Bold else null)
-                HStack(Modifier.alignByBaseline(), Arrangement.spacedBy(8.dp)) {
-                    if (message.unread) Text("Unread", Modifier.alignByBaseline(), MaterialTheme.colorScheme.primary, style = type.labelMedium)
+                HStack(Modifier.alignByBaseline(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                    if (message.unread) Text("Unread", Modifier.alignByBaseline(), LocalPalette.current.unread, style = type.labelMedium)
                     Text(clock.sent(message.at, vm.minute), Modifier.alignByBaseline(), quiet, style = type.bodySmall)
+                    Disclosure(expanded)
                 }
             }
             if (expanded) Text(message.route(), color = quiet, style = type.bodyMedium)
@@ -251,7 +262,8 @@ internal fun Message.route() = buildString {
                 Text(content, Modifier.fillMaxWidth(), style = type.bodyLarge)
             }
             if (quote.isNotEmpty()) TextButton(onClick = { quoted = !quoted }, Modifier.padding(horizontal = Edge - 12.dp)) {
-                Text(if (quoted) "Hide quoted text" else "Show quoted text")
+                Text(if (quoted) "Hide quoted text" else "Show quoted text", Modifier.weight(1f, fill = false).padding(end = 4.dp))
+                Disclosure(quoted)
             }
             Files(vm, message)
         }

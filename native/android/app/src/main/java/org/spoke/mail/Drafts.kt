@@ -1,9 +1,18 @@
 package org.spoke.mail
 
-private val BOUNDARY = Regex("""(?m)\s*^(?:-- ?|—|-{5,} ?(?:Forwarded message|Original Message).*)$""")
+private val BOUNDARY = Regex("""(?m)^(?:-- ?|—|-{5,} ?(?:Forwarded message|Original Message).*)$""")
 /** What a person wrote, apart from the signature and any forwarded mail below it. */
 internal class BodyParts(body: String) {
-    private val end = BOUNDARY.find(body)?.range?.first ?: body.length
+    companion object {
+        /** The field can style the suffix without copying both halves on each keystroke. */
+        fun messageEnd(body: String): Int {
+            var start = BOUNDARY.find(body)?.range?.first ?: return body.length
+            // Walk back once. A leading whitespace wildcard would retry from each space in a paste.
+            while (start > 0 && body[start - 1].isWhitespace()) start--
+            return start
+        }
+    }
+    private val end = messageEnd(body)
     val message = body.substring(0, end)
     private val rest = body.substring(end)
     /** The signature and forwarded mail stay exactly as they are. */

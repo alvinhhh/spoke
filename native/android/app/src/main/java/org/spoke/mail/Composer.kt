@@ -20,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -32,6 +33,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
@@ -41,7 +45,17 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-private fun bodyValue(body: String) = TextFieldValue(body, TextRange(BodyParts(body).message.length))
+private fun bodyValue(body: String) = TextFieldValue(body, TextRange(BodyParts.messageEnd(body)))
+
+/** The signature and forwarded mail remain editable in the same field, at their original offsets. */
+internal fun bodyStyle(quiet: Color) = VisualTransformation { input ->
+    val start = BodyParts.messageEnd(input.text)
+    val display = if (start == input.length) input else buildAnnotatedString {
+        append(input)
+        addStyle(SpanStyle(color = quiet), start, input.length)
+    }
+    TransformedText(display, OffsetMapping.Identity)
+}
 
 internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldValue {
     val start = value.selection.min
@@ -232,6 +246,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
 
 @Composable private fun Body(editor: Editor, value: TextFieldValue, enabled: Boolean, change: (TextFieldValue) -> Unit) {
     val focus = remember { FocusRequester() }
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     var focused by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) { if (!focused && editor.draft.to.isNotBlank()) focus.requestFocus(); focused = true }
     BasicTextField(value, change,
@@ -239,6 +254,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             .semantics { contentDescription = "Message" }, enabled,
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        visualTransformation = remember(quiet) { bodyStyle(quiet) },
         keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),
         decorationBox = { text ->
             Box(Modifier.heightIn(min = 200.dp).padding(vertical = 12.dp), propagateMinConstraints = true) { text() }

@@ -49,6 +49,7 @@ import kotlinx.coroutines.launch
     val starting = vm.searching && vm.terms.isEmpty()
     val list = if (vm.place == Place.Mail) mail else key(vm.place) { rememberLazyListState() }
     val filters = remember(vm) { Filters(vm) }
+    var choosingMailbox by rememberSaveable { mutableStateOf(false) }
     var shown by rememberSaveable { mutableStateOf(vm.listing.toString()) }
     LaunchedEffect(vm.listing) {
         val current = vm.listing.toString()
@@ -56,27 +57,27 @@ import kotlinx.coroutines.launch
     }
     Scaffold(modifier, topBar = {
         Bar(list.canScrollBackward && !starting, 0.dp) {
-            if (selecting) SelectionTitle(vm) else if (vm.searching) SearchField(vm, filters) else ListTitle(vm)
+            if (selecting) SelectionTitle(vm) else if (vm.searching) SearchField(vm, filters) else ListTitle(vm) { choosingMailbox = true }
         }
-    }, bottomBar = { if (selecting) SelectionActions(vm) },
-        floatingActionButton = { if (!selecting && !vm.searching) ComposeButton(vm) },
-        snackbarHost = { SnackbarHost(messages) }) { padding ->
-        // Mail scrolls behind the system's own bar. The last row can still be pulled clear of the button.
-        val end = PaddingValues(bottom = padding.calculateBottomPadding() + 88.dp)
+    }, bottomBar = {
+        if (selecting) SelectionActions(vm)
+        else if (!vm.searching) ListActions(vm) { choosingMailbox = true }
+    }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         PullToRefreshBox(vm.sync.refreshing, vm::refresh,
-            Modifier.padding(top = padding.calculateTopPadding()).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
+            Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
             if (starting) SearchStart(vm, filters)
-            else if (vm.place == Place.Mail) Rows(vm, list, clock, split, end)
-            else LazyColumn(Modifier.fillMaxSize(), list, end) { if (vm.place == Place.Drafts) drafts(vm, clock) else outbox(vm, clock) }
+            else if (vm.place == Place.Mail) Rows(vm, list, clock, split)
+            else LazyColumn(Modifier.fillMaxSize(), list) { if (vm.place == Place.Drafts) drafts(vm, clock) else outbox(vm, clock) }
         }
     }
+    if (choosingMailbox) Mailboxes(vm) { choosingMailbox = false }
     filters.date?.let { filter ->
         DayDialog("Search", clock.at(vm.now()).toLocalDate(), dismiss = { filters.date = null }) { filters.date = null; vm.narrowSearch(filter + it) }
     }
     if (filters.label) LabelSearch(vm) { filters.label = false }
 }
 
-@Composable private fun Rows(vm: Mailbox, list: LazyListState, clock: Clock, split: Boolean, padding: PaddingValues) {
+@Composable private fun Rows(vm: Mailbox, list: LazyListState, clock: Clock, split: Boolean) {
     val rows = vm.page?.rows.orEmpty()
     val now = vm.minute
     val sections = remember(rows, clock, now) { rows.groupBy { clock.place(it.at, now).first } }
@@ -88,7 +89,7 @@ import kotlinx.coroutines.launch
         previous[0] = first
     }
     val notes = vm.notes()
-    LazyColumn(Modifier.fillMaxSize(), list, padding) {
+    LazyColumn(Modifier.fillMaxSize(), list) {
         if (notes.isNotEmpty()) item("notes") { Notes(notes) }
         if (vm.terms.isNotEmpty()) item("search") { SearchTools(vm) }
         // Keep keyed rows stable. Sliding neighbors would obscure a message restored by Undo.
@@ -143,17 +144,15 @@ private fun LazyListScope.end(vm: Mailbox) {
 // Heading
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun ListTitle(vm: Mailbox) {
-    var choosing by rememberSaveable { mutableStateOf(false) }
+@Composable private fun ListTitle(vm: Mailbox, choose: () -> Unit) {
     val mail = vm.place == Place.Mail
     TopAppBar(title = {
-        HStack(Modifier.clip(MaterialTheme.shapes.small).clickable(onClickLabel = "Choose an account or mailbox", role = Role.Button) { choosing = true }
+        HStack(Modifier.clip(MaterialTheme.shapes.small).clickable(onClickLabel = "Choose an account or mailbox", role = Role.Button, onClick = choose)
             .semantics { heading() }.heightIn(min = 48.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             HStack(Modifier.weight(1f, fill = false).heightIn(max = 64.dp)) {
                 // Long names shrink to one line, because the bar cannot grow with the text.
                 Text(if (mail) vm.folder.title else vm.place.name, Modifier.weight(1f, fill = false).alignByBaseline(),
                     autoSize = TextAutoSize.StepBased(14.sp, 28.sp), style = MaterialTheme.typography.headlineMedium.copy(lineHeight = 1.25.em), maxLines = 1)
-                if (vm.accounts.size > 1) vm.filter?.let { AccountName(vm, it, Modifier.padding(start = 12.dp).alignByBaseline(), MaterialTheme.typography.titleSmall) }
             }
             Icon(Icons.Default.ArrowDropDown, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -162,7 +161,6 @@ private fun LazyListScope.end(vm: Mailbox) {
         Overflow(listOfNotNull(if (mail) Item("Select", action = vm::startSelecting) else null, Item("Refresh", action = vm::refresh),
             Item("Settings") { vm.show(Place.Settings) }))
     })
-    if (choosing) Mailboxes(vm) { choosing = false }
 }
 
 /** Accounts with their full addresses, then every place mail can be, then every way to look at it. */
@@ -170,7 +168,7 @@ private fun LazyListScope.end(vm: Mailbox) {
     if (vm.accounts.size > 1) {
         Column(CellInset) {
             Cell("All accounts", vm.filter == null) { leave { vm.narrow(null) } }
-            vm.accounts.forEach { Cell(vm.labels.getValue(it.id), vm.filter == it.id, detail = it.email) { leave { vm.narrow(it.id) } } }
+            vm.accounts.forEach { Cell(vm.listAccountName(it.id), vm.filter == it.id, detail = it.email) { leave { vm.narrow(it.id) } } }
         }
         HorizontalDivider(Modifier.padding(horizontal = Edge, vertical = 8.dp))
     }
@@ -187,21 +185,34 @@ private fun LazyListScope.end(vm: Mailbox) {
     })
 }
 
+@Composable private fun ListActions(vm: Mailbox, choose: () -> Unit) = Surface {
+    Column {
+        HorizontalDivider()
+        HStack(Modifier.navigationBarsPadding().fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Action(Icons.Outlined.Menu, "Mailboxes", onClick = choose)
+            Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+                val account = vm.filter ?: vm.accounts.singleOrNull()?.id
+                if (account != null) AccountName(vm, account, style = MaterialTheme.typography.bodyMedium)
+                else Text("All accounts", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            }
+            ComposeButton(vm)
+        }
+    }
+}
+
 @Composable private fun ComposeButton(vm: Mailbox) {
     var choosing by remember { mutableStateOf(false) }
     val only = vm.filter ?: vm.accounts.singleOrNull()?.id
     val colors = MaterialTheme.colorScheme
     Box {
-        Hint("Compose") {
-            FloatingActionButton(onClick = { if (only != null) vm.compose(only, Mode.new) else choosing = true },
-                containerColor = colors.surfaceContainerHigh, contentColor = colors.primary) { Icon(Icons.Outlined.Edit, "Compose") }
-        }
+        Action(Icons.Outlined.Edit, "Compose") { if (only != null) vm.compose(only, Mode.new) else choosing = true }
         DropdownMenu(choosing, { choosing = false }) {
             Heading("Send from", Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
             vm.accounts.forEach { account ->
                 DropdownMenuItem(text = {
                     Column(Modifier.padding(vertical = 8.dp)) {
-                        Text(vm.labels.getValue(account.id), style = MaterialTheme.typography.bodyLarge)
+                        Text(vm.listAccountName(account.id), style = MaterialTheme.typography.bodyLarge)
                         Text(account.email, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                     }
                 }, onClick = { choosing = false; vm.compose(account.id, Mode.new) })

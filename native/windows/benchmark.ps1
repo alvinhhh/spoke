@@ -246,9 +246,32 @@ function Split-Sample($Sample) {
     $parts
 }
 
+# The copies of the screen around the result: the last one without it, the first one with it, and the time between them.
+# If the first copy shows it, none was seen without it. HiddenNs then repeats the frame, which is no such evidence, so hidden stays empty.
+function Get-Copies($Sample, [int] $Schema) {
+    $missed = $Sample.hiddenNs -gt $Sample.drawnNs
+    $copies = @{ capture = $null; missCapture = $null; gap = $null }
+    if ($Schema -ge 3) {
+        $name = $Sample.name
+        foreach ($field in 'hiddenEndNs', 'visibleStartNs') {
+            if (-not $Sample.PSObject.Properties[$field]) { throw "The copies of $name lack $field." }
+        }
+        $last, $first = $Sample.hiddenEndNs, $Sample.visibleStartNs
+        $missed = $last -ne 0
+        if ($first -lt $Sample.drawnNs -or $first -ge $Sample.visibleNs -or
+            ($missed ? ($last -le $Sample.hiddenNs -or $last -gt $first) : ($Sample.hiddenNs -ne $Sample.drawnNs))) {
+            throw "The copies of $name contradict each other."
+        }
+        $copies.capture = $Sample.visibleNs - $first
+        if ($missed) { $copies.missCapture, $copies.gap = ($last - $Sample.hiddenNs), ($first - $last) }
+    }
+    $copies.hidden = $missed ? $Sample.hiddenNs - $Sample.startNs : $null
+    $copies
+}
+
 # Refuses a receipt that is incomplete, contradicts itself or comes from another kind of build. Returns its attempts.
 function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Compact) {
-    Assert-That ($Run.schema -in 1, 2 -and $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
+    Assert-That ($Run.schema -in 1, 2, 3 -and $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
     Assert-That ($null -eq $Run.failure) "The launch failed. $($Run.failure)"
     Assert-That ($Run.scenario -cin 'idle', 'sync', 'start') 'The scenario is unknown.'
     Assert-That ($Run.smoke -eq $Small) ($Small ? 'It is not a smoke run.' : 'It is a smoke run. Read it with -Smoke.')
@@ -279,10 +302,11 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
         if ($sample.startNs -lt $previous) { throw "Attempt $($n + 1) began before the one before it was over." }
         $previous = $sample.settledNs
         $parts = Split-Sample $sample
+        $copies = Get-Copies $sample $Run.schema
         # Keep command durations separate from visible phases. A write can
         # finish after the screen changes, and Undo needs two calls.
         $lockWait = $active = $null
-        if ($Run.schema -eq 2) {
+        if ($Run.schema -ge 2) {
             $lockWait = $active = 0L
             foreach ($call in $sample.calls) {
                 if (-not $call.PSObject.Properties['commandWaitNs'] -or $null -eq $call.commandWaitNs -or
@@ -304,12 +328,13 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
         }
         $row = [ordered]@{
             launch = $Launch; load = $Run.scenario; serial = $sample.serial; trial = $sample.trial; name = $sample.name; target = $sample.target
-            visible = $sample.visibleNs - $sample.startNs; hidden = $sample.hiddenNs - $sample.startNs; settled = $sample.settledNs - $sample.startNs
+            visible = $sample.visibleNs - $sample.startNs; hidden = $copies.hidden; settled = $sample.settledNs - $sample.startNs
             stored = $stored; returned = $sample.returned; writing = $clock ? $met : $null
         }
         foreach ($phase in $phases) { $row[$phase] = $parts[$phase] }
         $row['lockWait'] = $lockWait
         $row['active'] = $active
+        foreach ($part in 'capture', 'missCapture', 'gap') { $row[$part] = $copies[$part] }
         [pscustomobject] $row
     }
     if ($Run.scenario -ceq 'sync') {
@@ -349,7 +374,8 @@ function Format-Time($Ns) { $null -eq $Ns ? '' : ($Ns / 1e6).ToString('0.0', [cu
 
 function Get-Limit([string] $Name) { if ($Name -cmatch '^(thread|archive|undo)') { 100 } elseif ($Name -cmatch '^(search|typed)') { 250 } }
 
-# One line per action, idle and during a sync. "writing" are the attempts that met a page being written, if the engine says when it wrote.
+# One line per action, idle and during a sync. "misses" counts the attempts with a copy before the result. Only those have a hidden time.
+# "writing" are the attempts that met a page being written, if the engine says when it wrote.
 function Get-Summary($Rows) {
     foreach ($group in $Rows | Where-Object trial -GE 0 | Group-Object load, name | Sort-Object Name) {
         $load, $name = $group.Values
@@ -358,13 +384,33 @@ function Get-Summary($Rows) {
         foreach ($set in $sets.Keys) {
             $members = $sets[$set]
             $line = [ordered]@{ load = $load; action = $name; attempts = $set; n = $members.Count; limit = Get-Limit $name }
-            foreach ($column in @('visible', 'stored') + $phases + @('lockWait', 'active')) {
+            foreach ($column in @('visible', 'hidden', 'capture', 'stored') + $phases + @('lockWait', 'active')) {
                 $values = @(foreach ($member in $members) { if ($null -ne $member.$column) { $member.$column } })
                 $line[$column] = $values.Count -gt 0 ? (Get-P95 $values) : $null
+                if ($column -ceq 'hidden') { $line.misses = $values.Count }
             }
             [pscustomobject] $line
         }
     }
+}
+
+# One line per part, named in the given column.
+function Get-Spread([string] $Column, $Times) {
+    foreach ($part in $Times.Keys) {
+        $values = $Times[$part]
+        $some = $values.Count -gt 0
+        [pscustomobject] [ordered]@{ $Column = $part; n = $values.Count; p50 = $some ? (Get-Rank $values 50) : $null
+            p95 = $some ? (Get-P95 $values) : $null; max = $some ? (Get-Rank $values 100) : $null }
+    }
+}
+
+# What looking at the screen cost, over all actions. Older receipts do not say.
+function Get-CopyTimes($Rows) {
+    $rounds = @($Rows | Where-Object { $_.trial -ge 0 -and $null -ne $_.capture })
+    if ($rounds.Count -eq 0) { return }
+    $times = [ordered]@{}
+    foreach ($part in 'missCapture', 'gap', 'capture') { $times[$part] = @($rounds.ForEach({ $_.$part }).Where({ $null -ne $_ })) }
+    Get-Spread copy $times
 }
 
 # Include every sync page. Wait and hold are durations. Commit times need a shared clock.
@@ -376,12 +422,7 @@ function Get-PageTimes($Runs) {
         hold = @($pages.ForEach({ $_.holdNs }))
         commit = @($pages.Where({ $_.commitStartNs -gt 0 }).ForEach({ $_.commitEndNs - $_.commitStartNs }))
     }
-    foreach ($part in $times.Keys) {
-        $values = $times[$part]
-        $some = $values.Count -gt 0
-        [pscustomobject] [ordered]@{ page = $part; n = $values.Count; p50 = $some ? (Get-Rank $values 50) : $null
-            p95 = $some ? (Get-P95 $values) : $null; max = $some ? (Get-Rank $values 100) : $null }
-    }
+    Get-Spread page $times
 }
 
 # Everything that is missing before the targets count as met.
@@ -417,6 +458,17 @@ function Read-Receipts([string[]] $Paths) {
         $json = Get-Content -Raw -LiteralPath $file.FullName
         @{ Name = $file.BaseName; Json = $json; Run = $json | ConvertFrom-Json }
     }
+}
+
+# Everything but names, counts and limits is a time.
+function Format-Lines($Lines) {
+    $Lines | ForEach-Object {
+        $line = [ordered]@{}
+        foreach ($field in $_.PSObject.Properties) {
+            $line[$field.Name] = $field.Name -cin 'load', 'action', 'attempts', 'n', 'limit', 'misses', 'page', 'copy' ? $field.Value : (Format-Time $field.Value)
+        }
+        [pscustomobject] $line
+    } | Format-Table -Property * -AutoSize | Out-String -Width 220
 }
 
 function Write-Report([object[]] $Items) {
@@ -462,16 +514,17 @@ function Write-Report([object[]] $Items) {
     if ($summary.Count -gt 0) {
         'The p95 of each action in ms, from the input to a copy of the screen that shows the result.'
         'Every column has its own p95, so the parts do not add up.'
-        if ($runs[0].schema -eq 2) {
+        if ($runs[0].schema -ge 2) {
             'LockWait and active cover the full engine calls, including archive persistence. Active excludes time waiting for the store lock.'
         }
-        $summary | ForEach-Object {
-            $line = [ordered]@{}
-            foreach ($field in $_.PSObject.Properties) {
-                $line[$field.Name] = $field.Name -cin 'load', 'action', 'attempts', 'n', 'limit' ? $field.Value : (Format-Time $field.Value)
-            }
-            [pscustomobject] $line
-        } | Format-Table -Property * -AutoSize | Out-String -Width 220
+        'Hidden is the start of the last copy without the result. It covers only the attempts under misses. In the others the first copy showed it.'
+        if ($runs[0].schema -ge 3) { 'Capture is how long Windows took for the first copy with the result. Visible includes it.' }
+        Format-Lines $summary
+        $copyTimes = @(Get-CopyTimes $rows)
+        if ($copyTimes.Count -gt 0) {
+            'Copies of the screen in ms, all actions. MissCapture is the last copy without the result, gap the time until the next copy began.'
+            Format-Lines $copyTimes
+        }
         $back = @($rows | Where-Object { $_.name -clike 'archive*' -and $_.returned }).Count
         if ($back -gt 0) { "An archived conversation was in the list again for a moment in $back attempts." }
         if ($rows | Where-Object { $_.load -ceq 'sync' -and $null -eq $_.writing } | Select-Object -First 1) {
@@ -481,9 +534,7 @@ function Write-Report([object[]] $Items) {
     $pageTimes = @(Get-PageTimes $runs)
     if ($pageTimes.Count -gt 0) {
         'Sync pages in ms, including warm-up. Wait and hold measure the engine lock. Commit covers the page write.'
-        $pageTimes | ForEach-Object {
-            [pscustomobject] [ordered]@{ page = $_.page; n = $_.n; p50 = Format-Time $_.p50; p95 = Format-Time $_.p95; max = Format-Time $_.max }
-        } | Format-Table -Property * -AutoSize | Out-String -Width 220
+        Format-Lines $pageTimes
     }
     if ($Csv) { $rows | Export-Csv -LiteralPath $Csv -NoClobber }
     if ($RequireTargets) {
@@ -515,8 +566,8 @@ function New-Receipt([string] $Scenario) {
         $drawn = $name -clike 'archive*' ? $start + 3 * $ms : $done + 4 * $ms
         $time = $drawn + 300 * $ms
         @{ name = $name; serial = 0; trial = [int] $trial; target = ''; copies = 12; ink = 900; alike = 0.1; returned = $false; calls = $calls
-            startNs = $start; receivedNs = $start + $ms; drawnNs = $drawn; hiddenNs = $drawn + $ms; visibleNs = $drawn + 9 * $ms
-            settledNs = $drawn + 20 * $ms }
+            startNs = $start; receivedNs = $start + $ms; drawnNs = $drawn; hiddenNs = $drawn + $ms; hiddenEndNs = $drawn + 3 * $ms
+            visibleStartNs = $drawn + 4 * $ms; visibleNs = $drawn + 9 * $ms; settledNs = $drawn + 20 * $ms }
     })
     for ($n = 0; $n -lt $samples.Count; $n++) { $samples[$n].serial = $n + 1 }
     $pages = @(if ($Scenario -ceq 'sync') {
@@ -531,7 +582,7 @@ function New-Receipt([string] $Scenario) {
         uptimeSeconds = 60; emulated = $false; battery = $false; saver = $false; remote = $false; debugger = $false; animations = $true
         textScale = 1; dark = $false; width = 1100; height = 640; scale = 1; readingPane = $false; singleLine = $true }
     @{
-        schema = 2; platform = 'Windows'; endpoint = 'screenCopy'; scenario = $Scenario; smoke = $true; messages = 800; warmups = 2; rounds = 3
+        schema = 3; platform = 'Windows'; endpoint = 'screenCopy'; scenario = $Scenario; smoke = $true; messages = 800; warmups = 2; rounds = 3
         build = 'a' * 64; fixture = 'b' * 64; managedDebug = $false; requestedNs = $origin; enteredNs = $origin + $ms; windowNs = $origin + 200 * $ms
         loadedNs = $origin + 300 * $ms; openedNs = $samples[0].calls[0].issuedNs; startHost = $at; endHost = $at
         otherWork = $Scenario -ceq 'start' ? $null : 0.01; samples = $samples; backfill = $pages; failure = $null
@@ -569,6 +620,9 @@ function Test-Script {
     Assert-That ($archive.writing -eq 3000000 -and $null -eq $idle[1].writing) 'Self-test: writing.'
     Assert-That ((Get-P95 (1..100)) -eq 95 -and (Get-P95 (1..20)) -eq 19 -and (Get-P95 7) -eq 7) 'Self-test: p95.'
 
+    # As the app writes it when the first copy already shows the result.
+    $firstTry = { $args[0].hiddenNs, $args[0].hiddenEndNs = $args[0].drawnNs, 0L }
+
     # Each of these spoils a good receipt in one place. The reader has to notice, and for the right reason.
     $spoiled = @(
         ('no receipt of this benchmark', 'idle', { $args[0].endpoint = 'displayLinkTarget' }),
@@ -584,6 +638,15 @@ function Test-Script {
         ('not the expected one', 'idle', { $args[0].samples[4].name = 'list.inbox' }),
         ('before the one before', 'idle', { $args[0].samples[3].settledNs = $args[0].samples[4].startNs + 1 }),
         ('thread.medium contradict', 'idle', { $args[0].samples[7].visibleNs = $args[0].samples[7].hiddenNs }),
+        ('copies of thread.medium contradict', 'idle', { $args[0].samples[7].hiddenEndNs = $args[0].samples[7].hiddenNs }),
+        ('copies of thread.medium contradict', 'idle', { $args[0].samples[7].hiddenEndNs = $args[0].samples[7].visibleStartNs + 1 }),
+        ('copies of thread.medium contradict', 'idle', { $args[0].samples[7].visibleStartNs = $args[0].samples[7].visibleNs }),
+        # The first copy cannot show the result if one was seen without it, nor start before the frame or in other units.
+        ('copies of thread.medium contradict', 'idle', { $args[0].samples[7].hiddenEndNs = 0L }),
+        ('copies of thread.medium contradict', 'idle', { & $firstTry $args[0].samples[7]; $args[0].samples[7].visibleStartNs = $args[0].samples[7].drawnNs - 1 }),
+        ('copies of thread.medium contradict', 'idle', { & $firstTry $args[0].samples[7]; $args[0].samples[7].visibleStartNs /= 1000000 }),
+        ('lack hiddenEndNs', 'idle', { $args[0].samples[7].PSObject.Properties.Remove('hiddenEndNs') }),
+        ('lack visibleStartNs', 'idle', { $args[0].samples[7].PSObject.Properties.Remove('visibleStartNs') }),
         ('no picture', 'idle', { $args[0].samples[1].ink = 10 }),
         ('no picture', 'idle', { $args[0].samples[1].alike = 0.9 }),
         ('engine calls', 'idle', { $args[0].samples[6].calls = @($args[0].samples[6].calls[0]) }),
@@ -616,6 +679,34 @@ function Test-Script {
     foreach ($call in $old.samples.calls) { $call.PSObject.Properties.Remove('commandWaitNs') }
     $legacy = @(Test-Receipt $old $true)
     Assert-That ($null -eq $legacy[1].lockWait -and $null -eq $legacy[1].active) 'Self-test: old runs have no lock timing.'
+
+
+    # A copy that missed gives a lower bound. A first copy that shows the result gives none, and never changes visible.
+    Assert-That ($archive.hidden -eq 4000000 -and $archive.missCapture -eq 2000000 -and $archive.gap -eq 1000000 -and
+        $archive.capture -eq 5000000) 'Self-test: the copies.'
+    $archives = { @($args[0].samples).Where({ $_.name -ceq 'archive' -and $_.trial -ge 0 }) }
+    $summarize = { Get-Summary @(Test-Receipt $args[0] $true) | Where-Object action -CEQ 'archive' }
+    $run = New-Receipt idle
+    & $firstTry (& $archives $run)[0]
+    $line = & $summarize $run
+    Assert-That ($line.n -eq 3 -and $line.misses -eq 2 -and $line.hidden -eq 4000000 -and $line.visible -eq 12000000 -and
+        $line.capture -eq 5000000) 'Self-test: one first copy with the result.'
+    $got = @(Get-CopyTimes @(Test-Receipt $run $true)).ForEach({ "$($_.copy) $($_.n) $($_.p95)" }) -join ', '
+    $n = @($run.samples | Where-Object trial -GE 0).Count
+    Assert-That ($got -ceq "missCapture $($n - 1) 2000000, gap $($n - 1) 1000000, capture $n 5000000") "Self-test: copies are $got."
+    # One attempt alone, without a miss: the parts stay empty instead of counting a blank.
+    $got = @(Get-CopyTimes @(Test-Receipt $run $true).Where({ $_.name -ceq 'archive' -and $_.trial -eq 0 })).ForEach({ "$($_.copy) $($_.n) $($_.p95)" }) -join ', '
+    Assert-That ($got -ceq 'missCapture 0 , gap 0 , capture 1 5000000') "Self-test: one attempt gives $got."
+    foreach ($sample in & $archives $run) { & $firstTry $sample }
+    $line = & $summarize $run
+    Assert-That ($line.misses -eq 0 -and $null -eq $line.hidden -and $line.visible -eq 12000000) 'Self-test: a lower bound without evidence.'
+    # Schema 2 has no cost of a copy, but tells a miss from the frame.
+    $run.schema = 2
+    foreach ($sample in $run.samples) { foreach ($field in 'hiddenEndNs', 'visibleStartNs') { $sample.PSObject.Properties.Remove($field) } }
+    $rows = @(Test-Receipt $run $true)
+    $line = $rows | Where-Object name -CEQ 'archive' | Select-Object -Last 1
+    Assert-That ($null -eq $line.hidden -and $null -eq $line.capture -and $line.lockWait -eq 2000000 -and $rows[1].hidden -gt 0 -and
+        @(Get-CopyTimes $rows).Count -eq 0) 'Self-test: copies in schema 2.'
 
     foreach ($wrong in '1.5', '-1', '"1"', 'null') {
         $reason = try { Assert-Numbers "{`"at`":1,`"endNs`":7,`"startNs`": $wrong}"; 'none' } catch { $_.Exception.Message }
@@ -666,7 +757,7 @@ function Test-Script {
     $sample = $late.samples[-2]
     foreach ($later in $late.samples[-1], $late.samples[-2]) {
         foreach ($field in @($later.PSObject.Properties.Name) -clike '*Ns') {
-            if ($later.serial -gt $sample.serial -or $field -cin 'hiddenNs', 'visibleNs', 'settledNs') { $later.$field += 5000 * $ms }
+            if ($later.serial -gt $sample.serial -or $field -cin 'hiddenNs', 'hiddenEndNs', 'visibleStartNs', 'visibleNs', 'settledNs') { $later.$field += 5000 * $ms }
         }
     }
     foreach ($call in $late.samples[-1].calls) { foreach ($field in 'issuedNs', 'startedNs', 'encodedNs', 'returnedNs', 'decodedNs') { $call.$field += 5000 * $ms } }
@@ -683,6 +774,9 @@ function Test-Script {
     }
     $text = & $report $late
     Assert-That ($text -cmatch '(?m)^sync +archive +all +3 +100 +5012\.0 ') 'Self-test: the report leaves out a slow attempt.'
+    Assert-That ($text -cmatch '(?m)^load +action +attempts +n +limit +visible +hidden +misses +capture +stored ' -and
+        $text -cmatch '(?m)^sync +archive +all +3 +100 +5012\.0 +5004\.0 +3 +5\.0 ' -and
+        $text -cmatch '(?m)^capture +\d+ +5\.0 +5\.0 +5\.0 *$') 'Self-test: the report lacks the copies.'
     foreach ($expected in 'page +n +p50 +p95 +max', 'wait +30 +1\.0 +1\.0 +1\.0', 'hold +30 +4\.0 +4\.0 +4\.0', 'commit +30 +3\.0 +3\.0 +3\.0') {
         Assert-That ($text -cmatch "(?m)^$expected *`$") "Self-test: the report lacks '$expected'."
     }

@@ -48,6 +48,22 @@ The first visible inbox took 708.2 ms idle and 612.5 ms in the second launch. Pe
 
 Typed search cleared 250 ms in both launches. Five of six submitted searches cleared it during sync. The topic search spent 329.3 ms in the engine at p95 during sync. For a 120-message conversation the engine took 1.7 ms idle and 255.3 ms during sync. The corresponding view updates took 24.3 and 20.3 ms. Waiting for the first matching screen copy took 91.8 and 108.4 ms. The timing includes the cost of capturing a virtual display.
 
+## Where sync delayed the reader
+
+A [second compact run on Windows Server 2025](https://github.com/alvinhhh/spoke/actions/runs/51807289118/job/160163971983) used `de036d8`, build `0ca57cfa` and fixture `4d110491`. The VM reported AMD EPYC 9V45, four logical processors, 16 GB and Hyper-V Video. The app ran at 960 × 670, 100%, 64 Hz with animations off. Startup after the mailbox copy took 890.3 ms idle and 1,158.6 ms during sync. The peak working set was 245 and 261 MiB respectively.
+
+| Operation, p95 in ms | Visible idle | Visible with sync | Lock wait with sync | Active engine time with sync |
+|---|---:|---:|---:|---:|
+| Four messages | 111.8 | 298.3 | 196.2 | 0.4 |
+| 120 messages | 116.9 | 254.0 | 183.1 | 3.4 |
+| Archive | 121.7 | 125.5 | 316.6 | 16.7 |
+| Undo | 126.0 | 276.8 | 144.4 | 17.5 |
+| Rare term | 114.5 | 515.0 | 410.8 | 2.9 |
+| Attachment filter | 152.0 | 365.0 | 216.5 | 12.1 |
+| Typed search | 224.9 | 280.6 | 0.0 | 7.4 |
+
+The app committed 2,860 background pages. At p95 a page held the store lock for 235.6 ms and the commit itself took 235.0 ms. That wait affected unrelated reads. The archived row disappeared before the write finished. Persistence took 327.5 ms at p95 during sync. Each column is a separate percentile. Even idle, opening a four-message conversation took 26.7 ms from response to frame and 92.8 ms from frame to the first matching screen copy. The screen copy cost needs separate measurement.
+
 ## What is timed
 
 [`benchmark.ps1`](../native/windows/benchmark.ps1) starts the real app with its window, list, reader, binding and engine. The app sends itself keys through Windows and compares copies of the screen.
@@ -68,12 +84,13 @@ The list has 200 rows for `.paged` and 50 otherwise. Every attempt has these tim
 |---|---|
 | `received` | the window gets the key |
 | `drawn` | the first frame in which the list or the reader has the expected content in its place |
+| `hidden` | the start of the last copy without the result. Only the attempts counted under `misses` contribute |
 | `visible` | the end of the first copy of the screen that shows it |
 | `stored` | the engine has confirmed the change |
 
 The targets apply to `visible`. For archive and undo, `stored` must meet the same limit.
 
-The report also shows `lockWait` and `active` for the complete engine calls that served each action. These diagnostics can extend past the first visible update. `lockWait` measures time waiting to acquire the local store lock. `active` is elapsed engine time minus that wait, including database I/O and time off CPU. Undo adds the durations of its write and its list refresh. Archive includes its write even when it finishes after the row disappears. Keep these two columns separate from the visible phases below.
+The report also shows `lockWait` and `active` for the complete engine calls that served each action. These diagnostics can extend past the first visible update. `lockWait` measures time waiting for the relevant store lock. List and thread calls now acquire separate read locks. `active` is elapsed engine time minus that wait, including database I/O and time off CPU. Undo adds the durations of its write and its list refresh. Archive includes its write even when it finishes after the row disappears. Keep these two columns separate from the visible phases below.
 
 The sync table covers every backfill page, including warm-up. It gives sample count, p50, p95 and maximum in milliseconds for lock acquisition, lock hold time and the page commit. A page can take the lock more than once. Hold includes the commit and the checks either side of it. Commit timing requires a shared clock. A missing interval contributes no sample to that row.
 
@@ -175,7 +192,7 @@ A percentile is the value at rank ⌈95 × n / 100⌉, without interpolation. Wa
 | `idle-1.zip` | One picture for each action: before, the first copy that shows the result, and the final one. Look at these first. |
 | `report.txt` | The tables, for all launches together |
 
-Times ending in `Ns` are nanoseconds on the performance counter, except the durations `engineNs`, `commandWaitNs`, `waitNs` and `holdNs`. Schema 2 adds `commandWaitNs` to each call. Schema 1 results remain readable with the two extra columns blank. A report requires the same schema across all inputs. `hiddenNs` is the start of the last copy without the result, or the frame if there is none. The true moment lies between `hiddenNs` and `visibleNs`.
+Times ending in `Ns` are nanoseconds on the performance counter, except the durations `engineNs`, `commandWaitNs`, `waitNs` and `holdNs`. Schema 2 adds `commandWaitNs` to each call. Schema 1 results remain readable with the two extra columns blank. A report requires the same schema across all inputs. `hiddenNs` is the start of the last copy without the result, or the frame if there is none. Schema 3 adds `hiddenEndNs` and `visibleStartNs`. A zero `hiddenEndNs` means the first copy already contained the result. In this case the report leaves `hidden` blank. The screen table separates the duration of the last copy without the result (`missCapture`), the interval to the next copy (`gap`), and the duration of the first matching copy (`capture`). The first two require a miss. These costs remain in `visible`. Earlier schemas have no copy durations.
 
 **Memory** is the working set after the start, after the warm-up and at the end, its peak, the private memory and the managed heap. It includes the measurement. `MB to measure` is what its pictures hold.
 

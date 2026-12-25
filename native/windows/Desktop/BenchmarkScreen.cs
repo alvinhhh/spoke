@@ -21,8 +21,9 @@ internal sealed class BenchmarkTrial(string name, Func<bool> goal)
     public readonly ManualResetEventSlim Ready = new();
 }
 
-// Hidden is the last moment that is known to be before the result, Visible the end of the first copy that shows it.
-internal sealed record BenchmarkView(long Hidden, long Visible, long Settled, int Copies, int Ink, double Alike, byte[]? Picture);
+// The last copy without the result ran from Hidden to HiddenEnd, the first one with it from VisibleStart to Visible.
+// If the very first copy shows the result, no copy missed it: HiddenEnd is 0 and Hidden only repeats the time of the frame.
+internal sealed record BenchmarkView(long Hidden, long HiddenEnd, long VisibleStart, long Visible, long Settled, int Copies, int Ink, double Alike, byte[]? Picture);
 
 // Sends input as a keyboard does and looks at the screen, on a thread of its own. A busy window delays neither.
 internal sealed class BenchmarkScreen(nint window)
@@ -87,7 +88,9 @@ internal sealed class BenchmarkScreen(nint window)
                     is BenchmarkSight.Found found)
                 {
                     Clear(place);
-                    return new(found.Visible == 0 ? trial.Drawn : times[found.Visible - 1].Start, times[found.Visible].End, times[found.Settled].End,
+                    var (hidden, hiddenEnd) = found.Visible == 0 ? (trial.Drawn, 0) : times[found.Visible - 1];
+                    var (visibleStart, visible) = times[found.Visible];
+                    return new(hidden, hiddenEnd, visibleStart, visible, times[found.Settled].End,
                         times.Count, found.Ink, found.Alike, keep ? Bitmap(place, old, found.Visible + 1, times.Count) : null);
                 }
                 if (end - trial.Drawn > Restless)

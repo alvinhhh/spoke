@@ -90,7 +90,7 @@ internal sealed partial class Workspace
         private sealed record Step(string Op, int? Limit, long IssuedNs, long StartedNs, long EncodedNs, long ReturnedNs, long DecodedNs,
             long EngineNs, long CommandWaitNs);
         private sealed record Sample(string Name, int Serial, int Trial, string Target, long StartNs, long ReceivedNs, long DrawnNs, long HiddenNs,
-            long VisibleNs, long SettledNs, int Copies, int Ink, double Alike, bool Returned, Step[] Calls);
+            long HiddenEndNs, long VisibleStartNs, long VisibleNs, long SettledNs, int Copies, int Ink, double Alike, bool Returned, Step[] Calls);
 
         private const double Width = 1100, CompactWidth = 960, Height = 640, Column = 360, Slide = 12;
         private const int Warm = 10, Rounds = 120, SmokeWarm = 2, SmokeRounds = 3, Start = -100;
@@ -197,7 +197,7 @@ internal sealed partial class Workspace
                 double all = end.All - work.All, others = end.Used - work.Used - (self.TotalProcessorTime - busy).Ticks;
                 var receipt = new
                 {
-                    schema = 2, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
+                    schema = 3, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
                     messages = 2 * (run.Smoke ? BenchmarkFixture.SmokePerAccount : BenchmarkFixture.PerAccount),
                     warmups = run.Smoke ? SmokeWarm : Warm, rounds = run.Smoke ? SmokeRounds : Rounds,
                     build = run.Build, fixture = BenchmarkRun.Fixture, managedDebug = ManagedDebug,
@@ -354,7 +354,7 @@ internal sealed partial class Workspace
                 "thread" => [Last("thread")], "archive" => [Last("mutate")], "undo" => [Last("undo"), Rows()], _ => [Rows()]
             };
             samples.Add(new(current.Name, samples.Count + 1, round, target, current.Start, current.Received, current.Drawn,
-                view.Hidden, view.Visible, view.Settled, view.Copies, view.Ink, Math.Round(view.Alike, 3), returned,
+                view.Hidden, view.HiddenEnd, view.VisibleStart, view.Visible, view.Settled, view.Copies, view.Ink, Math.Round(view.Alike, 3), returned,
                 [.. needed.Select(c => new Step(c.Op, c.Limit, c.Issued, c.Started, c.Encoded, c.Returned, c.Decoded, c.Engine, c.CommandWait))]));
             if (view.Picture != null)
             {

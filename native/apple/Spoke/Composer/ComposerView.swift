@@ -178,6 +178,7 @@ private struct ComposerContent: View {
     private var panelVisible: Bool { suggestionsVisible || openEndpoint != nil || openPaired != nil }
     /// The draft stays editable meanwhile. Only sending waits.
     private var hold: ComposerSendHold? {
+        if host.status.senderUnavailable { return .senderUnavailable }
         if let openEndpoint { return ComposerSendHold(openEndpoint.step) }
         if let openPaired { return ComposerSendHold(openPaired.step) }
         return checking != nil ? .reviewing : ComposerSendHold(
@@ -786,15 +787,20 @@ private struct ComposerContent: View {
         let parts = Group {
             Text(verbatim: title ?? "Account not available").textSelection(.enabled)
             if let current, current.label != current.address {
-                Text(verbatim: current.label).font(ComposerStyle.detail)
+                Text(verbatim: current.mailbox.map { "through " + $0 } ?? current.label).font(ComposerStyle.detail)
                     .foregroundStyle(MailColor.secondary)
                     .lineLimit(1).truncationMode(.middle)
             }
         }
         let content = WrappingLayout(spacing: 9) { parts }
         #else
-        let content = Text(verbatim: title ?? "Account not available")
-            .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+        let content = VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: title ?? "Account not available")
+                .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+            if let mailbox = current?.mailbox {
+                Text(verbatim: "Through " + mailbox).font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+            }
+        }
         #endif
         return content
             .accessibilityElement(children: .ignore)
@@ -802,7 +808,7 @@ private struct ComposerContent: View {
             .padding(.vertical, 4)
             .help(reason)
             .accessibilityLabel("From")
-            .accessibilityValue(Text(verbatim: title ?? "Account not available"))
+            .accessibilityValue(Text(verbatim: current?.senderDescription ?? "Account not available"))
             .accessibilityHint(reason)
     }
 
@@ -1053,7 +1059,7 @@ private struct ComposerContent: View {
     }
 
     private func route(to target: String) -> AttributedString {
-        let address = host.identities.first { $0.accountId == draft.accountId }?.address
+        let address = host.identities.first { $0.accountId == draft.accountId }?.senderDescription
         return AttributedString("From ") + strong(address ?? "an account that is not available")
             + AttributedString(" to ") + strong(target)
     }

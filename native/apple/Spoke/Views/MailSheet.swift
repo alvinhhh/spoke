@@ -64,14 +64,27 @@ struct MailSheet: View {
     }
 
     private var chooseFrom: some View {
-        let options = model.accounts.filter { model.pendingMode == .new || model.selection?.accountId == $0.id }
+        let options = model.accounts.filter {
+            (model.pendingMode == .new || model.selection?.accountId == $0.id) && model.senderChoices[$0] != nil
+        }
         return SheetFrame("Send from", done: close) {
             List {
                 ForEach(options) { account in
-                    Section(account.shortName) {
-                        ForEach([account.email] + account.aliases, id: \.self) { address in
-                            Button(address) { model.compose(model.pendingMode, from: account, address: address) }
-                                .buttonStyle(.borderless).disabled(model.working)
+                    let addresses = model.senderChoices[account] ?? []
+                    Section {
+                        ForEach(addresses, id: \.self) { address in
+                            Button {
+                                model.compose(model.pendingMode, from: account, address: address)
+                            } label: {
+                                Text(verbatim: address).foregroundStyle(MailColor.ink)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, 6).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless).disabled(model.working)
+                        }
+                    } header: {
+                        if account.sample || addresses.count > 1 {
+                            Text(verbatim: account.shortName).textCase(nil)
                         }
                     }
                 }

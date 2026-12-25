@@ -65,6 +65,47 @@ final class FinishEditingTests: XCTestCase {
 
     // MARK: Finishing
 
+    func testSenderDirectoryRequiresOneMailboxAndOneCopyOfEachAddress() throws {
+        let account = MailAccount(id: "desk", provider: .gmail, email: "editor@daily.example",
+                                  name: "Editor", aliases: [], signature: "", sample: false)
+        let team = "letters@daily.example"
+        func check(_ list: [String], id: String = "desk", old: String? = nil, saved: Bool = true) throws {
+            let options = MailSenderOptions(accountId: id, email: account.email, addresses: list, previousSender: old)
+            _ = try options.checked(for: account, saved: saved)
+        }
+        try check([account.email, team])
+        try check([account.email], old: team)
+        XCTAssertThrowsError(try check([team, account.email]))
+        XCTAssertThrowsError(try check([account.email, team, team.uppercased()]))
+        XCTAssertThrowsError(try check([account.email, team], id: "other"))
+        XCTAssertThrowsError(try check([account.email], old: team, saved: false))
+        XCTAssertThrowsError(try check([account.email, team], old: team))
+        XCTAssertThrowsError(try check([account.email, "List <letters@daily.example>"]))
+    }
+
+    func testExplicitAddressAndDraftIdentityMustAgree() async throws {
+        try await withMail { mail, engine in
+            let options: MailSenderOptions = try await engine.call(.init(op: "senderOptions", accountId: "work"))
+            let alternate = try XCTUnwrap(options.addresses.dropFirst().first)
+            let d: ComposeDraft = try await engine.call(.init(op: "compose", accountId: "work", mode: .new, sender: alternate), lane: .write)
+            do {
+                try await mail.present(d, existing: false, expectedSender: options.email)
+                XCTFail("Unexpected primary address")
+            } catch { XCTAssertEqual((error as? MailFailure)?.code, "wrongAccount") }
+            XCTAssertNil(mail.editor)
+            try await mail.present(d, existing: false, expectedSender: alternate.uppercased())
+            let editor = try XCTUnwrap(mail.editor)
+            XCTAssertEqual(editor.sender, alternate)
+            editor.senderUnavailable = true
+            XCTAssertTrue(editor.status.senderUnavailable)
+            do {
+                try await editor.queue(editor.draft)
+                XCTFail("Unavailable sender queued")
+            } catch { XCTAssertEqual((error as? MailFailure)?.code, "senderUnavailable") }
+            XCTAssertFalse(editor.inOutbox)
+        }
+    }
+
     func testTheLatestTextIsSavedDuringAutosaveWithoutSending() async throws {
         try await withMail { mail, engine in
             let session = try await reply(in: mail, engine)

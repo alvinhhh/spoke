@@ -39,6 +39,37 @@ struct MailAccount: Codable, Identifiable, Hashable, Sendable {
     var shortName: String { sample ? (id == "work" ? "Work" : "Personal") : email }
 }
 
+struct MailSenderOptions: Decodable, Sendable {
+    let accountId, email: String
+    let addresses: [String]
+    let previousSender: String?
+
+    func includes(_ address: String) -> Bool {
+        addresses.contains { $0.caseInsensitiveCompare(address) == .orderedSame }
+    }
+
+    func checked(for account: MailAccount, saved: Bool) throws -> Self {
+        func plain(_ value: String) -> Bool {
+            let parts = value.split(separator: "@", omittingEmptySubsequences: false)
+            return parts.count == 2 && parts.allSatisfy { !$0.isEmpty }
+                && value.utf8.count <= 254 && value.utf8.allSatisfy { $0 > 32 && $0 < 127 }
+                && !value.contains(where: { "<>,;".contains($0) })
+        }
+        guard accountId == account.id, account.email.caseInsensitiveCompare(email) == .orderedSame,
+              addresses.first?.caseInsensitiveCompare(email) == .orderedSame,
+              addresses.count <= 256, addresses.allSatisfy(plain),
+              Set(addresses.map { $0.lowercased() }).count == addresses.count else {
+            throw MailFailure(code: "wrongAccount")
+        }
+        if let previousSender {
+            guard saved, plain(previousSender), !includes(previousSender) else {
+                throw MailFailure(code: "wrongAccount")
+            }
+        }
+        return self
+    }
+}
+
 struct MailKey: Codable, Hashable, Sendable, Identifiable {
     var accountId, threadId: String
     var id: Self { self }
@@ -336,7 +367,8 @@ struct MailFailure: LocalizedError, Equatable, Sendable {
         case "syncBusy": return "Sync is in progress. Try again when it finishes."
         case "addressChanged": return "Your mail address changed. Sign in again in Settings to review it."
         case "wrongAccount": return "The account changed. Reopen the original account."
-        case "chooseSender": return "Choose the receiving address before replying."
+        case "chooseSender": return "Choose a From address."
+        case "senderUnavailable": return "This address can no longer send through this account."
         case "conflict": return "This item changed. Refresh and review it before continuing."
         case "cleanup": return "The account was removed. Spoke will retry deleting its saved sign-in."
         case "unsent": return "This account has unsent drafts or queued mail."

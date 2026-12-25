@@ -9,6 +9,13 @@ struct ComposerIdentity: Equatable, Sendable, Identifiable {
     var address: String
 
     var id: String { accountId }
+    var mailbox: String? {
+        label.contains("@") && label.caseInsensitiveCompare(address) != .orderedSame ? label : nil
+    }
+    var senderDescription: String {
+        if let mailbox { return address + " through " + mailbox }
+        return address
+    }
 
     init(accountId: String, label: String, name: String, address: String) {
         self.accountId = accountId
@@ -98,6 +105,7 @@ enum ComposerOutboxState: Equatable, Sendable {
 }
 
 struct ComposerStatus: Equatable, Sendable {
+    var senderUnavailable = false
     var save: ComposerSaveState
     var outbox: ComposerOutboxState
 

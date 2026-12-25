@@ -28,6 +28,10 @@ final class EditorSession: Identifiable {
     private(set) var pairedWriter: PairedWriter?
     var draft: ComposeDraft
     var status = ComposerStatus()
+    var senderUnavailable: Bool {
+        get { status.senderUnavailable }
+        set { status.senderUnavailable = newValue }
+    }
     var busy = false
     var source: MailMessage?
 
@@ -155,6 +159,7 @@ final class EditorSession: Identifiable {
     }
 
     func queue(_ snapshot: ComposeDraft) async throws {
+        guard !senderUnavailable else { throw MailFailure(code: "senderUnavailable") }
         guard !busy, !inOutbox, snapshot == draft else { throw MailFailure(code: "conflict") }
         busy = true
         defer { busy = false }
@@ -164,6 +169,9 @@ final class EditorSession: Identifiable {
         let result: MailQueue
         do {
             result = try await engine.call(request, lane: .write)
+        } catch let error as MailFailure where error.code == "senderUnavailable" {
+            senderUnavailable = true
+            throw error
         } catch let error as MailFailure where error.code == "conflict" {
             requireRecovery()
             failure = "Draft changed elsewhere. Save a copy to review both versions."
@@ -252,6 +260,40 @@ final class EditorSession: Identifiable {
         endpointWriter?.close()
         pairedWriter?.close()
         workspace.closeEditor(id)
+    }
+
+    func copyFromPrimary(in workspace: Workspace) {
+        guard senderUnavailable, workspace.editor === self, !busy, !needsRecovery, !inOutbox else { return }
+        busy = true
+        cancelSuggestion()
+        Task {
+            defer { busy = false }
+            do {
+                try await flush()
+                let snapshot = draft
+                guard let revision = lastSaved, revision == snapshot.revision, workspace.editor === self else {
+                    throw MailFailure(code: "conflict")
+                }
+                let request = MailRequest(op: "copyFromPrimary", accountId: account.id, draftId: id,
+                                          sender: sender, expectedRevision: revision)
+                let copy: ComposeDraft = try await engine.call(request, lane: .write)
+                let expected = ComposeDraft(id: copy.id, accountId: account.id, threadId: snapshot.threadId,
+                    to: snapshot.to, cc: snapshot.cc, bcc: snapshot.bcc, subject: snapshot.subject,
+                    body: snapshot.body, attachments: snapshot.attachments, revision: 1)
+                guard !copy.id.isEmpty, copy.id != id, copy == expected else { throw MailFailure(code: "wrongAccount") }
+                let from: String = try await engine.call(.init(op: "identity", accountId: account.id, draft: copy))
+                guard from.caseInsensitiveCompare(account.email) == .orderedSame else { throw MailFailure(code: "wrongAccount") }
+                guard snapshot == draft else {
+                    failure = "A copy was saved. Your latest edits are still open."
+                    return
+                }
+                try workspace.replaceEditor(self, copy: copy)
+                endpointWriter?.close()
+                pairedWriter?.close()
+            } catch {
+                failure = "Couldn’t open the copy. Check Drafts before trying again."
+            }
+        }
     }
 
     func resolveConflict(keepCopy: Bool, in workspace: Workspace) {
@@ -436,6 +478,17 @@ struct ComposeHost: View {
                 guard session.draft == snapshot, !session.busy, !session.inOutbox else { throw MailFailure(code: "conflict") }
             }, dismiss: session.cancelSuggestion)
         VStack(spacing: 0) {
+            if session.senderUnavailable && !session.needsRecovery {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("This account can’t send from \(session.sender) anymore.").foregroundStyle(.secondary)
+                    Button("Copy draft to \(account.email)") { session.copyFromPrimary(in: workspace) }
+                        .buttonStyle(.borderless)
+                        .accessibilityHint("Keeps the original. The copy has no schedule, reminder or tracking.")
+                }
+                .font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                Divider()
+            }
             ComposerView(draft: $session.draft, identities: [identity], snippets: snippets, signatures: signatures,
                          status: session.status, assistance: tools.isEmpty ? .off : assistance,
                          sample: account.sample, configureAssistance: { setup = true }, handoff: offerHandoff,
@@ -452,6 +505,7 @@ struct ComposeHost: View {
                             close: { session.finish(discard: false, in: workspace) },
                             discard: { _ in session.finish(discard: true, in: workspace) },
                             openSource: session.showSource))
+                .id(session.id)
         }
         .disabled(session.busy)
         .environment(\.composeDelivery, ComposeDelivery(

@@ -223,7 +223,7 @@ struct ComposerAudience: Equatable {
 /// Why a message cannot go out yet, although the draft itself is complete. While other text is on
 /// screen, Send could be taken to mean that text.
 enum ComposerSendHold: Equatable {
-    case generating, reviewing, requesting, incomplete
+    case generating, reviewing, requesting, incomplete, senderUnavailable
 
     init?(_ phase: SuggestionSession.Phase, isShown: Bool, hasText: Bool) {
         switch phase {
@@ -258,6 +258,7 @@ enum ComposerSendHold: Equatable {
 
     var text: String {
         switch self {
+        case .senderUnavailable: return "Copy this draft to the primary address to send it."
         case .generating: return "Can’t send while a suggestion is being written. Wait for it or stop it."
         case .reviewing: return "Use or close the suggestion before you send."
         case .requesting: return "Finish or close the writing request before you send."

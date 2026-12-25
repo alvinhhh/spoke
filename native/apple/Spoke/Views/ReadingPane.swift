@@ -444,6 +444,15 @@ struct ReplyTools: View {
                 .background(MailColor.field, in: RoundedRectangle(cornerRadius: 12))
                 .contentShape(Rectangle())
             }
+            .contextMenu {
+                if let account, account.provider == .gmail && !account.sample {
+                    Button("Reply from another address…") { model.chooseAddress(.reply) }
+                    if showAll {
+                        Button("Reply all from another address…") { model.chooseAddress(.replyAll) }
+                    }
+                    Button("Forward from another address…") { model.chooseAddress(.forward) }
+                }
+            }
             .accessibilityIdentifier("reply").accessibilityLabel("Reply")
             .accessibilityValue(account.map { $0.sample ? "\($0.shortName), \($0.email)" : $0.email } ?? "")
             if showAll {

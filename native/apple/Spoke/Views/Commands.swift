@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum MailCommand: String, CaseIterable, Identifiable {
-    case compose, reply, replyAll, forward, archive, star, read, snooze, trash, move, undo, search, next, previous, summarize, drafts, outbox, all, settings, help
+    case compose, reply, replyAll, forward, replyFrom, replyAllFrom, forwardFrom, archive, star, read, snooze, trash, move, undo, search, next, previous, summarize, drafts, outbox, all, settings, help
     var id: String { rawValue }
     var spec: (String, String, String) {
         switch self {
@@ -9,6 +9,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .reply: return ("Reply", "arrowshape.turn.up.left", "R")
         case .replyAll: return ("Reply all", "arrowshape.turn.up.left.2", "⇧R")
         case .forward: return ("Forward", "arrowshape.turn.up.right", "F")
+        case .replyFrom: return ("Reply from another address…", "arrowshape.turn.up.left", "")
+        case .replyAllFrom: return ("Reply all from another address…", "arrowshape.turn.up.left.2", "")
+        case .forwardFrom: return ("Forward from another address…", "arrowshape.turn.up.right", "")
         case .archive: return ("Archive", "archivebox", "E")
         case .star: return ("Toggle star", "star", "S")
         case .read: return ("Mark read or unread", "envelope", "U")
@@ -46,6 +49,10 @@ enum MailCommand: String, CaseIterable, Identifiable {
 
     @MainActor func available(in model: Workspace) -> Bool {
         switch self {
+        case .replyFrom, .replyAllFrom, .forwardFrom:
+            return MailCommand.reply.available(in: model) && model.accounts.contains {
+                $0.id == model.selection?.accountId && $0.provider == .gmail && !$0.sample
+            }
         case .reply, .replyAll, .forward, .summarize:
             guard let selected = model.selection else { return false }
             return !model.messages.isEmpty && (model.marked.isEmpty || model.marked == [selected])
@@ -62,6 +69,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .reply: model.compose(.reply)
         case .replyAll: model.compose(.replyAll)
         case .forward: model.compose(.forward)
+        case .replyFrom: model.chooseAddress(.reply)
+        case .replyAllFrom: model.chooseAddress(.replyAll)
+        case .forwardFrom: model.chooseAddress(.forward)
         case .archive: model.perform(.archive, label: "Archived")
         case .star:
             let star = targets(model).contains { !$0.starred }
@@ -161,6 +171,9 @@ struct Palette: View {
     private var filtered: [MailCommand] {
         let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
         var commands = MailCommand.allCases
+        if !MailCommand.replyFrom.available(in: model) {
+            commands.removeAll { $0 == .replyFrom || $0 == .replyAllFrom || $0 == .forwardFrom }
+        }
         #if os(macOS)
         if model.activeKeys.count == 1 {
             // Keep the order stable while a selected conversation is loading.

@@ -53,6 +53,7 @@ final class Workspace {
     }
     private(set) var pendingEditor: PendingEditor?
     var pendingMode = ComposeMode.new
+    private(set) var senderChoices: [MailAccount: [String]] = [:]
     struct ReplyReview {
         let engine: MailEngine
         let key: MailKey
@@ -97,6 +98,7 @@ final class Workspace {
         didSet {
             guard oldValue != sheet else { return }
             sheetGeneration &+= 1
+            if oldValue == .chooseFrom { senderChoices.removeAll() }
             guard oldValue == .drafts || oldValue == .outbox else { return }
             sideGeneration &+= 1
             if oldValue == .drafts { clearExcerpts() }
@@ -1021,6 +1023,41 @@ extension Workspace {
         }
     }
 
+    private func senders(for account: MailAccount, engine: MailEngine, draftId: String? = nil) async throws -> MailSenderOptions {
+        if account.provider == .gmail && !account.sample {
+            let options: MailSenderOptions = try await engine.call(.init(op: "senderOptions", accountId: account.id, draftId: draftId))
+            return try options.checked(for: account, saved: draftId != nil)
+        }
+        return MailSenderOptions(accountId: account.id, email: account.email,
+                                 addresses: [account.email] + (account.sample ? account.aliases : []), previousSender: nil)
+    }
+
+    func chooseAddress(_ mode: ComposeMode) {
+        guard let engine, replyReview == nil, editor == nil, pendingEditor == nil, !working else { return }
+        let key = mode == .new ? nil : selection
+        let visit = sheetGeneration
+        let scope = scopeGeneration
+        let version = selectionVersion
+        let list = accounts.filter { mode == .new || $0.id == key?.accountId }
+        guard !list.isEmpty else { return }
+        working = true
+        Task {
+            defer { working = false }
+            do {
+                var options: [MailAccount: [String]] = [:]
+                for account in list {
+                    options[account] = try await senders(for: account, engine: engine).addresses
+                }
+                guard self.engine === engine, editor == nil, pendingEditor == nil,
+                      visit == sheetGeneration, scope == scopeGeneration, list.allSatisfy({ accounts.contains($0) }),
+                      key == nil || (key == selection && version == selectionVersion) else { return }
+                pendingMode = mode
+                senderChoices = options
+                sheet = .chooseFrom
+            } catch { show(error) }
+        }
+    }
+
     func compose(_ mode: ComposeMode = .new, from chosen: MailAccount? = nil, address: String? = nil) {
         guard replyReview == nil else { return }
         openComposer(mode, from: chosen, address: address, choice: .check)
@@ -1061,15 +1098,29 @@ extension Workspace {
         guard mode == .new || key != nil else { return }
         let available = accounts.first { $0.id == (key?.accountId ?? accountId) }
         guard let account = chosen ?? available ?? (accounts.count == 1 ? accounts.first : nil) else {
-            pendingMode = mode
-            sheet = .chooseFrom
+            chooseAddress(mode)
             return
         }
         if let key, key.accountId != account.id { return }
         working = true
         Task {
-            defer { working = false }
+            var needAddress = false
+            defer {
+                working = false
+                if needAddress { chooseAddress(mode) }
+            }
             do {
+                if mode == .new, address == nil, account.provider == .gmail, !account.sample {
+                    let options = try await senders(for: account, engine: engine)
+                    guard self.engine === engine, visit == sheetGeneration, scope == scopeGeneration,
+                          accounts.contains(account), editor == nil, pendingEditor == nil else { return }
+                    if options.addresses.count > 1 {
+                        pendingMode = .new
+                        senderChoices = [account: options.addresses]
+                        sheet = .chooseFrom
+                        return
+                    }
+                }
                 let start: MailReplyStart
                 let checkSaved: Bool
                 if case .fresh = choice { checkSaved = false } else { checkSaved = mode == .reply || mode == .replyAll }
@@ -1103,29 +1154,32 @@ extension Workspace {
                 }
                 let prepared = mode == .reply && !start.resumed ? key.flatMap { preparedReplies[$0] } : nil
                 try await present(start.draft, existing: start.resumed, prepared: prepared,
-                                  selectionAtStart: key == nil ? nil : version)
+                                  selectionAtStart: key == nil ? nil : version, expectedSender: address)
             } catch let failure as MailFailure where failure.code == "chooseSender" {
                 guard self.engine === engine, visit == sheetGeneration, scope == scopeGeneration, key == nil || (key == selection && version == selectionVersion) else { return }
                 guard case .check = choice else { show(MailFailure(code: "conflict")); return }
-                pendingMode = mode
-                sheet = .chooseFrom
+                needAddress = true
             } catch { show(error) }
         }
     }
 
     func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil,
-                 selectionAtStart: UInt64? = nil) async throws {
+                 selectionAtStart: UInt64? = nil, expectedSender: String? = nil) async throws {
         guard let engine, let account = accounts.first(where: { $0.id == d.accountId }), editor == nil else {
             throw MailFailure(code: "wrongAccount")
         }
         let visit = sheetGeneration
         let scope = scopeGeneration
         let sender: String = try await engine.call(.init(op: "identity", accountId: d.accountId, draft: d))
-        guard ([account.email] + account.aliases).contains(where: { $0.caseInsensitiveCompare(sender) == .orderedSame }) else {
+        let options = try await senders(for: account, engine: engine, draftId: existing ? d.id : nil)
+        let revoked = options.previousSender?.caseInsensitiveCompare(sender) == .orderedSame
+        guard (revoked || options.includes(sender)),
+              expectedSender == nil || expectedSender?.caseInsensitiveCompare(sender) == .orderedSame else {
             throw MailFailure(code: "wrongAccount")
         }
         let session = EditorSession(engine: engine, draft: d, account: account, sender: sender, existing: existing,
                                     endpointKeys: access.endpointKeys, pairing: pairing)
+        session.senderUnavailable = revoked
         if let prepared, let id = prepared.proposalId, preparingMailboxes.contains(d.accountId) {
             let check = MailRequest(op: "checkSuggestion", accountId: d.accountId, draft: d, proposalId: id)
             // The user can always reply even if a proposal went stale while opening.
@@ -1144,6 +1198,18 @@ extension Workspace {
             sheet = nil
             activateEditor(session)
         }
+    }
+
+    func replaceEditor(_ source: EditorSession, copy: ComposeDraft) throws {
+        guard let engine, engine === source.engine, editor === source,
+              let account = accounts.first(where: { $0 == source.account }),
+              copy.accountId == account.id, copy.threadId == source.draft.threadId else {
+            throw MailFailure(code: "wrongAccount")
+        }
+        let replacement = EditorSession(engine: engine, draft: copy, account: account, sender: account.email,
+                                        existing: true, endpointKeys: access.endpointKeys, pairing: pairing)
+        activateEditor(replacement)
+        Task { try? await loadSideLists() }
     }
 
     private func activateEditor(_ session: EditorSession) {

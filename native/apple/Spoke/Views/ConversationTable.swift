@@ -167,8 +167,7 @@ struct ConversationTable: View {
                                     }
                                 }
                                 if model.more {
-                                    Button("Load more") { model.reload(nextPage: true) }
-                                        .buttonStyle(.borderless).padding(24).disabled(model.fetching)
+                                    LoadOlderMail().buttonStyle(.borderless).padding(24)
                                 }
                             }
                             .frame(width: width, alignment: .leading)

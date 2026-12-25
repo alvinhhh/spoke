@@ -61,7 +61,9 @@ struct ReadingPane: View {
     private func conversation(_ row: MailRow) -> some View {
         ScrollViewReader { scroll in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                // A folded thread contains just a few views. Only the history
+                // needs lazy layout when someone unfolds a long exchange.
+                VStack(alignment: .leading, spacing: 0) {
                     let delivered = model.messages.filter { $0.folder != "drafts" }
                     let visible = delivered.isEmpty ? model.messages : delivered
                     Text(verbatim: row.subject.isEmpty ? "(No subject)" : row.subject)
@@ -103,7 +105,7 @@ struct ReadingPane: View {
                         }.padding(.top, 22)
                     }
                     if model.messages.isEmpty {
-                        ProgressView().frame(maxWidth: .infinity).padding(24)
+                        MailProgress().frame(maxWidth: .infinity).padding(24)
                     }
                     #if os(macOS)
                     let groupHistory = visible.count > 3
@@ -143,11 +145,16 @@ struct ReadingPane: View {
                         #endif
                     }
                     if !groupHistory || earlierOpen {
-                        ForEach(visible.dropLast()) { message in
+                        let history = ForEach(visible.dropLast()) { message in
                             earlier(message)
                                 .background(model.sourceID == message.id ? MailColor.selected : .clear)
                                 .id(message.id)
-                        }.padding(.top, groupHistory ? 0 : 12)
+                        }
+                        if groupHistory {
+                            LazyVStack(alignment: .leading, spacing: 0) { history }
+                        } else {
+                            history.padding(.top, 12)
+                        }
                     }
                     if let latest = visible.last {
                         #if os(iOS)

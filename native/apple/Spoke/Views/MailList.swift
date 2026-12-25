@@ -60,6 +60,41 @@ struct PreviewLengthPicker: View {
 }
 #endif
 
+/// Keep short, local reads from rebuilding the toolbar or flashing a spinner.
+/// The inbox and the reader reserve their own space while a read is in flight.
+struct MailProgress: View {
+    @State private var visible = false
+
+    var body: some View {
+        Color.clear.frame(width: 16, height: 16)
+            .overlay {
+                if visible { ProgressView().controlSize(.small).accessibilityLabel("Loading mail") }
+            }
+            .task {
+                do { try await Task.sleep(for: .milliseconds(180)) }
+                catch { return }
+                visible = true
+            }
+    }
+}
+
+struct InboxActivity: View {
+    @Environment(Workspace.self) private var model
+    var body: some View {
+        ZStack {
+            if model.syncing || model.fetching { MailProgress() }
+        }
+        .frame(width: 16, height: 16)
+    }
+}
+
+struct LoadOlderMail: View {
+    @Environment(Workspace.self) private var model
+    var body: some View {
+        Button("Load more") { model.reload(nextPage: true) }.disabled(model.fetching)
+    }
+}
+
 struct MailList: View {
     @Environment(Workspace.self) private var model
     @AppStorage("previewLines") private var previewLines = 1
@@ -148,7 +183,7 @@ struct MailList: View {
                     }.touchTarget()
                 }.buttonStyle(.plain).accessibilityLabel(model.heading + ", " + model.searchScope + ", switch account")
                 Spacer(minLength: 0)
-                if model.fetching || model.syncing { ProgressView().controlSize(.small) }
+                InboxActivity()
                 Button { searchOpen = true } label: { Image(systemName: "magnifyingglass").touchTarget() }
                     .accessibilityLabel("Search").accessibilityIdentifier("search")
                 Menu {
@@ -197,7 +232,7 @@ struct MailList: View {
                     }
                 }
                 if model.more {
-                    Button("Load more") { model.reload(nextPage: true) }.disabled(model.fetching)
+                    LoadOlderMail()
                         .frame(minHeight: 44)
                 }
             }

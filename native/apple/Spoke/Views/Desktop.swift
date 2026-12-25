@@ -84,9 +84,7 @@ struct DesktopMail: View {
                         Sidebar(isModal: true).frame(width: 232, height: 545)
                     }
             }
-            if model.syncing || model.fetching {
-                ProgressView().controlSize(.small).padding(.leading, 4)
-            }
+            InboxActivity().padding(.leading, 4)
             Spacer(minLength: 4)
             if reading, let row = model.selectedRow {
                 if let index = model.rows.firstIndex(where: { $0.id == row.id }) {

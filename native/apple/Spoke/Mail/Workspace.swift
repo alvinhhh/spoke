@@ -117,6 +117,14 @@ final class Workspace {
     @ObservationIgnored private var removingAccount = false
     @ObservationIgnored private var changingAddress = false
 
+    @ObservationIgnored private var alertSync = AlertSync()
+    @ObservationIgnored private var pullingForAlerts = false
+    @ObservationIgnored private var refreshNext = false
+    /// Set while ticks, and so the usual refresh, are paused but Spoke keeps running.
+    @ObservationIgnored var syncsForAlerts = false
+    /// This run syncs every mailbox itself, and may be out of time for more.
+    @ObservationIgnored var refreshingInBackground = false
+
     @ObservationIgnored private var retryRequired = false
 
     func chooseStore(sample: Bool) async {
@@ -161,7 +169,11 @@ final class Workspace {
             }.value
             engine = instance
             pairing = PairingCenter(engine: instance)
-            alerts = ReminderAlerts.Store.current.map { ReminderAlerts(engine: instance, center: SystemAlertCenter(), store: $0) }
+            alerts = ReminderAlerts.Store.current.map {
+                ReminderAlerts(engine: instance, center: SystemAlertCenter(), store: $0) { [weak self] due, shown in
+                    self?.freshen(due: due, shown: shown) ?? []
+                }
+            }
             try await loadAccounts()
             if accounts.isEmpty && MailRun.sample { try await installSample() }
             failure = nil
@@ -583,7 +595,12 @@ extension Workspace {
     }
 
     func tick(allowRefresh: Bool = true) async {
-        guard let engine, !accounts.isEmpty, !ticking else { return }
+        guard let engine, !ticking else { return }
+        guard !accounts.isEmpty else {
+            // The alert of the last removed account may still be on screen.
+            if allowRefresh, alerts?.isWithdrawing == true { checkAlerts() }
+            return
+        }
         ticking = true
         defer { ticking = false }
         do {
@@ -612,6 +629,47 @@ extension Workspace {
         Task { await alerts.reconcile() }
     }
 
+    /// Returns the mailboxes whose alert waits for a sync. In front, that is the next refresh.
+    private func freshen(due: Set<String>, shown: Set<String>) -> Set<String> {
+        guard let engine, !refreshingInBackground else { return [] }
+        let connected = accounts.filter { !$0.sample }
+        let ids = Set(connected.map(\.id))
+        let plan = alertSync.plan(due: due.intersection(ids), shown: shown.intersection(ids))
+        let targets = connected.filter { plan.pull.contains($0.id) }
+        if syncsForAlerts, !targets.isEmpty, syncTask == nil, !removingAccount, !changingAddress {
+            pullForAlerts(targets, engine: engine)
+        }
+        return plan.hold
+    }
+
+    /// Changes nothing on screen. The next tick in front applies what came in.
+    private func pullForAlerts(_ targets: [MailAccount], engine: MailEngine) {
+        pullingForAlerts = true
+        syncTask = Task {
+            for account in targets {
+                if Task.isCancelled { break }
+                guard accounts.contains(where: { $0.id == account.id }) else { continue }
+                do {
+                    alerts?.beginChecking(account.id)
+                    defer { alerts?.endChecking(account.id) }
+                    try await AlertSync.attempt(account, engine: engine) { [access] in
+                        _ = try await access.checkReplies(account, engine: engine)
+                    }
+                    alertSync.finished(account.id)
+                } catch {
+                    if Task.isCancelled { break }
+                    alertSync.finished(account.id, failure: (error as? MailFailure)?.code)
+                }
+            }
+            syncTask = nil
+            pullingForAlerts = false
+            if refreshNext {
+                refreshNext = false
+                refresh()
+            } else { checkAlerts() }
+        }
+    }
+
     private func updateFailures(_ account: MailAccount) async throws {
         guard let engine else { return }
         let status: MailStatus = try await engine.call(.init(op: "status", accountId: account.id))
@@ -628,7 +686,14 @@ extension Workspace {
     }
 
     func refresh(background: Bool = false) {
-        guard let engine, syncTask == nil, !removingAccount, !changingAddress else { return }
+        guard let engine, !removingAccount, !changingAddress else { return }
+        if pullingForAlerts {
+            // Someone is back. Don't make their mail wait for this.
+            refreshNext = true
+            syncTask?.cancel()
+            return
+        }
+        guard syncTask == nil else { return }
         let active = accounts.filter { !$0.sample }
         guard !active.isEmpty else { return }
         lastRefresh = Date()
@@ -642,8 +707,10 @@ extension Workspace {
                     if Task.isCancelled { return }
                     guard accounts.contains(where: { $0.id == account.id }) else { continue }
                     do {
+                        alerts?.beginChecking(account.id)
+                        defer { alerts?.endChecking(account.id) }
                         let data = try await access.sync(account, background: background, engine: engine)
-                        if data.more && !background { next.append(account) }
+                        if data.more && !background { next.append(account) } else { alertSync.finished(account.id) }
                         syncIssues[account.id] = data.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
                         try await applyChanges()
                         if !data.more || data.changed == 0 { refreshVisiblePage() }
@@ -651,14 +718,17 @@ extension Workspace {
                     } catch {
                         if Task.isCancelled { return }
                         let failure = error as? MailFailure
+                        alertSync.finished(account.id, failure: failure?.code)
                         syncIssues[account.id] = failure?.errorDescription ?? "Couldn’t refresh this account. Try again."
                         refreshVisiblePage()
                     }
                 }
-                guard !next.isEmpty else { break }
                 todo = next
+                guard !next.isEmpty else { break }
                 try? await Task.sleep(for: .milliseconds(350))
             }
+            // A long import has more to fetch, but its alerts have waited enough.
+            for account in todo { alertSync.finished(account.id) }
             try? await loadSideLists()
             editor?.reconcile(outbox)
             if !background { checkAlerts() }

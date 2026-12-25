@@ -326,15 +326,17 @@ private class Filters(vm: Mailbox) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     // Text can also come from a saved search or a filter. The cursor then belongs at its end.
-    var typed by remember { mutableStateOf(TextFieldValue(vm.query, TextRange(vm.query.length))) }
+    var typed by remember(vm) { mutableStateOf(TextFieldValue(vm.query, TextRange(vm.query.length))) }
     val value = if (typed.text == vm.query) typed else TextFieldValue(vm.query, TextRange(vm.query.length))
+    // A saved search or a filter can replace the value independently of the keyboard.
+    SideEffect { if (vm.query == value.text && typed.text != value.text) typed = value }
     LaunchedEffect(vm.query) { if (vm.query.isEmpty() || vm.query.endsWith(':')) focus.requestFocus() }
     TopAppBar(navigationIcon = {
         Action(Icons.AutoMirrored.Outlined.ArrowBack, "Close search", Modifier.padding(start = 4.dp), onClick = vm::closeSearch)
     }, title = {
         val colors = MaterialTheme.colorScheme
         val style = MaterialTheme.typography.bodyLarge
-        BasicTextField(value, { typed = it; if (it.text != vm.query) vm.search(it.text) }, Modifier.fillMaxWidth().focusRequester(focus),
+        BasicTextField(value, { if (vm.editSearch(typed.text, it.text)) typed = it }, Modifier.fillMaxWidth().focusRequester(focus),
             textStyle = style.copy(color = colors.onSurface), singleLine = true, cursorBrush = SolidColor(colors.primary),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions { keyboard?.hide() }) { text ->
             Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {

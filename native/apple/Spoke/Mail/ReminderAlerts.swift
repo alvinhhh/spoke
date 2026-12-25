@@ -52,6 +52,58 @@ protocol AlertCenter: AnyObject {
     func withdraw(_ identifiers: [String])
 }
 
+/// Decides when to look for replies on account of an alert. Holds no mail and starts nothing itself.
+struct AlertSync {
+    /// A new alert waits for an attempt this recent. One already shown is checked less often.
+    static let recent = Duration.seconds(120), settled = Duration.seconds(900)
+    static let limit = Duration.seconds(60)
+
+    private var attempts = [String: ContinuousClock.Instant]()
+    private var refused = Set<String>()
+
+    /// Also call this after a failure. An alert must not wait for a provider that can't be reached.
+    mutating func finished(_ account: String, failure: String? = nil, at now: ContinuousClock.Instant = .now) {
+        attempts[account] = now
+        if let failure, ["unauthorized", "addressChanged", "wrongAccount", "denied", "registration"].contains(failure) {
+            refused.insert(account)
+        } else {
+            refused.remove(account)
+        }
+    }
+
+    /// Alerts of `hold` wait for a sync. `pull` also has mailboxes whose alert a reply may have settled.
+    func plan(due: Set<String>, shown: Set<String>, at now: ContinuousClock.Instant = .now) -> (hold: Set<String>, pull: Set<String>) {
+        let hold = due.filter { isStale($0, after: Self.recent, now) }
+        return (hold, hold.union(shown.filter { isStale($0, after: Self.settled, now) }))
+    }
+
+    // Only the user can fix a refused sign-in. The alert then relies on cached mail.
+    private func isStale(_ account: String, after age: Duration, _ now: ContinuousClock.Instant) -> Bool {
+        guard !refused.contains(account) else { return false }
+        return attempts[account].map { now - $0 >= age } ?? true
+    }
+
+    /// Returns false if it left the provider alone. Throws once `limit` has passed.
+    @MainActor @discardableResult
+    static func attempt(_ account: MailAccount, engine: any AccountEngine, limit: Duration = AlertSync.limit,
+                        sync: @escaping @MainActor @Sendable () async throws -> Void) async throws -> Bool {
+        guard !account.sample else { return false }
+        let work = Task { @MainActor () async throws -> Bool in
+            let status: MailStatus = try await engine.extensionCall(MailRequest(op: "status", accountId: account.id), lane: .read)
+            guard status.addressChange == nil, Double(status.retryAfter ?? 0) <= Date().timeIntervalSince1970 else { return false }
+            try Task.checkCancellation()
+            try await sync()
+            return true
+        }
+        let timer = Task {
+            try await Task.sleep(for: limit)
+            work.cancel()
+        }
+        defer { timer.cancel() }
+        return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+    }
+}
+
 /// Shows due follow-ups of one mail store as system alerts. The engine decides what is due and
 /// remembers what was shown. Nothing is scheduled ahead, and an alert never names any mail.
 @MainActor @Observable
@@ -94,18 +146,28 @@ final class ReminderAlerts {
     @ObservationIgnored private var idle = false
     @ObservationIgnored private var closed = false
     @ObservationIgnored private var epoch = 0
+    @ObservationIgnored private var checking = Set<String>()
     @ObservationIgnored private var leaving = Set<String>()
     /// Alerts of this store that may be on screen, including those of earlier launches once swept.
     @ObservationIgnored private var shown = Set<String>()
+    /// Withdrawn, but the system still listed them afterwards. The next check asks again.
+    @ObservationIgnored private var unconfirmed = Set<String>()
     @ObservationIgnored private var swept = false
     /// Alerts the system accepted. The engine picks a new ID when more becomes due, so one of these
     /// only needs recording, even if the app quit before that.
     @ObservationIgnored private var held = Set<String>()
     @ObservationIgnored private var pausedUntil: ContinuousClock.Instant?
+    /// Gets the mailboxes about to alert and those with an alert, and returns the ones that must
+    /// wait for a sync. It may start that sync, but doesn't wait. Reconcile again when it ends.
+    @ObservationIgnored private let freshen: @MainActor (_ due: Set<String>, _ shown: Set<String>) -> Set<String>
 
-    init(engine: any AccountEngine, center: any AlertCenter, store: Store) {
+    var isWithdrawing: Bool { !unconfirmed.isEmpty }
+
+    init(engine: any AccountEngine, center: any AlertCenter, store: Store,
+         freshen: @escaping @MainActor (_ due: Set<String>, _ shown: Set<String>) -> Set<String> = { _, _ in [] }) {
         self.engine = engine
         self.center = center
+        self.freshen = freshen
         prefix = store.prefix
         #if os(macOS)
         guard store == .sample else { return }
@@ -200,11 +262,26 @@ final class ReminderAlerts {
 
     func close() {
         closed = true
-        if !shown.isEmpty { center.withdraw(shown.sorted()) }
+        // Too late to look whether it worked. The next launch sweeps what is left.
+        let names = shown.union(unconfirmed)
+        if !names.isEmpty { center.withdraw(names.sorted()) }
         shown.removeAll()
+        unconfirmed.removeAll()
     }
 
     // MARK: Reconciling
+
+    // The workspace serializes syncs. A refresh can start or finish while
+    // the OS is answering a permission check for an earlier snapshot.
+    func beginChecking(_ account: String) {
+        checking.insert(account)
+        epoch += 1
+    }
+
+    func endChecking(_ account: String) {
+        checking.remove(account)
+        epoch += 1
+    }
 
     private func changed() {
         epoch += 1
@@ -253,25 +330,42 @@ final class ReminderAlerts {
             guard start == epoch, !closed else { return true }
         }
         let live = Set(list.mailboxes.compactMap(\.id).map { prefix + $0 })
-        let obsolete = shown.subtracting(live)
-        if !obsolete.isEmpty {
-            center.withdraw(obsolete.sorted())
-            shown.subtract(obsolete)
-        }
         held.formIntersection(live)
+        let obsolete = shown.union(unconfirmed).subtracting(live)
+        unconfirmed = obsolete
+        if !obsolete.isEmpty {
+            shown.subtract(obsolete)
+            center.withdraw(obsolete.sorted())
+            // The system removes them later and reports nothing.
+            let left = await center.identifiers()
+            unconfirmed.formIntersection(left)
+            guard start == epoch, !closed else { return true }
+        }
+
+        let candidates = list.mailboxes.filter { box in
+            guard box.notify, let id = box.id, !held.contains(prefix + id) else { return false }
+            return !checking.contains(box.accountId) && !leaving.contains(box.accountId) && choices[box.accountId]?.on != false
+        }
+        // Don't sync for an alert that can't be shown.
+        var allowed = false
+        if !candidates.isEmpty { allowed = await canPost() }
+        guard start == epoch, !closed else { return true }
+        let onScreen = list.mailboxes.filter { box in box.id.map { shown.contains(prefix + $0) } ?? false }
+        let waiting = freshen(allowed ? Set(candidates.map(\.accountId)) : [], Set(onScreen.map(\.accountId)))
 
         var stale = false
+        // A mailbox that can't alert or be recorded must not keep the later ones from it.
         for box in list.mailboxes where box.notify {
             guard let id = box.id, let revision = box.revision else { continue }
             if !held.contains(prefix + id) {
-                guard await canPost() else { break }
+                guard !checking.contains(box.accountId), !waiting.contains(box.accountId), await canPost() else { continue }
                 guard start == epoch, !closed else { return true }
                 guard !leaving.contains(box.accountId), choices[box.accountId]?.on != false else { continue }
                 // It may have been shown even if the system reports a failure.
                 shown.insert(prefix + id)
                 do { try await center.post(prefix + id) } catch {
                     pause()
-                    break
+                    continue
                 }
                 held.insert(prefix + id)
                 if closed { center.withdraw([prefix + id]) }
@@ -285,7 +379,7 @@ final class ReminderAlerts {
                 // The next pass records it again without another alert.
             }
         }
-        if start == epoch { idle = enabled.isEmpty && shown.isEmpty }
+        if start == epoch { idle = enabled.isEmpty && shown.isEmpty && unconfirmed.isEmpty }
         return stale
     }
 
@@ -329,9 +423,10 @@ final class SystemAlertCenter: NSObject, AlertCenter, UNUserNotificationCenterDe
     }
 
     func identifiers() async -> [String] {
-        let delivered = await center.deliveredNotifications().map(\.request.identifier)
+        // In this order, one that is delivered in between is not missed.
         let pending = await center.pendingNotificationRequests().map(\.identifier)
-        return delivered + pending
+        let delivered = await center.deliveredNotifications().map(\.request.identifier)
+        return pending + delivered
     }
 
     func post(_ identifier: String) async throws {

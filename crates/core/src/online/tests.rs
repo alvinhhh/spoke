@@ -229,6 +229,74 @@ fn expired_history_keeps_cache_restores_checkpoint_and_honors_retry_after() {
 }
 
 #[test]
+fn reply_check_requires_exactly_one_credential_and_the_right_mailbox_kind() {
+    let f = Fixture::gmail();
+    let request = |fields: Value| {
+        let mut input = json!({"op":"checkReplies", "accountId":f.account.id});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::from_value::<Request>(input)
+    };
+    for bad in [
+        json!({}),
+        json!({"token":"fixture","appPassword":"fixture"}),
+        json!({"token":"fixture","send":true}),
+        json!({"appPassword":"fixture","background":true}),
+    ] {
+        assert!(request(bad).is_err());
+    }
+    assert!(matches!(
+        request(json!({"token":"fixture"})).unwrap(),
+        Request::CheckReplies {
+            access: ReplyAccess::Provider { .. },
+            ..
+        }
+    ));
+    let wrong = request(json!({"appPassword":"fixture"})).unwrap();
+    assert_eq!(f.engine.execute(wrong), Err(Error::WrongAccount));
+    f.wire.done();
+}
+
+#[test]
+fn reply_check_gets_gmail_without_flushing_a_due_send_or_a_local_draft() {
+    let mut f = Fixture::gmail();
+    let draft = f.draft();
+    f.engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox_mut(&f.account.id)
+        .unwrap()
+        .queue(&draft, now() - 40)
+        .unwrap();
+    let other = f.draft();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"messages":[{"id":"reply"}]})),
+        get("messages/reply", raw("reply", "Corrected estimate")),
+    ]);
+    let result = f
+        .engine
+        .background(
+            &f.account,
+            &mut f.client,
+            &Arc::default(),
+            Instant::now() + Duration::from_secs(20),
+            SyncMode::ReceiveOnly,
+        )
+        .unwrap();
+    f.wire.done();
+    assert_eq!(result["changed"], 1);
+    let state = f.engine.lock().unwrap();
+    let m = state.store.mailbox(&f.account.id).unwrap();
+    assert_eq!(m.message("reply").unwrap().subject, "Corrected estimate");
+    assert_eq!(m.outbox().unwrap()[0].state, "queued");
+    assert_eq!(m.draft(&other.id).unwrap(), Some(other));
+}
+
+#[test]
 fn dropped_send_response_survives_restart_and_no_negative_lookup_resends() {
     let mut f = Fixture::gmail();
     let draft = f.draft();

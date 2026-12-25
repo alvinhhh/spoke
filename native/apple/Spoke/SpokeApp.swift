@@ -48,6 +48,9 @@ struct SpokeApp: App {
             .onOpenURL { if MailRun.usesCredentials { _ = NativeIdentity.handle(url: $0) } }
             .onChange(of: phase) {
                 guard !MailRun.testHost else { return }
+                #if os(macOS)
+                model.syncsForAlerts = phase != .active
+                #endif
                 if phase == .active {
                     Task {
                         if let engine = model.engine {
@@ -72,6 +75,9 @@ struct SpokeApp: App {
                 await InboxBenchmark.shared.run(model, started: started)
                 return
                 #else
+                #if os(macOS)
+                model.syncsForAlerts = phase != .active
+                #endif
                 await model.start(background: phase == .background)
                 do {
                     while !Task.isCancelled {
@@ -92,7 +98,7 @@ struct SpokeApp: App {
 extension Workspace {
     func scheduleRefresh(afterFailedStart: Bool = false) {
         guard MailRun.usesCredentials else { return }
-        guard afterFailedStart || accounts.contains(where: { !$0.sample }) else { return }
+        guard afterFailedStart || alerts?.isWithdrawing == true || accounts.contains(where: { !$0.sample }) else { return }
         let request = BGAppRefreshTaskRequest(identifier: "org.spoke.mail.refresh")
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
         try? BGTaskScheduler.shared.submit(request)
@@ -105,6 +111,8 @@ extension Workspace {
         defer { scheduleRefresh(afterFailedStart: engine == nil) }
         await start(background: true)
         guard engine != nil, !Task.isCancelled else { return }
+        refreshingInBackground = true
+        defer { refreshingInBackground = false }
         await tick(allowRefresh: false)
         if !Task.isCancelled {
             refresh(background: true)

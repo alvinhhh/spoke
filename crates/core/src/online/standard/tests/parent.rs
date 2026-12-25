@@ -58,7 +58,7 @@ impl MailProtocol for Server {
 
 fn refresh(app: &Engine, id: &str, page: Page, sent: &Sent) {
     let sent = sent.clone();
-    app.refresh_servers(id, false, &Arc::default(), |settings, _| {
+    app.refresh_servers(id, SyncMode::Foreground, &Arc::default(), |settings, _| {
         Ok(Server {
             settings,
             page,

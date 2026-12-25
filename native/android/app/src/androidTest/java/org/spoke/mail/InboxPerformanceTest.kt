@@ -317,7 +317,14 @@ class InboxPerformanceTest {
     }
     private fun leave() {
         onMain { screen.mail.run { closeThread(); closeSearch() } }
-        screen.wait("the inbox") { screen.mail.run { if (terms.isEmpty() && page != null) Unit else null } }
+        screen.wait("the inbox") {
+            screen.mail.run {
+                check(!searching) { "Search reopened after dismissal." }
+                check(query.isEmpty()) { "A dismissed search received more input." }
+                check(listProblem == null) { "Reloading the inbox failed." }
+                if (page != null) Unit else null
+            }
+        }
         screen.rest()
     }
 

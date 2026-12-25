@@ -133,6 +133,27 @@ class MailboxTest {
         assertEquals("search", vm.listProblem)
     }
 
+    @Test fun delayedKeyboardInputCannotRestoreAClearedSearchOrChangeAnotherInbox() = runTest {
+        val vm = open(testHost())
+        vm.openSearch()
+        assertTrue(vm.editSearch("", "renewal"))
+        vm.closeSearch()
+        assertFalse(vm.editSearch("renewal", "renewal"))
+        assertFalse(vm.editSearch("", "renewal"))
+        advanceTimeBy(300); runCurrent()
+        assertEquals("", vm.terms)
+        assertEquals(setOf("work", "personal"), vm.keys().map { it.accountId }.toSet())
+        vm.openSearch()
+        vm.narrowSearch("from:")
+        assertFalse(vm.editSearch("", "renewal"))
+        assertTrue(vm.editSearch("from:", "from:maya"))
+        vm.choose("work")
+        assertFalse(vm.editSearch("from:maya", "from:maya "))
+        advanceTimeBy(300); runCurrent()
+        assertEquals("", vm.terms)
+        assertEquals(setOf("work"), vm.keys().map { it.accountId }.toSet())
+    }
+
     @Test fun halfTypedFiltersChangeNothingYet() = runTest {
         val host = testHost()
         val vm = open(host)

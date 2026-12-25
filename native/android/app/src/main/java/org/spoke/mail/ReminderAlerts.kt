@@ -9,6 +9,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -49,6 +51,75 @@ internal interface AlertCenter {
     fun post(tag: String): Boolean
 }
 
+private const val SAMPLE_PREFIX = "spoke.follow-up.sample."
+private const val LIVE_PREFIX = "spoke.follow-up.live."
+private fun String.ownedBy(prefix: String) = startsWith(prefix) && removePrefix(prefix).matches(opaque)
+
+/** Serialize closing sample mail with any post already in progress, including from a late worker. */
+internal class SampleAlerts(private val center: AlertCenter, private val selected: () -> Boolean) : AlertCenter by center {
+    @Synchronized override fun post(tag: String) = selected() && center.post(tag)
+
+    @Synchronized fun clearIfClosed() {
+        if (!selected()) {
+            for (tag in center.active()) if (tag.ownedBy(SAMPLE_PREFIX)) center.withdraw(tag)
+        }
+    }
+}
+
+/** Observe normal syncs only. Starting an extra provider sync here could also send queued mail. */
+internal class AlertSync(private val online: () -> Boolean, private val elapsed: () -> Long) {
+    private class Attempt(val finished: Long?)
+    private val attempts = mutableMapOf<String, Attempt>()
+    private val running = mutableMapOf<String, Int>()
+
+    @Synchronized fun begin(id: String) {
+        running[id] = (running[id] ?: 0) + 1
+    }
+
+    /** Even a cancelled pass invalidates older reads, but it cannot erase another pass's result. */
+    @Synchronized fun end(id: String, cancelled: Boolean): Boolean {
+        val remaining = running.getValue(id) - 1
+        if (remaining == 0) running.remove(id) else running[id] = remaining
+        attempts[id] = Attempt(if (cancelled) attempts[id]?.finished else elapsed())
+        return remaining == 0
+    }
+
+    class Eligibility(val stable: (String) -> Boolean, private val recentOrOffline: (String) -> Boolean) {
+        operator fun invoke(id: String) = recentOrOffline(id) && stable(id)
+    }
+
+    /** Snapshot before listing. A pass that finishes during a read must use a new list. */
+    fun eligibility(): Eligibility {
+        val recent = synchronized(this) {
+            val now = elapsed()
+            attempts.entries.removeAll { (_, attempt) -> attempt.finished == null || now - attempt.finished > Sync.IDLE }
+            attempts.toMap()
+        }
+        val connected by lazy { online() }
+        return Eligibility(
+            stable = { id -> synchronized(this) { id !in running && recent[id] === attempts[id] } },
+            recentOrOffline = { id -> recent[id]?.finished != null || !connected },
+        )
+    }
+}
+
+internal suspend fun <T> ReminderAlerts?.syncPass(id: String, block: suspend () -> T): T {
+    val observer = this?.sync ?: return block()
+    observer.begin(id)
+    var cancelled = false
+    try { return block() }
+    catch (e: CancellationException) { cancelled = true; throw e }
+    finally {
+        if (observer.end(id, cancelled)) refresh()
+    }
+}
+
+internal fun Context.onlineForAlerts(): Boolean {
+    val connectivity = getSystemService(ConnectivityManager::class.java) ?: return false
+    val network = connectivity.activeNetwork ?: return false
+    return connectivity.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+}
+
 internal data class AlertSettings(
     val enabled: Map<String, Boolean> = emptyMap(),
     val access: AlertAccess = AlertAccess.Checking,
@@ -59,15 +130,16 @@ internal data class AlertSettings(
 internal class ReminderAlerts(
     private val engine: Engine, sample: Boolean, private val center: AlertCenter,
     scope: CoroutineScope, private val io: CoroutineDispatcher = Dispatchers.IO,
+    val sync: AlertSync? = null,
     private val periodic: (Boolean) -> Unit = {},
 ) {
-    private val prefix = "spoke.follow-up." + if (sample) "sample." else "live."
+    private val prefix = if (sample) SAMPLE_PREFIX else LIVE_PREFIX
     private val updates = Channel<Unit>(Channel.CONFLATED)
     private val lock = Mutex()
     private val current = MutableStateFlow(AlertSettings())
     val settings = current.asStateFlow()
     // Retry a failed acknowledgement without alerting again.
-    private val accepted = mutableMapOf<String, String>()
+    private val accepted = mutableSetOf<String>()
     private var scheduled: Boolean? = null
 
     init { scope.launch(io) { for (update in updates) reconcile() } }
@@ -91,8 +163,9 @@ internal class ReminderAlerts(
     }
 
     private suspend fun refreshLocked() {
-        // A reply, dismissal or account removal can race a post. Reread once on stale acknowledgement.
+        // A reply, dismissal or account removal can race a post. Reread once if the list is stale.
         repeat(2) {
+            val eligible = sync?.eligibility()
             val rows = attempt { engine.alertList().validated() }
             if (rows == null) {
                 current.value = current.value.copy(failed = true)
@@ -102,11 +175,11 @@ internal class ReminderAlerts(
             val any = enabled.containsValue(true)
             val access = attempt { center.access() } ?: AlertAccess.Unavailable
             val live = rows.mapNotNullTo(mutableSetOf()) { it.id?.let { id -> prefix + id } }
-            accepted.keys.retainAll(live)
+            accepted.retainAll(live)
             val active = attempt { center.active() }
             var failed = active == null
             for (tag in active.orEmpty()) {
-                if (tag.startsWith(prefix) && tag.removePrefix(prefix).matches(opaque) && tag !in live) {
+                if (tag.ownedBy(prefix) && tag !in live) {
                     if (attempt { center.withdraw(tag) } == null) failed = true
                 }
             }
@@ -116,14 +189,19 @@ internal class ReminderAlerts(
                 val revision = row.revision ?: continue
                 val tag = prefix + id
                 if (!row.notify) { accepted.remove(tag); continue }
-                // Rust rotates the notification ID for each new set of due
-                // reminders. A visible ID survived the last post, even if the
-                // process stopped before the acknowledgement reached storage.
+                // New work rotates the ID. A shrinking group keeps its ID even when its revision changes.
                 if (active == null) continue
-                if (tag !in active && accepted[tag] != revision) {
+                val needsPost = tag !in active && tag !in accepted
+                if (needsPost) {
                     if (access != AlertAccess.Ready) continue
+                    if (eligible != null && attempt { eligible(row.accountId) } != true) continue
                     if (attempt { center.post(tag) } != true) { failed = true; continue }
-                    accepted[tag] = revision
+                }
+                // This also covers an active notification recovered on process restart.
+                accepted += tag
+                if (eligible != null && !eligible.stable(row.accountId)) {
+                    if (needsPost) stale = true
+                    continue
                 }
                 try { engine.acknowledgeAlert(row.accountId, id, revision) }
                 catch (e: CancellationException) { throw e }

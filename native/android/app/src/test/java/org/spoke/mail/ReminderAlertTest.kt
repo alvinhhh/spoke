@@ -1,9 +1,13 @@
 package org.spoke.mail
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.*
@@ -79,9 +83,171 @@ class ReminderAlertTest {
         }
     }
 
-    private fun TestScope.client(sample: Boolean = false): ReminderAlerts {
+    private fun TestScope.client(sample: Boolean = false, sync: AlertSync? = null, port: AlertCenter = center): ReminderAlerts {
         val io = StandardTestDispatcher(testScheduler)
-        return ReminderAlerts(Engine(bridge, 1, io), sample, center, backgroundScope, io) { scheduled += it }
+        return ReminderAlerts(Engine(bridge, 1, io), sample, port, backgroundScope, io, sync) { scheduled += it }
+    }
+
+    @Test fun dismissedPostWithFailedAcknowledgementDoesNotReturnWhenTheGroupShrinks() = runTest {
+        val alerts = client()
+        ackError = "storage"
+        alerts.reconcile()
+        center.visible.clear()
+        rows = listOf(due.copy(revision = "f".repeat(32)))
+        ackError = null
+        alerts.reconcile()
+        assertEquals(listOf(live), center.posted)
+        assertTrue(center.visible.isEmpty())
+        assertEquals(2, acknowledged.size)
+        assertEquals(JsonPrimitive("f".repeat(32)), acknowledged.last()["revision"])
+    }
+
+    @Test fun closingSampleWithdrawsOnlySampleTagsAndRejectsLateWorkers() = runTest {
+        var selected = true
+        val gate = SampleAlerts(center) { selected }
+        val alerts = client(sample = true, port = gate)
+        val untouched = setOf(live, "other.$id", "spoke.follow-up.sample.mail")
+        center.visible += untouched
+        alerts.reconcile()
+        assertEquals(untouched + sample, center.visible)
+        selected = false
+        gate.clearIfClosed()
+        rows = listOf(due.copy(id = "e".repeat(32)))
+        alerts.reconcile()
+        assertEquals(untouched, center.visible)
+        assertEquals(1, acknowledged.size)
+
+        val host = object : TestHost(backgroundScope, StandardTestDispatcher(testScheduler), { 0 }) {
+            override suspend fun engine(sample: Boolean): Engine = error("Closed store must stay closed")
+        }
+        host.settings = Settings(sample = false)
+        assertFalse(host.catchUp(true))
+        selected = true
+        alerts.reconcile()
+        gate.clearIfClosed()
+        assertTrue(center.visible.contains("spoke.follow-up.sample." + "e".repeat(32)))
+    }
+
+    @Test fun onlineForegroundWaitsForAllPagesAndDoesNotAlertAfterAReply() = runTest {
+        val host = testHost()
+        val io = StandardTestDispatcher(testScheduler)
+        val engine = Engine(bridge, 1, io)
+        val alerts = ReminderAlerts(engine, false, center, backgroundScope, io, AlertSync({ true }, host::elapsed))
+        mail.accounts += Account("home", Provider.gmail, "home@example.org", "Home", emptyList(), "", false)
+        var page = 0
+        mail.sync = {
+            page++
+            if (page == 2) rows = listOf(off.copy(enabled = true))
+            SyncResult(page == 1, 1)
+        }
+        alerts.reconcile()
+        assertTrue(center.posted.isEmpty())
+        assertTrue(mail.operations("sync").isEmpty())
+        val sync = Sync(host, engine, { mail.accounts }, alerts) { alerts.refresh() }
+        val visible = launch { sync.run() }
+        runCurrent()
+        assertEquals(2, page)
+        assertTrue(center.posted.isEmpty())
+        assertTrue(acknowledged.isEmpty())
+        visible.cancelAndJoin()
+    }
+
+    @Test fun onlineEligibilityIsPerAccountAndOfflineChecksNeverInitiateSync() = runTest {
+        var online = true
+        val sync = AlertSync({ online }) { currentTime / 1000 }
+        val alerts = client(sync = sync)
+        val other = due.copy(accountId = "other", id = "f".repeat(32))
+        rows = listOf(due, other)
+        sync.begin("other")
+        val before = sync.eligibility()
+        alerts.syncPass("home") { /* Initial mailbox pass completed. */ }
+        assertFalse(before("home"))
+        runCurrent()
+        assertEquals(listOf(live), center.posted)
+        sync.end("other", cancelled = true)
+        alerts.reconcile()
+        assertEquals(listOf(live), center.posted)
+        advanceTimeBy((Sync.IDLE + 1) * 1000)
+        assertFalse(sync.eligibility()("home"))
+        online = false
+        alerts.reconcile()
+        assertEquals(listOf(live, "spoke.follow-up.live.${other.id}"), center.posted)
+        assertTrue(mail.operations("sync").isEmpty())
+        assertTrue(mail.operations("backgroundSync").isEmpty())
+    }
+
+    @Test fun offlinePostsWaitForAnUnchangedMailboxEvenWhenSyncIsCancelled() = runTest {
+        val sync = AlertSync({ false }) { 0 }
+        val alerts = client(sync = sync)
+        val before = sync.eligibility()
+        sync.begin("home")
+        alerts.reconcile()
+        assertTrue(center.posted.isEmpty())
+        assertTrue(acknowledged.isEmpty())
+        sync.end("home", cancelled = true)
+        assertFalse(before("home"))
+        alerts.reconcile()
+        assertEquals(listOf(live), center.posted)
+    }
+
+    @Test fun cancellingTheLastOverlappingSyncRechecksTheCompletedPass() = runTest {
+        val alerts = client(sync = AlertSync({ true }) { 0 })
+        val slow = launch { alerts.syncPass("home") { awaitCancellation() } }
+        runCurrent()
+        alerts.syncPass("home") { Unit }
+        runCurrent()
+        assertTrue(center.posted.isEmpty())
+        slow.cancelAndJoin()
+        runCurrent()
+        assertEquals(listOf(live), center.posted)
+        assertEquals(1, acknowledged.size)
+    }
+
+    @Test fun replyDuringPostWithdrawsImmediatelyWithoutAcknowledgingTheOldList() = runTest {
+        val sync = AlertSync({ false }) { 0 }
+        val port = object : AlertCenter by center {
+            override fun post(tag: String): Boolean {
+                sync.begin("home")
+                rows = listOf(off.copy(enabled = true))
+                sync.end("home", cancelled = false)
+                return center.post(tag)
+            }
+        }
+        client(sync = sync, port = port).reconcile()
+        assertEquals(listOf(live), center.posted)
+        assertTrue(center.visible.isEmpty())
+        assertTrue(acknowledged.isEmpty())
+        assertEquals(2, listed)
+    }
+
+    @Test fun workerWaitsForTheNormalMailPassAndUsesLocalStateOnFailure() = runTest {
+        val io = StandardTestDispatcher(testScheduler)
+        val store = Engine(bridge, 1, io)
+        val alerts = ReminderAlerts(store, false, center, backgroundScope, io, AlertSync({ true }) { 0 })
+        val host = object : TestHost(backgroundScope, io, { 0 }) {
+            override suspend fun engine(sample: Boolean): Engine {
+                assertFalse(sample)
+                return store
+            }
+            override fun alerts(sample: Boolean, engine: Engine): ReminderAlerts = alerts
+        }
+        val other = due.copy(accountId = "other", id = "f".repeat(32))
+        rows = listOf(due, other)
+        for (account in rows) mail.accounts += Account(account.accountId, Provider.gmail,
+            "${account.accountId}@example.org", account.accountId, emptyList(), "", false)
+        mail.sync = { account ->
+            if (account == "home") throw MailError("offline")
+            rows = rows.map { if (it.accountId == "other") off.copy(accountId = "other", enabled = true) else it }
+            SyncResult(false, 1)
+        }
+        alerts.reconcile()
+        assertTrue(center.posted.isEmpty())
+        assertTrue(host.catchUp(false))
+        runCurrent()
+        assertEquals(listOf(live), center.posted)
+        assertEquals(1, acknowledged.size)
+        assertEquals(2, mail.operations("backgroundSync").size)
+        assertTrue(mail.operations("sync").isEmpty())
     }
 
     @Test fun concurrentChecksPostOnceAndNewWorkReplacesTheOldNotification() = runTest {

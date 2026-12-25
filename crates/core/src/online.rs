@@ -20,6 +20,8 @@ struct Stream {
     cursor: Option<String>,
     next: Option<String>,
     rounds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change_started: Option<i64>,
     #[serde(default)]
     failures: u8,
 }
@@ -34,10 +36,19 @@ struct SyncState {
     last_inbox_check: i64,
 }
 
+/// Alerts can fetch new mail, but must never flush the outbox or write remote edits.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum SyncMode {
+    Foreground,
+    Background,
+    ReceiveOnly,
+}
+
 #[derive(Clone, Copy)]
 enum Poll {
     Foreground(i64),
     Wake,
+    ReceiveOnly { first: bool },
     Continue,
 }
 
@@ -46,6 +57,7 @@ impl SyncState {
         let turn = self.turn % self.streams.len().max(1);
         let priority = match poll {
             Poll::Wake => true,
+            Poll::ReceiveOnly { first } => first,
             Poll::Foreground(time) => {
                 time.saturating_sub(self.last_inbox_check) >= 30 || self.last_inbox_check > time
             }
@@ -140,6 +152,42 @@ pub(super) fn record_result(
         m.set("retryAfter", &(now() + 60))?;
     }
     Ok(())
+}
+
+// More work may mean years of older mail or just another outgoing edit. Only
+// a live change feed with a continuation suggests a reply may be on its way.
+fn change_start(previous: Option<i64>, pending: bool, clock: i64) -> Option<i64> {
+    pending.then(|| previous.unwrap_or(clock))
+}
+
+pub(super) fn alert_for_mailbox(m: &Mailbox, clock: i64) -> Result<spoke_store::alerts::Alert> {
+    let mut alert = m.reminder_alert(clock)?;
+    if alert.notify && !m.account.sample && settling(m, clock)? {
+        // Keep the same ID and revision. A following page can cancel this
+        // reminder, and a completed feed should release it immediately.
+        alert.notify = false;
+    }
+    Ok(alert)
+}
+
+fn settling(m: &Mailbox, clock: i64) -> Result<bool> {
+    if m.status()?.1 || m.get::<i64>("retryAfter")?.is_some_and(|at| at > clock) {
+        return Ok(false);
+    }
+    let started = if m.account.provider.is_standard() {
+        standard::change_started(m)?
+    } else {
+        // A reply can have been moved by another client before we see it.
+        m.get::<SyncState>("sync")?.and_then(|sync| {
+            sync.streams
+                .into_iter()
+                .filter(|s| s.failures == 0)
+                .filter_map(|s| s.change_started)
+                .min()
+        })
+    };
+    // Don't silence a reminder indefinitely on a broken or very busy feed.
+    Ok(started.is_some_and(|start| (0..45).contains(&clock.saturating_sub(start))))
 }
 
 fn record_refresh(m: &Mailbox, result: &Result<Value>) -> Result<()> {
@@ -278,7 +326,7 @@ impl Engine {
         id: &str,
         token: String,
         query: Option<String>,
-        background: bool,
+        mode: SyncMode,
         cancel: &Cancel,
     ) -> Result<Value> {
         let token = Zeroizing::new(token);
@@ -311,15 +359,15 @@ impl Engine {
         let result = (|| {
             check(cancel)?;
             let deadline = Instant::now() + Duration::from_secs(20);
-            let mut client = if background {
+            let mut client = if mode != SyncMode::Foreground {
                 Client::background(account.clone(), token.to_string(), &subject, deadline)
             } else {
                 Client::new_bound(account.clone(), token.to_string(), &subject)
             }
             .map_err(|err| self.network_error(id, err))?;
             check(cancel)?;
-            if background {
-                return self.background(&account, &mut client, cancel, deadline);
+            if mode != SyncMode::Foreground {
+                return self.background(&account, &mut client, cancel, deadline, mode);
             }
             // Use the same slot for the failure policy and the network request,
             // even if pushing local changes takes us past the priority threshold.
@@ -353,6 +401,7 @@ impl Engine {
         client: &mut Client<T>,
         cancel: &Cancel,
         deadline: Instant,
+        mode: SyncMode,
     ) -> Result<Value> {
         let mut changed = 0u64;
         let mut result = json!({"changed":0, "more":true, "incomplete":true});
@@ -361,10 +410,10 @@ impl Engine {
             if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(500) {
                 break;
             }
-            let poll = if page == 0 {
-                Poll::Wake
-            } else {
-                Poll::Continue
+            let poll = match (page, mode) {
+                (_, SyncMode::ReceiveOnly) => Poll::ReceiveOnly { first: page == 0 },
+                (0, _) => Poll::Wake,
+                _ => Poll::Continue,
             };
             let failures = content_failures(self.lock()?.store.mailbox(&a.id)?, poll)?;
             client.set_content_retry(failures >= 2);
@@ -462,7 +511,7 @@ impl Engine {
             }
             return Ok(json!({"more":more,"changed":n,"incomplete":truncated||more}));
         }
-        if !matches!(poll, Poll::Continue) {
+        if matches!(poll, Poll::Foreground(_) | Poll::Wake) {
             self.push(id, client, cancel)?;
         }
         check(cancel)?;
@@ -541,6 +590,7 @@ impl Engine {
                 stream.cursor = None;
                 stream.next = None;
                 stream.rounds = 0;
+                stream.change_started = None;
                 stream.failures = 0;
                 let s = self.lock()?;
                 let m = s.store.mailbox(id)?;
@@ -603,6 +653,11 @@ impl Engine {
                 .mark_gap(Some(&stream.folder))?;
         }
         stream.failures = 0;
+        stream.change_started = change_start(
+            stream.change_started,
+            stream.cursor.is_some() && page.next.is_some(),
+            now(),
+        );
         stream.next = page.next.clone();
         if stream.next.is_none() {
             stream.cursor = Some(page.cursor.clone().ok_or(Error::Unavailable)?);
@@ -636,7 +691,8 @@ impl Engine {
             self.recover_one(id, client, cancel)?
         };
         let incomplete = incomplete || remains || self.lock()?.store.mailbox(id)?.status()?.0;
-        Ok(json!({"more":more||pending>0||remains,"changed":n+repaired,"incomplete":incomplete}))
+        let writes = pending > 0 && !matches!(poll, Poll::ReceiveOnly { .. });
+        Ok(json!({"more":more||writes||remains,"changed":n+repaired,"incomplete":incomplete}))
     }
 
     fn recover_one<T: Transport>(

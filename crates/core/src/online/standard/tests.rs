@@ -86,6 +86,10 @@ impl MailProtocol for Fake {
                 next: Some("older".into()),
                 ..Default::default()
             },
+            Some("recent") => Page {
+                next: Some("older".into()),
+                ..Default::default()
+            },
             Some("older") => Page {
                 cursor: Some("delta".into()),
                 ..Default::default()
@@ -141,7 +145,7 @@ impl Fake {
     fn refresh(&self, engine: &Engine, id: &str) -> Result<Value> {
         engine.refresh_servers(
             id,
-            false,
+            SyncMode::Foreground,
             &self.interrupt.clone().unwrap_or_default(),
             |settings, _| {
                 assert!(settings == self.settings);
@@ -184,11 +188,19 @@ fn refusal_creates_no_account_and_suspends_refresh_until_explicit_sign_in() {
         Err(Error::WrongAccount)
     );
     assert_eq!(
-        app.refresh_servers(&id, false, &Arc::default(), |_, _| Ok(changed)),
+        app.refresh_servers(&id, SyncMode::Foreground, &Arc::default(), |_, _| Ok(
+            changed
+        )),
         Err(Error::WrongAccount)
     );
     assert_eq!(
-        app.online(&id, "fixture".into(), None, false, &Arc::default()),
+        app.online(
+            &id,
+            "fixture".into(),
+            None,
+            SyncMode::Foreground,
+            &Arc::default()
+        ),
         Err(Error::WrongAccount)
     );
     assert_eq!(server.pages.load(Ordering::Relaxed), 2);
@@ -431,6 +443,47 @@ fn queue_delivery(app: &Engine, id: &str) {
 }
 
 #[test]
+fn reply_check_reads_imap_and_pop3_without_smtp_or_imap_edits() {
+    for provider in [Provider::Imap, Provider::Pop3] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Engine::open(dir.path(), &[42; 32]).unwrap();
+        let server = fake(provider);
+        let id = server.register(&app);
+        server.refresh(&app, &id).unwrap();
+        if provider == Provider::Imap {
+            app.lock()
+                .unwrap()
+                .store
+                .mailbox_mut(&id)
+                .unwrap()
+                .mutate(
+                    &["renewal@example.test".into()],
+                    &Mutation::Read { value: true },
+                    "read",
+                )
+                .unwrap();
+        }
+        queue_delivery(&app, &id);
+        let pages = server.pages.load(Ordering::Relaxed);
+        let page = app
+            .refresh_servers(&id, SyncMode::ReceiveOnly, &Arc::default(), |_, _| {
+                Ok(server.clone())
+            })
+            .unwrap();
+        assert_eq!(page["more"], false);
+        assert!(server.pages.load(Ordering::Relaxed) > pages);
+        assert_eq!(server.sent.load(Ordering::Relaxed), 0);
+        assert_eq!(server.changed.load(Ordering::Relaxed), 0);
+        let state = app.lock().unwrap();
+        let m = state.store.mailbox(&id).unwrap();
+        assert_eq!(m.outbox().unwrap()[0].state, "queued");
+        if provider == Provider::Imap {
+            assert_eq!(m.pending_counts().unwrap(), (1, 0));
+        }
+    }
+}
+
+#[test]
 fn smtp_failures_never_suspend_incoming_mail_or_claim_another_send() {
     for failure in [
         Remote::Unauthorized,
@@ -482,5 +535,37 @@ fn smtp_failures_never_suspend_incoming_mail_or_claim_another_send() {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[test]
+fn only_a_multi_page_refresh_can_defer_an_alert_on_standard_accounts() {
+    for kind in [Provider::Imap, Provider::Pop3] {
+        let root = tempfile::tempdir().unwrap();
+        let app = Engine::open(root.path(), &[77; 32]).unwrap();
+        let server = fake(kind);
+        let id = server.register(&app);
+        let waiting = || {
+            let state = app.lock().unwrap();
+            settling(state.store.mailbox(&id).unwrap(), now()).unwrap()
+        };
+        assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+        assert!(!waiting(), "old mail never delays an alert");
+        {
+            let state = app.lock().unwrap();
+            let m = state.store.mailbox(&id).unwrap();
+            m.set(
+                "sync",
+                &Checkpoint {
+                    anchor: Some("recent".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        server.refresh(&app, &id).unwrap();
+        assert!(waiting());
+        server.refresh(&app, &id).unwrap();
+        assert!(!waiting());
     }
 }

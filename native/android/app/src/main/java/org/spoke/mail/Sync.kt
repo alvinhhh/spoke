@@ -18,7 +18,7 @@ internal data class Health(val problem: String? = null, val status: Status? = nu
  */
 internal class Sync(
     private val host: Host, private val engine: Engine,
-    private val accounts: () -> List<Account>, private val changed: () -> Unit,
+    private val accounts: () -> List<Account>, private val alerts: ReminderAlerts? = null, private val changed: () -> Unit,
 ) {
     companion object {
         const val IDLE = 60L
@@ -65,7 +65,9 @@ internal class Sync(
         launch { engine.windows.collect { hurry() } }
         try {
             while (true) {
-                for (account in connected) if (turn(account.id).due <= host.elapsed()) pass(account)
+                for (account in connected) if (turn(account.id).due <= host.elapsed()) {
+                    alerts.syncPass(account.id) { pass(account) }
+                }
                 refreshing = false
                 val next = connected.minOfOrNull { turn(it.id).due - host.elapsed() } ?: IDLE
                 withTimeoutOrNull(next.coerceIn(1, LONGEST) * 1000) { wake.receive() }

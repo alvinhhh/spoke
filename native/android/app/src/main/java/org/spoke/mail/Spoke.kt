@@ -46,11 +46,14 @@ internal class Spoke : Application(), Host {
     private val opening = Mutex()
     private val stores = mutableMapOf<Boolean, Engine>()
     private val reminders = mutableMapOf<Boolean, ReminderAlerts>()
+    private val sampleAlerts by lazy { SampleAlerts(AndroidAlertCenter(this)) { prefs.getBoolean("sample", false) } }
 
     @Synchronized override fun alerts(sample: Boolean, engine: Engine): ReminderAlerts? {
         if (!supportsAlerts) return null
         return reminders.getOrPut(sample) {
-            ReminderAlerts(engine, sample, AndroidAlertCenter(this), scope) { enabled ->
+            val center = if (sample) sampleAlerts else AndroidAlertCenter(this)
+            val sync = if (sample) null else AlertSync({ onlineForAlerts() }, ::elapsed)
+            ReminderAlerts(engine, sample, center, scope, sync = sync) { enabled ->
                 // Sample mail already has a local worker. Connected mail waits for a network.
                 if (!sample) {
                     val work = WorkManager.getInstance(this)
@@ -97,7 +100,13 @@ internal class Spoke : Application(), Host {
             OneTimeWorkRequestBuilder<MailWorker>().setInitialDelay((due - now()).coerceAtLeast(0), TimeUnit.SECONDS)
                 .setInputData(data).setConstraints(network).build())
     }
-    override fun unschedule(sample: Boolean) { WorkManager.getInstance(this).cancelUniqueWork(name(sample)) }
+    override fun unschedule(sample: Boolean) {
+        WorkManager.getInstance(this).cancelUniqueWork(name(sample))
+        if (sample && supportsAlerts) scope.launch(Dispatchers.IO) {
+            try { sampleAlerts.clearIfClosed() }
+            catch (_: RuntimeException) { /* Retry when connected mail opens again. */ }
+        }
+    }
 
     override fun now() = System.currentTimeMillis() / 1000
     override fun elapsed() = SystemClock.elapsedRealtime() / 1000
@@ -134,20 +143,25 @@ private val NEEDS_PERSON = setOf("unauthorized", "denied", "unregistered", "wron
 
 /** One background pass over a store. Returns whether trying again soon could help. */
 internal suspend fun Host.catchUp(sample: Boolean): Boolean {
+    // One-time sample jobs can outlive the periodic job cancelled on closing sample mail.
+    if (sample && !settings().sample) return false
     val engine = engine(sample)
-    return try { catchUpMail(sample, engine) } finally { alerts(sample, engine)?.reconcile() }
+    val alerts = alerts(sample, engine)
+    return try { catchUpMail(sample, engine, alerts) } finally { alerts?.reconcile() }
 }
 
-private suspend fun Host.catchUpMail(sample: Boolean, engine: Engine): Boolean {
+private suspend fun Host.catchUpMail(sample: Boolean, engine: Engine, alerts: ReminderAlerts?): Boolean {
     engine.tick()
     if (sample) return false
     var again = !auth.settle(engine)
     for (account in engine.accounts()) {
         if (engine.windows.subscriptionCount.value > 0) { engine.windows.emit(Unit); return again }
         try {
-            // Each call sends one message at most, and only a plain sync leaves enough time for large files.
-            repeat(engine.outbox(account.id).count { it.state == "queued" && it.due <= now() }) { auth.refresh(engine, account) }
-            auth.refresh(engine, account, background = true)
+            alerts.syncPass(account.id) {
+                // Each call sends one message at most, and only a plain sync leaves enough time for large files.
+                repeat(engine.outbox(account.id).count { it.state == "queued" && it.due <= now() }) { auth.refresh(engine, account) }
+                auth.refresh(engine, account, background = true)
+            }
         }
         catch (e: MailError) { if (e.code !in NEEDS_PERSON) again = true }
     }

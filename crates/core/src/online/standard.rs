@@ -7,10 +7,18 @@ use spoke_sync::standard::{MailProtocol, MailServerSettings};
 struct Checkpoint {
     anchor: Option<String>,
     next: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change_started: Option<i64>,
     #[serde(default)]
     incomplete: bool,
     #[serde(default)]
     failures: u8,
+}
+
+pub(super) fn change_started(m: &Mailbox) -> Result<Option<i64>> {
+    Ok(m.get::<Checkpoint>("sync")?
+        .filter(|s| s.failures == 0)
+        .and_then(|s| s.change_started))
 }
 
 fn stored(m: &Mailbox) -> Result<MailServerSettings> {
@@ -200,10 +208,23 @@ impl Engine {
         result
     }
 
+    pub(crate) fn sync_servers(
+        &self,
+        id: &str,
+        app_password: String,
+        mode: SyncMode,
+        cancel: &Cancel,
+    ) -> Result<Value> {
+        let secret = Zeroizing::new(app_password);
+        self.refresh_servers(id, mode, cancel, |settings, deadline| {
+            spoke_sync::standard::Server::new(settings, secret, deadline, cancel.clone())
+        })
+    }
+
     pub(crate) fn refresh_servers<P: MailProtocol + 'static>(
         &self,
         id: &str,
-        background: bool,
+        mode: SyncMode,
         cancel: &Cancel,
         connect: impl FnOnce(MailServerSettings, Instant) -> spoke_sync::Result<P>,
     ) -> Result<Value> {
@@ -232,6 +253,7 @@ impl Engine {
         let mut outgoing_error = None;
         let result = (|| {
             check(cancel)?;
+            let background = mode != SyncMode::Foreground;
             let deadline = Instant::now() + Duration::from_secs(if background { 20 } else { 90 });
             let subject = settings.subject()?;
             let server = connect(settings, deadline)?;
@@ -240,8 +262,10 @@ impl Engine {
             // SMTP cannot look up ambiguous sends. Incoming Sent copies
             // reconcile them when they arrive. An SMTP failure cannot veto
             // incoming sync or pending IMAP edits.
-            outgoing_error = self.submit_standard(id, &client, cancel)?;
-            self.push_changes(id, &client, cancel)?;
+            if mode != SyncMode::ReceiveOnly {
+                outgoing_error = self.submit_standard(id, &client, cancel)?;
+                self.push_changes(id, &client, cancel)?;
+            }
             let mut changed = 0;
             let mut more = true;
             let mut incomplete = true;
@@ -296,6 +320,11 @@ impl Engine {
                 // A limited page only applies to the current pass. Individual
                 // missing bodies and stale UIDs have durable repair records.
                 saved.incomplete = coverage.limited || (saved.next.is_some() && saved.incomplete);
+                saved.change_started = change_start(
+                    saved.change_started,
+                    saved.anchor.is_some() && page.next.is_some(),
+                    now(),
+                );
                 saved.next.clone_from(&page.next);
                 if saved.next.is_none() {
                     saved.anchor = Some(
@@ -316,7 +345,7 @@ impl Engine {
                     incomplete,
                 )?;
                 changed += n;
-                more = saved.next.is_some() || pending > 0;
+                more = saved.next.is_some() || (pending > 0 && mode != SyncMode::ReceiveOnly);
                 if saved.next.is_none() {
                     break;
                 }

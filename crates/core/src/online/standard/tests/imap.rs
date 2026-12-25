@@ -96,7 +96,7 @@ impl MailProtocol for Imap {
 fn refresh<const N: usize>(app: &Engine, id: &str, calls: [Call; N], more: bool, incomplete: bool) {
     let calls = Arc::new(Mutex::new(VecDeque::from(calls)));
     let status = app
-        .refresh_servers(id, false, &Arc::default(), |settings, _| {
+        .refresh_servers(id, SyncMode::Foreground, &Arc::default(), |settings, _| {
             Ok(Imap {
                 settings,
                 calls: calls.clone(),

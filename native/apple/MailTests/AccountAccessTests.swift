@@ -237,7 +237,7 @@ private final class Desk: IdentityProviding, AccountEngine {
         case "serverSettings":
             guard let settings = servers[detail] else { throw MailFailure(code: "wrongAccount") }
             return settings
-        case "sync", "backgroundSync", "syncStandard":
+        case "sync", "backgroundSync", "syncStandard", "checkReplies":
             guard !rejected.contains(detail), op != "syncStandard" || request["appPassword"] as? String == password else {
                 throw MailFailure(code: "unauthorized")
             }
@@ -793,6 +793,9 @@ final class AccountAccessTests: XCTestCase {
                 XCTAssertEqual(desk.requests("syncStandard").last,
                                ["op": "syncStandard", "accountId": account.id, "appPassword": "app-password", "background": isBackground])
             }
+            _ = try await access.checkReplies(account, engine: desk)
+            XCTAssertEqual(desk.requests("checkReplies").last,
+                           ["op": "checkReplies", "accountId": account.id, "appPassword": "app-password"])
             let token = await code { try await access.access(account, engine: desk) }
             XCTAssertEqual(token, "unavailable")
             let browser = await code { try await access.connect(settings.provider, engine: desk) }
@@ -1001,6 +1004,8 @@ final class AccountAccessTests: XCTestCase {
         let ana = try await signIn(access, "ana")
         _ = try await access.sync(ana, engine: desk)
         _ = try await access.sync(ana, background: true, engine: desk)
+        _ = try await access.checkReplies(ana, engine: desk)
+        XCTAssertEqual(desk.requests("checkReplies"), [["op": "checkReplies", "accountId": ana.id, "token": "ana.1"]])
         XCTAssertEqual(desk.requests("sync"), [["op": "sync", "accountId": ana.id, "token": "ana.1"]])
         XCTAssertEqual(desk.requests("backgroundSync"), [["op": "backgroundSync", "accountId": ana.id, "token": "ana.1"]])
 

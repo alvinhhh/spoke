@@ -109,9 +109,9 @@ internal class Mailbox(
     val pairing by lazy { PairingSetup(host, engine.pairing, scope) { accounts } }
     val organizer = engine.organizer
     val records = InboxRecords(host, organizer, scope) { this.accounts }
-    val sync = Sync(host, engine, { this.accounts }) {
+    val sync = Sync(host, engine, { this.accounts }, alerts) {
         if (!reading) reload()
-        loadBoxes(); records.refresh(); alerts?.refresh()
+        loadBoxes(); records.refresh()
     }
 
     val writing = Writing(host, engine, scope, { notice = it }) { draft ->
@@ -134,8 +134,8 @@ internal class Mailbox(
     }
 
     suspend fun foreground() = coroutineScope {
-        alerts?.refresh()
         launch { sync.run() }
+        alerts?.refresh()
         launch { watch() }
         Unit
     }
@@ -265,6 +265,12 @@ internal class Mailbox(
 
     fun openSearch() { searching = true; selected = null }
     fun closeSearch() { searching = false; if (query.isNotEmpty()) search("", 0) }
+    // Losing focus can deliver a final selection or composition event for the old field.
+    fun editSearch(previous: String, next: String): Boolean {
+        if (!searching || query != previous) return false
+        if (next != previous) search(next)
+        return true
+    }
     fun search(text: String, wait: Long = 180) {
         val before = terms
         query = text

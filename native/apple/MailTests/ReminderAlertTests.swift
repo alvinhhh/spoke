@@ -301,6 +301,248 @@ final class ReminderAlertTests: XCTestCase {
         XCTAssertNil(alerts.blocked("work"))
     }
 
+    func testAMailboxThatCannotBeRecordedDoesNotStopTheNext() async {
+        due(first, old, in: "home")
+        due(second, old, in: "work")
+        for code in ["storage", "conflict"] {
+            engine.refused["home"] = MailFailure(code: code)
+            await alerts.reconcile()
+            XCTAssertNil(engine.boxes["home"]?.acknowledged)
+            XCTAssertEqual(engine.boxes["work"]?.acknowledged, old)
+            XCTAssertEqual(center.posts, [name(first), name(second)])
+            engine.boxes["work"]?.acknowledged = nil
+        }
+        engine.refused.removeAll()
+        await alerts.reconcile()
+        XCTAssertEqual(engine.boxes["home"]?.acknowledged, old)
+        XCTAssertEqual(center.posts, [name(first), name(second)])
+    }
+
+    func testAMailboxThatCannotAlertDoesNotKeepAnotherFromBeingRecorded() async {
+        due(first, old, in: "home")
+        due(second, old, in: "work")
+        center.visible = [name(second)]
+        center.status = .denied
+        await alerts.reconcile()
+        XCTAssertTrue(center.posts.isEmpty)
+        XCTAssertEqual(engine.boxes["work"]?.acknowledged, old)
+
+        engine.boxes["work"]?.acknowledged = nil
+        center.status = .allowed
+        center.refusal = MailFailure(code: "internal")
+        await alerts.refreshPermission()
+        XCTAssertEqual(center.posts, [name(first)])
+        XCTAssertNil(engine.boxes["home"]?.acknowledged)
+        XCTAssertEqual(engine.boxes["work"]?.acknowledged, old)
+    }
+
+    // MARK: Withdrawals the system has not confirmed
+
+    func testAnUnconfirmedWithdrawalIsRepeatedUntilTheAlertIsGone() async {
+        due(first, old)
+        await alerts.reconcile()
+        center.ignoredWithdrawals = 2
+        engine.boxes["work"] = .init()
+        await alerts.reconcile()
+        XCTAssertEqual(center.visible, [name(first)])
+        XCTAssertTrue(alerts.isWithdrawing)
+        await alerts.reconcile()
+        XCTAssertTrue(alerts.isWithdrawing)
+        await alerts.reconcile()
+        XCTAssertTrue(center.visible.isEmpty)
+        XCTAssertFalse(alerts.isWithdrawing)
+        XCTAssertEqual(center.withdrawals, Array(repeating: [name(first)], count: 3))
+
+        // Off and confirmed, so there is nothing left to ask the system.
+        let calls = center.log.count
+        await alerts.reconcile()
+        XCTAssertEqual(center.log.count, calls)
+    }
+
+    func testAnUnconfirmedWithdrawalOutlivesItsAccountAndAFailedList() async {
+        due(first, old)
+        await alerts.reconcile()
+        center.ignoredWithdrawals = 1
+        alerts.beginRemoval(of: "work")
+        engine.boxes.removeAll()
+        await alerts.endRemoval(of: "work")
+        XCTAssertTrue(alerts.isWithdrawing)
+        engine.failures["list"] = MailFailure(code: "storage")
+        await alerts.reconcile()
+        XCTAssertTrue(alerts.isWithdrawing)
+        engine.failures.removeAll()
+        await alerts.reconcile()
+        XCTAssertFalse(alerts.isWithdrawing)
+        XCTAssertTrue(center.visible.isEmpty)
+    }
+
+    func testAnUnconfirmedWithdrawalDoesNotHoldUpANewAlertOrTouchOtherStores() async {
+        let other = name(first, .sample)
+        due(first, old)
+        await alerts.reconcile()
+        center.visible.insert(other)
+        center.ignoredWithdrawals = 1
+        due(second, new)
+        await alerts.reconcile()
+        XCTAssertEqual(center.visible, [name(first), name(second), other])
+        await alerts.reconcile()
+        XCTAssertEqual(center.visible, [name(second), other])
+        XCTAssertEqual(center.posts, [name(first), name(second)])
+        XCTAssertEqual(center.withdrawals, [[name(first)], [name(first)]])
+    }
+
+    // MARK: Syncing first
+
+    func testANewAlertWaitsForASyncAndAReplySettlesIt() async {
+        due(first, old, in: "home")
+        due(second, old, in: "work")
+        var asked = [Set<String>](), waiting: Set = ["home", "work"]
+        alerts = ReminderAlerts(engine: engine, center: center, store: .mail) { due, _ in
+            asked.append(due)
+            return due.intersection(waiting)
+        }
+        await alerts.reconcile()
+        XCTAssertEqual(asked, [["home", "work"]])
+        XCTAssertTrue(center.posts.isEmpty)
+        XCTAssertEqual(engine.count("acknowledge"), 0)
+
+        // One mailbox is done. The other still waits.
+        waiting = ["home"]
+        await alerts.reconcile()
+        XCTAssertEqual(center.posts, [name(second)])
+
+        engine.boxes["home"] = .init(enabled: true)
+        waiting = []
+        await alerts.reconcile()
+        XCTAssertEqual(center.posts, [name(second)])
+    }
+
+    func testCheckingOneMailboxDoesNotHoldUpTheOthers() async {
+        due(first, old, in: "home")
+        due(second, old)
+        alerts.beginChecking("work")
+        await alerts.reconcile()
+        XCTAssertEqual(center.posts, [name(first)])
+        alerts.endChecking("work")
+        await alerts.reconcile()
+        XCTAssertEqual(center.posts, [name(first), name(second)])
+    }
+
+    func testAReplyThatArrivesDuringThePermissionCheckInvalidatesTheList() async {
+        due(first, old)
+        center.onPermission = { [self] in
+            center.onPermission = nil
+            alerts.beginChecking("work")
+            engine.boxes["work"] = .init(enabled: true)
+            alerts.endChecking("work")
+        }
+        await alerts.reconcile()
+        XCTAssertEqual(engine.count("list"), 2)
+        XCTAssertTrue(center.posts.isEmpty)
+        XCTAssertEqual(engine.count("acknowledge"), 0)
+    }
+
+    func testOnlyAnAlertThatCanBeShownAsksForASync() async {
+        var asked = [Set<String>](), onScreen = [Set<String>]()
+        alerts = ReminderAlerts(engine: engine, center: center, store: .mail) { due, shown in
+            asked.append(due)
+            onScreen.append(shown)
+            return []
+        }
+        engine.boxes["work"] = .init()
+        engine.boxes["home"] = .init(enabled: true)
+        await alerts.reconcile()
+        center.status = .denied
+        due(first, old, in: "home")
+        await alerts.reconcile()
+        XCTAssertEqual(asked, [[], []])
+        XCTAssertEqual(onScreen, [[], []])
+
+        center.status = .allowed
+        await alerts.refreshPermission()
+        await alerts.reconcile()
+        XCTAssertEqual(asked.suffix(2), [["home"], []])
+        XCTAssertEqual(onScreen.suffix(2), [[], ["home"]])
+    }
+
+    func testSyncsForAlertsAreSpacedOut() {
+        var sync = AlertSync()
+        let start = ContinuousClock.now
+        func plan(_ seconds: Int) -> (hold: Set<String>, pull: Set<String>) {
+            sync.plan(due: ["due"], shown: ["shown"], at: start.advanced(by: .seconds(seconds)))
+        }
+        XCTAssertEqual(plan(0).hold, ["due"])
+        XCTAssertEqual(plan(0).pull, ["due", "shown"])
+        // Also after a failure, so an offline mailbox still alerts.
+        sync.finished("due", failure: "offline", at: start)
+        sync.finished("shown", at: start)
+        XCTAssertEqual(plan(119).hold, [])
+        XCTAssertEqual(plan(119).pull, [])
+        XCTAssertEqual(plan(120).hold, ["due"])
+        XCTAssertEqual(plan(899).pull, ["due"])
+        XCTAssertEqual(plan(900).pull, ["due", "shown"])
+
+        let none = sync.plan(due: [], shown: [], at: start.advanced(by: .seconds(9000)))
+        XCTAssertTrue(none.hold.isEmpty && none.pull.isEmpty)
+    }
+
+    func testARefusedSignInIsNotTriedAgainForAlerts() {
+        var sync = AlertSync()
+        let start = ContinuousClock.now, later = start.advanced(by: .seconds(9000))
+        for code in ["unauthorized", "addressChanged"] {
+            sync.finished("work", failure: code, at: start)
+            XCTAssertTrue(sync.plan(due: ["work"], shown: ["work"], at: later).hold.isEmpty)
+            XCTAssertTrue(sync.plan(due: ["work"], shown: ["work"], at: later).pull.isEmpty)
+            sync.finished("work", at: start)
+            XCTAssertEqual(sync.plan(due: ["work"], shown: [], at: later).hold, ["work"])
+        }
+    }
+
+    func testReplyCheckRespectsBackoffAndSkipsSamplesWithoutConsultingTheOutbox() async throws {
+        let now = Int64(Date().timeIntervalSince1970)
+        let runs = Counter()
+        func attempt(sample: Bool = false) async throws -> Bool {
+            try await AlertSync.attempt(account(sample: sample), engine: engine) { runs.value += 1 }
+        }
+        engine.retryAfter = now + 600
+        let limited = try await attempt()
+        XCTAssertFalse(limited)
+        engine.retryAfter = now - 600
+        let resumed = try await attempt()
+        XCTAssertTrue(resumed)
+        let calls = engine.sent.count
+        let sample = try await attempt(sample: true)
+        XCTAssertFalse(sample)
+        XCTAssertEqual(engine.sent.count, calls)
+        XCTAssertEqual(engine.sent.compactMap { $0["op"] as? String }, ["status", "status"])
+        XCTAssertEqual(runs.value, 1)
+    }
+
+    func testReplyCheckLeavesASuspendedMailboxAloneIfStatusIsUnavailable() async {
+        engine.failures["status"] = MailFailure(code: "storage")
+        let runs = Counter()
+        do {
+            try await AlertSync.attempt(account(), engine: engine) { runs.value += 1 }
+            XCTFail("Expected an error")
+        } catch { XCTAssertEqual((error as? MailFailure)?.code, "storage") }
+        XCTAssertEqual(runs.value, 0)
+    }
+
+    func testAnAttemptEndsAtItsLimit() async {
+        do {
+            // Ends only by being cancelled.
+            try await AlertSync.attempt(account(), engine: engine, limit: .milliseconds(1)) {
+                try await Task.sleep(for: .seconds(3600))
+            }
+            XCTFail("Expected an error")
+        } catch { XCTAssertTrue(error is CancellationError) }
+    }
+
+    private func account(sample: Bool = false) -> MailAccount {
+        MailAccount(id: "work", provider: .gmail, email: "alex@northwind.example", name: "Alex", aliases: [],
+                    signature: "", sample: sample)
+    }
+
     // MARK: Races
 
     func testRequestsDuringAPassShareOneMore() async {
@@ -380,6 +622,9 @@ final class ReminderAlertTests: XCTestCase {
 }
 
 @MainActor
+private final class Counter { var value = 0 }
+
+@MainActor
 private final class Gate {
     private var isOpen = false, isReached = false
 
@@ -407,12 +652,17 @@ private final class FakeCenter: AlertCenter {
     var refusal: Error?
     var visible = Set<String>()
     var onPrompt: (() async -> Void)?
+    var onPermission: (() -> Void)?
     var onPost: (() async -> Void)?
+    /// The system can still list an alert after it was asked to remove it.
+    var ignoredWithdrawals = 0
     private(set) var posts = [String]()
+    private(set) var withdrawals = [[String]]()
     private(set) var log = [String]()
 
     func permission() async -> AlertPermission {
         log.append("permission")
+        onPermission?()
         return status
     }
 
@@ -438,6 +688,8 @@ private final class FakeCenter: AlertCenter {
 
     func withdraw(_ identifiers: [String]) {
         log.append("withdraw")
+        withdrawals.append(identifiers)
+        guard ignoredWithdrawals == 0 else { return ignoredWithdrawals -= 1 }
         visible.subtract(identifiers)
     }
 }
@@ -452,6 +704,9 @@ private final class FakeMail: AccountEngine {
 
     var boxes = [String: Box]()
     var failures = [String: Error]()
+    /// Acknowledgements that fail, by mailbox.
+    var refused = [String: Error]()
+    var retryAfter: Int64?
     /// Turn off to send boxes the engine never would.
     var isExact = true
     private(set) var sent = [[String: Any]]()
@@ -466,9 +721,15 @@ private final class FakeMail: AccountEngine {
         _ = try respond(command)
     }
 
-    private func respond<Q: Encodable>(_ command: Q) throws -> [String: Any] {
-        guard let request = try JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as? [String: Any],
-              request["op"] as? String == "reminderAlerts", let action = request["action"] as? String else {
+    private func respond<Q: Encodable>(_ command: Q) throws -> Any {
+        let request = try JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as? [String: Any]
+        if let request, let op = request["op"] as? String, op == "status" {
+            sent.append(request)
+            if let failure = failures[op] { throw failure }
+            return ["incomplete": false, "offline": false, "localAI": false, "pending": 0, "failed": 0,
+                    "conflicts": [String](), "retryAfter": retryAfter.map { $0 as Any } ?? NSNull()] as [String: Any]
+        }
+        guard let request, request["op"] as? String == "reminderAlerts", let action = request["action"] as? String else {
             throw MailFailure(code: "invalid")
         }
         sent.append(request)
@@ -482,18 +743,19 @@ private final class FakeMail: AccountEngine {
                 item["notify"] = box.enabled && box.id != nil && box.acknowledged != box.revision
                 return item
             }
-            return ["mailboxes": list]
+            return ["mailboxes": list] as [String: Any]
         }
         guard let account = request["accountId"] as? String, var box = boxes[account] else { throw MailFailure(code: "wrongAccount") }
         if action == "set" {
             box.enabled = request["enabled"] as? Bool ?? false
         } else {
+            if let failure = refused[account] { throw failure }
             guard box.id == request["id"] as? String, box.revision == request["revision"] as? String else {
                 throw MailFailure(code: "conflict")
             }
             box.acknowledged = box.revision
         }
         boxes[account] = box
-        return [:]
+        return [String: Any]()
     }
 }

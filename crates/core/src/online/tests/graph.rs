@@ -540,8 +540,13 @@ impl Fixture {
     fn wake(&self, cancel: &Cancel, deadline: Instant) -> Result<Value> {
         let mut client =
             Client::with_transport_bound(self.account.clone(), Wire(self.server.clone()), SUBJECT)?;
-        self.engine()
-            .background(&self.account, &mut client, cancel, deadline)
+        self.engine().background(
+            &self.account,
+            &mut client,
+            cancel,
+            deadline,
+            SyncMode::Background,
+        )
     }
 
     fn sync(&self) -> Result<Value> {
@@ -1907,6 +1912,35 @@ fn an_uploaded_reply_does_not_pose_as_the_latest_mail_of_its_thread() {
 }
 
 #[test]
+fn reply_check_reads_graph_without_delivering_mail_or_creating_remote_drafts() {
+    let reply = mail("reply", DESK, "Revised estimate", "USD 650");
+    let f = Fixture::new(&[INBOX], &[&reply]);
+    let draft = f.draft("This delivery must remain queued.");
+    f.queue(&draft);
+    let note = f.draft("An unfinished edit.");
+    f.expect([holds(INBOX, &[&reply])]);
+    let mut client =
+        Client::with_transport_bound(f.account.clone(), Wire(f.server.clone()), SUBJECT).unwrap();
+    let result = f
+        .engine()
+        .background(
+            &f.account,
+            &mut client,
+            &Arc::default(),
+            Instant::now() + Duration::from_secs(20),
+            SyncMode::ReceiveOnly,
+        )
+        .unwrap();
+    f.done();
+    assert_eq!(result["changed"], 1);
+    assert!(f.server().calls.iter().all(|call| call.verb == Method::GET));
+    f.mailbox(|m| {
+        assert_eq!(m.outbox().unwrap()[0].state, "queued");
+        assert_eq!(m.draft(&note.id).unwrap(), Some(note));
+    });
+}
+
+#[test]
 fn a_short_wake_checks_inbox_and_finishes_the_interrupted_rotation() {
     let lunch = mail("lunch", DESK, "Lunch", "Friday noon");
     let filing = Mail {
@@ -1990,4 +2024,75 @@ fn a_routine_folder_rotation_does_not_look_like_backfill() {
     assert_eq!(routine["incomplete"], false);
     assert_eq!(f.status()["incomplete"], false);
     f.done();
+}
+
+#[test]
+fn a_reply_on_a_later_delta_page_cancels_an_unannounced_follow_up() {
+    let mut f = Fixture::new(&[INBOX, SENT], &[]);
+    let mut draft = f.draft("Can you confirm our slot?");
+    draft.remind_at = Some(now() - 5);
+    draft.revision += 1;
+    f.queue(&draft);
+    f.expect([
+        nothing(SENT_LOOKUP),
+        nothing("messages"),
+        step(Method::POST, "sendMail", raw(202, "")),
+        holds(INBOX, &[]),
+    ]);
+    f.sync().unwrap();
+    let submitted = f.writes()[0].clone();
+    let thread = conversation("slot");
+    let copy = Mail {
+        thread: thread.clone(),
+        folder: SENT,
+        mime: submitted.mime(),
+        ..mail("sent", "", "", "")
+    };
+    let answer = Mail {
+        thread,
+        ..mail("answer", DESK, "Re: Filing slot", "Confirmed.")
+    }
+    .answering(&submitted.message().internet_id);
+    f.know(&copy);
+    f.know(&answer);
+    f.expect([holds(SENT, &[&copy])]);
+    f.settle();
+    f.done();
+    f.mailbox(|m| m.set_reminder_alerts(true)).unwrap();
+    let list = |f: &Fixture| {
+        f.engine()
+            .execute(Request::ReminderAlerts {
+                command: request::ReminderAlertsCommand::List {},
+            })
+            .unwrap()["mailboxes"][0]
+            .clone()
+    };
+    let ready = list(&f);
+    assert_eq!(ready["notify"], true);
+    f.expect([
+        get(delta(INBOX, "1"), partial(&[], skip(INBOX, "later"))),
+        get(
+            skip(INBOX, "later"),
+            complete(&[answer.state()], delta(INBOX, "2")),
+        ),
+    ]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    f.restart();
+    let waiting = list(&f);
+    assert_eq!(waiting["id"], ready["id"]);
+    assert_eq!(waiting["revision"], ready["revision"]);
+    assert_eq!(waiting["notify"], false);
+    f.mailbox(|m| {
+        assert!(alert_for_mailbox(m, now() + 46).unwrap().notify);
+        m.set("offline", &true).unwrap();
+        assert!(alert_for_mailbox(m, now()).unwrap().notify);
+        m.set("offline", &false).unwrap();
+    });
+    f.settle();
+    f.done();
+    assert!(list(&f)["id"].is_null());
+    assert_eq!(
+        f.ask(json!({"op":"reminders"})).unwrap()[0]["state"],
+        "answered"
+    );
 }

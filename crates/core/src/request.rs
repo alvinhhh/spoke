@@ -12,6 +12,15 @@ pub enum Mode {
     Forward,
 }
 
+/// A reply check uses the registered mailbox's own transport. Reject a payload
+/// that contains more than one kind of credential before opening any socket.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+pub enum ReplyAccess {
+    Provider { token: String },
+    Standard { app_password: String },
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Request {
@@ -175,6 +184,11 @@ pub enum Request {
     Sync {
         account_id: String,
         token: String,
+    },
+    CheckReplies {
+        account_id: String,
+        #[serde(flatten)]
+        access: ReplyAccess,
     },
     BackgroundSync {
         account_id: String,

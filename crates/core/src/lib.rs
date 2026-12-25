@@ -17,7 +17,8 @@ mod request;
 mod sample;
 mod snippets;
 
-pub use request::{Mode, Request};
+use online::SyncMode;
+pub use request::{Mode, ReplyAccess, Request};
 use serde::Serialize;
 use serde_json::{Value, json};
 pub use spoke_model as model;
@@ -396,20 +397,22 @@ impl Engine {
                 app_password,
                 background,
             } => {
-                let secret = zeroize::Zeroizing::new(app_password);
-                return self.refresh_servers(
-                    &account_id,
-                    background,
-                    &cancel,
-                    |settings, deadline| {
-                        spoke_sync::standard::Server::new(
-                            settings,
-                            secret,
-                            deadline,
-                            cancel.clone(),
-                        )
-                    },
-                );
+                let mode = if background {
+                    SyncMode::Background
+                } else {
+                    SyncMode::Foreground
+                };
+                return self.sync_servers(&account_id, app_password, mode, &cancel);
+            }
+            CheckReplies { account_id, access } => {
+                return match access {
+                    ReplyAccess::Provider { token } => {
+                        self.online(&account_id, token, None, SyncMode::ReceiveOnly, &cancel)
+                    }
+                    ReplyAccess::Standard { app_password } => {
+                        self.sync_servers(&account_id, app_password, SyncMode::ReceiveOnly, &cancel)
+                    }
+                };
             }
             ConfirmAddress {
                 account_id,
@@ -431,10 +434,10 @@ impl Engine {
                 expected_id,
             } => return self.connect(provider, token, expected_id, &cancel),
             Sync { account_id, token } => {
-                return self.online(&account_id, token, None, false, &cancel);
+                return self.online(&account_id, token, None, SyncMode::Foreground, &cancel);
             }
             BackgroundSync { account_id, token } => {
-                return self.online(&account_id, token, None, true, &cancel);
+                return self.online(&account_id, token, None, SyncMode::Background, &cancel);
             }
             #[cfg(feature = "benchmark")]
             BenchmarkSeed { per_account } => return self.seed_benchmark(per_account, &cancel),
@@ -446,7 +449,15 @@ impl Engine {
                 account_id,
                 token,
                 query,
-            } => return self.online(&account_id, token, Some(query), false, &cancel),
+            } => {
+                return self.online(
+                    &account_id,
+                    token,
+                    Some(query),
+                    SyncMode::Foreground,
+                    &cancel,
+                );
+            }
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Chatgpt { command } => return self.chatgpt.execute(self, command, &cancel),
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -732,8 +743,8 @@ impl Engine {
                         let mailboxes = state
                             .store
                             .iter()
-                            .map(|m| m.reminder_alert(clock))
-                            .collect::<spoke_store::Result<Vec<_>>>()?;
+                            .map(|m| online::alert_for_mailbox(m, clock))
+                            .collect::<Result<Vec<_>>>()?;
                         return Ok(json!({"mailboxes": mailboxes}));
                     }
                     ReminderAlertsCommand::Set {

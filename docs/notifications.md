@@ -1,8 +1,8 @@
 # Timely mail on phones
 
-Spoke has no push notifications and no relay. This page says how new mail arrives today, weighs an optional relay that people could host themselves, and recommends leaving it out of the first release.
+Spoke checks mail directly with each provider. Local follow-up alerts work without a relay. There is no push service for incoming mail.
 
-Checked on 24 December 2026 against official documentation and by reading the code. Reports from other developers are marked as such. Nothing was built, run or measured, and no account or device was used. Limits and prices change, so check them again before building.
+The relay below is an optional design for deployments that need shorter delays. The provider requirements and estimates were checked on 24 December 2026. No relay has been deployed or measured.
 
 ## Recommendation
 
@@ -12,7 +12,7 @@ Do not build a relay for the first release. Keep syncing directly with Gmail and
 - **Only the phone can renew.** Gmail and Microsoft stop reporting changes after at most seven days unless the app asks again. A relay could do that itself only if it held the mailbox's sign-in, and then a break-in would expose the mail.
 - **Gmail is hard to offer to everyone.** Google still [recommends polling](https://developers.google.com/workspace/gmail/api/guides/push) for apps on people's own devices. A relay for other people's Gmail probably also needs a paid [security assessment every year](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification).
 
-First fix the [gaps in today's background sync](#needed-in-the-app-first), then measure the delay on real phones for a week. If it is still too long, try these in order and stop when one is enough:
+Measure delays on [real phones](#checks-before-release) for a week before adding a relay. If they are too long, try the following options in order.
 
 1. **Outlook on Android without a relay.** Microsoft Graph can now [send to Web Push addresses itself](https://learn.microsoft.com/en-us/graph/api/resources/subscription?view=graph-rest-1.0). This is described for browsers. Whether it works for an Android app is untested.
 2. **Outlook on Android through a relay.**
@@ -25,7 +25,7 @@ First fix the [gaps in today's background sync](#needed-in-the-app-first), then 
 |---|---|---|
 | Android ([`Spoke.kt`](../native/android/app/src/main/java/org/spoke/mail/Spoke.kt), [`Sync.kt`](../native/android/app/src/main/java/org/spoke/mail/Sync.kt)) | About every minute while visible. In the background every 30 minutes, with a network | Android [postpones this work](https://developer.android.com/training/monitoring-device-state/doze-standby) while the phone sleeps, and [limits it further](https://developer.android.com/topic/performance/power/power-details) for apps that are rarely opened |
 | iPhone ([`SpokeApp.swift`](../native/apple/Spoke/SpokeApp.swift)) | About every minute while open. In the background [when iOS chooses](https://developer.apple.com/documentation/backgroundtasks/bgtaskrequest/earliestbegindate), 15 minutes after leaving at the earliest | A locked phone, see below |
-| Mac | About every minute while its window is active | Nothing runs otherwise |
+| Mac | About every minute while its window is active. Checks for replies to due follow-ups can also run while inactive | The app must be open and the Mac awake |
 | Windows ([`Workspace.cs`](../native/windows/Desktop/Workspace.cs)) | Every minute, or every five minutes while inactive | Nothing runs once it is closed |
 
 ### Follow-up alerts
@@ -35,6 +35,14 @@ These are local alerts for sent messages with reminders. They do not require a r
 Spoke checks for due reminders while it can run. On iOS a background refresh is discretionary. On Android a local worker requests a check every 30 minutes for opted-in connected mail. The OS can defer it. Sample mail uses its own worker. No exact alarm is requested. On desktop the app needs to be open.
 
 A [local decision](bindings.md#follow-up-alerts) groups due reminders by mailbox and uses an opaque notification ID. A banner says “Follow-up due” without a name, address or subject. It means the local mailbox has a due reminder. A reply can already be at the provider when the device is offline. Once a qualifying reply syncs, the next check removes that reminder from the group and withdraws an empty group. Turning alerts off does not dismiss reminders.
+
+Each platform waits for a recent sync attempt before showing a new alert for a connected mailbox. Offline checks rely on cached mail. When a live update spans several pages, Rust can hold an alert for up to 45 seconds from the start of that change feed. Reading years of older mail does not cause this delay. The next check may be later if the app is suspended.
+
+- On an inactive Mac a new alert can request a receive-only refresh. A displayed alert can request another check after 15 minutes. This path honors the provider's retry time. It never submits drafts, queued messages or pending mailbox actions.
+- On Android, checking for an alert observes regular syncs. It does not start a send. The worker can check cached reminders without a network.
+- On iOS, a background refresh checks the reminders after the sync attempt. On Windows an inactive window can wait for its next five-minute refresh. The in-app notice is available if Windows cannot show a banner.
+
+A reply can arrive while the OS is showing the banner. Spoke rechecks the group and requests removal, but cannot retract a sound or a banner someone has already seen.
 
 ### What happens on a short wake
 
@@ -192,17 +200,17 @@ Assume 200 changes a day per mailbox. Ten mailboxes then make 60,000 notificatio
 
 Test a locked launch and the next background refresh on a real iPhone. Retain the unlocked-only key policy unless the user explicitly chooses background access. A future setting for [access after first unlock](https://developer.apple.com/documentation/security/ksecattraccessibleafterfirstunlockthisdeviceonly) would allow the app to read keys while the screen is locked. It would also need to migrate existing keys.
 
-Only with notifications or a relay:
+A new mail service would also need these changes.
 
-4. A separate switch for new mail alerts. Permission for follow-up alerts does not imply the user wants notifications about incoming mail.
-5. On iPhone the push entitlement and the `remote-notification` background mode.
-6. On Android a wake that only starts a WorkManager job, because the push handler has [about ten seconds](https://firebase.google.com/docs/cloud-messaging/android/receive).
-7. For Gmail an ID token. Neither phone app uses one today.
-8. Settings for the relay's address, the time of the last wake, "Paused" and turning off.
+1. A separate switch for new mail alerts. Permission for follow-up alerts does not imply the user wants notifications about incoming mail.
+2. On iPhone the push entitlement and the `remote-notification` background mode.
+3. On Android a wake that only starts a WorkManager job, because the push handler has [about ten seconds](https://firebase.google.com/docs/cloud-messaging/android/receive).
+4. For Gmail an ID token. Neither phone app uses one today.
+5. Settings for the relay's address, the time of the last wake, "Paused" and turning off.
 
 ## Test checklist
 
-None of this has been run. Use test accounts only, with their owners' permission.
+The relay and live delivery checks remain open. Use only test accounts with their owners' permission.
 
 Before building a relay:
 

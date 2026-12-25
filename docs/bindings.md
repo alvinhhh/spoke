@@ -49,6 +49,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | remove | accountId, discardUnsent?:Bool | null, error unsent requires explicit confirmation. Then remove tokens. |
 | connect | provider (gmail or graph), token:String, expectedId?:String | Account verified by profile. Token lives only in memory. |
 | sync | accountId, token:String | {more:Bool,changed:Int,incomplete?:Bool,partial?:Bool} for one page. Graph checks overdue inbox mail first, then continues the saved folder rotation. A partial result means one folder failed while other folders can still load. |
+| checkReplies | accountId and exactly one of token or appPassword | Read incoming mail using the mailbox’s own provider. Uses the background page and time limits, with no submission, draft upload or remote mailbox edits. The response has the same shape as sync. Never fall back to sync if this operation fails. |
 | backgroundSync | accountId, token:String | Same response as sync. Call once per mailbox per background wake. Checks the inbox before resuming other folders, using up to eight pages and a 20-second HTTP budget. Commits each completed page separately. A write interrupted after dispatch can require reconciliation. |
 | remoteSearch | accountId, token:String, query:String | {more:Bool,changed:Int}. Relist after merge. |
 | chatgpt | accountId, action, action-specific fields | [ChatGPT sign-in and sample requests](chatgpt-api.md), desktop only |
@@ -91,6 +92,8 @@ Use `op: "reminderAlerts"` on the currently open store. These calls run locally.
 | acknowledge | accountId, id, revision | null. The OS accepted this exact group |
 
 `list` is a complete snapshot. Disabled accounts and accounts with no due items have null `id` and `revision`, and `notify` is false. Otherwise the two values are independent, opaque 32-character lowercase hex strings. A change to the due group rotates the revision. Newly due reminders also rotate the ID. Rust retains acknowledgement across restarts and clock changes. The account ID and revision must never appear in OS notification data.
+
+A new alert can wait up to 45 seconds from the start of a multi-page update while replies are still arriving. The same ID stays live with `notify: false` during this wait. Check again after sync and on the normal timer. Initial backfill and queued writes do not hold up alerts. An offline mailbox uses its cached reminders.
 
 After a successful, validated list, withdraw the store's obsolete notification IDs. Preserve its live ones. For each `notify: true`, post one generic alert using the ID in a store-specific namespace, or reuse the matching notification if present. Acknowledge only after success. Reconcile again on a stale acknowledgement (`conflict`) or removal. Do not treat a failed read as an empty snapshot. The OS can discard an alert before a crash is recovered, so a retry can still be visible twice. Never schedule a speculative alert for a future time.
 

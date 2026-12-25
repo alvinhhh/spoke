@@ -75,7 +75,7 @@ The fixed waits of ten launches alone take about 40 minutes.
 | `run` | Builds, prepares the mailbox once, gives each launch a copy and reports |
 | `report` | Reads receipts, or folders with receipts, again. `-Csv` writes every attempt to a new file. |
 | `build` | Only builds the app, on any system. `run -App <folder>` measures it without building. |
-| `compile` | Only checks that it compiles, and tests how it compares pictures and lists, on any system |
+| `compile` | Compiles the WinUI target and tests picture and list comparisons against that binding with the .NET 11 runtime on any system |
 | `check` | Tests the reader of the receipts, on any system |
 | `prepare-cold`, `cold` | The first start after Windows was restarted |
 

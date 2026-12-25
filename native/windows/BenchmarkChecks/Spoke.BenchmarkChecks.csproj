@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Test the library produced by the WinUI compile, without building another copy. -->
+    <Reference Include="Spoke.Binding">
+      <HintPath>$(BenchmarkBinding)</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>

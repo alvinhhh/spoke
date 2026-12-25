@@ -2,7 +2,7 @@
 
 An unpackaged x64 WinUI 3 app on .NET 11. The interface is C# with native Windows controls. The shared Rust library owns mail state and provider operations.
 
-The ZIP was built and inspected on macOS. The checks there cover the C# client rules and binding with a Mac library. Windows launch, notification delivery, DPAPI and accessibility still need a Windows desktop.
+A [Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/51748954530/job/159977139928) built the MSVC engine and ZIP, passed the native checks, launched the extracted app and reopened sample mail after a restart. That run later failed in the benchmark test host. Notification delivery, saved-account credentials, accessibility and installation still need an interactive Windows PC.
 
 ## Build the package
 

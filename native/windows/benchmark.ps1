@@ -575,10 +575,12 @@ switch ($Command) {
     'build' { Build-App }
     'compile' {
         Invoke-Project build @('-p:WindowsAppSDKSelfContained=false', '-t:Compile')
-        # How the app compares pictures, lists and clocks needs no Windows. A process of its own lets go of the library again.
-        if ([Environment]::Version.Major -lt 11) { throw 'It compiles. Testing it as well needs a PowerShell on .NET 11 or later.' }
-        $binding = (Join-Path $work 'artifacts/bin/Spoke.Binding/release/Spoke.Binding.dll').Replace("'", "''")
-        Invoke-Tool pwsh @('-NoProfile', '-Command', "Add-Type -LiteralPath '$binding' -ErrorAction Stop; [Spoke.BenchmarkChecks]::Run()")
+        # Run under the project's runtime. The host PowerShell can use an older .NET.
+        $binding = Join-Path $work 'artifacts/bin/Spoke.Binding/release/Spoke.Binding.dll'
+        $runner = Join-Path $PSScriptRoot 'BenchmarkChecks/Spoke.BenchmarkChecks.csproj'
+        $out = Join-Path $work 'checks'
+        Invoke-Tool dotnet @('build', $runner, '-c', 'Release', '--artifacts-path', $out, "-p:BenchmarkBinding=$binding")
+        Invoke-Tool dotnet @((Join-Path $out 'bin/Spoke.BenchmarkChecks/release/Spoke.BenchmarkChecks.dll'))
         'It compiles, and the portable part of the measurement passes its checks.'
     }
     'run' {

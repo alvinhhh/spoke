@@ -273,6 +273,9 @@ internal static class ContractTests
     {
         var english = CultureInfo.GetCultureInfo("en-US");
         var german = CultureInfo.GetCultureInfo("de-DE");
+        That(Timeline.Local(long.MaxValue, english) == null && Timeline.Local(long.MinValue, english) == null,
+            "Out-of-range mail dates still let the inbox open");
+        That(Timeline.Local(-86400, english)?.Year == 1969, "A valid date can predate the Unix epoch");
         var today = new DateTime(2026, 12, 24, 15, 0, 0);
         string Heading(DateTime at, CultureInfo? culture = null) => Timeline.Heading(at, today, culture ?? english);
         That(Heading(today) == "Today" && Heading(today.Date) == "Today" && Heading(today.AddHours(9.5)) == "Today", "Today, also for a clock that runs ahead");

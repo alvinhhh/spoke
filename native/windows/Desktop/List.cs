@@ -326,9 +326,11 @@ internal sealed partial class Workspace
             page = await mail.List(AccountId, current.View, query, Math.Min(count - entries.Count, 200), offset + entries.Count, ct);
             foreach (var row in page.Rows)
             {
-                var at = Local(row.At);
-                entries.Add(new(row, (row.AccountId, row.ThreadId), row.Key, Timeline.Heading(at, today, culture), Flat(row.Sender),
-                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject), Flat(row.Preview), Timeline.Time(at, today, culture),
+                var at = Timeline.Local(row.At, culture);
+                var heading = at is DateTime date ? Timeline.Heading(date, today, culture) : "Unknown date";
+                var time = at is DateTime sent ? Timeline.Time(sent, today, culture) : "";
+                entries.Add(new(row, (row.AccountId, row.ThreadId), row.Key, heading, Flat(row.Sender),
+                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject), Flat(row.Preview), time,
                     row.Unread, row.Starred, row.HasAttachments));
             }
         } while (page.More && page.Rows.Length > 0 && entries.Count < count);
@@ -343,8 +345,8 @@ internal sealed partial class Workspace
         "queued" => "Waiting to send", "sending" => "Sending", "uncertain" => "Not confirmed",
         "failed" => "Not sent", "submitted" => "Sent to provider", _ => item.State
     };
-    private static DateTime Local(long at) => DateTimeOffset.FromUnixTimeSeconds(at).LocalDateTime;
-    private static string Soon(long at) => Local(at).ToString(Local(at).Date == DateTime.Today ? "t" : "g");
+    private static string Soon(long at) => Timeline.Local(at, CultureInfo.CurrentCulture) is DateTime local
+        ? local.ToString(local.Date == DateTime.Today ? "t" : "g") : "Unknown date";
 
     private string Coverage(Kind kind, MailPage? page)
     {

@@ -28,11 +28,16 @@ internal class Clock(
         try { DateTimeFormatter.ofPattern(pattern(skeleton), locale) } catch (_: IllegalArgumentException) { otherwise }
 
     fun at(seconds: Long): ZonedDateTime = Instant.ofEpochSecond(seconds).atZone(zone)
+    // A malformed server date must not keep the rest of the inbox from opening.
+    private fun mailDate(seconds: Long): ZonedDateTime? =
+        if (seconds in -62_135_596_800L..253_402_300_799L) at(seconds).takeIf { it.year in 1..9999 } else null
     private fun ZonedDateTime.date(today: LocalDate) = (if (year == today.year) day else this@Clock.year).format(this)
     /** The least that still places a message: a time today, a weekday this week, otherwise a date. */
     fun brief(at: Long, now: Long): String {
-        val value = at(at)
-        val today = at(now).toLocalDate()
+        val value = mailDate(at) ?: return "Unknown date"
+        return brief(value, at(now).toLocalDate())
+    }
+    private fun brief(value: ZonedDateTime, today: LocalDate): String {
         return when (ChronoUnit.DAYS.between(value.toLocalDate(), today)) {
             0L -> time.format(value)
             in 1..6 -> weekday.format(value)
@@ -40,13 +45,16 @@ internal class Clock(
         }
     }
     /** As [brief], but always with the time. */
-    fun sent(at: Long, now: Long): String =
-        if (at(at).toLocalDate() == at(now).toLocalDate()) brief(at, now) else "${brief(at, now)}, ${time.format(at(at))}"
-    fun full(at: Long): String = at(at).let { "${long.format(it)}, ${time.format(it)}" }
+    fun sent(at: Long, now: Long): String {
+        val value = mailDate(at) ?: return "Unknown date"
+        val today = at(now).toLocalDate()
+        return if (value.toLocalDate() == today) time.format(value) else "${brief(value, today)}, ${time.format(value)}"
+    }
+    fun full(at: Long): String = mailDate(at)?.let { "${long.format(it)}, ${time.format(it)}" } ?: "Unknown date"
 
     /** The heading a message belongs under, and what its own line still has to add. */
     fun place(at: Long, now: Long): Pair<String, String> {
-        val value = at(at)
+        val value = mailDate(at) ?: return "Unknown date" to ""
         val sent = value.toLocalDate()
         val today = at(now).toLocalDate()
         val week = today.with(TemporalAdjusters.previousOrSame(WeekFields.of(locale).firstDayOfWeek))

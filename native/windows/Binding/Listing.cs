@@ -6,6 +6,15 @@ namespace Spoke;
 // Headings and times for a list sorted by date, in the regional format of the device.
 public static class Timeline
 {
+    // Some regional calendars cover only part of the DateTime range.
+    public static DateTime? Local(long seconds, CultureInfo culture)
+    {
+        if (seconds is < -62_135_596_800 or > 253_402_300_799) return null;
+        var at = DateTimeOffset.FromUnixTimeSeconds(seconds).LocalDateTime;
+        var calendar = culture.DateTimeFormat.Calendar;
+        return at >= calendar.MinSupportedDateTime && at <= calendar.MaxSupportedDateTime ? at : null;
+    }
+
     public static string Heading(DateTime at, DateTime today, CultureInfo culture)
     {
         int days = Age(at, today);

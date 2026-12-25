@@ -165,7 +165,7 @@ internal sealed partial class Workspace : Window
         return button;
     }
 
-    private static string When(long at) => DateTimeOffset.FromUnixTimeSeconds(at).ToLocalTime().ToString("g");
+    private static string When(long at) => Timeline.Local(at, System.Globalization.CultureInfo.CurrentCulture)?.ToString("g") ?? "Unknown date";
     private static string Explain(Exception e) => e switch
     {
         MailException => e.Message,

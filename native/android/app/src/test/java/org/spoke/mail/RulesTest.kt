@@ -166,6 +166,17 @@ class RulesTest {
         assertEquals("Tue, 15 Dec 2026, 09:05", clock.full(at(15)))
     }
 
+    @Test fun invalidMailDatesKeepTheMessageVisibleWithoutInventingATime() {
+        val clock = clock(Locale.UK)
+        for (value in listOf(Long.MIN_VALUE, -62_135_596_801L, 253_402_300_800L, Long.MAX_VALUE)) {
+            assertEquals("Unknown date" to "", clock.place(value, at(15)))
+            assertEquals("Unknown date", clock.brief(value, at(15)))
+            assertEquals("Unknown date", clock.sent(value, at(15)))
+            assertEquals("Unknown date", clock.full(value))
+        }
+        assertEquals("15/12/1969", clock.brief(at(15, year = 1969), at(15)))
+    }
+
     @Test fun offeredTimesAreAlwaysAhead() {
         for (hour in 0..23) for (day in 14..20) {
             val now = ZonedDateTime.of(2026, 12, day, hour, 30, 0, 0, ZoneId.of("America/New_York"))

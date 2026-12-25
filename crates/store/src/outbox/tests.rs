@@ -77,6 +77,7 @@ fn dump(db: &Connection) -> Vec<String> {
         "drafts",
         "origins",
         "outbox",
+        "outbox_tickets",
         "reminders",
         "attempts",
         "draft_copies",
@@ -219,8 +220,11 @@ mod older_builds {
         remind(&db, "twin", "waiting", "waiting@spoke.invalid");
 
         let mut m = over(db, false);
+        let adopted = m.outbox().unwrap();
+        assert!(adopted.iter().all(|item| item.ticket.len() == 32));
         let once = dump(&m.db);
         reopen(&m);
+        assert_eq!(m.outbox().unwrap(), adopted);
         assert_eq!(dump(&m.db), once, "opening again changed something");
 
         for id in ["failed-create", "failed-update", "synced"] {

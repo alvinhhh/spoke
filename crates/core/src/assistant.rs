@@ -310,6 +310,7 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
         }
         ApplySuggestion {
             account_id,
+            expected_revision,
             proposal_id,
             draft,
             edited_body,
@@ -328,7 +329,7 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
             if !keeps_files(m, &draft)? {
                 return Err(Error::Conflict);
             }
-            state.save_draft(&updated, clock)?;
+            state.save_draft(&updated, clock, expected_revision, false)?;
             proposals.open.retain(|p| match &p.draft_id {
                 Some(id) => *id != draft.id,
                 None => p.thread_id != draft.thread_id,
@@ -577,6 +578,37 @@ mod tests {
             apply(&mut state, NOW + 2, &proposal["proposalId"], &updated),
             Err(Error::Unavailable)
         );
+    }
+
+    #[test]
+    fn accepting_a_suggestion_requires_the_last_acknowledged_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ready(&dir);
+        let mut mine = compose(&state, "work", "quote");
+        mine.revision = 1;
+        let mailbox = state.store.mailbox("work").unwrap();
+        mailbox.save(&mine, NOW).unwrap();
+        let mut theirs = mine.clone();
+        mine.revision = 18;
+        mine.body = "Would Tuesday work?".into();
+        let id = suggest(&mut state, &mine, "").unwrap()["proposalId"].clone();
+        theirs.revision = 2;
+        theirs.body = "Please keep my new text".into();
+        state
+            .store
+            .mailbox("work")
+            .unwrap()
+            .save(&theirs, NOW)
+            .unwrap();
+        let stale = json!({"op":"applySuggestion","accountId":"work","proposalId":id,
+            "draft":mine, "expectedRevision":1});
+        assert!(matches!(
+            at(&mut state, NOW, stale),
+            Err(Error::Store(spoke_store::Error::Conflict))
+        ));
+        let m = state.store.mailbox("work").unwrap();
+        assert_eq!(m.draft(&mine.id).unwrap(), Some(theirs));
+        assert!(Proposals::load(m).unwrap().open.iter().any(|p| p.id == id));
     }
 
     #[test]

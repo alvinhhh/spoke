@@ -24,6 +24,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -37,14 +40,34 @@ import kotlinx.coroutines.withContext
 internal const val MISSING_DRAFT = "The provider’s draft is missing. This copy is saved on this device."
 internal const val REJECTED_DRAFT = "The provider did not accept this draft. This copy is saved on this device."
 
+internal val DraftRow.copies get() = when {
+    hasCc && hasBcc -> "Cc, Bcc"
+    hasCc -> "Cc"
+    hasBcc -> "Bcc"
+    else -> null
+}
+private val DraftRow.recipient get() = to.ifBlank { copies ?: "No recipient" }
+private val DraftRow.title get() = subject.ifBlank { "No subject" }
+
+internal fun DraftRow.spokenParts(account: String?, time: String) = listOfNotNull(
+    account, recipient, copies?.takeIf { to.isNotBlank() }, title, preview, time, "Has files".takeIf { hasAttachments },
+)
+
 internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
     problem(vm)
     val drafts = vm.shownDrafts
     if (drafts.isEmpty() && vm.boxProblem == null) item("empty") { Empty("No drafts") }
     items(drafts, { arrayListOf(it.accountId, it.id) }) { draft ->
-        Column(Modifier.animateItem().fillMaxWidth().clickable(onClickLabel = "Edit draft") { vm.edit(draft) }.padding(horizontal = Edge)) {
-            Entry(vm, draft.accountId, draft.to.ifBlank { "No recipient" }, draft.subject.ifBlank { "No subject" },
-                time = clock.brief(draft.updated, vm.minute), fullTime = clock.full(draft.updated), files = draft.hasAttachments)
+        Column(Modifier.animateItem(fadeOutSpec = null).fillMaxWidth().clickable(onClickLabel = "Edit draft") { vm.edit(draft) }.padding(horizontal = Edge)) {
+            val fullTime = clock.full(draft.updated)
+            val account = vm.labels[draft.accountId]
+            Entry(vm, draft.accountId, draft.recipient, draft.title,
+                Modifier.clearAndSetSemantics {
+                    // Merge with any delivery warning on the row instead of overriding it.
+                    this[SemanticsProperties.Text] = draft.spokenParts(account, fullTime).map { AnnotatedString(it) }
+                },
+                preview = draft.preview, copies = draft.copies?.takeIf { draft.to.isNotBlank() },
+                time = clock.brief(draft.updated, vm.minute), fullTime = fullTime, files = draft.hasAttachments)
             when (vm.trouble(draft.accountId, draft.id)) {
                 "conflict" -> Problem("Also changed on another device. Open it to choose a version.")
                 "missing" -> Problem(MISSING_DRAFT, action = "Upload again", other = "Open Sent" to { vm.openSent(draft.accountId) }) {

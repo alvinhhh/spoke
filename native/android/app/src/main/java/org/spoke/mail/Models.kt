@@ -90,8 +90,10 @@ enum class Group(val title: String) {
 }
 @Serializable data class Receipt(val receipt: String, val changed: Int)
 @Serializable data class Outbox(
-    val accountId: String, val draftId: String, val subject: String, val due: Long, val state: String,
-)
+    val accountId: String, val draftId: String, val subject: String, val due: Long, val state: String, val ticket: String,
+) {
+    override fun toString() = "Outbox(<redacted>)"
+}
 @Serializable data class Changes(val version: Long, val keys: List<ThreadKey>, val reset: Boolean)
 @Serializable data class SyncResult(val more: Boolean, val changed: Int)
 /** [failed] counts changes the provider refused. [retryAfter] is when the provider accepts requests again. */
@@ -101,10 +103,13 @@ enum class Group(val title: String) {
 )
 @Serializable data class Reminder(val draftId: String, val threadId: String, val due: Long, val state: String)
 
-/** What the drafts list shows. The message and its files load when a draft is opened. */
+/** Only a visible Drafts list requests the excerpt. The message and files load on open. */
 @Serializable data class DraftRow(
     val id: String, val accountId: String, val updated: Long, val subject: String, val to: String, val hasAttachments: Boolean,
-)
+    val preview: String? = null, val hasCc: Boolean = false, val hasBcc: Boolean = false, val revision: Long? = null,
+) {
+    override fun toString() = "DraftRow(<redacted>)"
+}
 @Serializable data class DraftPage(val rows: List<DraftRow>, val more: Boolean)
 /** Why the newest version of a draft is not at the provider: conflict, missing, rejected, unconfirmed or retrying. */
 @Serializable data class DraftTrouble(val draftId: String, val state: String)

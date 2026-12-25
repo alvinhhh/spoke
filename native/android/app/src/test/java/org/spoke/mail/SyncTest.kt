@@ -112,7 +112,7 @@ class SyncTest {
     @Test fun everyMessageThatIsDueLeavesInOneBackgroundPass() = runTest {
         val host = testHost()
         host.fake.accounts += listOf(account, account.copy(id = "second", email = "second@example.org"))
-        for ((id, wait) in listOf("a" to 0, "b" to 0, "c" to 0, "later" to 600)) host.fake.outbox[id] = Outbox("home", id, id, NOW + wait, "queued")
+        for ((id, wait) in listOf("a" to 0, "b" to 0, "c" to 0, "later" to 600)) host.fake.outbox[id] = Outbox("home", id, id, NOW + wait, "queued", "send-1")
         // Like the engine, one call sends one message.
         host.fake.sync = { id ->
             host.fake.outbox.values.find { it.accountId == id && it.due <= host.now() }?.let { host.fake.outbox -= it.draftId }

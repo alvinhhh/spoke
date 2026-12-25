@@ -56,7 +56,8 @@ internal sealed partial class Workspace
     private void OfferText(Editing open, string before) => Offer("Message replaced.", async () =>
     {
         var id = open.Session.Current.Id;
-        if (composer != open) await Edit(await mail.OpenDraft(open.Account.Id, id), open.Origin);
+        if (composer?.Session.Current.Id != id)
+            await Edit(await mail.OpenDraft(open.Account.Id, id, Seen(open.Account.Id, id, open.Session.Saved)), open.Origin);
         if (composer is not Editing now || now.Session.Current.Id != id) return;
         now.Session.Capture();
         var replaced = now.Session.Current.Body;

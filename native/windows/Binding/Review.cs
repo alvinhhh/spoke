@@ -43,11 +43,14 @@ public static class Composition
 
     // Continues the saved reply to this message, or starts one. Asks first if the saved one goes to other people,
     // or if the conversation may already have another reply. Only a yes to that (another) starts a new one.
-    public static async Task<Draft?> Reply(Mail mail, Account account, ComposeMode mode, string threadId,
+    // The result says which of the two it is. The revision alone doesn't, because a saved reply can still have revision 0.
+    public static async Task<ReplyStart?> Reply(Mail mail, Account account, ComposeMode mode, string threadId,
         string? sender, Func<string[], Task<string?>> choose, Func<Task<SavedReply>> ask, Func<ReplyWarning, Task<bool>> another)
     {
         // An address chosen here also applies to a new reply.
         async Task<string?> Remember(string[] addresses) => sender = await choose(addresses);
+        async Task<ReplyStart?> New() =>
+            await Start(mail, account, mode, threadId, sender, choose) is Draft fresh ? new(fresh, false, false) : null;
         var start = await From(account, sender, Remember, from => mail.BeginReply(account.Id, mode, threadId, from));
         if (start == null) return null;
         Review.CheckIdentity(start.Draft, account, threadId);
@@ -55,9 +58,9 @@ public static class Composition
         if (start.OtherReply is string other)
         {
             if (start.Resumed || start.RecipientsChanged) throw new MailException("conflict");
-            return await another(ReplyWarning.For(other)) ? await Start(mail, account, mode, threadId, sender, choose) : null;
+            return await another(ReplyWarning.For(other)) ? await New() : null;
         }
-        if (!start.RecipientsChanged) return start.Draft;
+        if (!start.RecipientsChanged) return start;
         if (!start.Resumed) throw new MailException("conflict");
         switch (await ask())
         {
@@ -72,8 +75,8 @@ public static class Composition
                     (before.Id, before.Revision, account.Id, threadId) ||
                     (after.To, after.Cc, after.Bcc) != (before.To, before.Cc, before.Bcc))
                     throw new MailException("conflict");
-                return after;
-            case SavedReply.New: return await Start(mail, account, mode, threadId, sender, choose);
+                return again;
+            case SavedReply.New: return await New();
             default: return null;
         }
     }

@@ -123,9 +123,18 @@ class RecoverySmokeTest {
         assertEquals(listOf(queued), engine.outbox("work"))
         assertTrue(engine.outbox("personal").isEmpty())
         assertEquals(listOf("personal" to coffee.id), engine.draftRows().map { it.accountId to it.id })
-        expectError("uncertain") { engine.cancelSend(queued.copy(accountId = "personal")) }
+        assertTrue(queued.ticket.isNotBlank())
+        expectError("conflict") { engine.cancelSend(queued.copy(accountId = "personal")) }
+        expectError("conflict") { engine.cancelSend(queued.copy(ticket = "")) }
         assertEquals(listOf(queued), engine.outbox())
         assertEquals(corrected, engine.cancelSend(queued))
+        val replacement = engine.queue(corrected, fromWork, expectedRevision = corrected.revision)
+        assertEquals(queued.draftId, replacement.draftId)
+        assertTrue(queued.ticket != replacement.ticket)
+        reopen()
+        expectError("conflict") { engine.cancelSend(queued) }
+        assertEquals(listOf(replacement), engine.outbox("work"))
+        assertEquals(corrected, engine.cancelSend(replacement))
         reopen()
         assertTrue(engine.outbox().isEmpty())
         for ((draft, sender) in listOf(corrected to fromWork, coffee to fromPersonal)) {

@@ -287,6 +287,21 @@ class ScreenTest {
         assertEquals(1, fake.outbox.size)
     }
 
+    @Test fun draftsWithMatchingRecipientsAndSubjectsHaveDistinctAccessibleRows() {
+        start {
+            fake.install()
+            val first = Draft("one", "work", to = "maya@paper.example", subject = "Proofs", body = "Hold until Friday?", revision = 1)
+            fake.drafts["one"] = first
+            fake.drafts["two"] = first.copy(id = "two", body = "Please confirm delivery.", bcc = "private@paper.example")
+        }
+        tap("Inbox"); tap("Drafts")
+        rule.onNode(hasText("Proofs") and hasText("Hold until Friday?") and hasClickAction()).assertIsDisplayed()
+        rule.onNode(hasText("private@paper.example", substring = true)).assertDoesNotExist()
+        rule.onNode(hasText("Proofs") and hasText("Bcc") and hasText("Please confirm delivery.") and hasClickAction())
+            .assertIsDisplayed().performClick()
+        field("Message").assertTextContains("Please confirm delivery.")
+    }
+
     @Test fun draftSurvivesRotationAndClosing() {
         start()
         touch("Compose"); tap("alex@northwind.example")
@@ -328,7 +343,7 @@ class ScreenTest {
         start {
             fake.install()
             fake.drafts["d"] = Draft("d", "work", to = "maya@paper.example", subject = "Proofs", revision = 2)
-            fake.outbox["d"] = Outbox("work", "d", "Proofs", NOW, "uncertain")
+            fake.outbox["d"] = Outbox("work", "d", "Proofs", NOW, "uncertain", "send-1")
             fake.issues["work"] = DeliveryIssues(emptyList(), listOf(UncertainSend("work", "d", "id-1", replied = false)), emptyList())
         }
         shown("1 message in the outbox needs attention.")
@@ -348,7 +363,7 @@ class ScreenTest {
             val id = atServers().id
             settings = Settings(sample = false)
             fake.drafts["d"] = Draft("d", id, to = "maya@paper.example", subject = "Proofs", revision = 2)
-            fake.outbox["d"] = Outbox(id, "d", "Proofs", NOW, "uncertain")
+            fake.outbox["d"] = Outbox(id, "d", "Proofs", NOW, "uncertain", "send-1")
             fake.issues[id] = DeliveryIssues(emptyList(), listOf(UncertainSend(id, "d", "id-1", replied = false)), emptyList())
             fake.failures["syncStandard"] = "uncertain"
         }
@@ -367,7 +382,7 @@ class ScreenTest {
             fake.install()
             for ((id, due) in listOf("late" to NOW - 3600, "planned" to NOW + 7200)) {
                 fake.drafts[id] = Draft(id, "work", to = "maya@paper.example", subject = id, revision = 1)
-                fake.outbox[id] = Outbox("work", id, id, due, "queued")
+                fake.outbox[id] = Outbox("work", id, id, due, "queued", "send-1")
             }
         }
         tap("Inbox"); rule.onNode(hasText("Outbox") and hasClickAction()).assert(hasText("2")).performClick()

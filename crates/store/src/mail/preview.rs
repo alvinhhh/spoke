@@ -1,6 +1,27 @@
 const LEAD_CHARS: usize = 2048;
 const PREVIEW_CHARS: usize = 260;
 
+/// A draft can begin with the untouched signature or forwarded message.
+/// Stop at those boundaries even when there is no prose above them.
+pub(crate) fn draft_excerpt(body: &str) -> String {
+    let mut text = String::with_capacity(body.len().min(1024));
+    for c in body.chars().take(1024) {
+        push_plain(&mut text, c);
+    }
+    let lead = text.lines().map(str::trim).take_while(|line| {
+        *line != "--" && !history_separator(line) && !reply_header(line) && !line.starts_with('>')
+    });
+    lead.flat_map(str::split_whitespace)
+        .take(80)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(160)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
 /// A bounded plain-text excerpt for collapsed conversation rows.
 pub(super) fn snippet(body: &str) -> String {
     // MIME conversion has already produced plain text. Interpreting tags or
@@ -227,6 +248,27 @@ fn push_plain(out: &mut String, c: char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_excerpt_stops_at_signatures_and_prior_mail() {
+        assert_eq!(draft_excerpt("\n\n-- \r\nAlex\nStudio"), "");
+        assert_eq!(
+            draft_excerpt("---------- Forwarded message ----------\nFrom: Alex\nold"),
+            ""
+        );
+        assert_eq!(
+            draft_excerpt("  Hi\tMaya,\n $65\u{202e}0?\u{0007}\n\n> $800"),
+            "Hi Maya, $650?"
+        );
+        assert_eq!(draft_excerpt("答复\n\nOn Dec 22, Maya wrote:\nold"), "答复");
+        assert_eq!(draft_excerpt("Thanks\n-- \nAlex"), "Thanks");
+        assert_eq!(
+            draft_excerpt("All set.\n-----Original Message-----\nFrom: Maya"),
+            "All set."
+        );
+        assert_eq!(draft_excerpt(&"📝".repeat(4096)), "📝".repeat(160));
+        assert_eq!(draft_excerpt(&"x ".repeat(200)), "x ".repeat(80).trim_end());
+    }
 
     #[test]
     fn sample_correction_retains_amount_and_question() {

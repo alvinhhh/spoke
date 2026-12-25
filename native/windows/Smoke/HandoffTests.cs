@@ -63,7 +63,11 @@ internal static class HandoffTests
         public Desk()
         {
             Engine = new(new Script().On("identity", _ => Work.Email).On("handoff", Answer)
-                .On("compose", _ => Reply with { Id = "d2" }).On("discard", _ => null).On("save", r =>
+                .On("recoverDraft", r =>
+                {
+                    var mine = Wire.Read<Draft>(r.GetProperty("draft"));
+                    lock (gate) return Stored = mine with { Id = "d2", SendAt = null, RemindAt = null, Revision = 1 };
+                }).On("discard", _ => null).On("save", r =>
                 {
                     if (Refusals.TryGetValue("save", out var code)) throw new MailException(code);
                     var draft = Wire.Read<Draft>(r.GetProperty("draft"));

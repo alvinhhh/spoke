@@ -128,7 +128,9 @@ fn draft_pages_omit_body_and_files_and_refuse_queued_edits() {
     call(json!({"op":"sample"})).unwrap();
     let mut draft =
         call(json!({"op":"compose","mode":"reply","accountId":"work","threadId":"quote"})).unwrap();
-    draft["body"] = json!("private draft contents");
+    draft["body"] = json!("private draft contents\n-- \nNever the signature");
+    draft["cc"] = json!("review@proof.example");
+    draft["bcc"] = json!("billing@proof.example");
     draft["attachments"] = json!([{"name":"test.txt","mime":"text/plain","data":"YWJjMTIz"}]);
     draft["revision"] = json!(1);
     call(json!({"op":"save","draft":draft})).unwrap();
@@ -136,6 +138,29 @@ fn draft_pages_omit_body_and_files_and_refuse_queued_edits() {
     assert_eq!(rows["rows"][0]["hasAttachments"], true);
     assert!(!rows.to_string().contains("YWJjMTIz"));
     assert!(!rows.to_string().contains("private draft contents"));
+    assert!(rows["rows"][0].get("preview").is_none());
+    for show in [false, true] {
+        let page =
+            call(json!({"op":"draftRows","accountId":"work","includePreview":show})).unwrap();
+        assert_eq!(page["rows"][0]["hasCc"], true);
+        assert_eq!(page["rows"][0]["hasBcc"], true);
+        assert!(page["rows"][0].get("body").is_none());
+        assert_eq!(
+            page["rows"][0]["preview"].as_str(),
+            show.then_some("private draft contents")
+        );
+        for hidden in [
+            "Never the signature",
+            "proof.example",
+            "YWJjMTIz",
+            "test.txt",
+        ] {
+            assert!(!page.to_string().contains(hidden));
+        }
+    }
+    let personal =
+        call(json!({"op":"draftRows","accountId":"personal","includePreview":true})).unwrap();
+    assert_eq!(personal["rows"], json!([]));
     let open = json!({"op":"openDraft","accountId":"work","draftId":draft["id"]});
     assert_eq!(call(open.clone()).unwrap(), draft);
     assert!(call(json!({"op":"openDraft","accountId":"personal","draftId":draft["id"]})).is_err());

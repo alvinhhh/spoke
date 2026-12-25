@@ -38,12 +38,16 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | beginReply | accountId, threadId, mode (reply or replyAll), sender? | {draft:Draft,resumed:Bool,recipientsChanged:Bool,otherReply?:String}. Run on the edit queue for an interactive reply. |
 | replySource | accountId, threadId, draftId | {message:Message,newer:Int}. Read the original on demand. |
 | identity | accountId, draft | The sending address bound to this draft. Confirm it belongs to the account before enabling Send. |
-| save | draft:Draft | persisted Draft. Increment revision on every edit before saving. Stale revisions are rejected. |
+| save | draft:Draft, expectedRevision?:Long | Persisted Draft. Increment revision on every edit. |
+| recoverDraft | draft:Draft, sender:String | Save a separate unscheduled copy and return the persisted Draft. |
+| draftRows | accountId?, limit?, offset?, includePreview?:Bool | {rows:DraftRow[],more:Bool} |
+| openDraft | accountId, draftId | Draft |
 | drafts | accountId? | Draft[] |
-| discard | accountId, draftId | null |
-| queue | draft:Draft, sender:String | Return the From address shown in the composer with explicit approval. A missing or changed address blocks delivery. Only simulations accept an omitted address. |
+| discard | accountId, draftId, expectedRevision?:Long | null |
+| queue | draft:Draft, sender:String, expectedRevision?:Long | Outbox item. Pass the From address shown at confirmation. A missing or changed address blocks delivery. Only simulations accept an omitted address. |
 | outbox | accountId? | Outbox item[] |
-| cancelSend | accountId, draftId | recovered Draft before pickup |
+| cancelSend | accountId, draftId, ticket?:String, expectedRevision?:Long | Recover the queued draft before pickup. |
+| sendState | accountId, draftId, ticket:String | State of this exact send or `withdrawn` if missing or replaced. |
 | tick | | null. Process local due work. |
 | reminders | accountId | Local follow-ups with draftId, threadId, due and state |
 | dismiss | accountId, draftId | null. Dismiss an active follow-up |
@@ -89,7 +93,13 @@ A Gmail or Microsoft provider profile can return `addressChanged` for the origin
 
 Queued messages stop for review. Uncertain attempts remain on hold until reconciled. The old address is excluded from reply-all recipients on older correspondence. It gives no current send-as rights. For a self-copy from a previous identity with no matching Sent evidence, the composer leaves recipients empty for manual addressing. A new owner of that address receives a separate encrypted mailbox.
 
-Use `draftRows` with an optional accountId, limit and offset to get compact rows, with no body or attachment bytes. Use `openDraft` with accountId and draftId for the full editable draft. Resolve the sender with `identity` using accountId and draft. A `chooseSender` response requires an explicit authorized sender on a new compose call. Use `signature` with accountId and text to update future drafts.
+`draftRows` returns the draft and account IDs, revision, modification time, subject, To and flags for Cc, Bcc and attachments. For a visible Drafts page, request `includePreview: true` to add an optional one-line excerpt of up to 160 characters. Keep it out of background reads and drop it when leaving the list. No attachment contents or copied addresses are included. Use `openDraft` for the full draft and check the revision against the version displayed before acting on a row. Resolve its sender with `identity`. A `chooseSender` response requires an explicit authorized sender on a new compose call. Use `signature` to update future drafts.
+
+Pass `expectedRevision` on save, discard, queue and suggestion application. Use `-1` until the first save and the last acknowledged revision thereafter, including zero for an existing draft. This field remains optional for older bindings. The engine checks it in the write transaction. A lost save response can be retried with the same revision and identical payload. A higher edit count alone never proves that the version on disk was seen. If another editor saved first, keep the local text available. Never carry a send confirmation to another draft.
+
+`recoverDraft` validates the mailbox and From address and saves the local version under a new ID at revision 1. It retains the exact reply parent and delivery preferences while the old draft is active. A removed or submitted draft becomes a standalone message with image tracking and read receipts off. The original draft or send stays untouched. The copy has no scheduled send or follow-up time.
+
+Every outbox item contains `accountId`, `draftId`, `subject`, `due`, `state` and an opaque `ticket`. Send the ticket shown to the user with `cancelSend`, even after a restart. If the editor knows the draft revision, also pass `expectedRevision`. Queuing the same draft again creates a different ticket. An older Undo cannot withdraw it. A missing list row does not establish submission. Ask `sendState` about the matching ticket. Only `submitted` confirms acceptance. On `withdrawn` check Drafts, Outbox and Sent before taking further action.
 
 `deliveryIssues` with accountId returns drafts with upload problems, uncertain sends and earlier sends for a draft that has been edited. A conflicting draft can be kept as an additional copy with `keepLocal`, or discarded locally with `discard`. Resolve both using accountId and draftId. `retryDraft` retries sync after a transient error. The `missing` state means the provider no longer has the draft. It may have been sent or deleted elsewhere. Advise checking Sent. Keep the local copy editable, even after a restart. Create another copy only when the user explicitly chooses **Upload again** with `retryDraft`. A `rejected` draft remains editable. Another edit may fix it. An `unconfirmed` upload may already have succeeded and gets a lookup before any new write.
 
@@ -115,7 +125,7 @@ After a successful, validated list, withdraw the store's obsolete notification I
 
 A suggestion returns a proposalId, expiresAt, revision, sourceIds, message and text. Show the message on its own if the editor keeps the signature and quote separately. The text field contains a full replacement body. Never append both fields.
 
-Before accepting a suggestion, submit the latest draft with accountId and proposalId to `checkSuggestion`. This checks consent, current recipients, draft and thread state without saving. If the draft changes during the call, discard the result. After applying the reviewed body locally, save with a new revision and call `cancelSuggestion` with accountId and proposalId. On dismissal call the same cancellation operation without changing the draft. Alternatively, `applySuggestion` checks and persists the complete draft with its files, increments its revision and returns it. An optional editedBody replaces the suggested message. No suggestion authorizes sending.
+Before accepting a suggestion, submit the latest draft with accountId and proposalId to `checkSuggestion`. This checks consent, current recipients, draft and thread state without saving. If the draft changes during the call, discard the result. After applying the reviewed body locally, save with a new revision and call `cancelSuggestion` with accountId and proposalId. On dismissal call the same cancellation operation without changing the draft. Alternatively, `applySuggestion` takes the same `expectedRevision` guard, checks and persists the complete draft with its files, increments its revision and returns it. An optional editedBody replaces the suggested message. No suggestion authorizes sending.
 
 ## Instrumented builds
 

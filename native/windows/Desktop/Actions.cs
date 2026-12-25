@@ -5,7 +5,7 @@ namespace Spoke.Desktop;
 // What commands do to conversations, and how to take it back.
 internal sealed partial class Workspace
 {
-    private (Func<Task> Run, long? Until)? last;
+    private (Func<Task> Run, long? Until, Func<string>? Completion)? last;
     private bool acting;
 
     private Task Archive() => Archive(Targets);
@@ -101,10 +101,10 @@ internal sealed partial class Workspace
     }
 
     // The notice goes away by itself. Undo stays on its key and in the menus until something replaces it or its time is over.
-    private void Offer(string message, Func<Task> run, long? until = null)
+    private void Offer(string message, Func<Task> run, long? until = null, Func<string>? completion = null)
     {
         lastLabelUndo = null;
-        last = (run, until);
+        last = (run, until, completion);
         Notify(message, action: "Undo", run: Undo, until: Math.Min(until ?? long.MaxValue, Now + 20));
         UpdateCommands();
     }
@@ -112,7 +112,7 @@ internal sealed partial class Workspace
     private async Task Undo()
     {
         if (acting) return;
-        if (last is not (var run, var until) || until <= Now)
+        if (last is not (var run, var until, var completion) || until <= Now)
         {
             last = null;
             UpdateCommands();
@@ -124,7 +124,7 @@ internal sealed partial class Workspace
         {
             last = null;
             await run();
-            Notify("Undone.");
+            Notify(completion?.Invoke() ?? "Undone.");
         }
         finally
         {
@@ -142,33 +142,36 @@ internal sealed partial class Workspace
         {
             foreach (var row in rows)
             {
-                var draft = await mail.OpenDraft(row.AccountId, row.Id);
-                var sender = await Sender(draft);
+                // A version that the list didn't show stays.
+                var draft = await mail.OpenDraft(row.AccountId, row.Id, Seen(row.AccountId, row.Id, row.Revision));
+                var sender = await mail.Identity(draft);
                 var asks = await DraftTracking.Read(mail, draft);
-                await mail.Discard(row.AccountId, row.Id);
+                await mail.Discard(row.AccountId, row.Id, draft.Revision);
                 lost.Add((draft, sender, asks));
             }
         }
         finally
         {
             await Load();
+            bool detached = false;
             if (lost.Count > 0) Offer(lost.Count == 1 ? "Draft discarded." : $"{lost.Count} drafts discarded.", async () =>
             {
                 bool kept = true;
                 foreach (var (draft, sender, asks) in lost)
-                    kept &= await DraftTracking.Restore(mail, await DraftSession.Recreate(mail, draft, sender), asks);
+                {
+                    var copy = await DraftSession.Recreate(mail, draft, sender);
+                    detached |= draft.ThreadId != null && copy.ThreadId == null;
+                    kept &= await DraftTracking.Restore(mail, copy, asks);
+                }
                 await Load();
                 if (!kept) throw new MailException("trackingLost");
-            });
+            }, completion: () => RestoredDrafts(detached, lost.Any(i => i.Draft.SendAt != null || i.Draft.RemindAt != null)));
         }
     }
 
-    // A draft whose sender is no longer known goes out from the mailbox itself.
-    private async Task<string> Sender(Draft draft)
-    {
-        try { return await mail.Identity(draft); }
-        catch (MailException) { return Owner(draft.AccountId).Email; }
-    }
+    private static string RestoredDrafts(bool detached, bool timing) =>
+        (detached ? "Restored as new mail in Drafts." : "Restored to Drafts.") +
+        (timing ? " Set send times and reminders again." : "");
 
     private async Task Classify(string? category)
     {

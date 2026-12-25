@@ -28,6 +28,7 @@ const LEASE: i64 = 900;
 pub struct Outbox {
     pub account_id: String,
     pub draft_id: String,
+    pub ticket: String,
     pub subject: String,
     pub due: i64,
     pub state: String,
@@ -145,6 +146,37 @@ fn retired(db: &Connection, id: &str) -> Result<bool> {
     )?)
 }
 
+/// An editor can make several changes between writes. Its new counter alone
+/// cannot show whether another window saved a different version in between.
+/// Check the last acknowledged version inside the mutation transaction.
+fn check_revision(
+    db: &Connection,
+    id: &str,
+    expected: Option<i64>,
+    retry: Option<i64>,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if expected < -1 {
+        return Err(Error::Invalid);
+    }
+    let current: Option<i64> = db
+        .query_row("SELECT revision FROM drafts WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if current.unwrap_or(-1) == expected {
+        return Ok(());
+    }
+    // Only a lost save acknowledgement can be retried. The upsert in store
+    // accepts a repeated revision only if its entire payload matches.
+    if retry.is_some_and(|revision| revision > expected && current == Some(revision)) {
+        return Ok(());
+    }
+    Err(Error::Conflict)
+}
+
 fn store(db: &Connection, account: &Account, d: &Draft, now: i64) -> Result<()> {
     if account.id != d.account_id {
         return Err(Error::WrongAccount);
@@ -257,7 +289,20 @@ impl Mailbox {
         Ok(valid_origin(&self.db, d)?.0)
     }
     pub fn save(&self, d: &Draft, now: i64) -> Result<()> {
+        self.save_if_current(d, now, None, false)
+    }
+    pub fn save_if_current(
+        &self,
+        d: &Draft,
+        now: i64,
+        expected: Option<i64>,
+        allow_replay: bool,
+    ) -> Result<()> {
+        if d.account_id != self.account.id {
+            return Err(Error::WrongAccount);
+        }
         let tx = self.db.unchecked_transaction()?;
+        check_revision(&tx, &d.id, expected, allow_replay.then_some(d.revision))?;
         store(&tx, &self.account, d, now)?;
         Ok(tx.commit()?)
     }
@@ -304,14 +349,24 @@ impl Mailbox {
             || self.db.query_row("SELECT EXISTS(SELECT 1 FROM drafts WHERE conflict<>3) OR EXISTS(SELECT 1 FROM outbox WHERE state<>'submitted')",[],|r|r.get(0))?)
     }
     pub fn discard(&mut self, id: &str) -> Result<()> {
+        self.discard_if_current(id, None)
+    }
+    pub fn discard_if_current(&mut self, id: &str, expected: Option<i64>) -> Result<()> {
         let tx = self.db.transaction()?;
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1)",
-            [id],
-            |r| r.get::<_, bool>(0),
-        )? {
+        let queued = tx
+            .query_row("SELECT state FROM outbox WHERE id=?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        // A lost discard acknowledgement may be retried after the draft
+        // and its revision are gone. Never discard a pending send.
+        if matches!(queued.as_deref(), None | Some("submitted")) && retired(&tx, id)? {
+            return Ok(());
+        }
+        if queued.is_some() {
             return Err(Error::Conflict);
         }
+        check_revision(&tx, id, expected, None)?;
         tx.execute(
             "INSERT OR IGNORE INTO retired(draft) SELECT id FROM origins WHERE id=?1",
             [id],
@@ -330,6 +385,17 @@ impl Mailbox {
     /// Queueing content that is known to have gone out already does not send it twice. The result
     /// is then `submitted` instead of `queued`.
     pub fn queue(&mut self, d: &Draft, now: i64) -> Result<Outbox> {
+        self.queue_if_current(d, now, None)
+    }
+    pub fn queue_if_current(
+        &mut self,
+        d: &Draft,
+        now: i64,
+        expected: Option<i64>,
+    ) -> Result<Outbox> {
+        if d.account_id != self.account.id {
+            return Err(Error::WrongAccount);
+        }
         if d.to.trim().is_empty() {
             return Err(Error::Invalid);
         }
@@ -338,6 +404,7 @@ impl Mailbox {
             return Err(Error::Invalid);
         }
         let tx = self.db.transaction()?;
+        check_revision(&tx, &d.id, expected, None)?;
         store(&tx, &self.account, d, now)?;
         if drafts::state(&tx, &d.id)? == drafts::CONFLICT {
             return Err(Error::Conflict);
@@ -377,10 +444,16 @@ impl Mailbox {
             evidence::deliver(&tx, &a, None)?;
             state = "submitted";
         }
+        let ticket = tx.query_row(
+            "SELECT ticket FROM outbox_tickets WHERE draft=?1",
+            [&d.id],
+            |r| r.get(0),
+        )?;
         tx.commit()?;
         Ok(Outbox {
             account_id: self.account.id.clone(),
             draft_id: d.id.clone(),
+            ticket,
             subject: d.subject.clone(),
             due,
             state: state.into(),
@@ -388,7 +461,8 @@ impl Mailbox {
     }
     pub fn outbox(&self) -> Result<Vec<Outbox>> {
         let mut s = self.db.prepare(
-            "SELECT id,subject,due,state FROM outbox WHERE state<>'submitted' ORDER BY due,id",
+            "SELECT id,subject,due,state,ticket FROM outbox LEFT JOIN outbox_tickets ON draft=id
+             WHERE state<>'submitted' ORDER BY due,id",
         )?;
         let rows = s.query_map([], |r| {
             Ok(Outbox {
@@ -397,13 +471,36 @@ impl Mailbox {
                 subject: r.get(1)?,
                 due: r.get(2)?,
                 state: r.get(3)?,
+                ticket: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+    /// Only a matching outbox record can confirm submission. A draft may
+    /// have been withdrawn and queued again, even with the same Message-ID.
+    pub fn send_state(&self, id: &str, ticket: &str) -> Result<String> {
+        let state = self
+            .db
+            .query_row(
+                "SELECT state FROM outbox JOIN outbox_tickets ON draft=id
+                 WHERE id=?1 AND ticket=?2",
+                params![id, ticket],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(state.unwrap_or_else(|| "withdrawn".into()))
+    }
     /// Takes a message back that is certainly not under way. `Uncertain` if that cannot be said.
     pub fn cancel(&mut self, id: &str) -> Result<Draft> {
-        self.withdraw(id, None)
+        self.cancel_if_current(id, None, None)
+    }
+    pub fn cancel_if_current(
+        &mut self,
+        id: &str,
+        ticket: Option<&str>,
+        expected: Option<i64>,
+    ) -> Result<Draft> {
+        self.withdraw(id, None, ticket, expected)
             .and_then(|d| d.ok_or(Error::Uncertain))
     }
     /// Takes back a message that may have been accepted. Only a person may decide this, having been
@@ -414,11 +511,27 @@ impl Mailbox {
         if !confirmed {
             return Err(Error::Uncertain);
         }
-        self.withdraw(id, Some(internet_id))
+        self.withdraw(id, Some(internet_id), None, None)
             .and_then(|d| d.ok_or(Error::Conflict))
     }
-    fn withdraw(&mut self, id: &str, uncertain: Option<&str>) -> Result<Option<Draft>> {
+    fn withdraw(
+        &mut self,
+        id: &str,
+        uncertain: Option<&str>,
+        ticket: Option<&str>,
+        expected: Option<i64>,
+    ) -> Result<Option<Draft>> {
         let tx = self.db.transaction()?;
+        check_revision(&tx, id, expected, None)?;
+        if let Some(ticket) = ticket
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox_tickets WHERE draft=?1 AND ticket=?2)",
+                params![id, ticket],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(Error::Conflict);
+        }
         let row: Option<(String, String)> = tx
             .query_row(
                 "DELETE FROM outbox WHERE id=?1 AND ((?2 IS NULL AND state IN ('queued','failed'))

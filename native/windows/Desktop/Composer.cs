@@ -14,6 +14,9 @@ internal sealed partial class Workspace
         StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices);
     private Editing? composer;
     private bool preparing, finishing;
+    // The last revision of each draft that was closed here. Its row in the list can still be from before.
+    private readonly Dictionary<(string Account, string Id), long> seen = [];
+    private long Seen(string accountId, string draftId, long revision) => Math.Max(revision, seen.GetValueOrDefault((accountId, draftId)));
 
     // The conversation whose page a new message was started from. Finishing the message returns there.
     private Entry? Under => composer != null ? composer.Origin : detail && !panes && shown?.Thread != null ? shown : null;
@@ -49,6 +52,7 @@ internal sealed partial class Workspace
             }
             if (!Here()) return;
             Draft? draft;
+            bool stored = false;
             if (key != null && mode is ComposeMode.Reply or ComposeMode.ReplyAll)
             {
                 // The engine finds only what is saved, so the reply that is open is saved first.
@@ -56,7 +60,7 @@ internal sealed partial class Workspace
                     await writing.Flush();
                 if (!Here()) return;
                 Kind? found = null;
-                draft = await Composition.Reply(store, account, mode, key.ThreadId, sender, Choose, async () =>
+                var start = await Composition.Reply(store, account, mode, key.ThreadId, sender, Choose, async () =>
                 {
                     if (!Here()) return SavedReply.Cancel;
                     var answer = await AskSavedReply();
@@ -69,6 +73,7 @@ internal sealed partial class Workspace
                     if (answer == ContentDialogResult.Primary) found = warning.Outbox ? Kind.Outbox : Kind.Drafts;
                     return answer == ContentDialogResult.Secondary;
                 });
+                (draft, stored) = (start?.Draft, start?.Resumed == true);
                 if (found is Kind kind)
                 {
                     // The list there has to include the mailbox of the other reply.
@@ -86,7 +91,7 @@ internal sealed partial class Workspace
                 ShowDetail(true);
                 Enter(open.Body);
             }
-            else await Edit(draft, origin, here: Here);
+            else await Edit(draft, origin, here: Here, stored: stored);
         }
         finally { preparing = false; }
     }
@@ -112,10 +117,11 @@ internal sealed partial class Workspace
     });
 
     // Opened by a row (source), the editor leaves the focus to it. Otherwise writing starts at once.
-    private async Task Edit(Draft draft, Entry? origin = null, CancellationTokenSource? source = null, Func<bool>? here = null)
+    // Only a draft that was just composed is not stored yet.
+    private async Task Edit(Draft draft, Entry? origin = null, CancellationTokenSource? source = null, Func<bool>? here = null, bool stored = true)
     {
         var store = mail;
-        var session = await DraftSession.Open(mail, draft);
+        var session = await DraftSession.Open(mail, draft, stored);
         // The store can also change while the open draft is being saved. A draft must not open over a store that is gone.
         bool Current() => store == mail && (source == null || threads.Active(source)) && here?.Invoke() != false;
         if (!Current() || !await Leave(Current) || store != mail) return;
@@ -189,7 +195,7 @@ internal sealed partial class Workspace
             }.OfType<string>()));
         }
 
-        var state = Theme.Text(draft.Revision == 0 ? "" : "Saved", Theme.Secondary);
+        var state = Theme.Text(session.Stored ? "Saved" : "", Theme.Secondary);
         state.VerticalAlignment = VerticalAlignment.Center;
         AutomationProperties.SetLiveSetting(state, AutomationLiveSetting.Polite);
         var autosave = new DispatcherTimer();
@@ -218,8 +224,6 @@ internal sealed partial class Workspace
             autosave.Interval = TimeSpan.FromMilliseconds(Attachments.Size(session.Current) > 1_000_000 ? 3000 : 350);
             autosave.Start();
         };
-        session.Copied += () => Notify("This draft was changed or removed somewhere else. Your text continues here as a separate draft.", InfoBarSeverity.Warning);
-
         var bar = Toolbar();
         var close = IconButton("\uE72B", "Save and close", "Esc");
         close.Click += async (_, _) => await Run(SaveAndClose);
@@ -238,10 +242,26 @@ internal sealed partial class Workspace
             Command("Insert a snippet…", "\uE70B", "Ctrl+Shift+K", InsertSnippet), Command("Suggest text…", "\uE8D2", "", Suggest),
             Command("Discard draft", "\uE74D", "", Discard)
         ]);
-        if (draft.ThreadId != null) bar.SecondaryCommands.Insert(0, Command("Show original", "\uE8A1", "", ShowOriginal));
+        var original = Command("Show original", "\uE8A1", "", ShowOriginal);
+        if (draft.ThreadId != null) bar.SecondaryCommands.Insert(0, original);
         if (WindowsWriter.Packaged) bar.SecondaryCommands.Add(Command("Write on this PC…", "\uE70F", "Ctrl+Shift+L", WriteOnDevice));
         if (account.Sample) bar.SecondaryCommands.Add(Command("Ask a model…", "\uE8BD", "Ctrl+Shift+M", AskModel));
-        if (account.Sample && draft.ThreadId != null) bar.SecondaryCommands.Add(Command("Hand off reply…", "\uE756", "", HandOff));
+        var handoff = Command("Hand off reply…", "\uE756", "", HandOff);
+        if (account.Sample && draft.ThreadId != null) bar.SecondaryCommands.Add(handoff);
+        session.Copied += () =>
+        {
+            if (composer?.Session != session) return;
+            ShowDetails();
+            bool detached = draft.ThreadId != null && session.Current.ThreadId == null;
+            if (detached)
+            {
+                bar.SecondaryCommands.Remove(original);
+                bar.SecondaryCommands.Remove(handoff);
+                ArrangeComposer();
+            }
+            Notify(detached ? "Saved as a new message. Check Sent before sending."
+                : "Draft changed elsewhere. You’re editing a separate copy.", InfoBarSeverity.Warning);
+        };
         var send = Command("Send", "\uE724", "Ctrl+Enter", Send);
         ToolTipService.SetToolTip(send, Hint("Send", "Ctrl+Enter"));
         bar.PrimaryCommands.Add(send);
@@ -287,7 +307,7 @@ internal sealed partial class Workspace
     // What the provider did with this draft, and what can be done about it. Writing, sending and discarding go on as usual.
     private async Task ShowTrouble(Editing open)
     {
-        if (open.Session.Saved == 0) return;
+        if (!open.Session.Stored) return;
         var issues = await mail.DeliveryIssues(open.Account.Id);
         if (composer != open) return;
         var id = open.Session.Current.Id;
@@ -387,6 +407,8 @@ internal sealed partial class Workspace
         handoffs.Cancel();
         originals.Cancel();
         composer!.Autosave.Stop();
+        var session = composer.Session;
+        if (session.Stored) seen[(session.Current.AccountId, session.Current.Id)] = session.Saved;
         readerPane.Children.Remove(composer.Pane);
         composer = null;
         shown = null;
@@ -421,7 +443,7 @@ internal sealed partial class Workspace
     private async Task SaveAndClose()
     {
         if (composer is not Editing open) return;
-        bool kept = open.Session.Dirty || open.Session.Saved > 0;
+        bool kept = open.Session.Dirty || open.Session.Stored;
         if (await Leave()) await Finish(open.Origin, kept && place.Kind != Kind.Drafts ? "Draft saved." : null);
     }
 
@@ -477,13 +499,15 @@ internal sealed partial class Workspace
         finally { finishing = false; }
         CloseComposer();
         await Finish(open.Origin);
+        bool detached = false;
         Offer("Draft discarded.", async () =>
         {
             var back = await DraftSession.Recreate(mail, lost, sender);
+            detached = lost.ThreadId != null && back.ThreadId == null;
             bool kept = await DraftTracking.Restore(mail, back, asks);
             await Edit(back, Under);
             if (!kept) throw new MailException("trackingLost");
-        });
+        }, completion: () => RestoredDrafts(detached, lost.SendAt != null || lost.RemindAt != null));
     }
 
     private void ShowFiles(DraftSession session, StackPanel files)

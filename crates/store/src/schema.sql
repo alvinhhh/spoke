@@ -135,3 +135,18 @@ SELECT a.draft FROM attempts a
 WHERE a.sent_at IS NOT NULL OR NOT EXISTS (
     SELECT 1 FROM refused_replies r WHERE r.internet_id=a.internet_id AND r.started=a.started
 );
+
+-- Each trip through the outbox gets its own Undo target, even when the
+-- draft, its revision and the send time are unchanged.
+CREATE TABLE IF NOT EXISTS outbox_tickets (
+    draft TEXT PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+    ticket TEXT NOT NULL UNIQUE
+);
+CREATE TRIGGER IF NOT EXISTS issue_outbox_ticket AFTER INSERT ON outbox
+BEGIN
+    INSERT INTO outbox_tickets(draft,ticket) VALUES(NEW.id,lower(hex(randomblob(16))))
+    ON CONFLICT(draft) DO UPDATE SET ticket=excluded.ticket;
+END;
+INSERT INTO outbox_tickets(draft,ticket)
+SELECT id,lower(hex(randomblob(16))) FROM outbox
+WHERE state<>'submitted' AND NOT EXISTS (SELECT 1 FROM outbox_tickets WHERE draft=outbox.id);

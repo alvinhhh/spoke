@@ -113,12 +113,55 @@ class EngineTest {
         engine.close()
     }
 
+    @Test fun recoveredDraftMustBeANewUnscheduledCopyWithTheSameOrNoThread() = runBlocking {
+        val old = Draft("old", "work", "quote", to = "pat@example.org", cc = "cc@example.org", bcc = "bcc@example.org",
+            subject = "Proofs", body = "Changes", attachments = listOf(Attachment("a.txt", "text/plain", "QQ==")),
+            sendAt = NOW + 300, remindAt = NOW + 600, revision = 17)
+        val copy = old.copy(id = "new", sendAt = null, remindAt = null, revision = 1)
+        val sender = "studio@northwind.example"
+        var answer = copy
+        val engine = Engine(Fake { request ->
+            assertEquals(setOf("op", "draft", "sender"), request.keys)
+            assertEquals(JsonPrimitive("recoverDraft"), request["op"])
+            assertEquals(JsonPrimitive(sender), request["sender"])
+            assertEquals(old, Json.decodeFromJsonElement<Draft>(request.getValue("draft")))
+            ok(Json.encodeToJsonElement(answer).toString())
+        }, 1)
+        for (valid in listOf(copy, copy.copy(threadId = null))) {
+            answer = valid
+            assertEquals(valid, engine.recoverDraft(old, sender))
+        }
+        for (invalid in listOf(copy.copy(accountId = "personal"), copy.copy(threadId = "other"))) {
+            answer = invalid
+            assertEquals("wrongAccount", runCatching { engine.recoverDraft(old, sender) }.exceptionOrNull()?.code)
+        }
+        for (invalid in listOf(copy.copy(id = " "), copy.copy(id = old.id), copy.copy(revision = 2),
+            copy.copy(sendAt = old.sendAt), copy.copy(remindAt = old.remindAt), copy.copy(body = ""),
+            copy.copy(to = ""), copy.copy(cc = ""), copy.copy(bcc = ""), copy.copy(subject = ""), copy.copy(attachments = emptyList()))) {
+            answer = invalid
+            assertEquals("internal", runCatching { engine.recoverDraft(old, sender) }.exceptionOrNull()?.code)
+        }
+        engine.close()
+    }
+
     @Test fun beginReplyRejectsAnUnrelatedDraftOrInconsistentFlags() = runBlocking {
         val key = ThreadKey("work", "quote")
         val draft = Draft("saved", key.accountId, key.threadId, revision = 2)
-        var result = ReplyStart(draft, resumed = false, recipientsChanged = true)
+        val fresh = draft.copy(revision = 0)
+        var result = ReplyStart(fresh, resumed = false, recipientsChanged = true)
         val engine = Engine(Fake { ok(Json.encodeToJsonElement(result).toString()) }, 1)
         assertEquals("internal", runCatching { engine.beginReply(key, Mode.reply) }.exceptionOrNull()?.code)
+        for (invalid in listOf(
+            ReplyStart(fresh.copy(id = " "), false, false), ReplyStart(draft.copy(id = ""), true, false),
+            ReplyStart(draft, false, false),
+            ReplyStart(draft.copy(revision = -1), true, false), ReplyStart(draft.copy(revision = -1), false, false),
+            ReplyStart(draft, true, false, OtherReply.drafts),
+        )) {
+            result = invalid
+            assertEquals("internal", runCatching { engine.beginReply(key, Mode.reply) }.exceptionOrNull()?.code)
+        }
+        result = ReplyStart(fresh, true, false)
+        assertTrue(engine.beginReply(key, Mode.reply).resumed)
         for (other in listOf(draft.copy(accountId = "personal"), draft.copy(threadId = "other"), draft.copy(threadId = null))) {
             result = ReplyStart(other, resumed = true, recipientsChanged = false)
             assertEquals("wrongAccount", runCatching { engine.beginReply(key, Mode.replyAll) }.exceptionOrNull()?.code)
@@ -270,14 +313,39 @@ class EngineTest {
     }
 
     @Test fun readsEveryPageOfDrafts() = runBlocking {
+        val requests = mutableListOf<JsonObject>()
         val engine = Engine(Fake { request ->
+            requests += request
             val offset = request.getValue("offset").jsonPrimitive.int
             val rows = (offset until minOf(offset + 200, 450)).joinToString {
                 """{"id":"d$it","accountId":"work","updated":5,"revision":1,"subject":"","to":"","hasAttachments":false}"""
             }
             ok("""{"rows":[$rows],"more":${offset < 400}}""")
         }, 1)
-        assertEquals(450, engine.draftRows().size)
+        val metadata = engine.draftRows()
+        assertEquals(450, metadata.size)
+        assertTrue(metadata.all { it.preview == null && !it.hasCc && !it.hasBcc })
+        assertTrue(requests.all { "includePreview" !in it && "accountId" !in it })
+        requests.clear()
+        assertEquals(450, engine.draftRows("work", includePreview = true).size)
+        assertEquals(listOf(0, 200, 400), requests.map { it.getValue("offset").jsonPrimitive.int })
+        assertTrue(requests.all { it["includePreview"] == JsonPrimitive(true) && it["accountId"] == JsonPrimitive("work") })
+        engine.close()
+    }
+
+    @Test fun draftExcerptsAreOptionalBoundedAndRestrictedToTheRequestedMailbox() = runBlocking {
+        val limit = "📎".repeat(160)
+        val rows = listOf("First\r\n\u202eidea", "\u2066 \n", limit, limit + "x").mapIndexed { i, text ->
+            DraftRow("$i", "work", 5, "Proofs", "Pat", false, text, hasCc = true, hasBcc = true)
+        }
+        val result = ok(Json.encodeToJsonElement(DraftPage(rows, false)).toString())
+        val engine = Engine(Fake { result }, 1)
+        assertTrue(engine.draftRows().all { it.preview == null })
+        val visible = engine.draftRows("work", includePreview = true)
+        assertEquals(listOf("First idea", null, limit, null), visible.map { it.preview })
+        assertTrue(visible.all { it.hasCc && it.hasBcc })
+        assertFalse(visible.toString().contains("First"))
+        assertEquals("wrongAccount", runCatching { engine.draftRows("personal", includePreview = true) }.exceptionOrNull()?.code)
         engine.close()
     }
 
@@ -308,7 +376,7 @@ class EngineTest {
             if (request["op"] == JsonPrimitive("list"))
                 ok("""{"rows":[{"accountId":"work","threadId":"t","sender":"","subject":"","preview":"","at":1,"unread":false,"starred":false,
                     "count":1,"hasAttachments":false,"category":"","reason":"","folder":"inbox"}],"more":false,"incomplete":false,"offline":false,"version":1}""")
-            else ok("""[{"accountId":"work","draftId":"a","subject":"","due":5,"state":"uncertain"}]""")
+            else ok("""[{"accountId":"work","draftId":"a","subject":"","due":5,"state":"uncertain","ticket":"sample-ticket"}]""")
         }
         val engine = Engine(fake, 1)
         assertEquals("wrongAccount", runCatching { engine.list("personal") }.exceptionOrNull()?.code)

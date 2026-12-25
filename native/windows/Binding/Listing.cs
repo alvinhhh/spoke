@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 
 namespace Spoke;
 
@@ -22,6 +23,52 @@ public static class Timeline
     private static int Age(DateTime at, DateTime today) => (today.Date - at.Date).Days;
     private static string Capital(string name, CultureInfo culture) =>
         name.Length == 0 ? name : char.ToUpper(name[0], culture) + name[1..];
+}
+
+// What tells one draft from another in the list, such as two replies to the same message.
+public sealed record DraftLine(string Heading, string Time, string Edited, string Detail)
+{
+    public override string ToString() => "DraftLine(<redacted>)";
+
+    // A note says what is wrong with the draft. Its row then stands under another heading, so the time must do without the day.
+    public static DraftLine Of(DraftRow row, string note, DateTime today, CultureInfo culture)
+    {
+        var copies = (row.HasCc, row.HasBcc) switch { (true, true) => "Cc and Bcc", (true, _) => "Cc", (_, true) => "Bcc", _ => "" };
+        var detail = string.Join(" · ", new[] { note, copies, Excerpt(row.Preview) }.Where(s => s.Length > 0));
+        if (At(row.Updated, today) is not DateTime at) return new("Date unknown", "", "Edit time unknown", detail);
+        var clock = at.ToString("t", culture);
+        var time = at.Date == today.Date ? clock : note != "" ? at.ToString("g", culture) : Timeline.Time(at, today, culture);
+        // An older row has only a date, which two drafts can share.
+        if (note == "" && (today.Date - at.Date).Days >= 7) time += ", " + clock;
+        return new(Timeline.Heading(at, today, culture), time, "Edited " + at.ToString("g", culture), detail);
+    }
+
+    // Null for a time that was never set, lies in the future or fits no calendar. A day of slack allows for a clock that runs ahead.
+    private static DateTime? At(long seconds, DateTime today)
+    {
+        if (seconds is <= 0 or > 253_402_300_799) return null;
+        var at = DateTimeOffset.FromUnixTimeSeconds(seconds).LocalDateTime;
+        return at.Date <= today.Date.AddDays(1) ? at : null;
+    }
+
+    // One line of at most 160 characters. Invisible characters could reorder or hide the text around them, except for the
+    // two joiners that emoji and some scripts need.
+    private static string Excerpt(string? text)
+    {
+        var line = new StringBuilder();
+        bool gap = false;
+        foreach (var rune in (text ?? "").EnumerateRunes().Take(160))
+        {
+            if (Rune.IsWhiteSpace(rune) || Rune.IsControl(rune)) gap = line.Length > 0;
+            else if (Rune.GetUnicodeCategory(rune) != UnicodeCategory.Format || rune.Value is 0x200C or 0x200D)
+            {
+                if (gap) line.Append(' ');
+                gap = false;
+                line.Append(rune.ToString());
+            }
+        }
+        return line.ToString();
+    }
 }
 
 public static class Mailboxes

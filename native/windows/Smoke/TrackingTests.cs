@@ -43,7 +43,12 @@ internal static class TrackingTests
             ? Defaults with { Pixel = own.Pixel && own.Origin == Defaults.Origin, Receipt = own.Receipt } : Defaults;
 
         public Mailbox() => Mail = new(new Script().On("tracking", Track).On("identity", _ => "sam@work.example").On("discard", _ => null)
-            .On("compose", _ => Letter with { Id = "d" + Interlocked.Increment(ref drafts), To = "", Subject = "", Body = "", Revision = 0 })
+            .On("recoverDraft", r =>
+            {
+                var next = Field<Draft>(r, "draft") with { Id = "d" + Interlocked.Increment(ref drafts),
+                    SendAt = null, RemindAt = null, Revision = 1 };
+                return Drafts[next.Id] = next;
+            })
             .On("save", r =>
             {
                 var draft = Field<Draft>(r, "draft");
@@ -570,11 +575,11 @@ internal static class TrackingTests
         var tracking = form.Session.Tracking;
         That(await tracking.Settle() == quiet && await client.Status() == on, "The choice survives a restart and stays with its draft");
 
-        await form.Session.Queue(form.Session.Current, quiet);
+        var job = await form.Session.Queue(form.Session.Current, quiet);
         var queued = new DraftTracking(store.Mail, "work", draft.Id);
         await queued.Load();
         await Fails("trackingUnsaved", () => queued.Choose(pixel: true));
-        form = await Form.Open(store.Mail, await store.Mail.CancelSend("work", draft.Id));
+        form = await Form.Open(store.Mail, await store.Mail.CancelSend(job));
         tracking = form.Session.Tracking;
         That(await tracking.Settle() == quiet, "A queued message can't change. Taken back, it keeps its choice");
 
@@ -586,8 +591,10 @@ internal static class TrackingTests
         var (lost, asks) = (form.Session.Current, tracking.Current);
         await form.Session.Discard();
         var back = await DraftSession.Recreate(store.Mail, lost, form.Session.Sender);
-        That(await DraftTracking.Read(store.Mail, back) == on && await DraftTracking.Restore(store.Mail, back, asks) &&
-            await DraftTracking.Read(store.Mail, back) == quiet, "So does one that comes back from a discard");
+        That(await DraftTracking.Read(store.Mail, back) == on with { Pixel = false, Receipt = false },
+            "A discarded draft starts with both requests off until its original choice is known");
+        That(await DraftTracking.Restore(store.Mail, back, asks) && await DraftTracking.Read(store.Mail, back) == quiet,
+            "Undo restores the original choice");
 
         // Another service gets no draft that had chosen the first one.
         var own = new DraftTracking(store.Mail, "work", back.Id);

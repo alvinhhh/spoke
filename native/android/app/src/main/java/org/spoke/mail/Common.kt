@@ -96,7 +96,7 @@ internal val Edge = 24.dp
 @Composable internal fun Entry(vm: Mailbox, accountId: String, title: String, detail: String, modifier: Modifier = Modifier,
                                preview: String? = null, time: String = "", fullTime: String = time, unread: Boolean = false,
                                count: Int = 1, files: Boolean = false, starred: Boolean = false, dot: Boolean = true,
-                               hasDraft: Boolean = false) {
+                               hasDraft: Boolean = false, copies: String? = null) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val large = LocalDensity.current.fontScale >= 1.5f
@@ -115,6 +115,7 @@ internal val Edge = 24.dp
             HStack(Modifier.weight(1f).alignByBaseline()) {
                 Text(title, Modifier.weight(1f, fill = false).alignByBaseline(), maxLines = lines, overflow = TextOverflow.Ellipsis,
                     style = type.titleMedium.copy(fontWeight = if (unread) FontWeight.Bold else FontWeight.Normal))
+                if (copies != null) Text(copies, Modifier.padding(start = 6.dp).alignByBaseline(), quiet, style = type.labelMedium)
                 if (count > 1) Text("$count", Modifier.padding(start = 6.dp).alignByBaseline().semantics { contentDescription = "$count messages" },
                     quiet, style = type.bodySmall)
             }

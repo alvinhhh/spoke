@@ -87,7 +87,46 @@ final class Workspace {
     var outbox: [MailQueue] = []
     var notice: Notice?
     var failure: String?
-    var sheet: Screen?
+    // Visiting Drafts or Outbox from a reply should preserve the unified inbox.
+    private(set) var replyListAccount: String?
+    private var listAccount: String? { replyListAccount ?? accountId }
+    @ObservationIgnored private var sheetGeneration: UInt64 = 0
+    var sheet: Screen? {
+        didSet {
+            guard oldValue != sheet else { return }
+            sheetGeneration &+= 1
+            guard oldValue == .drafts || oldValue == .outbox else { return }
+            sideGeneration &+= 1
+            if oldValue == .drafts { clearExcerpts() }
+            if replyListAccount != nil {
+                replyListAccount = nil
+                Task { try? await loadSideLists() }
+            }
+        }
+    }
+    private var draftListActive = true
+    private var showingExcerpts: Bool { sheet == .drafts && draftListActive }
+
+    private func clearExcerpts() {
+        drafts = drafts.map { item in
+            var metadata = item
+            metadata.preview = nil
+            return metadata
+        }
+    }
+
+    func draftListVisibility(active: Bool) {
+        guard active != draftListActive else { return }
+        draftListActive = active
+        guard sheet == .drafts else { return }
+        sideGeneration &+= 1
+        if active {
+            Task { try? await loadSideLists() }
+        } else {
+            clearExcerpts()
+        }
+    }
+
     // Commands use an overlay on the Mac. It never fires a sheet dismissal.
     var presentedSheet: Screen? {
         #if os(macOS)
@@ -346,6 +385,7 @@ final class Workspace {
 
     func navigate(_ view: MailView, account: String?, search: String = "") {
         scopeGeneration &+= 1
+        if replyListAccount != nil { sheet = nil; replyListAccount = nil }
         if accountId != account {
             notice = nil
             noticeTask?.cancel()
@@ -578,21 +618,24 @@ extension Workspace {
     func loadSideLists() async throws {
         guard let engine else { return }
         let scope = accountId
+        let mailbox = listAccount
+        let previews = showingExcerpts
         let all = accounts.map(\.id)
         sideGeneration += 1
         let generation = sideGeneration
-        let loaded: DraftPage = try await engine.call(.init(op: "draftRows", accountId: scope))
+        let loaded: DraftPage = try await engine.call(.init(op: "draftRows", accountId: mailbox, includePreview: previews))
         var issues: [String: DeliveryIssues] = [:]
         for id in all where scope == nil || scope == id {
             let report: DeliveryIssues = try await engine.call(.init(op: "deliveryIssues", accountId: id))
             issues[id] = report
         }
-        let queued: [MailQueue] = try await engine.call(.init(op: "outbox", accountId: scope))
+        let queued: [MailQueue] = try await engine.call(.init(op: "outbox", accountId: mailbox))
         var searches = [String: String]()
         if let scope {
             searches = try await engine.call(.init(op: "searches", accountId: scope))
         }
-        guard scope == accountId, accounts.map(\.id) == all, generation == sideGeneration else { return }
+        guard engine === self.engine, scope == accountId, mailbox == listAccount, previews == showingExcerpts,
+              accounts.map(\.id) == all, generation == sideGeneration else { return }
         drafts = loaded.rows
         moreDrafts = loaded.more
         delivery = issues
@@ -601,20 +644,30 @@ extension Workspace {
     }
 
     func nextDrafts() async throws {
-        guard let engine, moreDrafts else { return }
+        guard let engine, showingExcerpts, moreDrafts else { return }
         let generation = sideGeneration
         let offset = drafts.count
-        let page: DraftPage = try await engine.call(.init(op: "draftRows", accountId: accountId, offset: offset))
-        guard generation == sideGeneration, offset == drafts.count else { return }
-        let existing = Set(drafts.map(\.id))
-        drafts.append(contentsOf: page.rows.filter { !existing.contains($0.id) })
+        let mailbox = listAccount
+        let page: DraftPage = try await engine.call(.init(op: "draftRows", accountId: mailbox, offset: offset, includePreview: true))
+        guard engine === self.engine, showingExcerpts, mailbox == listAccount,
+              generation == sideGeneration, offset == drafts.count else { return }
+        let existing = Set(drafts.map(\.key))
+        drafts.append(contentsOf: page.rows.filter { !existing.contains($0.key) })
         moreDrafts = page.more && drafts.count > offset
     }
 
     func present(_ row: MailDraftRow) async throws {
-        guard let engine, accountId == nil || accountId == row.accountId else { return }
+        guard let engine, sheet == .drafts, listAccount == nil || listAccount == row.accountId else { return }
+        let scope = scopeGeneration
+        let visit = sheetGeneration
         let draft: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: row.accountId, draftId: row.id))
-        guard (accountId == nil || accountId == row.accountId), row.id == draft.id, row.accountId == draft.accountId else { return }
+        guard engine === self.engine, scope == scopeGeneration, visit == sheetGeneration, sheet == .drafts,
+              listAccount == nil || listAccount == row.accountId else { return }
+        guard row.id == draft.id, row.accountId == draft.accountId else { throw MailFailure(code: "wrongAccount") }
+        guard row.revision == draft.revision else {
+            try await loadSideLists()
+            throw MailFailure(code: "conflict")
+        }
         try await present(draft)
     }
 
@@ -647,7 +700,7 @@ extension Workspace {
             try await applyChanges()
             if due || editor?.inOutbox == true {
                 try await loadSideLists()
-                editor?.reconcile(outbox)
+                await editor?.reconcile(outbox)
             }
             if allowRefresh && (due || Date().timeIntervalSince(lastRefresh) > 60) && syncTask == nil {
                 lastRefresh = Date()
@@ -768,7 +821,7 @@ extension Workspace {
             // A long import has more to fetch, but its alerts have waited enough.
             for account in todo { alertSync.finished(account.id) }
             try? await loadSideLists()
-            editor?.reconcile(outbox)
+            await editor?.reconcile(outbox)
             if !background { checkAlerts() }
         }
     }
@@ -863,16 +916,18 @@ extension Workspace {
         if continueDraft, let other = review.other {
             let destination: MailCommand = other.inDrafts ? .drafts : .outbox
             let dismissFirst = presentedSheet != nil
-            if accountId != account.id {
-                navigate(folder, account: account.id, search: query)
-            } else {
-                Task { do { try await loadSideLists() } catch { show(error) } }
+            if accountId == nil {
+                replyListAccount = account.id
+                drafts.removeAll { $0.accountId != account.id }
+                moreDrafts = false
+                outbox.removeAll { $0.accountId != account.id }
             }
             if dismissFirst {
                 afterSheet = destination
                 sheet = nil
             } else {
                 destination.run(in: self)
+                Task { do { try await loadSideLists() } catch { show(error) } }
             }
             return
         }
@@ -882,7 +937,8 @@ extension Workspace {
 
     private func openComposer(_ mode: ComposeMode, from chosen: MailAccount?, address: String?, choice: ReplyChoice) {
         guard let engine, editor == nil, pendingEditor == nil, !working else { return }
-        let screen = sheet
+        let visit = sheetGeneration
+        let scope = scopeGeneration
         let key = mode == .new ? nil : selection
         let version = selectionVersion
         guard mode == .new || key != nil else { return }
@@ -908,13 +964,15 @@ extension Workspace {
                     let draft: ComposeDraft = try await engine.call(request, lane: .write)
                     start = MailReplyStart(draft: draft, resumed: false, recipientsChanged: false, otherReply: nil)
                 }
-                guard self.engine === engine, editor == nil, pendingEditor == nil, sheet == screen,
+                guard self.engine === engine, editor == nil, pendingEditor == nil, visit == sheetGeneration, scope == scopeGeneration,
                       key == nil || (key == selection && version == selectionVersion), accounts.contains(account) else { return }
                 guard start.draft.accountId == account.id,
                       start.draft.threadId == (mode == .forward ? nil : key?.threadId) else {
                     throw MailFailure(code: "wrongAccount")
                 }
-                guard start.otherReply == nil || (!start.resumed && !start.recipientsChanged && start.draft.revision == 0) else {
+                guard !start.draft.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      start.resumed ? start.draft.revision >= 0 : start.draft.revision == 0,
+                      start.otherReply == nil || (!start.resumed && !start.recipientsChanged) else {
                     throw MailFailure(code: "conflict")
                 }
                 if case .resume(let reviewed) = choice {
@@ -930,7 +988,7 @@ extension Workspace {
                 try await present(start.draft, existing: start.resumed, prepared: prepared,
                                   selectionAtStart: key == nil ? nil : version)
             } catch let failure as MailFailure where failure.code == "chooseSender" {
-                guard self.engine === engine, sheet == screen, key == nil || (key == selection && version == selectionVersion) else { return }
+                guard self.engine === engine, visit == sheetGeneration, scope == scopeGeneration, key == nil || (key == selection && version == selectionVersion) else { return }
                 guard case .check = choice else { show(MailFailure(code: "conflict")); return }
                 pendingMode = mode
                 sheet = .chooseFrom
@@ -943,7 +1001,8 @@ extension Workspace {
         guard let engine, let account = accounts.first(where: { $0.id == d.accountId }), editor == nil else {
             throw MailFailure(code: "wrongAccount")
         }
-        let screen = sheet
+        let visit = sheetGeneration
+        let scope = scopeGeneration
         let sender: String = try await engine.call(.init(op: "identity", accountId: d.accountId, draft: d))
         guard ([account.email] + account.aliases).contains(where: { $0.caseInsensitiveCompare(sender) == .orderedSame }) else {
             throw MailFailure(code: "wrongAccount")
@@ -957,8 +1016,8 @@ extension Workspace {
                 session.prepared = prepared
             }
         }
-        guard self.engine === engine, editor == nil, pendingEditor == nil, sheet == screen,
-              accounts.contains(account),
+        guard self.engine === engine, editor == nil, pendingEditor == nil,
+              visit == sheetGeneration, scope == scopeGeneration, accounts.contains(account),
               selectionAtStart == nil || selectionVersion == selectionAtStart,
               existing || d.threadId == nil || (selection?.accountId == d.accountId && selection?.threadId == d.threadId) else { return }
         if presentedSheet != nil {
@@ -1012,7 +1071,8 @@ extension Workspace {
 
     func restore(_ item: MailQueue) async throws {
         guard let engine else { return }
-        let d: ComposeDraft = try await engine.call(.init(op: "cancelSend", accountId: item.accountId, draftId: item.draftId), lane: .write)
+        let d: ComposeDraft = try await engine.call(.init(op: "cancelSend", accountId: item.accountId, draftId: item.draftId, ticket: item.ticket), lane: .write)
+        guard d.id == item.draftId, d.accountId == item.accountId else { throw MailFailure(code: "wrongAccount") }
         try await loadSideLists()
         try await present(d)
     }

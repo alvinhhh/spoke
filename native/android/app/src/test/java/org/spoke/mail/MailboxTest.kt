@@ -1,6 +1,7 @@
 package org.spoke.mail
 
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancelAndJoin
@@ -380,13 +381,103 @@ class MailboxTest {
 
     // Drafts and outbox
 
+    @Test fun draftRowsDistinguishMatchingEnvelopesWithoutDisclosingCopyAddresses() = runTest {
+        val host = testHost()
+        val first = Draft("d1", "work", to = "Pat", subject = "Proofs", cc = "other@example.org", body = "First idea", revision = 1)
+        val second = first.copy(id = "d2", body = "Second idea", bcc = "private@example.org")
+        for (draft in listOf(first, second)) host.fake.drafts[draft.id] = draft
+        val vm = open(host)
+        val window = launch { vm.foreground() }
+        runCurrent()
+        assertTrue(host.fake.operations("draftRows").all { "includePreview" !in it })
+        vm.show(Place.Drafts); runCurrent()
+        val rows = vm.shownDrafts.associateBy { it.id }
+        assertEquals("Work, Pat, Cc, Proofs, First idea, Tuesday", rows.getValue("d1").spokenParts("Work", "Tuesday").joinToString(", "))
+        val row = rows.getValue("d2")
+        assertEquals("Work, Pat, Cc, Bcc, Proofs, Second idea, Tuesday", row.spokenParts("Work", "Tuesday").joinToString(", "))
+        assertEquals("Bcc, No subject, Tuesday, Has files", row.copy(to = "", subject = "", hasCc = false,
+            preview = null, hasAttachments = true).spokenParts(null, "Tuesday").joinToString(", "))
+        assertTrue(host.fake.operations("openDraft").isEmpty())
+        vm.edit(row); runCurrent()
+        assertEquals(second, vm.editor?.draft)
+        assertTrue(vm.drafts.all { it.preview == null })
+        vm.loadBoxes(); runCurrent()
+        assertFalse("includePreview" in host.fake.operations("draftRows").last())
+        vm.closeEditor(save = false); runCurrent()
+        assertEquals("Second idea", vm.shownDrafts.first { it.id == "d2" }.preview)
+        window.cancelAndJoin()
+    }
+
+    @Test fun draftPreviewsFollowOnlyTheVisibleAccountAndWindow() = runTest {
+        val host = testHost()
+        for (id in listOf("work", "personal")) host.fake.drafts[id] = Draft(id, id, body = "Draft $id", revision = 1)
+        host.fake.outbox["later"] = Outbox("work", "later", "Scheduled", NOW + 100, "queued", "send-1")
+        val vm = open(host)
+        vm.narrow("work"); vm.show(Place.Drafts); runCurrent()
+        assertTrue(host.fake.operations("draftRows").all { "includePreview" !in it })
+        fun hidden() = assertTrue(vm.drafts.all { it.preview == null })
+        fun shown(account: String) {
+            assertEquals(listOf("Draft $account"), vm.drafts.mapNotNull { it.preview })
+            assertEquals(JsonPrimitive(account), host.fake.operations("draftRows").last()["accountId"])
+        }
+        val window = launch { vm.foreground() }
+        runCurrent(); shown("work")
+        val reads = host.fake.operations("draftRows").size
+        advanceTimeBy(3000); runCurrent()
+        assertEquals(reads, host.fake.operations("draftRows").size)
+        vm.narrow("personal"); hidden(); runCurrent(); shown("personal")
+        vm.show(Place.Settings); hidden(); runCurrent()
+        vm.back(); runCurrent(); shown("personal")
+        window.cancelAndJoin(); hidden()
+        vm.loadBoxes(); runCurrent(); hidden()
+        assertFalse("includePreview" in host.fake.operations("draftRows").last())
+        val again = launch { vm.foreground() }
+        runCurrent(); shown("personal")
+        vm.showStuck(); hidden(); runCurrent()
+        assertFalse("includePreview" in host.fake.operations("draftRows").last())
+        assertEquals(2, vm.shownDrafts.size)
+        again.cancelAndJoin()
+    }
+
+    @Test fun aLateDraftReadCannotRestoreExcerptsAfterSwitchingAccountsOrLeaving() = runTest {
+        val io = GatedDispatcher()
+        val host = TestHost(backgroundScope, io) { 0 }
+        for (id in listOf("work", "personal")) host.fake.drafts[id] = Draft(id, id, body = "Draft $id", revision = 1)
+        val vm = open(host)
+        val window = launch { vm.foreground() }
+        vm.narrow("work"); runCurrent()
+        io.holding = true
+        vm.show(Place.Drafts); runCurrent()
+        io.step(); runCurrent() // Work rows are in memory, waiting on the outbox.
+        assertEquals(JsonPrimitive("work"), host.fake.operations("draftRows").last()["accountId"])
+        vm.narrow("personal"); runCurrent()
+        io.resume(); runCurrent()
+        assertEquals(listOf("Draft personal"), vm.drafts.mapNotNull { it.preview })
+        io.holding = true
+        val stale = vm.shownDrafts.single()
+        vm.loadBoxes(); runCurrent()
+        io.step(); runCurrent()
+        vm.edit(stale); runCurrent()
+        host.fake.drafts["new"] = Draft("new", "work", body = "Other account", revision = 1)
+        vm.back()
+        assertTrue(vm.drafts.all { it.preview == null })
+        io.resume(); runCurrent()
+        assertTrue(vm.drafts.all { it.preview == null })
+        assertEquals(setOf("work", "personal", "new"), vm.drafts.map { it.id }.toSet())
+        assertFalse("includePreview" in host.fake.operations("draftRows").last())
+        vm.edit(stale); runCurrent()
+        assertNull(vm.editor)
+        assertNull(vm.boxProblem)
+        window.cancelAndJoin()
+    }
+
     @Test fun draftsAndOutboxFollowTheChosenAccount() = runTest {
         val host = testHost()
         host.fake.install()
         for (id in listOf("work", "personal")) {
             host.fake.drafts["draft-$id"] = Draft("draft-$id", id, revision = 1)
             host.fake.drafts["failed-$id"] = Draft("failed-$id", id, revision = 1)
-            host.fake.outbox["failed-$id"] = Outbox(id, "failed-$id", "Proofs", NOW, "failed")
+            host.fake.outbox["failed-$id"] = Outbox(id, "failed-$id", "Proofs", NOW, "failed", "send-1")
         }
         val vm = open(host)
         vm.narrow("personal"); vm.show(Place.Drafts); runCurrent()
@@ -419,6 +510,28 @@ class MailboxTest {
         assertEquals("Too late to undo. This message is already being sent.", vm.notice?.text)
     }
 
+    @Test fun anOlderUndoCannotCancelTheSecondSendOfAnUnchangedDraft() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        vm.editor!!.edit { copy(body = "Please confirm availability." + body) }
+        vm.send(); runCurrent()
+        val first = vm.outbox.single()
+        vm.recover(first); runCurrent()
+        vm.send(); runCurrent()
+        val replacement = vm.outbox.single()
+        assertEquals(first.draftId, replacement.draftId)
+        assertNotEquals(first.ticket, replacement.ticket)
+        vm.recover(first); runCurrent()
+        assertNull(vm.editor)
+        assertEquals(replacement, vm.outbox.single())
+        assertEquals("Send changed elsewhere. Check Drafts and Outbox.", vm.notice?.text)
+        vm.recover(replacement); runCurrent()
+        assertTrue(vm.editor!!.draft.body.startsWith("Please confirm"))
+        assertTrue(vm.outbox.isEmpty())
+    }
+
     @Test fun undoStopsAMessageWhileAnotherDraftIsOpen() = runTest {
         val host = testHost()
         val vm = open(host)
@@ -443,7 +556,7 @@ class MailboxTest {
         vm.compose("work", Mode.new); runCurrent()
         vm.editor!!.edit { copy(to = "maya@paper.example", subject = "Hello", body = "Hello") }
         val draft = vm.editor!!.draft
-        host.fake.answers["queue"] = Json.encodeToJsonElement(Outbox("work", draft.id, "Hello", NOW, "submitted"))
+        host.fake.answers["queue"] = Json.encodeToJsonElement(Outbox("work", draft.id, "Hello", NOW, "submitted", "send-1"))
         vm.send(); runCurrent()
         assertEquals("This message had already been sent. It was not sent again." to null, vm.notice!!.text to vm.notice!!.action)
     }
@@ -452,7 +565,7 @@ class MailboxTest {
         val host = testHost()
         val vm = open(host)
         host.fake.drafts["d"] = Draft("d", "work", to = "maya@paper.example", subject = "Proofs", revision = 2)
-        host.fake.outbox["d"] = Outbox("work", "d", "Proofs", NOW, "uncertain")
+        host.fake.outbox["d"] = Outbox("work", "d", "Proofs", NOW, "uncertain", "send-1")
         host.fake.issues["work"] = DeliveryIssues(emptyList(), listOf(UncertainSend("work", "d", "id-1", replied = true)), emptyList())
         vm.show(Place.Outbox); runCurrent()
         val send = vm.uncertain(vm.outbox.single())!!
@@ -555,6 +668,99 @@ class MailboxTest {
         for (op in listOf("compose", "save", "queue")) assertTrue(host.fake.operations(op).isEmpty())
     }
 
+    @Test fun recoveryUsesTheOriginalReplyAndSenderAndIgnoresLateWorkFromTheOldEditor() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val sender = "studio@northwind.example"
+        host.fake.answers["identity"] = JsonPrimitive(sender)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply, sender); runCurrent()
+        val old = vm.editor!!
+        host.fake.answers.remove("identity")
+        old.edit { copy(body = "Original response", sendAt = NOW + 900, remindAt = NOW + 1800) }
+        val local = old.draft
+        val other = local.copy(body = "Other window", revision = 9)
+        host.fake.drafts[local.id] = other
+        host.fake.deliver(host.fake.thread(quote).last().copy(id = "newest", body = "More news", at = NOW))
+        old.flush()
+        vm.copyDraft(); vm.copyDraft()
+        old.edit { copy(body = "Late change") }
+        old.flush(); runCurrent()
+        val copy = vm.editor!!
+        assertNotSame(old, copy)
+        assertEquals(sender, copy.from)
+        assertEquals(local.copy(id = copy.draft.id, sendAt = null, remindAt = null, revision = 1), copy.draft)
+        assertEquals(other, host.fake.drafts[local.id])
+        assertEquals(copy.draft, host.fake.drafts[copy.draft.id])
+        assertEquals(JsonPrimitive(sender), host.fake.operations("recoverDraft").single()["sender"])
+        assertTrue(host.fake.operations("compose").isEmpty())
+        vm.send(old, local.revision); vm.discardDraft(old, local.revision); vm.copyDraft(old, local.revision)
+        old.flush(); advanceTimeBy(1000); runCurrent()
+        assertSame(copy, vm.editor)
+        for (op in listOf("save", "discard", "queue")) assertTrue(host.fake.operations(op).isEmpty())
+        assertEquals(1, host.fake.operations("recoverDraft").size)
+        copy.edit { copy(body = "Updated") }
+        advanceTimeBy(300); runCurrent()
+        assertEquals(JsonPrimitive(1L), host.fake.operations("save").single()["expectedRevision"])
+    }
+
+    @Test fun recoveryWaitsForFilesAndPreservesTheEditorOnFailureThenWarnsOnDetachment() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        val old = vm.editor!!
+        old.edit { copy(body = "Draft") }
+        old.flush(); runCurrent()
+        host.engine.discard(quote.accountId, old.draft.id, expectedRevision = 1)
+        old.edit { copy(body = "Keep this text") }
+        advanceTimeBy(300); runCurrent()
+        assertEquals("conflict", old.problem)
+        val file = CompletableDeferred<Attachment>()
+        old.add(listOf({ file.await() }))
+        vm.copyDraft(); runCurrent()
+        assertTrue(host.fake.operations("recoverDraft").isEmpty())
+        file.complete(Attachment("one.txt", "text/plain", "MQ==")); runCurrent()
+        val local = old.draft
+        assertEquals(1, local.attachments.size)
+        host.fake.failures["recoverDraft"] = "storage"
+        vm.copyDraft(); runCurrent()
+        assertSame(old, vm.editor)
+        assertFalse(old.busy)
+        assertEquals(local, old.draft)
+        assertEquals(MailError("storage").description, vm.notice?.text)
+        host.fake.failures.clear()
+        vm.copyDraft(); runCurrent()
+        val copy = vm.editor!!.draft
+        assertEquals(local.copy(id = copy.id, threadId = null, revision = 1), copy)
+        assertEquals(copy, host.fake.drafts.values.single())
+        assertEquals("Saved as a new message outside the original conversation. Check Sent before sending.", vm.notice?.text)
+    }
+
+    @Test fun savedRevisionZeroIsNotANewDraftAndDiscardCannotFollowAnEditOrAnotherEditor() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val draft = Draft("saved", "work", "quote", body = "Notes", revision = 0)
+        host.fake.drafts[draft.id] = draft
+        host.fake.answers["beginReply"] = Json.encodeToJsonElement(ReplyStart(draft, resumed = true, recipientsChanged = false))
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        val resumed = vm.editor!!
+        assertFalse(resumed.untouched)
+        resumed.edit { copy(body = "Updated") }
+        vm.discardDraft(resumed, draft.revision); runCurrent()
+        assertTrue(host.fake.operations("discard").isEmpty())
+        vm.closeEditor(); runCurrent()
+        assertEquals(JsonPrimitive(0L), host.fake.operations("save").single()["expectedRevision"])
+        vm.compose("work", Mode.new); runCurrent()
+        assertTrue(vm.editor!!.untouched)
+        vm.discardDraft(resumed, resumed.draft.revision); runCurrent()
+        assertTrue(host.fake.operations("discard").isEmpty())
+        vm.discardDraft(); runCurrent()
+        assertEquals(JsonPrimitive(-1L), host.fake.operations("discard").single()["expectedRevision"])
+        assertEquals("Updated", host.fake.drafts[draft.id]?.body)
+    }
+
     @Test fun changedRecipientsRequireAChoiceAndNewReplyKeepsTheSelectedSender() = runTest {
         val host = testHost()
         val vm = open(host)
@@ -619,7 +825,7 @@ class MailboxTest {
     @Test fun explicitNewReplyKeepsSenderAndLeavesPendingDeliveryAlone() = runTest {
         val host = testHost()
         val draft = Draft("waiting", "work", "quote", body = "Already queued", revision = 4)
-        val item = Outbox("work", draft.id, "Proofs", NOW, "uncertain")
+        val item = Outbox("work", draft.id, "Proofs", NOW, "uncertain", "send-1")
         host.fake.drafts[draft.id] = draft
         host.fake.outbox[draft.id] = item
         val vm = open(host)

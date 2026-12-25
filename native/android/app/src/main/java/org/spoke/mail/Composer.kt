@@ -69,8 +69,8 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         if (value.text != editor.draft.body) editor.edit { copy(body = value.text) }
         input = value
     }
-    var discarding by remember { mutableStateOf(false) }
-    var cautions by remember { mutableStateOf<List<String>?>(null) }
+    var discarding by remember(editor, draft.revision) { mutableStateOf(false) }
+    var cautions by remember(editor, draft.revision) { mutableStateOf<List<String>?>(null) }
     val enabled = !editor.busy
     if (inserting) {
         Snippets(editor.engine, draft.accountId, modifier, { inserting = false }) { text ->
@@ -111,7 +111,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
                     Item(if (draft.remindAt == null) "Remind me if no one replies" else "Change reminder") { reminding = true },
                     Item("Insert snippet") { inserting = true },
                     *trackingItems(editor.tracking),
-                    Item("Discard draft") { if (draft.revision == 0L) vm.discardDraft() else discarding = true },
+                    Item("Discard draft") { if (editor.untouched) vm.discardDraft(editor, draft.revision) else discarding = true },
                 ), enabled = enabled)
             })
         }
@@ -122,7 +122,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
                 "${if (it.unchanged) "This message" else "An earlier version"} was already sent ${clock.full(it.sentAt)}."
             }, if (missing) "The provider’s draft is missing. This message may already have been sent from another device." else null)
             if (!editor.check()) scope.launch { scroll.animateScrollTo(0) }
-            else if (found.isEmpty()) vm.send() else cautions = found
+            else if (found.isEmpty()) vm.send(editor, draft.revision) else cautions = found
         }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)) {
@@ -156,34 +156,40 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     if (reminding) TimeSheet("Remind me if no one replies", reminderTimes(clock.at(draft.sendAt ?: vm.now())), vm.now(), { reminding = false },
         draft.remindAt?.let { "Remove reminder" to { editor.edit { copy(remindAt = null) } } },
         "A reply cancels the reminder after the next sync.") { editor.edit { copy(remindAt = it) } }
-    if (discarding) Confirm("Discard this draft?", "It cannot be restored.", "Discard", { discarding = false }, "Keep editing") { vm.discardDraft() }
+    if (discarding) Confirm("Discard this draft?", "It cannot be restored.", "Discard", { discarding = false }, "Keep editing") {
+        vm.discardDraft(editor, draft.revision)
+    }
     cautions?.let { found ->
-        Confirm("Check before sending", found.joinToString("\n"), "Send anyway", { cautions = null }, "Keep editing") { vm.send() }
+        Confirm("Check before sending", found.joinToString("\n"), "Send anyway", { cautions = null }, "Keep editing") {
+            vm.send(editor, draft.revision)
+        }
     }
     if (editor.unsaved) Confirm(if (editor.problem == null) "Delivery options not saved" else "Draft not saved",
         editor.problem?.let { MailError(it).description } ?: editor.tracking.trouble.orEmpty(), "Close without saving",
-        { editor.unsaved = false }, "Keep editing") { vm.closeEditor(save = false) }
+        { editor.unsaved = false }, "Keep editing") { if (vm.editor === editor && editor.draft === draft) vm.closeEditor(save = false) }
 }
 
 @Composable private fun Problems(vm: Mailbox, editor: Editor) {
     val edge = Modifier.padding(horizontal = Edge)
-    var deleting by remember { mutableStateOf(false) }
+    val draft = editor.draft
+    var deleting by remember(editor, draft.revision) { mutableStateOf(false) }
     if (editor.senderUnavailable) {
         Problem("Couldn’t verify the From address.", edge, "Try again", perform = editor::retrySender)
     }
     when (val code = editor.problem) {
         null -> {}
-        "conflict" -> Problem("Not saved. This draft was changed, sent or deleted in another window.", edge, "Copy this text to a new draft", perform = vm::copyDraft)
+        "conflict" -> Problem("Not saved. This draft was changed, sent or deleted in another window.", edge, "Copy to new draft") {
+            vm.copyDraft(editor, draft.revision)
+        }
         else -> Problem("Not saved. ${MailError(code).description}", edge, "Try again", perform = editor::flush)
     }
-    val draft = editor.draft
     when (vm.trouble(draft.accountId, draft.id)) {
         "conflict" -> Problem("This draft was also changed on another device.", edge, "Keep both versions", "Delete this version" to { deleting = true }, vm::keepBoth)
         "missing" -> Problem(MISSING_DRAFT, edge, "Upload again", "Open Sent" to { vm.openSent(draft.accountId) }) { vm.upload(draft.accountId, draft.id) }
         "rejected" -> Problem(REJECTED_DRAFT, edge, "Try again") { vm.upload(draft.accountId, draft.id) }
     }
     if (deleting) Confirm("Delete this version?", "The version from the other device stays in your drafts at the provider.", "Delete",
-        { deleting = false }) { vm.discardDraft() }
+        { deleting = false }) { vm.discardDraft(editor, draft.revision) }
     if (editor.checked) editor.problems.forEach { Problem(it, edge.semantics { liveRegion = LiveRegionMode.Polite }) }
 }
 

@@ -119,7 +119,8 @@ internal sealed partial class Workspace
                 reader.Children.Clear();
                 reader.Children.Add(Theme.Text(selected > 1 ? $"{selected} selected" : "Nothing selected", Theme.Secondary));
             }
-            else if (entry.Source is DraftRow row) await Edit(await mail.OpenDraft(row.AccountId, row.Id, source.Token), source: source);
+            else if (entry.Source is DraftRow row)
+                await Edit(await mail.OpenDraft(row.AccountId, row.Id, Seen(row.AccountId, row.Id, row.Revision), source.Token), source: source);
             else if (entry.Source is Outgoing item) ShowOutgoing(item);
             else if (entry.Thread is ThreadKey key)
             {
@@ -133,6 +134,13 @@ internal sealed partial class Workspace
             return threads.Active(source);
         }
         catch (Exception) when (!threads.Active(source)) { return false; }
+        // The row shows an older version. Once the list is up to date, the draft can be opened from it.
+        catch (MailException e) when (e.Code == "changed" && entry?.Source is DraftRow)
+        {
+            shown = null;
+            await Load();
+            throw;
+        }
         finally { threads.Finish(source); }
     }
 
@@ -268,8 +276,7 @@ internal sealed partial class Workspace
 
     private async Task Reopen(Outgoing item)
     {
-        var draft = await mail.CancelSend(item.AccountId, item.DraftId);
-        if (draft.AccountId != item.AccountId || draft.Id != item.DraftId) throw new MailException("wrongAccount");
+        var draft = await mail.CancelSend(item);
         last = null;
         await Rewrite(draft);
     }

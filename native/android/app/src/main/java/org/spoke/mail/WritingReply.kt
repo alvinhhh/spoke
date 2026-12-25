@@ -64,7 +64,7 @@ internal class Writing(
         host.scope.launch {
             try {
                 val blank = engine.compose(reply.key.accountId, Mode.reply, reply.key.threadId, sender)
-                val draft = engine.applySuggestion(reply.review.proposal.proposalId, blank)
+                val draft = engine.applySuggestion(reply.review.proposal.proposalId, blank, expectedRevision = -1)
                 remove(reply); open(draft)
             } catch (e: MailError) {
                 when {

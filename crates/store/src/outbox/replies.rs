@@ -28,6 +28,71 @@ fn alternate_id(id: &str) -> Option<&str> {
 }
 
 impl Mailbox {
+    /// Keep the editor's version after a conflict. A newer message in the
+    /// thread must not become the parent of the copy. A deleted or
+    /// submitted draft is detached. A parent can move or disappear from cache.
+    pub fn recover_draft(&self, mut draft: Draft, sender: &str, now: i64) -> Result<Draft> {
+        if draft.account_id != self.account.id {
+            return Err(Error::WrongAccount);
+        }
+        let sender = self.own_address(sender).ok_or(Error::WrongAccount)?;
+        let tx = self.db.unchecked_transaction()?;
+        let previous = draft.id.clone();
+        let linked = match valid_origin(&tx, &draft) {
+            Ok((bound, _)) => {
+                if !bound.eq_ignore_ascii_case(sender) {
+                    return Err(Error::WrongAccount);
+                }
+                !retired(&tx, &previous)?
+                    && !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND state='submitted')",
+                        [&previous],
+                        |r| r.get::<_, bool>(0),
+                    )?
+            }
+            Err(Error::WrongAccount) if retired(&tx, &previous)? => false,
+            Err(error) => return Err(error),
+        };
+        draft.id = random_id();
+        draft.revision = 1;
+        draft.send_at = None;
+        draft.remind_at = None;
+        if linked {
+            tx.execute(
+                "INSERT INTO origins(id,tid,sender,parent,created)
+                 SELECT ?1,tid,sender,parent,?3 FROM origins WHERE id=?2",
+                params![draft.id, previous, now],
+            )?;
+            tx.execute(
+                "INSERT INTO reply_parents(draft,internet_id,in_reply_to,ancestors)
+                 SELECT ?1,internet_id,in_reply_to,ancestors FROM reply_parents WHERE draft=?2",
+                params![draft.id, previous],
+            )?;
+            tx.execute(
+                "INSERT INTO reply_targets(draft,reply_all,context)
+                 SELECT ?1,reply_all,context FROM reply_targets WHERE draft=?2",
+                params![draft.id, previous],
+            )?;
+        } else {
+            draft.thread_id = None;
+            self.bind_origin(&tx, &draft, sender, None, now)?;
+        }
+        // Save these in the same transaction. A crash must not cause a
+        // recovered draft to inherit a more permissive mailbox default.
+        let choices = if linked {
+            self.tracking_settings(Some(&previous))?
+        } else {
+            tracking::Settings {
+                origin: self.tracking_settings(None)?.origin,
+                ..Default::default()
+            }
+        };
+        self.choose_tracking(&draft.id, &choices)?;
+        store(&tx, &self.account, &draft, now)?;
+        tx.commit()?;
+        Ok(draft)
+    }
+
     /// Read the exact message bound to this reply, even when the thread has
     /// since advanced. Never substitute the latest message for a missing one.
     pub fn reply_source(&self, tid: &str, draft: &str) -> Result<(Message, u32)> {

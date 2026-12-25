@@ -56,6 +56,7 @@ struct SpokeApp: App {
             .onOpenURL { if MailRun.usesCredentials { _ = NativeIdentity.handle(url: $0) } }
             .onChange(of: phase) {
                 guard !MailRun.testHost else { return }
+                model.draftListVisibility(active: phase != .background)
                 #if os(macOS)
                 model.syncsForAlerts = phase != .active
                 #endif

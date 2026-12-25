@@ -111,9 +111,16 @@ pub enum Request {
     },
     Save {
         draft: Draft,
+        expected_revision: Option<i64>,
+    },
+    RecoverDraft {
+        draft: Draft,
+        sender: String,
     },
     DraftRows {
         account_id: Option<String>,
+        #[serde(default)]
+        include_preview: bool,
         limit: Option<usize>,
         offset: Option<usize>,
     },
@@ -144,9 +151,11 @@ pub enum Request {
     Discard {
         account_id: String,
         draft_id: String,
+        expected_revision: Option<i64>,
     },
     Queue {
         draft: Draft,
+        expected_revision: Option<i64>,
         sender: Option<String>,
     },
     Outbox {
@@ -155,6 +164,13 @@ pub enum Request {
     CancelSend {
         account_id: String,
         draft_id: String,
+        ticket: Option<String>,
+        expected_revision: Option<i64>,
+    },
+    SendState {
+        account_id: String,
+        draft_id: String,
+        ticket: String,
     },
     Tick,
     Changes {
@@ -299,6 +315,7 @@ pub enum Request {
     },
     ApplySuggestion {
         account_id: String,
+        expected_revision: Option<i64>,
         proposal_id: String,
         draft: Draft,
         edited_body: Option<String>,

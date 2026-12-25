@@ -1,5 +1,5 @@
-//! Compact draft rows for navigation. Attachment bytes and body text only
-//! cross the application boundary when the user opens one draft.
+//! Navigation uses metadata. Only the visible Drafts page requests excerpts.
+//! The full body and attachment bytes belong to openDraft.
 use super::*;
 
 #[derive(Serialize, Clone)]
@@ -12,6 +12,10 @@ pub struct DraftRow {
     pub subject: String,
     pub to: String,
     pub has_attachments: bool,
+    pub has_cc: bool,
+    pub has_bcc: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub preview: String,
 }
 
 #[derive(Debug, Serialize, Copy, Clone, PartialEq, Eq)]
@@ -63,13 +67,32 @@ impl Mailbox {
             .optional()?)
     }
 
+    /// Only read the displayed revision, after paging the combined list.
+    pub fn draft_preview(&self, row: &DraftRow) -> Result<String> {
+        if row.account_id != self.account.id {
+            return Err(Error::WrongAccount);
+        }
+        let mut stmt = self.db.prepare_cached(
+            "SELECT substr(json_extract(payload,'$.body'),1,1024) FROM drafts
+             WHERE id=?1 AND revision=?2 AND conflict<>3 AND id NOT IN (SELECT id FROM outbox)",
+        )?;
+        Ok(stmt
+            .query_row(params![&row.id, row.revision], |r| {
+                Ok(mail::draft_excerpt(&r.get::<_, String>(0)?))
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
     pub fn draft_rows(&self, limit: usize) -> Result<Vec<DraftRow>> {
         if !(1..=10_201).contains(&limit) {
             return Err(Error::Invalid);
         }
         let mut stmt = self.db.prepare_cached(
             "SELECT id,updated,revision,substr(json_extract(payload,'$.subject'),1,500),
-             substr(json_extract(payload,'$.to'),1,500),json_array_length(payload,'$.attachments')>0
+             substr(json_extract(payload,'$.to'),1,500),json_array_length(payload,'$.attachments')>0,
+             coalesce(trim(json_extract(payload,'$.cc')),'')<>'',
+             coalesce(trim(json_extract(payload,'$.bcc')),'')<>''
              FROM drafts WHERE conflict<>3 AND id NOT IN (SELECT id FROM outbox)
              ORDER BY updated DESC,id LIMIT ?1",
         )?;
@@ -83,6 +106,9 @@ impl Mailbox {
                     subject: row.get(3)?,
                     to: row.get(4)?,
                     has_attachments: row.get(5)?,
+                    has_cc: row.get(6)?,
+                    has_bcc: row.get(7)?,
+                    preview: String::new(),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)

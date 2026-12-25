@@ -14,6 +14,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
+private val excerptBreaks = Regex("""[\p{Z}\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+""")
+
+/** Enforce the wire limit in Unicode scalars, even for a malformed response. */
+private fun draftExcerpt(text: String): String? {
+    if (text.length > 320 || text.codePointCount(0, text.length) > 160) return null
+    return text.replace(excerptBreaks, " ").trim().ifEmpty { null }
+}
+
 internal interface Bridge {
     fun open(directory: String, key: String): Long
     fun call(handle: Long, requestId: Long, json: String): String
@@ -164,6 +172,7 @@ internal class Engine internal constructor(
             if (sender != null) put("sender", sender)
         }.also {
             if (it.draft.key != key) throw MailError("wrongAccount")
+            if (it.draft.id.isBlank() || it.draft.revision < 0 || !it.resumed && it.draft.revision != 0L) throw MailError("internal")
             if (it.recipientsChanged && !it.resumed || it.otherReply != null && it.resumed) throw MailError("internal")
         }
     }
@@ -177,19 +186,38 @@ internal class Engine internal constructor(
     suspend fun identity(draft: Draft) = request<String>("identity") {
         account(draft.accountId); put("draft", codec.encodeToJsonElement(draft.copy(attachments = emptyList())))
     }
-    suspend fun save(draft: Draft) = request<Draft>("save", edits) {
+    private fun JsonObjectBuilder.expected(revision: Long?) {
+        if (revision != null) put("expectedRevision", revision)
+    }
+    suspend fun save(draft: Draft, expectedRevision: Long? = null) = request<Draft>("save", edits) {
+        expected(expectedRevision)
         put("draft", codec.encodeToJsonElement(draft))
     }.also {
         if (it.id != draft.id || it.accountId != draft.accountId || it.threadId != draft.threadId)
             throw MailError("wrongAccount")
         if (it.revision != draft.revision) throw MailError("conflict")
     }
+    /** The store copies the original reply binding, or detaches a retired draft. */
+    suspend fun recoverDraft(draft: Draft, sender: String) = request<Draft>("recoverDraft", edits) {
+        put("draft", codec.encodeToJsonElement(draft)); put("sender", sender)
+    }.also {
+        if (it.accountId != draft.accountId || it.threadId != null && it.threadId != draft.threadId) throw MailError("wrongAccount")
+        if (it.id.isBlank() || it.id == draft.id || it != draft.copy(id = it.id, threadId = it.threadId,
+                sendAt = null, remindAt = null, revision = 1)) throw MailError("internal")
+    }
     /** Every draft that is not waiting to be sent, newest first. */
-    suspend fun draftRows(): List<DraftRow> {
+    suspend fun draftRows(accountId: String? = null, includePreview: Boolean = false): List<DraftRow> {
         val rows = mutableListOf<DraftRow>()
         do {
-            val page = request<DraftPage>("draftRows") { put("limit", 200); put("offset", rows.size) }
-            rows += page.rows
+            val page = request<DraftPage>("draftRows") {
+                account(accountId); put("limit", 200); put("offset", rows.size)
+                if (includePreview) put("includePreview", true)
+            }
+            for (row in page.rows) {
+                if (accountId != null && row.accountId != accountId) throw MailError("wrongAccount")
+                val preview = if (includePreview) row.preview?.let(::draftExcerpt) else null
+                rows += if (preview == row.preview) row else row.copy(preview = preview)
+            }
         } while (page.more && page.rows.isNotEmpty() && rows.size <= 10_000)
         return rows.distinctBy { it.accountId to it.id }
     }
@@ -201,9 +229,12 @@ internal class Engine internal constructor(
     /** Uploads this version as an additional draft and leaves the other device's version alone. */
     suspend fun keepLocal(id: String, draftId: String) = stored("keepLocal", id, draftId, edits)
     suspend fun retryDraft(id: String, draftId: String) = request<Unit>("retryDraft", edits) { draft(id, draftId) }
-    suspend fun discard(id: String, draftId: String) = request<Unit>("discard", edits) { draft(id, draftId) }
+    suspend fun discard(id: String, draftId: String, expectedRevision: Long? = null) = request<Unit>("discard", edits) {
+        draft(id, draftId); expected(expectedRevision)
+    }
     suspend fun deliveryIssues(id: String) = request<DeliveryIssues>("deliveryIssues") { account(id) }
-    suspend fun queue(draft: Draft, sender: String) = request<Outbox>("queue", edits) {
+    suspend fun queue(draft: Draft, sender: String, expectedRevision: Long? = null) = request<Outbox>("queue", edits) {
+        expected(expectedRevision)
         put("sender", sender)
         put("draft", codec.encodeToJsonElement(draft))
     }.also {
@@ -212,7 +243,10 @@ internal class Engine internal constructor(
     suspend fun outbox(id: String? = null) = request<List<Outbox>>("outbox") { account(id) }.also { items ->
         if (id != null && items.any { it.accountId != id }) throw MailError("wrongAccount")
     }
-    suspend fun cancelSend(item: Outbox) = stored("cancelSend", item.accountId, item.draftId, edits)
+    suspend fun cancelSend(item: Outbox) = stored("cancelSend", item.accountId, item.draftId, edits) {
+        if (item.ticket.isBlank()) throw MailError("conflict")
+        put("ticket", item.ticket)
+    }
     /** Only after a person was told that [send] may have been delivered and still wants to edit it. */
     suspend fun abandon(send: UncertainSend) = stored("abandon", send.accountId, send.draftId, edits) {
         put("internetId", send.internetId); put("confirmed", true)
@@ -320,7 +354,9 @@ internal class Engine internal constructor(
      * Replaces the message in [draft], stores the result and returns it. Pass the whole current draft, with its files.
      * The engine refuses if the recipients, the message or the thread changed after the suggestion was made.
      */
-    suspend fun applySuggestion(proposalId: String, draft: Draft, editedBody: String? = null) = request<Draft>("applySuggestion", edits) {
+    suspend fun applySuggestion(proposalId: String, draft: Draft, editedBody: String? = null,
+                                expectedRevision: Long? = null) = request<Draft>("applySuggestion", edits) {
+        expected(expectedRevision)
         account(draft.accountId); put("proposalId", proposalId)
         put("draft", codec.encodeToJsonElement(draft))
         if (editedBody != null) put("editedBody", editedBody)

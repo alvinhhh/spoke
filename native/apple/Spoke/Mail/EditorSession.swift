@@ -38,7 +38,10 @@ final class EditorSession: Identifiable {
     }
     var deviceSource: SuggestionSource?
     var failure: String?
-    var submitted = false
+    var needsRecovery = false
+    private(set) var submitted = false
+    private(set) var deliveryNotice: String?
+    private var ticket: String?
     var inOutbox: Bool { !status.outbox.allowsEditing }
     private var pending: ComposeDraft?
     private var lastSaved: Int64?
@@ -78,9 +81,26 @@ final class EditorSession: Identifiable {
         #endif
     }
 
+    private func requireRecovery() {
+        pending = nil
+        needsRecovery = true
+        status.save = .failed("Draft changed elsewhere. Close to save a copy.")
+    }
+
+    private func acknowledge(_ saved: ComposeDraft) {
+        needsRecovery = false
+        lastSaved = saved.revision
+        if draft.revision == lastSaved { status.save = .saved }
+    }
+
     func autosave(_ snapshot: ComposeDraft) {
+        scheduleSave(snapshot, retryConflict: false)
+    }
+
+    private func scheduleSave(_ snapshot: ComposeDraft, retryConflict: Bool) {
         guard id == snapshot.id, snapshot.accountId == account.id, snapshot.revision == draft.revision,
               !inOutbox, lastSaved != snapshot.revision else { return }
+        guard !needsRecovery || retryConflict else { return }
         pending = snapshot
         status.save = .saving
         guard writer == nil else { return }
@@ -89,14 +109,22 @@ final class EditorSession: Identifiable {
             while let next = pending {
                 pending = nil
                 do {
-                    let saved: ComposeDraft = try await engine.call(.init(op: "save", draft: next), lane: .write)
-                    guard saved.id == id && saved.accountId == account.id && saved.revision == next.revision else {
+                    let saved: ComposeDraft = try await engine.call(.init(op: "save", draft: next, expectedRevision: lastSaved ?? -1), lane: .write)
+                    guard saved == next else {
                         throw MailFailure(code: "conflict")
                     }
-                    lastSaved = saved.revision
-                    if draft.revision == lastSaved { status.save = .saved }
+                    acknowledge(saved)
+                } catch let failure as MailFailure where failure.code == "conflict" {
+                    requireRecovery()
                 } catch {
-                    if pending == nil { status.save = .failed("Couldn’t save changes. Keep this window open and retry.") }
+                    // The store can commit even if the reply never reaches us.
+                    // Only acknowledge an exact match before the next write.
+                    let lookup = MailRequest(op: "openDraft", accountId: account.id, draftId: id)
+                    if let stored: ComposeDraft = try? await engine.call(lookup, lane: .write), stored == next {
+                        acknowledge(stored)
+                    } else if pending == nil {
+                        status.save = .failed("Keep the draft open and retry.")
+                    }
                 }
             }
         }
@@ -104,9 +132,11 @@ final class EditorSession: Identifiable {
 
     func flush() async throws {
         guard !inOutbox else { return }
-        autosave(draft)
+        // Another window may have undone a queued send. Retry against the
+        // same acknowledged revision so a newer edit still wins.
+        scheduleSave(draft, retryConflict: true)
         await writer?.value
-        guard draft.revision == lastSaved else { throw MailFailure(code: "conflict") }
+        guard !needsRecovery, draft.revision == lastSaved else { throw MailFailure(code: "conflict") }
     }
 
     func queue(_ snapshot: ComposeDraft) async throws {
@@ -115,8 +145,19 @@ final class EditorSession: Identifiable {
         defer { busy = false }
         try await flush()
         guard draft == snapshot else { throw MailFailure(code: "conflict") }
-        let result: MailQueue = try await engine.call(.init(op: "queue", draft: snapshot, sender: sender), lane: .write)
-        guard result.draftId == id && result.accountId == account.id else { throw MailFailure(code: "uncertain") }
+        let request = MailRequest(op: "queue", draft: snapshot, sender: sender, expectedRevision: lastSaved ?? -1)
+        let result: MailQueue
+        do {
+            result = try await engine.call(request, lane: .write)
+        } catch let error as MailFailure where error.code == "conflict" {
+            requireRecovery()
+            failure = "Draft changed elsewhere. Save a copy to review both versions."
+            throw error
+        }
+        guard result.draftId == id, result.accountId == account.id, !result.ticket.isEmpty else {
+            throw MailFailure(code: "uncertain")
+        }
+        ticket = result.ticket
         if result.state == "submitted" {
             submitted = true
             cancelSuggestion()
@@ -126,52 +167,105 @@ final class EditorSession: Identifiable {
         cancelSuggestion()
     }
 
-    func reconcile(_ outbox: [MailQueue]) {
-        guard inOutbox, !busy else { return }
-        guard let item = outbox.first(where: { $0.draftId == id && $0.accountId == account.id }) else {
-            submitted = true
-            return
+    func reconcile(_ outbox: [MailQueue]) async {
+        guard inOutbox, !busy, let ticket, !submitted, deliveryNotice == nil else { return }
+        let state: String
+        if let item = outbox.first(where: { $0.ticket == ticket && $0.draftId == id && $0.accountId == account.id }) {
+            state = item.state
+        } else {
+            // A missing row can also mean another window canceled or replaced
+            // this send. Only the matching ticket can prove submission.
+            let request = MailRequest(op: "sendState", accountId: account.id, draftId: id, ticket: ticket)
+            guard let current: String = try? await engine.call(request),
+                  !busy, inOutbox, self.ticket == ticket else { return }
+            state = current
         }
-        switch item.state {
+        switch state {
+        case "submitted": submitted = true
+        case "withdrawn": deliveryNotice = "Send changed elsewhere. Check Drafts and Outbox."
         case "uncertain": status.outbox = .unconfirmed
         case "sending": status.outbox = .sending
-        case "failed":
-            failure = "Couldn’t send. Return to the outbox to edit this message."
-            submitted = true
+        case "failed": deliveryNotice = "Couldn’t send. Open Outbox to edit this message."
         default: break
         }
     }
 
     func cancel() async throws {
-        guard !busy, inOutbox else { throw MailFailure(code: "conflict") }
+        guard !busy, inOutbox, let ticket else { throw MailFailure(code: "conflict") }
         busy = true
         defer { busy = false }
-        let restored: ComposeDraft = try await engine.call(.init(op: "cancelSend", accountId: account.id, draftId: id), lane: .write)
-        guard restored.id == id && restored.accountId == account.id && restored.revision == draft.revision else {
-            throw MailFailure(code: "conflict")
-        }
+        let request = MailRequest(op: "cancelSend", accountId: account.id, draftId: id,
+                                  expectedRevision: draft.revision, ticket: ticket)
+        let restored: ComposeDraft = try await engine.call(request, lane: .write)
+        guard restored == draft else { throw MailFailure(code: "conflict") }
+        self.ticket = nil
         submitted = false
+        deliveryNotice = nil
         status = ComposerStatus(save: .saved)
     }
 
     func finish(discard: Bool, in workspace: Workspace) {
         guard !busy else { return }
+        if discard && inOutbox {
+            failure = "Cancel the send before discarding the draft."
+            return
+        }
         busy = true
         cancelSuggestion()
-        endpointWriter?.close()
-        pairedWriter?.close()
         Task {
             defer { busy = false }
             do {
                 if discard {
-                    guard !inOutbox else { throw MailFailure(code: "conflict") }
                     await writer?.value
-                    try await engine.perform(.init(op: "discard", accountId: account.id, draftId: id))
+                    try await engine.perform(.init(op: "discard", accountId: account.id, draftId: id, expectedRevision: lastSaved ?? -1))
                 } else if !inOutbox && (draft.revision > 0 || lastSaved != nil) {
                     try await flush()
                 }
-                workspace.closeEditor(id)
-            } catch { failure = "Couldn’t finish saving. Keep the draft open and retry." }
+                leave(workspace)
+            } catch {
+                if needsRecovery || (discard && (error as? MailFailure)?.code == "conflict") {
+                    requireRecovery()
+                    failure = "The draft changed elsewhere. A copy keeps your text and attachments without scheduling a send or a reminder."
+                } else {
+                    failure = "Couldn’t finish saving. Keep the draft open and retry."
+                }
+            }
+        }
+    }
+
+    private func leave(_ workspace: Workspace) {
+        endpointWriter?.close()
+        pairedWriter?.close()
+        workspace.closeEditor(id)
+    }
+
+    func resolveConflict(keepCopy: Bool, in workspace: Workspace) {
+        guard workspace.editor === self, needsRecovery, !busy, !inOutbox else { return }
+        failure = nil
+        guard keepCopy else { leave(workspace); return }
+        busy = true
+        Task {
+            defer { busy = false }
+            await writer?.value
+            let snapshot = draft
+            do {
+                let request = MailRequest(op: "recoverDraft", draft: snapshot, sender: sender)
+                let copy: ComposeDraft = try await engine.call(request, lane: .write)
+                let expected = ComposeDraft(id: copy.id, accountId: account.id, threadId: copy.threadId,
+                    to: snapshot.to, cc: snapshot.cc, bcc: snapshot.bcc, subject: snapshot.subject,
+                    body: snapshot.body, attachments: snapshot.attachments, revision: 1)
+                guard !copy.id.isEmpty, copy.id != id, copy == expected,
+                      copy.threadId == nil || copy.threadId == snapshot.threadId else { throw MailFailure(code: "wrongAccount") }
+                guard snapshot == draft, workspace.editor === self else {
+                    failure = "A copy was saved. Your latest edits are still open."
+                    return
+                }
+                leave(workspace)
+                workspace.announce(copy.threadId == nil && snapshot.threadId != nil
+                    ? "Saved as a new message in Drafts. Check Sent before sending." : "Saved a copy in Drafts.")
+            } catch {
+                failure = "Couldn’t save a copy. Keep the draft open and retry."
+            }
         }
     }
 
@@ -344,6 +438,7 @@ struct ComposeHost: View {
                             discard: { _ in session.finish(discard: true, in: workspace) },
                             openSource: session.showSource))
         }
+        .disabled(session.busy)
         .environment(\.composeDelivery, ComposeDelivery(
             summary: selection?.description ?? "Delivery options",
             enabled: selection?.pixel == true || selection?.receipt == true,
@@ -372,9 +467,15 @@ struct ComposeHost: View {
                 snippets = result.map(\.insertion)
             }
         }
+        .onChange(of: session.deliveryNotice) {
+            if let notice = session.deliveryNotice {
+                workspace.announce(notice)
+                workspace.closeEditor(session.id)
+            }
+        }
         .onChange(of: session.submitted) {
             if session.submitted {
-                workspace.announce(session.failure ?? (account.sample ? "Moved to sample Sent" : "Submitted to provider"))
+                workspace.announce(account.sample ? "Moved to sample Sent" : "Submitted to provider")
                 workspace.closeEditor(session.id)
             }
         }
@@ -405,7 +506,13 @@ struct ComposeHost: View {
             }
         }
         .alert("Draft", isPresented: Binding(get: { session.failure != nil }, set: { if !$0 { session.failure = nil } })) {
-            Button("OK") { session.failure = nil }
+            if session.needsRecovery {
+                Button("Save a copy") { session.resolveConflict(keepCopy: true, in: workspace) }
+                Button("Discard my changes", role: .destructive) { session.resolveConflict(keepCopy: false, in: workspace) }
+                Button("Keep editing", role: .cancel) { session.failure = nil }
+            } else {
+                Button("OK") { session.failure = nil }
+            }
         } message: { Text(session.failure ?? "") }
     }
 }

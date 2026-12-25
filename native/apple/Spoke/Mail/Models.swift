@@ -97,15 +97,34 @@ struct MailPage: Decodable, Sendable {
 struct MailReceipt: Decodable, Sendable { let receipt: String; let changed: Int }
 struct MailChange: Decodable, Sendable { let keys: [MailKey]; let version: UInt64; let reset: Bool }
 struct MailQueue: Decodable, Identifiable, Sendable {
-    let draftId, accountId, subject, state: String
+    let draftId, accountId, subject, state, ticket: String
     let due: Int64
-    var id: String { draftId }
+    var id: String { ticket }
     var date: Date { Date(timeIntervalSince1970: Double(due)) }
 }
 struct MailDraftRow: Decodable, Identifiable, Sendable {
     let id, accountId, subject, to: String
     let revision, updated: Int64
     let hasAttachments: Bool
+    let hasCc, hasBcc: Bool?
+    var preview: String?
+
+    struct Key: Hashable {
+        let accountId, draftId: String
+    }
+    var key: Key { .init(accountId: accountId, draftId: id) }
+    var editDate: Date? {
+        guard updated > 0, updated <= Int64(Date().timeIntervalSince1970) + 86400 else { return nil }
+        return Date(timeIntervalSince1970: Double(updated))
+    }
+    var copies: String? {
+        switch (hasCc == true, hasBcc == true) {
+        case (true, true): "Cc and Bcc"
+        case (true, false): "Cc"
+        case (false, true): "Bcc"
+        default: nil
+        }
+    }
 }
 struct DraftPage: Decodable, Sendable {
     let rows: [MailDraftRow]
@@ -253,6 +272,7 @@ struct MailRequest: Encodable, Sendable {
     var view: MailView?
     var query: String?
     var index, limit, offset: Int?
+    var includePreview: Bool?
     var keys: [MailKey]?
     var action: MailAction?
     var receipt: String?
@@ -270,6 +290,8 @@ struct MailRequest: Encodable, Sendable {
     var background: Bool?
     var email: String?
     var previousAddress, newAddress, challenge: String?
+    var expectedRevision: Int64?
+    var ticket: String?
 }
 struct MailFailure: LocalizedError, Equatable, Sendable {
     let code: String

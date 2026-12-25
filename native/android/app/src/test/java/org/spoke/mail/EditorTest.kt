@@ -19,6 +19,7 @@ class EditorTest {
         val fake = host.fake
         val notices = mutableListOf<Notice>()
         fun saves() = fake.operations("save").map { it.getValue("draft").jsonObject }
+        fun expected(op: String) = fake.operations(op).map { it.getValue("expectedRevision").jsonPrimitive.long }
         val stored get() = fake.drafts[editor.draft.id]
     }
     /** A reply in the sample quote thread, with suggestions turned on. */
@@ -175,12 +176,72 @@ class EditorTest {
         val it = reply()
         it.editor.edit { copy(body = "First") }
         advanceTimeBy(300); runCurrent()
-        it.fake.drafts[it.editor.draft.id] = it.editor.draft.copy(body = "From another window", revision = 9)
-        it.editor.edit { copy(body = "Second") }
+        it.fake.drafts[it.editor.draft.id] = it.editor.draft.copy(body = "From another window", revision = 2)
+        repeat(20) { index -> it.editor.edit { copy(body = "Edit $index") } }
         advanceTimeBy(300); runCurrent()
         assertEquals("conflict", it.editor.problem)
         assertEquals("From another window", it.stored?.body)
-        assertEquals("Second", it.editor.draft.body)
+        assertEquals("Edit 19", it.editor.draft.body)
+        assertEquals(listOf(-1L, 1L), it.expected("save"))
+        it.editor.discard { fail("The other window's version must remain") }; runCurrent()
+        assertEquals(listOf(1L), it.expected("discard"))
+        assertEquals("From another window", it.stored?.body)
+    }
+
+    @Test fun retryOfAnIdenticalWriteAcknowledgesThatVersionBeforeTheNextSave() = runTest {
+        val it = reply()
+        it.editor.edit { copy(body = "First") }
+        // The store committed, but the first response never reached this editor.
+        it.fake.drafts[it.editor.draft.id] = it.editor.draft
+        it.editor.flush(); runCurrent()
+        it.editor.edit { copy(body = "Second") }
+        it.editor.flush(); it.editor.flush(); runCurrent()
+        assertEquals(listOf(-1L, 1L), it.expected("save"))
+        assertEquals("Second", it.stored?.body)
+        assertNull(it.editor.problem)
+    }
+
+    @Test fun discardWaitsForAnInFlightSaveAndPreventsLaterAutosaves() = runTest {
+        val it = reply()
+        it.editor.edit { copy(body = "First") }
+        it.editor.flush()
+        var closed = false
+        it.editor.discard { closed = true }
+        it.editor.flush()
+        runCurrent()
+        assertTrue(closed)
+        assertEquals(listOf(1L), it.expected("discard"))
+        it.editor.edit { copy(body = "Late edit") }
+        it.editor.flush(); advanceTimeBy(1000); runCurrent()
+        assertEquals(listOf(-1L), it.expected("save"))
+        assertNull(it.stored)
+    }
+
+    @Test fun queueChecksTheAcknowledgedVersionEvenAfterASuccessfulSave() = runTest {
+        val it = reply()
+        it.editor.edit { copy(body = "First") }
+        it.fake.tracking.before = { action ->
+            if (action == "choose") it.fake.drafts[it.editor.draft.id] = it.editor.draft.copy(body = "Other", revision = 2)
+        }
+        it.editor.send { fail("A changed draft must not be queued") }; runCurrent()
+        assertEquals(listOf(-1L), it.expected("save"))
+        assertEquals(listOf(1L), it.expected("queue"))
+        assertEquals("conflict", it.editor.problem)
+        assertEquals("Other", it.stored?.body)
+        assertTrue(it.fake.outbox.isEmpty())
+    }
+
+    @Test fun applyingASuggestionCannotRestoreADeletedDraft() = runTest {
+        val it = reply()
+        it.editor.edit { copy(body = "First") }
+        it.editor.flush(); runCurrent()
+        it.reviewed(this)
+        it.fake.drafts.clear()
+        it.editor.edit { copy(subject = "Update") }
+        it.editor.accept(); runCurrent()
+        assertEquals(listOf(1L), it.expected("applySuggestion"))
+        assertNotNull(it.editor.review?.stale)
+        assertNull(it.stored)
     }
 
     @Test fun fileThatArrivesDuringASaveIsKept() = runTest {
@@ -228,6 +289,7 @@ class EditorTest {
         it.editor.accept(); runCurrent()
 
         val request = it.fake.operations("applySuggestion").single()
+        assertEquals(listOf(-1L), it.expected("applySuggestion"))
         assertEquals("Does that include delivery?", request["editedBody"]?.jsonPrimitive?.content)
         assertEquals(1, request.getValue("draft").jsonObject.getValue("attachments").jsonArray.size)
         assertEquals(before.copy(body = "Does that include delivery?$signature", revision = before.revision + 1), it.editor.draft)
@@ -262,6 +324,7 @@ class EditorTest {
         it.editor.edit { copy(body = "Later") }
         advanceTimeBy(300); runCurrent()
         assertEquals("Later" to used.revision + 1, it.stored!!.body to it.stored!!.revision)
+        assertEquals(used.revision, it.expected("save").last())
     }
 
     @Test fun usedSuggestionCanBeUndone() = runTest {

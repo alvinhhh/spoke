@@ -208,11 +208,35 @@ public sealed partial class Mail : IAsyncDisposable
         return source;
     }
     public Task<string> Identity(Draft draft) => Call<string>(new { op = "identity", draft.AccountId, draft });
-    public Task<Draft> Save(Draft draft) => Call<Draft>(new { op = "save", draft }, lane: edits);
-    public Task<DraftPage> Drafts(string? accountId = null, int limit = 50, int offset = 0, CancellationToken ct = default) =>
-        Call<DraftPage>(new { op = "draftRows", accountId, limit, offset }, ct);
+    // Writes to a draft name the stored revision they follow, or NotStored. If another one is stored, the engine answers conflict and changes
+    // nothing. Saving the same revision with the same content again is allowed. Null leaves the check out.
+    public const long NotStored = -1;
+    public Task<Draft> Save(Draft draft, long? expectedRevision = null) =>
+        Call<Draft>(new { op = "save", draft, expectedRevision }, lane: edits);
+    // Recovery must stay bound to the exact message that was answered. Starting
+    // a normal reply here would silently choose the newest message instead.
+    public async Task<Draft> RecoverDraft(Draft draft, string sender)
+    {
+        var copy = await Call<Draft>(new { op = "recoverDraft", draft, sender }, lane: edits).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(copy.Id) || copy.Id == draft.Id || copy.AccountId != draft.AccountId ||
+            copy.ThreadId != null && copy.ThreadId != draft.ThreadId) throw new MailException("wrongAccount");
+        var expected = draft with { Id = copy.Id, ThreadId = copy.ThreadId, Revision = 1, SendAt = null, RemindAt = null };
+        if (!copy.Matches(expected)) throw new MailException("conflict");
+        return copy;
+    }
+    public Task<DraftPage> Drafts(string? accountId = null, int limit = 50, int offset = 0, CancellationToken ct = default,
+        bool includePreview = false) =>
+        // Left out unless wanted, so that a plain read stays the same request.
+        Call<DraftPage>(new { op = "draftRows", accountId, limit, offset, includePreview = includePreview ? true : (bool?)null }, ct);
     public Task<Draft> OpenDraft(string accountId, string draftId, CancellationToken ct = default) =>
         Call<Draft>(new { op = "openDraft", accountId, draftId }, ct);
+    // Only the version that the person saw, such as in the list. Any other one has to be looked at first.
+    public async Task<Draft> OpenDraft(string accountId, string draftId, long seenRevision, CancellationToken ct = default)
+    {
+        var draft = await OpenDraft(accountId, draftId, ct).ConfigureAwait(false);
+        if (draft.AccountId != accountId || draft.Id != draftId) throw new MailException("wrongAccount");
+        return draft.Revision == seenRevision ? draft : throw new MailException("changed");
+    }
     public Task<DeliveryIssues> DeliveryIssues(string accountId, CancellationToken ct = default) =>
         Call<DeliveryIssues>(new { op = "deliveryIssues", accountId }, ct);
     // The upload itself happens in the next sync.
@@ -222,11 +246,19 @@ public sealed partial class Mail : IAsyncDisposable
     // Returns an unconfirmed message to editing. It may already have arrived, so the user must confirm this first.
     public Task Abandon(string accountId, string draftId, string internetId) =>
         Call<JsonElement>(new { op = "abandon", accountId, draftId, internetId, confirmed = true }, lane: edits);
-    public Task Discard(string accountId, string draftId) => Call<Unit>(new { op = "discard", accountId, draftId }, lane: edits);
-    public Task<Outgoing> Queue(Draft draft, string? sender = null) => Call<Outgoing>(new { op = "queue", draft, sender }, lane: edits);
+    public Task Discard(string accountId, string draftId, long? expectedRevision = null) =>
+        Call<Unit>(new { op = "discard", accountId, draftId, expectedRevision }, lane: edits);
+    public Task<Outgoing> Queue(Draft draft, string? sender = null, long? expectedRevision = null) =>
+        Call<Outgoing>(new { op = "queue", draft, sender, expectedRevision }, lane: edits);
     public Task<Outgoing[]> Outbox(string? accountId = null) => Call<Outgoing[]>(new { op = "outbox", accountId });
-    public Task<Draft> CancelSend(string accountId, string draftId) =>
-        Call<Draft>(new { op = "cancelSend", accountId, draftId }, lane: edits);
+    public async Task<Draft> CancelSend(Outgoing item)
+    {
+        if (string.IsNullOrWhiteSpace(item.Ticket)) throw new MailException("conflict");
+        var draft = await Call<Draft>(new { op = "cancelSend", item.AccountId, item.DraftId, item.Ticket },
+            lane: edits).ConfigureAwait(false);
+        if (draft.AccountId != item.AccountId || draft.Id != item.DraftId) throw new MailException("wrongAccount");
+        return draft;
+    }
     public Task Tick() => Call<Unit>(new { op = "tick" }, lane: edits);
     public Task<Changes> Changes(long since) => Call<Changes>(new { op = "changes", since });
     // Removing can also withdraw a sign-in at its provider, which takes as long as the network does. It shares the lane of
@@ -263,8 +295,9 @@ public sealed partial class Mail : IAsyncDisposable
     }
     public Task<Suggestion> Suggest(Draft draft, string instruction, CancellationToken ct = default) =>
         Assist<Suggestion>(new { op = "suggest", draft.AccountId, draft.ThreadId, instruction, draft }, ct);
-    public Task<Draft> ApplySuggestion(Draft draft, string proposalId, string? editedBody) =>
-        Assist<Draft>(new { op = "applySuggestion", draft.AccountId, proposalId, draft, editedBody }, lane: edits);
+    // Stores the result. The returned revision is the one that the next write follows.
+    public Task<Draft> ApplySuggestion(Draft draft, string proposalId, string? editedBody, long? expectedRevision = null) =>
+        Assist<Draft>(new { op = "applySuggestion", draft.AccountId, proposalId, draft, editedBody, expectedRevision }, lane: edits);
     public Task CancelSuggestion(string accountId, string proposalId) =>
         Call<Unit>(new { op = "cancelSuggestion", accountId, proposalId });
     public Task<Suggestion> Summary(ThreadKey key, CancellationToken ct) =>

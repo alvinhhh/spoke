@@ -24,6 +24,9 @@ internal static class LibraryTests
         ("model setup and preview in sample mail", "inferenceEndpoint", EndpointTests.Native),
         ("mail providers by address", "mailSettings", Providers),
         ("saved reply in sample mail", "beginReply", SavedReply),
+        // The field that arrived together with previews.
+        ("draft previews in sample mail", "hasBcc", DraftPreviews),
+        ("unseen draft versions in sample mail", "expectedRevision", UnseenVersions),
         ("original of a reply in sample mail", "replySource", Original),
         ("local rules in a sample mailbox", "cleanupArchive", LocalRules),
         ("sample inbox achievements", "achievements", InboxDays),
@@ -151,9 +154,9 @@ internal static class LibraryTests
         int asked = 0;
         // One entry per warning about another reply. True leads to Outbox, false to Drafts.
         var warned = new List<bool>();
-        Task<Draft?> Begin(Spoke.SavedReply answer = Spoke.SavedReply.Cancel, ComposeMode mode = ComposeMode.Reply, bool another = false) =>
-            Composition.Reply(store.Mail, store.Work, mode, "quote", null, _ => Task.FromResult<string?>(null),
-                () => { asked++; return Task.FromResult(answer); }, warning => { warned.Add(warning.Outbox); return Task.FromResult(another); });
+        async Task<Draft?> Begin(Spoke.SavedReply answer = Spoke.SavedReply.Cancel, ComposeMode mode = ComposeMode.Reply, bool another = false) =>
+            (await Composition.Reply(store.Mail, store.Work, mode, "quote", null, _ => Task.FromResult<string?>(null),
+                () => { asked++; return Task.FromResult(answer); }, warning => { warned.Add(warning.Outbox); return Task.FromResult(another); }))?.Draft;
         async Task<bool> Marked() => (await store.Mail.List("work")).Rows.Single(row => row.ThreadId == "quote").HasDraft;
         var form = await Form.Open(store.Mail, (await Begin())!);
         That(!await Marked(), "Opening a reply doesn't put a draft mark in the inbox");
@@ -168,7 +171,7 @@ internal static class LibraryTests
         That(await Begin(another: true) is { Revision: 0 } second && second.Id != saved.Id && warned is [true, true], "New reply starts beside it");
         That((await store.Mail.Outbox("work")).Single().DraftId == queued.DraftId && (await Drafts(store.Mail)).Length == 0, "The queued reply stays as it is");
         warned.Clear();
-        await store.Mail.CancelSend("work", queued.DraftId);
+        await store.Mail.CancelSend(queued);
         That(await Marked(), "Cancel puts the reply back in Drafts");
         That(await Begin() is { Body: "Saved text" } same && (same.Id, same.Revision) == (saved.Id, saved.Revision) && asked == 0, "Reply continues it after a restart");
         That(warned.Count == 0, "Without a warning");
@@ -281,6 +284,40 @@ internal static class LibraryTests
             await store.Mail.Identity(removed.Session.Current) == "studio@northwind.example", "A draft removed elsewhere keeps its new edits and sender");
     }
 
+    private static async Task UnseenVersions()
+    {
+        await using var store = await Store.Sample();
+        var mail = store.Mail;
+        var first = await mail.Save((await Reply(store)) with { Revision = 1, To = "kim@client.example", Body = "Start" }, Mail.NotStored);
+        That((await mail.Save(first, Mail.NotStored)).Revision == 1, "Saving the same again is allowed");
+        await Fails("conflict", () => mail.Save(first with { Revision = 5, Body = "Other" }, Mail.NotStored));
+
+        // Several edits before the first save put this editor ahead of the other version.
+        var session = await DraftSession.Open(mail, first);
+        var theirs = await mail.Save(first with { Revision = 2, Body = "Theirs" }, 1);
+        foreach (var text in new[] { "M", "Mi", "Mine" }) session.Edit(d => d with { Body = text });
+        await session.Flush();
+        That(session.Current.Id != first.Id && !session.Dirty && (await mail.OpenDraft("work", first.Id, 2)).Body == "Theirs" &&
+            (await mail.OpenDraft("work", session.Current.Id)).Body == "Mine", "Both versions are kept");
+
+        session = await DraftSession.Open(mail, theirs);
+        await mail.Save(theirs with { Revision = 3, Body = "Newer" }, 2);
+        await Fails("conflict", () => session.Queue(session.Current));
+        await Fails("conflict", session.Discard);
+        await Fails("changed", () => mail.OpenDraft("work", first.Id, 2));
+        That((await mail.Outbox()).Length == 0 && (await mail.OpenDraft("work", first.Id, 3)).Body == "Newer", "A version nobody saw is neither sent nor discarded");
+        session = await DraftSession.Open(mail, await mail.OpenDraft("work", first.Id, 3));
+        await session.Discard();
+        await Fails("unavailable", () => mail.OpenDraft("work", first.Id));
+
+        // Revision 0 can be stored too.
+        var zero = await mail.Save(await Reply(store, "launch"), Mail.NotStored);
+        session = await DraftSession.Open(mail, zero, stored: true);
+        session.Edit(d => d with { Body = "After zero" });
+        await session.Flush();
+        That(session.Current.Id == zero.Id && (await mail.OpenDraft("work", zero.Id, 1)).Body == "After zero", "An edit follows a stored revision 0");
+    }
+
     private static async Task DraftRows()
     {
         await using var store = await Store.Sample();
@@ -309,6 +346,24 @@ internal static class LibraryTests
         That(again.Id != studio.Id && again with { Id = studio.Id, Revision = 1, Attachments = studio.Attachments } == studio &&
             again.Attachments.SequenceEqual(studio.Attachments) && await mail.Identity(again) == "studio@northwind.example" &&
             (await mail.Drafts()).Rows.Length == 2, "Undoing a discard restores text, files and sender");
+    }
+
+    private static async Task DraftPreviews()
+    {
+        await using var store = await Store.Sample();
+        var mail = store.Mail;
+        var yes = await mail.Compose("work", ComposeMode.Reply, "quote");
+        var no = await mail.Compose("work", ComposeMode.Reply, "quote");
+        await mail.Save(yes with { Revision = 1, Body = "Tuesday works.\nSee you then.", Cc = "lee@client.example", Bcc = "" });
+        await mail.Save(no with { Revision = 1, Body = "Tuesday is full.", Cc = "", Bcc = "archive@northwind.example" });
+        var plain = (await mail.Drafts("work")).Rows;
+        That(plain.Length == 2 && plain.All(r => r.Preview == ""), "A plain read has no text");
+        That(plain.Single(r => r.Id == yes.Id) is { HasCc: true, HasBcc: false } && plain.Single(r => r.Id == no.Id) is { HasCc: false, HasBcc: true },
+            "Copies are known without a preview");
+        var rows = (await mail.Drafts("work", includePreview: true)).Rows;
+        DraftRow first = rows.Single(r => r.Id == yes.Id), second = rows.Single(r => r.Id == no.Id);
+        That(first.Subject == second.Subject && first.To == second.To && first.Preview.StartsWith("Tuesday works.") && !first.Preview.Contains('\n') &&
+            second.Preview == "Tuesday is full.", "The preview tells two replies apart");
     }
 
     private static async Task Races()
@@ -349,7 +404,12 @@ internal static class LibraryTests
         await Dispatcher.Settle();
         await form.Session.Flush();
         That((await Drafts(mail)).Length == 0 && (await mail.Outbox()).Single().DraftId == sent.DraftId, "Queue waits for the save");
-        That((await mail.CancelSend("work", sent.DraftId)).Body == "The final text", "Queue sends the confirmed text");
+        var undone = await mail.CancelSend(sent);
+        That(undone.Body == "The final text", "Queue sends the confirmed text");
+        var next = await mail.Queue(undone);
+        That(next.Ticket != sent.Ticket, "Same content, new send");
+        await Fails("conflict", () => mail.CancelSend(sent));
+        That((await mail.CancelSend(next)).Body == undone.Body, "Only the current send can be undone");
 
         form = await Form.Open(mail, (await Drafts(mail)).Single());
         var confirmed = form.Session.Current;
@@ -460,14 +520,14 @@ internal static class LibraryTests
             await Task.Delay(100);
         }
         That((await store.Mail.Outbox()).Single().DraftId == later.DraftId, "Only the due message left");
-        await Fails("uncertain", () => store.Mail.CancelSend("work", sent.DraftId));
+        await Fails("uncertain", () => store.Mail.CancelSend(sent));
         await store.Restart();
         await store.Mail.Tick();
         int copies = 0;
         foreach (var key in await Find(store.Mail, "work", View.Sent))
             copies += (await store.Mail.Thread(key)).Count(m => m.Body.Contains("tangerine"));
         That(copies == 1, "Delivered once across three starts");
-        var restored = await store.Mail.CancelSend("work", later.DraftId);
+        var restored = await store.Mail.CancelSend(later);
         That(restored.Id == later.DraftId && (await store.Mail.Outbox()).Length == 0 && (await Drafts(store.Mail)).Length == 1,
             "A scheduled message becomes a draft again");
     }

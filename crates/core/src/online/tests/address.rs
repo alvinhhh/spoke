@@ -233,6 +233,7 @@ fn composer_must_confirm_the_current_sender_after_a_rename() {
             engine.execute(Request::Queue {
                 draft: draft.clone(),
                 sender: sender.map(str::to_owned),
+                expected_revision: Some(draft.revision),
             }),
             Err(Error::WrongAccount)
         );
@@ -247,6 +248,7 @@ fn composer_must_confirm_the_current_sender_after_a_rename() {
         .execute(Request::Queue {
             draft: draft.clone(),
             sender: Some(NEW.into()),
+            expected_revision: Some(draft.revision),
         })
         .unwrap();
     assert_eq!(queued["draftId"], draft.id);

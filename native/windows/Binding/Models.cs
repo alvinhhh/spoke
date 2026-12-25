@@ -16,7 +16,10 @@ public sealed record Account(string Id, string Provider, string Email, string Na
     [JsonIgnore] public bool SearchesOnline => !Sample && Kind is Spoke.Provider.Gmail or Spoke.Provider.Graph;
 }
 public sealed record ThreadKey(string AccountId, string ThreadId);
-public sealed record Attachment(string Name, string Mime, string Data);
+public sealed record Attachment(string Name, string Mime, string Data)
+{
+    public override string ToString() => "Attachment(<redacted>)";
+}
 public sealed record Message(string AccountId, string Id, string ThreadId, string InternetId, string InReplyTo,
     string[] References, string From, string SenderName, string[] To, string[] Cc, string ReplyTo,
     string Subject, string Body, long At, bool Unread, bool Starred, string Folder,
@@ -24,7 +27,12 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
     [property: JsonConverter(typeof(BodyRunsConverter))] BodyRun[]? BodyRuns = null,
     int RemoteImages = 0, int SuspectedTrackers = 0, bool ReceiptRequested = false);
 public sealed record Draft(string Id, string AccountId, string? ThreadId, string To, string Cc, string Bcc,
-    string Subject, string Body, Attachment[] Attachments, long? SendAt, long? RemindAt, long Revision);
+    string Subject, string Body, Attachment[] Attachments, long? SendAt, long? RemindAt, long Revision)
+{
+    public override string ToString() => "Draft(<redacted>)";
+    internal bool Matches(Draft expected) => this with { Attachments = expected.Attachments } == expected &&
+        Attachments != null && Attachments.SequenceEqual(expected.Attachments);
+}
 public sealed record Row(string AccountId, string ThreadId, string Sender, string Subject, string Preview,
     long At, bool Unread, bool Starred, int Count, bool HasAttachments, string Category, string Reason, string Folder, bool HasDraft = false)
 {
@@ -32,9 +40,16 @@ public sealed record Row(string AccountId, string ThreadId, string Sender, strin
 }
 public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version);
 public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed);
-public sealed record Outgoing(string AccountId, string DraftId, string Subject, long Due, string State);
-// Without text and files, which load when a draft opens.
-public sealed record DraftRow(string AccountId, string Id, long Revision, string Subject, string To, long Updated, bool HasAttachments);
+public sealed record Outgoing(string AccountId, string DraftId, string Subject, long Due, string State, string Ticket = "")
+{
+    public override string ToString() => "Outgoing(<redacted>)";
+}
+// Without text and files, which load when a draft opens. The preview is a short untrusted excerpt, empty unless it was asked for.
+public sealed record DraftRow(string AccountId, string Id, long Revision, string Subject, string To, long Updated, bool HasAttachments,
+    string Preview = "", bool HasCc = false, bool HasBcc = false)
+{
+    public override string ToString() => "DraftRow(<redacted>)";
+}
 public sealed record DraftPage(DraftRow[] Rows, bool More);
 // The state is conflict, missing, rejected, unconfirmed or retrying. The last two settle without the user.
 public sealed record DraftTrouble(string DraftId, string State);

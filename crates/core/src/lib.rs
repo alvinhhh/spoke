@@ -144,10 +144,16 @@ impl State {
         }
     }
 
-    fn save_draft(&mut self, draft: &model::Draft, now: i64) -> Result<()> {
+    fn save_draft(
+        &mut self,
+        draft: &model::Draft,
+        now: i64,
+        expected_revision: Option<i64>,
+        allow_replay: bool,
+    ) -> Result<()> {
         let m = self.store.mailbox(&draft.account_id)?;
         let first = draft.thread_id.is_some() && m.draft_thread(&draft.id)?.is_none();
-        m.save(draft, now)?;
+        m.save_if_current(draft, now, expected_revision, allow_replay)?;
         // Typing changes the draft, but only the first save adds a mark to the inbox.
         if first {
             self.draft_changed(draft);
@@ -672,12 +678,24 @@ impl Engine {
             Identity { account_id, draft } => {
                 return value(&state.store.mailbox(&account_id)?.sender(&draft)?);
             }
-            Save { draft } => {
-                state.save_draft(&draft, clock)?;
+            Save {
+                draft,
+                expected_revision,
+            } => {
+                state.save_draft(&draft, clock, expected_revision, true)?;
                 return value(&draft);
+            }
+            RecoverDraft { draft, sender } => {
+                let recovered = state
+                    .store
+                    .mailbox(&draft.account_id)?
+                    .recover_draft(draft, &sender, clock)?;
+                state.draft_changed(&recovered);
+                return value(&recovered);
             }
             DraftRows {
                 account_id,
+                include_preview,
                 limit,
                 offset,
             } => {
@@ -697,8 +715,15 @@ impl Engine {
                         .then_with(|| a.account_id.cmp(&b.account_id))
                         .then_with(|| a.id.cmp(&b.id))
                 });
-                let window = &rows[offset.min(rows.len())..(offset + limit).min(rows.len())];
-                return Ok(json!({"rows":window,"more":rows.len()>offset+limit}));
+                let n = rows.len();
+                let window = &mut rows[offset.min(n)..(offset + limit).min(n)];
+                if include_preview {
+                    for row in window.iter_mut() {
+                        check(&cancel)?;
+                        row.preview = state.store.mailbox(&row.account_id)?.draft_preview(row)?;
+                    }
+                }
+                return Ok(json!({"rows":window,"more":n>offset+limit}));
             }
             OpenDraft {
                 account_id,
@@ -755,10 +780,11 @@ impl Engine {
             Discard {
                 account_id,
                 draft_id,
+                expected_revision,
             } => {
                 let m = state.store.mailbox_mut(&account_id)?;
                 let thread = m.draft_thread(&draft_id)?;
-                m.discard(&draft_id)?;
+                m.discard_if_current(&draft_id, expected_revision)?;
                 if let Some(thread_id) = thread {
                     state.changed(vec![ThreadKey {
                         account_id,
@@ -766,7 +792,11 @@ impl Engine {
                     }]);
                 }
             }
-            Queue { draft, sender } => {
+            Queue {
+                draft,
+                sender,
+                expected_revision,
+            } => {
                 let m = state.store.mailbox_mut(&draft.account_id)?;
                 // A composer may have stayed open while the mailbox was renamed.
                 // Bind the approval to the From address that was actually shown.
@@ -776,7 +806,7 @@ impl Engine {
                     _ => return Err(Error::WrongAccount),
                 }
                 compose::validate(m, &draft)?;
-                let queued = m.queue(&draft, clock)?;
+                let queued = m.queue_if_current(&draft, clock, expected_revision)?;
                 state.draft_changed(&draft);
                 return value(&queued);
             }
@@ -790,10 +820,24 @@ impl Engine {
             CancelSend {
                 account_id,
                 draft_id,
+                ticket,
+                expected_revision,
             } => {
-                let draft = state.store.mailbox_mut(&account_id)?.cancel(&draft_id)?;
+                let draft = state.store.mailbox_mut(&account_id)?.cancel_if_current(
+                    &draft_id,
+                    ticket.as_deref(),
+                    expected_revision,
+                )?;
                 state.draft_changed(&draft);
                 return value(&draft);
+            }
+            SendState {
+                account_id,
+                draft_id,
+                ticket,
+            } => {
+                let mailbox = state.store.mailbox(&account_id)?;
+                return Ok(Value::String(mailbox.send_state(&draft_id, &ticket)?));
             }
             Tick => {
                 let mut keys = vec![];

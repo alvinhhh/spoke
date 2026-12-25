@@ -104,7 +104,7 @@ internal sealed class Form
     public Task Autosave = Task.CompletedTask;
     public int Copies;
 
-    public static async Task<Form> Open(Mail mail, Draft draft) => new(await DraftSession.Open(mail, draft));
+    public static async Task<Form> Open(Mail mail, Draft draft, bool stored = false) => new(await DraftSession.Open(mail, draft, stored));
 
     public Form(DraftSession session)
     {

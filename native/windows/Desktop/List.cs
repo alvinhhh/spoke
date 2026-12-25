@@ -19,7 +19,9 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     private sealed record Entry(object Source, (string Account, string Id) Key, ThreadKey? Thread, string Heading, string From, string Subject,
-        string Preview, string Time, bool Unread = false, bool Starred = false, bool Files = false);
+        string Preview, string Time, bool Unread = false, bool Starred = false, bool Files = false,
+        // Read aloud in place of the heading and time, where those say too little.
+        string Spoken = "");
 
     private const string Attention = "Needs attention";
 
@@ -257,17 +259,17 @@ internal sealed partial class Workspace
                 DraftPage drafts;
                 do
                 {
-                    drafts = await mail.Drafts(AccountId, Math.Min(count - entries.Count, 200), offset + entries.Count, ct);
+                    drafts = await mail.Drafts(AccountId, Math.Min(count - entries.Count, 200), offset + entries.Count, ct, includePreview: true);
                     foreach (var draft in drafts.Rows)
                     {
                         var note = states.GetValueOrDefault((draft.AccountId, draft.Id)) switch
                         {
                             "missing" => "Missing at the provider", "rejected" => "Not accepted by the provider", "conflict" => "Changed in two places", _ => ""
                         };
-                        var at = Local(draft.Updated);
-                        entries.Add(new(draft, (draft.AccountId, draft.Id), null, note != "" ? Attention : Timeline.Heading(at, today, culture),
-                            draft.To != "" ? Flat(draft.To) : "No recipient", Named(draft.Subject), note,
-                            note != "" ? Soon(draft.Updated) : Timeline.Time(at, today, culture), Files: draft.HasAttachments));
+                        var line = DraftLine.Of(draft, note, today, culture);
+                        entries.Add(new(draft, (draft.AccountId, draft.Id), null, note != "" ? Attention : line.Heading,
+                            draft.To != "" ? Flat(draft.To) : "No recipient", Named(draft.Subject), line.Detail, line.Time,
+                            Files: draft.HasAttachments, Spoken: note != "" ? $"{Attention}, {line.Edited}" : line.Edited));
                     }
                 } while (drafts.More && drafts.Rows.Length > 0 && entries.Count < count);
                 return ([.. entries.OrderBy(e => e.Heading != Attention)], drafts.More, null);
@@ -362,7 +364,8 @@ internal sealed partial class Workspace
         var owner = accounts.FirstOrDefault(a => a.Id == entry.Key.Account);
         AutomationProperties.SetName(item, string.Join(", ", new[]
         {
-            entry.Unread ? "Unread" : "", entry.From, entry.Subject, $"{entry.Heading} {entry.Time}", entry.Starred ? "Starred" : "",
+            entry.Unread ? "Unread" : "", entry.From, entry.Subject,
+            entry.Spoken != "" ? entry.Spoken : $"{entry.Heading} {entry.Time}", entry.Starred ? "Starred" : "",
             entry.Files ? "Has attachments" : "", accounts.Length > 1 && owner != null ? "Mailbox " + owner.Email : "", entry.Preview
         }.Where(s => s.Length > 0)));
         item.MinHeight = look.Compact ? 32 : 40;
@@ -385,7 +388,8 @@ internal sealed partial class Workspace
             cell.Padding = new(0, space, 0, space);
             subject.Text = entry.Subject;
             preview.Text = entry.Preview;
-            preview.Visibility = Shown(!look.Compact && entry.Preview.Length > 0);
+            // Without this line two replies to one message look the same, so a compact list keeps it for drafts.
+            preview.Visibility = Shown((!look.Compact || entry.Source is DraftRow) && entry.Preview.Length > 0);
             time.MinWidth = 0;
             return;
         }

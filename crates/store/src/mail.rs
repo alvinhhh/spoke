@@ -55,6 +55,7 @@ fn thread_id(db: &Connection, m: &Message) -> Result<String> {
 }
 
 mod preview;
+pub(crate) use preview::draft_excerpt;
 
 fn classify(m: &Message) -> (&'static str, &'static str) {
     if m.labels.iter().any(|v| {

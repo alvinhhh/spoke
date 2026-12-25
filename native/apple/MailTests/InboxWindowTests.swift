@@ -163,6 +163,110 @@ final class InboxWindowTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testUndoCannotCancelAReplacementAndAMissingRowIsNotProofOfDelivery() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        mail.compose(.reply)
+        try await ready { mail.editor != nil }
+        let editor = try XCTUnwrap(mail.editor)
+        editor.draft.body = "Is delivery included?"
+        editor.draft.revision += 1
+        try await editor.queue(editor.draft)
+        let queued: [MailQueue] = try await engine.call(.init(op: "outbox"))
+        let first = try XCTUnwrap(queued.first)
+        XCTAssertFalse(first.ticket.isEmpty)
+        await editor.reconcile([])
+        XCTAssertFalse(editor.submitted)
+        XCTAssertNil(editor.deliveryNotice)
+        let back: ComposeDraft = try await engine.call(.init(op: "cancelSend", accountId: first.accountId,
+            draftId: first.draftId, ticket: first.ticket), lane: .write)
+        let replacement: MailQueue = try await engine.call(.init(op: "queue", draft: back, sender: editor.sender), lane: .write)
+        XCTAssertNotEqual(first.ticket, replacement.ticket)
+        do {
+            try await editor.cancel()
+            XCTFail("Canceled the replacement")
+        } catch let failure as MailFailure {
+            XCTAssertEqual(failure.code, "conflict")
+        }
+        await editor.reconcile([replacement])
+        XCTAssertFalse(editor.submitted)
+        XCTAssertNotNil(editor.deliveryNotice)
+        let remaining: [MailQueue] = try await engine.call(.init(op: "outbox"))
+        XCTAssertEqual(remaining.map(\.ticket), [replacement.ticket])
+        await engine.shutdown()
+    }
+
+    func testQueuedDiscardCannotDisableEditingAfterUndo() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        mail.compose(.reply)
+        try await ready { mail.editor != nil }
+        let editor = try XCTUnwrap(mail.editor)
+        editor.draft.body = "Do you ship on Fridays?"
+        editor.draft.revision += 1
+        try await editor.queue(editor.draft)
+        editor.finish(discard: true, in: mail)
+        XCTAssertFalse(editor.needsRecovery)
+        XCTAssertNotNil(editor.failure)
+        XCTAssertTrue(editor.inOutbox)
+        try await editor.cancel()
+        editor.draft.body = "Do you also ship on Saturdays?"
+        editor.draft.revision += 1
+        try await editor.flush()
+        let current: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: "work", draftId: editor.id))
+        XCTAssertEqual(current, editor.draft)
+        XCTAssertEqual(editor.status.save, .saved)
+        await engine.shutdown()
+    }
+
+    func testCleanDraftChangedElsewhereCannotBeSentOrDiscardedAsSaved() async throws {
+        for discard in [true, false] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let mail = try await sample(directory)
+            let engine = try XCTUnwrap(mail.engine)
+            mail.compose(.reply)
+            try await ready { mail.editor != nil }
+            let editor = try XCTUnwrap(mail.editor)
+            editor.draft.body = "Local"
+            editor.draft.revision = 1
+            try await editor.flush()
+            var other = editor.draft
+            other.body = "Other window"
+            other.revision = 2
+            try await engine.perform(.init(op: "save", draft: other, expectedRevision: 1))
+            if discard {
+                editor.finish(discard: true, in: mail)
+                try await ready { !editor.busy }
+            } else {
+                do {
+                    try await editor.queue(editor.draft)
+                    XCTFail("Sent an outdated draft")
+                } catch let failure as MailFailure {
+                    XCTAssertEqual(failure.code, "conflict")
+                }
+            }
+            XCTAssertTrue(editor.needsRecovery)
+            XCTAssertNotNil(editor.failure)
+            editor.failure = nil
+            editor.draft.body = "Local and still typing"
+            editor.draft.revision += 1
+            editor.autosave(editor.draft)
+            if case .failed = editor.status.save {} else { XCTFail("Show that edits still need saving") }
+            editor.resolveConflict(keepCopy: true, in: mail)
+            try await ready { !editor.busy }
+            let copies: [ComposeDraft] = try await engine.call(.init(op: "drafts", accountId: "work"))
+            XCTAssertEqual(copies.map(\.body).sorted(), ["Local and still typing", "Other window"])
+            let queue: [MailQueue] = try await engine.call(.init(op: "outbox"))
+            XCTAssertTrue(queue.isEmpty)
+            await engine.shutdown()
+        }
+    }
+
     func testPendingReplyCannotSurviveLeavingAndReturningDuringDismissal() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -214,6 +318,102 @@ final class InboxWindowTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testStaleEditorCanSaveACopyButCannotOverwriteOrDeleteTheNewerDraft() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        mail.compose(.reply)
+        try await ready { mail.editor != nil }
+        let editor = try XCTUnwrap(mail.editor)
+        editor.draft.body = "First edit"
+        editor.draft.revision = 1
+        try await editor.flush()
+        var newer = editor.draft
+        newer.body = "Keep the other version"
+        newer.revision += 1
+        try await engine.perform(.init(op: "save", draft: newer, expectedRevision: 1))
+        editor.draft.body = "Keep this version too"
+        editor.draft.revision = 25
+        editor.autosave(editor.draft)
+        try await ready { editor.needsRecovery }
+        do {
+            try await editor.flush()
+            XCTFail("Retry replaced another editor’s changes")
+        } catch let failure as MailFailure {
+            XCTAssertEqual(failure.code, "conflict")
+        }
+        XCTAssertTrue(editor.needsRecovery)
+        editor.finish(discard: true, in: mail)
+        try await ready { !editor.busy }
+        XCTAssertNotNil(editor.failure)
+        XCTAssertTrue(mail.editor === editor)
+        let retained: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: "work", draftId: newer.id))
+        XCTAssertEqual(retained, newer)
+        editor.resolveConflict(keepCopy: true, in: mail)
+        try await ready { !editor.busy }
+        XCTAssertNil(mail.editor)
+        let drafts: [ComposeDraft] = try await engine.call(.init(op: "drafts", accountId: "work"))
+        XCTAssertEqual(drafts.count, 2)
+        let copy = try XCTUnwrap(drafts.first { $0.id != newer.id })
+        XCTAssertEqual(copy.body, editor.draft.body)
+        XCTAssertEqual(copy.threadId, newer.threadId)
+        let from: String = try await engine.call(.init(op: "identity", accountId: "work", draft: copy))
+        XCTAssertEqual(from, editor.sender)
+        try await ready { mail.drafts.count == 2 }
+        XCTAssertTrue(mail.outbox.isEmpty)
+        await engine.shutdown()
+    }
+
+    func testReviewingTwoDraftsKeepsTheUnifiedThreadAndDropsPreviewsWhenHidden() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let key = try XCTUnwrap(mail.selection)
+        for (id, text) in [("work", "Do you have a delivery date?"), ("work", "Could you hold the quote?"), ("personal", "Weekend")] {
+            var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: id,
+                threadId: id == "work" ? key.threadId : "weekend", mode: .reply), lane: .write)
+            draft.body = text
+            if text.hasPrefix("Could") { draft.bcc = "review@print.example" }
+            draft.revision = 1
+            try await engine.perform(.init(op: "save", draft: draft))
+        }
+        try await mail.loadSideLists()
+        XCTAssertEqual(mail.drafts.count, 3)
+        XCTAssertTrue(mail.drafts.allSatisfy { $0.preview == nil })
+        mail.compose(.reply)
+        try await ready { !mail.working }
+        let choice = try XCTUnwrap(mail.replyReview)
+        XCTAssertEqual(choice.other, .drafts)
+        mail.resolveReply(choice, continueDraft: true)
+        try await ready { mail.sheet == .drafts && mail.drafts.count == 2 && mail.drafts.allSatisfy { $0.preview != nil } }
+        XCTAssertEqual(Set(mail.drafts.map(\.accountId)), ["work"])
+        XCTAssertEqual(Set(mail.drafts.map(\.subject)).count, 1)
+        let second = try XCTUnwrap(mail.drafts.first(where: { $0.copies == "Bcc" }))
+        XCTAssertEqual(second.preview, "Could you hold the quote?")
+        XCTAssertNotNil(second.editDate)
+        mail.draftListVisibility(active: false)
+        XCTAssertTrue(mail.drafts.allSatisfy { $0.preview == nil })
+        try await mail.loadSideLists()
+        XCTAssertTrue(mail.drafts.allSatisfy { $0.preview == nil })
+        mail.draftListVisibility(active: true)
+        try await ready { mail.drafts.contains { $0.preview == second.preview } }
+        XCTAssertNil(mail.accountId)
+        XCTAssertEqual(mail.selection, key)
+        try await mail.present(second)
+        XCTAssertNil(mail.sheet)
+        XCTAssertTrue(mail.drafts.allSatisfy { $0.preview == nil })
+        mail.sheetDismissed()
+        XCTAssertEqual(mail.editor?.draft.body, second.preview)
+        XCTAssertEqual(mail.editor?.draft.bcc, "review@print.example")
+        XCTAssertEqual(mail.editor?.sender, "alex@northwind.example")
+        XCTAssertEqual(mail.selection, key)
+        XCTAssertNil(mail.replyListAccount)
+        try await ready { mail.drafts.count == 3 }
+        await engine.shutdown()
+    }
+
     func testPendingDeliveryOffersOutboxOrANewDraftWithoutChangingTheQueue() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -232,10 +432,13 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertNil(mail.editor)
         mail.resolveReply(review, continueDraft: true)
         try await ready { mail.sheet == .outbox && mail.outbox.contains { $0.draftId == queued.draftId } && !mail.fetching }
-        XCTAssertEqual(mail.accountId, "work")
+        XCTAssertNil(mail.accountId)
+        XCTAssertEqual(mail.replyListAccount, "work")
         mail.sheet = nil
         mail.sheetDismissed()
-        try await ready { mail.selection == key }
+        XCTAssertNil(mail.replyListAccount)
+        XCTAssertNil(mail.accountId)
+        XCTAssertEqual(mail.selection, key)
         mail.compose(.reply)
         try await ready { !mail.working }
         mail.resolveReply(try XCTUnwrap(mail.replyReview), continueDraft: false)
@@ -761,6 +964,22 @@ final class InboxWindowTests: XCTestCase {
         try await capture(ComposeHost(session: session).environment(mail), window, "composer", 860, 590)
         window.appearance = NSAppearance(named: .darkAqua)
         try await capture(ComposeHost(session: session).environment(mail), window, "composer-dark", 660, 550)
+        window.contentViewController = nil
+        mail.editor = nil
+        var another: ComposeDraft = try await session.engine.call(.init(op: "compose", accountId: work.id,
+            threadId: session.draft.threadId, mode: .reply), lane: .write)
+        another.cc = "proof@print.example"
+        another.body = "Does the new price cover delivery to both studios?"
+        another.revision = 1
+        try await session.engine.perform(.init(op: "save", draft: another))
+        mail.sheet = .drafts
+        try await mail.loadSideLists()
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await capture(MailSheet(screen: .drafts).environment(mail).tint(ComposerStyle.accent)
+                .background(ComposerStyle.surface), window, "drafts-\(name)", 510, 500)
+        }
+        mail.sheet = nil
         await mail.engine?.shutdown()
     }
 

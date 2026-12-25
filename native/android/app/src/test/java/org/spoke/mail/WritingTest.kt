@@ -288,6 +288,7 @@ class WritingTest {
         // A second tap must not write a second draft.
         f.writing.use(reply); f.writing.use(reply); runCurrent()
         val draft = f.opened.single()
+        assertEquals(JsonPrimitive(-1L), f.bridge.asked("applySuggestion").single()["expectedRevision"])
         assertEquals(quote, draft.key)
         assertEquals("maya@paper.example", draft.to)
         assertTrue(draft.body.startsWith("$PREPARED\n\n-- \n"))

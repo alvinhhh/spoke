@@ -159,11 +159,18 @@ internal class Mailbox(
         catch (e: Exception) { notice = Notice(e.description()) }
     }
 
+    private var visible = false
     suspend fun foreground() = coroutineScope {
-        launch { sync.run() }
-        alerts?.refresh()
-        launch { watch() }
-        Unit
+        visible = true
+        updateDraftView()
+        try {
+            launch { sync.run() }
+            alerts?.refresh()
+            watch()
+        } finally {
+            visible = false
+            updateDraftView()
+        }
     }
 
     /** Notices changes made by syncing, background work or another window. */
@@ -182,7 +189,11 @@ internal class Mailbox(
                     if (opened != null && (changes.reset || opened in changes.keys)) loadThread()
                     editor?.threadChanged()
                     loadBoxes()
-                } else if (outbox.isNotEmpty()) loadBoxes()
+                } else if (outbox.isNotEmpty()) {
+                    // Waiting for a scheduled send needn't reread every draft excerpt.
+                    val view = draftView
+                    if (view == null || engine.outbox() != outbox && draftView === view) loadBoxes()
+                }
                 if (page != null && page?.version != changes.version && !reading) reload()
                 problem = null
             } catch (e: CancellationException) { throw e }
@@ -268,10 +279,11 @@ internal class Mailbox(
     fun choose(account: String?, view: Folder = folder) {
         stopProvider()
         place = Place.Mail; filter = account; folder = view; query = ""; searching = false
+        updateDraftView()
         closeThread(); restart()
     }
     /** Shows one account or all of them, and keeps the view and the search. */
-    fun narrow(account: String?) { stopProvider(); filter = account; closeThread(); restart() }
+    fun narrow(account: String?) { stopProvider(); filter = account; updateDraftView(); closeThread(); restart() }
     fun show(next: Place) {
         selected = null
         if (next == Place.Settings) {
@@ -280,10 +292,10 @@ internal class Mailbox(
             accounts.filter { it.canChangeAddress }.forEach { work { sync.reread(it.id) } }
         } else { closeSearch(); closeThread() }
         place = next
-        if (next != Place.Mail) loadBoxes()
+        updateDraftView(refresh = next == Place.Drafts || next == Place.Outbox)
     }
     /** Something failed to send, perhaps from a mailbox that is not on screen. */
-    fun showStuck() { if (filter != null) narrow(null); show(Place.Outbox) }
+    fun showStuck() { show(Place.Outbox); if (filter != null) narrow(null) }
 
     /** Whether [back] stays inside the app. */
     val inside get() = setup != null || editor != null || labeling != null || opened != null || selected != null || searching || place != Place.Mail || folder != Folder.inbox
@@ -292,7 +304,7 @@ internal class Mailbox(
             setup != null -> if (setup?.back() == false) setup = null
             editor != null -> closeEditor()
             labeling != null -> if (labeling?.back() == false) labeling = null
-            place == Place.Settings -> place = beneath
+            place == Place.Settings -> { place = beneath; updateDraftView() }
             selected != null -> stopSelecting()
             opened != null -> closeThread()
             searching -> closeSearch()
@@ -458,6 +470,7 @@ internal class Mailbox(
         stopProvider()
         clearCompose()
         filter = search.accounts.singleOrNull(); query = search.query
+        updateDraftView()
         restart()
     }
 
@@ -566,6 +579,24 @@ internal class Mailbox(
     private var boxes: Job? = null
     private var boxesChanged = false
 
+    /** A null view hides excerpts. A view with a null account shows all accounts. */
+    private data class DraftView(val accountId: String?)
+    private var draftView: DraftView? = null
+    private var openingDraft: Job? = null
+    private fun updateDraftView(refresh: Boolean = false) {
+        val next = if (visible && place == Place.Drafts && editor == null) DraftView(filter) else null
+        if (next != draftView) {
+            // A scoped read may have skipped changes in other accounts. A poll that
+            // already advanced past a canceled read won't tell us about them again.
+            val catchUp = visible && editor == null && (draftView?.accountId != null || boxes?.isActive == true)
+            boxes?.cancel(); boxes = null
+            openingDraft?.cancel(); openingDraft = null
+            if (draftView != null) drafts = drafts.map { if (it.preview == null) it else it.copy(preview = null) }
+            draftView = next
+            if (next != null || refresh || catchUp) loadBoxes()
+        } else if (refresh) refreshBoxes()
+    }
+
     fun loadBoxes() {
         boxesChanged = true
         if (boxes?.isActive == true) return
@@ -575,17 +606,21 @@ internal class Mailbox(
             while (boxesChanged) {
                 boxesChanged = false
                 try {
-                    val nextDrafts = engine.draftRows()
+                    val view = draftView
+                    val id = view?.accountId
+                    val nextDrafts = engine.draftRows(id, includePreview = view != null)
                     val nextOutbox = engine.outbox()
                     val nextIssues = accounts.associate { it.id to engine.deliveryIssues(it.id) }
                     ensureActive()
                     if (boxesChanged) continue
-                    drafts = nextDrafts
+                    // A filtered read leaves the counts for other mailboxes intact.
+                    drafts = if (id == null) nextDrafts else
+                        (nextDrafts + drafts.filter { it.accountId != id }).sortedByDescending { it.updated }
                     outbox = nextOutbox
                     issues = nextIssues
                     boxProblem = null
                 } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { boxProblem = e.code }
+                catch (e: Exception) { ensureActive(); boxProblem = e.code }
             }
         }
     }
@@ -644,7 +679,7 @@ internal class Mailbox(
                         startNew = { if (current()) startEditor(accountId, mode, sender, fresh = true) },
                         cancel = { if (current()) clearCompose() },
                     )
-                } else edit(account, draft)
+                } else edit(account, draft, alreadySaved = reply?.resumed == true)
             } catch (e: MailError) {
                 if (!current()) return@work
                 if (e.code == "chooseSender" && (fresh || reviewed != null)) throw MailError("conflict")
@@ -657,28 +692,49 @@ internal class Mailbox(
             }
         }
     }
-    fun edit(row: DraftRow) = work { edit(engine.openDraft(row.accountId, row.id)) }
-    private fun edit(draft: Draft) { account(draft.accountId)?.let { edit(it, draft) } }
-    private fun edit(account: Account, draft: Draft) {
-        clearCompose()
-        editor?.stopWriting()
-        editor = Editor(host, engine, scope, account, draft) { notice = it }
+    fun edit(row: DraftRow) {
+        if (row.preview != null && (draftView == null || row !in drafts)) return
+        val (id, accountId) = row
+        openingDraft?.cancel()
+        openingDraft = work {
+            val draft = engine.openDraft(accountId, id)
+            openingDraft = null
+            if (row.revision != null && row.revision != draft.revision) {
+                loadBoxes()
+                throw MailError("conflict")
+            }
+            edit(draft)
+        }
     }
-    private fun closed() { editor?.stopWriting(); editor = null; refreshBoxes() }
+    private fun edit(draft: Draft) { account(draft.accountId)?.let { edit(it, draft) } }
+    private fun edit(account: Account, draft: Draft, alreadySaved: Boolean = true, expectedSender: String? = null) {
+        clearCompose()
+        editor?.finish()
+        editor = Editor(host, engine, scope, account, draft, alreadySaved, expectedSender) { notice = it }
+        updateDraftView()
+    }
+    private fun closed() { editor?.stopWriting(); editor = null; updateDraftView(refresh = true) }
 
-    fun closeEditor(save: Boolean = true) { if (save) editor?.close(::closed) else closed() }
-    fun discardDraft() { editor?.discard(::closed) }
-    /** For a draft that was changed, sent or deleted in another window. That version stays as it is. */
-    fun copyDraft() {
+    fun closeEditor(save: Boolean = true) {
         val current = editor ?: return
+        if (save) current.close { if (editor === current) closed() }
+        else if (!current.busy) { current.finish(); closed() }
+    }
+    fun discardDraft(current: Editor? = editor, revision: Long? = current?.draft?.revision) {
+        if (current == null || editor !== current || current.draft.revision != revision) return
+        current.discard { if (editor === current) closed() }
+    }
+    /** For a draft that was changed, sent or deleted in another window. That version stays as it is. */
+    fun copyDraft(current: Editor? = editor, revision: Long? = current?.draft?.revision) {
+        if (current == null || editor !== current || current.draft.revision != revision) return
         val old = current.draft
-        if (current.from.isEmpty()) { current.retrySender(); return }
-        work {
-            val fresh = engine.compose(old.accountId, if (old.threadId == null) Mode.new else Mode.reply, old.threadId, current.from)
-            if (editor !== current || current.draft !== old) return@work
-            edit(current.account, fresh)
-            editor?.edit { old }
+        current.recover { copy ->
+            if (!scope.isActive || editor !== current || current.draft !== old) return@recover
+            edit(current.account, copy, expectedSender = current.from)
             editor?.tracking?.adopt(current.tracking)
+            refreshBoxes()
+            if (old.threadId != null && copy.threadId == null)
+                notice = Notice("Saved as a new message outside the original conversation. Check Sent before sending.")
         }
     }
     /** For a draft that was also changed on another device. */
@@ -696,8 +752,8 @@ internal class Mailbox(
     fun upload(accountId: String, draftId: String) {
         work { engine.retryDraft(accountId, draftId); refreshBoxes(); sync.expect(accountId, now()) }
     }
-    fun send() {
-        val current = editor ?: return
+    fun send(current: Editor? = editor, revision: Long? = current?.draft?.revision) {
+        if (current == null || editor !== current || current.draft.revision != revision) return
         if (!current.check()) return
         val reminder = current.draft.remindAt
         current.send { item ->
@@ -717,6 +773,10 @@ internal class Mailbox(
     fun recover(item: Outbox) = work {
         val draft = try { engine.cancelSend(item) } catch (e: MailError) {
             refreshBoxes()
+            if (e.code == "conflict") {
+                notice = Notice("Send changed elsewhere. Check Drafts and Outbox.")
+                return@work
+            }
             throw if (e.code == "uncertain") MailError("sending") else e
         }
         refreshBoxes()

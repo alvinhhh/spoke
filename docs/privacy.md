@@ -23,6 +23,8 @@ The app keeps a catalog and separate encrypted mailbox databases. They contain c
 
 Apple Keychain, Android Keystore-backed storage and Windows DPAPI protect keys or credential records on their respective platforms. The provider’s SDK or system browser may also retain a sign-in session. Keychain and browser state can survive an uninstall.
 
+The Drafts list can show a short excerpt of a draft and whether it has Cc or Bcc recipients. A recovered copy keeps the old draft’s delivery preferences when they are available. When the original draft was removed or sent, the copy starts with image tracking and read receipts off. Review these options before sending.
+
 On Apple devices and Android, **Share latest message** passes the plain text of the most recent non-draft message to the system share sheet. This can include quoted text and signatures within that message. Spoke excludes attachments, address fields, separate earlier messages and draft text.
 
 Selecting an attachment lets Spoke read the selected file. Files you export, text you copy, data sent through the share sheet, screenshots, OS backups and notification previews can remain outside the encrypted database. Choose notification visibility in system settings. Background refresh depends on the OS. No push relay is required.

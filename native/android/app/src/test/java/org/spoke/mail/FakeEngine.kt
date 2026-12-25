@@ -18,6 +18,8 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val accounts = mutableListOf<Account>()
     val messages = mutableListOf<Message>()
     val drafts = linkedMapOf<String, Draft>()
+    private val retired = mutableSetOf<String>()
+    private val recoveredSenders = mutableMapOf<String, String>()
     val outbox = linkedMapOf<String, Outbox>()
     val issues = mutableMapOf<String, DeliveryIssues>()
     val reminders = mutableListOf<Pair<String, Reminder>>()
@@ -43,6 +45,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     private val proposals = mutableMapOf<String, Made>()
     private val history = mutableListOf<List<ThreadKey>>()
     private var ids = 0
+    private var tickets = 0
 
     fun operations(name: String) = synchronized(this) { calls.filter { it.text("op") == name } }
     /** Mail that arrives by syncing. */
@@ -116,22 +119,50 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             put("resumed", false)
             put("recipientsChanged", false)
         }
-        "identity" -> json(account(request.text("accountId")).email)
-        "save" -> json(save(request.draft()))
-        "draftRows" -> json(DraftPage(waiting().asReversed().map { DraftRow(it.id, it.accountId, now(), it.subject, it.to, it.attachments.isNotEmpty()) }, more = false))
+        "identity" -> json(recoveredSenders[request.draft().id] ?: account(request.text("accountId")).email)
+        "recoverDraft" -> {
+            val old = request.draft()
+            val sender = request.text("sender")
+            if (sender !in account(old.accountId).addresses) throw MailError("wrongAccount")
+            val saved = save(old.copy(id = "copy-${++ids}", threadId = old.threadId.takeUnless { old.id in retired },
+                sendAt = null, remindAt = null, revision = 1))
+            recoveredSenders[saved.id] = sender
+            json(saved)
+        }
+        "save" -> {
+            val draft = request.draft()
+            if (drafts[draft.id] != draft) request.checkRevision(draft.id)
+            json(save(draft))
+        }
+        "draftRows" -> {
+            val account = request.maybe("accountId")
+            val preview = request["includePreview"] == JsonPrimitive(true)
+            json(DraftPage(waiting().asReversed().filter { account == null || it.accountId == account }.map {
+                DraftRow(it.id, it.accountId, now(), it.subject, it.to, it.attachments.isNotEmpty(),
+                    it.body.takeIf { preview }, it.cc.isNotBlank(), it.bcc.isNotBlank(), it.revision)
+            }, more = false))
+        }
         "openDraft" -> json(waiting().find { it.id == request.text("draftId") } ?: throw MailError("unavailable"))
         "keepLocal" -> { settle(request); json(drafts.getValue(request.text("draftId"))) }
         "retryDraft" -> { settle(request); JsonNull }
-        "discard" -> { if (request.text("draftId") in outbox) throw MailError("conflict"); settle(request); drafts -= request.text("draftId"); JsonNull }
+        "discard" -> {
+            val id = request.text("draftId")
+            request.checkRevision(id)
+            if (id in outbox) throw MailError("conflict")
+            settle(request); drafts -= id; retired += id; JsonNull
+        }
         "deliveryIssues" -> json(issues[account(request.text("accountId")).id] ?: DeliveryIssues(emptyList(), emptyList(), emptyList()))
         "queue" -> {
-            val draft = save(request.draft())
+            val draft = request.draft()
+            request.checkRevision(draft.id)
             if (issues[draft.accountId]?.drafts.orEmpty().any { it.draftId == draft.id && it.state == "conflict" }) throw MailError("conflict")
+            save(draft)
             tracking.capture(draft)
-            json(Outbox(draft.accountId, draft.id, draft.subject, maxOf(draft.sendAt ?: 0, now() + 10), "queued").also { outbox[draft.id] = it })
+            json(Outbox(draft.accountId, draft.id, draft.subject, maxOf(draft.sendAt ?: 0, now() + 10), "queued", "send-" + ++tickets).also { outbox[draft.id] = it })
         }
         "outbox" -> json(outbox.values.filter { request.maybe("accountId") in setOf(null, it.accountId) })
         "cancelSend" -> {
+            if (outbox[request.text("draftId")]?.ticket != request.text("ticket")) throw MailError("conflict")
             if (outbox[request.text("draftId")]?.state !in setOf("queued", "failed")) throw MailError("uncertain")
             outbox -= request.text("draftId"); json(drafts.getValue(request.text("draftId")))
         }
@@ -322,6 +353,10 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
                 cc = if (request.text("mode") == "replyAll") (last.to + last.cc - account.addresses.toSet()).joinToString(", ") else "")
         })
     }
+    private fun JsonObject.checkRevision(id: String) {
+        val expected = this["expectedRevision"]?.jsonPrimitive?.long ?: return
+        if (expected != (drafts[id]?.revision ?: -1L)) throw MailError("conflict")
+    }
     private fun save(draft: Draft): Draft {
         val old = drafts[draft.id]
         if (draft.id in outbox || old != null && (old.revision > draft.revision || old.revision == draft.revision && old != draft)) throw MailError("conflict")
@@ -330,6 +365,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     /** A simulated delivery. */
     private fun sent(item: Outbox) {
         val draft = drafts.remove(item.draftId) ?: return
+        retired += item.draftId
         outbox -= item.draftId
         deliver(Message(draft.accountId, "sent-${draft.id}", draft.threadId ?: draft.id, from = account(draft.accountId).email, senderName = "",
             to = listOf(draft.to), cc = emptyList(), subject = draft.subject, body = draft.body, at = now(), unread = false, starred = false,
@@ -354,6 +390,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     }
     private fun apply(request: JsonObject): JsonElement {
         val draft = request.draft()
+        request.checkRevision(draft.id)
         val made = proposals[request.text("proposalId")] ?: throw MailError("unavailable")
         fun Draft.bound() = listOf(id, accountId, to, cc, bcc, body)
         val saved = drafts[draft.id]

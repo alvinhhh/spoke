@@ -14,7 +14,8 @@ internal static class ContractTests
     [
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
         ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes), ("attachment total", AttachmentTotal),
-        ("date headings", DateHeadings), ("list updates in place", InPlace), ("mailbox labels", Labels),
+        ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
+        ("list updates in place", InPlace), ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
         ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
         ("Google sign-in ends its session", GoogleSession),
@@ -24,7 +25,10 @@ internal static class ContractTests
         ("saved reply after a sender choice", SavedReplySender), ("saved reply that is gone or foreign", SavedReplyRefused),
         ("another reply in the conversation", OtherReplies), ("another reply that is unknown or foreign", OtherReplyRefused),
         ("original of a reply", ReplyOriginal), ("proposal applied once", ProposalApplied),
-        ("stale proposal", ProposalStale), ("edits during a proposal", ProposalRace), ("suggestion sources and access", SuggestionAccess),
+        ("stale proposal", ProposalStale), ("edits during a proposal", ProposalRace),
+        ("edits while saving a second draft", CopyWhileTyping), ("untrusted draft copies", CheckRecovered),
+        ("draft writes name what they follow", ExpectedRevisions), ("unseen draft versions stay", UnseenVersions),
+        ("saved revision 0 is not a new draft", SavedZero), ("draft opened as it was listed", ListedVersion), ("suggestion sources and access", SuggestionAccess),
         ("snippet requests stay in one mailbox", SnippetRequests), ("snippet text survives problems", SnippetProblems),
         ("snippet deletion and undo", SnippetUndo), ("snippet inserted as one edit", SnippetInserted)
     ];
@@ -194,6 +198,62 @@ internal static class ContractTests
         That(Time(new(2026, 11, 5), english) == "Nov 5" && Time(new(2026, 11, 5), german).StartsWith("5. Nov"), "A date under a month heading");
         That(Time(new(2025, 11, 5), english) == "11/5/2025" && Time(new(2025, 11, 5), german) == "05.11.2025", "The full date for another year");
         return Task.CompletedTask;
+    }
+
+    private static Task DraftLines()
+    {
+        var english = CultureInfo.GetCultureInfo("en-US");
+        var today = new DateTime(2026, 12, 24, 15, 0, 0);
+        static long At(DateTime local) => new DateTimeOffset(local).ToUnixTimeSeconds();
+        var row = new DraftRow("w", "a", 1, "Re: Quote", "kim@client.example", At(today.AddHours(-1)), false);
+        DraftLine Line(DraftRow draft, string note = "", CultureInfo? culture = null) => DraftLine.Of(draft, note, today, culture ?? english);
+        string Detail(string preview) => Line(row with { Preview = preview }).Detail;
+
+        var yes = Line(row with { Preview = "Tuesday works.", HasCc = true });
+        var no = Line(row with { Id = "b", Preview = "Tuesday is full.", Updated = At(today.AddHours(-2)) });
+        That(yes.Detail == "Cc · Tuesday works." && no.Detail == "Tuesday is full." && yes.Time != no.Time && yes.Edited != no.Edited,
+            "Two replies to one message");
+        That(Line(row).Detail == "" && Line(row with { HasBcc = true }).Detail == "Bcc" &&
+            Line(row with { HasCc = true, HasBcc = true }).Detail == "Cc and Bcc", "Copies without a preview");
+        That(Line(row with { HasBcc = true, Preview = "Hi" }, "Changed in two places").Detail == "Changed in two places · Bcc · Hi", "A problem comes first");
+
+        That(yes.Heading == "Today" && yes.Time.StartsWith("2:00") && yes.Edited.StartsWith("Edited 12/24/2026 2:00"), "Edited today");
+        var old = Line(row with { Updated = At(new(2026, 11, 5, 9, 30, 0)) });
+        That(old.Heading == "November" && old.Time.StartsWith("Nov 5, 9:30"), "An older draft keeps its time of day");
+        That(Line(row with { Updated = At(today.AddDays(-1)) }, "Changed in two places").Time.StartsWith("12/23/2026 3:00"),
+            "A row outside the day headings names its day");
+        That(Line(row with { Updated = At(today.AddHours(10)) }).Heading == "Today", "A clock that runs ahead");
+        var arabic = CultureInfo.GetCultureInfo("ar-SA");
+        foreach (long at in new[] { long.MinValue, -1, 0, At(today.AddDays(3)), 253_402_300_799, 253_402_300_800, long.MaxValue })
+            foreach (var culture in new[] { english, arabic })
+                foreach (var note in new[] { "", "Changed in two places" })
+                    That(Line(row with { Updated = at }, note, culture) is { Heading: "Date unknown", Time: "", Edited: "Edit time unknown" }, "No usable time: " + at);
+
+        That(Detail(" One\r\n\ttwo\u2028three\0 ") == "One two three", "One line");
+        That(Detail("a\u202Eb\u2066c\u200Bd") == "abcd" && Detail("\u200B\u202E") == "", "Nothing invisible");
+        That(Detail("👩\u200D💻") == "👩\u200D💻" && Detail("می\u200Cخواهم") == "می\u200Cخواهم", "Joined characters stay whole");
+        That(Detail(string.Concat(Enumerable.Repeat("😀", 200))) == string.Concat(Enumerable.Repeat("😀", 160)), "The limit splits no character");
+        That(Detail(null!) == "", "No preview at all");
+        return Task.CompletedTask;
+    }
+
+    private static async Task DraftPreviews()
+    {
+        const string Row = """{"ok":true,"data":{"accountId":"w","id":"a","revision":1,"subject":"Quote","to":"kim@client.example","updated":5,"hasAttachments":false""";
+        That(Wire.Decode<DraftRow>(Row + "}}") is { Preview: "", HasCc: false, HasBcc: false, Updated: 5 }, "An engine without the new fields");
+        That(Wire.Decode<DraftRow>(Row + ""","preview":"Hi","hasCc":true,"hasBcc":true}}""") is
+            { Preview: "Hi", HasCc: true, HasBcc: true }, "The new fields");
+
+        var asked = new List<string>();
+        await using var mail = new Mail(new Script().On("draftRows", request =>
+        {
+            asked.Add(request.GetRawText());
+            return new DraftPage([], false);
+        }));
+        await mail.Drafts("w", 20, 40);
+        await mail.Drafts("w", 20, 40, includePreview: true);
+        That(asked is ["""{"op":"draftRows","accountId":"w","limit":20,"offset":40}""",
+            """{"op":"draftRows","accountId":"w","limit":20,"offset":40,"includePreview":true}"""], "Text is read only on request");
     }
 
     // The list keeps focus and scroll position only on rows that are not replaced.
@@ -725,14 +785,17 @@ internal static class ContractTests
                 return NewDraft() with { Id = "d2" };
             })
             .On("identity", _ => "sam@work.example"));
-        Task<Draft?> Reply(Func<Task<SavedReply>> ask, ComposeMode mode = ComposeMode.ReplyAll)
+        bool? saved = null;
+        async Task<Draft?> Reply(Func<Task<SavedReply>> ask, ComposeMode mode = ComposeMode.ReplyAll)
         {
             calls.Clear();
-            return Composition.Reply(mail, Work, mode, "t", null, NoSender, ask, NoWarning);
+            var opened = await Composition.Reply(mail, Work, mode, "t", null, NoSender, ask, NoWarning);
+            saved = opened?.Resumed;
+            return opened?.Draft;
         }
 
         var resumed = await Reply(NoQuestion, ComposeMode.Reply);
-        That(resumed is { Id: "d1", Body: "Saved text", Revision: 3 } && calls is ["beginReply"], "The same recipients open without a question");
+        That(resumed is { Id: "d1", Body: "Saved text", Revision: 3 } && saved == true && calls is ["beginReply"], "The same recipients open without a question");
         That(asked.GetProperty("mode").GetString() == "reply" && Field<string>(asked, "accountId") == "w" && Field<string>(asked, "threadId") == "t" &&
             !asked.TryGetProperty("sender", out _), "The request names the mailbox, thread and mode, and no sender");
         var form = await Form.Open(mail, resumed!);
@@ -740,17 +803,21 @@ internal static class ContractTests
         That(form.Body.Text == "Saved text" && !form.Session.Dirty && form.Session.Saved == 3, "A resumed reply is already saved");
 
         start = new(NewDraft(), false, false);
-        That(await Reply(NoQuestion) is { Revision: 0 } && calls is ["beginReply"] && asked.GetProperty("mode").GetString() == "replyAll",
+        That(await Reply(NoQuestion) is { Revision: 0 } && saved == false && calls is ["beginReply"] && asked.GetProperty("mode").GetString() == "replyAll",
             "Without a saved reply a new one starts");
 
         start = new(stored, false, true);
         await Fails("conflict", () => Reply(NoQuestion));
         start = new(stored, true, true);
         That(await Reply(() => Task.FromResult(SavedReply.Cancel)) == null && calls is ["beginReply"], "Cancel opens nothing");
-        That(await Reply(() => Task.FromResult(SavedReply.New)) is { Id: "d2", Revision: 0 } && calls is ["beginReply", "compose"],
+        That(await Reply(() => Task.FromResult(SavedReply.New)) is { Id: "d2", Revision: 0 } && saved == false && calls is ["beginReply", "compose"],
             "New reply composes once");
         That(await Reply(() => Task.FromResult(SavedReply.Continue)) is { Id: "d1", Body: "Saved text", Revision: 3 } &&
-            calls is ["beginReply", "beginReply"], "Continue checks the saved reply again and opens it");
+            saved == true && calls is ["beginReply", "beginReply"], "Continue checks the saved reply again and opens it");
+        start = new(NewDraft(), true, false);
+        That(await Reply(NoQuestion) is { Id: "d1", Revision: 0 } && saved == true && calls is ["beginReply"], "A saved reply can have revision 0");
+        start = new(stored, false, false);
+        await Fails("conflict", () => Reply(NoQuestion));
     }
 
     private static async Task SavedReplySender()
@@ -769,14 +836,14 @@ internal static class ContractTests
         Task<string?> Studio(string[] offered) { choices++; return Task.FromResult<string?>(offered[1]); }
         const string studio = "studio@work.example";
         var fresh = await Composition.Reply(mail, Work, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.New), NoWarning);
-        That(fresh?.Id == "d2" && choices == 1 && senders is [null, studio, studio], "A new reply keeps the chosen address");
+        That(fresh?.Draft.Id == "d2" && choices == 1 && senders is [null, studio, studio], "A new reply keeps the chosen address");
         choices = 0;
         senders.Clear();
         var kept = await Composition.Reply(mail, Work, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.Continue), NoWarning);
-        That(kept?.Id == "d1" && choices == 1 && senders is [null, studio, studio], "The second check uses it too");
+        That(kept?.Draft.Id == "d1" && choices == 1 && senders is [null, studio, studio], "The second check uses it too");
         senders.Clear();
         fresh = await Composition.Reply(mail, Work, ComposeMode.Reply, "t", studio, NoSender, () => Task.FromResult(SavedReply.New), NoWarning);
-        That(fresh?.Id == "d2" && senders is [studio, studio], "So does one that was given");
+        That(fresh?.Draft.Id == "d2" && senders is [studio, studio], "So does one that was given");
         senders.Clear();
         That(await Composition.Reply(mail, Work, ComposeMode.Reply, "t", null, _ => Task.FromResult<string?>(null), NoQuestion, NoWarning) == null &&
             senders is [null], "Without an address nothing opens");
@@ -788,7 +855,7 @@ internal static class ContractTests
         Func<ReplyStart>? later = null;
         bool answered = false;
         await using var mail = new Mail(new Script().On("beginReply", _ => answered ? later!() : new ReplyStart(begun, true, true)));
-        Task<Draft?> Reply(Account account, Func<Task<SavedReply>> ask) =>
+        Task<ReplyStart?> Reply(Account account, Func<Task<SavedReply>> ask) =>
             Composition.Reply(mail, account, ComposeMode.Reply, "t", null, NoSender, ask, NoWarning);
         async Task Refused(string code, Func<ReplyStart> then)
         {
@@ -837,11 +904,11 @@ internal static class ContractTests
             .On("compose", r => Sent(r, () => NewDraft() with { Id = "d2" })));
         int choices = 0;
         ReplyWarning? shown = null;
-        Task<Draft?> Reply(bool another)
+        async Task<Draft?> Reply(bool another)
         {
             (choices, shown) = (0, null);
             calls.Clear();
-            return Composition.Reply(mail, Work, ComposeMode.ReplyAll, "t", null, offered =>
+            return (await Composition.Reply(mail, Work, ComposeMode.ReplyAll, "t", null, offered =>
             {
                 choices++;
                 return Task.FromResult<string?>(offered[1]);
@@ -850,7 +917,7 @@ internal static class ContractTests
                 That(shown == null, "One question");
                 shown = warning;
                 return Task.FromResult(another);
-            });
+            }))?.Draft;
         }
 
         foreach (var (name, outbox, places) in new (string, bool, string[])[]
@@ -872,7 +939,7 @@ internal static class ContractTests
         int composed = 0;
         var fresh = NewDraft() with { Id = "d2" };
         await using var mail = new Mail(new Script().On("beginReply", _ => start).On("compose", _ => { composed++; return fresh; }));
-        Task<Draft?> Reply(Account account, Func<ReplyWarning, Task<bool>> another) =>
+        Task<ReplyStart?> Reply(Account account, Func<ReplyWarning, Task<bool>> another) =>
             Composition.Reply(mail, account, ComposeMode.Reply, "t", null, NoSender, NoQuestion, another);
         foreach (var unknown in new[] { "", "Drafts", "sent", "0", "drafts, outbox" })
         {
@@ -942,7 +1009,7 @@ internal static class ContractTests
         That(refused, "A missing count is not taken for none");
     }
 
-    // Stores drafts by revision and binds one proposal, as applySuggestion is specified.
+    // Stores drafts by revision and binds one proposal, as applySuggestion is specified. Both follow only the revision that is stored.
     private sealed class Assistant
     {
         public Draft Stored = NewDraft(revision: 1);
@@ -950,8 +1017,6 @@ internal static class ContractTests
         public string? ProposalId = "p1";
         public string[] Sources = ["m1"];
         public long? ExpiresAt;
-        public bool Stores = true;
-        public long Step = 1;
         public string? Refusal;
         public Func<string, string> Combine = text => text;
         public Action DuringApply = () => { };
@@ -967,7 +1032,8 @@ internal static class ContractTests
                 {
                     var draft = Field<Draft>(r, "draft");
                     bool same = draft.Revision == Stored.Revision && draft.Body == Stored.Body;
-                    if (!same && draft.Revision <= Stored.Revision) throw new MailException("conflict");
+                    if (!same && (Field<long>(r, "expectedRevision") != Stored.Revision || draft.Revision <= Stored.Revision))
+                        throw new MailException("conflict");
                     return Stored = draft;
                 })
                 .On("thread", _ => Thread)
@@ -976,10 +1042,10 @@ internal static class ContractTests
                 {
                     Applied.Add(r.Clone());
                     if (Refusal != null) throw new MailException(Refusal);
+                    if (Field<long>(r, "expectedRevision") != Stored.Revision) throw new MailException("conflict");
                     var draft = Field<Draft>(r, "draft");
                     var body = Combine(r.TryGetProperty("editedBody", out var edited) ? edited.GetString()! : "Confirmed.");
-                    var next = draft with { Body = body, Revision = draft.Revision + Step };
-                    if (Stores) Stored = next;
+                    var next = Stored = draft with { Body = body, Revision = draft.Revision + 1 };
                     DuringApply();
                     return next;
                 })
@@ -990,23 +1056,19 @@ internal static class ContractTests
 
     private static async Task ProposalApplied()
     {
-        // The engine may store the result, or return it for the client to save, with or without a new revision.
-        foreach (var (stores, step) in new[] { (true, 1L), (false, 1L), (false, 0L) })
-        {
-            var assistant = new Assistant { Stores = stores, Step = step };
-            var form = assistant.Form;
-            var proposal = await form.Session.Suggest("Confirm", default);
-            That(await form.Session.IsCurrent(proposal, default) && assistant.Text == "Hello", "Nothing changes before the review");
-            That(await form.Session.Apply(proposal, null, default), "Apply after the review");
-            await Dispatcher.Settle();
-            await form.Autosave;
-            That(assistant.Text == "Confirmed." && assistant.Stored.Body == "Confirmed." && assistant.Stored.Revision == 2 &&
-                !form.Session.Dirty && form.Copies == 0, "Stored once with one new revision");
-            var request = assistant.Applied.Single();
-            That(Field<string>(request, "proposalId") == "p1" && Field<string>(request, "accountId") == "w" &&
-                Field<Draft>(request, "draft").Revision == 1 && !request.TryGetProperty("editedBody", out _), "Bound to the reviewed draft");
-            That(!await form.Session.Apply(proposal, null, default) && assistant.Applied.Count == 1, "A proposal applies once");
-        }
+        var assistant = new Assistant();
+        var form = assistant.Form;
+        var proposal = await form.Session.Suggest("Confirm", default);
+        That(await form.Session.IsCurrent(proposal, default) && assistant.Text == "Hello", "Nothing changes before the review");
+        That(await form.Session.Apply(proposal, null, default), "Apply after the review");
+        await Dispatcher.Settle();
+        await form.Autosave;
+        That(assistant.Text == "Confirmed." && assistant.Stored.Body == "Confirmed." && assistant.Stored.Revision == 2 &&
+            !form.Session.Dirty && form.Copies == 0, "Stored once with one new revision");
+        var request = assistant.Applied.Single();
+        That(Field<string>(request, "proposalId") == "p1" && Field<string>(request, "accountId") == "w" &&
+            Field<Draft>(request, "draft").Revision == 1 && !request.TryGetProperty("editedBody", out _), "Bound to the reviewed draft");
+        That(!await form.Session.Apply(proposal, null, default) && assistant.Applied.Count == 1, "A proposal applies once");
         // The engine may put a signature or quote around an edited message. What was reviewed is what counts.
         var combined = new Assistant { Combine = text => text + "\n\n-- \nSam" };
         That(await combined.Form.Session.Apply(await combined.Form.Session.Suggest("", default), "As reviewed", default) &&
@@ -1059,6 +1121,226 @@ internal static class ContractTests
         await form.Autosave;
         That(form.Body.Text == "I typed this" && assistant.Stored.Body == "I typed this" && assistant.Stored.Revision == 3 &&
             form.Copies == 0, "The edit is stored over the applied text");
+    }
+
+    private static async Task ExpectedRevisions()
+    {
+        var asked = new List<JsonElement>();
+        object? Note(JsonElement r, object? data) { asked.Add(r.Clone()); return data; }
+        long? Expected(int back = 1) => asked[^back].TryGetProperty("expectedRevision", out var value) ? value.GetInt64() : null;
+        await using var mail = new Mail(new Script()
+            .On("save", r => Note(r, Field<Draft>(r, "draft"))).On("discard", r => Note(r, null))
+            .On("queue", r => Note(r, new Outgoing("w", "d1", "Quote", Start, "queued")))
+            .On("applySuggestion", r => Note(r, Field<Draft>(r, "draft") with { Revision = 5 }))
+            .On("tracking", _ => throw new MailException("unavailable")));
+
+        // Left out completely, not sent as null.
+        var four = NewDraft(revision: 4);
+        await mail.Save(four);
+        await mail.Discard("w", "d1");
+        await mail.Queue(four);
+        await mail.ApplySuggestion(four, "p1", null);
+        That(asked.Count == 4 && asked.All(r => !r.TryGetProperty("expectedRevision", out _)), "Requests without a check stay as they were");
+        await mail.Save(four, 3);
+        await mail.Discard("w", "d1", 0);
+        await mail.Queue(four, null, 4);
+        await mail.ApplySuggestion(four, "p1", null, Mail.NotStored);
+        That((Expected(4), Expected(3), Expected(2), Expected(1)) == (3, 0, 4, -1), "Each request carries the revision as given, also 0 and -1");
+
+        asked.Clear();
+        var form = new Form(new DraftSession(mail, NewDraft(), "sam@work.example"));
+        await form.Session.Discard();
+        That(asked.Count == 0, "A draft that was never stored needs no request");
+        form = new(new DraftSession(mail, NewDraft(), "sam@work.example"));
+        // Several edits before one save. The gap in the revisions is no conflict.
+        form.Session.Edit(d => d with { Subject = "One" });
+        form.Session.Edit(d => d with { Subject = "Two" });
+        form.Session.Edit(d => d with { Subject = "Three" });
+        await form.Session.Flush();
+        That(Expected(asked.Count) == -1 && asked.Zip(asked.Skip(1)).All(p =>
+            Field<long>(p.Second, "expectedRevision") == Field<Draft>(p.First, "draft").Revision), "The first save expects nothing and each later one its predecessor");
+        That(Field<Draft>(asked[^1], "draft") is { Subject: "Three", Revision: 3 } && !form.Session.Dirty, "All edits are stored");
+        await form.Session.Queue(form.Session.Current);
+        That(Field<string>(asked[^1], "op") == "queue" && Expected() == 3, "Sending names the version that was stored for it");
+        form = new(new DraftSession(mail, four, "sam@work.example"));
+        await form.Session.Discard();
+        That(Field<string>(asked[^1], "op") == "discard" && Expected() == 4, "Discarding names the version that was shown");
+    }
+
+    // One stored draft with the rules of the engine. Copies get an ID of their own.
+    private sealed class Shelf
+    {
+        public readonly ConcurrentDictionary<string, Draft> Drafts = [];
+        public int Queued;
+        private int copies;
+        public readonly Mail Mail;
+
+        private void Check(string id, long expected)
+        {
+            if ((Drafts.TryGetValue(id, out var stored) ? stored.Revision : -1) != expected) throw new MailException("conflict");
+        }
+
+        public Shelf(Draft? stored = null)
+        {
+            if (stored != null) Drafts[stored.Id] = stored;
+            Mail = new(new Script()
+                .On("recoverDraft", r =>
+                {
+                    That(Field<string>(r, "sender") == "sam@work.example", "The displayed sender");
+                    var next = Field<Draft>(r, "draft") with { Id = "copy" + Interlocked.Increment(ref copies),
+                        SendAt = null, RemindAt = null, Revision = 1 };
+                    return Drafts[next.Id] = next;
+                })
+                .On("tracking", _ => throw new MailException("unavailable"))
+                .On("openDraft", r => Drafts.TryGetValue(Field<string>(r, "draftId"), out var draft) ? draft : throw new MailException("unavailable"))
+                .On("save", r =>
+                {
+                    var draft = Field<Draft>(r, "draft");
+                    Check(draft.Id, Field<long>(r, "expectedRevision"));
+                    return Drafts[draft.Id] = draft;
+                })
+                .On("discard", r =>
+                {
+                    Check(Field<string>(r, "draftId"), Field<long>(r, "expectedRevision"));
+                    Drafts.TryRemove(Field<string>(r, "draftId"), out var _);
+                    return null;
+                })
+                .On("queue", r =>
+                {
+                    var draft = Field<Draft>(r, "draft");
+                    Check(draft.Id, Field<long>(r, "expectedRevision"));
+                    Queued++;
+                    return new Outgoing("w", draft.Id, draft.Subject, Start, "queued");
+                }));
+        }
+
+        public Form Open(bool stored = false) => new(new DraftSession(Mail, Drafts["d1"], "sam@work.example", stored));
+    }
+
+    private static async Task UnseenVersions()
+    {
+        var shelf = new Shelf(NewDraft(revision: 1));
+        await using var mail = shelf.Mail;
+        // Without autosave, so that several edits put this editor ahead of the version that was stored meanwhile.
+        var session = new DraftSession(mail, shelf.Drafts["d1"], "sam@work.example");
+        int copied = 0;
+        session.Copied += () => copied++;
+        var theirs = shelf.Drafts["d1"] = NewDraft(revision: 2) with { Body = "Theirs" };
+        session.Edit(d => d with { Body = "Mine" });
+        session.Edit(d => d with { Subject = "Mine too" });
+        session.Edit(d => d with { To = "lee@client.example" });
+        That(session.Current.Revision == 4, "Three edits");
+        await session.Flush();
+        That(shelf.Drafts["d1"] is { Body: "Theirs", Revision: 2 }, "Many edits do not outrun a version that was never shown");
+        That(copied == 1 && shelf.Drafts["copy1"] is { Body: "Mine", Subject: "Mine too", To: "lee@client.example" } &&
+            session is { Dirty: false, Current.Id: "copy1" }, "They go on as a copy");
+
+        var form = shelf.Open();
+        shelf.Drafts["d1"] = theirs with { Revision = 3, Body = "Newer" };
+        await Fails("conflict", () => form.Session.Queue(form.Session.Current));
+        That(shelf.Queued == 0, "An unseen version is not sent");
+        await Fails("conflict", form.Session.Discard);
+        That(shelf.Drafts["d1"].Body == "Newer", "Nor discarded");
+        await form.Type(form.Body, "Still editable");
+        That(form.Copies == 1 && shelf.Drafts["copy2"].Body == "Still editable" && shelf.Drafts["d1"].Body == "Newer", "The editor stays open for its own text");
+    }
+
+    private static async Task CopyWhileTyping()
+    {
+        var original = NewDraft("thread", revision: 1) with { SendAt = Start, RemindAt = Start + 600 };
+        using var entered = new SemaphoreSlim(0);
+        using var release = new ManualResetEventSlim();
+        Draft? saved = null;
+        await using var mail = new Mail(new Script()
+            .On("save", r =>
+            {
+                var next = Field<Draft>(r, "draft");
+                if (next.Id == original.Id) throw new MailException("conflict");
+                That(Field<long>(r, "expectedRevision") == 1, "Next edit names the saved copy");
+                return saved = next;
+            })
+            .On("recoverDraft", r =>
+            {
+                var mine = Field<Draft>(r, "draft");
+                entered.Release();
+                That(release.Wait(TimeSpan.FromSeconds(10)), "Copy released");
+                return mine with { Id = "copy", ThreadId = null, SendAt = null, RemindAt = null, Revision = 1 };
+            })
+            .On("tracking", _ => throw new MailException("unavailable")));
+        var writing = new DraftSession(mail, original, "sam@work.example");
+        writing.Edit(d => d with { Body = "First" });
+        var saving = writing.Flush();
+        That(await entered.WaitAsync(TimeSpan.FromSeconds(10)), "Copy started");
+        writing.Edit(d => d with { Body = "Last" });
+        writing.Edit(d => d with { Subject = "Final" });
+        release.Set();
+        await saving;
+        That(writing is { Dirty: false, Stored: true, Saved: 2 } &&
+            saved is { Id: "copy", ThreadId: null, Body: "Last", Subject: "Final", SendAt: null, RemindAt: null },
+            "Later edits belong to the copy and the removed thread stays detached");
+    }
+
+    private static async Task CheckRecovered()
+    {
+        var mine = NewDraft("thread", revision: 3) with { Attachments = [new("file", "text/plain", "YQ==")], Body = "My draft" };
+        var good = mine with { Id = "copy", Revision = 1, SendAt = null, RemindAt = null };
+        var answer = good;
+        await using var mail = new Mail(new Script().On("recoverDraft", _ => answer));
+        Task<Draft> Recover() => DraftSession.Recreate(mail, mine, "sam@work.example");
+        foreach (var invalid in new[] { mine, good with { ThreadId = "another" }, good with { AccountId = "other" }, good with { Id = "" } })
+        {
+            answer = invalid;
+            await Fails("wrongAccount", Recover);
+        }
+        foreach (var invalid in new[] { good with { Attachments = [] }, good with { Revision = 2 },
+            good with { Body = "" }, good with { Bcc = "eve@work.example" }, good with { SendAt = Start } })
+        {
+            answer = invalid;
+            await Fails("conflict", Recover);
+        }
+    }
+
+    private static async Task SavedZero()
+    {
+        var shelf = new Shelf(NewDraft());
+        await using var mail = shelf.Mail;
+        var form = shelf.Open(stored: true);
+        That(form.Session is { Stored: true, Saved: 0, Dirty: false }, "Opened as stored");
+        await form.Session.Save();
+        That(shelf.Drafts["d1"].Revision == 0, "Nothing to store");
+        await form.Type(form.Body, "Edited");
+        That(form.Copies == 0 && shelf.Drafts["d1"] is { Body: "Edited", Revision: 1 }, "An edit follows revision 0");
+
+        shelf.Drafts["d1"] = NewDraft();
+        form = shelf.Open(stored: true);
+        await form.Session.Queue(form.Session.Current);
+        That(shelf.Queued == 1, "Sent as it is stored");
+        form = shelf.Open(stored: true);
+        await form.Session.Discard();
+        That(!shelf.Drafts.ContainsKey("d1"), "Discarded in the store too");
+
+        // The same revision without a stored draft behind it.
+        form = new(new DraftSession(mail, NewDraft(), "sam@work.example"));
+        That(form.Session is { Stored: false, Saved: 0, Dirty: false }, "A new draft");
+        await form.Type(form.Body, "First words");
+        That(form.Copies == 0 && form.Session.Stored && shelf.Drafts["d1"] is { Body: "First words", Revision: 1 }, "Its first save expects none");
+        shelf.Drafts.Clear();
+        await form.Session.Discard();
+        That(form.Copies == 0, "Discarding a draft that is already gone is done");
+    }
+
+    private static async Task ListedVersion()
+    {
+        var shelf = new Shelf(NewDraft(revision: 2));
+        await using var mail = shelf.Mail;
+        That((await mail.OpenDraft("w", "d1", 2)).Revision == 2, "The version in the list");
+        await Fails("changed", () => mail.OpenDraft("w", "d1", 1));
+        await Fails("changed", () => mail.OpenDraft("w", "d1", 3));
+        await Fails("unavailable", () => mail.OpenDraft("w", "other", 2));
+        shelf.Drafts["d1"] = NewDraft(revision: 2) with { AccountId = "h" };
+        await Fails("wrongAccount", () => mail.OpenDraft("w", "d1", 2));
+        shelf.Drafts["d1"] = NewDraft();
+        That((await mail.OpenDraft("w", "d1", 0)).Revision == 0, "Revision 0 is a version like any other");
     }
 
     private static async Task SuggestionAccess()

@@ -4,7 +4,7 @@ public sealed record Proposal(Draft Original, Suggestion Result, Message[] Threa
 
 // One open composer. It alone decides what counts as an edit, so revisions follow the person typing and not control events.
 // Access from the window dispatcher only.
-public sealed class DraftSession(Mail mail, Draft draft, string sender)
+public sealed class DraftSession(Mail mail, Draft draft, string sender, bool stored = false)
 {
     private sealed record Field(Func<string> Read, Action<string> Write, Func<Draft, string> Get, Func<Draft, string, Draft> Set, bool Lines)
     {
@@ -19,7 +19,12 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
     // Read once from the engine. A draft removed elsewhere no longer has a sender to ask for.
     public string Sender => sender;
     public Draft Current { get; private set; } = draft;
+    // Whether the engine has this draft at all. A new one starts at revision 0, but a stored one can have that revision too.
+    public bool Stored { get; private set; } = stored || draft.Revision != 0;
+    // The last revision that the engine confirmed, or the one a new draft started with.
     public long Saved { get; private set; } = draft.Revision;
+    // Every write names it, so that a version this editor never showed is neither replaced, discarded nor sent.
+    private long Expected => Stored ? Saved : Mail.NotStored;
     public bool Dirty => Saved < Current.Revision;
     public DraftTracking Tracking { get; } = new(mail, draft.AccountId, draft.Id);
 
@@ -28,7 +33,8 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
     // The stored draft changed elsewhere and these edits continue as a separate draft.
     public event Action? Copied;
 
-    public static async Task<DraftSession> Open(Mail mail, Draft draft) => new(mail, draft, await mail.Identity(draft));
+    public static async Task<DraftSession> Open(Mail mail, Draft draft, bool stored = false) =>
+        new(mail, draft, await mail.Identity(draft), stored);
 
     public void Bind(Func<string> read, Action<string> write, Func<Draft, string> get, Func<Draft, string, Draft> set, bool lines = false)
     {
@@ -108,7 +114,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
     // An untouched new draft is stored only when asked for.
     public Task Save() => Exclusive(() =>
     {
-        if (Current.Revision == 0) Current = Current with { Revision = 1 };
+        if (!Stored && Current.Revision == 0) Current = Current with { Revision = 1 };
         return Write();
     });
 
@@ -131,10 +137,10 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
             var sent = Current;
             try
             {
-                var stored = await mail.Save(sent);
-                if (stored.Id != sent.Id || stored.AccountId != sent.AccountId || stored.Revision != sent.Revision)
+                var answer = await mail.Save(sent, Expected);
+                if (!answer.Matches(sent))
                     throw new MailException("internal");
-                Saved = stored.Revision;
+                (Stored, Saved) = (true, answer.Revision);
             }
             // Conflict means a newer version is stored. WrongAccount means the draft was removed elsewhere.
             catch (MailException e) when (!copied && e.Code is "conflict" or "wrongAccount")
@@ -148,47 +154,54 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
     // Keep both versions. The other one stays where it is, and these edits get their own encrypted draft.
     private async Task Copy(Draft mine)
     {
-        var fresh = await Blank(mail, mine, sender);
-        Current = Current with { Id = fresh.Id, Revision = fresh.Revision + 1 };
-        Saved = fresh.Revision;
+        var fresh = await mail.RecoverDraft(mine, sender);
+        // The editor may still be taking input while the copy is being saved.
+        // Retain every later edit and write it against the new first revision.
+        Current = Current with
+        {
+            Id = fresh.Id,
+            ThreadId = fresh.ThreadId,
+            Revision = Current.Revision == mine.Revision ? fresh.Revision : fresh.Revision + 1,
+            SendAt = Current.SendAt == mine.SendAt ? null : Current.SendAt,
+            RemindAt = Current.RemindAt == mine.RemindAt ? null : Current.RemindAt
+        };
+        (Stored, Saved) = (true, fresh.Revision);
         Tracking.Move(fresh.Id);
         Copied?.Invoke();
     }
 
-    // Stores the text, files and sender of a removed or conflicting draft as a new one.
-    public static async Task<Draft> Recreate(Mail mail, Draft lost, string sender)
-    {
-        var fresh = await Blank(mail, lost, sender);
-        return await mail.Save(lost with { Id = fresh.Id, Revision = fresh.Revision + 1 });
-    }
-
-    private static async Task<Draft> Blank(Mail mail, Draft like, string sender)
-    {
-        var fresh = await mail.Compose(like.AccountId, like.ThreadId == null ? ComposeMode.New : ComposeMode.Reply, like.ThreadId, sender);
-        return fresh.Id != like.Id && fresh.AccountId == like.AccountId && fresh.ThreadId == like.ThreadId
-            ? fresh : throw new MailException("wrongAccount");
-    }
+    public static Task<Draft> Recreate(Mail mail, Draft lost, string sender) => mail.RecoverDraft(lost, sender);
 
     // The confirmation named this exact draft, and what it asks for if that was known. Send nothing else.
     public Task<Outgoing> Queue(Draft confirmed, TrackingSettings? asks = null) => Finish(async () =>
     {
         if (Current != confirmed) throw new MailException("changed");
         Attachments.Check(Current);
-        if (Current.Revision == 0) Current = Current with { Revision = 1 };
+        if (!Stored && Current.Revision == 0) Current = Current with { Revision = 1 };
         var id = Current.Id;
         await Write();
         if (Current.Id != id) throw new MailException("changed");
         // The engine takes the choices it has stored, so an unsaved one stops here.
         await Tracking.Flush();
         if (asks != null && Tracking.Current != asks) throw new MailException("changed");
-        return await mail.Queue(Current, Sender);
+        return await mail.Queue(Current, Sender, Expected);
     });
 
     public Task Discard() => Finish(async () =>
     {
-        if (Saved > 0) await mail.Discard(Current.AccountId, Current.Id);
+        if (!Stored) return true;
+        try { await mail.Discard(Current.AccountId, Current.Id, Expected); }
+        // A newer version stays. One that was already removed elsewhere needs nothing more.
+        catch (MailException e) when (e.Code == "conflict") { if (!await Gone()) throw; }
         return true;
     });
+
+    private async Task<bool> Gone()
+    {
+        try { await mail.OpenDraft(Current.AccountId, Current.Id); }
+        catch (MailException e) { return e.Code == "unavailable"; }
+        return false;
+    }
 
     // Late control events must not write to a draft that has been queued or discarded.
     private async Task<T> Finish<T>(Func<Task<T>> work)
@@ -235,18 +248,21 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
             if (proposal.Result.ProposalId is string id)
             {
                 Draft applied;
-                try { applied = await mail.ApplySuggestion(original, id, editedBody); }
+                try { applied = await mail.ApplySuggestion(original, id, editedBody, Expected); }
                 catch (MailException e) when (e.Code is "conflict" or "invalid" or "suggestionsOff" or "unavailable") { return false; }
                 if (applied.Id != original.Id || applied.AccountId != original.AccountId) throw new MailException("wrongAccount");
+                if (applied.Revision <= original.Revision) throw new MailException("internal");
+                // The result is stored, so this is what the next save follows.
+                (Stored, Saved) = (true, applied.Revision);
                 Capture();
                 if (Current != original)
                 {
-                    // Typed while the engine worked. Its result may already be stored, so save these edits over it.
+                    // Typed while the engine worked. Save these edits over its result.
                     Current = Current with { Revision = Math.Max(Current.Revision, applied.Revision + 1) };
                     await Write();
                     return false;
                 }
-                Current = original with { Body = applied.Body, Revision = Math.Max(applied.Revision, original.Revision + 1) };
+                Current = original with { Body = applied.Body, Revision = applied.Revision };
             }
             // The text that was reviewed is the text that gets stored, however the engine combined it.
             Change(Current with { Body = body });

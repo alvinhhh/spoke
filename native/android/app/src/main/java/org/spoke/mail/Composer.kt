@@ -168,7 +168,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         }
     }
 
-    if (showingOriginal && vm.editor === editor) OriginalMessage(editor, clock) { showingOriginal = false }
+    if (showingOriginal && vm.editor === editor) OriginalMessage(vm, editor, clock) { showingOriginal = false }
     editor.deviceWriter?.let { DeviceComposer(editor, it, clock) }
     editor.writer?.let { EndpointComposer(editor, it, clock) }
     editor.pairedWriter?.let { PairingComposer(editor, it, clock, vm.now(), editor::stopWriting) }
@@ -329,7 +329,7 @@ private object AddressSize : TextAutoSize {
 }
 
 /** Keep the editor mounted and the read scoped to this dialog. Closing it cancels an unfinished lookup. */
-@Composable private fun OriginalMessage(editor: Editor, clock: Clock, dismiss: () -> Unit) {
+@Composable private fun OriginalMessage(vm: Mailbox, editor: Editor, clock: Clock, dismiss: () -> Unit) {
     var source by remember { mutableStateOf<ReplySource?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(editor) {
@@ -363,6 +363,7 @@ private object AddressSize : TextAutoSize {
                         Text(message.body.ifBlank { "No message text" }, style = MaterialTheme.typography.bodyLarge)
                     }
                 }
+                MessageFiles(vm, message, inset = 0.dp)
             }
         }
     }, confirmButton = { TextButton(onClick = dismiss) { Text("Back to draft") } })

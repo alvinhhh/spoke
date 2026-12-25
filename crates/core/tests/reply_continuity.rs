@@ -49,6 +49,24 @@ fn only_the_bound_draft_can_read_its_original() {
         assert!(file["data"].as_str().unwrap_or("").is_empty());
     }
 
+    let thread = run(
+        &app,
+        json!({"op":"thread","accountId":"work","threadId":"quote"}),
+    );
+    let part = &message["attachmentInfo"][0];
+    assert_eq!(message["attachmentInfo"], thread[1]["attachmentInfo"]);
+    assert!(part["bytes"].as_u64().unwrap() > 0);
+    let mut read = json!({"op":"attachment","accountId":"work","messageId":message["id"],
+        "index":0,"fileVersion":part["version"]});
+    let file = run(&app, read.clone());
+    assert_eq!(file["name"], message["attachments"][0]["name"]);
+    assert!(!file["data"].as_str().unwrap().is_empty());
+    read["fileVersion"] = json!("replaced");
+    assert!(matches!(
+        call(&app, read),
+        Err(Error::Store(spoke_store::Error::Conflict))
+    ));
+
     for (field, replacement) in [
         ("threadId", "launch"),
         ("accountId", "personal"),

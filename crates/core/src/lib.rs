@@ -704,7 +704,7 @@ impl Engine {
                 let (message, newer) = state
                     .store
                     .mailbox(&account_id)?
-                    .reply_source(&thread_id, &draft_id)?;
+                    .reader_reply_source(&thread_id, &draft_id)?;
                 return Ok(json!({"message":message,"newer":newer}));
             }
             Identity { account_id, draft } => {

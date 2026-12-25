@@ -4,7 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Spoke.Desktop;
 
-// The message a reply answers. It is read from this device when asked for, as text only, and nothing goes into the draft.
+// The message a reply answers. File contents are fetched only on Save and stay out of the draft.
 internal sealed partial class Workspace
 {
     private readonly QuerySlot originals = new();
@@ -29,6 +29,7 @@ internal sealed partial class Workspace
             var body = ModelText(message.Body.Length == 0 ? "(Empty)" : message.Body);
             body.Margin = new(0, 8, 0, 0);
             content.Children.Add(body);
+            foreach (var row in AttachmentRows(message, Current)) content.Children.Add(row);
             // With the focus here, the arrow and page keys scroll. Esc closes only the dialog.
             var page = ModelPage(content);
             page.IsTabStop = true;

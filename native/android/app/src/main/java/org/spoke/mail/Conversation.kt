@@ -34,6 +34,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /** The widest comfortable column of text. Every page on a large window is this wide, bars included, so their edges agree. */
@@ -266,12 +267,13 @@ internal fun Message.route() = buildString {
                 Text(if (quoted) "Hide quoted text" else "Show quoted text", Modifier.weight(1f, fill = false).padding(end = 4.dp))
                 Disclosure(quoted)
             }
-            Files(vm, message)
+            MessageFiles(vm, message)
         }
     }
 }
 
-@Composable private fun Files(vm: Mailbox, message: Message) {
+@Composable internal fun MessageFiles(vm: Mailbox, message: Message, inset: Dp = Edge) {
+    if (message.attachments.isEmpty()) return
     var saving by rememberSaveable { mutableStateOf<String?>(null) }
     val destination = rememberLauncherForActivityResult(CreateDocument("application/octet-stream")) { uri ->
         vm.export(saving, message, uri)
@@ -281,7 +283,7 @@ internal fun Message.route() = buildString {
     message.attachments.forEachIndexed { index, file ->
         val name = safeFileName(file.name)
         val info = message.fileAt(index)
-        HStack(Modifier.padding(horizontal = Edge, vertical = 4.dp).fillMaxWidth().clip(MaterialTheme.shapes.medium)
+        HStack(Modifier.padding(horizontal = inset, vertical = 4.dp).fillMaxWidth().clip(MaterialTheme.shapes.medium)
             .border(1.dp, colors.outlineVariant, MaterialTheme.shapes.medium)
             .clickable(enabled = info != null && saving == null, onClickLabel = "Save file") {
                 val request = vm.chooseFile(message, index) ?: return@clickable

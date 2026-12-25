@@ -61,6 +61,11 @@ class SampleSmokeTest {
         val reply = engine.beginReply(quote, Mode.reply).also { assertFalse(it.resumed) }.draft
         val original = engine.replySource(quote, reply.id)
         assertEquals(messages.last().id, original.message.id)
+        val originalFile = requireNotNull(original.message.fileAt(0))
+        assertEquals(messages.last().fileAt(0), originalFile)
+        assertTrue(original.message.attachments.first().data.isEmpty())
+        assertEquals(originalFile.bytes, engine.attachment(original.message, 0).bytes)
+        assertTrue(reply.attachments.isEmpty())
         assertEquals(0, original.newer)
         assertTrue(marked().isEmpty())
         assertEquals("maya@paper.example" to "alex@northwind.example", reply.to to engine.identity(reply))

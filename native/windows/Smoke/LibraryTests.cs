@@ -206,6 +206,12 @@ internal static class LibraryTests
         var latest = (await store.Mail.Thread(Quote)).Last(m => m.Folder != "drafts");
         var original = await store.Mail.ReplySource(Quote, draft.Id);
         That(original.Newer == 0 && original.Message.Id == latest.Id && original.Message.Body == latest.Body, "A reply that isn't saved yet has its original");
+        var part = original.Message.FileAt(0);
+        That(part is { Bytes: > 0 } && part == latest.FileAt(0) && original.Message.Attachments[0].Data == "",
+            "The original has file references but no file contents");
+        var file = await store.Mail.Attachment(original.Message, 0);
+        That(Convert.FromBase64String(file.Data).Length == part!.Bytes && draft.Attachments.Length == 0,
+            "Opening the original file keeps it out of the reply");
         That((await Drafts(store.Mail)).Length == 0, "Looking at it stores nothing");
         await Fails("originalGone", () => store.Mail.ReplySource(Quote, "missing"));
     }

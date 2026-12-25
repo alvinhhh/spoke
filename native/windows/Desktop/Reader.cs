@@ -282,9 +282,14 @@ internal sealed partial class Workspace
             yield return privacy;
         }
         yield return BodyText(message);
+        foreach (var row in AttachmentRows(message)) yield return row;
+    }
+
+    private IEnumerable<UIElement> AttachmentRows(Message message, Func<bool>? current = null)
+    {
         foreach (var (file, index) in message.Attachments.Select((a, i) => (a, i)))
         {
-            var save = Action("Save " + file.Name, () => Download(message, index), quiet: true);
+            var save = Action("Save " + file.Name, () => Download(message, index, current), quiet: true);
             save.Margin = new(-12, 0, 0, 0);
             if (message.FileAt(index) is { } part)
                 yield return Line(save, Theme.Text(Size(part.Bytes), Theme.Secondary));
@@ -377,10 +382,14 @@ internal sealed partial class Workspace
         ".pdf", ".txt", ".csv", ".ics", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".zip"
     };
 
-    private async Task Download(Message message, int index)
+    private async Task Download(Message message, int index, Func<bool>? current)
     {
         // Resolve the selected version before creating or replacing the destination.
-        var attachment = await mail.Attachment(message, index);
+        var store = mail;
+        bool Active() => !closing && store == mail && (current?.Invoke() ?? true);
+        if (!Active()) return;
+        var attachment = await store.Attachment(message, index);
+        if (!Active()) return;
         var name = string.Concat(attachment.Name.Split(Path.GetInvalidFileNameChars()));
         var extension = Path.GetExtension(name);
         var type = Documents.Contains(extension) ? extension : ".bin";
@@ -388,7 +397,9 @@ internal sealed partial class Workspace
         picker.FileTypeChoices.Add(type == ".bin" ? "Binary file" : type[1..].ToUpperInvariant() + " file", new List<string> { type });
         WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
         if (await picker.PickSaveFileAsync() is not StorageFile file) return;
-        await FileIO.WriteBytesAsync(file, await Task.Run(() => Convert.FromBase64String(attachment.Data)));
+        var bytes = await Task.Run(() => Convert.FromBase64String(attachment.Data));
+        if (!Active()) return;
+        await FileIO.WriteBytesAsync(file, bytes);
         try { await File.WriteAllTextAsync(file.Path + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n"); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { }
         Notify("Attachment saved.");

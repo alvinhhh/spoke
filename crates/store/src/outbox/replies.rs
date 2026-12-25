@@ -96,6 +96,25 @@ impl Mailbox {
     /// Read the exact message bound to this reply, even when the thread has
     /// since advanced. Never substitute the latest message for a missing one.
     pub fn reply_source(&self, tid: &str, draft: &str) -> Result<(Message, u32)> {
+        self.resolve_reply(tid, draft, Ok)
+    }
+
+    /// Give an inline reader the same versioned file references as the thread.
+    /// Get them in the transaction that resolved the original, including moves.
+    pub fn reader_reply_source(
+        &self,
+        tid: &str,
+        draft: &str,
+    ) -> Result<(crate::ReaderMessage, u32)> {
+        self.resolve_reply(tid, draft, |message| self.reader_message(message))
+    }
+
+    fn resolve_reply<T>(
+        &self,
+        tid: &str,
+        draft: &str,
+        view: impl FnOnce(Message) -> Result<T>,
+    ) -> Result<(T, u32)> {
         let tx = self.db.unchecked_transaction()?;
         let (parent, internet_id, stamp, original_at) = tx
             .prepare_cached(
@@ -175,7 +194,7 @@ impl Mailbox {
         for attachment in &mut message.attachments {
             attachment.data.clear();
         }
-        Ok((message, newer))
+        Ok((view(message)?, newer))
     }
 
     /// Return exactly one editable match, or bind a fresh draft. When more

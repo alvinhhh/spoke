@@ -499,14 +499,16 @@ impl Mailbox {
     pub fn reader_thread(&self, tid: &str) -> Result<Vec<ReaderMessage>> {
         self.thread(tid)?
             .into_iter()
-            .map(|message| {
-                let attachment_info = self.file_info(&message)?;
-                Ok(ReaderMessage {
-                    message,
-                    attachment_info,
-                })
-            })
+            .map(|message| self.reader_message(message))
             .collect()
+    }
+
+    pub(crate) fn reader_message(&self, message: Message) -> Result<ReaderMessage> {
+        let attachment_info = self.file_info(&message)?;
+        Ok(ReaderMessage {
+            message,
+            attachment_info,
+        })
     }
 
     fn file_info(&self, message: &Message) -> Result<Vec<Option<AttachmentInfo>>> {

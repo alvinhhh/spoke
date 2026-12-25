@@ -11,7 +11,7 @@ pub mod standard;
 mod transport;
 
 pub use coverage::{BODY_UNAVAILABLE, Coverage, body_unavailable};
-pub use drafts::{same_draft, same_envelope};
+pub use drafts::{reply_stamp, same_draft, same_envelope};
 pub use graph::MessageFilter;
 pub use mime::{DeliveryOptions, html_to_text, outgoing, outgoing_with_options, parse_mime};
 pub use transport::{Http, Method, Request, Response, Transport};
@@ -34,6 +34,9 @@ pub enum Error {
     Certificate,
     #[error("Mail provider unreachable")]
     Offline,
+    /// The transport could not establish a connection. No HTTP request was sent.
+    #[error("Mail provider unreachable")]
+    NotConnected,
     /// A local background window closed before a request was dispatched.
     #[error("Background refresh paused")]
     WindowClosed,
@@ -297,7 +300,12 @@ impl<T: Transport> Client<T> {
     }
 
     fn bytes(&self, req: Request) -> Result<Vec<u8>> {
-        transport::checked(self.transport.execute(req)?)
+        let reply = self.transport.execute(req).map_err(|error| match error {
+            // Outside submission there is no delivery doubt to preserve.
+            Error::NotConnected => Error::Offline,
+            other => other,
+        })?;
+        transport::checked(reply)
     }
 
     fn json(&self, req: Request) -> Result<Value> {
@@ -322,9 +330,10 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// Sends a write once. Only an explicit refusal proves that nothing changed.
+    /// Retry a write only after an explicit refusal or proof it never left the device.
     fn submit(&self, req: Request) -> Result<Vec<u8>> {
         let response = self.transport.execute(req).map_err(|e| match e {
+            Error::NotConnected => Error::Offline,
             Error::WindowClosed => e,
             _ => Error::Ambiguous,
         })?;
@@ -482,10 +491,29 @@ impl<T: Transport> Client<T> {
     /// `Unsupported`. The local ID, revision and schedule are left for the caller.
     /// HTML becomes text, so saving the result removes its formatting.
     pub fn get_draft(&self, reference: &RemoteDraft) -> Result<Draft> {
+        self.read_draft(reference, drafts::Purpose::Import)
+    }
+
+    /// Read a changed revision before adopting it as our own. Changes outside
+    /// the plain editor's representation are conflicts, even if its text is the same.
+    pub fn draft_for_comparison(
+        &self,
+        reference: &RemoteDraft,
+        parent: Option<&Message>,
+    ) -> Result<Draft> {
+        self.compare_draft_copy(reference, reply_stamp(parent)?)
+    }
+
+    /// As above, using only a fingerprint once the original reply is gone.
+    pub fn compare_draft_copy(&self, reference: &RemoteDraft, stamp: [u8; 32]) -> Result<Draft> {
+        self.read_draft(reference, drafts::Purpose::Compare(stamp))
+    }
+
+    fn read_draft(&self, reference: &RemoteDraft, purpose: drafts::Purpose) -> Result<Draft> {
         let draft = match self.account.provider {
             Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
-            Provider::Gmail => self.gmail_get(reference),
-            Provider::Graph => self.graph_get(reference),
+            Provider::Gmail => self.gmail_get(reference, purpose),
+            Provider::Graph => self.graph_get(reference, purpose),
         }?;
         drafts::checked(&self.account, draft)
     }

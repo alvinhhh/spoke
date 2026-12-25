@@ -174,6 +174,37 @@ fn copy(result: &Result<Response>) -> Result<Response> {
 }
 
 #[test]
+fn a_connection_failure_and_a_lost_response_have_different_recovery_paths() {
+    for provider in BOTH {
+        for (failure, expected) in [
+            (Error::NotConnected, Error::Offline),
+            (Error::WindowClosed, Error::WindowClosed),
+            (Error::Offline, Error::Ambiguous),
+        ] {
+            let (client, script) = Script::client(provider, vec![Err(failure)]);
+            assert_eq!(
+                client.save_draft(&draft(), None, ID, None).err(),
+                Some(expected)
+            );
+            assert_eq!(writes(&script.done()), 1);
+            let (client, script) = Script::client(provider, vec![Err(failure)]);
+            assert_eq!(client.send(&draft(), None, ID), Err(expected));
+            assert_eq!(writes(&script.done()), 1);
+        }
+    }
+}
+
+#[test]
+fn preconnection_failures_leave_offline_edits_retryable() {
+    for provider in BOTH {
+        let (client, script) = Script::client(provider, vec![Err(Error::NotConnected)]);
+        let change = spoke_model::Mutation::Read { value: true };
+        assert_eq!(client.mutate("m1", &change), Err(Error::Offline));
+        assert_eq!(writes(&script.done()), 1);
+    }
+}
+
+#[test]
 fn refused_draft_writes_and_failed_checks_stay_distinct() {
     for provider in BOTH {
         let prev = known(provider);
@@ -231,6 +262,8 @@ fn a_lost_reply_does_not_lead_to_a_second_draft() {
         }
         let found = client.find_draft(ID).unwrap().expect("the saved draft");
         assert!(same_draft(&client.get_draft(&found).unwrap(), &local));
+        let checked = client.draft_for_comparison(&found, None).unwrap();
+        assert!(same_draft(&checked, &local));
 
         // The recovered reference is good for further edits.
         local.body = "Second version".into();
@@ -462,6 +495,88 @@ fn gmail_draft(raw: &str) -> Result<Draft> {
     let draft = client.get_draft(&known(Gmail));
     assert_eq!(queries(&script.done()[0], "format"), ["raw"]);
     draft
+}
+
+#[test]
+fn comparison_needs_a_unique_sender_plain_body_and_matching_reply_headers() {
+    let parent = Message {
+        account_id: "work".into(),
+        thread_id: "thread".into(),
+        internet_id: "parent@example.test".into(),
+        references: vec!["root@example.test".into()],
+        ..Default::default()
+    };
+    let compare = |headers: &str, parent: Option<&Message>| {
+        let raw = format!("{headers}Subject: Plan\r\nContent-Type: text/plain\r\n\r\nOne");
+        let (client, script) = Script::client(
+            Gmail,
+            vec![ok(
+                json!({"id":"d1","message":{"id":"m1","threadId":"thread","labelIds":["DRAFT"],"raw":URL_SAFE_NO_PAD.encode(raw)}}),
+            )],
+        );
+        let result = client.draft_for_comparison(&known(Gmail), parent);
+        assert_eq!(script.done().len(), 1);
+        result
+    };
+    let valid = "From: Me <ME@example.test>\r\n";
+    let reply = format!(
+        "{valid}In-Reply-To: <parent@example.test>\r\nReferences: <root@example.test> <parent@example.test>\r\n"
+    );
+    assert!(compare(valid, None).is_ok());
+    assert!(compare(&reply, Some(&parent)).is_ok());
+    assert_eq!(compare(&reply, None), Err(Error::Conflict));
+    assert_eq!(compare(valid, Some(&parent)), Err(Error::Conflict));
+    for part in ["root", "parent"] {
+        let changed = reply.replace(part, "unrelated");
+        assert_eq!(compare(&changed, Some(&parent)), Err(Error::Conflict));
+    }
+    assert!(compare("", None).is_err());
+    for header in [
+        "From: me@example.test",
+        "From: other@example.test",
+        "Sender: other@example.test",
+        "Resent-From: other@example.test",
+        "Reply-To: me@example.test",
+        "Disposition-Notification-To: me@example.test",
+        "Subject: Plan",
+        "Content-Type: text/html",
+        "Content-Disposition: attachment",
+        "References: <earlier@example.test>",
+    ] {
+        let h = format!("{valid}{header}\r\n");
+        assert_eq!(compare(&h, None), Err(Error::Conflict), "{header}");
+    }
+}
+
+#[test]
+fn graph_comparison_checks_its_envelope_and_the_original_mime() {
+    let mut base = graph_item();
+    base["from"] = json!({"emailAddress":{"address":"me@example.test"}});
+    base["sender"] = base["from"].clone();
+    base["replyTo"] = json!([]);
+    let raw = "From: me@example.test\r\nSubject: Plan\r\n\r\nOne\r\nTwo";
+    let compare = |item: Value, raw: &str| {
+        let (client, script) = Script::client(Graph, vec![ok(item), reply(200, raw)]);
+        let result = client.draft_for_comparison(&known(Graph), None);
+        if result.is_ok() {
+            let fields = queries(&script.done()[0], "$select");
+            for name in ["from", "sender", "replyTo"] {
+                assert!(fields[0].split(',').any(|s| s == name));
+            }
+        }
+        result
+    };
+    assert!(compare(base.clone(), raw).is_ok());
+    for name in ["from", "sender"] {
+        let mut item = base.clone();
+        item[name]["emailAddress"]["address"] = json!("other@example.test");
+        assert_eq!(compare(item, raw), Err(Error::Conflict));
+    }
+    let mut changed = base.clone();
+    changed["replyTo"] = json!([changed["from"]]);
+    assert_eq!(compare(changed, raw), Err(Error::Conflict));
+    let html = raw.replace("Subject:", "Content-Type: text/html\r\nSubject:");
+    assert_eq!(compare(base, &html), Err(Error::Conflict));
 }
 
 fn with_file(headers: &str, data: &str) -> String {

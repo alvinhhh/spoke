@@ -350,6 +350,42 @@ pub(super) fn interrupted(db: &Connection, started_before: i64) -> Result<()> {
 }
 
 impl Mailbox {
+    /// Bind the wire reply headers before upload. The same record follows
+    /// a forgotten creation into cleanup and expires with its provider copy.
+    pub fn draft_link(&self, job: &DraftSync, stamp: Option<[u8; 32]>) -> Result<Option<[u8; 32]>> {
+        if job.delivery.generation != self.generation
+            || job.delivery.draft.account_id != self.account.id
+        {
+            return Err(Error::WrongAccount);
+        }
+        let id = &job.delivery.draft.id;
+        let claim = &job.delivery.claim;
+        if let Some(expected) = stamp {
+            if job.discard || job.check {
+                return Err(Error::Invalid);
+            }
+            self.db.execute(
+                "INSERT OR IGNORE INTO draft_links(draft,stamp)
+                 SELECT draft,?3 FROM draft_copies WHERE draft=?1 AND claim=?2 AND busy=1",
+                params![id, claim, expected],
+            )?;
+        }
+        let saved = self
+            .db
+            .query_row(
+                "SELECT l.stamp FROM draft_copies c LEFT JOIN draft_links l ON l.draft=c.draft
+                WHERE c.draft=?1 AND c.claim=?2 AND c.busy<>0",
+                params![id, claim],
+                |row| row.get::<_, Option<[u8; 32]>>(0),
+            )
+            .optional()?
+            .ok_or(Error::Conflict)?;
+        if stamp.is_some() && saved != stamp {
+            return Err(Error::Conflict);
+        }
+        Ok(saved)
+    }
+
     pub fn claim_draft(&mut self, now: i64) -> Result<Option<DraftSync>> {
         if local_only(&self.account) {
             return Ok(None);
@@ -408,8 +444,9 @@ impl Mailbox {
                 json(&written)?
             ],
         )?;
-        // Only an upload has to name the message that the draft answers.
-        let (parent, headers) = if discard || check {
+        // Both uploads and comparisons need the original reply headers.
+        // Tombstones have already dropped them.
+        let (parent, headers) = if discard {
             (parent, None)
         } else {
             parents::find(&tx, &draft.id, parent)?

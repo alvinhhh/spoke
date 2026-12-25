@@ -430,7 +430,11 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    pub(super) fn gmail_get(&self, reference: &RemoteDraft) -> Result<Draft> {
+    pub(super) fn gmail_get(
+        &self,
+        reference: &RemoteDraft,
+        purpose: drafts::Purpose,
+    ) -> Result<Draft> {
         // Revision and content come from the same reply and cannot diverge.
         let req = self
             .request(Method::GET, &["drafts", &reference.id])?
@@ -444,6 +448,9 @@ impl<T: Transport> Client<T> {
             return Err(Error::Conflict);
         }
         let raw = source(message).ok_or(Error::Unsupported)?;
+        if let drafts::Purpose::Compare(stamp) = purpose {
+            drafts::check_source(&raw, &self.account, stamp)?;
+        }
         let (mut draft, reply) = drafts::from_mime(&raw)?;
         if reply {
             draft.thread_id = Some(required(message, "threadId")?.into());

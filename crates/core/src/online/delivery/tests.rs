@@ -36,6 +36,12 @@ enum Change {
     Rewritten,
     /// It takes a hidden recipient off.
     Uncopied,
+    /// It picks another address to send from.
+    OtherSender,
+    /// It asks for answers at another address.
+    Redirected,
+    /// It formats a few words. The plain text stays the same.
+    Restyled,
     /// It adds something that cannot be saved again from here.
     Unreadable,
     Trashed,
@@ -44,6 +50,15 @@ enum Change {
     /// It sends it, and Sent lists it under another Message-ID.
     Renamed,
 }
+/// The copy is still a draft, but it holds work that is not ours.
+const EDITS: [Change; 6] = [
+    Change::Rewritten,
+    Change::Uncopied,
+    Change::OtherSender,
+    Change::Redirected,
+    Change::Restyled,
+    Change::Unreadable,
+];
 
 /// A draft or a sent message at the provider.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +69,8 @@ struct Item {
     folder: &'static str,
     draft: bool,
     unreadable: bool,
+    /// It has an HTML version too, with the same words as the plain one.
+    styled: bool,
     mime: String,
 }
 impl Item {
@@ -62,6 +79,25 @@ impl Item {
         let id = lines.find_map(|line| line.strip_prefix("Message-ID: "));
         id.unwrap()
     }
+    /// What the provider hands out as MIME. Only this shows any formatting.
+    fn source(&self) -> String {
+        if !self.styled {
+            return self.mime.clone();
+        }
+        let (head, text) = self.mime.split_once("\r\n\r\n").unwrap();
+        let text = text.trim_end();
+        let html = text.replace("our slot", "<b>our slot</b>");
+        assert_ne!(html, text);
+        let lines = head.split("\r\n");
+        let (own, common): (Vec<_>, Vec<_>) = lines.partition(|l| l.starts_with("Content-"));
+        let (own, common) = (own.join("\r\n"), common.join("\r\n"));
+        format!(
+            "{common}\r\nContent-Type: multipart/alternative; boundary=\"both\"\r\n\r\n\
+            --both\r\n{own}\r\n\r\n{text}\r\n\
+            --both\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<div>{html}</div>\r\n\
+            --both--\r\n"
+        )
+    }
     /// Gmail numbers drafts and messages separately, and every edit makes another message.
     fn gmail(&self) -> Value {
         let labels = match self.folder {
@@ -69,7 +105,7 @@ impl Item {
             "trash" => json!(["DRAFT", "TRASH"]),
             _ => json!(["DRAFT"]),
         };
-        let raw = URL_SAFE_NO_PAD.encode(&self.mime);
+        let raw = URL_SAFE_NO_PAD.encode(self.source());
         json!({
             "id": format!("m{}v{}", self.key, self.version),
             "threadId": "thread",
@@ -80,13 +116,12 @@ impl Item {
             "raw": if self.unreadable { Value::Null } else { json!(raw) },
         })
     }
-    /// Exchange keeps the ID of an item when it is changed, moved or sent.
+    /// Exchange keeps the ID of an item when it is changed, moved or sent. The body is what it
+    /// returns to a client that prefers text, so it does not tell whether there is formatting.
     fn graph(&self) -> Value {
         let m = parse_mime(self.mime.as_bytes()).unwrap();
-        let people = |list: &[String]| -> Value {
-            let person = |a: &String| json!({"emailAddress":{"address":a}});
-            list.iter().map(person).collect()
-        };
+        let person = |a: &String| json!({"emailAddress":{"address":a}});
+        let people = |list: &[String]| -> Value { list.iter().map(person).collect() };
         let folder = match self.folder {
             "sent" => "sentitems",
             "trash" => "deleteditems",
@@ -107,12 +142,34 @@ impl Item {
             "categories": [],
             "subject": m.subject,
             "body": {"contentType":"text","content":m.body},
+            // The mailbox stays the sender, whatever address the message is from.
+            "sender": {"emailAddress":{"address":ME}},
+            "from": {"emailAddress":{"name":m.sender_name,"address":m.from}},
+            "replyTo": if m.reply_to.is_empty() { json!([]) } else { json!([person(&m.reply_to)]) },
             "toRecipients": people(&m.to),
             "ccRecipients": people(&m.cc),
             "bccRecipients": people(&m.bcc),
             "attachments": if self.unreadable { files } else { json!([]) },
         })
     }
+}
+
+/// Graph leaves out what a request does not select, except for the ETag.
+fn selected(request: &WireRequest, mut item: Value) -> Value {
+    let query = |name: &str| {
+        let mut pairs = request.url().query_pairs();
+        let found = pairs.find(|(key, _)| key == name);
+        found.map(|(_, value)| value.into_owned())
+    };
+    let Some(fields) = query("$select") else {
+        return item;
+    };
+    let files = query("$expand").is_some_and(|e| e.starts_with("attachments"));
+    item.as_object_mut().unwrap().retain(|key, _| {
+        let wanted = fields.split(',').any(|field| field == key.as_str());
+        wanted || key.starts_with('@') || (files && key == "attachments")
+    });
+    item
 }
 
 #[derive(Default)]
@@ -122,6 +179,8 @@ struct Server {
     serial: u32,
     /// Every request, except for what never changes: the profile and the names of the folders.
     calls: Vec<String>,
+    /// No connection can be made. Nothing leaves the device, and the transport can prove it.
+    unplugged: bool,
     /// Requests with this in their path end with this status, or without an answer if it is 0.
     failure: Option<(&'static str, u16)>,
     /// Writes get through, but nobody hears about it.
@@ -140,6 +199,14 @@ impl Server {
             [""] => return ok(json!({"id":"dana","mail":ME})),
             ["mailFolders", name] => return ok(json!({"id":name,"parentFolderId":"root"})),
             _ => {}
+        }
+        if self.unplugged {
+            // As in `Http`, only a write is told apart from one whose answer was lost.
+            return Err(if request.method() == Method::GET {
+                Remote::Offline
+            } else {
+                Remote::NotConnected
+            });
         }
         self.calls.push(format!("{} {path}", request.method()));
         if parts.len() == 2
@@ -213,6 +280,7 @@ impl Server {
                 }
                 if verb == "PUT" {
                     self.items[at].mime = mime(&body()["message"]);
+                    self.items[at].styled = false;
                     self.items[at].version += 1;
                 }
                 ok(show(&self.items[at]))
@@ -235,6 +303,7 @@ impl Server {
                     let here = path.len() == 1 || i["parentFolderId"] == path[1];
                     here && filter == format!("internetMessageId eq '{id}'")
                 });
+                let found = found.map(|i| selected(request, i));
                 ok(json!({"value":found.collect::<Vec<_>>()}))
             }
             ("POST", ["sendMail"]) => {
@@ -250,7 +319,7 @@ impl Server {
                     return reply(404, "");
                 };
                 if rest == ["$value"] {
-                    return reply(200, self.items[at].mime.as_str());
+                    return reply(200, self.items[at].source());
                 }
                 if verb != "GET" {
                     let current = self.items[at].graph()["@odata.etag"].clone();
@@ -267,7 +336,7 @@ impl Server {
                     item.rewrite(text);
                     item.version += 1;
                 }
-                ok(self.items[at].graph())
+                ok(selected(request, self.items[at].graph()))
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -280,6 +349,7 @@ impl Server {
             folder,
             draft: folder == "drafts",
             unreadable: false,
+            styled: false,
             mime,
         });
     }
@@ -295,6 +365,12 @@ impl Server {
                 let lines = item.mime.split_inclusive("\r\n");
                 item.mime = lines.filter(|line| !line.starts_with("Bcc:")).collect();
             }
+            Change::OtherSender => item.mime = item.mime.replace(ME, "office@northwind.example"),
+            Change::Redirected => {
+                let header = "Reply-To: office@northwind.example\r\n";
+                item.mime.insert_str(0, header);
+            }
+            Change::Restyled => item.styled = true,
             Change::Unreadable => item.unreadable = true,
             Change::Trashed => item.folder = "trash",
             Change::Deleted => {
@@ -320,6 +396,7 @@ impl Item {
     fn rewrite(&mut self, text: &str) {
         let (head, _) = self.mime.split_once("\r\n\r\n").unwrap();
         self.mime = format!("{head}\r\n\r\n{text}\r\n");
+        self.styled = false;
     }
 }
 
@@ -419,6 +496,41 @@ impl Fixture {
             draft
         })
     }
+    fn uploaded_reply(&self) -> Draft {
+        let draft = self.mailbox(|m| {
+            m.apply(
+                &Page {
+                    messages: vec![Message {
+                        account_id: m.account.id.clone(),
+                        id: "original".into(),
+                        thread_id: "thread".into(),
+                        internet_id: "filing@example.test".into(),
+                        subject: "Filing slot".into(),
+                        from: "renewals@filings.example".into(),
+                        to: vec![ME.into()],
+                        folder: "inbox".into(),
+                        at: now() - 300,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let mut draft =
+                compose::compose(m, Some("thread".into()), Mode::Reply, None, now() - 60).unwrap();
+            draft.bcc = "lee@northwind.example".into();
+            draft.body = "Please keep our slot.".into();
+            draft.revision = 1;
+            m.save(&draft, now() - 50).unwrap();
+            draft
+        });
+        self.push().unwrap();
+        assert_eq!(self.server().drafts(), 1);
+        assert!(self.server().items[0].mime.contains("filing@example.test"));
+        draft
+    }
+
     fn uploaded(&self) -> Draft {
         let draft = self.draft();
         self.push().unwrap();
@@ -444,6 +556,45 @@ impl Fixture {
 fn each(test: impl Fn(Fixture)) {
     for provider in [Provider::Gmail, Provider::Graph] {
         test(Fixture::new(provider));
+    }
+}
+
+#[test]
+fn a_reply_survives_a_version_check_and_removes_its_provider_copy() {
+    each(|mut f| {
+        let d = f.uploaded_reply();
+        f.restart();
+        f.server().change(Change::Touched);
+        f.hear(false);
+        assert_eq!(f.trouble().as_deref(), Some("unconfirmed"));
+        f.push().unwrap();
+        assert_eq!(f.trouble(), None);
+        f.queue(&d);
+        f.server().change(Change::Touched);
+        f.push().unwrap();
+        assert_eq!(f.state(), None);
+        assert_eq!(f.server().sends(), 1);
+        assert_eq!(f.server().drafts(), 0);
+    });
+}
+
+#[test]
+fn cleanup_recognizes_a_revised_reply_only_when_its_parent_still_matches() {
+    for changed in [false, true] {
+        each(|mut f| {
+            let d = f.uploaded_reply();
+            f.mailbox(|m| m.discard(&d.id)).unwrap();
+            f.restart();
+            f.server().change(Change::Touched);
+            if changed {
+                let mut server = f.server();
+                let mime = &mut server.items[0].mime;
+                *mime = mime.replace("filing@example.test", "unrelated@example.test");
+            }
+            f.push().unwrap();
+            assert_eq!(f.server().drafts(), usize::from(changed));
+            assert_eq!(f.server().sends(), 0);
+        });
     }
 }
 
@@ -489,15 +640,13 @@ fn a_copy_with_our_own_content_holds_nothing_up() {
 
 #[test]
 fn a_message_waits_for_a_person_once_another_client_took_its_copy() {
-    for change in [
-        Change::Rewritten,
-        Change::Uncopied,
-        Change::Unreadable,
+    let taken = [
         Change::Trashed,
         Change::Deleted,
         Change::Sent,
         Change::Renamed,
-    ] {
+    ];
+    for change in EDITS.into_iter().chain(taken) {
         each(|mut f| {
             let draft = f.uploaded();
             // It becomes due while this device is asleep, so no feed has reported anything.
@@ -505,10 +654,7 @@ fn a_message_waits_for_a_person_once_another_client_took_its_copy() {
             f.server().change(change);
             let theirs = f.server().items.clone();
             f.push().unwrap();
-            let edited = matches!(
-                change,
-                Change::Rewritten | Change::Uncopied | Change::Unreadable
-            );
+            let edited = EDITS.contains(&change);
             let state = if edited { "failed" } else { "uncertain" };
             assert_eq!(f.state().as_deref(), Some(state), "{change:?}");
             // It never left, so there is nothing to look for either.
@@ -568,10 +714,50 @@ fn a_message_that_was_sent_elsewhere_is_done_once_sent_lists_it() {
 fn a_message_written_offline_needs_no_decision() {
     each(|f| {
         let draft = f.draft();
+        f.server().unplugged = true;
+        assert!(f.push().is_err());
+        // The upload never left, so no copy can exist and none is in doubt.
+        assert_eq!(f.server().calls, [""; 0]);
+        assert_eq!(f.trouble().as_deref(), Some("retrying"));
+        f.server().unplugged = false;
+        f.queue(&draft);
+        f.push().unwrap();
+        assert_eq!((f.state(), f.server().sends()), (None, 1));
+        assert_eq!(f.server().items.len(), 1);
+    });
+}
+
+#[test]
+fn a_lost_answer_without_any_trace_waits_for_a_person() {
+    each(|mut f| {
+        let draft = f.draft();
         f.server().failure = Some(("", 0));
         f.push().unwrap();
         assert_eq!(f.trouble().as_deref(), Some("unconfirmed"));
+        // A later attempt that cannot connect says nothing about the first one.
+        f.server().unplugged = true;
+        f.mailbox(|m| m.retry_draft(&draft.id)).unwrap();
+        assert!(f.push().is_err());
+        assert_eq!(f.trouble().as_deref(), Some("unconfirmed"));
+
+        f.server().unplugged = false;
         f.server().failure = None;
+        f.server().calls.clear();
+        f.queue(&draft);
+        f.push().unwrap();
+        // It looked and found nothing. That is no proof that nobody has sent the copy.
+        let calls = std::mem::take(&mut f.server().calls);
+        assert!(!calls.is_empty() && calls.iter().all(|c| c.starts_with("GET ")));
+        assert_eq!(f.state().as_deref(), Some("uncertain"));
+        f.push().unwrap();
+        f.restart();
+        f.push().unwrap();
+        assert_eq!(f.server().calls, [""; 0]);
+        assert_eq!(f.state().as_deref(), Some("uncertain"));
+
+        let held = f.mailbox(|m| m.uncertain_sends()).unwrap().pop().unwrap();
+        let back = f.mailbox(|m| m.abandon(&draft.id, &held.internet_id, true));
+        assert_eq!(back, Ok(draft.clone()));
         f.queue(&draft);
         f.push().unwrap();
         assert_eq!((f.state(), f.server().sends()), (None, 1));
@@ -580,16 +766,18 @@ fn a_message_written_offline_needs_no_decision() {
 
 #[test]
 fn an_upload_without_an_answer_is_looked_for_before_the_message_goes_out() {
-    for (change, held) in [
-        (None, None),
-        (Some(Change::Touched), None),
-        (Some(Change::Rewritten), Some("failed")),
-        (Some(Change::Uncopied), Some("failed")),
-        (Some(Change::Unreadable), Some("failed")),
-        (Some(Change::Sent), Some("uncertain")),
-        // This looks as if it never arrived.
-        (Some(Change::Deleted), None),
-    ] {
+    let gone = [
+        Change::Sent,
+        Change::Renamed,
+        Change::Trashed,
+        // This looks as if it never arrived, or as if it was sent under another Message-ID.
+        Change::Deleted,
+    ];
+    let cases = [(None, None), (Some(Change::Touched), None)]
+        .into_iter()
+        .chain(EDITS.map(|change| (Some(change), Some("failed"))))
+        .chain(gone.map(|change| (Some(change), Some("uncertain"))));
+    for (change, held) in cases {
         each(|f| {
             let draft = f.draft();
             f.server().mute = true;
@@ -600,6 +788,7 @@ fn an_upload_without_an_answer_is_looked_for_before_the_message_goes_out() {
             if let Some(change) = change {
                 f.server().change(change);
             }
+            let theirs = f.server().items.clone();
             f.queue(&draft);
             f.push().unwrap();
             assert_eq!(f.state().as_deref(), held, "{change:?}");
@@ -607,8 +796,67 @@ fn an_upload_without_an_answer_is_looked_for_before_the_message_goes_out() {
             assert_eq!(f.server().sends(), sends, "{change:?}");
             if held.is_none() {
                 assert_eq!(f.server().drafts(), 0, "{change:?} leaves a copy");
+                return;
             }
+            // It stays held, and what the other client has is left alone.
+            f.push().unwrap();
+            assert_eq!(f.state().as_deref(), held, "{change:?}");
+            assert_eq!(f.server().sends(), 0, "{change:?}");
+            assert_eq!(f.server().items, theirs, "{change:?}");
         });
+    }
+}
+
+#[test]
+fn an_edit_or_a_discard_here_leaves_the_work_of_another_client_alone() {
+    let edits = [
+        Some("Please keep our slot on Friday."),
+        // Saved again without a change. The same words are still not the same draft.
+        Some("Please keep our slot."),
+        None,
+    ];
+    for change in EDITS.into_iter().chain([Change::Touched]) {
+        for (edit, lost) in edits.into_iter().flat_map(|e| [(e, false), (e, true)]) {
+            each(|f| {
+                let case = format!("{change:?}, {edit:?}, answer lost: {lost}");
+                let mut draft = f.draft();
+                f.server().mute = lost;
+                f.push().unwrap();
+                f.server().mute = false;
+                f.server().change(change);
+                let theirs = f.server().items.clone();
+                f.server().calls.clear();
+                if let Some(text) = edit {
+                    draft.revision += 1;
+                    draft.body = text.into();
+                    f.mailbox(|m| m.save(&draft, now() - 10)).unwrap();
+                    // Without this, an upload whose answer was lost waits a few seconds.
+                    f.mailbox(|m| m.retry_draft(&draft.id)).unwrap();
+                } else {
+                    f.mailbox(|m| m.discard(&draft.id)).unwrap();
+                }
+                f.push().unwrap();
+                f.push().unwrap();
+                let kept = Vec::from_iter(edit.map(|_| draft.clone()));
+                assert_eq!(f.mailbox(|m| m.drafts()), Ok(kept), "{case}");
+                if change == Change::Touched {
+                    // Only the version is new, so it is still ours to replace or delete.
+                    assert_eq!(f.trouble(), None, "{case}");
+                    let server = f.server();
+                    assert_eq!(server.items.len(), usize::from(edit.is_some()), "{case}");
+                    let holds = |text: &str| server.items[0].mime.contains(text);
+                    assert!(edit.is_none_or(holds), "{case}");
+                    return;
+                }
+                let trouble = edit.map(|_| "conflict");
+                assert_eq!(f.trouble().as_deref(), trouble, "{case}");
+                let server = f.server();
+                assert_eq!(server.items, theirs, "{case}");
+                assert!(!server.calls.is_empty(), "{case}");
+                let reads = server.calls.iter().all(|c| c.starts_with("GET "));
+                assert!(reads, "{case}: {:?}", server.calls);
+            });
+        }
     }
 }
 
@@ -627,7 +875,7 @@ fn a_look_that_fails_or_is_interrupted_leaves_the_message_in_the_queue() {
             f.server().failure = None;
             f.server().change(Change::Sent);
             let job = f.mailbox(|m| m.claim(now() + 900)).unwrap().unwrap();
-            let decision = preflight(&f.client(), &job, &Cancel::default());
+            let decision = preflight(&f.client(), &job, None, &Cancel::default());
             assert_eq!(decision, Ok(Some(SendOutcome::Missing)));
         });
     }
@@ -651,6 +899,10 @@ fn news_of_a_copy_leads_to_a_look_and_never_to_a_write() {
         (Change::Touched, false, true, None),
         (Change::Rewritten, true, true, Some("conflict")),
         (Change::Uncopied, true, true, Some("conflict")),
+        // The recipients and the text are ours. Only the look itself can tell the difference.
+        (Change::OtherSender, false, true, Some("conflict")),
+        (Change::Redirected, false, true, Some("conflict")),
+        (Change::Restyled, false, true, Some("conflict")),
         (Change::Trashed, true, true, Some("missing")),
         (Change::Sent, true, true, Some("missing")),
     ] {
@@ -683,6 +935,36 @@ fn news_of_a_copy_leads_to_a_look_and_never_to_a_write() {
             let server = f.server();
             assert!(server.items[0].mime.contains("on Friday"));
             assert_eq!((server.items.len(), server.items[0].version), (1, 3));
+        });
+    }
+}
+
+#[test]
+fn a_look_while_a_message_waits_stops_it_or_goes_on_from_the_new_version() {
+    for change in EDITS.into_iter().chain([Change::Touched]) {
+        each(|f| {
+            let draft = f.uploaded();
+            // It can still be undone, so the look at the copy comes before the message is due.
+            f.mailbox(|m| m.queue(&draft, now())).unwrap();
+            f.server().change(change);
+            f.hear(false);
+            let theirs = f.server().items.clone();
+            f.server().calls.clear();
+            f.push().unwrap();
+            let calls = std::mem::take(&mut f.server().calls);
+            assert!(!calls.is_empty(), "{change:?}");
+            assert!(calls.iter().all(|c| c.starts_with("GET ")), "{change:?}");
+            assert_eq!(f.server().items, theirs, "{change:?}");
+            let job = f.mailbox(|m| m.claim(now() + 900)).unwrap();
+            if change == Change::Touched {
+                let decision = preflight(&f.client(), &job.unwrap(), None, &Cancel::default());
+                assert_eq!(decision, Ok(None));
+            } else {
+                // Accepting the new version here would let the message out without another look.
+                assert!(job.is_none(), "{change:?}");
+                assert_eq!(f.state().as_deref(), Some("failed"), "{change:?}");
+                assert_eq!(f.trouble().as_deref(), Some("conflict"), "{change:?}");
+            }
         });
     }
 }

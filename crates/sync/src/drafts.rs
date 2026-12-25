@@ -28,6 +28,177 @@ const MAX_DEPTH: usize = 16;
 
 type Source<'a> = mail_parser::Message<'a>;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Purpose {
+    Import,
+    Compare([u8; 32]),
+}
+
+/// A discarded reply keeps only a fingerprint until provider cleanup. Use
+/// exactly the identifiers that the MIME writer emits, including truncation.
+pub fn reply_stamp(parent: Option<&Message>) -> Result<[u8; 32]> {
+    let expected = parent
+        .map(|m| mime::parent_id(&m.internet_id))
+        .transpose()?
+        .flatten();
+    let references = parent
+        .map(mime::references)
+        .transpose()?
+        .unwrap_or_default();
+    stamp(expected, &references)
+}
+
+fn stamp(parent: Option<&str>, references: &[impl serde::Serialize]) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let data = serde_json::to_vec(&(parent, references)).map_err(|_| Error::Invalid)?;
+    Ok(Sha256::digest(data).into())
+}
+
+/// A fresh version number alone is not evidence that another client edited the
+/// draft. Before treating a new version as ours, rule out changes the editor
+/// cannot represent. Saved drafts have a single plain body and optional files.
+/// HTML used for a tracking pixel is added at submission, never at draft save.
+pub(crate) fn check_source(raw: &[u8], account: &Account, expected: [u8; 32]) -> Result<()> {
+    let (head, body) = split(raw);
+    let source = headers(head)?;
+    let mut from = false;
+    let mut sender = false;
+    for h in source.headers() {
+        let seen = match h.name {
+            HeaderName::From => &mut from,
+            HeaderName::Sender => &mut sender,
+            HeaderName::ReplyTo
+            | HeaderName::DispositionNotificationTo
+            | HeaderName::ResentFrom
+            | HeaderName::ResentSender
+            | HeaderName::ResentTo
+            | HeaderName::ResentCc
+            | HeaderName::ResentBcc => {
+                return Err(Error::Conflict);
+            }
+            _ => continue,
+        };
+        let HeaderValue::Address(list) = &h.value else {
+            return Err(Error::Conflict);
+        };
+        let mut addresses = list.iter();
+        let matches = addresses
+            .next()
+            .and_then(|a| a.address())
+            .is_some_and(|a| a.eq_ignore_ascii_case(&account.email));
+        if *seen || !matches || addresses.next().is_some() {
+            return Err(Error::Conflict);
+        }
+        *seen = true;
+    }
+    if !from {
+        return Err(Error::Conflict);
+    }
+    let ids = |header, value: &HeaderValue<'_>| -> Result<Vec<String>> {
+        if !source.headers().iter().any(|h| h.name == header) {
+            return Ok(vec![]);
+        }
+        let list = value
+            .as_text_list()
+            .filter(|v| !v.is_empty())
+            .ok_or(Error::Conflict)?;
+        Ok(list.iter().map(ToString::to_string).collect())
+    };
+    let parent = ids(HeaderName::InReplyTo, source.in_reply_to())?;
+    let references = ids(HeaderName::References, source.references())?;
+    if parent.len() > 1 || stamp(parent.first().map(String::as_str), &references)? != expected {
+        return Err(Error::Conflict);
+    }
+    if plain(&source) {
+        return Ok(());
+    }
+    let kind = source.content_type().ok_or(Error::Conflict)?;
+    if !kind.ctype().eq_ignore_ascii_case("multipart")
+        || !kind
+            .subtype()
+            .is_some_and(|s| s.eq_ignore_ascii_case("mixed"))
+    {
+        return Err(Error::Conflict);
+    }
+    let boundary = kind.attribute("boundary").unwrap_or_default().trim_end();
+    if boundary.is_empty() {
+        return Err(Error::Conflict);
+    }
+    let parts = delimited(body, boundary)?;
+    let (first, rest) = parts.split_first().ok_or(Error::Conflict)?;
+    if !plain(&headers(split(first).0)?) {
+        return Err(Error::Conflict);
+    }
+    for part in rest {
+        let head = headers(split(part).0)?;
+        if !head
+            .content_disposition()
+            .is_some_and(|d| d.is_attachment())
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
+}
+
+fn headers(head: &[u8]) -> Result<Source<'_>> {
+    if head.len() > MAX_HEAD {
+        return Err(Error::Unsupported);
+    }
+    let source = MessageParser::default()
+        .parse_headers(head)
+        .ok_or(Error::Unsupported)?;
+    let mut seen = std::collections::HashSet::new();
+    for header in source.headers() {
+        if matches!(
+            header.name,
+            HeaderName::ContentType
+                | HeaderName::ContentDisposition
+                | HeaderName::ContentTransferEncoding
+                | HeaderName::Subject
+                | HeaderName::InReplyTo
+                | HeaderName::References
+                | HeaderName::MessageId
+        ) && !seen.insert(header.name.id())
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(source)
+}
+
+fn plain(source: &Source<'_>) -> bool {
+    !source
+        .content_disposition()
+        .is_some_and(|d| d.is_attachment())
+        && source.content_type().is_none_or(|t| {
+            t.ctype().eq_ignore_ascii_case("text")
+                && t.subtype().is_some_and(|s| s.eq_ignore_ascii_case("plain"))
+        })
+}
+
+pub(crate) fn check_graph_envelope(item: &Value, account: &Account) -> Result<()> {
+    // Some mailboxes omit sender properties in the draft resource. The MIME
+    // source must always identify the mailbox, including in that case.
+    for field in ["from", "sender"] {
+        if !item[field].is_null()
+            && !item[field]["emailAddress"]["address"]
+                .as_str()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&account.email))
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    if (!item["replyTo"].is_null() && !item["replyTo"].as_array().is_some_and(Vec::is_empty))
+        || !item["body"]["contentType"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("text"))
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 /// Compares what the recipients would get: addresses, subject, text and files.
 /// IDs, thread, schedule, file types and trailing space are not compared.
 pub fn same_draft(a: &Draft, b: &Draft) -> bool {

@@ -1,7 +1,7 @@
 //! The network is never called with the store locked. Every durable claim is
 //! settled, even when the local parent disappeared or the request was cancelled.
 use super::*;
-use spoke_model::Draft;
+use spoke_model::{Draft, Message};
 use spoke_store::{Delivery, DraftOutcome, DraftSync, SendOutcome};
 
 fn retry_at(e: Remote) -> i64 {
@@ -62,6 +62,7 @@ fn inspect<T: Transport>(
     client: &Client<T>,
     remote: Option<&str>,
     internet_id: &str,
+    parent: Option<&Message>,
     ours: impl Fn(&Draft) -> bool,
 ) -> spoke_sync::Result<RemoteDraft> {
     let known = remote
@@ -75,7 +76,9 @@ fn inspect<T: Transport>(
     let latest = found.ok_or(Remote::NotFound)?;
     // Providers also give an untouched draft a new revision.
     if known.as_ref() != Some(&latest) {
-        let copy = client.get_draft(&latest).map_err(compare_error)?;
+        let copy = client
+            .draft_for_comparison(&latest, parent)
+            .map_err(compare_error)?;
         if !ours(&copy) {
             return Err(Remote::Conflict);
         }
@@ -88,6 +91,7 @@ fn inspect<T: Transport>(
 fn preflight<T: Transport>(
     client: &Client<T>,
     job: &Delivery,
+    parent: Option<&Message>,
     cancel: &Cancel,
 ) -> spoke_sync::Result<Option<SendOutcome>> {
     if client.reconcile(&job.internet_id)?.is_some() {
@@ -96,16 +100,18 @@ fn preflight<T: Transport>(
     // Another client can send the copy of the draft at any time, and no
     // provider lets us rule that out while we submit. Look at it last.
     if let Some(copy) = &job.copy {
-        let state = inspect(client, copy.remote.as_deref(), &copy.internet_id, |d| {
-            copy.wrote_draft(d)
-        });
+        let state = inspect(
+            client,
+            copy.remote.as_deref(),
+            &copy.internet_id,
+            parent,
+            |d| copy.wrote_draft(d),
+        );
         match state {
             Ok(_) => {}
-            // An upload that failed offline leaves the same doubt as one whose
-            // answer was lost. Without any trace of a copy the message goes
-            // out, or everything written offline would wait for the user.
-            Err(Remote::NotFound)
-                if copy.remote.is_none() && client.reconcile(&copy.internet_id)?.is_none() => {}
+            // The outbox includes a copy only after a known or possible upload.
+            // A second client may have sent that copy with a new Message-ID.
+            // An empty search cannot justify submitting a second message.
             Err(Remote::NotFound) => return Ok(Some(SendOutcome::Missing)),
             Err(Remote::Conflict) => return Ok(Some(SendOutcome::Conflict)),
             Err(e) => return Err(e),
@@ -236,9 +242,9 @@ impl Engine {
             options.pixel_url = None;
         }
         let mut included_image = false;
-        // Only a provider refusal or a failed preflight permits an automatic
-        // retry. All transport errors after submission become Ambiguous.
-        let result = match preflight(client, &job, cancel) {
+        // Only a failed preflight, local connection failure or definite
+        // provider refusal permits retry. A lost response stays ambiguous.
+        let result = match preflight(client, &job, parent.as_ref(), cancel) {
             Ok(Some(outcome)) => Ok(outcome),
             Ok(None) => {
                 included_image = options.pixel_url.is_some();
@@ -419,10 +425,44 @@ impl Engine {
                 .map(Some)
                 .map_err(|_| Remote::Ambiguous)
         };
+        let (parent, link) = {
+            let state = self.lock().map_err(|_| Remote::Conflict)?;
+            let m = state
+                .store
+                .mailbox(id)
+                .map_err(|_| Remote::AccountMismatch)?;
+            if job.discard {
+                (None, m.draft_link(job, None).map_err(|_| Remote::Conflict)?)
+            } else {
+                let parent = compose::parent(m, item).map_err(|_| Remote::Conflict)?;
+                let stamp = spoke_sync::reply_stamp(parent.as_ref())?;
+                if !job.check && item.draft.thread_id.is_some() {
+                    m.draft_link(job, Some(stamp))
+                        .map_err(|_| Remote::Conflict)?;
+                }
+                (parent, Some(stamp))
+            }
+        };
+        let compare = |reference: &RemoteDraft| {
+            let stamp = match link {
+                Some(stamp) => stamp,
+                None if item.draft.thread_id.is_none() => spoke_sync::reply_stamp(None)?,
+                // A legacy cleanup can still delete an unchanged revision by
+                // reference, but cannot establish that a changed reply is ours.
+                None => return Err(Remote::Conflict),
+            };
+            client
+                .compare_draft_copy(reference, stamp)
+                .map_err(compare_error)
+        };
         if job.check {
-            let latest = inspect(client, job.remote.as_deref(), &item.internet_id, |d| {
-                job.wrote_draft(d)
-            })?;
+            let latest = inspect(
+                client,
+                job.remote.as_deref(),
+                &item.internet_id,
+                parent.as_ref(),
+                |d| job.wrote_draft(d),
+            )?;
             return encode(&latest);
         }
         let mut old = job
@@ -443,22 +483,12 @@ impl Engine {
                     Remote::Ambiguous
                 });
             };
-            let copy = client.get_draft(&reference).map_err(compare_error)?;
+            let copy = compare(&reference)?;
             if !job.wrote_draft(&copy) {
                 return Err(Remote::Conflict);
             }
             old = Some(reference);
         }
-        let parent = if job.discard {
-            None
-        } else {
-            let state = self.lock().map_err(|_| Remote::Conflict)?;
-            let m = state
-                .store
-                .mailbox(id)
-                .map_err(|_| Remote::AccountMismatch)?;
-            compose::parent(m, item).map_err(|_| Remote::Invalid)?
-        };
         let write = |reference: Option<&RemoteDraft>| {
             if cancel.load(Ordering::Acquire) {
                 return Err(Remote::Offline);
@@ -483,7 +513,7 @@ impl Engine {
                         Err(Remote::NotFound)
                     };
                 };
-                let copy = client.get_draft(&latest).map_err(compare_error)?;
+                let copy = compare(&latest)?;
                 if !job.discard && spoke_sync::same_draft(&item.draft, &copy) {
                     return encode(&latest);
                 }

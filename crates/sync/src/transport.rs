@@ -259,7 +259,17 @@ impl Transport for Http {
             }
             *request.timeout_mut() = Some(remaining.min(Duration::from_secs(90)));
         }
-        let reply = self.inner.execute(request).map_err(|_| Error::Offline)?;
+        let writing = request.method() != Method::GET;
+        let reply = self.inner.execute(request).map_err(|error| {
+            // Redirects and retries are disabled. A connection failure is the
+            // only network error that proves a write never reached this host.
+            // A timeout waiting for a response is still ambiguous.
+            if writing && error.is_connect() {
+                Error::NotConnected
+            } else {
+                Error::Offline
+            }
+        })?;
         let status = reply.status().as_u16();
         let retry_after = reply
             .headers()

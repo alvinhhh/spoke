@@ -226,7 +226,7 @@ pub(crate) fn message_id(id: &str) -> Result<&str> {
 
 /// Checks an ID from received mail, where many senders ignore the grammar. An ID
 /// that cannot be repeated is left out, but one with controls fails the reply.
-fn parent_id(id: &str) -> Result<Option<&str>> {
+pub(super) fn parent_id(id: &str) -> Result<Option<&str>> {
     if id.contains(breaks_line) {
         return Err(Error::Invalid);
     }
@@ -242,7 +242,7 @@ fn parent_id(id: &str) -> Result<Option<&str>> {
 }
 
 /// Returns the IDs that link a reply to its thread, oldest first.
-fn references(parent: &Message) -> Result<Vec<&str>> {
+pub(super) fn references(parent: &Message) -> Result<Vec<&str>> {
     let mut ids = Vec::new();
     for id in &parent.references {
         ids.extend(parent_id(id)?);

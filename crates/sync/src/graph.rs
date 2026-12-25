@@ -68,7 +68,7 @@ const STATE: [&str; 7] = [
 /// Loaded only for a message whose content is unavailable.
 const ENVELOPE: &str = "id,subject,from,sender,toRecipients,ccRecipients,replyTo";
 const DRAFT: &str = "id,isDraft,changeKey,parentFolderId";
-const DRAFT_CONTENT: &str = "id,isDraft,changeKey,parentFolderId,conversationId,subject,body,toRecipients,ccRecipients,bccRecipients";
+const DRAFT_CONTENT: &str = "id,isDraft,changeKey,parentFolderId,conversationId,from,sender,replyTo,subject,body,toRecipients,ccRecipients,bccRecipients";
 /// Mail emptied from Deleted Items stays readable by ID in this hidden folder.
 const RECOVERABLE: &str = "recoverableitemsdeletions";
 /// Message searches end here without telling that there are more matches.
@@ -771,7 +771,11 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    pub(super) fn graph_get(&self, reference: &RemoteDraft) -> Result<Draft> {
+    pub(super) fn graph_get(
+        &self,
+        reference: &RemoteDraft,
+        purpose: drafts::Purpose,
+    ) -> Result<Draft> {
         // Revision and content come from the same reply and cannot diverge.
         let req = self
             .request(Method::GET, &["messages", &reference.id])?
@@ -788,10 +792,16 @@ impl<T: Transport> Client<T> {
         }
         let mut draft = drafts::from_graph(&item)?;
         // Only the MIME form shows reply headers. Edits do not change them.
-        let source = self.graph_source(&reference.id)?;
-        let source = source
-            .and_then(|raw| parse_mime(&raw).ok())
+        let raw = self
+            .graph_source(&reference.id)?
             .ok_or(Error::Unsupported)?;
+        if let drafts::Purpose::Compare(stamp) = purpose {
+            // The JSON body was requested as text and cannot prove that a
+            // second client did not add formatting or an HTML alternative.
+            drafts::check_graph_envelope(&item, &self.account)?;
+            drafts::check_source(&raw, &self.account, stamp)?;
+        }
+        let source = parse_mime(&raw).map_err(|_| Error::Unsupported)?;
         if drafts::is_reply(&source) {
             draft.thread_id = Some(required(&item, "conversationId")?.into());
         }

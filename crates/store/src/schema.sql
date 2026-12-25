@@ -74,6 +74,11 @@ CREATE TABLE IF NOT EXISTS draft_copies (
     doubt INTEGER NOT NULL DEFAULT 0, written TEXT NOT NULL DEFAULT '[]',
     tries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, rejected INTEGER
 );
+-- Verify a reply after discard without retaining its parent headers.
+CREATE TABLE IF NOT EXISTS draft_links (
+    draft TEXT PRIMARY KEY REFERENCES draft_copies(draft) ON UPDATE CASCADE ON DELETE CASCADE,
+    stamp BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS retired (draft TEXT PRIMARY KEY);
 
 -- Mail known before a cursor gap may have moved or been deleted. A message

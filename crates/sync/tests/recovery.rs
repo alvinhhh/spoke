@@ -273,6 +273,8 @@ fn failing_content_is_skipped_only_on_request_and_while_metadata_loads() {
         vec![
             Err(Error::Offline),
             Err(Error::Offline),
+            Err(Error::WindowClosed),
+            Err(Error::AccountMismatch),
             reply(401, ""),
             reply(429, ""),
             reply(404, ""),
@@ -281,6 +283,8 @@ fn failing_content_is_skipped_only_on_request_and_while_metadata_loads() {
     let client = client.skip_failing_content();
     for error in [
         Error::Offline,
+        Error::WindowClosed,
+        Error::AccountMismatch,
         Error::Unauthorized,
         Error::RateLimited { retry_after: 60 },
         Error::NotFound,

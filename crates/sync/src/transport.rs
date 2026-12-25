@@ -10,13 +10,14 @@ use spoke_model::Provider;
 use std::{
     fmt,
     io::Read,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use url::Url;
 use zeroize::Zeroizing;
 
 pub use reqwest::Method;
 pub(crate) const GMAIL: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+pub(crate) const GOOGLE_USERINFO: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 pub(crate) const GRAPH: &str = "https://graph.microsoft.com/v1.0/me";
 const MAX_RESPONSE: usize = 56 * 1024 * 1024;
 
@@ -152,6 +153,7 @@ pub struct Http {
     provider: Provider,
     inner: blocking::Client,
     bearer: HeaderValue,
+    pub(crate) deadline: Option<Instant>,
 }
 
 impl Http {
@@ -177,6 +179,7 @@ impl Http {
             provider,
             inner,
             bearer,
+            deadline: None,
         })
     }
 }
@@ -197,6 +200,22 @@ fn retry_seconds(s: &str) -> Option<u64> {
 impl Http {
     fn prepare(&self, req: Request) -> Result<blocking::Request> {
         // Enforce the destination again immediately before adding credentials.
+        if self.provider == Provider::Gmail && req.url.as_str() == GOOGLE_USERINFO {
+            if req.method != Method::GET
+                || !req.body.is_empty()
+                || req.content_type.is_some()
+                || req.prefer.is_some()
+                || req.if_match.is_some()
+            {
+                return Err(Error::Invalid);
+            }
+            return self
+                .inner
+                .get(GOOGLE_USERINFO)
+                .header(AUTHORIZATION, self.bearer.clone())
+                .build()
+                .map_err(|_| Error::Invalid);
+        }
         let rest = req
             .url
             .as_str()
@@ -226,10 +245,16 @@ impl Http {
 
 impl Transport for Http {
     fn execute(&self, req: Request) -> Result<Response> {
-        let reply = self
-            .inner
-            .execute(self.prepare(req)?)
-            .map_err(|_| Error::Offline)?;
+        let mut request = self.prepare(req)?;
+        if let Some(deadline) = self.deadline {
+            // No bytes have been sent yet. The distinction matters for POSTs.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining < Duration::from_millis(150) {
+                return Err(Error::WindowClosed);
+            }
+            *request.timeout_mut() = Some(remaining.min(Duration::from_secs(90)));
+        }
+        let reply = self.inner.execute(request).map_err(|_| Error::Offline)?;
         let status = reply.status().as_u16();
         let retry_after = reply
             .headers()
@@ -366,6 +391,14 @@ pub(crate) fn gone(e: Error) -> Error {
 mod tests {
     use super::*;
     #[test]
+    fn a_closed_background_window_stops_before_any_network_io() {
+        let mut http = Http::new(Provider::Graph, "synthetic".into()).unwrap();
+        http.deadline = Some(Instant::now());
+        let request = Request::endpoint(Provider::Graph, Method::GET, &["messages"]).unwrap();
+        assert!(matches!(http.execute(request), Err(Error::WindowClosed)));
+    }
+
+    #[test]
     fn bearer_is_sensitive_and_bound_to_its_provider() {
         let http = Http::new(Provider::Graph, "synthetic".into()).unwrap();
         let request = http
@@ -389,6 +422,31 @@ mod tests {
             Http::new(Provider::Gmail, "bad\r\nvalue".into()),
             Err(Error::Unauthorized)
         ));
+    }
+    #[test]
+    fn google_identity_is_a_single_read_only_endpoint() {
+        let google = Http::new(Provider::Gmail, "synthetic".into()).unwrap();
+        let graph = Http::new(Provider::Graph, "synthetic".into()).unwrap();
+        let request =
+            |method: Method, path: &str| Request::from_url(method, Url::parse(path).unwrap());
+        let login = google
+            .prepare(request(Method::GET, GOOGLE_USERINFO))
+            .unwrap();
+        assert!(login.headers()[AUTHORIZATION].is_sensitive());
+        assert!(
+            graph
+                .prepare(request(Method::GET, GOOGLE_USERINFO))
+                .is_err()
+        );
+        assert!(
+            google
+                .prepare(request(Method::POST, GOOGLE_USERINFO))
+                .is_err()
+        );
+        for suffix in ["?source=test", "/mail", "#fragment", ".test"] {
+            let path = format!("{GOOGLE_USERINFO}{suffix}");
+            assert!(google.prepare(request(Method::GET, &path)).is_err());
+        }
     }
     fn reply(status: u16, body: &str) -> Result<Response> {
         Ok(Response {

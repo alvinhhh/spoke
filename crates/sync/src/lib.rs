@@ -28,6 +28,9 @@ pub enum Error {
     Forbidden,
     #[error("Mail provider unreachable")]
     Offline,
+    /// A local background window closed before a request was dispatched.
+    #[error("Background refresh paused")]
+    WindowClosed,
     #[error("Mail provider rate limit")]
     RateLimited { retry_after: u64 },
     #[error("Sync cursor expired")]
@@ -128,7 +131,7 @@ fn undecided(e: Error) -> Error {
     }
 }
 
-fn profile_with(t: &impl Transport, p: Provider) -> Result<Profile> {
+fn profile_with(t: &impl Transport, p: Provider, bind_subject: bool) -> Result<Profile> {
     let request = match p {
         Provider::Gmail => Request::endpoint(p, Method::GET, &["profile"])?,
         Provider::Graph => Request::endpoint(p, Method::GET, &[])?
@@ -139,8 +142,24 @@ fn profile_with(t: &impl Transport, p: Provider) -> Result<Profile> {
     let profile = match p {
         Provider::Gmail => {
             let email = required(&v, "emailAddress")?.to_owned();
+            // Workspace addresses can be reassigned. Get the immutable
+            // subject from Google with exactly the same access token as
+            // users.getProfile, never from an unverified local token.
+            let id = if bind_subject {
+                let url =
+                    url::Url::parse(transport::GOOGLE_USERINFO).map_err(|_| Error::Invalid)?;
+                let data = transport::checked(t.execute(Request::from_url(Method::GET, url))?)?;
+                let info: Value = serde_json::from_slice(&data).map_err(|_| Error::Protocol)?;
+                let id = required(&info, "sub")?;
+                if id.len() > 255 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(Error::Protocol);
+                }
+                id.into()
+            } else {
+                email.clone()
+            };
             Profile {
-                id: email.clone(),
+                id,
                 name: email.clone(),
                 email,
             }
@@ -159,12 +178,23 @@ fn profile_with(t: &impl Transport, p: Provider) -> Result<Profile> {
 
 impl Client<Http> {
     pub fn profile(provider: Provider, access_token: String) -> Result<Profile> {
-        profile_with(&Http::new(provider, access_token)?, provider)
+        profile_with(&Http::new(provider, access_token)?, provider, true)
     }
     /// Checks the address only. Use `new_bound` once the profile ID is known.
     pub fn new(account: Account, access_token: String) -> Result<Self> {
         let http = Http::new(account.provider, access_token)?;
         Self::with_transport(account, http)
+    }
+    /// Limit every HTTP call, including profile checks, to a single wake window.
+    pub fn background(
+        account: Account,
+        access_token: String,
+        expected_profile_id: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Self> {
+        let mut http = Http::new(account.provider, access_token)?;
+        http.deadline = Some(deadline);
+        Self::with_transport_bound(account, http, expected_profile_id)
     }
     /// Loads the profile for this token and requires the stored profile ID as well as
     /// the account address. An address can be reassigned to another mailbox.
@@ -195,12 +225,8 @@ impl<T: Transport> Client<T> {
         if account.sample || account.id.is_empty() || expected.is_some_and(str::is_empty) {
             return Err(Error::AccountMismatch);
         }
-        let profile = profile_with(&transport, account.provider)?;
-        let bound = expected.is_none_or(|id| match account.provider {
-            // The Gmail profile has no other ID than its address.
-            Provider::Gmail => profile.id.eq_ignore_ascii_case(id),
-            Provider::Graph => profile.id == id,
-        });
+        let profile = profile_with(&transport, account.provider, expected.is_some())?;
+        let bound = expected.is_none_or(|id| profile.id == id);
         if !bound || !profile.email.eq_ignore_ascii_case(&account.email) {
             return Err(Error::AccountMismatch);
         }
@@ -216,8 +242,13 @@ impl<T: Transport> Client<T> {
     /// an unknown reason while its metadata loads. The provider may still recover,
     /// so use this for a single page that has failed repeatedly, not by default.
     pub fn skip_failing_content(mut self) -> Self {
-        self.skip_failing = true;
+        self.set_content_retry(true);
         self
+    }
+
+    /// A client can serve multiple folders within one background refresh.
+    pub fn set_content_retry(&mut self, repeated_failure: bool) {
+        self.skip_failing = repeated_failure;
     }
 
     fn request(&self, method: Method, path: &[&str]) -> Result<Request> {
@@ -237,8 +268,14 @@ impl<T: Transport> Client<T> {
     fn content(&self, req: Request) -> Result<Option<Vec<u8>>> {
         match transport::content(self.transport.execute(req)) {
             Err(e) if self.skip_failing => match e {
-                Error::Unauthorized | Error::RateLimited { .. } | Error::NotFound => Err(e),
-                _ => Ok(None),
+                // A broken transfer can still have readable headers. The
+                // metadata request must succeed before advancing the cursor.
+                Error::Server
+                | Error::Protocol
+                | Error::Forbidden
+                | Error::Offline
+                | Error::Invalid => Ok(None),
+                _ => Err(e),
             },
             other => other,
         }
@@ -246,7 +283,10 @@ impl<T: Transport> Client<T> {
 
     /// Sends a write once. Only an explicit refusal proves that nothing changed.
     fn submit(&self, req: Request) -> Result<Vec<u8>> {
-        let response = self.transport.execute(req).map_err(|_| Error::Ambiguous)?;
+        let response = self.transport.execute(req).map_err(|e| match e {
+            Error::WindowClosed => e,
+            _ => Error::Ambiguous,
+        })?;
         transport::checked(response).map_err(|e| match e {
             Error::Unauthorized
             | Error::Forbidden

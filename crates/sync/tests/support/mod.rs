@@ -103,6 +103,14 @@ fn check(r: &Request) {
         // Without immutable IDs a moved message would look like a new one.
         "graph.microsoft.com" => assert!(r.prefer().unwrap().contains("IdType=\"ImmutableId\"")),
         "gmail.googleapis.com" => assert_eq!(r.prefer(), None),
+        "openidconnect.googleapis.com" => {
+            assert_eq!(
+                r.url().as_str(),
+                "https://openidconnect.googleapis.com/v1/userinfo"
+            );
+            assert_eq!(r.method().as_str(), "GET");
+            assert!(r.body().is_empty());
+        }
         other => panic!("unexpected host {other}"),
     }
 }

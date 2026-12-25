@@ -48,9 +48,21 @@ fn a_bound_client_requires_the_stored_id_and_the_address() {
         ok(json!({"id":id,"mail":address,"emailAddress":address,"historyId":"1"}))
     };
     let connect = |provider, expected: &str, reply| {
-        let script = Script::new(vec![reply]);
+        let mut calls = vec![reply];
+        if provider == Gmail {
+            calls.push(ok(json!({"sub":"google-1"})));
+        }
+        let count = calls.len();
+        let script = Script::new(calls);
         let result = Client::with_transport_bound(account(provider), script.clone(), expected);
-        assert_eq!(script.done().len(), 1);
+        let sent = script.done();
+        assert_eq!(sent.len(), count);
+        if provider == Gmail {
+            assert_eq!(
+                sent[1].url().as_str(),
+                "https://openidconnect.googleapis.com/v1/userinfo"
+            );
+        }
         result.map(drop)
     };
     let me = "me@example.test";
@@ -58,14 +70,18 @@ fn a_bound_client_requires_the_stored_id_and_the_address() {
         connect(Graph, "subject", profile("subject", "ME@example.test")),
         Ok(())
     );
-    assert_eq!(connect(Gmail, "Me@Example.test", profile("", me)), Ok(()));
+    assert_eq!(
+        connect(Gmail, "google-1", profile("", "ME@example.test")),
+        Ok(())
+    );
     for (provider, expected, id, address) in [
         // The same address now belongs to another mailbox, or the reverse.
         (Graph, "subject", "other", me),
         (Graph, "subject", "Subject", me),
         (Graph, "subject", "subject", "new@example.test"),
-        (Gmail, "new@example.test", "", me),
-        (Gmail, me, "", "new@example.test"),
+        (Gmail, "google-2", "", me),
+        (Gmail, "Google-1", "", me),
+        (Gmail, "google-1", "", "new@example.test"),
     ] {
         assert_eq!(
             connect(provider, expected, profile(id, address)),

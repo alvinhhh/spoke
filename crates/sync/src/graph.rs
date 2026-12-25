@@ -50,6 +50,10 @@ fn values(v: &Value) -> Result<&[Value]> {
 // Graph can return mailFolders('id') or mailFolders/id for the same collection.
 // Compare only structural segments without case, preserving the case of IDs.
 fn continuation(s: &str, expected: &Url) -> Result<Url> {
+    checked_link(s, expected, false)
+}
+
+fn checked_link(s: &str, expected: &Url, stored_delta: bool) -> Result<Url> {
     if s.len() > 32768
         || s.contains(char::is_control)
         || !s.starts_with("https://graph.microsoft.com/v1.0/me/")
@@ -85,7 +89,25 @@ fn continuation(s: &str, expected: &Url) -> Result<Url> {
         }
         Ok(out)
     }
-    if segments(&url)? != segments(expected)? {
+    let actual = segments(&url)?;
+    let wanted = segments(expected)?;
+    if actual != wanted {
+        // Only a previously persisted delta may refer to a folder that
+        // changed identity. Never follow its link. Start a new listing.
+        if stored_delta
+            && actual.len() == 6
+            && wanted.len() == 6
+            && actual[..3] == wanted[..3]
+            && actual[2] == "mailfolders"
+            && actual[4..] == ["messages", "delta"]
+            && actual[4..] == wanted[4..]
+            && !actual[3].is_empty()
+            && actual[3]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_=".contains(&b))
+        {
+            return Err(Error::Expired);
+        }
         return Err(Error::Protocol);
     }
     Ok(url)
@@ -424,7 +446,7 @@ impl<T: Transport> Client<T> {
         let expected = base.url.clone();
         let req = match next {
             None => base,
-            Some(link) => Request::from_url(Method::GET, continuation(link, &expected)?),
+            Some(link) => Request::from_url(Method::GET, checked_link(link, &expected, delta)?),
         }
         .page_size(limit);
         let current = req.url.clone();

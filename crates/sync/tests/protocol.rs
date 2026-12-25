@@ -247,10 +247,22 @@ fn graph_refuses_untrusted_and_cross_collection_links() {
     ] {
         assert_eq!(c.search("renewal", Some(link), 25), Err(Error::Protocol));
     }
+    // A changed folder ID invalidates a stored checkpoint. No request
+    // follows it, nor may another collection serve as its replacement.
     assert_eq!(
         c.changes("inboxid=", Some(DELTA), None, 10),
-        Err(Error::Protocol)
+        Err(Error::Expired)
     );
+    for invalid in [
+        "https://graph.microsoft.com/v1.0/me/sendMail?$skip=1",
+        "https://graph.microsoft.com.evil.test/v1.0/me/mailFolders/else/messages/delta?$skiptoken=1",
+        "https://graph.microsoft.com/v1.0/me/mailFolders/%2F/messages/delta?$skiptoken=1",
+    ] {
+        assert_eq!(
+            c.changes("inboxid=", Some(invalid), None, 10),
+            Err(Error::Protocol)
+        );
+    }
     for id in [".", "..", "../sendMail", "a/b", "?x", "%2e%2e"] {
         assert_eq!(c.message(id), Err(Error::Invalid));
     }

@@ -1,3 +1,5 @@
+mod address;
+pub(super) use address::address_offer;
 mod delivery;
 mod search;
 mod standard;
@@ -125,7 +127,10 @@ pub(super) fn record_result(
     }
     m.set(
         "offline",
-        &matches!(result, Err(Error::Offline | Error::Unauthorized)),
+        &matches!(
+            result,
+            Err(Error::Offline | Error::Unauthorized | Error::AddressChanged)
+        ),
     )?;
     if result.is_ok() {
         m.clear("retryAfter")?;
@@ -206,6 +211,16 @@ impl Engine {
             return Err(Error::Invalid);
         }
         let p = Client::profile(provider, token)?;
+        self.accept_profile(provider, p, expected, cancel)
+    }
+
+    fn accept_profile(
+        &self,
+        provider: Provider,
+        p: spoke_sync::Profile,
+        expected: Option<String>,
+        cancel: &Cancel,
+    ) -> Result<Value> {
         let id = identity(provider, &p.id);
         if expected.as_ref().is_some_and(|e| *e != id) {
             return Err(Error::WrongAccount);
@@ -216,11 +231,30 @@ impl Engine {
             s.store.mailbox(&id)?;
         }
         if s.store.accounts().iter().any(|old| {
-            old.provider == provider && old.id != id && old.email.eq_ignore_ascii_case(&p.email)
+            old.provider == provider
+                && old.id != id
+                && std::iter::once(&old.email)
+                    .chain(&old.aliases)
+                    .any(|addr| addr.eq_ignore_ascii_case(&p.email))
         }) {
             // A different person now owns this address. Never merge their
             // credentials or cached data with the previous mailbox.
             return Err(Error::WrongAccount);
+        }
+        if let Ok(m) = s.store.mailbox(&id) {
+            if m.account.sample
+                || m.account.provider != provider
+                || m.get::<String>("subject")?
+                    .is_some_and(|subject| subject != p.id)
+            {
+                return Err(Error::WrongAccount);
+            }
+            if !m.account.email.eq_ignore_ascii_case(&p.email) {
+                address::offer(m, &p)?;
+                s.changed(vec![]);
+                return Err(Error::AddressChanged);
+            }
+            m.clear("addressChange")?;
         }
         let a = Account {
             id: id.clone(),
@@ -248,7 +282,7 @@ impl Engine {
         cancel: &Cancel,
     ) -> Result<Value> {
         let token = Zeroizing::new(token);
-        let (account, generation, subject) = {
+        let (account, generation, subject, pending) = {
             let s = self.lock()?;
             let m = s.store.mailbox(id)?;
             if m.account.sample || m.account.provider.is_standard() {
@@ -261,6 +295,7 @@ impl Engine {
             if identity(m.account.provider, &subject) != id {
                 return Err(Error::WrongAccount);
             }
+            let pending = address::address_offer(m)?.map(|offer| offer.challenge);
             if !self
                 .busy
                 .lock()
@@ -269,7 +304,7 @@ impl Engine {
             {
                 return Err(Error::Conflict);
             }
-            (m.account.clone(), m.generation.clone(), subject)
+            (m.account.clone(), m.generation.clone(), subject, pending)
         };
         let _lease = Lease(&self.busy, id.to_owned());
         let refreshing = query.is_none();
@@ -297,6 +332,13 @@ impl Engine {
         })();
         let s = self.lock()?;
         record_result(&s, id, &generation, &result)?;
+        // A newer interactive login may have offered a different address while
+        // this request was in progress. Only clear the offer we started with.
+        if result.is_ok()
+            && let Some(prior) = pending
+        {
+            address::clear_matching(s.store.mailbox(id)?, &prior)?;
+        }
         if refreshing {
             record_refresh(s.store.mailbox(id)?, &result)?;
         }

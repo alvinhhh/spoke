@@ -32,7 +32,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | save | draft:Draft | persisted Draft. Increment revision on every edit before saving. Stale revisions are rejected. |
 | drafts | accountId? | Draft[] |
 | discard | accountId, draftId | null |
-| queue | draft:Draft | Outbox item. Confirm explicitly. Sample sends are simulations. |
+| queue | draft:Draft, sender:String | Return the From address shown in the composer with explicit approval. A missing or changed address blocks delivery. Only simulations accept an omitted address. |
 | outbox | accountId? | Outbox item[] |
 | cancelSend | accountId, draftId | recovered Draft before pickup |
 | tick | | null. Process local due work. |
@@ -60,6 +60,10 @@ A Page is {rows:Row[],more:Bool,incomplete:Bool,offline:Bool,version:Long}. A Ro
 For first-run smoke tests, use an isolated directory. Call sample, list(limit 2), thread, mutate(archive), undo, list, compose(reply), save, close and reopen, drafts. First row is work/quote, corrected price USD 650. Personal/renewal is in newsletters and searchable across accounts. Never pass real credentials into sample mode.
 
 ## Draft recovery and sending identity
+
+A Gmail or Microsoft provider profile can return `addressChanged` for the original subject after a rename. Interactive sign-in is required to create the offer. Fetch `status` for that mailbox. If `addressChange` is present, display `previousAddress` and `newAddress` together. Only on explicit confirmation send `confirmAddress` with that same `accountId`, `previousAddress`, `newAddress` and `challenge`. The offer expires at `expiresAt`, 15 minutes after verification. Retry `syncBusy` once sync ends. A conflict needs a fresh sign-in. Reload the accounts and From addresses before reconnecting.
+
+Queued messages stop for review. Uncertain attempts remain on hold until reconciled. The old address is excluded from reply-all recipients on older correspondence. It gives no current send-as rights. For a self-copy from a previous identity with no matching Sent evidence, the composer leaves recipients empty for manual addressing. A new owner of that address receives a separate encrypted mailbox.
 
 Use `draftRows` with an optional accountId, limit and offset to get compact rows, with no body or attachment bytes. Use `openDraft` with accountId and draftId for the full editable draft. Resolve the sender with `identity` using accountId and draft. A `chooseSender` response requires an explicit authorized sender on a new compose call. Use `signature` with accountId and text to update future drafts.
 

@@ -447,3 +447,52 @@ fn late_draft_sync_cannot_mark_another_accounts_edit_synced() {
     assert_eq!(next.remote.as_deref(), Some("personal-remote"));
     assert_eq!(misrouted, Err(Error::WrongAccount));
 }
+
+#[test]
+fn blocked_file_of_removed_mailbox_does_not_lock_out_the_other_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(dir.path());
+    let work = store.mailbox("work").unwrap();
+    save(work, &draft());
+    let personal = store.mailbox("personal").unwrap();
+    let old_account = personal.account.clone();
+    let generation = personal.generation.clone();
+    // A directory cannot be unlinked by remove_file, even as an administrator.
+    // The WAL database itself remains open and usable until the removal.
+    let leftover = dir.path().join(format!("{generation}.db-journal"));
+    std::fs::create_dir(&leftover).unwrap();
+    std::fs::write(leftover.join("keep"), b"untouched").unwrap();
+    assert!(matches!(
+        store.remove("personal", false),
+        Err(Error::Storage)
+    ));
+    assert!(store.mailbox("personal").is_err());
+    drop(store);
+
+    let mut store = Store::open(dir.path(), &KEY).unwrap();
+    assert!(store.mailbox("personal").is_err());
+    assert_eq!(
+        store
+            .mailbox("work")
+            .unwrap()
+            .draft("edit")
+            .unwrap()
+            .unwrap()
+            .body,
+        draft().body
+    );
+    assert!(leftover.join("keep").exists());
+    store.register(old_account).unwrap();
+    assert_ne!(store.mailbox("personal").unwrap().generation, generation);
+    store.remove("personal", false).unwrap();
+    drop(store);
+
+    // Retry the old generation, and forget it only after the file is gone.
+    std::fs::remove_dir_all(&leftover).unwrap();
+    std::fs::write(&leftover, b"released").unwrap();
+    drop(Store::open(dir.path(), &KEY).unwrap());
+    assert!(!leftover.exists());
+    std::fs::write(&leftover, b"no longer owned").unwrap();
+    drop(Store::open(dir.path(), &KEY).unwrap());
+    assert!(leftover.exists());
+}

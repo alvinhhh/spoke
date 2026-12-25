@@ -107,10 +107,43 @@ pub fn compose(
         } else {
             parent = Some(mail.id.clone());
             d.subject = prefix("Re", &mail.subject);
-            d.to = if mine(account, &mail.from) {
+            // An address may have belonged to this mailbox when the thread
+            // began. Avoid copying the new owner on replies to older mail.
+            let history = m.prior_primaries()?;
+            let before_rename = history.values().any(|until| mail.at <= *until);
+            let former = history.contains_key(&mail.from.to_ascii_lowercase());
+            let primary = mail.from.eq_ignore_ascii_case(&account.email);
+            // A recycled address can occur on either side of the rename.
+            // Trust this mailbox's outgoing copy even if the provider's
+            // Sent clock is ahead of the device clock at approval.
+            let authored = if primary && !before_rename {
+                true
+            } else if primary || former {
+                m.sent_copy(mail)?
+            } else {
+                mine(account, &mail.from)
+            };
+            let historical = |addr: &str| {
+                (authored && addr.eq_ignore_ascii_case(&mail.from))
+                    || history
+                        .get(&addr.to_ascii_lowercase())
+                        .is_some_and(|until| mail.at <= *until)
+            };
+            // Without a Sent copy a self-cc from an earlier identity could
+            // be either direction. Leave addressing to the person replying.
+            let ambiguous = !authored
+                && historical(&mail.from)
+                && mail
+                    .to
+                    .iter()
+                    .chain(&mail.cc)
+                    .any(|a| a.eq_ignore_ascii_case(&mail.from));
+            d.to = if ambiguous {
+                String::new()
+            } else if authored {
                 mail.to
                     .iter()
-                    .filter(|a| !mine(account, a))
+                    .filter(|a| !mine(account, a) && !historical(a))
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -119,10 +152,11 @@ pub fn compose(
             } else {
                 mail.reply_to.clone()
             };
-            if mode == Mode::ReplyAll {
+            if mode == Mode::ReplyAll && !ambiguous {
                 let mut cc = Vec::new();
                 for addr in mail.to.iter().chain(&mail.cc) {
                     if !mine(account, addr)
+                        && !historical(addr)
                         && !d
                             .to
                             .split(',')

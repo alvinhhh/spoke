@@ -6,6 +6,7 @@ mod operations;
 mod outbox;
 mod overview;
 pub mod pairing;
+mod primary;
 mod query;
 pub mod rules;
 pub mod tracking;
@@ -216,7 +217,9 @@ impl Store {
             boxes: BTreeMap::new(),
             _owner: std::sync::Arc::new(Owner(owner)),
         };
-        store.cleanup()?;
+        // Removal has already committed and discarded the mailbox key. A locked
+        // leftover must not keep the other mailboxes and their drafts offline.
+        store.cleanup(None)?;
         {
             let mut stmt = store
                 .catalog
@@ -247,6 +250,9 @@ impl Store {
                     },
                 );
             }
+        }
+        for id in store.boxes.keys().cloned().collect::<Vec<_>>() {
+            store.finish_primary(&id)?;
         }
         Ok(store)
     }
@@ -324,31 +330,40 @@ impl Store {
         )?;
         tx.execute("DELETE FROM accounts WHERE id=?1", [id])?;
         tx.commit()?;
-        self.boxes.remove(id);
+        let removed = self.boxes.remove(id).ok_or(Error::Storage)?.generation;
         self.catalog
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        self.cleanup()
+        self.cleanup(Some(&removed))
     }
-    fn cleanup(&self) -> Result<()> {
+
+    /// Keep failed removals in the journal. Report a file error to the caller
+    /// removing that mailbox, while still retrying every independent entry.
+    fn cleanup(&self, requested: Option<&str>) -> Result<()> {
         let entries = self
             .catalog
             .prepare("SELECT generation FROM cleanup")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut failed = false;
         for generation in entries {
             self.path(&generation)?;
+            let mut blocked = false;
             for suffix in ["", "-wal", "-shm", "-journal"] {
                 let path = self.dir.join(format!("{generation}.db{suffix}"));
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(Error::Storage),
+                    Err(_) => blocked = true,
                 }
             }
-            self.catalog
-                .execute("DELETE FROM cleanup WHERE generation=?1", [generation])?;
+            if blocked {
+                failed |= requested == Some(generation.as_str());
+            } else {
+                self.catalog
+                    .execute("DELETE FROM cleanup WHERE generation=?1", [generation])?;
+            }
         }
-        Ok(())
+        if failed { Err(Error::Storage) } else { Ok(()) }
     }
     pub fn mailbox(&self, id: &str) -> Result<&Mailbox> {
         self.boxes.get(id).ok_or(Error::WrongAccount)

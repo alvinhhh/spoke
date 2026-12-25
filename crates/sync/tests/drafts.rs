@@ -76,17 +76,24 @@ fn a_bound_client_requires_the_stored_id_and_the_address() {
         Ok(())
     );
     for (provider, expected, id, address) in [
-        // The same address now belongs to another mailbox, or the reverse.
+        // A different subject never qualifies for an address change.
         (Graph, "subject", "other", me),
         (Graph, "subject", "Subject", me),
-        (Graph, "subject", "subject", "new@example.test"),
+        (Graph, "subject", "other", "new@example.test"),
         (Gmail, "google-2", "", me),
         (Gmail, "Google-1", "", me),
-        (Gmail, "google-1", "", "new@example.test"),
+        (Gmail, "google-2", "", "new@example.test"),
     ] {
         assert_eq!(
             connect(provider, expected, profile(id, address)),
             Err(Error::AccountMismatch)
+        );
+    }
+    // A verified subject with a new primary still gets no usable client.
+    for (provider, expected) in [(Graph, "subject"), (Gmail, "google-1")] {
+        assert_eq!(
+            connect(provider, expected, profile(expected, "new@example.test")),
+            Err(Error::AddressChanged)
         );
     }
     assert_eq!(

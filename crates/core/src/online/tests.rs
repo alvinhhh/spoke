@@ -1,5 +1,6 @@
 //! Deterministic provider exchanges over the actual scheduler, store and adapter.
 //! Unlisted requests fail the test. The transport has no network fallback.
+mod address;
 mod graph;
 mod tracked_send;
 use super::*;

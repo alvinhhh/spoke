@@ -199,6 +199,12 @@ impl Engine {
             let Some(job) = m.claim(now())? else {
                 return Ok(());
             };
+            if job.draft.account_id != m.account.id
+                || !job.sender.eq_ignore_ascii_case(&m.account.email)
+            {
+                m.settle(&job, SendOutcome::Failed)?;
+                return Err(Error::WrongAccount);
+            }
             let Ok(parent) = compose::parent(m, &job) else {
                 m.settle(&job, SendOutcome::Failed)?;
                 return Ok(());

@@ -57,6 +57,8 @@ pub enum Error {
     Ambiguous,
     #[error("Mail account mismatch")]
     AccountMismatch,
+    #[error("Mail address changed")]
+    AddressChanged,
     #[error("Unsupported mail operation")]
     Unsupported,
 }
@@ -137,7 +139,12 @@ fn undecided(e: Error) -> Error {
     }
 }
 
-fn profile_with(t: &impl Transport, p: Provider, bind_subject: bool) -> Result<Profile> {
+fn profile_with(
+    t: &impl Transport,
+    p: Provider,
+    bind_subject: bool,
+    known: Option<&str>,
+) -> Result<Profile> {
     let request = match p {
         Provider::Imap | Provider::Pop3 => return Err(Error::Unsupported),
         Provider::Gmail => Request::endpoint(p, Method::GET, &["profile"])?,
@@ -175,18 +182,32 @@ fn profile_with(t: &impl Transport, p: Provider, bind_subject: bool) -> Result<P
         Provider::Graph => Profile {
             id: required(&v, "id")?.into(),
             email: required(&v, "mail")
-                .or_else(|_| required(&v, "userPrincipalName"))?
+                .or_else(|_| {
+                    // A sign-in name alone cannot establish an SMTP address or
+                    // authorize a rename. Only tolerate a match on an existing
+                    // mailbox with an independently verified subject.
+                    let upn = required(&v, "userPrincipalName")?;
+                    if bind_subject && known.is_some_and(|old| old.eq_ignore_ascii_case(upn)) {
+                        Ok(upn)
+                    } else {
+                        Err(Error::AccountMismatch)
+                    }
+                })?
                 .into(),
             name: v["displayName"].as_str().unwrap_or("").into(),
         },
     };
+    // External tenant guest UPNs are sign-in identifiers, not mailbox addresses.
+    if p == Provider::Graph && profile.email.to_ascii_lowercase().contains("#ext#@") {
+        return Err(Error::AccountMismatch);
+    }
     mime::address(&profile.email).map_err(|_| Error::Protocol)?;
     Ok(profile)
 }
 
 impl Client<Http> {
     pub fn profile(provider: Provider, access_token: String) -> Result<Profile> {
-        profile_with(&Http::new(provider, access_token)?, provider, true)
+        profile_with(&Http::new(provider, access_token)?, provider, true, None)
     }
     /// Checks the address only. Use `new_bound` once the profile ID is known.
     pub fn new(account: Account, access_token: String) -> Result<Self> {
@@ -233,10 +254,22 @@ impl<T: Transport> Client<T> {
         if account.sample || account.id.is_empty() || expected.is_some_and(str::is_empty) {
             return Err(Error::AccountMismatch);
         }
-        let profile = profile_with(&transport, account.provider, expected.is_some())?;
+        let profile = profile_with(
+            &transport,
+            account.provider,
+            expected.is_some(),
+            Some(&account.email),
+        )?;
         let bound = expected.is_none_or(|id| profile.id == id);
-        if !bound || !profile.email.eq_ignore_ascii_case(&account.email) {
+        if !bound {
             return Err(Error::AccountMismatch);
+        }
+        if !profile.email.eq_ignore_ascii_case(&account.email) {
+            return Err(if expected.is_some() {
+                Error::AddressChanged
+            } else {
+                Error::AccountMismatch
+            });
         }
         Ok(Self {
             account,

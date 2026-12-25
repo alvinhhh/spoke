@@ -616,28 +616,39 @@ impl Fixture {
 fn another_person_at_the_same_address_gets_no_request_and_no_queued_mail() {
     let f = Fixture::new(&[INBOX], &[]);
     f.queue(&f.draft("Please keep our slot."));
-    for profile in [
+    for (profile, expected) in [
         // The address was given to a successor.
-        person(SUCCESSOR, json!(ME), ME),
-        // The same person, now with a mailbox at another address.
-        person(
-            SUBJECT,
-            json!("dana@fabrikam.example"),
-            "dana@fabrikam.example",
+        (person(SUCCESSOR, json!(ME), ME), Error::WrongAccount),
+        // Same person at another address. No mail operations until reviewed.
+        (
+            person(
+                SUBJECT,
+                json!("dana@fabrikam.example"),
+                "dana@fabrikam.example",
+            ),
+            Error::AddressChanged,
+        ),
+        // A sign-in name can differ from the actual SMTP address.
+        (
+            person(SUBJECT, json!(null), "different@fabrikam.example"),
+            Error::WrongAccount,
         ),
         // A guest entry has no mailbox address of its own.
-        person(
-            SUBJECT,
-            json!(null),
-            "dana_northwind.example#EXT#@fabrikam.example",
+        (
+            person(
+                SUBJECT,
+                json!(null),
+                "dana_northwind.example#EXT#@fabrikam.example",
+            ),
+            Error::WrongAccount,
         ),
     ] {
         f.server().profile = profile;
-        assert_eq!(f.sync(), Err(Error::WrongAccount));
-        assert_eq!(f.search("renewal"), Err(Error::WrongAccount));
+        assert_eq!(f.sync(), Err(expected));
+        assert_eq!(f.search("renewal"), Err(expected));
     }
     // Only the profile was ever requested, and nothing here has moved on.
-    assert_eq!(names(&f.server().calls), ["GET "; 6]);
+    assert_eq!(names(&f.server().calls), ["GET "; 8]);
     assert_eq!(f.ask(json!({"op":"outbox"})).unwrap()[0]["state"], "queued");
     assert_eq!(f.cursor("inbox"), None);
 

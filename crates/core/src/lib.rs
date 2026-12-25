@@ -44,6 +44,10 @@ pub enum Error {
     Unavailable,
     #[error("wrongAccount")]
     WrongAccount,
+    #[error("addressChanged")]
+    AddressChanged,
+    #[error("syncBusy")]
+    SyncBusy,
     #[error("chooseSender")]
     ChooseSender,
     #[error("conflict")]
@@ -81,6 +85,7 @@ impl From<spoke_sync::Error> for Error {
             S::Certificate => Self::Certificate,
             S::WindowClosed => Self::Cancelled,
             S::AccountMismatch => Self::WrongAccount,
+            S::AddressChanged => Self::AddressChanged,
             S::Offline | S::Server => Self::Offline,
             S::Unauthorized | S::Expired => Self::Unauthorized,
             S::Forbidden => Self::Denied,
@@ -406,6 +411,20 @@ impl Engine {
                     },
                 );
             }
+            ConfirmAddress {
+                account_id,
+                previous_address,
+                new_address,
+                challenge,
+            } => {
+                return self.confirm_address(
+                    &account_id,
+                    &previous_address,
+                    &new_address,
+                    &challenge,
+                    &cancel,
+                );
+            }
             Connect {
                 provider,
                 token,
@@ -656,8 +675,15 @@ impl Engine {
                 account_id,
                 draft_id,
             } => state.store.mailbox_mut(&account_id)?.discard(&draft_id)?,
-            Queue { draft } => {
+            Queue { draft, sender } => {
                 let m = state.store.mailbox_mut(&draft.account_id)?;
+                // A composer may have stayed open while the mailbox was renamed.
+                // Bind the approval to the From address that was actually shown.
+                match sender {
+                    Some(displayed) if displayed.eq_ignore_ascii_case(&m.sender(&draft)?) => {}
+                    None if m.account.sample => {}
+                    _ => return Err(Error::WrongAccount),
+                }
                 compose::validate(m, &draft)?;
                 return value(&m.queue(&draft, clock)?);
             }
@@ -688,7 +714,7 @@ impl Engine {
                 let (part, offline) = m.status()?;
                 let (pending, failed) = m.pending_counts()?;
                 return Ok(
-                    json!({"incomplete":part,"offline":offline,"pending":pending,"failed":failed,"lostEdits":m.lost_edits()?,"conflicts":m.conflicts()?,"localAI":assistant::enabled(m)?,"deviceModel":device_model::enabled(m)?,"retryAfter":m.get::<i64>("retryAfter")?,"outgoingError":m.get::<String>("outgoingError")?}),
+                    json!({"addressChange":online::address_offer(m)?,"incomplete":part,"offline":offline,"pending":pending,"failed":failed,"lostEdits":m.lost_edits()?,"conflicts":m.conflicts()?,"localAI":assistant::enabled(m)?,"deviceModel":device_model::enabled(m)?,"retryAfter":m.get::<i64>("retryAfter")?,"outgoingError":m.get::<String>("outgoingError")?}),
                 );
             }
             DismissLostEdits { account_id } => {

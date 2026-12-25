@@ -123,6 +123,7 @@ pub enum Request {
     },
     Queue {
         draft: Draft,
+        sender: Option<String>,
     },
     Outbox {
         account_id: Option<String>,
@@ -155,6 +156,12 @@ pub enum Request {
         app_password: String,
         #[serde(default)]
         background: bool,
+    },
+    ConfirmAddress {
+        account_id: String,
+        previous_address: String,
+        new_address: String,
+        challenge: String,
     },
     Connect {
         provider: Provider,

@@ -339,3 +339,87 @@ fn full_text_search_tracks_replacements_and_applies_filters_to_one_message() {
     assert_eq!(hit.len(), 1);
     assert_eq!(hit[0].subject, latest.subject);
 }
+
+#[test]
+fn prefix_search_keeps_whole_threads_and_finds_older_matches_outside_the_first_page() {
+    let (_dir, mut store) = fixture();
+    let m = store.mailbox_mut("work").unwrap();
+    let original = message("q1");
+    // Insert newest messages first. All the matches are in older messages,
+    // backfilled in the opposite order, some outside the first 512 threads.
+    let mut page = Page::default();
+    for i in 0..1200 {
+        let tid = format!("thread-{i:04}");
+        let mut current = original.clone();
+        current.id = format!("{tid}-now");
+        current.internet_id = format!("{}@example.test", current.id);
+        current.thread_id = tid.clone();
+        current.subject = format!("Revision {i}");
+        current.body = "Updated copy".into();
+        current.at = 1_790_000_000 - i / 80;
+        current.unread = true;
+        page.messages.push(current);
+    }
+    m.apply(&page, None).unwrap();
+    let previous = page
+        .messages
+        .into_iter()
+        .rev()
+        .enumerate()
+        .map(|(offset, mut msg)| {
+            msg.at -= 1000 + offset as i64;
+            msg.id = format!("{}-old", msg.thread_id);
+            msg.internet_id = format!("{}@example.test", msg.id);
+            msg.unread = false;
+            msg.body = "Cover proof".into();
+            // Exactly 60 recent hits plus 600 older ones. The extra row requested
+            // by pagination must come from outside the recent window.
+            if !(600..1140).contains(&offset) {
+                msg.body.push_str(" pâtisserie");
+            }
+            if offset == 3 || offset == 605 {
+                msg.body.push_str(" zephyr");
+            }
+            msg
+        })
+        .collect();
+    m.apply(
+        &Page {
+            messages: previous,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let search = |query, count| {
+        m.list(View::Inbox, query, 0, count, Arc::default())
+            .unwrap()
+    };
+    for (query, count) in [
+        ("cov", 1200),
+        ("\"cover proof\"", 1200),
+        ("patis", 660),
+        ("zeph", 2),
+        ("neverfound", 0),
+    ] {
+        let all = search(query, 1300);
+        assert_eq!(all.len(), count, "{query}");
+        for limit in [1, 51, 60, 61, 100, 101, 512, 601] {
+            assert_eq!(
+                search(query, limit),
+                all[..limit.min(count)],
+                "{query} at {limit}"
+            );
+        }
+    }
+    let rows = search("patis", 61);
+    assert_eq!(rows[59].thread_id, "thread-0059");
+    assert_eq!(rows[60].thread_id, "thread-0600");
+    assert_eq!(rows[60].preview, "Updated copy");
+    assert_eq!(rows[60].count, 2);
+    assert!(search("patis is:unread", 61).is_empty());
+    assert!(search("patis after:2028-01-01", 61).is_empty());
+    assert!(search("subject:patis", 61).is_empty());
+    assert_eq!(search("cov zeph", 61), search("zeph", 61));
+    assert_eq!(search("patis", 0).len(), 0);
+}

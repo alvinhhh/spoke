@@ -251,6 +251,20 @@ pub(crate) fn rebuild(db: &Connection, tid: &str) -> Result<()> {
         .execute(params![tid,rid,m.at,category,reason])?;
     Ok(())
 }
+// Only a sync page changes search coverage. Import and provider-search
+// checkpoints may update the cache while a separate sync is still in flight.
+enum PageSource<'a> {
+    Import(Option<(&'a str, &'a str)>),
+    Sync {
+        cursor: &'a str,
+        complete: bool,
+    },
+    PartialImap {
+        cursor: &'a str,
+        folders: &'a [String],
+    },
+}
+
 impl Mailbox {
     /// Record the IDs affected by an expired checkpoint. A subsequent page
     /// clears the IDs it actually covers in the same transaction as its cursor.
@@ -293,16 +307,17 @@ impl Mailbox {
     /// Commits a complete page and its continuation together. A crash before
     /// commit replays only upserts, never a partially advanced checkpoint.
     pub fn apply(&mut self, page: &Page, checkpoint: Option<(&str, &str)>) -> Result<Vec<String>> {
-        self.apply_page(page, checkpoint, Some(&[]), false)
+        self.apply_page(page, PageSource::Import(checkpoint))
     }
 
     /// Resolve a missing MOVE mapping only after seeing possible duplicates.
     pub fn apply_sync(&mut self, page: &Page, state: &str, complete: bool) -> Result<Vec<String>> {
         self.apply_page(
             page,
-            Some(("sync", state)),
-            if complete { None } else { Some(&[]) },
-            complete,
+            PageSource::Sync {
+                cursor: state,
+                complete,
+            },
         )
     }
 
@@ -319,19 +334,30 @@ impl Mailbox {
         }
         self.apply_page(
             page,
-            Some(("sync", state)),
-            Some(folders),
-            page.next.is_none(),
+            PageSource::PartialImap {
+                cursor: state,
+                folders,
+            },
         )
     }
 
-    fn apply_page(
-        &mut self,
-        page: &Page,
-        checkpoint: Option<(&str, &str)>,
-        covered: Option<&[String]>,
-        end_of_pass: bool,
-    ) -> Result<Vec<String>> {
+    fn apply_page(&mut self, page: &Page, source: PageSource<'_>) -> Result<Vec<String>> {
+        let (checkpoint, covered, end_of_pass, incomplete) = match source {
+            PageSource::Import(checkpoint) => (checkpoint, Some(&[][..]), false, None),
+            PageSource::Sync { cursor, complete } => (
+                Some(("sync", cursor)),
+                (!complete).then_some(&[][..]),
+                complete,
+                Some(!complete),
+            ),
+            // The end of an IMAP listing pass can still leave other folders incomplete.
+            PageSource::PartialImap { cursor, folders } => (
+                Some(("sync", cursor)),
+                Some(folders),
+                page.next.is_none(),
+                Some(true),
+            ),
+        };
         let imap = self.account.provider == spoke_model::Provider::Imap;
         let tx = self.db.transaction()?;
         let mut touched = BTreeSet::new();
@@ -413,10 +439,10 @@ impl Mailbox {
             } else {
                 return Err(Error::Invalid);
             };
-            tx.execute(
-                "INSERT OR REPLACE INTO settings VALUES(?1,?2)",
-                params![k, state],
-            )?;
+            put_setting(&tx, k, &state)?;
+        }
+        if let Some(incomplete) = incomplete {
+            put_setting(&tx, "incomplete", &json(&incomplete)?)?;
         }
         tx.commit()?;
         Ok(touched.into_iter().collect())
@@ -483,5 +509,87 @@ impl Mailbox {
             .optional()?
             .ok_or(Error::Unavailable)?;
         parse(&raw)
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    fn mailbox(dir: &tempfile::TempDir, imap: bool) -> Store {
+        let mut store = Store::open(dir.path(), &[71; 32]).unwrap();
+        let accounts: Vec<Account> =
+            serde_json::from_str(include_str!("../../../fixtures/accounts.json")).unwrap();
+        let mut work = accounts.into_iter().find(|a| a.id == "work").unwrap();
+        work.sample = false;
+        if imap {
+            work.provider = spoke_model::Provider::Imap;
+        }
+        store.register(work).unwrap();
+        store
+    }
+
+    #[test]
+    fn an_interrupted_coverage_write_cannot_advance_the_mail_or_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = mailbox(&dir, false);
+        let m = store.mailbox_mut("work").unwrap();
+        m.apply_sync(&Page::default(), "1", true).unwrap();
+        let messages: Vec<Message> =
+            serde_json::from_str(include_str!("../../../fixtures/messages.json")).unwrap();
+        let page = Page {
+            messages: vec![messages.into_iter().find(|m| m.id == "q1").unwrap()],
+            ..Default::default()
+        };
+        m.db.execute_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE UPDATE ON settings WHEN NEW.k='incomplete'
+             BEGIN SELECT RAISE(ABORT, 'stop'); END;",
+        )
+        .unwrap();
+        assert!(m.apply_sync(&page, "2", false).is_err());
+        drop(store);
+
+        let mut reopened = Store::open(dir.path(), &[71; 32]).unwrap();
+        let m = reopened.mailbox_mut("work").unwrap();
+        assert_eq!(m.count().unwrap(), 0);
+        assert_eq!(m.get::<i32>("sync").unwrap(), Some(1));
+        assert!(!m.status().unwrap().0);
+        m.apply_sync(&page, "2", false).unwrap();
+        assert_eq!(m.count().unwrap(), 1);
+        assert_eq!(m.get::<i32>("sync").unwrap(), Some(2));
+        assert!(m.status().unwrap().0);
+        m.apply(&Page::default(), Some(("remoteSearch", "3")))
+            .unwrap();
+        assert!(m.status().unwrap().0);
+        m.apply_sync(&Page::default(), "4", true).unwrap();
+        assert!(!m.status().unwrap().0);
+    }
+
+    #[test]
+    fn an_imap_pass_can_end_while_the_mailbox_is_still_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = mailbox(&dir, true);
+        let m = store.mailbox_mut("work").unwrap();
+        m.apply_sync(&Page::default(), "1", true).unwrap();
+        assert!(!m.status().unwrap().0);
+        m.apply_imap_page(&Page::default(), "2", &["inbox".into()])
+            .unwrap();
+        assert!(m.status().unwrap().0);
+        assert_eq!(m.get::<i32>("sync").unwrap(), Some(2));
+    }
+
+    #[test]
+    fn an_unchanged_poll_does_not_rewrite_the_same_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = mailbox(&dir, false);
+        let m = store.mailbox_mut("work").unwrap();
+        m.set("offline", &false).unwrap();
+        m.apply_sync(&Page::default(), "42", false).unwrap();
+        let changes = m.db.total_changes();
+        m.set("offline", &false).unwrap();
+        m.apply_sync(&Page::default(), "42", false).unwrap();
+        assert_eq!(m.db.total_changes(), changes);
+        m.apply_sync(&Page::default(), "43", false).unwrap();
+        assert_eq!(m.db.total_changes(), changes + 1);
     }
 }

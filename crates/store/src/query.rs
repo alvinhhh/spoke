@@ -81,6 +81,26 @@ fn tokens(input: &str) -> Vec<String> {
         .collect()
 }
 impl Filter {
+    fn plain_search(&self) -> Option<String> {
+        let Self {
+            text,
+            after: None,
+            before: None,
+            files: false,
+            unread: false,
+            starred: false,
+            folder: None,
+            label: None,
+        } = self
+        else {
+            return None;
+        };
+        let [(SearchField::Any, word)] = text.as_slice() else {
+            return None;
+        };
+        Some(format!("\"{word}\"*"))
+    }
+
     pub fn parse(input: &str) -> Result<Self> {
         if input.len() > 2048 || input.contains(char::is_control) {
             return Err(Error::Invalid);
@@ -152,6 +172,35 @@ impl Filter {
         Ok(f)
     }
 }
+const ROWS: &str = "SELECT t.tid,m.sender,m.subject,m.preview,t.sent_at,t.unread,t.starred,t.total,t.has_files,
+             coalesce(t.corrected,t.category),CASE WHEN t.corrected IS NULL THEN t.reason ELSE 'You chose this group' END,m.folder,
+             EXISTS (SELECT 1 FROM origins o JOIN drafts d ON d.id=o.id
+                     WHERE o.tid=t.tid AND d.conflict<>3
+                     AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=d.id))
+             FROM threads t";
+const ORDER: &str = " ORDER BY t.sent_at DESC,t.tid ASC LIMIT ?";
+
+// A conversation matches if *any* message in it does, even an old one.
+// Take entire threads in exactly the order used for the final page. The
+// rowid bounds narrow FTS work without assuming insertion order is time order.
+const RECENT: &str = "
+    WITH recent AS MATERIALIZED (
+        SELECT tid,sent_at FROM threads INDEXED BY chronological
+        ORDER BY sent_at DESC,tid ASC LIMIT 512
+    ), candidates AS MATERIALIZED (
+        SELECT messages.tid AS tid, messages.rowid AS rid
+        FROM recent CROSS JOIN messages INDEXED BY conversation ON messages.tid=recent.tid
+    ) ";
+const MATCH_RECENT: &str = "
+    INDEXED BY chronological JOIN messages m ON m.rowid=t.newest
+    WHERE t.sent_at >= (SELECT min(sent_at) FROM recent)
+      AND t.tid IN (
+        SELECT tid FROM candidates WHERE rid IN (
+            SELECT rowid FROM search WHERE search MATCH ?
+              AND rowid BETWEEN (SELECT min(rid) FROM candidates) AND (SELECT max(rid) FROM candidates)
+        )
+      )";
+
 impl Mailbox {
     pub fn list(
         &self,
@@ -171,16 +220,37 @@ impl Mailbox {
         result
     }
     fn list_inner(&self, view: View, query: &str, now: i64, limit: usize) -> Result<Vec<Row>> {
-        let mut sql=String::from("SELECT t.tid,m.sender,m.subject,m.preview,t.sent_at,t.unread,t.starred,t.total,t.has_files,
-             coalesce(t.corrected,t.category),CASE WHEN t.corrected IS NULL THEN t.reason ELSE 'You chose this group' END,m.folder,
-             EXISTS (SELECT 1 FROM origins o JOIN drafts d ON d.id=o.id
-                     WHERE o.tid=t.tid AND d.conflict<>3
-                     AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=d.id))
-             FROM threads t");
-        // For broad matches, fetching every matching preview before sorting
-        // decrypts thousands of unnecessary pages. Visit the narrow timeline
-        // in display order so LIMIT applies as soon as the page is full.
-        if !query.is_empty() {
+        let filter = (!query.is_empty())
+            .then(|| Filter::parse(query))
+            .transpose()?;
+        let mut chronological = filter.is_some();
+        if let Some(expression) = filter.as_ref().and_then(Filter::plain_search)
+            && (1..=100).contains(&limit)
+        {
+            // Count only enough hits to choose a plan. Never truncate the results.
+            let hits: i64 = self.db.prepare_cached(
+                "SELECT count(*) FROM (SELECT rowid FROM search WHERE search MATCH ? LIMIT 513)"
+            )?.query_row([&expression], |r| r.get(0))?;
+            match hits {
+                0 => return Ok(vec![]),
+                // Look up a handful of matching IDs instead of walking the entire timeline.
+                1..=64 => chronological = false,
+                513 => {
+                    let sql = [RECENT, ROWS, MATCH_RECENT, ORDER].concat();
+                    let rows = self.read_rows(&sql, params![expression, limit as i64])?;
+                    if rows.len() == limit {
+                        return Ok(rows);
+                    }
+                    // Too few matches, including the caller's extra pagination row.
+                    // Re-run over all mail so older hits remain reachable.
+                }
+                _ => {}
+            }
+        }
+        let mut sql = String::from(ROWS);
+        // For broad matches, use the narrow timeline in display order to avoid
+        // decrypting thousands of message previews before LIMIT can apply.
+        if chronological {
             sql.push_str(" INDEXED BY chronological");
         }
         sql.push_str(" JOIN messages m ON m.rowid=t.newest WHERE ");
@@ -202,8 +272,7 @@ impl Mailbox {
             View::NeedsReply=>"coalesce(t.corrected,t.category)='needsReply'",
             View::Waiting=>"coalesce(t.corrected,t.category)='waiting'",
         });
-        if !query.is_empty() {
-            let f = Filter::parse(query)?;
+        if let Some(f) = filter {
             sql.push_str(" AND t.tid IN (SELECT messages.tid FROM ");
             if f.text.is_empty() {
                 sql.push_str("messages INDEXED BY message_filter WHERE 1");
@@ -249,10 +318,14 @@ impl Mailbox {
             }
             sql.push(')');
         }
-        sql.push_str(" ORDER BY t.sent_at DESC,t.tid ASC LIMIT ?");
+        sql.push_str(ORDER);
         values.push((limit as i64).into());
-        let mut stmt = self.db.prepare_cached(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+        self.read_rows(&sql, rusqlite::params_from_iter(values))
+    }
+
+    fn read_rows(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<Row>> {
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let rows = stmt.query_map(values, |r| {
             Ok(Row {
                 account_id: self.account.id.clone(),
                 thread_id: r.get(0)?,

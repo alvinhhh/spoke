@@ -325,7 +325,6 @@ pub(super) fn commit_page(
     } else {
         m.ready_edits()?
     };
-    m.set("incomplete", &more)?;
     let n = touched.len();
     if n != 0 {
         let keys = touched

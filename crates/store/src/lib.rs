@@ -382,13 +382,20 @@ impl Store {
         self.iter().map(|m| m.account.clone()).collect()
     }
 }
+// A successful poll often leaves flags such as offline unchanged. Don't
+// dirty the encrypted database or sync its WAL just to write the same value.
+fn put_setting(db: &Connection, key: &str, encoded: &str) -> Result<()> {
+    db.prepare_cached(
+        "INSERT INTO settings(k,v) VALUES(?1,?2)
+         ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE settings.v<>excluded.v",
+    )?
+    .execute(params![key, encoded])?;
+    Ok(())
+}
+
 impl Mailbox {
     pub fn set<T: Serialize>(&self, k: &str, v: &T) -> Result<()> {
-        self.db.execute(
-            "INSERT OR REPLACE INTO settings(k,v) VALUES(?1,?2)",
-            params![k, json(v)?],
-        )?;
-        Ok(())
+        put_setting(&self.db, k, &json(v)?)
     }
     pub fn get<T: DeserializeOwned>(&self, k: &str) -> Result<Option<T>> {
         self.db

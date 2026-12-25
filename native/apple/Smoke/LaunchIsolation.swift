@@ -8,6 +8,8 @@ struct LaunchIsolation {
     static func main() {
         #if SPOKE_SAMPLE
         precondition(MailRun.sample)
+        #elseif SPOKE_TEST_HOST
+        precondition(MailRun.testHost && !MailRun.sample && !MailRun.needsChoice)
         #elseif SPOKE_BENCHMARK
         precondition(!MailRun.sample && !MailRun.needsChoice)
         #else

@@ -14,7 +14,7 @@ compile
 "$out/launch"
 "$out/launch" --sample
 "$out/launch" --fresh-sample
-for flag in SPOKE_SAMPLE SPOKE_BENCHMARK; do
+for flag in SPOKE_SAMPLE SPOKE_BENCHMARK SPOKE_TEST_HOST; do
   compile -D "$flag"
   "$out/launch"
 done

@@ -1,0 +1,289 @@
+#if os(iOS)
+import XCTest
+@testable import Spoke
+
+@MainActor
+final class InboxFlowTests: XCTestCase {
+    private let quote = MailKey(accountId: "work", threadId: "quote")
+    private let weekend = MailKey(accountId: "personal", threadId: "weekend")
+    private let renewal = MailKey(accountId: "personal", threadId: "renewal")
+
+    private func withInbox(_ test: @MainActor (Workspace, URL) async throws -> Void) async throws {
+        guard MailRun.testHost, !MailRun.usesCredentials else { throw MailFailure(code: "denied") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await launch(directory)
+        do {
+            try await test(mail, directory)
+        } catch {
+            await mail.engine?.shutdown()
+            throw error
+        }
+        await mail.engine?.shutdown()
+    }
+
+    private func launch(_ directory: URL) async throws -> Workspace {
+        let mail = Workspace()
+        mail.engine = try await MailEngine.open(directory: directory, key: Data(repeating: 47, count: 32).base64EncodedString())
+        try await mail.loadAccounts()
+        if mail.accounts.isEmpty { try await mail.installSample() } else { mail.reload() }
+        try await settle(mail)
+        XCTAssertEqual(mail.accounts.map(\.id), ["work", "personal"])
+        XCTAssertTrue(mail.isSample)
+        return mail
+    }
+
+    private func until(_ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out", file: file, line: line)
+                throw MailFailure(code: "timeout")
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    private func settle(_ mail: Workspace) async throws {
+        await mail.waitForEdits()
+        try await until { !mail.fetching && (mail.selection == nil || !mail.messages.isEmpty) }
+    }
+
+    private func reply(to key: MailKey, in mail: Workspace) async throws -> EditorSession {
+        mail.open(key, showMobile: true)
+        try await settle(mail)
+        MailCommand.reply.run(in: mail)
+        try await until { !mail.working }
+        return try XCTUnwrap(mail.editor)
+    }
+
+    private func write(_ text: String, in session: EditorSession) {
+        session.draft.body = text
+        session.draft.revision += 1
+    }
+
+    func testReplyUsesTheReceivingMailboxInAllAccounts() async throws {
+        try await withInbox { mail, _ in
+            XCTAssertNil(mail.accountId)
+            for (key, sender, signature, other) in [
+                (weekend, "alex@harbor.example", "Cheers,", "Northwind Studio"),
+                (quote, "alex@northwind.example", "Northwind Studio", "Cheers,"),
+            ] {
+                let session = try await reply(to: key, in: mail)
+                XCTAssertEqual(session.account.id, key.accountId)
+                XCTAssertEqual(session.sender, sender)
+                XCTAssertEqual(session.draft.accountId, key.accountId)
+                XCTAssertEqual(session.draft.threadId, key.threadId)
+                XCTAssertEqual(session.draft.to, "maya@paper.example")
+                XCTAssertTrue(session.draft.body.contains(signature))
+                XCTAssertFalse(session.draft.body.contains(other))
+                session.finish(discard: false, in: mail)
+                try await until { mail.editor == nil }
+            }
+            XCTAssertNil(mail.failure)
+        }
+    }
+
+    func testSwitchingAccountsCancelsAnOpeningReply() async throws {
+        try await withInbox { mail, _ in
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            MailCommand.reply.run(in: mail)
+            XCTAssertTrue(mail.working)
+            mail.navigate(.inbox, account: "personal")
+            try await until { !mail.working }
+            try await settle(mail)
+            XCTAssertNil(mail.editor)
+            XCTAssertNil(mail.pendingEditor)
+            XCTAssertFalse(mail.mobileThread)
+            XCTAssertTrue(mail.rows.contains { $0.id == weekend })
+            XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "personal" })
+
+            let session = try await reply(to: weekend, in: mail)
+            XCTAssertEqual(session.sender, "alex@harbor.example")
+            XCTAssertNil(mail.failure)
+        }
+    }
+
+    func testBackgroundingKeepsTheLatestReplyAndArchiveAfterReopening() async throws {
+        try await withInbox { mail, directory in
+            let session = try await reply(to: quote, in: mail)
+            write("First", in: session)
+            session.autosave(session.draft)
+            write("Please hold USD 650 until Friday.\n\nMerci, à bientôt", in: session)
+            mail.perform(.archive, label: "Archived", on: [weekend])
+            mail.finishEditingInBackground()
+            try await until { session.status.save == .saved && mail.undo.count == 1 && !mail.fetching }
+            await mail.engine?.shutdown()
+
+            let reopened = try await launch(directory)
+            XCTAssertFalse(reopened.rows.contains { $0.id == weekend })
+            XCTAssertEqual(reopened.drafts.map(\.id), [session.id])
+            XCTAssertTrue(reopened.outbox.isEmpty)
+            let recovered = try await reply(to: quote, in: reopened)
+            XCTAssertEqual(recovered.draft, session.draft)
+            XCTAssertEqual(recovered.sender, "alex@northwind.example")
+            XCTAssertEqual(recovered.status.save, .saved)
+            XCTAssertNil(reopened.failure)
+            await reopened.engine?.shutdown()
+        }
+    }
+
+    func testAClosedReplyOpensFromDraftsAfterTheSheetIsDismissed() async throws {
+        try await withInbox { mail, _ in
+            let session = try await reply(to: quote, in: mail)
+            write("Friday works.", in: session)
+            session.finish(discard: false, in: mail)
+            try await until { mail.editor == nil }
+
+            mail.sheet = .drafts
+            try await mail.loadSideLists()
+            try await until { mail.drafts.contains { $0.id == session.id } }
+            let row = try XCTUnwrap(mail.drafts.first { $0.id == session.id })
+            XCTAssertEqual(row.accountId, "work")
+            try await mail.present(row)
+            XCTAssertNil(mail.sheet)
+            XCTAssertNil(mail.editor)
+            XCTAssertNotNil(mail.pendingEditor)
+
+            mail.sheetDismissed()
+            XCTAssertNil(mail.pendingEditor)
+            XCTAssertEqual(mail.editor?.draft, session.draft)
+            XCTAssertEqual(mail.editor?.sender, "alex@northwind.example")
+            XCTAssertNil(mail.failure)
+        }
+    }
+
+    func testArchiveReturnsToTheListAndRapidUndoStaysInItsAccount() async throws {
+        try await withInbox { mail, _ in
+            let keys = mail.rows.map(\.id)
+            XCTAssertEqual(Array(keys.prefix(2)), [quote, weekend])
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            MailCommand.archive.run(in: mail)
+            try await settle(mail)
+            XCTAssertFalse(mail.mobileThread)
+            XCTAssertNil(mail.selection)
+            XCTAssertTrue(mail.messages.isEmpty)
+            XCTAssertEqual(mail.rows.map(\.id), Array(keys.dropFirst()))
+
+            for key in keys[1...2] { mail.perform(.archive, label: "Archived", on: [key]) }
+            MailCommand.undo.run(in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.map(\.id), Array(keys.dropFirst(2)))
+            XCTAssertEqual(mail.undo.count, 2)
+
+            mail.navigate(.inbox, account: "work")
+            MailCommand.undo.run(in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.map(\.id), keys.filter { $0.accountId == "work" })
+            XCTAssertTrue(mail.undo.isEmpty)
+
+            mail.navigate(.inbox, account: nil)
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.map(\.id), keys.filter { $0 != weekend })
+            MailCommand.undo.run(in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.map(\.id), keys)
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertNil(mail.failure)
+        }
+    }
+
+    func testShareUsesTheCorrectionAndDownloadRequiresTheSameMessage() async throws {
+        try await withInbox { mail, _ in
+            let engine = try XCTUnwrap(mail.engine)
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            let correction = try XCTUnwrap(mail.messages.last)
+            let text = try XCTUnwrap(MailMessage.textForSharing(in: mail.messages, key: quote))
+            XCTAssertEqual(text, correction.body)
+            XCTAssertTrue(text.contains("USD 650"))
+            XCTAssertFalse(text.contains("USD 800"))
+            XCTAssertNil(MailMessage.textForSharing(in: mail.messages, key: weekend))
+            XCTAssertEqual(correction.file(at: 0)?.bytes, 23)
+            let request = try correction.attachmentRequest(at: 0)
+            let file: ComposeAttachment = try await engine.call(request)
+            XCTAssertEqual(file.name, "print-quote.txt")
+            XCTAssertEqual(Data(base64Encoded: file.data), Data("400 copies — USD 650\n".utf8))
+            XCTAssertThrowsError(try correction.attachmentRequest(at: 1))
+            var changed = request
+            changed.accountId = weekend.accountId
+            do {
+                let _: ComposeAttachment = try await engine.call(changed)
+                XCTFail("The personal mailbox returned the work attachment")
+            } catch is MailFailure {}
+        }
+    }
+
+    func testSwipeTargetsTheRowAndUndoRestoresIt() async throws {
+        try await withInbox { mail, _ in
+            let starting = mail.rows
+            let target = try XCTUnwrap(starting.first { $0.id == weekend })
+            mail.open(quote)
+            try await settle(mail)
+            SwipeCommand.read.run(target, in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.first { $0.id == weekend }?.unread, !target.unread)
+            XCTAssertEqual(mail.selection, quote)
+            XCTAssertEqual(mail.rows.first { $0.id == quote }, starting.first { $0.id == quote })
+            MailCommand.undo.run(in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.rows, starting)
+            SwipeCommand.snooze.run(target, in: mail)
+            XCTAssertEqual(mail.snoozeKeys, [weekend])
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertNil(mail.failure)
+        }
+    }
+
+    func testUndoScheduledSendRecoversExactlyOneEditableDraft() async throws {
+        try await withInbox { mail, _ in
+            let engine = try XCTUnwrap(mail.engine)
+            let editor = try await reply(to: quote, in: mail)
+            write("Is paper included in the new estimate?", in: editor)
+            editor.draft.sendAt = Int64(Date().timeIntervalSince1970) + 3600
+            let snapshot = editor.draft
+            try await editor.queue(snapshot)
+            XCTAssertTrue(editor.inOutbox)
+            let queued: [MailQueue] = try await engine.call(.init(op: "outbox"))
+            XCTAssertEqual(queued.map(\.draftId), [editor.id])
+            XCTAssertEqual(queued.first?.accountId, quote.accountId)
+            XCTAssertEqual(queued.first?.due, snapshot.sendAt)
+            try await editor.cancel()
+            XCTAssertFalse(editor.inOutbox)
+            XCTAssertFalse(editor.submitted)
+            let remaining: [MailQueue] = try await engine.call(.init(op: "outbox"))
+            XCTAssertTrue(remaining.isEmpty)
+            let saved: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: quote.accountId, draftId: editor.id))
+            XCTAssertEqual(saved, snapshot)
+            XCTAssertEqual(editor.draft, saved)
+        }
+    }
+
+    func testSwitchingAccountsReplacesASearchInProgress() async throws {
+        try await withInbox { mail, _ in
+            let keys = mail.rows.map(\.id)
+            mail.search("filing renewal")
+            mail.navigate(.inbox, account: "work")
+            try await settle(mail)
+            XCTAssertEqual(mail.query, "")
+            XCTAssertEqual(mail.rows.map(\.id), keys.filter { $0.accountId == "work" })
+            mail.search("filing renewal")
+            try await settle(mail)
+            XCTAssertTrue(mail.rows.isEmpty)
+
+            mail.navigate(.inbox, account: nil)
+            mail.search("quote")
+            mail.search("filing renewal")
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.map(\.id), [renewal])
+            mail.search("")
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.map(\.id), keys)
+            XCTAssertNil(mail.selection)
+            XCTAssertNil(mail.failure)
+        }
+    }
+}
+#endif

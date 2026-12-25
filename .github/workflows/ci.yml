@@ -41,6 +41,12 @@ jobs:
       - run: scripts/build-rust.sh macos && scripts/test-swift.sh release
       - run: scripts/build-apple.sh macos Release && scripts/build-apple.sh test Debug
       - run: scripts/build-rust.sh simulator && scripts/build-apple.sh simulator Release
+      - name: Run the hosted iPhone mail tests
+        run: |
+          destinations=$(xcodebuild -project native/apple/Spoke.xcodeproj -scheme SpokeMobileTest -showdestinations)
+          export SPOKE_SIMULATOR_ID=$(printf '%s\n' "$destinations" |
+            sed -nE '/platform: *iOS Simulator,.*name: *iPhone/ s/.* id: *([0-9A-Fa-f-]{36}),.*/\1/p' | sed -n '1p')
+          scripts/build-apple.sh test-simulator Debug
       - run: scripts/build-rust.sh ios && scripts/build-apple.sh ios Release
       - run: SPOKE_APPLE_SPEC=registered.yml scripts/build-apple.sh simulator Release
 

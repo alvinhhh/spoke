@@ -76,7 +76,8 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.spoke.mail
+        SPOKE_MOBILE_IDENTIFIER: org.spoke.mail
+        PRODUCT_BUNDLE_IDENTIFIER: "$(SPOKE_MOBILE_IDENTIFIER)"
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
   SpokeTests:
@@ -94,7 +95,29 @@ targets:
         BUNDLE_LOADER: "$(TEST_HOST)"
     dependencies:
       - target: SpokeMac
+  SpokeMobileTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [MobileTests]
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: SpokeMobileTests
+        PRODUCT_BUNDLE_IDENTIFIER: org.spoke.mail.mobiletests
+        GENERATE_INFOPLIST_FILE: YES
+        OTHER_LDFLAGS: ""
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Spoke.app/Spoke"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: SpokeMobile
 schemes:
+  SpokeMobileTest:
+    build:
+      targets:
+        SpokeMobile: all
+        SpokeMobileTests: [test]
+    test:
+      targets: [SpokeMobileTests]
+      config: Debug
   SpokeTest:
     build:
       targets:

@@ -5,8 +5,21 @@ platform="${1:-macos}"
 config="${2:-Release}"
 spec="${SPOKE_APPLE_SPEC:-project.yml}"
 python3 ../../scripts/apple_registration.py "$platform" "$config"
+if [ "$platform" = test-simulator ]; then
+  if [ "$config" != Debug ] || [ "$spec" != project.yml ] || [ "${SPOKE_BENCHMARK:-0}" != 0 ]; then
+    echo "iPhone tests use the Debug development project without benchmarks." >&2
+    exit 2
+  fi
+  if [[ ! "${SPOKE_SIMULATOR_ID:-}" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]; then
+    echo "Set SPOKE_SIMULATOR_ID to an iPhone simulator UUID." >&2
+    exit 2
+  fi
+fi
 xcodegen generate --spec "$spec"
 derived="../../target/apple-$config"
+if [ "$platform" = test-simulator ]; then
+  derived="../../target/apple-mobile-tests-$config"
+fi
 if [ "${SPOKE_SAMPLE:-0}" = 1 ]; then
   derived="../../target/apple-sample-$config"
 fi
@@ -42,7 +55,7 @@ if [ "${SPOKE_SAMPLE:-0}" = 1 ]; then
   fi
   args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_DEVELOPMENT SPOKE_SAMPLE" PRODUCT_BUNDLE_IDENTIFIER=org.spoke.mail.sample)
 fi
-if [ "$platform" = test ]; then
+if [ "$platform" = test ] || [ "$platform" = test-simulator ]; then
   args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_TEST_HOST")
 fi
 if [ "$spec" = registered.yml ]; then
@@ -59,7 +72,11 @@ case "$platform" in
   simulator) xcodebuild "${args[@]}" -scheme SpokeMobile -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' build ;;
   ios) xcodebuild "${args[@]}" -scheme SpokeMobile -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build ;;
   test) xcodebuild "${args[@]}" -scheme SpokeTest -destination 'platform=macOS,arch=arm64' test ;;
-  *) echo "Expected macos, simulator, ios or test" >&2; exit 2 ;;
+  test-simulator)
+    xcodebuild "${args[@]}" -scheme SpokeMobileTest -sdk iphonesimulator \
+      -destination "platform=iOS Simulator,id=$SPOKE_SIMULATOR_ID" -parallel-testing-enabled NO \
+      SPOKE_MOBILE_IDENTIFIER=org.spoke.mail.testhost test ;;
+  *) echo "Expected macos, simulator, ios, test or test-simulator" >&2; exit 2 ;;
 esac
 
 if [ "${SPOKE_SAMPLE:-0}" = 1 ]; then

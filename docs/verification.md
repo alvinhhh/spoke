@@ -4,8 +4,8 @@
 
 | Platform | Implemented | Built | Tested on device or host | Still required |
 |---|---|---|---|---|
-| macOS arm64 | SwiftUI inbox, split reading pane, shortcuts, composer, account settings, Apple Intelligence adapter, follow-up alerts | Native app, release Rust library and separate sample and timing builds | Ran on the Mac. Opened the corrected quote, navigated accounts, used commands and reviewed a draft. 438 hosted tests passed with the optimized engine. | Signed provider flows, real model availability, notification delivery, VoiceOver, distribution identity and notarization |
-| iOS arm64 | SwiftUI navigation, gestures, attachment picker, review, native authorization, background refresh and local alerts | Release simulator app and unsigned device app. Separate callback test | iPhone 17 Pro simulator on iOS 26.3. Reopened a work reply after termination and checked the stored text and sender. Checked the unified inbox with zero, one and two preview lines. The browser returned a synthetic result. | Physical signed phone, provider grants, locked launch, background scheduling, Dynamic Type, VoiceOver and latency |
+| macOS arm64 | SwiftUI inbox, split reading pane, shortcuts, composer, account settings, Apple Intelligence adapter, follow-up alerts | Native app, release Rust library and separate sample and timing builds | Ran on the Mac. Opened the corrected quote, navigated accounts, used commands and reviewed a draft. 461 hosted tests passed with the optimized engine, including rapid archive and undo, a writer that becomes busy during quit and a rejected draft save. | Signed provider flows, real model availability, notification delivery, VoiceOver, distribution identity and notarization |
+| iOS arm64 | SwiftUI navigation, gestures, attachment picker, review, native authorization, background refresh and local alerts | Release simulator app and unsigned device app. Separate callback test | iPhone 17 Pro simulator on iOS 26.3. Reopened a work reply after termination and checked the stored text and sender. Checked zero, one and two preview lines. Nine [hosted tests](../native/apple/MobileTests/InboxFlowTests.swift) covered switching while searching, reply identity, background save and reopen, undo after scheduling, swipe actions, share text and attachment scope. The browser returned a synthetic result. | Physical signed phone, provider grants, locked launch, background scheduling, Dynamic Type, VoiceOver and latency |
 | Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager, local alerts and optional CPU inference | ARM64 APK and AAB, with and without the local writer. Separate callback and benchmark builds | API 36 emulator. Passed 17 checks with the local writer, including download, inference, cancellation and recovery. The browser returned a synthetic result. Passed 494 host tests with each build option. The standard build also passed lint. | Physical signed phone, provider account selection, process death under load, background restrictions, TalkBack and latency |
 | Windows x64 | C# binding, WinUI 3, DPAPI adapter, command palette, reply review, alerts and MSIX packaging tools | MSVC engine and WinUI ZIP built on Windows Server 2025. Also cross-built with GNU on Mac | [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/51799573197/job/160139390392) passed 141 contract and 173 native checks, opened the sample inbox and corrected quote, and restored selection after restart. Keyboard and screen checks passed on an 800-message fixture, along with unsigned MSIX extraction and test registration. | Saved-account DPAPI, notification behavior, signed MSIX installation, Narrator and latency on a Windows PC |
 
@@ -15,7 +15,7 @@ See the [setup guide](../README.md), [mobile browser test](mobile-authorization.
 
 - [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The running Mac sample exported the 23-byte quote using the native save panel. Its bytes matched the fixture. The iPhone simulator and Android emulator showed the same file size and receiving account.
 
-The shared workspace passed 1,010 tests, with four ignored cases including two that require Keychain access, a network discovery check and a recovery helper. Formatting and Clippy passed. The Windows binding also passed 173 checks against the optimized Rust library on macOS, including editing during recovery. The [acceptance tests](../crates/core/tests/acceptance.rs) exercise the command surface. The protocol fixtures exercise the following cases.
+The shared workspace passed 1,021 tests, with four ignored cases including two that require Keychain access, a network discovery check and a recovery helper. Formatting and Clippy passed. The Windows binding also passed 184 checks against the optimized Rust library on macOS, including editing during recovery. The [acceptance tests](../crates/core/tests/acceptance.rs) exercise the command surface. The protocol fixtures exercise the following cases.
 
 - Searching for a low-priority renewal during backfill, then finding it in the encrypted cache after restart. Prefix searches include matches in older messages of recent threads. The [search checks](../crates/store/tests/cache.rs) compare a short page with a full search, including ties and a page boundary that falls outside the fast path.
 - [Rolling back](../crates/store/src/mail.rs) the page and its cursor if writing the coverage flag fails, then replaying the page after reopening the encrypted store. An IMAP listing can finish while other folders still have missing mail.
@@ -55,6 +55,17 @@ An initial optimized macOS run used the [50,000-message fixture](benchmark.md) o
 | Sync, 1,120 pages | 117.0 | 65.8 | 57.5 | 124.1 | 884.2 | 163.4 MiB |
 
 Cached opening during sync exceeded 100 ms. The run reported host load or power flags and had fewer than 100 trials in some subgroups. This is a profiling baseline. Release checks need repeated clean runs, separate engine and binding measurements, and native screen timing for each target. See the [Apple](benchmark.md#visible-time), [Android](android-benchmark.md) and [Windows](windows-benchmark.md) methods.
+
+### iPhone simulator
+
+The first complete iPhone run used a simulated iPhone 17 Pro on iOS 26.3.1, 402 × 874 points at 3× on the M2. The 50,000-message fixture ran offline. Each launch reported 1,041 results, including warm-ups. Each time below is the slowest measured group p95 in ms, excluding warm-ups. App entry was measured once per launch, including the test store copy.
+
+| Workload | Cached thread | Archive | Undo | Local search | Typed search | App entry | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Idle | 195.8 | 96.4 | 91.8 | 165.8 | 124.3 | 1,182.8 | 354.8 MiB |
+| Sync, 2,075 pages | 257.8 | 167.5 | 156.1 | 199.6 | 143.6 | 1,232.2 | 373.0 MiB |
+
+Opening a four-message thread at rest spent 0.11 ms in the engine, 0.25 ms in the binding and 167.2 ms from reply to drawing at p95. The percentiles are independent. The simulator delivered 1,124 of 2,082 callbacks at or after their predicted target, so the [presentation estimate](benchmark.md#apple-receipt-fields) uses the later timestamp. Recheck input, display, memory and background suspension on an iPhone.
 
 ### Android emulator
 

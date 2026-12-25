@@ -41,6 +41,15 @@ fn archive_quote(app: &Engine) {
 fn thread_inbox_and_search_read_committed_mail_while_writer_holds_state() {
     let dir = tempfile::tempdir().unwrap();
     let app = sample(&dir);
+    let reply = app
+        .execute(Request::BeginReply {
+            account_id: "work".into(),
+            thread_id: "quote".into(),
+            mode: Mode::Reply,
+            sender: None,
+        })
+        .unwrap();
+    let draft = reply["draft"]["id"].as_str().unwrap();
     let since = thread::scope(|scope| {
         let (locked, ready) = mpsc::sync_channel(0);
         let (release, done) = mpsc::sync_channel(0);
@@ -53,6 +62,21 @@ fn thread_inbox_and_search_read_committed_mail_while_writer_holds_state() {
         });
         ready.recv().unwrap();
         let messages = app.execute(quote()).unwrap();
+        let original = app
+            .execute(Request::ReplySource {
+                account_id: "work".into(),
+                thread_id: "quote".into(),
+                draft_id: draft.into(),
+            })
+            .unwrap();
+        let conversation = app
+            .execute(Request::ReplyConversation {
+                account_id: "work".into(),
+                thread_id: "quote".into(),
+                draft_id: draft.into(),
+                message_id: None,
+            })
+            .unwrap();
         let page = app.execute(inbox()).unwrap();
         let hits = app
             .execute(Request::List {
@@ -66,6 +90,9 @@ fn thread_inbox_and_search_read_committed_mail_while_writer_holds_state() {
         release.send(()).expect("reads stalled behind the writer");
 
         assert_eq!(messages[1]["id"], "q2");
+        assert_eq!(original["message"], conversation["messages"][0]);
+        assert_eq!(conversation["messages"][1]["id"], "q1");
+        assert_eq!(conversation["more"], false);
         assert_eq!(page["rows"][0]["threadId"], "quote");
         assert_eq!(page["rows"][1]["accountId"], "personal");
         assert_eq!(hits["rows"].as_array().unwrap().len(), 1);

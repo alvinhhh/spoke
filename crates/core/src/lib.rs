@@ -567,6 +567,34 @@ impl Engine {
                 check(&cancel)?;
                 return value(&thread);
             }
+            ReplySource {
+                account_id,
+                thread_id,
+                draft_id,
+            } => {
+                let reader = self.readers.threads()?;
+                check(&cancel)?;
+                let (message, newer) = reader.reply_source(&account_id, &thread_id, &draft_id)?;
+                check(&cancel)?;
+                return Ok(json!({"message":message,"newer":newer}));
+            }
+            ReplyConversation {
+                account_id,
+                thread_id,
+                draft_id,
+                message_id,
+            } => {
+                let reader = self.readers.threads()?;
+                check(&cancel)?;
+                let (messages, more) = reader.reply_conversation(
+                    &account_id,
+                    &thread_id,
+                    &draft_id,
+                    message_id.as_deref(),
+                )?;
+                check(&cancel)?;
+                return Ok(json!({"messages": messages, "more": more}));
+            }
             Remove {
                 account_id,
                 discard_unsent,
@@ -695,17 +723,6 @@ impl Engine {
                     sender.as_deref(),
                     clock,
                 )?);
-            }
-            ReplySource {
-                account_id,
-                thread_id,
-                draft_id,
-            } => {
-                let (message, newer) = state
-                    .store
-                    .mailbox(&account_id)?
-                    .reader_reply_source(&thread_id, &draft_id)?;
-                return Ok(json!({"message":message,"newer":newer}));
             }
             Identity { account_id, draft } => {
                 return value(&state.store.mailbox(&account_id)?.sender(&draft)?);

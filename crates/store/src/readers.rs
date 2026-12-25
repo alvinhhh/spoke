@@ -137,6 +137,25 @@ impl InboxRead<'_> {
         Ok(messages)
     }
 
+    pub fn reply_source(
+        &self,
+        id: &str,
+        thread: &str,
+        draft: &str,
+    ) -> Result<(ReaderMessage, u32)> {
+        self.mailbox(id)?.reader_reply_source(thread, draft)
+    }
+
+    pub fn reply_conversation(
+        &self,
+        id: &str,
+        thread: &str,
+        draft: &str,
+        before: Option<&str>,
+    ) -> Result<(Vec<ReaderMessage>, bool)> {
+        self.mailbox(id)?.reply_conversation(thread, draft, before)
+    }
+
     pub fn list(
         &self,
         id: Option<&str>,

@@ -106,6 +106,12 @@ pub enum Request {
         thread_id: String,
         draft_id: String,
     },
+    ReplyConversation {
+        account_id: String,
+        thread_id: String,
+        draft_id: String,
+        message_id: Option<String>,
+    },
     Identity {
         account_id: String,
         draft: Draft,

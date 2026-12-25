@@ -123,6 +123,78 @@ mod older_builds {
         )
         .unwrap();
     }
+
+    #[test]
+    fn review_legacy_reply_without_rebinding_or_disclosing_unrelated_mail() {
+        let mut m = mailbox();
+        let mut d = draft("old", "Please confirm delivery");
+        d.thread_id = Some("quote".into());
+        save(&m.db, &d, None, -1, 0);
+        reopen(&m);
+        let mail = |id: &str, tid: &str, folder: &str, at: i64| Message {
+            id: id.into(),
+            thread_id: tid.into(),
+            account_id: "work".into(),
+            body: format!("Mail {id}"),
+            from: MAYA.into(),
+            to: vec![ME.into()],
+            bcc: vec!["hidden@example.com".into()],
+            folder: folder.into(),
+            at,
+            ..Message::default()
+        };
+        assert!(matches!(
+            m.reply_conversation("quote", "old", None),
+            Err(Error::Unavailable)
+        ));
+        for id in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "é"] {
+            receive(&mut m, mail(id, "quote", "inbox", 101));
+        }
+        receive(&mut m, mail("hidden", "quote", "drafts", 104));
+        receive(&mut m, mail("other", "elsewhere", "inbox", 103));
+        let before = dump(&m.db);
+        assert!(matches!(
+            m.reply_source("quote", "old"),
+            Err(Error::Unavailable)
+        ));
+        let (page, more) = m.reply_conversation("quote", "old", None).unwrap();
+        assert!(more);
+        let ids = |page: &[ReaderMessage]| {
+            page.iter()
+                .map(|r| r.message.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&page), ["é", "j", "i", "h", "g", "f", "e", "d"]);
+        assert!(page.iter().all(|r| r.message.bcc.is_empty()));
+        for uid in ["hidden", "other", "invalid", "", "  ", "a"] {
+            assert!(matches!(
+                m.reply_conversation("quote", "old", Some(uid)),
+                Err(Error::Conflict)
+            ));
+        }
+        assert!(matches!(
+            m.reply_conversation("elsewhere", "old", None),
+            Err(Error::Unavailable)
+        ));
+        assert_eq!(before, dump(&m.db));
+
+        // New mail arriving above the cursor doesn't duplicate any old rows.
+        receive(&mut m, mail("incoming", "quote", "inbox", 105));
+        let (older, more) = m.reply_conversation("quote", "old", Some("d")).unwrap();
+        assert!(!more);
+        assert_eq!(ids(&older), ["c", "b", "a"]);
+        assert!(matches!(
+            m.reply_source("quote", "old"),
+            Err(Error::Unavailable)
+        ));
+        assert_eq!(m.draft("old").unwrap().unwrap(), d);
+        m.discard("old").unwrap();
+        assert!(matches!(
+            m.reply_conversation("quote", "old", None),
+            Err(Error::Unavailable)
+        ));
+    }
+
     fn send(db: &Connection, d: &Draft, state: &str) {
         save(db, d, None, -1, 0);
         db.execute(

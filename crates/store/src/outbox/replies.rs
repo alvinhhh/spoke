@@ -27,6 +27,14 @@ fn alternate_id(id: &str) -> Option<&str> {
     (!id.trim().is_empty()).then_some(id)
 }
 
+fn for_review(mut message: Message) -> Message {
+    message.bcc.clear();
+    for attachment in &mut message.attachments {
+        attachment.data.clear();
+    }
+    message
+}
+
 impl Mailbox {
     /// Keep the editor's version after a conflict. A newer message in the
     /// thread must not become the parent of the copy. A deleted or
@@ -183,18 +191,83 @@ impl Mailbox {
                 source = Some(message);
             }
         }
-        let mut message = source.ok_or(missing)?;
+        let message = source.ok_or(missing)?;
         let newer = tx.query_row(
             "SELECT count(*) - ?4 FROM messages WHERE tid=?1 AND folder<>'drafts'
              AND (sent_at,uid)>(?2,?3)",
             params![tid, message.at, message.id, copies],
             |r| r.get::<_, u32>(0),
         )?;
-        message.bcc.clear();
-        for attachment in &mut message.attachments {
-            attachment.data.clear();
+        Ok((view(for_review(message))?, newer))
+    }
+
+    /// An older draft can identify its conversation without identifying the
+    /// exact original. Let the user inspect cached mail without rebinding it.
+    pub(crate) fn reply_conversation(
+        &self,
+        tid: &str,
+        draft: &str,
+        before: Option<&str>,
+    ) -> Result<(Vec<ReaderMessage>, bool)> {
+        const PAGE: usize = 8;
+        let tx = self.db.unchecked_transaction()?;
+        let bound: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM origins o WHERE o.id=?1 AND o.tid=?2
+             AND NOT EXISTS(SELECT 1 FROM retired r WHERE r.draft=o.id))",
+            params![draft, tid],
+            |row| row.get(0),
+        )?;
+        if !bound {
+            return Err(Error::Unavailable);
         }
-        Ok((view(message)?, newer))
+
+        // Seek within this conversation. New arrivals above the cursor must
+        // not shift older messages onto a different page.
+        let at = match before {
+            Some(uid) if uid.trim().is_empty() => return Err(Error::Conflict),
+            Some(uid) => tx
+                .query_row(
+                    "SELECT sent_at FROM messages WHERE uid=?1 AND tid=?2 AND folder<>'drafts'",
+                    params![uid, tid],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(Error::Conflict)?,
+            None => i64::MAX,
+        };
+        let mut stmt = tx.prepare_cached(
+            "SELECT uid,sent_at,payload FROM messages
+             WHERE tid=?1 AND folder<>'drafts' AND sent_at<=?2
+             AND (?3 IS NULL OR (sent_at,uid)<(?2,?3))
+             ORDER BY sent_at DESC,uid DESC LIMIT ?4",
+        )?;
+        let mut rows = stmt.query(params![tid, at, before, PAGE as i64 + 1])?;
+        let mut messages = Vec::with_capacity(PAGE);
+        while let Some(row) = rows.next()? {
+            if messages.len() == PAGE {
+                return Ok((messages, true));
+            }
+            let message: Message = parse(&row.get::<_, String>(2)?)?;
+            if message.account_id != self.account.id || message.thread_id != tid {
+                return Err(Error::WrongAccount);
+            }
+            if message.id.trim().is_empty()
+                || message.id != row.get::<_, String>(0)?
+                || message.at != row.get::<_, i64>(1)?
+                || message.folder == "drafts"
+            {
+                return Err(Error::Conflict);
+            }
+            messages.push(self.reader_message(for_review(message))?);
+        }
+        if messages.is_empty() {
+            return Err(if before.is_some() {
+                Error::Conflict
+            } else {
+                Error::Unavailable
+            });
+        }
+        Ok((messages, false))
     }
 
     /// Return exactly one editable match, or bind a fresh draft. When more

@@ -67,17 +67,28 @@ fn only_the_bound_draft_can_read_its_original() {
         Err(Error::Store(spoke_store::Error::Conflict))
     ));
 
+    let mut review = source(&draft);
+    review["op"] = json!("replyConversation");
+    let page = run(&app, review.clone());
+    assert_eq!(page["messages"][0], *message);
+    assert_eq!(page["messages"][1]["id"], "q1");
+    assert_eq!(page["more"], false);
+    let mut next = review.clone();
+    next["messageId"] = message["id"].clone();
+    assert_eq!(run(&app, next)["messages"], json!([page["messages"][1]]));
+
     for (field, replacement) in [
         ("threadId", "launch"),
         ("accountId", "personal"),
         ("draftId", "unrelated"),
     ] {
-        let mut request = source(&draft);
-        request[field] = json!(replacement);
-        assert!(matches!(
-            call(&app, request),
-            Err(Error::Store(spoke_store::Error::Unavailable))
-        ));
+        for mut request in [source(&draft), review.clone()] {
+            request[field] = json!(replacement);
+            assert!(matches!(
+                call(&app, request),
+                Err(Error::Store(spoke_store::Error::Unavailable))
+            ));
+        }
     }
     run(&app, json!({"op":"save","draft":draft}));
     run(

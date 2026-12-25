@@ -4,21 +4,53 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 target="${1:-macos}"
 mode="${2:-release}"
-opts=(-p spoke-bridge)
+opts=(-p spoke-bridge --locked)
+if [ "${SPOKE_CALLBACK_PROBE:-0}" = 1 ]; then
+  case "$target" in
+    ios|simulator|android) ;;
+    *) echo "The callback check is for mobile builds." >&2; exit 2 ;;
+  esac
+  if [ "${SPOKE_BENCHMARK:-0}" != 0 ] || [ "${SPOKE_DISTRIBUTION:-0}" != 0 ]; then
+    echo "The callback check cannot be part of a benchmark or distribution." >&2
+    exit 2
+  fi
+  opts+=(--features spoke-bridge/callback-probe --target-dir "$PWD/target/probe-rust")
+fi
+if [ "${SPOKE_BENCHMARK:-0}" = 1 ]; then
+  opts+=(--features spoke-bridge/benchmark)
+  # Never replace libraries linked into normal client builds.
+  case "$target" in
+    macos|ios|simulator|android|windows) opts+=(--target-dir "$PWD/target/benchmark-rust") ;;
+  esac
+fi
 case "$mode" in
-  release) opts+=(--release) ;;
+  release)
+    opts+=(--release)
+    # Panic locations in dependencies can otherwise expose the builder's home
+    # directory in distributed binaries. Preserve spaces in checkout names.
+    flags=()
+    if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+      IFS=$'\x1f' read -r -a flags <<< "$CARGO_ENCODED_RUSTFLAGS"
+    elif [ -n "${RUSTFLAGS:-}" ]; then
+      read -r -a flags <<< "$RUSTFLAGS"
+    fi
+    flags+=("--remap-path-prefix=$HOME=/home/build" "--remap-path-prefix=$PWD=/source")
+    if [ "$target" = android ]; then flags+=("-Clink-arg=-Wl,-z,max-page-size=16384"); fi
+    CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; echo "${flags[*]}")"
+    export CARGO_ENCODED_RUSTFLAGS
+    ;;
   debug) ;;
   *) echo "Use debug or release" >&2; exit 2 ;;
 esac
 case "$target" in
-  macos) MACOSX_DEPLOYMENT_TARGET=14.0 cargo build "${opts[@]}" ;;
+  macos) MACOSX_DEPLOYMENT_TARGET=14.0 cargo build "${opts[@]}" -p spoke-handoff ;;
   simulator) IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build "${opts[@]}" --target aarch64-apple-ios-sim ;;
   ios) IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build "${opts[@]}" --target aarch64-apple-ios ;;
   windows)
     export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
     export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
     export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
-    cargo build "${opts[@]}" --target x86_64-pc-windows-gnu ;;
+    cargo build "${opts[@]}" --target x86_64-pc-windows-gnu -p spoke-handoff ;;
   android)
     export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME:?Set ANDROID_HOME}/ndk/28.2.13676358}"
     export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"

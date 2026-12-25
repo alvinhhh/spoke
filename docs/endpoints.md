@@ -49,6 +49,11 @@ zeroizing string. Hosts must also manage their own buffers and serialized copies
    selected conversation excerpts. The model receives no attachment fields.
 2. Show the mailbox, `endpoint` including model and base, `loopback`, and the full
    `instructions` and `prompt` returned by the preview. These are the exact two text inputs.
+   For local review, match the returned `accountId`, `threadId` and `draftId` to the open
+   draft. Each `sources` entry holds an `id`, `own` flag and the exact reduced `text`
+   included in this request, oldest first. Preserve these excerpts during review. Require
+   their IDs to match `sourceIds` in order in both the preview and the proposal. Tasks
+   based only on draft text return empty lists. The model receives no review metadata.
    The preview also returns `sourceIds`, `omitted`, `withheld`, `shortened`, `requestId`,
    `endpointId` and `expiresAt` in Unix seconds. The source IDs stay local.
 3. After fresh approval call `submit` with the two IDs, current `draft`, both confirmations

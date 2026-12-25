@@ -6,6 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 description = "Direct ChatGPT plan sign-in and gated synthetic inference for Spoke"
 
+[features]
+# Synthetic device test of the sign-in callback listener. Never enable it in a
+# shipping build.
+callback-probe = []
+
 [dependencies]
 base64.workspace = true
 http = "1"

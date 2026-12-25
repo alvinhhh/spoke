@@ -4,8 +4,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Constant ASCII build identifier. Borrowed, never pass to spoke_free. */
+const char *spoke_build(void);
 /* UTF-8, NUL-terminated input strings are borrowed for the duration of the
- * call. Use a worker thread. Callers own non-null results and must release
+ * call. Use a worker thread. Callers own non-null spoke_call results and must release
  * each once with spoke_free. A failed open returns zero. IDs are per handle. */
 uint64_t spoke_open(const char *directory, const char *key_base64);
 char *spoke_call(uint64_t handle, uint64_t request_id, const char *json);

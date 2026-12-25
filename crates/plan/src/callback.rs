@@ -268,7 +268,7 @@ impl Page {
             Self::Finishing => (
                 "200 OK",
                 "Return to Spoke",
-                "Spoke is finishing sign-in. You can close this tab.",
+                "Spoke received the browser response. You can close this tab.",
             ),
             Self::Declined => (
                 "200 OK",

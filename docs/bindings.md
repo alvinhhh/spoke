@@ -5,6 +5,7 @@ Rust owns the state machine. Swift, Kotlin and C# own typed request and result v
 The synchronous C primitives below run on workers only. Native async wrappers serialize local edits, keep refresh on a distinct queue, debounce searches and reject responses after a change of account, query or generation. Request IDs are positive integers, unique per handle until completion. Calling cancel is best effort. Drop stale responses even if work completed before cancellation. Never log payloads. Secrets are supplied directly by native credential stores. Close after outstanding calls finish. A call returning after close is discarded. Nothing in this library sends telemetry.
 
 ```c
+const char *spoke_build(void);
 uint64_t spoke_open(const char *directory, const char *key_base64);
 char *spoke_call(uint64_t handle, uint64_t request_id, const char *json);
 void spoke_cancel(uint64_t handle, uint64_t request_id);
@@ -12,7 +13,12 @@ void spoke_close(uint64_t handle);
 void spoke_free(char *result);
 ```
 
-Supply an absolute app-private directory and a device-specific 32-byte random key, standard padded base64. A zero handle means opening failed. Never replace a key on failure to open existing data. Strings are NUL-terminated, copied before return. Free each non-null returned string exactly once with spoke_free. The JNI class org.spoke.mail.Native (Kotlin object with external instance functions) provides open(String,String):Long, call(Long,Long,String):String, cancel(Long,Long) and close(Long). Library name spoke. Rust contains panic guards. Success is {"ok":true,"data":VALUE}. Failure is {"ok":false,"error":"code"}. Typical error codes are invalid, unavailable, conflict, uncertain, cancelled, wrongAccount, offline, unauthorized, unsent, storage, internal. Show functional messages, never raw diagnostics.
+Before opening a mailbox, require the library identifier to equal "spoke.v1.mail".
+Dedicated benchmarks require "spoke.v1.benchmark" and the mobile callback test requires
+"spoke.v1.callback". The C build identifier is borrowed static storage. Do not free it.
+The Android equivalent is Native.buildKind().
+
+Supply an absolute app-private directory and a device-specific 32-byte random key, standard padded base64. A zero handle means opening failed. Never replace a key on failure to open existing data. Strings are NUL-terminated, copied before return. Free each non-null result from spoke_call exactly once with spoke_free. The JNI class org.spoke.mail.Native (Kotlin object with external instance functions) provides open(String,String):Long, call(Long,Long,String):String, cancel(Long,Long) and close(Long). Library name spoke. Rust contains panic guards. Success is {"ok":true,"data":VALUE}. Failure is {"ok":false,"error":"code"}. Typical error codes are invalid, unavailable, conflict, uncertain, cancelled, wrongAccount, offline, unauthorized, unsent, storage, internal. Show functional messages, never raw diagnostics.
 
 ## Operations
 

@@ -7,7 +7,7 @@ use std::time::Instant;
 
 const PAGE: usize = 12;
 
-// Match DispatchTime on Apple and System.nanoTime on Android.
+// Match DispatchTime, System.nanoTime and Stopwatch on the native targets.
 // This module is absent from ordinary builds.
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 fn uptime_ns() -> u64 {
@@ -28,7 +28,26 @@ fn uptime_ns() -> u64 {
     }
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+#[cfg(windows)]
+fn uptime_ns() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryPerformanceCounter(count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
+    }
+    let (mut count, mut frequency) = (0i64, 0i64);
+    // SAFETY: both pointers refer to writable integers for the duration of the calls.
+    let read = unsafe {
+        QueryPerformanceFrequency(&mut frequency) != 0 && QueryPerformanceCounter(&mut count) != 0
+    };
+    if read && frequency > 0 && count > 0 {
+        (count as u128 * 1_000_000_000 / frequency as u128) as u64
+    } else {
+        0
+    }
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "android", windows)))]
 fn uptime_ns() -> u64 {
     0
 }
@@ -186,7 +205,7 @@ mod tests {
             assert_eq!(receipt["next"], ACCOUNT_MESSAGES + PAGE);
             assert_eq!(receipt["messages"], PAGE);
             assert_eq!(receipt["debugAssertions"], cfg!(debug_assertions));
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(target_vendor = "apple", target_os = "android", windows))]
             {
                 assert!(receipt["commitStartNs"].as_u64().unwrap() > 0);
                 assert!(receipt["commitEndNs"].as_u64() > receipt["commitStartNs"].as_u64());

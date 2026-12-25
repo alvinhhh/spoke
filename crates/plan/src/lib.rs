@@ -42,6 +42,8 @@ mod client;
 mod error;
 mod host;
 mod oidc;
+#[cfg(feature = "callback-probe")]
+pub mod probe;
 mod sample;
 mod secret;
 mod session;

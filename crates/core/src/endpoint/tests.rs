@@ -217,6 +217,16 @@ fn preview_matches_the_one_call_and_accept_only_returns_a_draft() {
     let preview = app.preview(&draft);
     assert_eq!(preview["endpointId"], status["endpointId"]);
     assert_eq!(preview["sourceIds"], json!(["plan-0", "plan-1"]));
+    assert_eq!(preview["accountId"], "work");
+    assert_eq!(preview["threadId"], "plans");
+    assert_eq!(preview["draftId"], draft.id);
+    assert_eq!(
+        preview["sources"],
+        json!([
+            {"id":"plan-0", "own":false, "text":"It costs $200."},
+            {"id":"plan-1", "own":false, "text":"Correction, $250."}
+        ])
+    );
     let body = preview["prompt"].as_str().unwrap();
     assert!(body.contains("My question") && body.contains("Correction, $250."));
     assert!(!body.contains("omit.txt") && !body.contains("do-not-transmit"));
@@ -472,6 +482,7 @@ fn translation_uses_only_the_draft_and_rechecks_identity() {
         "task":"translate","instruction":"German"});
     let preview = app.run(request).unwrap();
     assert_eq!(preview["sourceIds"], json!([]));
+    assert_eq!(preview["sources"], json!([]));
     assert!(
         !preview["prompt"]
             .as_str()
@@ -492,4 +503,64 @@ fn translation_uses_only_the_draft_and_rechecks_identity() {
         .account
         .name = "New name".into();
     assert_eq!(app.run(accept(&proposal, &draft)), Err(Error::Conflict));
+}
+
+#[test]
+fn review_keeps_the_correction_separate_from_a_prior_estimate() {
+    let app = App::new();
+    app.run(setup()).unwrap();
+    let request = json!({"op":"compose","mode":"reply","accountId":"work","threadId":"quote"});
+    let draft: Draft = serde_json::from_value(
+        app.engine
+            .execute(serde_json::from_value(request).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let preview = app.preview(&draft);
+    assert_eq!(preview["sourceIds"], json!(["q1", "q2"]));
+    let sources = preview["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    for (source, (id, amount)) in sources.iter().zip([("q1", "USD 800"), ("q2", "USD 650")]) {
+        assert_eq!(source["id"], id);
+        assert_eq!(source["own"], false);
+        let excerpt = source["text"].as_str().unwrap();
+        assert!(excerpt.contains(amount));
+        assert!(!excerpt.contains("@paper.example"));
+        let prompt = preview["prompt"].as_str().unwrap();
+        assert!(excerpt.lines().all(|line| prompt.contains(line)));
+    }
+    let proposal = app.answer(&preview, &draft, "Does USD 650 include delivery?");
+    assert_eq!(proposal["sourceIds"], preview["sourceIds"]);
+    assert_eq!(proposal["warnings"], json!([]));
+}
+
+#[test]
+fn local_excerpts_do_not_restore_withheld_lines() {
+    let app = App::new();
+    app.run(setup()).unwrap();
+    let draft = app.reply();
+    {
+        let mut state = app.engine.lock().unwrap();
+        let m = state.store.mailbox_mut("work").unwrap();
+        let mut mail = m.message("plan-1").unwrap();
+        mail.body = "Updated delivery on Tuesday.\nAccess token: omit-this-private-line".into();
+        mail.revision = "changed".into();
+        m.apply(
+            &Page {
+                messages: vec![mail],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    }
+    let preview = app.preview(&draft);
+    assert_eq!(preview["withheld"], 1);
+    assert!(
+        preview["sources"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Tuesday")
+    );
+    assert!(!preview.to_string().contains("omit-this-private-line"));
 }

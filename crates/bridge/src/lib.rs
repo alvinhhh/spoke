@@ -2,7 +2,11 @@
 //! An in-flight operation retains the engine until both execution and cleanup finish.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
-use spoke_core::{Cancel, Engine, Error, Request};
+use spoke_core::{Cancel, Error};
+#[cfg(not(feature = "callback-probe"))]
+use spoke_core::{Engine, Request};
+#[cfg(feature = "callback-probe")]
+mod probe;
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char},
@@ -18,8 +22,27 @@ use zeroize::{Zeroize, Zeroizing};
 #[cfg(target_os = "android")]
 mod android;
 
+// Static storage lets each client check the linked ABI before providing a
+// directory or encryption key. Never hand a live mailbox to test code.
+const BUILD: &CStr = if cfg!(feature = "callback-probe") {
+    c"spoke.v1.callback"
+} else if cfg!(feature = "benchmark") {
+    c"spoke.v1.benchmark"
+} else {
+    c"spoke.v1.mail"
+};
+
+/// Borrowed for the lifetime of the loaded library. Do not free.
+#[unsafe(no_mangle)]
+pub extern "C" fn spoke_build() -> *const c_char {
+    BUILD.as_ptr()
+}
+
 struct Instance {
+    #[cfg(not(feature = "callback-probe"))]
     engine: Engine,
+    #[cfg(feature = "callback-probe")]
+    probe: probe::Session,
     closed: AtomicBool,
     active: Mutex<HashMap<u64, Cancel>>,
 }
@@ -34,13 +57,17 @@ fn open(path: &str, base64: &str) -> Option<u64> {
     if STANDARD.decode_slice(base64, &mut key[..]).ok()? != 32 {
         return None;
     }
+    #[cfg(not(feature = "callback-probe"))]
     let engine = Engine::open(Path::new(path), &key).ok()?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     if id == 0 {
         return None;
     }
     let instance = Arc::new(Instance {
+        #[cfg(not(feature = "callback-probe"))]
         engine,
+        #[cfg(feature = "callback-probe")]
+        probe: probe::Session::default(),
         closed: false.into(),
         active: Mutex::default(),
     });
@@ -78,10 +105,14 @@ fn call(handle: u64, id: u64, payload: &str) -> Result<String, Error> {
         active.insert(id, cancelled.clone());
     }
     let guard = Guard(app, id);
+    #[cfg(not(feature = "callback-probe"))]
     let request: Request = serde_json::from_str(payload)?;
     #[cfg(feature = "benchmark")]
     let started = std::time::Instant::now();
+    #[cfg(not(feature = "callback-probe"))]
     let result = guard.0.engine.run(request, cancelled)?;
+    #[cfg(feature = "callback-probe")]
+    let result = guard.0.probe.run(payload, &cancelled)?;
     #[cfg(feature = "benchmark")]
     let engine_ns = started.elapsed().as_nanos() as u64;
     if guard.0.closed.load(Ordering::Acquire) {
@@ -181,6 +212,19 @@ pub unsafe extern "C" fn spoke_free(result: *mut c_char) {
 mod tests {
     use super::*;
     use serde_json::Value;
+    #[test]
+    fn library_kind_matches_the_available_commands() {
+        // SAFETY: spoke_build returns a constant, NUL-terminated string.
+        let first = unsafe { CStr::from_ptr(spoke_build()) };
+        #[cfg(feature = "callback-probe")]
+        assert_eq!(first, c"spoke.v1.callback");
+        #[cfg(all(not(feature = "callback-probe"), feature = "benchmark"))]
+        assert_eq!(first, c"spoke.v1.benchmark");
+        #[cfg(not(any(feature = "callback-probe", feature = "benchmark")))]
+        assert_eq!(first, c"spoke.v1.mail");
+        assert_eq!(first.as_ptr(), spoke_build());
+    }
+
     fn send(h: u64, id: u64, v: Value) -> Value {
         let input = CString::new(v.to_string()).unwrap();
         unsafe {
@@ -191,6 +235,7 @@ mod tests {
             value
         }
     }
+    #[cfg(not(feature = "callback-probe"))]
     #[test]
     fn api_handles_pages_and_stale_handles() {
         let dir = tempfile::tempdir().unwrap();
@@ -222,6 +267,32 @@ mod tests {
         spoke_close(h);
         spoke_close(h);
         assert_eq!(send(h, 6, json!({"op":"accounts"}))["ok"], false);
+    }
+    #[cfg(feature = "callback-probe")]
+    #[test]
+    fn probe_cannot_open_mail_or_run_mail_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = STANDARD.encode([13; 32]);
+        let h = open(dir.path().to_str().unwrap(), &key).unwrap();
+        let invoke = |action| send(h, 1, json!({"op":"callbackProbe", "action":action}));
+        assert_eq!(invoke("status")["data"]["status"], "idle");
+        let first = invoke("start");
+        assert_eq!(first["data"]["status"], "waiting");
+        assert!(
+            first["data"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("http://127.0.0.1:")
+        );
+        assert_eq!(invoke("start")["error"], "conflict");
+        for op in ["list", "sample", "connect", "queue", "benchmarkSeed"] {
+            assert_eq!(send(h, 2, json!({"op":op}))["error"], "invalid");
+        }
+        assert_eq!(invoke("cancel")["data"]["status"], "idle");
+        assert!(invoke("status")["data"].get("url").is_none());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        spoke_close(h);
+        assert_eq!(invoke("status")["error"], "unavailable");
     }
     #[test]
     fn no_unwind_or_sensitive_response() {

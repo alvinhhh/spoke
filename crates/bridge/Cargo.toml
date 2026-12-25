@@ -7,8 +7,11 @@ rust-version.workspace = true
 
 [features]
 benchmark = ["spoke-core/benchmark"]
+callback-probe = ["dep:spoke-plan", "spoke-plan/callback-probe", "dep:serde"]
 
 [dependencies]
+spoke-plan = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 spoke-core.workspace = true
 zeroize.workspace = true

@@ -18,6 +18,7 @@ internal sealed class BenchmarkTrial(string name, Func<bool> goal)
     public VirtualKey Key;
     public long Start, Received, Drawn;
     public MailPage? Page;
+    public Message? Newest;
     public readonly ManualResetEventSlim Ready = new();
 }
 

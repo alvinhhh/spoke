@@ -156,9 +156,13 @@ public sealed class SpokeTestWindow
             Problem = "The sample window is not in front.";
             return null;
         }
-        var item = automation.ElementFromHandle(window).FindFirst(Descendants, automation.CreatePropertyCondition(HasKeyboardFocus, true));
-        if (item == null) Problem = "No descendant of the sample window has keyboard focus.";
-        return item;
+        // The WinUI hosting pane can report focus along with the control inside it.
+        // UI Automation lists ancestors first, so take the innermost focused control.
+        var matches = automation.ElementFromHandle(window).FindAll(Descendants, automation.CreatePropertyCondition(HasKeyboardFocus, true));
+        int count = matches.GetLength();
+        if (count > 0) return matches.GetElement(count - 1);
+        Problem = "No descendant of the sample window has keyboard focus.";
+        return null;
     }
 
     // Send E Z or E E Z from the selected inbox row, with no wait for the archive to finish.
@@ -173,7 +177,10 @@ public sealed class SpokeTestWindow
                 !Equals(row.GetCurrentPropertyValue(IsSelected), true) || !Visible(row) ||
                 name == null || !ContainsAll(name, parts))
             {
-                Problem = FocusReport(row, parts[0]);
+                var expected = Find(ListItem, n => ContainsAll(n, parts), true);
+                Problem = FocusReport(row, parts[0]) + (expected == null ? " Expected row missing." :
+                    " Expected row selected " + expected.GetCurrentPropertyValue(IsSelected)
+                    + ", focused " + expected.GetCurrentPropertyValue(HasKeyboardFocus) + ".");
                 return false;
             }
             return twice ? Key(row, 'E', 'E', 'Z') : Key(row, 'E', 'Z');

@@ -36,7 +36,7 @@ internal sealed partial class Workspace
         // Enter the first folded message instead. Leave traversal inside the
         // conversation, including Shift+Tab, to the controls themselves.
         if (e.Key == VirtualKey.Tab && !ctrl && !shift && !alt && MailShown && composer == null &&
-            FocusManager.GetFocusedElement(root.XamlRoot) == reading)
+            Equals(FocusManager.GetFocusedElement(root.XamlRoot), reading))
         {
             var earlier = reader.Children.OfType<History>().FirstOrDefault()?.Toggle ??
                           reader.Children.OfType<Letter>().FirstOrDefault()?.Fold;

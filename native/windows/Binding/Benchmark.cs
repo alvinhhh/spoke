@@ -56,6 +56,12 @@ public sealed class BenchmarkCall
         return long.TryParse(end < 0 ? number : number[..end], out long time) ? time : -1;
     }
 
+    // A second read after a sync can contain identical messages, but it did
+    // not supply the object on screen when the frame was presented.
+    public static BenchmarkCall? ForReader(BenchmarkCall[] calls, Message? newest) =>
+        newest == null ? null : calls.SingleOrDefault(c => c.Data is Message[] { Length: > 0 } mail &&
+            ReferenceEquals(mail[^1], newest) && c.Op == "thread");
+
     public static void Clear() { lock (Gate) finished = []; }
     public static BenchmarkCall[] All() { lock (Gate) return [.. finished]; }
 }
@@ -234,6 +240,19 @@ public static class BenchmarkChecks
         call.Encode("""{"op":"list","limit":50}""");
         call.Finish(1, """{"commandWaitNs":11,"data":{"text":"\"engineNs\":7, \"commandWaitNs\":99"},"engineNs":42,"ok":true}""");
         Check(call is { Data: 1, Engine: 42, CommandWait: 11, Op: "list", Limit: 50 }, "engine time");
+        var displayed = new Message("work", "msg", "quote", "", "", [], "ava@example.test", "Ava", [], [], "",
+            "Estimate", "650", 1, false, false, "inbox", [], [], "r");
+        var opened = new BenchmarkCall();
+        var refreshed = new BenchmarkCall();
+        foreach (var read in new[] { opened, refreshed })
+        {
+            read.Encode("""{"op":"thread"}""");
+            read.Finish(new[] { read == opened ? displayed : displayed with { } }, """{"engineNs":12}""");
+        }
+        var calls = BenchmarkCall.All();
+        Check(BenchmarkCall.ForReader(calls, displayed) == opened, "keep the rendered read after a refresh");
+        Check(BenchmarkCall.ForReader(calls, displayed with { }) == null, "require the displayed message");
+        Check(BenchmarkCall.ForReader(calls, null) == null, "missing rendered message");
         BenchmarkCall.Clear();
     }
 }

@@ -90,6 +90,8 @@ The list has 200 rows for `.paged` and 50 otherwise. Every attempt has these tim
 
 The targets apply to `visible`. For archive and undo, `stored` must meet the same limit.
 
+A sync may refresh the reader again while the screen settles. For a thread, the instrument records the latest message object at the first qualifying frame, then finds the engine call that supplied that object. An identical copy returned later cannot stand in for it. The report rejects a missing match or data decoded after the frame. An [earlier run](https://github.com/alvinhhh/spoke/actions/runs/51813787005/job/160184622487) failed this timing check because the instrument used the last read during the trial. No measurements from that run count.
+
 The report also shows `lockWait` and `active` for the complete engine calls that served each action. These diagnostics can extend past the first visible update. `lockWait` measures time waiting for the relevant store lock. List and thread calls now acquire separate read locks. `active` is elapsed engine time minus that wait, including database I/O and time off CPU. Undo adds the durations of its write and its list refresh. Archive includes its write even when it finishes after the row disappears. Keep these two columns separate from the visible phases below.
 
 The sync table covers every backfill page, including warm-up. It gives sample count, p50, p95 and maximum in milliseconds for lock acquisition, lock hold time and the page commit. A page can take the lock more than once. Hold includes the commit and the checks either side of it. Commit timing requires a shared clock. A missing interval contributes no sample to that row.

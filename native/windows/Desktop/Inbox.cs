@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Windows.System;
 
 namespace Spoke.Desktop;
@@ -297,6 +298,9 @@ internal sealed partial class Workspace
     {
         threads.Cancel();
         ShowDetail(false);
+        // Returning from a reply can replace the original entry during the reload.
+        if (Selected == null && shown != null && Rows.FirstOrDefault(row => row.Key == shown.Key) is Entry current)
+            Quietly(() => Choose(current));
         FocusList();
     }
 
@@ -313,7 +317,23 @@ internal sealed partial class Workspace
             list.ScrollIntoView(entry);
             list.UpdateLayout();
         }
-        (list.ContainerFromItem(entry) as Control)?.Focus(FocusState.Programmatic);
+        var target = list.ContainerFromItem(entry) as ListViewItem;
+        if (target?.Focus(FocusState.Keyboard) == true && FocusedRow?.Key == entry.Key) return;
+
+        // The list can still be realizing its containers after the reader collapsed.
+        // Don't take focus back from a control the user has moved to since then.
+        if (root.XamlRoot is not XamlRoot host) return;
+        var oldFocus = FocusManager.GetFocusedElement(host);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (closing || dialog != null || !MailShown || listPane.Visibility != Visibility.Visible ||
+                !Equals(root.XamlRoot, host) ||
+                !Equals(oldFocus, FocusManager.GetFocusedElement(host)) || FocusedRow != null) return;
+            if (Rows.FirstOrDefault(r => r.Key == entry.Key) is not Entry rowToFocus) return;
+            list.ScrollIntoView(rowToFocus);
+            list.UpdateLayout();
+            (list.ContainerFromItem(rowToFocus) as ListViewItem)?.Focus(FocusState.Keyboard);
+        });
     }
 
     private void Enter(Control control)

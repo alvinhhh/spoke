@@ -158,6 +158,8 @@ internal sealed partial class Workspace
             try { if (!current.Goal()) return; }
             catch (Exception e) { Failed(e); return; }
             current.Page = filled?.Page;
+            if (current.Name.StartsWith("thread.", StringComparison.Ordinal))
+                current.Newest = (app.reader.Children[^1] as Letter)?.Message;
             current.Place ??= Beside(app.list, 200);
             (current.Drawn, drawn) = (now, true);
             current.Ready.Set();
@@ -351,7 +353,8 @@ internal sealed partial class Workspace
             BenchmarkCall Rows() => Found(calls.FirstOrDefault(c => ReferenceEquals(c.Data, current.Page)), "its rows");
             BenchmarkCall[] needed = current.Name.Split('.')[0] switch
             {
-                "thread" => [Last("thread")], "archive" => [Last("mutate")], "undo" => [Last("undo"), Rows()], _ => [Rows()]
+                "thread" => [Found(BenchmarkCall.ForReader(calls, current.Newest), "the displayed message")],
+                "archive" => [Last("mutate")], "undo" => [Last("undo"), Rows()], _ => [Rows()]
             };
             samples.Add(new(current.Name, samples.Count + 1, round, target, current.Start, current.Received, current.Drawn,
                 view.Hidden, view.HiddenEnd, view.VisibleStart, view.Visible, view.Settled, view.Copies, view.Ink, Math.Round(view.Alike, 3), returned,

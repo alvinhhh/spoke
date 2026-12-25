@@ -1,25 +1,41 @@
 # Verification matrix
 
-24 December 2026. Early development builds on an Apple M2 with 24 GB RAM. All mailbox exercises use the same synthetic data in [fixtures](../fixtures). Checks below describe the builds actually exercised. Later changes need fresh builds.
+24 December 2026. Development builds on an Apple M2 Mac with 24 GB RAM. The checks below used synthetic mail. Some tests exercise a native app and others exercise its binding on the build host. No connected mailbox, live delivery or store release is certified by these results.
 
-| Platform | Implemented | Built locally | Runtime evidence | Remaining checks |
+| Platform | Implemented | Built | Tested on device or host | Still required |
 |---|---|---|---|---|
-| macOS arm64 | SwiftUI, C interface, Keychain, native commands and composer | Debug app linked with optimized Rust | Opened the sample on the Mac. Work quote, corrected price and J navigation to Personal were visible. Swift binding smoke and 60 XCTest cases passed. | Repeat on release with the latest changes. Registered identities, VoiceOver, signing and notarization. |
-| iOS arm64 | SwiftUI, native navigation, swipes, draft editor and OS credential adapter | Debug simulator app and optimized Rust for device and simulator | iOS 26.3 iPhone 17 Pro simulator. Opened sample, replied from Work, forced a relaunch and recovered the sender and unsent text. | Signed device build, real callback, background refresh, accessibility and performance on hardware. |
-| Android arm64 | Compose, JNI, Keystore, account and draft flows | Debug APK with optimized Rust | API 36 emulator. Connected sample instrumentation passed. Opened the inbox, work quote and local suggestion review. | Repeat on updated release. Signed physical device, OS account selection and TalkBack. |
-| Windows x64 | WinUI 3 and C# binding | Rust GNU DLL cross-compiled on the Mac | C# smoke ran against the Mac Rust library. No Windows runtime result. | Windows SDK packaging, launch, DPAPI, native input, Narrator and performance on Windows. |
+| macOS arm64 | SwiftUI inbox, split reading pane, shortcuts, composer, account settings, Apple Intelligence adapter, follow-up alerts | Native app, release Rust library and separate sample and timing builds | Ran on the Mac. Opened the corrected quote, navigated accounts, used commands and reviewed a draft. 397 hosted tests passed with the optimized engine. | Signed provider flows, real model availability, notification delivery, VoiceOver, distribution identity and notarization |
+| iOS arm64 | SwiftUI navigation, gestures, attachment picker, review, native authorization, background refresh and local alerts | Release simulator app and unsigned device app. Separate callback test | iPhone 17 Pro simulator on iOS 26.3. Reopened a work reply after termination and checked the stored text and sender. Browser returned a synthetic result. | Physical signed phone, provider grants, locked launch, background scheduling, Dynamic Type, VoiceOver and latency |
+| Android arm64 | Compose, JNI, Keystore, gestures, account settings, offline drafts, WorkManager and local alerts | Debug APK, unsigned release package and separate callback and benchmark variants | API 36 emulator. Eight connected tests passed. Two benchmark-only cases skipped in the normal build. Synthetic browser return passed. 380 host tests and lint passed. | Physical signed phone, provider account selection, process death under load, background restrictions, TalkBack and latency |
+| Windows x64 | C# binding, WinUI 3, DPAPI adapter, command palette, reply review, alerts and MSIX packaging tools | GNU Windows engine and self-contained development ZIP cross-built on Mac | 139 checks passed on macOS with the Mac engine. Inspected the ZIP, WinUI registrations, resources and test registration metadata. | MSVC build, launch, real DPAPI and notification behavior, MSIX creation and installation, Narrator and latency on Windows |
 
-## Core tests
+See the [setup guide](../README.md), [mobile browser test](mobile-authorization.md), [Android checks](../native/android/README.md#checks) and [Windows package guide](windows-installation.md). The [CI workflow](../.github/workflows/ci.yml) describes what a clean runner should do. Check each run for its actual result.
 
-The first headless workflow opens two accounts, lists threads, searches for the renewal, archives and undoes, saves a reply, closes the store and reads it back. Recovery tests include forced process termination and ambiguous send handling. The cache tests check wrong keys, simultaneous opens, symlink paths, stale changes and plaintext markers. Protocol fixtures exercise provider parsing without personal credentials.
+## Mail and recovery
 
-## Development artifacts
+The shared workspace passed 949 tests, with four ignored cases including two that require Keychain access, a network discovery check and a recovery helper. Formatting and Clippy passed. The [acceptance tests](../crates/core/tests/acceptance.rs) exercise the command surface. The protocol fixtures exercise the following cases.
 
-First-pass local artifacts under the ignored build directory are `dist/macos-debug/Spoke.app`, `dist/ios-simulator-debug/Spoke.app` and `dist/android/Spoke-debug.apk`. The screenshot directory contains captures from the running simulator and emulator. Start the staged Mac build with `open dist/macos-debug/Spoke.app --args --sample`. Install the simulator app and APK on the matching virtual devices and select **Try sample inbox**.
+- Searching for a low-priority renewal during backfill, then finding it in the encrypted cache after restart.
+- Separating work and personal reply identities, rejecting a stale proposal, and linking the corrected USD 650 quote to its source.
+- Preserving offline edits and saved drafts through process termination. A timed-out send remains uncertain until reconciled.
+- Cancelling a reminder after a reply on a different device, including a reply on a later change page. A receive-only refresh leaves queued mail, pending provider changes and drafts alone.
+- Refusing injected instructions, preserving the original draft after cancellation, and keeping mail available when optional model routes are unavailable.
+
+The synthetic transports cannot establish provider acceptance, real server behavior, end-to-end delivery or cross-device timing.
+
+## Performance
+
+An initial optimized macOS run used the [50,000-message fixture](benchmark.md) on a MacBook Air M2 with 24 GB RAM, macOS 27.0 build 26A428, a 1,280 × 805 window at 2× scale and a 60 Hz display. Each row is one launch. The times are the slowest p95 among the relevant operation groups in milliseconds. The display target after drawing estimates presentation. The network was simulated.
+
+| Workload | Cached thread | Archive | Undo | Local search | App entry to inbox including test copy | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| Idle | 74.0 | 57.4 | 58.1 | 107.4 | 427.3 | 152.2 MiB |
+| Sync, 1,120 pages | 117.0 | 65.8 | 57.5 | 124.1 | 884.2 | 163.4 MiB |
+
+Cached opening during sync exceeded 100 ms. The run reported host load or power flags and had fewer than 100 trials in some subgroups. This is a profiling baseline. Release checks need repeated clean runs, separate engine and binding measurements, and native screen timing for each target. See the [Apple](benchmark.md#visible-time), [Android](android-benchmark.md) and [Windows](windows-benchmark.md) methods.
 
 ## Release gates
 
-- No maintainer OAuth registrations, live grants or synthetic provider test accounts have been validated yet. Test both vendors, permission denial, revoked grants, tenant restrictions, expired cursors, attachments, draft conflicts and the correct reply identity. Test delivery only to approved test recipients with explicit authorization.
-- Confirm opt-in cloud processing separately for each route and provider. Neither a fixture nor successful account authorization verifies model access or permits forwarding mailbox data.
-- Reproduce 50,000-message release measurements at idle and while syncing, including the first visible native frame. Target p95 below 100 ms for cached opening and actions, below 250 ms for search. Record startup, memory, binding and render times separately.
-- Public distribution requires a maintainer, signed artifacts, provider and store approval, third-party notice review and target hardware validation. No public release has been made.
+- Complete [owner registration](registration.md) and test both providers with approved test accounts. Exercise sign-in denial, revoked grants, tenant restrictions, expired cursors, attachments, concurrent draft edits and sender selection. Delivery tests require explicit authorization and approved recipients.
+- Verify model access, retention, human access, training settings and consent separately for each permitted route. A successful browser callback grants no permission to forward messages. Keep unsupported routes closed.
+- Validate hardware, notification timing, accessibility, signing, installation, upgrade and removal. Resolve [third-party notice checks](notices.md) and provide production privacy and support contacts before public distribution.

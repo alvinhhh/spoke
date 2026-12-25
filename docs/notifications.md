@@ -212,7 +212,7 @@ A new mail service would also need these changes.
 
 The relay and live delivery checks remain open. Use only test accounts with their owners' permission.
 
-Before building a relay:
+Before building a relay, run these checks.
 
 - [ ] Outlook: subscribe, close the app and send a message every 30 minutes for six hours. Note what still arrives after the token expires. Repeat with and without a lifecycle address, for a personal and a work account.
 - [ ] Outlook: offer Graph a Web Push address from an Android app. Note whether it is accepted and what arrives while the phone sleeps.

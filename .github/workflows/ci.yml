@@ -1,0 +1,89 @@
+name: Native mail checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test --locked -p spoke-plan -p spoke-bridge --features spoke-bridge/callback-probe -- probe
+      - run: python3 -B scripts/test_registration.py
+      - run: python3 -B native/apple/MailTests/test_benchmark_report.py
+
+  apple:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: brew install xcodegen
+      - run: rustup update stable && rustup default stable && rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - run: scripts/test-apple-launch.sh
+      - run: scripts/build-rust.sh macos && scripts/test-swift.sh release
+      - run: scripts/build-apple.sh macos Release && scripts/build-apple.sh test Debug
+      - run: scripts/build-rust.sh simulator && scripts/build-apple.sh simulator Release
+      - run: scripts/build-rust.sh ios && scripts/build-apple.sh ios Release
+      - run: SPOKE_APPLE_SPEC=registered.yml scripts/build-apple.sh simulator Release
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: rustup update stable && rustup default stable && rustup target add aarch64-linux-android
+      - run: cargo install cargo-ndk --locked --version 4.1.2
+      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"'
+      - run: scripts/build-rust.sh android
+      - working-directory: native/android
+        run: |
+          ./gradlew --no-daemon --max-workers=2 :app:testDebugUnitTest :app:lintDebug :app:verifyDebugNative :app:assembleDebugAndroidTest :app:verifyReleaseNative
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '11.0.x'
+      - run: rustup update stable
+      - run: rustup default stable-x86_64-pc-windows-msvc
+      - run: ./native/windows/build-engine.ps1
+      - run: ./native/windows/build.ps1 -CompileOnly
+      - run: ./native/windows/build.ps1
+      - name: Windows desktop smoke test
+        shell: powershell
+        env:
+          SPOKE_DESKTOP_TEST: '1'
+        run: ./native/windows/test-desktop.ps1
+      - run: ./native/windows/benchmark.ps1 compile
+      - run: ./native/windows/installer/test.ps1
+      - run: ./native/windows/installer/test-registration.ps1 -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll

@@ -1,6 +1,6 @@
 # Benchmark
 
-How to measure Spoke on 50,000 synthetic messages, and what the numbers mean. This page has no results. A result is a set of receipts: files that record one run with its host, its build and every sample.
+Use these steps to measure Spoke on 50,000 synthetic messages. Each run produces files with its host, build and timing samples. [Measurements and remaining checks](verification.md#performance) are tracked separately.
 
 ## What is timed
 
@@ -13,6 +13,8 @@ How to measure Spoke on 50,000 synthetic messages, and what the numbers mean. Th
 `direct` is the engine alone: its lock, the encrypted store and search. `bridge` adds the [C interface](bindings.md) as an app uses it. It encodes the request, calls `spoke_call`, decodes the response and frees it. Rust's JSON code stands in for the decoder of Swift, Kotlin or C#. The library reports the engine's part of every bridge request as `engineNs`, so the cost of the interface is known for each sample.
 
 The targets are in visible time. The p95 is below 100 ms for opening a cached conversation and for the result of an action, and below 250 ms for the first local search results, both idle and during sync. `spoke-bench` shows how much of a target the engine uses. It cannot show that a target is met.
+
+The [Apple benchmark](#visible-time), [Android instrumentation](android-benchmark.md) and [Windows benchmark](windows-benchmark.md) use different frame signals. Compare a platform to its own earlier runs on the same hardware. A compile check or an emulator run does not establish a physical device's latency.
 
 ## Commands
 
@@ -173,7 +175,7 @@ A percentile is the sample at rank ⌈q × n⌉ of all rounds together, without 
 
 ## Limits
 
-- `spoke-bench` measures no visible time. Rendering, the queues of the app and its own decoder are only in the visible numbers, which exist for the Apple app alone.
+- `spoke-bench` measures no visible time. Rendering, the queues of the app and its own decoder are only in the visible numbers, which the native benchmarks measure separately.
 - There is no network and no parsing of provider responses. Pages arrive as finished messages.
 - The accounts are samples. An edit is recorded as done instead of waiting for delivery to a provider.
 - One thread sends requests, so requests of an app that overlap each other are not covered.

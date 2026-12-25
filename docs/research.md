@@ -12,3 +12,13 @@ We read individual reviews, issue discussions and a hands-on test. This is a sma
 | Thunderbird for Android, open source [Play reviews](https://play.google.com/store/apps/details?id=net.thunderbird.android&hl=en), [search issue](https://github.com/thunderbird/thunderbird-android/issues/11377) and [unified inbox issue](https://github.com/thunderbird/thunderbird-android/issues/11376) | Reviewers appreciate privacy and choice. Reports of missing results and an unexplained blank list show how hard it is to distinguish a partial cache from a complete search. Issue reports are version-specific and do not prove a current defect. | Keep local results visible while provider search runs. Distinguish incomplete, offline, empty and failed states. Recheck account identity before displaying late results. |
 
 Store descriptions, promotional copy and automatically generated review summaries were excluded from the user observations. The highest priority is reliable retrieval and reversible actions across mailboxes. Personalized wording is useful only after those basics work.
+
+## Product comparisons
+
+These are descriptions from the projects. They help identify features and setup costs. They do not measure quality, performance or market share.
+
+| Product | Published behavior | Decision for Spoke |
+|---|---|---|
+| [Inbox Zero](https://www.getinboxzero.com/clean-inbox) | Connects to Google and Microsoft accounts and offers background drafting, organization and labeling. | Allow separate opt-ins for rules and suggested replies. Keep every result in chronological mail and searchable. Make clear that scheduled work can wait for the device. |
+| [Better Mail](https://github.com/nerdyabhi/better-mail) | The development instructions include a backend, PostgreSQL and Redis. | Keep search, saved actions and the delivery queue in local encrypted storage. No server setup for the two-account sample or ordinary mail. |
+| [Ohmail](https://github.com/trafficflowhq/ohmail) | Describes independent clients, optional self-hosting and a choice of local or cloud models. | Let users start without connecting another service. Keep the model choice and data permissions visible per mailbox. |

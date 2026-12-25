@@ -17,9 +17,10 @@ pwsh -NoProfile -File native/windows/build.ps1
 To compare the finished ZIP with the restored NuGet packages and the committed notices, run these additional checks with Python 3.9 or newer.
 
 ```sh
-dotnet restore native/windows/Desktop/Spoke.Desktop.csproj -r win-x64
-python -B scripts/windows_package_files.py native/windows/Desktop/bin/package/Spoke-win-x64-development.zip
+pwsh -NoProfile -File native/windows/verify-package.ps1
 ```
+
+The verifier restores a separate `win-x64` graph to a temporary directory. That includes an archive for the .NET app host even when the Windows SDK already provides it. It uses the installed SDK's dependency pruning data and removes the temporary build files on exit. Use `-Archive` to select another ZIP or `-Python` to select the interpreter. The verifier checks dependency bytes and the bundled notices. A `-Distribution` build runs it before moving the ZIP to its final path. The build checks the app's own files separately.
 
 | Parameter | Default |
 |---|---|

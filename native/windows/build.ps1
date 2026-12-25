@@ -75,6 +75,9 @@ try {
     Expand-SpokeArchive $staged $copy
     & (Join-Path $PSScriptRoot 'check-package.ps1') -Folder $copy -Library $Library -Distribution:$Distribution `
         -GoogleClientId $GoogleClientId -MicrosoftClientId $MicrosoftClientId
+    if ($Distribution) {
+        & (Join-Path $PSScriptRoot 'verify-package.ps1') -Archive $staged
+    }
     [IO.File]::Move($staged, $archive)
 } finally {
     if (Test-Path -LiteralPath $workspace) { Remove-Item -LiteralPath $workspace -Recurse -Force }

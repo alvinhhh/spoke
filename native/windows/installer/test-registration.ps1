@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 # Build a distribution candidate with fictional registrations. Never sign or upload it.
 [CmdletBinding()]
-param([Parameter(Mandatory)] [string] $Library)
+param([Parameter(Mandatory)] [string] $Library, [string] $HostLibrary)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $build = Join-Path $PSScriptRoot '../build.ps1'
@@ -41,7 +41,7 @@ Assert-Rejected { & $pack @identity -Library $Library -Distribution -DryRun } 'B
 Assert-Rejected { Assert-SpokeRegistration 'bad' $registration.MicrosoftClientId $true } 'Invalid Google'
 Assert-Rejected { Assert-SpokeRegistration $registration.GoogleClientId 'bad' $true } 'Invalid Microsoft'
 try {
-    & $build @registration
+    & $build @registration -HostLibrary $HostLibrary
     if (-not (Test-Path -LiteralPath $archive)) { throw 'Missing test ZIP.' }
     $wrong = $registration.Clone()
     $wrong.GoogleClientId = '000000000000-wrong.apps.googleusercontent.com'

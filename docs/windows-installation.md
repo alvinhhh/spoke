@@ -6,7 +6,7 @@ The portable development build is `Spoke-win-x64-development.zip`. Distribution 
 
 ## Build an unsigned MSIX
 
-Use PowerShell 7.4 or later from the repository root. On Windows, install the Visual Studio C++ build tools, Windows SDK, NASM, Perl, .NET 11 and Rust with the MSVC target. The engine build uses the [static C runtime](https://doc.rust-lang.org/reference/linkage.html#static-and-dynamic-c-runtimes) and [target-specific flags](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags). First build the ordinary release engine and `spoke-handoff.exe` for Windows x64. Use the same binaries for the ZIP and MSIX. For release builds, supply the two **public** desktop OAuth client IDs and the public package identity. Do not supply OAuth secrets, certificates or keys to the packaging scripts.
+Use PowerShell 7.4 or later from the repository root. On Windows, install the Visual Studio C++ build tools, Windows SDK, NASM, Perl, .NET 11 and Rust with the MSVC target. The engine build uses the [static C runtime](https://doc.rust-lang.org/reference/linkage.html#static-and-dynamic-c-runtimes) and [target-specific flags](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags). First build the ordinary release engine and `spoke-handoff.exe` for Windows x64. Use the same binaries for the ZIP and MSIX. Install Python 3.9 or later for the [dependency and notice checks](../native/windows/README.md#build-the-package) that run before the distribution ZIP is saved. For release builds, supply the two **public** desktop OAuth client IDs and the public package identity. Do not supply OAuth secrets, certificates or keys to the packaging scripts.
 
 ```powershell
 ./native/windows/build-engine.ps1

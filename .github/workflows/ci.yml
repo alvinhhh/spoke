@@ -79,19 +79,23 @@ jobs:
       - run: ./native/windows/build-engine.ps1
       - run: ./native/windows/build.ps1 -CompileOnly
       - run: ./native/windows/build.ps1
+        id: windows_build
       - name: Verify Windows dependencies against the published files
-        run: |
-          dotnet restore native/windows/Desktop/Spoke.Desktop.csproj -r win-x64
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B scripts/windows_package_files.py native/windows/Desktop/bin/package/Spoke-win-x64-development.zip
+        run: ./native/windows/verify-package.ps1
       - name: Windows desktop smoke test
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         shell: powershell
         env:
           SPOKE_DESKTOP_TEST: '1'
         run: ./native/windows/test-desktop.ps1
       - run: ./native/windows/benchmark.ps1 check
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
       - run: ./native/windows/benchmark.ps1 compile
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
       - run: ./native/windows/installer/test.ps1
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
       - run: ./native/windows/installer/test-registration.ps1 -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
       - name: Check keyboard and screen timing on a small synthetic mailbox
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         run: ./native/windows/benchmark.ps1 run -Smoke -Launches 1

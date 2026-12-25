@@ -71,7 +71,8 @@ internal sealed class BenchmarkScreen(nint window)
             // The first list also waits for the program to start.
             if (!trial.Ready.Wait(TimeSpan.FromMilliseconds((input == null ? 3 : 1) * Patience / Millisecond)))
                 throw new BenchmarkStop($"{trial.Name}: the window did not draw the expected result." + (input == null ? ""
-                    : trial.Received == 0 ? " It did not get the input." : " Use an English keyboard layout without an input method."));
+                    : trial.Received == 0 ? " It did not get the input."
+                    : trial.Name == "typed.update" ? " Use an English keyboard layout without an input method." : ""));
             var place = trial.Place!.Value;
             frame ??= new(screen, place);
             int count = place.Width * place.Height;

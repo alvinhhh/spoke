@@ -168,7 +168,7 @@ public sealed class SpokeTestWindow
 
     // Only type into the sample search box. The last key in "quote" is
     // also the archive shortcut, so it must never go to a conversation.
-    public bool SearchQuote(bool submit)
+    public bool SearchQuote(bool submit, bool cancel = false)
     {
         return Try(delegate
         {
@@ -186,7 +186,9 @@ public sealed class SpokeTestWindow
                 Problem = "The search field does not have the expected query.";
                 return false;
             }
-            return submit ? Key(box, 0x0D) : Key(box, 'Q', 'U', 'O', 'T', 'E');
+            if (submit) return Key(box, 0x0D);
+            // Close in the same input burst, before the debounce expires.
+            return cancel ? Key(box, 'Q', 'U', 'O', 'T', 'E', 0x1B) : Key(box, 'Q', 'U', 'O', 'T', 'E');
         });
     }
 

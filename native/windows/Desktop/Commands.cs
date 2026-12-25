@@ -82,7 +82,8 @@ internal sealed partial class Workspace
         if (key == VirtualKey.F5) return Refresh;
         if (key == VirtualKey.F6 && MailShown) return Do(() => NextPane(shift));
         // An open list of suggestions closes first, by itself.
-        if (key == VirtualKey.Escape) return search.IsSuggestionListOpen ? null : StepBack();
+        if (key == VirtualKey.Escape)
+            return searching && search.IsSuggestionListOpen && HasFocus(search) ? null : StepBack();
         if (Typing() || Writing || !MailShown) return null;
         if (key == VirtualKey.Enter) return FocusedRow is Entry row ? () => OpenEntry(row) : null;
         if (key == VirtualKey.Down && !shift) return Selected == null && FocusedRow != null ? () => Navigate(1) : null;

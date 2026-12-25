@@ -226,6 +226,8 @@ pwsh native/windows/benchmark.ps1 run -CompactProfile -Launches 1
 pwsh native/windows/benchmark.ps1 report target/windows-benchmark/receipts/<time> -CompactProfile
 ```
 
+If Escape times out on the way back to the inbox, the failure line reports the previous action, round, search state and keyboard focus. It also checks the row count, order and first four visible rows. A wrong query or order points to stale results. A correct page with a missing container or text points to layout or row reuse. The check runs after the timeout and records no message text.
+
 Use this run to investigate slow steps. Compare it only with other compact runs. The report distinguishes this window size, refuses mixed widths and rejects `-RequireTargets` in this mode. A release measurement still requires five launches per scenario on a physical PC with a window 1100 units wide.
 
 | Command | Purpose |

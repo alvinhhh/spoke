@@ -114,17 +114,24 @@ function Assert-SampleInbox([int] $Seconds) {
 
 function Test-SearchAndReturn {
     Wait-Until 'the Search button' $StepSeconds { $script:ui.Press('Search') }
-    Wait-Until 'keyboard focus in the empty search field' $StepSeconds { $script:ui.SearchQuote($false) }
+    Wait-Until 'keyboard focus in the empty search field' $StepSeconds { $script:ui.SearchQuote($false, $false) }
     Wait-Until 'local results while typing' $StepSeconds {
         $script:ui.ShowsParts($row, $quote) -and $script:ui.RowAbsent($weekend)
     }
     Save-Screenshot 'search'
-    Wait-Until 'Enter in the search field' $StepSeconds { $script:ui.SearchQuote($true) }
+    Wait-Until 'Enter in the search field' $StepSeconds { $script:ui.SearchQuote($true, $false) }
     Wait-Until 'the work result to receive Esc' $StepSeconds { $script:ui.FocusedQuote($true, $quote) }
     Assert-SampleInbox $StepSeconds
     Wait-Until 'the inbox to regain focus' $StepSeconds {
         $script:ui.Absent($button, 'Close search') -and $script:ui.FocusedQuote($false, $quote)
     }
+
+    Wait-Until 'search to reopen' $StepSeconds { $script:ui.Press('Search') }
+    Wait-Until 'Escape during a pending search' $StepSeconds { $script:ui.SearchQuote($false, $true) }
+    Wait-Until 'the pending query to close' $StepSeconds {
+        $script:ui.Absent($button, 'Close search') -and $script:ui.FocusedQuote($false, $quote)
+    }
+    Assert-SampleInbox $StepSeconds
 }
 
 function Open-Quote {

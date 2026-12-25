@@ -39,6 +39,13 @@ Use <kbd>⌘</kbd> + <kbd>K</kbd> on Mac or <kbd>Ctrl</kbd> + <kbd>K</kbd> on Wi
 
 *Mac.* Searching for **filing renewal** finds the January deadline in a newsletter.
 
+<p align="center">
+  <a href="../.github/readme/windows-search.png"><img src="../.github/readme/windows-search.png" width="49%" alt="Windows search filtered to Maya’s print quote in Work"></a>
+  <a href="../.github/readme/windows-conversation.png"><img src="../.github/readme/windows-conversation.png" width="49%" alt="Windows conversation history open above a reply, with both messages available"></a>
+</p>
+
+*Windows.* Type **quote** and press <kbd>Enter</kbd> to focus the result. From a reply, **Show conversation** opens the thread without closing the draft.
+
 ## Replies
 
 The first estimate was USD 800. The correction is USD 650 including delivery. You can check both while writing from the address that received the quote.

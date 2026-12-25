@@ -101,7 +101,7 @@ Hide the shortcuts below the inbox with the close button. To restore them, open 
 2. Resize from full screen to the narrowest width, with Windows text size at 100% and 200%. Turn on the reading pane, drag its edge and move the edge with the arrow keys.
 3. Compare light, dark and a contrast theme. Use Narrator on the list, a message, the editor and the notices.
 4. Press R. Check that letters type text. Attach a file, schedule the message, press Esc and restart the app. The draft keeps its file and time. Send it and take it back in the Outbox.
-5. Search for `renewal`, then use the filters and a saved search. Old results must not come back while typing.
+5. Search for `renewal`, then use the filters and a saved search. Old results must not come back while typing. Press Esc while the list is changing, then again after opening a saved search and focusing a result. In both cases, check the first inbox row and keyboard focus.
 6. Turn on local suggestions in Settings. Ask for one in a reply, open its sources, keep your message, then replace it and undo.
 7. Press Ctrl+Shift+K in a message with some text selected. Insert a snippet with the keyboard alone and press Ctrl+Z. The selected text comes back. Add, edit and delete a snippet, undo that, and try to close the window with an unsaved one.
 8. Choose **Connect another provider** and enter an address at a domain of your own. Check with Narrator that both servers are read before **Connect**. Use a test mailbox with an app password. Try a wrong password, cancel while it signs in, connect, and use **Sign in again** in Settings.

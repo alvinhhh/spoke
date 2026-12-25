@@ -211,6 +211,8 @@ internal sealed partial class Workspace
             {
                 failure = app.opening.IsFaulted ? "The mailbox did not open. " + BenchmarkRun.Describe(app.opening.Exception!.InnerException!)
                     : failed ?? BenchmarkRun.Describe(e);
+                if (trial is { Drawn: 0, Name: "list.inbox" } && !app.opening.IsFaulted)
+                    failure += InboxFailure();
             }
             ended = true;
             trial = null;
@@ -484,20 +486,48 @@ internal sealed partial class Workspace
             return page.Fits(rows.Select(r => r.Key.Id).ToArray(), reply.More) && (!look || InPlace(rows, 0, 4));
         }
 
-        private bool InPlace(Entry[] rows, int first, int count) => rows.Length > first && rows.Skip(first).Take(count).All(row =>
+        // Read on the UI thread after a timeout. Keep mail text and query values
+        // out of diagnostics and do no extra work on successful frames.
+        private string InboxFailure()
         {
-            if (app.list.ContainerFromItem(row) is not ListViewItem { ContentTemplateRoot: Grid cell } item) return false;
-            if (cell.FindName("From") is not TextBlock sender || sender.Text != row.From) return false;
-            if (cell.FindName("Subject") is not TextBlock subject) return false;
+            try
+            {
+                var rows = app.Rows.ToArray();
+                var page = BenchmarkFixture.Inbox;
+                var digest = BenchmarkPage.Hash(rows.Select(row => row.Key.Id));
+                string step = samples.LastOrDefault()?.Name ?? "start";
+                string data = filled is not (var query, var reply) ? "pending"
+                    : query != page.Query ? "previous query"
+                    : reply.More != page.More ? "more flag"
+                    : rows.Length != page.Rows ? "row count"
+                    : digest != page.Digest ? "row order" : "ready";
+                var offset = ListScroller(app.list)?.VerticalOffset;
+                string status = $" Round {round} after {step}, searching={app.searching}, suggestions={app.search.IsSuggestionListOpen}, " +
+                    $"list focused={app.HasFocus(app.list)}, data={data}, rows={rows.Length}, digest={digest:X}, offset={offset:F1}.";
+                for (int i = 0; i < Math.Min(4, rows.Length); i++)
+                    if (RowProblem(rows[i]) is string reason) return status + $" Row {i} failed on {reason}.";
+                return status;
+            }
+            catch (Exception e) { return $" Could not inspect the inbox ({e.GetType().Name})."; }
+        }
+
+        private bool InPlace(Entry[] rows, int first, int count) =>
+            rows.Length > first && rows.Skip(first).Take(count).All(row => RowProblem(row) == null);
+
+        private string? RowProblem(Entry row)
+        {
+            if (app.list.ContainerFromItem(row) is not ListViewItem { ContentTemplateRoot: Grid cell } item) return "container";
+            if (cell.FindName("From") is not TextBlock sender || sender.Text != row.From) return "sender";
+            if (cell.FindName("Subject") is not TextBlock subject) return "subject control";
             if (app.lines)
             {
-                if ((subject.Inlines[0] as TextRun)?.Text != row.Subject ||
-                    (subject.Inlines[1] as TextRun)?.Text != row.CountSuffix + (row.Preview.Length > 0 ? "  " + row.Preview : "")) return false;
+                if (subject.Inlines.Count < 2 || (subject.Inlines[0] as TextRun)?.Text != row.Subject ||
+                    (subject.Inlines[1] as TextRun)?.Text != row.CountSuffix + (row.Preview.Length > 0 ? "  " + row.Preview : "")) return "inline text";
             }
-            else if (subject.Text != row.Subject + row.CountSuffix) return false;
+            else if (subject.Text != row.Subject + row.CountSuffix) return "subject text";
             var place = item.TransformToVisual(app.list).TransformBounds(new Rect(0, 0, item.ActualWidth, item.ActualHeight));
-            return place.Height > 0 && place.Top >= -1 && place.Bottom <= app.list.ActualHeight + 1;
-        });
+            return place.Height > 0 && place.Top >= -1 && place.Bottom <= app.list.ActualHeight + 1 ? null : "visibility";
+        }
 
         // A folded row must represent the complete, ordered history. The fixture
         // and latest body are checked again after the screen has settled.

@@ -167,14 +167,14 @@ internal sealed partial class Workspace
         return null;
     }
 
-    private void Clear(bool newMailbox) => Quietly(() =>
+    private void Clear(bool replaceView) => Quietly(() =>
     {
         Reveal(null);
         // Never leave a previous result actionable while the next page loads.
         // Keep the grouped view attached within a mailbox so WinUI can reuse
         // its row containers and templates across successive edits.
         if (list.SelectedItems.Count > 0) list.SelectedItems.Clear();
-        if (!newMailbox)
+        if (!replaceView)
         {
             // Group reuse must not preserve an offset from a previous query.
             if (ListScroller(list) is { VerticalOffset: > 0 } viewer)
@@ -203,7 +203,9 @@ internal sealed partial class Workspace
         archived = null;
         restoring = null;
         if (mailboxChanged) SetSearches([]);
-        if (mailboxChanged || days.Count > 0) Clear(mailboxChanged);
+        // Returning to the inbox must also reset WinUI's current group,
+        // scroll anchor and focused row. Reuse the view only while editing.
+        if (reset || mailboxChanged || days.Count > 0) Clear(reset || mailboxChanged);
         nextOffset = 0;
         more.Visibility = Visibility.Collapsed;
         SetNote(coverage, "");

@@ -4,24 +4,27 @@ The inbox supports fast triage across work and personal mail. Sender, subject an
 
 ## Inbox
 
-- The first desktop window gives the largest share to the reader. The sidebar lists accounts, folders and optional groups. The middle column contains search and a resizable list. Keep one continuous list and use a single selection fill.
+- Open the desktop inbox as one list. Align sender, subject and preview, account and time in stable columns. Use one row per conversation and a quiet day heading. Keep mailboxes in the Inbox menu. Open a thread in place and let Escape restore the list at its previous position. The reading pane is a user choice. Keep it resizable.
 - On a phone show one conversation at a time. Keep Compose and Reply at the bottom. On wider screens keep the list beside the reader. Reflow at large text sizes and preserve the system back gesture.
 - An unread dot and a stronger sender weight mean unread. Account names sit beside the preview or subject even at compact density. Use tabular time digits. A star and attachment symbol stay separate from the sender.
 - Use native controls and system type. Text, field hints and small metadata need at least 4.5 to 1 contrast. Target 44 pt for touch on Apple devices and 48 dp on Android. Retain keyboard focus indicators and assistive labels.
 
 ## Identity and color
 
-The mark is a two-part folded envelope. The mint fold belongs on the icon. Teal marks primary actions, selection and work identity, with a separate blue for personal accounts. Show names alongside account color. Reserve amber for flags and red for destructive choices. Use native dark and high-contrast appearances.
+The icon shows a letter emerging from an open envelope. Its deep red crease echoes the unread dot. Run `swift scripts/render-icon.swift` on a Mac to regenerate all sizes, the Android adaptive layers, the Windows icon, and the vector welcome mark from the same geometry.
+
+Use the accent on unread mail, focus and selected actions. Show the account name in its own column so it remains recognizable without color. Keep the message text darkest, the preview one step quieter and the timestamp in tabular digits.
 
 | Role | Apple light | Apple dark |
 | --- | --- | --- |
-| Secondary text | #535F67 | #B4BFC1 |
-| Selection background | #DDF1EE | #19393B |
-| Field background | #EDF1F2 | #2C3034 |
-| Search hint | #52616A | #B9C3C6 |
-| Work and primary action text | #006B73 | #61CCCC |
-| Personal | #3D569E | #A8BFFF |
-| Flag | #A45800 | #FAC16C |
+| Window | #FFFEFC | #191A1B |
+| Primary text | #202220 | #F6F6F2 |
+| Secondary text | #686966 | #A6A8A7 |
+| Selection background | #EEEBE5 | #303131 |
+| Field background | #F4F3F0 | #252627 |
+| Unread and focus | #B3402E | #FF9077 |
+| Personal | #7F5433 | #E5BC94 |
+| Flag | #B26E00 | #EEC069 |
 
 Use native Material color roles on Android and theme resources on Windows. Keep each surface readable if the OS substitutes system colors. Use spacing and alignment before borders or elevation. Reserve a raised surface for an active menu, command list, transient result, or sheet. Keep native transitions short and respect reduced motion.
 

@@ -1,11 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Spoke">
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
   <defs>
-    <linearGradient id="ink" x1="0" y1="0" x2="1" y2="1">
-      <stop stop-color="#0A8785"/>
-      <stop offset="1" stop-color="#004F5C"/>
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ED593A"/>
+      <stop offset="1" stop-color="#C23322"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="16" fill="url(#ink)"/>
-  <path fill="#B2FADE" d="M15 17H49L32 30Z"/>
-  <path fill="white" d="M13 22L32 36L51 22V42Q51 47 46 47H18Q13 47 13 42Z"/>
+  <rect width="64" height="64" rx="14" fill="url(#ground)"/>
+  <path fill="#FFB590" d="M 10 23 L 30 11 Q 32 10 34 11 L 54 20 L 30 34 Z"/>
+  <path fill="#FFFDF6" d="M 15 25.75 L 14 21 Q 13 17 17 16 L 42 10 Q 46 9 47 13 L 49 22.92 L 30 34 Z"/>
+  <path fill="#FFE3C9" d="M 10 27 L 30 38 L 54 24 L 54 44 Q 54 49 49 49 L 15 49 Q 10 49 10 44 Z"/>
+  <path fill="#FFFDF6" d="M 11 47 L 54 24 L 54 44 Q 54 49 49 49 L 15 49 Q 12 49 11 47 Z"/>
+  <path fill="#C23322" d="M 21 20 L 37 16 L 37.5 18.5 L 21.5 22.5 Z"/>
 </svg>

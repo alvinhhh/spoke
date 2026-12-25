@@ -1,6 +1,7 @@
 #Requires -Version 5.1
 #Requires -PSEdition Desktop
-# Starts the packaged app on a fresh GitHub-hosted Windows x64 runner, opens the sample inbox and reads one conversation.
+# Starts the packaged app on a fresh GitHub-hosted Windows x64 runner, opens the sample inbox, reads one conversation
+# and opens a reply to it without sending anything.
 # The app has one fixed storage folder per Windows user, so this never runs where that folder exists. Keep this file ASCII.
 [CmdletBinding()]
 param(
@@ -42,6 +43,7 @@ Add-Type -LiteralPath (Join-Path $PSScriptRoot 'TestDesktop.cs') -ReferencedAsse
 
 $button = [SpokeTestWindow]::Button
 $text = [SpokeTestWindow]::Text
+$edit = [SpokeTestWindow]::Edit
 $row = [SpokeTestWindow]::ListItem
 $list = [SpokeTestWindow]::List
 $subject = 'Revised quote for the print run'
@@ -67,10 +69,17 @@ function Wait-Until([string] $What, [int] $Seconds, [scriptblock] $Test) {
 
 function Save-Screenshot([string] $Name) {
     if (-not $ScreenshotFolder -or -not $script:ui) { return }
-    try {
-        [void][IO.Directory]::CreateDirectory($ScreenshotFolder)
-        $script:ui.Save((Join-Path $ScreenshotFolder "$Name.png"))
-    } catch { Write-Warning "No screenshot of $Name. $($_.Exception.Message)" }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            [void][IO.Directory]::CreateDirectory($ScreenshotFolder)
+            $script:ui.Save((Join-Path $ScreenshotFolder "$Name.png"))
+            return
+        } catch {
+            if ($attempt -lt 3) { Start-Sleep -Milliseconds 250; continue }
+            if ($Name -in 'first-connect','inbox','quote','reply') { throw }
+            Write-Warning "No screenshot of $Name. $($_.Exception.Message)"
+        }
+    }
 }
 
 function Start-Spoke([string] $Folder) {
@@ -125,6 +134,39 @@ function Open-Quote {
     Wait-Until 'the attachment in the reader' $StepSeconds { $script:ui.Exists($button, 'Save print-quote.txt') }
 }
 
+function Open-Reply {
+    # The personal mailbox knows Maya too, so the sender is what tells a right reply from a wrong one.
+    $from = 'alex@northwind.example'
+    Wait-Until 'the reply button' $StepSeconds { $script:ui.Press('Reply') }
+    Wait-Until 'a reply from the work address to Maya' $StepSeconds { $script:ui.Writes($from, 'maya@paper.example', "Re: $subject") }
+
+    # The editor loads more after it opens, which can move its fields. The picture waits until they stay in place.
+    $still = @{ Layout = $null; Clock = $null }
+    Wait-Until 'the reply to settle' $StepSeconds {
+        $layout = $script:ui.EditorLayout($from)
+        if (-not $layout) { $still.Layout = $null; return $false }
+        if ($layout -ne $still.Layout) {
+            $still.Layout = $layout
+            $still.Clock = [Diagnostics.Stopwatch]::StartNew()
+            return $false
+        }
+        return $still.Clock.Elapsed.TotalSeconds -ge 2
+    }
+    Save-Screenshot 'reply'
+    Wait-Until 'the reply to stay addressed to Maya from the work address' $StepSeconds {
+        $script:ui.Writes($from, 'maya@paper.example', "Re: $subject")
+    }
+}
+
+# Nothing was written, so this leaves no draft behind.
+function Close-Reply {
+    Wait-Until 'the button that closes the reply' $StepSeconds { $script:ui.Press('Save and close') }
+    Wait-Until 'the reply to close' $StepSeconds { $script:ui.Absent($edit, 'Message') }
+    Wait-Until 'the quote to come back' $StepSeconds {
+        $script:ui.Shows($button, 'Back to the list') -and $script:ui.Shows($text, 'Maya Patel <maya@paper.example>')
+    }
+}
+
 # ---- Run
 
 $work = Join-Path $env:RUNNER_TEMP ('spoke-ui-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
@@ -147,6 +189,11 @@ try {
     Open-Quote
     Save-Screenshot 'quote'
     Write-Output 'Passed: the work quote opens in the reader.'
+
+    Open-Reply
+    Write-Output 'Passed: Reply opens a message from the work address to Maya.'
+    Close-Reply
+    Write-Output 'Passed: the untouched reply closes and the quote is back.'
 
     Stop-Spoke
     Write-Output 'Passed: Spoke closes by itself with exit code 0.'

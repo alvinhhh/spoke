@@ -12,7 +12,8 @@ internal sealed partial class Workspace
     private readonly MenuFlyout searches = new();
     private QuerySlot online => results.Provider;
     private Dictionary<string, string> saved = [];
-    private bool searching;
+    private bool searching, settingQuery;
+    private bool composing;
 
     private string Query => search.Text.Trim();
     private (Mail Store, Account[] Accounts, string? Id) SearchMailbox => (mail, accounts, AccountId);
@@ -21,20 +22,42 @@ internal sealed partial class Workspace
     {
         AutomationProperties.SetName(search, "Search all mail");
         search.VerticalAlignment = VerticalAlignment.Center;
-        search.RegisterPropertyChangedCallback(AutoSuggestBox.TextProperty, (_, _) =>
+        // An IME can leave the last syllable uncommitted during a long pause.
+        // Search the visible text locally, but keep suggestions and remote search off until commit.
+        TextBox? input = null;
+        bool suggestOnCommit = false;
+        void EndComposition()
         {
-            if (searching && !closing && mail != null) PrepareResults();
-        });
-        // AutoSuggestBox already coalesces edits. Programmatic changes load explicitly.
-        search.TextChanged += async (_, e) =>
+            if (!composing) return;
+            composing = false;
+            SearchEdited();
+            if (suggestOnCommit && HasFocus(search)) SuggestSearches();
+        }
+        search.GotFocus += (_, e) =>
         {
-            if (!searching || e.Reason != AutoSuggestionBoxTextChangeReason.UserInput || !e.CheckCurrent()) return;
-            SuggestSearches();
-            await Run(() => Load());
+            if (e.OriginalSource is not TextBox box || box == input) return;
+            input = box;
+            box.TextCompositionStarted += (_, _) =>
+            {
+                if (!searching || closing) return;
+                composing = true;
+                suggestOnCommit = false;
+                online.Cancel();
+            };
+            box.TextCompositionEnded += (_, _) => EndComposition();
+            box.LostFocus += (_, _) => EndComposition();
+        };
+        // Text changes immediately. WinUI delays TextChanged to coalesce suggestions.
+        search.RegisterPropertyChangedCallback(AutoSuggestBox.TextProperty, (_, _) => SearchEdited());
+        search.TextChanged += (_, e) =>
+        {
+            if (!searching || closing || e.Reason != AutoSuggestionBoxTextChangeReason.UserInput || !e.CheckCurrent()) return;
+            if (composing) suggestOnCommit = true;
+            else SuggestSearches();
         };
         search.QuerySubmitted += async (_, e) =>
         {
-            if (!searching) return;
+            if (!searching || composing) return;
             if (e.ChosenSuggestion is string name)
             {
                 if (saved.TryGetValue(name, out var query)) await Run(() => Find(query));
@@ -54,11 +77,22 @@ internal sealed partial class Workspace
         return finder;
     }
 
+    private void SearchEdited()
+    {
+        if (!searching || closing || mail == null || settingQuery) return;
+        if (results.Matches(mail, accounts, AccountId, Query)) return;
+        PrepareResults();
+        _ = Run(() => results.AfterEdit(TimeSpan.FromMilliseconds(composing ? 140 : 40), () =>
+            searching && !closing && results.Matches(mail, accounts, AccountId, Query)
+                ? Load() : Task.CompletedTask));
+    }
+
     private void Searching(bool on)
     {
         searching = on;
         if (!on)
         {
+            composing = false;
             online.Cancel();
             search.Text = "";
             search.ItemsSource = null;
@@ -97,7 +131,10 @@ internal sealed partial class Workspace
         online.Cancel();
         SetNote(providerNote, "");
         search.ItemsSource = null;
-        search.Text = query;
+        composing = false;
+        settingQuery = true;
+        try { search.Text = query; }
+        finally { settingQuery = false; }
         await Load();
         if (searching && Query == query.Trim() && scope == SearchMailbox) FocusList();
     }
@@ -207,6 +244,7 @@ internal sealed partial class Workspace
     // Enter asks Google or Microsoft for older matches. Typing alone never leaves the device.
     private async Task SearchProvider()
     {
+        if (composing) return;
         PrepareResults();
         var query = Query;
         var source = online.Start();

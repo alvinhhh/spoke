@@ -1,0 +1,248 @@
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Automation.Provider;
+using Microsoft.UI.Xaml.Controls;
+
+namespace Spoke.Desktop;
+
+// The older messages of a long conversation. They stay folded until someone asks for them, and only what is asked for is built.
+internal sealed partial class Workspace
+{
+    // One message of the open conversation. An older one has a button on top that opens and closes it.
+    private sealed partial class Letter(Message message, Disclosure? fold = null) : StackPanel
+    {
+        public Message Message { get; set; } = message;
+        public Disclosure? Fold { get; } = fold;
+    }
+
+    // Stands for all messages above those shown in full. All state is here, so it goes when the reader is cleared.
+    private sealed partial class History : StackPanel
+    {
+        private const int Batch = 20;
+        private readonly Workspace app;
+        private readonly Button more = new() { Style = Theme.Get<Style>(Theme.Subtle), Margin = new(-12, 0, 0, 0) };
+
+        // Oldest first, with or without a row.
+        public Message[] Earlier { get; private set; } = [];
+        public Disclosure Toggle { get; } = new();
+        // The newest of them that were asked for, oldest first. Empty while the history is closed.
+        public Letter[] Rows => [.. Children.OfType<Letter>()];
+
+        public History(Workspace app)
+        {
+            this.app = app;
+            Toggle.Click += (_, _) =>
+            {
+                Toggle.Expanded = !Toggle.Expanded;
+                Reveal(Batch);
+            };
+            more.Click += (_, _) =>
+            {
+                bool focused = more.FocusState != FocusState.Unfocused;
+                Reveal(Rows.Length + Batch);
+                // After the last batch the button is gone, and the oldest message is in its place.
+                if (focused && !Children.Contains(more) && Rows is [{ Fold: Disclosure first }, ..]) app.Enter(first);
+            };
+        }
+
+        // Rows that are out stay out, also when older mail arrives above them.
+        public void Update(Message[] earlier)
+        {
+            var known = Rows.Select(r => r.Message.Id).ToHashSet();
+            Earlier = earlier;
+            int first = Array.FindIndex(earlier, m => known.Contains(m.Id));
+            Reveal(first < 0 ? Batch : earlier.Length - first);
+        }
+
+        private void Reveal(int count)
+        {
+            int hidden = Toggle.Expanded ? Math.Max(0, Earlier.Length - count) : Earlier.Length;
+            var label = Earlier.Length == 1 ? "1 earlier message" : $"{Earlier.Length} earlier messages";
+            var inside = Inside(Earlier);
+            Toggle.Show(inside.Length == 0 ? Theme.Text(label) : Line(Theme.Text(label), Note(inside)), Spoken(label, inside));
+
+            var next = new List<UIElement> { Toggle };
+            if (Toggle.Expanded && hidden > 0)
+            {
+                label = $"Show {Math.Min(Batch, hidden)} more";
+                inside = string.Join(" · ", new[] { $"{hidden} not shown", Inside(Earlier[..hidden]) }.Where(s => s.Length > 0));
+                more.Content = Line(Theme.Text(label), Note(inside));
+                AutomationProperties.SetName(more, Spoken(label, inside));
+                next.Add(more);
+            }
+            var rows = Rows.ToDictionary(r => r.Message.Id);
+            foreach (var message in Earlier[hidden..])
+            {
+                if (!rows.TryGetValue(message.Id, out var row)) row = app.Folded(message);
+                else if (!Same(row.Message, message))
+                {
+                    // The button stays, and with it the keyboard focus.
+                    row.Message = message;
+                    app.Draw(row);
+                }
+                next.Add(row);
+            }
+            Put(this, next);
+        }
+
+        // What a closed control must not keep to itself.
+        private static string Inside(Message[] messages)
+        {
+            int unread = messages.Count(m => m.Unread);
+            return string.Join(" · ", new[] { unread > 0 ? $"{unread} unread" : "", Files(messages.Sum(m => m.Attachments.Length)) }.Where(s => s.Length > 0));
+        }
+
+        private static TextBlock Note(string text)
+        {
+            var note = Theme.Text(text, Theme.Secondary);
+            note.VerticalAlignment = VerticalAlignment.Center;
+            return note;
+        }
+
+        private static string Spoken(string label, string inside) => inside.Length == 0 ? label : label + ", " + inside.Replace(" · ", ", ");
+    }
+
+    // A quiet button over the whole width. Screen readers hear whether it is expanded.
+    private sealed partial class Disclosure : Button
+    {
+        private readonly FontIcon mark = new() { FontSize = 12, Width = 12, VerticalAlignment = VerticalAlignment.Center };
+        private readonly Grid face = new() { ColumnSpacing = 12 };
+        private bool expanded;
+
+        public Disclosure()
+        {
+            Style = Theme.Get<Style>(Theme.Subtle);
+            HorizontalAlignment = HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            // The mark lines up with the text around it.
+            Margin = new(-12, 0, -12, 0);
+            MinHeight = 40;
+            AutomationProperties.SetAccessibilityView(mark, AccessibilityView.Raw);
+            face.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            face.ColumnDefinitions.Add(new());
+            Place(face, mark, 0);
+            Content = face;
+            Point();
+        }
+
+        public bool Expanded
+        {
+            get => expanded;
+            set
+            {
+                if (expanded == value) return;
+                var before = State;
+                expanded = value;
+                Point();
+                FrameworkElementAutomationPeer.FromElement(this)?.RaisePropertyChangedEvent(
+                    ExpandCollapsePatternIdentifiers.ExpandCollapseStateProperty, before, State);
+            }
+        }
+
+        private ExpandCollapseState State => expanded ? ExpandCollapseState.Expanded : ExpandCollapseState.Collapsed;
+
+        private void Point() => mark.Glyph = expanded ? "\uE70D" : "\uE76C";
+
+        public void Show(FrameworkElement label, string spoken)
+        {
+            while (face.Children.Count > 1) face.Children.RemoveAt(1);
+            Place(face, label, 0, 1);
+            AutomationProperties.SetName(this, spoken);
+        }
+
+        protected override AutomationPeer OnCreateAutomationPeer() => new Peer(this);
+
+        private sealed partial class Peer(Disclosure owner) : ButtonAutomationPeer(owner), IExpandCollapseProvider
+        {
+            private Disclosure Button => (Disclosure)Owner;
+            public ExpandCollapseState ExpandCollapseState => Button.State;
+            public void Expand() { if (!Button.Expanded) Invoke(); }
+            public void Collapse() { if (Button.Expanded) Invoke(); }
+            protected override object GetPatternCore(PatternInterface pattern) =>
+                pattern == PatternInterface.ExpandCollapse ? this : base.GetPatternCore(pattern);
+        }
+    }
+
+    private Letter Folded(Message message)
+    {
+        var fold = new Disclosure();
+        AutomationProperties.SetHeadingLevel(fold, AutomationHeadingLevel.Level2);
+        var row = new Letter(message, fold) { Spacing = 4 };
+        row.Children.Add(fold);
+        fold.Click += (_, _) =>
+        {
+            fold.Expanded = !fold.Expanded;
+            Draw(row);
+        };
+        Draw(row);
+        return row;
+    }
+
+    // Closed, an older message is two lines. Open, it reads like the newest one. The button itself stays through both.
+    private void Draw(Letter row)
+    {
+        if (row.Fold is not Disclosure fold) return;
+        var message = row.Message;
+        while (row.Children.Count > 1) row.Children.RemoveAt(row.Children.Count - 1);
+        var time = (message.Unread ? "Unread · " : "") + When(message.At);
+        var spoken = new List<string> { fold.Expanded ? Sender(message) : Flat(message.SenderName) is { Length: > 0 } name ? name : message.From };
+        if (message.Unread) spoken.Add("Unread");
+        spoken.Add(When(message.At));
+        row.Margin = new(0, 0, 0, fold.Expanded ? 16 : 0);
+        if (fold.Expanded)
+        {
+            var head = Head(message, time);
+            // The button is the heading already.
+            AutomationProperties.SetHeadingLevel(head.Children[0], AutomationHeadingLevel.None);
+            fold.Show(head, string.Join(", ", spoken));
+            foreach (var part in Details(message)) row.Children.Add(part);
+            return;
+        }
+
+        var from = Theme.Text(spoken[0]);
+        if (message.Unread) from.FontWeight = FontWeights.SemiBold;
+        string start = Excerpt(message.Body), files = Files(message.Attachments.Length);
+        var preview = Theme.Text(start, Theme.Secondary);
+        from.TextWrapping = preview.TextWrapping = TextWrapping.NoWrap;
+        var lines = new Grid { ColumnSpacing = 12, RowSpacing = 2 };
+        lines.ColumnDefinitions.Add(new());
+        lines.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        lines.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        lines.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        Place(lines, from, 0);
+        Place(lines, Theme.Text(time, Theme.Secondary), 0, 1);
+        Place(lines, preview, 1, 0, files.Length > 0 ? 1 : 2);
+        if (files.Length > 0)
+        {
+            Place(lines, Theme.Text(files, Theme.Secondary), 1, 1);
+            spoken.Add(files + ": " + string.Join(", ", message.Attachments.Select(a => a.Name)));
+        }
+        if (start.Length > 0) spoken.Add(start);
+        fold.Show(lines, string.Join(", ", spoken));
+    }
+
+    private static string Files(int count) => count switch { 0 => "", 1 => "1 attachment", _ => $"{count} attachments" };
+
+    // Enough of the text for one line, without reading a long one to its end.
+    private static string Excerpt(string body)
+    {
+        int end = Math.Min(body.Length, 300);
+        if (end < body.Length && char.IsHighSurrogate(body[end - 1])) end--;
+        return string.Join(' ', body[..end].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    // Records compare their arrays by identity, and every read of a conversation makes new ones.
+    private static bool Same(Message a, Message b)
+    {
+        static bool Equal<T>(T[]? a, T[]? b) => (a ?? []).SequenceEqual(b ?? []);
+        return a with
+        {
+            References = b.References, To = b.To, Cc = b.Cc, Bcc = b.Bcc, Labels = b.Labels, Attachments = b.Attachments, BodyRuns = b.BodyRuns
+        } == b && Equal(a.References, b.References) && Equal(a.To, b.To) && Equal(a.Cc, b.Cc) && Equal(a.Bcc, b.Bcc) &&
+            Equal(a.Labels, b.Labels) && Equal(a.Attachments, b.Attachments) && Equal(a.BodyRuns, b.BodyRuns);
+    }
+
+    // What stays is never taken out, which would drop the focus or a text selection.
+    private static void Put(StackPanel panel, List<UIElement> next) => Listing.Update(panel.Children, next, e => e, (_, _) => true);
+}

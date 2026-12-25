@@ -190,9 +190,9 @@ internal sealed partial class Workspace
         UpdateCommands();
     }
 
-    private async Task Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null)
+    private async Task<bool> Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null)
     {
-        if (closing || mail == null) return;
+        if (closing || mail == null) return false;
         PrepareResults(reset);
         if (reset) _ = Run(LoadSearches);
         var source = pages.Start();
@@ -207,9 +207,10 @@ internal sealed partial class Workspace
             today = DateTime.Today;
             int offset = append ? nextOffset : 0, count = append ? 50 : Math.Max(50, nextOffset);
             var (entries, older, page) = await Fetch(current, query, count, offset, source.Token);
-            if (!Current()) return;
+            if (!Current()) return false;
             nextOffset = offset + entries.Count;
-            if (page != null) version = page.Version;
+            // Only Poll advances the change cursor. A new list page does not
+            // refresh an open conversation or invalidate a prepared reply.
             int known = Rows.Count();
             Merge(append ? [.. Rows, .. entries] : entries, restore);
 #if SPOKE_BENCHMARK
@@ -227,16 +228,18 @@ internal sealed partial class Workspace
                 shown = now;
             }
             UpdateCommands();
-            if (composer != null) return;
+            if (composer != null) return true;
             if (panes ? reread || Selected?.Key != shown?.Key || list.SelectedItems.Count > 1 : detail && reread && shown != null)
                 await Read(panes ? Selected : shown);
+            return Current();
         }
-        catch (Exception) when (!Current()) { }
+        catch (Exception) when (!Current()) { return false; }
         // A filter that is still being typed is not a failure.
         catch (MailException e) when (e.Code == "invalid" && Query != "")
         {
             online.Cancel();
             SetNote(coverage, "Finish the filter. Dates look like after:2026-12-24.");
+            return true;
         }
         catch
         {

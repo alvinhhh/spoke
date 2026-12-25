@@ -2,7 +2,7 @@
 
 An unpackaged x64 WinUI 3 app on .NET 11. The interface is C# with native Windows controls. The shared Rust library owns mail state and provider operations.
 
-A [Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/51755360207/job/159997865171) built the MSVC engine and ZIP, passed 126 contract and 154 native checks, opened the corrected quote and restored sample selection after a restart. The portable benchmark checks and unsigned MSIX packaging test passed. Notification delivery, saved-account credentials, accessibility and installation still need an interactive Windows PC.
+A [Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/51791565709/job/160113896938) built the MSVC engine and ZIP, passed 132 contract and 162 native checks, opened the corrected quote and restored sample selection after a restart. The portable benchmark checks and unsigned MSIX packaging test passed. Notification delivery, saved-account credentials, accessibility and installation still need an interactive Windows PC.
 
 ## Build the package
 
@@ -48,7 +48,9 @@ dotnet run --project native/windows/Smoke -c Release -- "$PWD/target/debug/libsp
 
 The first command runs the tests that need no engine and compiles the app. The second runs every test against a library for this computer. They use temporary folders, random keys and sample mail, and take about 15 seconds because two of them wait for real send times.
 
-The Windows CI job builds the package after the compile-only check. Publishing uses its own intermediate files so the earlier build cannot change the embedded WinUI manifest. On a fresh GitHub-hosted desktop, `test-desktop.ps1` runs the extracted app in Windows PowerShell 5.1. It looks for the first launch screen, opens the sample inbox and corrected quote, closes the app and verifies sample selection on restart. It refuses machines with existing Spoke data.
+The Windows CI job builds the package after the compile-only check. Publishing uses its own intermediate files so the earlier build cannot change the embedded WinUI manifest. On a fresh GitHub-hosted desktop, `test-desktop.ps1` runs the extracted app in Windows PowerShell 5.1. It looks for the first launch screen, opens the sample inbox and corrected quote, verifies the work sender, recipient and subject in a reply, closes the editor without sending and verifies sample selection on restart. It refuses machines with existing Spoke data.
+
+On pushes to `main`, the `windows-sample` artifact keeps images of the test app for one day. Open the first-connect, inbox, quote and reply images to inspect spacing, focus and clipping. The test draws only the window of its own process on a fresh hosted machine. It never captures the surrounding desktop. The workflow names the four allowed files individually.
 
 ## The window
 

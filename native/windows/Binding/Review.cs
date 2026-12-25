@@ -116,21 +116,45 @@ public static class Attachments
 public sealed class QuerySlot
 {
     private CancellationTokenSource? current;
+    private TaskCompletionSource? idle;
     public CancellationTokenSource Start()
     {
-        Cancel();
-        return current = new();
+        var previous = current;
+        var request = current = new CancellationTokenSource();
+        previous?.Cancel();
+        return request;
     }
     public void Cancel()
     {
         var previous = current;
-        current = null;
+        Release();
         previous?.Cancel();
+    }
+
+    // All callers run on the UI thread. A background refresh must not cancel
+    // a page the person just requested, including the wait after a keypress.
+    public async Task<bool> RefreshWhenIdle(Func<bool> active, Func<Task<bool>> reload)
+    {
+        // A newer foreground page may also take over while the refresh is
+        // already fetching. Retry after it finishes, unless the store left.
+        while (active())
+        {
+            if (current != null) await (idle ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            else if (await reload()) return true;
+        }
+        return false;
+    }
+
+    private void Release()
+    {
+        current = null;
+        idle?.TrySetResult();
+        idle = null;
     }
     public bool Active(CancellationTokenSource source) => source == current && !source.IsCancellationRequested;
     public void Finish(CancellationTokenSource source)
     {
-        if (source == current) current = null;
+        if (source == current) Release();
         source.Dispose();
     }
 }

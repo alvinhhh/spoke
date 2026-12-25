@@ -18,6 +18,21 @@ public sealed class SearchSession
     public bool Matches(Mail store, Account[] accounts, string? accountId, string query) =>
         InMailbox(store, accounts, accountId) && text == query;
 
+    // Claim the page before yielding. Enter, Escape, an explicit refresh, or
+    // a change of scope can all replace it while the person is still typing.
+    public async Task AfterEdit(TimeSpan delay, Func<Task> load)
+    {
+        var source = Pages.Start();
+        try
+        {
+            await Task.Delay(delay, source.Token);
+            if (!Pages.Active(source)) return;
+        }
+        catch (OperationCanceledException) when (source.IsCancellationRequested) { return; }
+        finally { Pages.Finish(source); }
+        await load();
+    }
+
     public bool Select(Mail store, Account[] accounts, string? accountId, string query, bool reset = false)
     {
         if (!reset && Matches(store, accounts, accountId, query)) return false;

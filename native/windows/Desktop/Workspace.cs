@@ -354,22 +354,30 @@ internal sealed partial class Workspace : Window
             await open.Tick();
             var changes = await open.Changes(version);
             if (open != mail) return;
-            version = changes.Version;
             RenewPrepared(changes);
             // At midnight the date headings move on.
-            if (changes.Reset || changes.Keys.Length > 0 || place.Kind == Kind.Outbox || today != DateTime.Today)
-                await Load(reread: changes.Reset || shown?.Thread is ThreadKey key && changes.Keys.Contains(key));
+            if ((changes.Reset || changes.Keys.Length > 0 || place.Kind == Kind.Outbox || today != DateTime.Today)
+                && !await ReloadAfterSync(changes)) return;
+            if (closing || open != mail) return;
+            version = changes.Version;
             await CountOutbox();
             if (composer != null) await ShowTrouble(composer);
         }
         finally { polling = false; }
     }
 
+    private Task<bool> ReloadAfterSync(Changes? changes = null)
+    {
+        var open = mail;
+        return pages.RefreshWhenIdle(() => !closing && open != null && open == mail, () => Load(
+            reread: changes != null && (changes.Reset || shown?.Thread is ThreadKey key && changes.Keys.Contains(key))));
+    }
+
     private async Task Sync()
     {
         if (mail == null || sample || accounts.Length == 0) return;
         var current = pump;
-        await current.Run(accounts, () => Run(async () => { CheckAlerts(); await Load(); }), work.Token);
+        await current.Run(accounts, () => Run(async () => { CheckAlerts(); await ReloadAfterSync(); }), work.Token);
         if (current == pump && !current.Running) ShowSync();
     }
 

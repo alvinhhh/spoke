@@ -13,7 +13,7 @@ internal static class ContractTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
-        ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes), ("attachment total", AttachmentTotal),
+        ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
         ("list updates in place", InPlace), ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
@@ -75,6 +75,84 @@ internal static class ContractTests
         That(slot.Active(next), "Cleaning up the older search keeps the current one");
         slot.Finish(next);
         return Task.CompletedTask;
+    }
+
+    private static async Task SearchTyping()
+    {
+        await using var store = new Mail(new Script());
+        Account[] accounts = [Work, Home];
+        var search = new SearchSession();
+        List<string> loaded = [];
+        Task Type(string text, TimeSpan delay) => search.Select(store, accounts, Work.Id, text.Trim())
+            ? search.AfterEdit(delay, () => { loaded.Add(text); return Task.CompletedTask; })
+            : Task.CompletedTask;
+        var pending = Timeout.InfiniteTimeSpan;
+        var limit = TimeSpan.FromSeconds(3);
+        var edits = new[] { Type("u", pending), Type("up", pending), Type("update", TimeSpan.Zero) };
+        await Task.WhenAll(edits).WaitAsync(limit);
+        await Type("update ", TimeSpan.Zero);
+        That(loaded.SequenceEqual(["update"]), "Only the final changed query is loaded");
+
+        var enter = Type("quote", pending);
+        var explicitPage = search.Pages.Start();
+        await enter.WaitAsync(limit);
+        That(search.Pages.Active(explicitPage), "Delayed typing cannot replace the submitted page");
+        search.Pages.Finish(explicitPage);
+
+        var first = search.Pages.Start();
+        var refreshes = 0;
+        Task<bool> Refresh() { refreshes++; return Task.FromResult(true); }
+        var backfill = search.Pages.RefreshWhenIdle(() => true, Refresh);
+        var submitted = search.Pages.Start();
+        search.Pages.Finish(first);
+        That(!backfill.IsCompleted && refreshes == 0 && search.Pages.Active(submitted),
+            "A late sync cannot replace a submitted query or run when an older request finishes");
+        search.Pages.Finish(submitted);
+        await backfill.WaitAsync(limit);
+        That(refreshes == 1, "A waiting sync refresh runs when the current page finishes");
+        var abandoned = search.Pages.Start();
+        var waiting = search.Pages.RefreshWhenIdle(() => true, Refresh);
+        search.Pages.Cancel();
+        await waiting.WaitAsync(limit);
+        search.Pages.Finish(abandoned);
+        That(refreshes == 2, "A cancelled page does not strand a refresh");
+
+        var loads = 0;
+        CancellationTokenSource? foreground = null;
+        Task<bool> Superseded()
+        {
+            if (++loads > 1) return Task.FromResult(true);
+            var fetch = search.Pages.Start();
+            foreground = search.Pages.Start();
+            search.Pages.Finish(fetch);
+            return Task.FromResult(false);
+        }
+        var interrupted = search.Pages.RefreshWhenIdle(() => true, Superseded);
+        That(!interrupted.IsCompleted && loads == 1 && search.Pages.Active(foreground!),
+            "A superseded refresh waits for the foreground page");
+        search.Pages.Finish(foreground!);
+        That(await interrupted.WaitAsync(limit) && loads == 2, "A lost refresh is retried before acknowledging the change");
+
+        var inStore = true;
+        var hold = search.Pages.Start();
+        var stale = search.Pages.RefreshWhenIdle(() => inStore, Refresh);
+        inStore = false;
+        search.Pages.Finish(hold);
+        That(!await stale.WaitAsync(limit) && refreshes == 2, "A disconnected store receives no queued refresh");
+
+        var escape = Type("quo", pending);
+        search.Select(store, accounts, Work.Id, "", reset: true);
+        await escape.WaitAsync(limit);
+        var filter = Type("quo", pending);
+        search.Select(store, accounts, Work.Id, "is:unread");
+        await filter.WaitAsync(limit);
+        var sameWords = Type("quote", pending);
+        search.Select(store, accounts, Home.Id, "quote");
+        await sameWords.WaitAsync(limit);
+        var closed = Type("test", pending);
+        search.Pages.Cancel();
+        await closed.WaitAsync(limit);
+        That(loaded.SequenceEqual(["update"]), "Canceled edits never issue a lookup in the new scope");
     }
 
     private static async Task SearchScopes()

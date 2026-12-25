@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Storage;
@@ -109,7 +110,9 @@ internal sealed partial class Workspace
         var source = threads.Start();
         try
         {
-            bool same = entry != null && entry.Key == shown?.Key;
+            // A refresh keeps what is unfolded. Coming back from the list is a new visit and starts at the newest message.
+            bool same = entry != null && entry.Key == shown?.Key && (panes || detail) &&
+                (entry.Thread == null || reader.Children.OfType<Letter>().Any());
             shown = entry;
             if (!same) reader.Children.Clear();
             UpdateCommands();
@@ -129,7 +132,7 @@ internal sealed partial class Workspace
                 shown = entry with { Unread = messages.Any(m => m.Unread), Starred = messages.Any(m => m.Starred) };
                 UpdateCommands();
                 ShowThread(messages, Note(entry));
-                if (panes && !same) ShowNewest();
+                if (!same && (panes || detail)) ShowNewest();
             }
             return threads.Active(source);
         }
@@ -159,31 +162,54 @@ internal sealed partial class Workspace
         _ => ""
     };
 
+    // Older messages fold from this many on, as on the other platforms. A shorter exchange is easier to compare in full.
+    private const int LeastFolded = 3;
+
+    // The newest mail. Only a draft counts for less, wherever its date puts it.
+    private static int Newest(Message[] messages) =>
+        Array.FindLastIndex(messages, m => m.Folder != "drafts") is int at and >= 0 ? at : messages.Length - 1;
+
+    // Shown again after a sync, this changes only what differs. What was in full view stays in full view, so new mail folds nothing away.
     private void ShowThread(Message[] messages, string note = "", bool below = false)
     {
         bool inside = HasFocus(reader);
-        reader.Children.Clear();
-        if (messages.Length == 0) reader.Children.Add(Theme.Text("This conversation is no longer on this device.", Theme.Secondary));
+        var focus = inside ? FocusManager.GetFocusedElement(root.XamlRoot) : null;
+        var next = new List<UIElement>();
+        if (messages.Length == 0) next.Add(Theme.Text("This conversation is no longer on this device.", Theme.Secondary));
         else
         {
             AutomationProperties.SetName(reading, Named(messages[^1].Subject));
             // Below a reply, the subject is already in the reply.
-            if (!below) reader.Children.Add(Header(messages[^1].Subject, Owner(messages[^1].AccountId), note));
-            foreach (var message in messages)
+            if (!below) next.Add(Header(messages[^1].Subject, Owner(messages[^1].AccountId), note));
+            var letters = reader.Children.OfType<Letter>().ToDictionary(l => (l.Message.AccountId, l.Message.Id));
+            int newest = Newest(messages), first = Array.FindIndex(messages, m => letters.ContainsKey((m.AccountId, m.Id)));
+            first = first >= 0 ? Math.Min(first, newest) : newest >= LeastFolded ? newest : 0;
+            if (first > 0)
             {
-                if (reader.Children.Count > (below ? 0 : 1)) reader.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle") });
-                reader.Children.Add(MessagePanel(message));
+                var ids = messages.Select(m => (m.AccountId, m.Id)).ToHashSet();
+                var history = reader.Children.OfType<History>().FirstOrDefault(h => h.Earlier.Any(m => ids.Contains((m.AccountId, m.Id)))) ?? new(this);
+                history.Update(messages[..first]);
+                next.Add(history);
+            }
+            foreach (var message in messages[first..])
+            {
+                if (next.Count > (below ? 0 : 1)) next.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle") });
+                bool kept = letters.TryGetValue((message.AccountId, message.Id), out var letter) && Same(letter.Message, message);
+                next.Add(kept ? letter! : MessagePanel(message));
             }
         }
-        if (inside) Enter(reading);
+        Put(reader, next);
+        if (inside && (!HasFocus(reader) || !Equals(FocusManager.GetFocusedElement(root.XamlRoot), focus))) Enter(reading);
     }
 
-    // A long conversation opens at its newest message. The older ones are above it.
+    // A conversation opens at its newest message. What is above it stays in view too when it takes little room.
     private void ShowNewest()
     {
         reading.UpdateLayout();
-        double top = reader.Children.Count > 2 ? reader.Children[^1].TransformToVisual(reader).TransformPoint(default).Y : 0;
-        reading.ChangeView(null, top, null, true);
+        var letters = reader.Children.OfType<Letter>().ToArray();
+        double top = letters.Length == 0 ? 0
+            : letters[Newest([.. letters.Select(l => l.Message)])].TransformToVisual(reader).TransformPoint(default).Y;
+        reading.ChangeView(null, top * 3 <= reading.ViewportHeight ? 0 : top, null, true);
     }
 
     private StackPanel Header(string subject, Account owner, string note = "")
@@ -196,34 +222,48 @@ internal sealed partial class Workspace
         return header;
     }
 
-    private StackPanel MessagePanel(Message message)
+    private Letter MessagePanel(Message message)
     {
-        var from = Theme.Text(message.SenderName.Length > 0 && message.SenderName != message.From
-            ? $"{message.SenderName} <{message.From}>" : message.From, Theme.Strong);
+        var panel = new Letter(message) { Spacing = 4 };
+        panel.Children.Add(Head(message, When(message.At)));
+        foreach (var part in Details(message)) panel.Children.Add(part);
+        return panel;
+    }
+
+    private static string Sender(Message message) => message.SenderName.Length > 0 && message.SenderName != message.From
+        ? $"{message.SenderName} <{message.From}>" : message.From;
+
+    private static Grid Head(Message message, string time)
+    {
         var head = new Grid { ColumnSpacing = 12 };
         head.ColumnDefinitions.Add(new());
         head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        Place(head, from, 0);
-        Place(head, Theme.Text(When(message.At), Theme.Secondary), 0, 1);
-        var panel = Column(4, head, Theme.Text("To " + string.Join(", ", message.To), Theme.Secondary));
-        if (message.Cc.Length > 0) panel.Children.Add(Theme.Text("Cc " + string.Join(", ", message.Cc), Theme.Secondary));
-        if (message.Bcc is { Length: > 0 } hidden) panel.Children.Add(Theme.Text("Bcc " + string.Join(", ", hidden), Theme.Secondary));
+        Place(head, Theme.Text(Sender(message), Theme.Strong), 0);
+        Place(head, Theme.Text(time, Theme.Secondary), 0, 1);
+        return head;
+    }
+
+    // Everything below the sender and the time.
+    private IEnumerable<UIElement> Details(Message message)
+    {
+        yield return Theme.Text("To " + string.Join(", ", message.To), Theme.Secondary);
+        if (message.Cc.Length > 0) yield return Theme.Text("Cc " + string.Join(", ", message.Cc), Theme.Secondary);
+        if (message.Bcc is { Length: > 0 } hidden) yield return Theme.Text("Bcc " + string.Join(", ", hidden), Theme.Secondary);
         var notice = message.PrivacyNotice();
         if (notice.Length > 0)
         {
             var privacy = Theme.Text(notice, Theme.Secondary);
             privacy.TextWrapping = TextWrapping.Wrap;
-            panel.Children.Add(privacy);
+            yield return privacy;
         }
-        panel.Children.Add(BodyText(message));
+        yield return BodyText(message);
         foreach (var (file, index) in message.Attachments.Select((a, i) => (a, i)))
         {
             var save = Action("Save " + file.Name, () => Download(message, index), quiet: true);
             // The label lines up with the text above it.
             save.Margin = new(-12, 0, 0, 0);
-            panel.Children.Add(save);
+            yield return save;
         }
-        return panel;
     }
 
     // A single selection across the whole message. Even addresses and markup are just text.

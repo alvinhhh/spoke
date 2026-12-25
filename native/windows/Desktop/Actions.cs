@@ -69,11 +69,13 @@ internal sealed partial class Workspace
         // A draft on the page gives way. One beside the list can stay open.
         if (acting || (composer != null && !panes && !await Leave())) return;
         acting = true;
+        CancellationTokenSource? hold = null;
         try
         {
             if (leaves && place == Inbox && Query == "")
             {
-                pages.Cancel();
+                // Don't let a waiting sync put the row back while the edit is queued.
+                hold = pages.Start();
                 var gone = rows.Select(r => r.Key).ToHashSet();
                 Merge(Rows.Where(r => !gone.Contains(r.Key)));
                 if (panes && composer == null) _ = Run(() => Read(Selected));
@@ -85,6 +87,7 @@ internal sealed partial class Workspace
         }
         finally
         {
+            if (hold != null) pages.Finish(hold);
             acting = false;
             await Load(reread: !leaves);
         }

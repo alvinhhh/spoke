@@ -2,7 +2,29 @@
 
 How to measure Spoke for Windows on 50,000 synthetic messages, and what the numbers mean. The mailbox, the names and the sync are those of the [core benchmark](benchmark.md).
 
-The [Windows Server 2025 checks](https://github.com/alvinhhh/spoke/actions/runs/51755360207/job/159997865171) built the benchmark and passed its portable picture and list tests. An interactive timing run on a Windows PC is still required.
+## First compact run
+
+[Windows Server 2025, 25 December](https://github.com/alvinhhh/spoke/actions/runs/51791565642/job/160113896699) ran the native client from `0bb7540`, fixture `596e0df4`. The machine reported an Intel Xeon Platinum 8573C with four logical processors, 16 GiB RAM, Hyper-V Video and a 64 Hz virtual display. The window measured 960 × 670 at 100% scale. The profile requests 960 × 640 for its content. Animations were off. This was one launch per scenario. It cannot qualify a release.
+
+Each time below is a p95 in milliseconds from input to visible result. Each thread size has 24 samples per scenario. Archive, Undo and typed search have 120 each. Each of six submitted searches has 20. The two archive and Undo sizes begin with 50 and 200 loaded rows.
+
+| Operation | Idle | With sync |
+|---|---:|---:|
+| One message | 105.1 | 315.5 |
+| Four messages | 113.4 | 140.8 |
+| Twelve messages | 132.8 | 157.9 |
+| Forty messages | 179.9 | 392.8 |
+| 120 messages | 427.2 | 550.6 |
+| Archive | 108.2 | 129.6 |
+| Archive, larger list | 118.7 | 127.2 |
+| Undo | 120.8 | 334.4 |
+| Undo, larger list | 130.2 | 368.1 |
+| Submitted search, slowest query | 168.1 | 702.8 |
+| Typed search | 397.5 | 589.2 |
+
+The first visible inbox took 1,794.4 ms in the idle launch and 737.9 ms in the second launch. Peak working sets were 483 and 514 MiB. Neither was a cold start after reboot. The second launch committed 2,943 synthetic pages.
+
+At rest, the 120-message conversation spent 281.3 ms at p95 applying data in WinUI, compared with 2.1 ms in the engine and 1.9 ms in the bridge. Typed input spent 200.8 ms before its first request. During sync, the slowest submitted search spent 506.3 ms before its first request. Archive during sync showed the change in 129.6 ms and took 253.9 ms to persist it. Each column has its own distribution. Adding those percentiles would overstate the total.
 
 ## What is timed
 
@@ -46,7 +68,9 @@ The targets are about `visible`. For an archive and its undo, `stored` must meet
 
 An archived row leaves before the engine answers. An archive therefore has only `received`, `apply` and `screen`.
 
-WinUI's AutoSuggestBox coalesces edits before raising TextChanged. The app submits that event to the engine immediately. The typed search measurement includes the control’s own wait.
+Spoke starts a local lookup after 40 ms without another edit. While an input method is composing characters, it waits 140 ms and searches only the local cache. It uses the text property directly. The delayed TextChanged event from WinUI still handles saved-search suggestions. The typed search clock starts at the last keypress, so it includes the 40 ms wait and any delay before WinUI delivers the edit.
+
+When there are at least three older messages, the reader initially shows the latest message and a control for the earlier ones. The test checks the full ordered message list, the count behind the closed control, the latest body text and its position in the viewport. The smoke run also opens both pages of a 40-message conversation using UI Automation, reads the oldest body and closes the history. Those interactions are outside the timing sample.
 
 ## Workload
 
@@ -54,7 +78,7 @@ One launch measures `start`, warms up for 10 rounds and then measures 120. The o
 
 Before an input the app is at rest, and a random pause with a mean of 30 ms passes.
 
-**Sync.** While an attempt runs, the engine adds 12 older messages to one account, then to the other, with 50 to 150 ms between them. After each page the window reloads its list, as it does after a real one. There is no network to wait for, so this is denser than a real sync. The sync begins after `start`.
+**Sync.** While an attempt runs, the engine adds 12 older messages to one account, then to the other, with 50 to 150 ms between them. After each page the window waits for any foreground list request, then refreshes its list as it does after a real sync. There is no network to wait for, so this is denser than a real sync. The sync begins after `start`.
 
 **Checks.** The rows must be those of the fixture, in order and with their text in place. An open conversation must have the expected messages and the text of the newest one. An archive must change one conversation, and the undo must restore the list. Any difference ends the launch.
 
@@ -72,7 +96,7 @@ The fixed waits of ten launches alone take about 40 minutes.
 
 ### Smaller screens
 
-The [Windows timing workflow](../.github/workflows/windows-timing.yml) runs the full 50,000-message workload in a 960 by 640 window. It runs on a standard Windows virtual desktop in a public repository. Each scenario has one launch with ten warm-up rounds and 120 measured rounds. Read the timing tables in the job log. The workflow keeps no pictures or mailboxes.
+The [Windows timing workflow](../.github/workflows/windows-timing.yml) runs the full 50,000-message workload at a requested 960 by 640. The reported window can include extra space for its title bar. It runs on a standard Windows virtual desktop in a public repository. Each scenario has one launch with ten warm-up rounds and 120 measured rounds. Read the timing tables in the job log. The workflow keeps no pictures or mailboxes.
 
 ```powershell
 pwsh native/windows/benchmark.ps1 run -CompactProfile -Launches 1

@@ -90,11 +90,24 @@ jobs:
       - name: Verify Windows dependencies against the published files
         run: ./native/windows/verify-package.ps1
       - name: Windows desktop smoke test
+        id: sample_desktop
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         shell: powershell
         env:
           SPOKE_DESKTOP_TEST: '1'
-        run: ./native/windows/test-desktop.ps1
+        run: ./native/windows/test-desktop.ps1 -ScreenshotFolder (Join-Path $env:RUNNER_TEMP 'sample-windows')
+      - name: Keep the synthetic inbox and reply for visual checks
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sample_desktop.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-sample
+          path: |
+            ${{ runner.temp }}/sample-windows/first-connect.png
+            ${{ runner.temp }}/sample-windows/inbox.png
+            ${{ runner.temp }}/sample-windows/quote.png
+            ${{ runner.temp }}/sample-windows/reply.png
+          if-no-files-found: error
+          retention-days: 1
       - run: ./native/windows/benchmark.ps1 check
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
       - run: ./native/windows/benchmark.ps1 compile

@@ -84,7 +84,7 @@ internal sealed partial class Workspace
     private readonly Benchmark benchmark;
 
     // Drives the ordinary window from outside: keys, and the screen. The code of the window only tells it which page fills the list.
-    private sealed class Benchmark
+    private sealed partial class Benchmark
     {
         // Times are absolute, on the performance counter. EngineNs is a duration.
         private sealed record Step(string Op, int? Limit, long IssuedNs, long StartedNs, long EncodedNs, long ReturnedNs, long DecodedNs,
@@ -260,8 +260,12 @@ internal sealed partial class Workspace
             if (app.FocusedRow?.Key != key) throw new BenchmarkStop("The row did not take the focus.");
             var calls = await Measure("thread." + BenchmarkFixture.Conversations[ordinal], key.Item2,
                 () => Reading(key, BenchmarkFixture.Lengths[ordinal]), Beside(app.list, app.list.ActualHeight), t => screen.Press(t, VirtualKey.Enter));
-            if (calls[0].Data is not Message[] mail || !BenchmarkFixture.Holds(mail, account, ordinal) || Body() != Plain(mail[^1].Body))
+            if (calls[0].Data is not Message[] mail || !BenchmarkFixture.Holds(mail, account, ordinal) ||
+                !BenchmarkFixture.Holds(Displayed(), account, ordinal) || Body(app.reader.Children[^1]) != Plain(mail[^1].Body))
                 throw new BenchmarkStop("The window shows other messages.");
+            // Exercise the actual controls outside all timed operations, only in the short test.
+            if (run.Smoke && run.Scenario == "idle" && round == SmokeRounds - 1)
+                await ExerciseHistory(app.reader.Children.OfType<History>().Single(), mail[..^1]);
             app.Return();
             await Settle();
         }
@@ -377,7 +381,7 @@ internal sealed partial class Workspace
                     if (page.AccountId != account || page.Messages != BenchmarkFixture.Fill || page.DebugAssertions)
                         throw new BenchmarkStop("The engine added other mail.");
                     // What the window does after each page of a real sync.
-                    await app.Run(() => app.Load());
+                    await app.Run(() => app.ReloadAfterSync());
                     filling = false;
                     await Task.Delay(50 + gaps.Next(101));
                 }
@@ -439,17 +443,35 @@ internal sealed partial class Workspace
             return place.Height > 0 && place.Top >= -1 && place.Bottom <= app.list.ActualHeight + 1;
         });
 
-        // The whole conversation is in the reader: a header, then its messages with a line between two. The newest one is in view.
-        private bool Reading((string Account, string Id) key, int count)
+        // A folded row must represent the complete, ordered history. The fixture
+        // and latest body are checked again after the screen has settled.
+        private Message[] Displayed()
         {
-            if (!app.detail || app.shown?.Key != key || app.reader.Children.Count != 2 * count) return false;
-            double top = app.reader.Children[^1].TransformToVisual(app.reading).TransformPoint(default).Y;
-            return top > -2 && top < app.reading.ActualHeight - 60;
+            var history = app.reader.Children.OfType<History>().SingleOrDefault();
+            return [.. (history?.Earlier ?? []), .. app.reader.Children.OfType<Letter>().Select(row => row.Message)];
         }
 
-        // The text of the newest message as the reader holds it. Only the body can be selected.
-        private string Body() => app.reader.Children[^1] is StackPanel panel
-            && panel.Children.OfType<TextBlock>().FirstOrDefault(t => t.IsTextSelectionEnabled) is TextBlock text
+        private bool Reading((string Account, string Id) key, int count)
+        {
+            if (!app.detail || app.shown?.Key != key || app.reader.Children.Count == 0 ||
+                app.reader.Children[^1] is not Letter newest || newest.Message.AccountId != key.Account ||
+                newest.Message.ThreadId != key.Id || BodyBlock(newest) is not TextBlock body || body.ActualHeight <= 0) return false;
+            var history = app.reader.Children.OfType<History>().SingleOrDefault();
+            if (count > 3)
+            {
+                if (history == null || history.Earlier.Length != count - 1 || history.Toggle.Expanded ||
+                    history.Rows.Length != 0 || app.reader.Children.OfType<Letter>().Count() != 1) return false;
+            }
+            else if (history != null || app.reader.Children.OfType<Letter>().Count() != count) return false;
+            double top = newest.TransformToVisual(app.reading).TransformPoint(default).Y;
+            double text = body.TransformToVisual(app.reading).TransformPoint(default).Y;
+            return top > -2 && text >= top && text < app.reading.ActualHeight - 16;
+        }
+
+        private static TextBlock? BodyBlock(UIElement panel) => panel is Letter row
+            ? row.Children.OfType<TextBlock>().FirstOrDefault(t => t.IsTextSelectionEnabled) : null;
+
+        private static string Body(UIElement panel) => BodyBlock(panel) is TextBlock text
             ? Plain(string.Concat(text.Inlines.OfType<TextRun>().Select(r => r.Text))) : "";
         // The control may keep line breaks in another form.
         private static string Plain(string text) => text.ReplaceLineEndings("\n");

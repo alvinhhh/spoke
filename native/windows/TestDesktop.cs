@@ -10,12 +10,14 @@ using System.Threading;
 public sealed class SpokeTestWindow
 {
     // UI Automation control types.
-    public const int Button = 50000, ListItem = 50007, List = 50008, Text = 50020;
+    public const int Button = 50000, Edit = 50004, ListItem = 50007, List = 50008, Text = 50020;
 
     private const int BoundingRectangle = 30001, ControlType = 30003, Name = 30005, IsEnabled = 30010, IsOffscreen = 30022;
+    private const int HasValue = 30043, Value = 30045;
     private const int InvokePattern = 10000, Descendants = 4;
 
     private readonly IntPtr window;
+    private readonly int processId;
     private readonly IUIAutomation automation;
 
     // Why the last call found or did nothing, when there is more to say than that the control is missing. No screen text.
@@ -27,6 +29,7 @@ public sealed class SpokeTestWindow
         GetWindowThreadProcessId(window, out owner);
         if (owner != processId || !IsAppWindow(window)) throw new ArgumentException("This is not a window of the started app.");
         this.window = window;
+        this.processId = processId;
         // Without this, Windows scales coordinates for a display that is not at 100%.
         SetThreadDpiAwarenessContext(new IntPtr(-4));
         automation = (IUIAutomation)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e"), true));
@@ -84,9 +87,87 @@ public sealed class SpokeTestWindow
         });
     }
 
+    // The message editor is open and shows this sender, this one recipient and this subject.
+    // It looks only inside the editor, because the list and the reader name the same people.
+    public bool Writes(string from, string to, string subject)
+    {
+        return Try(delegate
+        {
+            var editor = Editor();
+            if (editor == null) return false;
+            if (Sender(editor, from) == null)
+            {
+                Problem = "The message editor does not show the expected sender next to From.";
+                return false;
+            }
+            foreach (var name in new[] { "Cc", "Bcc" })
+            {
+                // Collapsed, empty fields may remain in the raw UI Automation tree.
+                var copy = Find(editor, Edit, n => n == name, false);
+                if (copy == null) continue;
+                if (Visible(copy) || !(bool)copy.GetCurrentPropertyValue(HasValue) || copy.GetCurrentPropertyValue(Value) as string != "")
+                {
+                    Problem = "The field " + name + " should be collapsed and empty.";
+                    return false;
+                }
+            }
+            return Holds(editor, "To", to) && Holds(editor, "Subject", subject);
+        });
+    }
+
+    // Where the sender and the fields of the editor are now. Null while they can't be read.
+    public string EditorLayout(string from)
+    {
+        string layout = null;
+        Try(delegate
+        {
+            var editor = Editor();
+            var sender = editor == null ? null : Sender(editor, from);
+            if (sender == null) return false;
+            var places = new StringBuilder(Place(sender));
+            foreach (var name in new[] { "To", "Subject", "Message" })
+            {
+                var field = Find(editor, Edit, n => n == name, true);
+                if (field == null)
+                {
+                    Problem = "The message editor does not show all of its fields.";
+                    return false;
+                }
+                places.Append(' ').Append(Place(field));
+            }
+            layout = places.ToString();
+            return true;
+        });
+        return layout;
+    }
+
+    private void CheckWindow()
+    {
+        int owner;
+        GetWindowThreadProcessId(window, out owner);
+        if (owner != processId || !IsAppWindow(window)) throw new InvalidOperationException("The sample window is no longer available.");
+    }
+
+    // Some graphics drivers can return success but draw nothing except the title bar.
+    private static bool HasContent(Bitmap image)
+    {
+        int dim = 255, bright = 0;
+        for (int y = 70; y < image.Height - 24; y += 3)
+            for (int x = 22; x < image.Width - 22; x += 3)
+            {
+                var pixel = image.GetPixel(x, y);
+                int level = (pixel.R + pixel.G + pixel.B) / 3;
+                dim = Math.Min(dim, level);
+                bright = Math.Max(bright, level);
+                if (bright - dim >= 60) return true;
+            }
+        return false;
+    }
+
     // Draws this window alone, also when another one covers it.
     public void Save(string path)
     {
+        CheckWindow();
         Bounds bounds;
         if (!GetWindowRect(window, out bounds) || bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top)
             throw new InvalidOperationException("The window has no size.");
@@ -102,6 +183,8 @@ public sealed class SpokeTestWindow
                 }
                 finally { graphics.ReleaseHdc(target); }
             }
+            CheckWindow();
+            if (!HasContent(image)) throw new InvalidOperationException("Windows returned an empty picture of the app.");
             image.Save(path, ImageFormat.Png);
         }
     }
@@ -124,9 +207,55 @@ public sealed class SpokeTestWindow
         return parts.Length > 0;
     }
 
+    private IUIAutomationElement Editor()
+    {
+        var found = automation.ElementFromHandle(window).FindAll(Descendants, automation.CreatePropertyCondition(Name, "Message editor"));
+        for (int i = 0, count = found == null ? 0 : found.GetLength(); i < count; i++)
+        {
+            var element = found.GetElement(i);
+            if (Visible(element)) return element;
+        }
+        Problem = "The message editor is not on screen.";
+        return null;
+    }
+
+    // The address has to be on the line of the From label and to the right of it.
+    private IUIAutomationElement Sender(IUIAutomationElement editor, string address)
+    {
+        var label = Find(editor, Text, n => n == "From", true);
+        var value = Find(editor, Text, n => n == address, true);
+        if (label == null || value == null) return null;
+        var left = label.GetCurrentPropertyValue(BoundingRectangle) as double[];
+        var right = value.GetCurrentPropertyValue(BoundingRectangle) as double[];
+        if (left == null || left.Length != 4 || right == null || right.Length != 4) return null;
+        var middle = left[1] + left[3] / 2;
+        return right[0] > left[0] && middle >= right[1] && middle <= right[1] + right[3] ? value : null;
+    }
+
+    private bool Holds(IUIAutomationElement editor, string field, string text)
+    {
+        var box = Find(editor, Edit, n => n == field, true);
+        if (box == null) Problem = "The message editor does not show the field " + field + ".";
+        else if (!(bool)box.GetCurrentPropertyValue(HasValue)) Problem = "UI Automation cannot read the field " + field + ".";
+        else if (box.GetCurrentPropertyValue(Value) as string != text) Problem = "The field " + field + " does not hold the expected text.";
+        else return true;
+        return false;
+    }
+
+    private static string Place(IUIAutomationElement element)
+    {
+        var place = element.GetCurrentPropertyValue(BoundingRectangle) as double[];
+        return place == null ? "" : string.Join(",", place);
+    }
+
     private IUIAutomationElement Find(int type, Predicate<string> match, bool visible)
     {
-        var found = automation.ElementFromHandle(window).FindAll(Descendants, automation.CreatePropertyCondition(ControlType, type));
+        return Find(automation.ElementFromHandle(window), type, match, visible);
+    }
+
+    private IUIAutomationElement Find(IUIAutomationElement parent, int type, Predicate<string> match, bool visible)
+    {
+        var found = parent.FindAll(Descendants, automation.CreatePropertyCondition(ControlType, type));
         for (int i = 0, count = found == null ? 0 : found.GetLength(); i < count; i++)
         {
             var element = found.GetElement(i);

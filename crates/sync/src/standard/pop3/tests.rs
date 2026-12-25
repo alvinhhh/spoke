@@ -1,0 +1,827 @@
+use super::*;
+use std::collections::VecDeque;
+
+const USER: &str = "pat";
+const SECRET: &str = "open sesame";
+const NOON: i64 = 1_798_106_400;
+
+/// A connection to a server that is played by a function. It is closed when the
+/// server has nothing left to say, where a real one would wait.
+struct Wire<F> {
+    answer: F,
+    said: VecDeque<u8>,
+    commands: Vec<String>,
+    /// Bytes for each read, to split the replies anywhere.
+    step: usize,
+}
+
+impl<F: FnMut(&str) -> Vec<u8>> Wire<F> {
+    fn new(greeting: impl Into<Vec<u8>>, step: usize, answer: F) -> Self {
+        Self {
+            answer,
+            said: greeting.into().into(),
+            commands: Vec::new(),
+            step,
+        }
+    }
+}
+
+impl<F> Read for Wire<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let size = buf.len().min(self.step).min(self.said.len());
+        for (to, from) in buf.iter_mut().zip(self.said.drain(..size)) {
+            *to = from;
+        }
+        Ok(size)
+    }
+}
+
+impl<F: FnMut(&str) -> Vec<u8>> Write for Wire<F> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let text = std::str::from_utf8(data).unwrap();
+        let command = text.strip_suffix("\r\n").expect("one whole command");
+        assert!(!command.contains(['\r', '\n']) && data.len() <= 255);
+        self.commands.push(command.into());
+        self.said.extend((self.answer)(command));
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A connection that must not be used.
+struct Untouched;
+
+impl Read for Untouched {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        panic!("nothing may be read")
+    }
+}
+
+impl Write for Untouched {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        panic!("nothing may be sent")
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+type Reply<T> = (&'static str, T);
+
+/// Plays commands and replies that must happen in exactly this order.
+fn play<T>(
+    lines: &[Reply<&str>],
+    run: impl FnOnce(&mut Wire<&mut dyn FnMut(&str) -> Vec<u8>>) -> Result<T>,
+) -> Result<T> {
+    let mut rest = lines[1..].iter();
+    let mut answer = |command: &str| {
+        let (expected, reply) = rest.next().expect(command);
+        assert_eq!(command, *expected);
+        reply.as_bytes().to_vec()
+    };
+    let mut wire = Wire::new(
+        lines[0].1,
+        usize::MAX,
+        &mut answer as &mut dyn FnMut(&str) -> _,
+    );
+    let result = run(&mut wire);
+    assert_eq!(wire.commands.len(), lines.len() - 1, "{:?}", wire.commands);
+    result
+}
+
+/// Plays a session that is already signed in to a maildrop of two messages.
+fn signed_in(lines: &[Reply<&str>]) -> Result<(Page, Coverage)> {
+    let start = [
+        ("", "+OK ready\r\n"),
+        ("USER pat", "+OK\r\n"),
+        ("PASS open sesame", "+OK\r\n"),
+        ("STAT", "+OK 2 320\r\n"),
+    ];
+    let lines = [&start, lines].concat();
+    play(&lines, |io| page(io, USER, SECRET, "acct", None, 10))
+}
+
+fn mail(id: &str) -> String {
+    format!(
+        "From: Lee <lee@example.test>\r\nSubject: {id}\r\n\
+         Date: Thu, 24 Dec 2026 10:00:00 +0000\r\n\r\n.{id}\r\n..\r\nEnd\r\n"
+    )
+}
+
+/// Encodes the lines of a reply as a server does.
+fn stuffed(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.split_inclusive("\r\n") {
+        if line.starts_with('.') {
+            out.push('.');
+        }
+        out.push_str(line);
+    }
+    out + ".\r\n"
+}
+
+/// A maildrop that other clients change between sessions.
+#[derive(Default)]
+struct Maildrop {
+    /// Unique-ids in the order of their message numbers.
+    mail: Vec<String>,
+    contents: HashMap<&'static str, String>,
+    /// Sizes that are not the real ones.
+    sizes: HashMap<&'static str, usize>,
+    refused: Vec<String>,
+    /// The connection ends in the middle of these.
+    broken: Vec<String>,
+    no_top: bool,
+    step: usize,
+    commands: Vec<String>,
+}
+
+impl Maildrop {
+    fn new(ids: &str) -> Self {
+        Self {
+            mail: ids.chars().map(String::from).collect(),
+            step: 4096,
+            ..Default::default()
+        }
+    }
+
+    fn content(&self, id: &str) -> String {
+        self.contents.get(id).cloned().unwrap_or_else(|| mail(id))
+    }
+
+    fn listing(&self, value: impl Fn(&str) -> String) -> String {
+        let line = |(n, id): (usize, &String)| format!("{} {}\r\n", n + 1, value(id));
+        let lines: String = self.mail.iter().enumerate().map(line).collect();
+        format!("+OK\r\n{lines}.\r\n")
+    }
+
+    /// Panics for every command that could change something.
+    fn answer(&self, command: &str) -> String {
+        let (command, argument) = command.split_once(' ').unwrap_or((command, ""));
+        let id = || {
+            let number: usize = argument.split(' ').next().unwrap().parse().unwrap();
+            &self.mail[number - 1]
+        };
+        match command {
+            "USER" | "PASS" | "QUIT" => "+OK\r\n".into(),
+            "STAT" => format!("+OK {} 0\r\n", self.mail.len()),
+            "UIDL" => self.listing(str::to_owned),
+            "LIST" => self.listing(|id| {
+                let size = self.sizes.get(id).copied();
+                size.unwrap_or_else(|| self.content(id).len()).to_string()
+            }),
+            "TOP" if self.no_top => "-ERR what?\r\n".into(),
+            "TOP" => {
+                assert!(argument.ends_with(" 0"));
+                let content = self.content(id());
+                let end = content.find("\r\n\r\n").unwrap() + 4;
+                format!("+OK\r\n{}", stuffed(&content[..end]))
+            }
+            "RETR" if self.refused.contains(id()) => "-ERR [SYS/TEMP] Internal error\r\n".into(),
+            "RETR" if self.broken.contains(id()) => "+OK\r\nSubject: half\r\n\r\nHa".into(),
+            "RETR" => format!("+OK\r\n{}", stuffed(&self.content(id()))),
+            _ => panic!("{command} is not for receiving mail"),
+        }
+    }
+
+    fn receive(
+        &mut self,
+        cursor: Option<&str>,
+        limit: u16,
+        limits: Limits,
+    ) -> Result<(Page, Coverage)> {
+        let answer = |command: &str| self.answer(command).into_bytes();
+        let mut wire = Wire::new("+OK ready\r\n", self.step, answer);
+        let result = receive(&mut wire, USER, SECRET, "acct", cursor, limit, limits);
+        let commands = wire.commands;
+        let loaded = |c: &String| c.starts_with("RETR") || c.starts_with("TOP");
+        let quit = commands.iter().any(|c| c == "QUIT");
+        assert!(!quit || !commands.iter().any(loaded), "{commands:?}");
+        self.commands = commands;
+        if let Ok((page, _)) = &result {
+            assert!(page.messages.len() <= limit.into() && page.removed.is_empty());
+            assert!(page.next.is_some() != page.cursor.is_some());
+        }
+        result
+    }
+
+    fn page(&mut self, cursor: Option<&str>, limit: u16) -> (Page, Coverage) {
+        self.receive(cursor, limit, LIMITS).unwrap()
+    }
+
+    /// Follows `next` to the end. Returns the subjects of each page.
+    fn pages(&mut self, limit: u16, limits: Limits) -> (Vec<String>, Coverage) {
+        let (mut pages, mut cursor) = (Vec::new(), None);
+        loop {
+            let (page, coverage) = self.receive(cursor.as_deref(), limit, limits).unwrap();
+            pages.push(subjects(&page));
+            assert!(pages.len() < 100, "paging has to end");
+            if page.next.is_none() {
+                return (pages, coverage);
+            }
+            cursor = page.next;
+        }
+    }
+}
+
+fn subjects(page: &Page) -> String {
+    page.messages.iter().map(|m| m.subject.as_str()).collect()
+}
+
+#[test]
+fn a_session_reads_without_changing_the_maildrop() {
+    let first = "+OK 95 octets\r\nFrom: Lee <lee@example.test>\r\nSubject: First\r\n\
+                 Date: Thu, 24 Dec 2026 10:00:00 +0000\r\n\r\nHi\r\n..\r\n...\r\n.\r\n";
+    let (page, coverage) = signed_in(&[
+        (
+            "UIDL",
+            "+OK\r\n1 whqtswO00WBw418f9t5JxYwZ\r\n2 QhdPYR:00WBw1Ph7x7\r\n.\r\n",
+        ),
+        ("LIST", "+OK 2 messages\r\n1 95 and more\r\n2 20\r\n.\r\n"),
+        ("RETR 2", "+OK\r\nSubject: Second\r\n\r\nYo\r\n.\r\n"),
+        ("RETR 1", first),
+    ])
+    .unwrap();
+    assert!(coverage.is_complete() && page.next.is_none() && page.removed.is_empty());
+    let [second, first] = &page.messages[..] else {
+        panic!("two messages");
+    };
+    assert_eq!(
+        (second.subject.as_str(), second.body.as_str()),
+        ("Second", "Yo\n")
+    );
+    // Another id would show all mail a second time.
+    assert_eq!(second.id, "pop:atpjvwCJAeFmunAN");
+    let expected = Message {
+        account_id: "acct".into(),
+        id: "pop:uen7WxjyJZg9oMP1".into(),
+        from: "lee@example.test".into(),
+        sender_name: "Lee".into(),
+        subject: "First".into(),
+        body: "Hi\n.\n..\n".into(),
+        at: NOON,
+        unread: true,
+        folder: "inbox".into(),
+        revision: "1".into(),
+        ..Default::default()
+    };
+    assert_eq!(*first, expected);
+}
+
+#[test]
+fn a_probe_signs_in_and_lists_the_maildrop() {
+    let session = |uidl| {
+        [
+            ("", "+OK ready <1896.69@example.test>\r\n"),
+            ("USER pat", "+OK\r\n"),
+            ("PASS open sesame", "+OK 1 message\r\n"),
+            ("STAT", "+OK 1 120 extra\r\n"),
+            ("UIDL", uidl),
+            ("QUIT", "+OK bye\r\n"),
+        ]
+    };
+    let lines = session("+OK\r\n1 a\r\n.\r\n");
+    assert_eq!(play(&lines, |io| probe(io, USER, SECRET)), Ok(()));
+    // The reply to QUIT does not matter.
+    let lines = [&lines[..5], &[("QUIT", "")]].concat();
+    assert_eq!(play(&lines, |io| probe(io, USER, SECRET)), Ok(()));
+    let lines = session("-ERR unknown command\r\n");
+    let result = play(&lines[..5], |io| probe(io, USER, SECRET));
+    assert_eq!(result, Err(Error::Unsupported));
+}
+
+#[test]
+fn sign_in_errors_tell_what_to_do() {
+    let busy = Err(Error::RateLimited { retry_after: 30 });
+    for (reply, expected) in [
+        ("-ERR invalid password\r\n", Err(Error::Unauthorized)),
+        ("-ERR\r\n", Err(Error::Unauthorized)),
+        ("-ERR [AUTH] expired\r\n", Err(Error::Unauthorized)),
+        ("-ERR [IN-USE] locked\r\n", busy),
+        ("-ERR [in-use/other] \u{fc}\r\n", busy),
+        (
+            "-ERR [LOGIN-DELAY] wait\r\n",
+            Err(Error::RateLimited { retry_after: 300 }),
+        ),
+        ("-ERR [SYS/TEMP] later\r\n", Err(Error::Server)),
+        ("-ERR [SYS/PERM] not enabled\r\n", Err(Error::Forbidden)),
+        ("-ERR [OTHER] text\r\n", Err(Error::Unauthorized)),
+        ("-ERR text [SYS/TEMP]\r\n", Err(Error::Unauthorized)),
+        // Not a status line.
+        ("+ok\r\n", Err(Error::Protocol)),
+        ("+OKAY\r\n", Err(Error::Protocol)),
+        (" +OK\r\n", Err(Error::Protocol)),
+        ("\r\n", Err(Error::Protocol)),
+        ("+OK\n", Err(Error::Protocol)),
+        ("+OK", Err(Error::Offline)),
+        ("", Err(Error::Offline)),
+        // The second line would pass for the reply to the next command.
+        ("+OK\r\n+OK 0 0\r\n", Err(Error::Protocol)),
+    ] {
+        let lines = [
+            ("", "+OK ready\r\n"),
+            ("USER pat", "+OK\r\n"),
+            ("PASS open sesame", reply),
+        ];
+        assert_eq!(
+            play(&lines, |io| probe(io, USER, SECRET)),
+            expected,
+            "{reply}"
+        );
+    }
+    for (greeting, expected) in [
+        ("-ERR too many connections\r\n", Error::Server),
+        ("-ERR [SYS/PERM] closed\r\n", Error::Forbidden),
+        ("* OK IMAP4rev1 ready\r\n", Error::Protocol),
+        ("+OK ready\r\n+OK\r\n", Error::Protocol),
+    ] {
+        let result = play(&[("", greeting)], |io| probe(io, USER, SECRET));
+        assert_eq!(result, Err(expected), "{greeting}");
+    }
+    for (length, expected) in [(512, Error::Offline), (513, Error::Protocol)] {
+        let greeting = format!("+OK {}\r\n", "x".repeat(length - 6));
+        let lines = [("", greeting.as_str()), ("USER pat", "")];
+        let lines = &lines[..if length > 512 { 1 } else { 2 }];
+        assert_eq!(play(lines, |io| probe(io, USER, SECRET)), Err(expected));
+    }
+}
+
+#[test]
+fn unusable_input_never_reaches_the_server() {
+    let long = "x".repeat(249);
+    for text in ["", "a\r\nDELE 1", "a\nb", "a\0b", "a\u{85}b", &long] {
+        assert_eq!(probe(Untouched, text, SECRET), Err(Error::Invalid));
+        assert_eq!(probe(Untouched, USER, text), Err(Error::Invalid));
+    }
+    for cursor in [
+        "",
+        "pop1.",
+        "pop0..",
+        "pop1.AAAA.",
+        "pop1..=",
+        "pop1.. ",
+        "17",
+    ] {
+        let result = page(Untouched, USER, SECRET, "acct", Some(cursor), 10);
+        assert_eq!(result, Err(Error::Expired), "{cursor}");
+    }
+    let result = page(Untouched, USER, SECRET, "", None, 10);
+    assert_eq!(result, Err(Error::AccountMismatch));
+    // The longest command that a server has to accept.
+    let mut commands = Vec::new();
+    let answer = |command: &str| {
+        commands.push(command.to_owned());
+        b"+OK\r\n".to_vec()
+    };
+    let wire = Wire::new("+OK\r\n", 1, answer);
+    let secret = format!("p\u{e4}ss {}", "x".repeat(242));
+    assert!(Session::open(wire, USER, &secret, LIMITS).is_ok());
+    assert_eq!(commands[1], format!("PASS {secret}"));
+}
+
+#[test]
+fn listings_are_read_strictly() {
+    let long = format!("1 {}\r\n", "x".repeat(71));
+    for lines in [
+        "1\r\n",
+        "1 \r\n",
+        "0 a\r\n",
+        "3 a\r\n",
+        "+1 a\r\n",
+        "x a\r\n",
+        " 1 a\r\n",
+        "1  a\r\n",
+        "1 a b\r\n",
+        "1 a \r\n",
+        "1 a\t\r\n",
+        "1 \u{e9}\r\n",
+        "1 a\n2 b\r\n",
+        "..1 a\r\n",
+        "\r\n",
+        "1 a\r\n1 b\r\n",
+        "99999999999999999999 a\r\n",
+        &long,
+    ] {
+        let reply = format!("+OK\r\n{lines}.\r\n");
+        let result = signed_in(&[("UIDL", &reply)]);
+        assert_eq!(result, Err(Error::Protocol), "{lines}");
+    }
+    // Data after the end is no reply to anything.
+    let result = signed_in(&[("UIDL", "+OK\r\n1 a\r\n.\r\n+OK\r\n")]);
+    assert_eq!(result, Err(Error::Protocol));
+    let result = signed_in(&[("UIDL", "+OK\r\n1 a\r\n2 b\r\n")]);
+    assert_eq!(result, Err(Error::Offline));
+    for size in ["x", "", "-1", "+1"] {
+        let reply = format!("+OK\r\n1 {size}\r\n.\r\n");
+        let result = signed_in(&[("UIDL", "+OK\r\n1 a\r\n.\r\n"), ("LIST", &reply)]);
+        assert_eq!(result, Err(Error::Protocol), "{size}");
+    }
+    for stat in ["+OK", "+OK 2", "+OK 2 x", "+OK -2 1", "+OK 4294967296 1"] {
+        let lines = [
+            ("", "+OK\r\n"),
+            ("USER pat", "+OK\r\n"),
+            ("PASS open sesame", "+OK\r\n"),
+            ("STAT", &format!("{stat}\r\n")),
+        ];
+        let result = play(&lines, |io| probe(io, USER, SECRET));
+        assert_eq!(result, Err(Error::Protocol), "{stat}");
+    }
+}
+
+#[test]
+fn listings_may_have_any_order_and_repeat_a_unique_id() {
+    let id = "~".repeat(70);
+    let uidl = format!("+OK\r\n2 {id}\r\n1 {id}\r\n.\r\n");
+    let (page, coverage) = signed_in(&[
+        ("UIDL", &uidl),
+        ("LIST", "+OK\r\n2 10\r\n.\r\n"),
+        ("RETR 2", "+OK\r\nSubject: Copy\r\n\r\n.\r\n"),
+    ])
+    .unwrap();
+    assert!(coverage.is_complete() && page.cursor.is_some());
+    assert_eq!(subjects(&page), "Copy");
+}
+
+#[test]
+fn only_a_dot_between_crlf_ends_a_message() {
+    let read = |text: &str, step| {
+        let wire = Wire::new(text, step, |_: &str| Vec::new());
+        let mut out = Vec::new();
+        Session::new(wire, LIMITS)
+            .content(&mut out, 1000)
+            .map(|()| String::from_utf8(out).unwrap())
+    };
+    // With a bare LF as line ending, the sender of this message could write the
+    // reply to the next command.
+    let trap = "Hi\n.\r\n+OK\r\nSubject: Forged\r\n\n.\n\r.\r\n\r\r\n";
+    assert_eq!(read(&stuffed(trap), 4096).unwrap(), trap);
+    // Every text over these characters has to come back unchanged.
+    let mut seed = 7u32;
+    let mut random = |below: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) % below
+    };
+    for _ in 0..300 {
+        let length = random(12);
+        let pick = (0..length).map(|_| ["\r\n", "\r", "\n", ".", "a"][random(5) as usize]);
+        let mut text: String = pick.collect();
+        if !text.is_empty() {
+            text.push_str("\r\n");
+        }
+        let wire = stuffed(&text);
+        for step in [1, 2, 3, 4096] {
+            assert_eq!(read(&wire, step).as_ref(), Ok(&text), "{wire:?}");
+        }
+        for end in 0..wire.len() {
+            assert_eq!(read(&wire[..end], 4096), Err(Error::Offline), "{wire:?}");
+        }
+    }
+    assert_eq!(read(&"x".repeat(5000), 4096), Err(Error::TooLarge));
+    assert_eq!(read(&"x\r\n".repeat(5000), 7), Err(Error::TooLarge));
+}
+
+#[test]
+fn pages_follow_the_unique_ids_while_the_maildrop_changes() {
+    let mut server = Maildrop::new("abcdef");
+    let (first, _) = server.page(None, 2);
+    assert_eq!(subjects(&first), "fe");
+    // One message arrives. A loaded and a waiting one are deleted, so all others
+    // get new numbers.
+    server.mail = Maildrop::new("abdfg").mail;
+    let (second, _) = server.page(first.next.as_deref(), 2);
+    assert_eq!(subjects(&second), "gd");
+    // Even another order brings nothing twice.
+    server.mail = Maildrop::new("gbafd").mail;
+    let (third, coverage) = server.page(second.next.as_deref(), 2);
+    assert_eq!(subjects(&third), "ab");
+    assert!(third.next.is_none() && coverage.is_complete());
+
+    // Without news there is nothing to load, and QUIT is safe.
+    let (idle, _) = server.page(third.cursor.as_deref(), 2);
+    assert_eq!(
+        (subjects(&idle), &idle.cursor),
+        (String::new(), &third.cursor)
+    );
+    let commands = ["USER pat", "PASS open sesame", "STAT", "UIDL", "QUIT"];
+    assert_eq!(server.commands, commands);
+
+    // A refresh only loads what is new, also when everything else is gone.
+    server.mail = Maildrop::new("hbafi").mail;
+    let (news, _) = server.page(idle.cursor.as_deref(), 9);
+    assert_eq!(subjects(&news), "ih");
+    server.mail = Maildrop::new("k").mail;
+    let (news, _) = server.page(news.cursor.as_deref(), 9);
+    assert_eq!((subjects(&news).as_str(), server.commands.len()), ("k", 6));
+    server.mail.clear();
+    let (empty, _) = server.page(news.cursor.as_deref(), 9);
+    assert_eq!(empty.cursor.as_deref(), Some("pop1.."));
+
+    // The cursor of another account matches nothing.
+    server.mail = Maildrop::new("k").mail;
+    let answer = |command: &str| server.answer(command).into_bytes();
+    let wire = Wire::new("+OK\r\n", 4096, answer);
+    let (other, _) = page(wire, USER, SECRET, "other", news.cursor.as_deref(), 9).unwrap();
+    assert_eq!(subjects(&other), "k");
+    assert_ne!(other.messages[0].id, news.messages[0].id);
+}
+
+#[test]
+fn every_message_arrives_once_however_the_sessions_go() {
+    for seed in 1..30u32 {
+        let mut state = seed;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as usize % below
+        };
+        let mut server = Maildrop::new("abcdefgh");
+        server.step = [1, 5, 4096][random(3)];
+        let mut names = ('i'..='z').map(String::from);
+        let mut cursor: Option<String> = None;
+        let mut seen = HashSet::new();
+        let mut settled = false;
+        for round in 0..60 {
+            server.refused.clear();
+            server.broken.clear();
+            if round < 30 {
+                for _ in 0..random(3) {
+                    server.mail.extend(names.next());
+                }
+                if !server.mail.is_empty() && random(3) == 0 {
+                    server.mail.remove(random(server.mail.len()));
+                }
+                if server.mail.len() > 1 && random(4) == 0 {
+                    let (a, b) = (random(server.mail.len()), random(server.mail.len()));
+                    server.mail.swap(a, b);
+                }
+                for id in &server.mail {
+                    match random(8) {
+                        0 => server.refused.push(id.clone()),
+                        1 => server.broken.push(id.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            let limit = 1 + random(4) as u16;
+            let Ok((page, _)) = server.receive(cursor.as_deref(), limit, LIMITS) else {
+                assert!(round < 30, "nothing fails any more");
+                continue;
+            };
+            for message in &page.messages {
+                assert!(seen.insert(message.subject.clone()), "{seed}: twice");
+                assert_eq!(message.body, format!(".{}\n..\nEnd\n", message.subject));
+            }
+            settled = page.next.is_none();
+            cursor = page.next.or(page.cursor);
+        }
+        assert!(
+            settled && server.mail.iter().all(|id| seen.contains(id)),
+            "{seed}"
+        );
+    }
+}
+
+#[test]
+fn a_lost_connection_keeps_the_mail_that_arrived() {
+    let mut server = Maildrop::new("abcdef");
+    server.broken = vec!["d".into()];
+    let (first, coverage) = server.page(None, 10);
+    assert_eq!(subjects(&first), "fe");
+    assert_eq!(server.commands.last().unwrap(), "RETR 4");
+    assert!(coverage.is_complete() && first.next.is_some());
+    // It was not to blame yet, so it keeps its place.
+    server.broken.clear();
+    let (second, _) = server.page(first.next.as_deref(), 10);
+    assert_eq!(subjects(&second), "dcba");
+}
+
+#[test]
+fn a_message_that_breaks_every_session_holds_up_no_other() {
+    let mut server = Maildrop::new("abcdef");
+    server.broken = vec!["f".into()];
+    let (first, _) = server.page(None, 3);
+    assert!(first.messages.is_empty());
+    let (second, _) = server.page(first.next.as_deref(), 3);
+    assert_eq!(subjects(&second), "edc");
+    let (third, _) = server.page(second.next.as_deref(), 3);
+    assert_eq!(subjects(&third), "ba");
+    let result = server.receive(third.next.as_deref(), 3, LIMITS);
+    assert_eq!(result, Err(Error::Offline));
+    // New mail still comes first, and the message is not lost.
+    server.mail.push("g".into());
+    let (fourth, _) = server.page(third.next.as_deref(), 3);
+    assert_eq!(subjects(&fourth), "g");
+    server.broken.clear();
+    let (fifth, coverage) = server.page(fourth.next.as_deref(), 3);
+    assert_eq!(subjects(&fifth), "f");
+    assert!(fifth.cursor.is_some() && coverage.is_complete());
+}
+
+#[test]
+fn a_refused_message_is_reported_and_tried_again() {
+    let mut server = Maildrop::new("abcd");
+    server.refused = vec!["c".into()];
+    let (first, coverage) = server.page(None, 2);
+    assert_eq!(subjects(&first), "d");
+    assert!(first.next.is_some() && !coverage.limited);
+    let (second, coverage) = server.page(first.next.as_deref(), 3);
+    assert_eq!(subjects(&second), "ba");
+    assert!(coverage.limited && !coverage.is_complete());
+    let (idle, coverage) = server.page(second.cursor.as_deref(), 2);
+    assert!(idle.messages.is_empty() && idle.cursor == second.cursor && coverage.limited);
+    server.refused.clear();
+    let (last, coverage) = server.page(idle.cursor.as_deref(), 2);
+    assert_eq!(subjects(&last), "c");
+    assert!(last.cursor.is_some() && coverage.is_complete());
+    // A message that was deleted in the meantime is no longer missing.
+    server.mail.remove(2);
+    let (gone, coverage) = server.page(second.cursor.as_deref(), 2);
+    assert!(gone.messages.is_empty() && coverage.is_complete());
+}
+
+#[test]
+fn failed_messages_take_turns() {
+    let mut server = Maildrop::new("abcde");
+    server.refused = server.mail.clone();
+    let (first, _) = server.page(None, 5);
+    assert!(first.messages.is_empty() && first.cursor.is_some());
+    // The next refresh starts where this one stops, though only two fit.
+    let (second, _) = server.page(first.cursor.as_deref(), 2);
+    assert_eq!(server.commands[5..], ["RETR 5", "RETR 4"]);
+    let (third, _) = server.page(second.cursor.as_deref(), 2);
+    assert_eq!(server.commands[5..], ["RETR 3", "RETR 2"]);
+    // After a lost connection, too, once the page has anything to save.
+    server.refused.clear();
+    server.broken = vec!["a".into()];
+    server.mail.push("f".into());
+    let (fourth, _) = server.page(third.cursor.as_deref(), 9);
+    assert_eq!(subjects(&fourth), "f");
+    let (fifth, _) = server.page(fourth.next.as_deref(), 9);
+    assert_eq!(subjects(&fifth), "edcb");
+}
+
+#[test]
+fn a_server_that_fails_for_all_messages_is_reported() {
+    let ids: String = ('a'..='z').collect();
+    for broken in [false, true] {
+        let mut server = Maildrop::new(&ids);
+        if broken {
+            server.broken = server.mail.clone();
+        } else {
+            server.refused = server.mail.clone();
+        }
+        let (mut cursor, mut sessions) = (None, 0);
+        let error = loop {
+            sessions += 1;
+            assert!(sessions < 50, "the error has to show");
+            match server.receive(cursor.as_deref(), 100, LIMITS) {
+                Ok((page, _)) => cursor = page.next,
+                Err(e) => break e,
+            }
+        };
+        let expected = if broken {
+            (Error::Offline, MAX_RETRY + 1)
+        } else {
+            (Error::Server, 2)
+        };
+        assert_eq!((error, sessions), expected);
+    }
+}
+
+#[test]
+fn large_messages_show_their_header() {
+    let limits = Limits {
+        message: 200,
+        header: 150,
+        ..LIMITS
+    };
+    let huge = || mail("b") + &"More text\r\n".repeat(100);
+    let check = |server: &mut Maildrop, expected: &[&str], command: &str| {
+        let (pages, coverage) = server.pages(9, limits);
+        assert_eq!(
+            (pages.join("|"), coverage.limited),
+            (expected.join("|"), false)
+        );
+        assert!(server.commands.iter().any(|c| c == command) || expected.len() > 1);
+        let (page, coverage) = server.receive(None, 2, limits).unwrap();
+        let message = &page.messages[1];
+        assert!(body_unavailable(message) && message.body.is_empty());
+        assert_eq!((message.at, message.revision.as_str()), (NOON, "0"));
+        assert_eq!(
+            (message.from.as_str(), coverage.unavailable),
+            ("lee@example.test", 1)
+        );
+    };
+    let mut server = Maildrop::new("abc");
+    server.contents.insert("b", huge());
+    check(&mut server, &["cba"], "TOP 2 0");
+    // Without TOP, or with a wrong size, the session ends after the header.
+    server.no_top = true;
+    check(&mut server, &["cb", "a"], "RETR 2");
+    server.no_top = false;
+    server.sizes.insert("b", 10);
+    check(&mut server, &["cb", "a"], "RETR 2");
+    // A server that only claims a large size still gets its message through.
+    server.contents.clear();
+    server.sizes.insert("b", usize::MAX);
+    server.no_top = true;
+    let (page, coverage) = server.receive(None, 9, limits).unwrap();
+    assert_eq!(subjects(&page), "cba");
+    assert!(coverage.is_complete() && page.messages[1].body.starts_with(".b"));
+}
+
+#[test]
+fn the_rest_of_a_large_message_is_not_taken_for_a_reply() {
+    let limits = Limits {
+        message: 200,
+        ..LIMITS
+    };
+    let mut server = Maildrop::new("ab");
+    // The sender knows where loading stops and writes the next reply there. No
+    // byte of it has arrived yet when the client could ask for the next message.
+    server.step = 1;
+    server.sizes.insert("b", 10);
+    let start = format!("{:x<203}", "Subject: b\r\n\r\n");
+    let forged = "+OK\r\nSubject: Forged\r\n\r\nPay now\r\n";
+    server.contents.insert("b", start + forged);
+    let (first, _) = server.receive(None, 9, limits).unwrap();
+    assert_eq!(subjects(&first), "b");
+    assert_eq!(server.commands.last().unwrap(), "RETR 2");
+    let (second, _) = server.receive(first.next.as_deref(), 9, limits).unwrap();
+    assert_eq!(subjects(&second), "a");
+}
+
+#[test]
+fn unreadable_messages_do_not_stop_the_page() {
+    let mut server = Maildrop::new("abcd");
+    let files = |id: &str, count| {
+        let part = "--x\r\nContent-Disposition: attachment\r\n\r\n1\r\n";
+        format!(
+            "Subject: {id}\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n{}--x--\r\n",
+            part.repeat(count)
+        )
+    };
+    // Too many files for the store, too many for the parser, and nothing at all.
+    server.contents.insert("a", files("a", 300));
+    server.contents.insert("b", files("b", 600));
+    server.contents.insert("c", String::new());
+    let (page, coverage) = server.page(None, 9);
+    assert_eq!(subjects(&page), "dba");
+    assert_eq!((page.messages.len(), coverage.unavailable), (4, 3));
+    assert!(page.cursor.is_some() && page.messages[1..].iter().all(body_unavailable));
+}
+
+#[test]
+fn pages_and_sessions_stay_within_their_limits() {
+    let mut server = Maildrop::new("abcde");
+    let size = mail("a").len();
+    let page = 2 * size + 1;
+    let (pages, _) = server.pages(9, Limits { page, ..LIMITS });
+    assert_eq!(pages, ["ed", "cb", "a"]);
+    let pause = Duration::ZERO;
+    let (pages, _) = server.pages(9, Limits { pause, ..LIMITS });
+    assert_eq!(pages, ["e", "d", "c", "b", "a"]);
+    let (pages, coverage) = server.pages(
+        1,
+        Limits {
+            messages: 2,
+            ..LIMITS
+        },
+    );
+    assert_eq!(pages, ["e", "d"]);
+    assert!(coverage.limited);
+    let limited = server.receive(
+        None,
+        9,
+        Limits {
+            listing: 20,
+            ..LIMITS
+        },
+    );
+    assert_eq!(limited, Err(Error::TooLarge));
+    let session = Duration::ZERO;
+    let slow = server.receive(None, 9, Limits { session, ..LIMITS });
+    assert_eq!((slow, server.commands.len()), (Err(Error::Offline), 0));
+}
+
+#[test]
+fn mail_without_a_date_uses_the_time_of_its_arrival() {
+    let mut server = Maildrop::new("abc");
+    let trace =
+        "Received: from a.test (a; b)\r\n\tby mx.test; Thu, 24 Dec 2026\r\n 12:30:05 +0100\r\n";
+    let earlier = "received: by a.test; Thu, 24 Dec 2026 09:00:00 +0000\r\n";
+    let sent = |date: &str| format!("Subject: x\r\n{trace}{earlier}{date}\r\nHi\r\n");
+    server.contents.insert("a", sent(""));
+    server
+        .contents
+        .insert("b", sent("Date: Thu, 24 Dec 2026 10:00:00 +0000\r\n"));
+    server
+        .contents
+        .insert("c", "Subject: x\r\n\r\nHi\r\n".into());
+    let (page, _) = server.page(None, 9);
+    let times: Vec<i64> = page.messages.iter().map(|m| m.at).collect();
+    assert_eq!(times, [0, NOON, 1_798_111_805]);
+}

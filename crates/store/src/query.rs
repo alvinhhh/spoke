@@ -25,16 +25,39 @@ pub enum View {
     Unread,
     Spam,
 }
-#[derive(Debug, Default)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum SearchField {
+    Any,
+    Sender,
+    Recipients,
+    Subject,
+    Filename,
+}
+
+impl SearchField {
+    fn column(self) -> &'static str {
+        match self {
+            Self::Any => "",
+            Self::Sender => "sender:",
+            Self::Recipients => "recipients:",
+            Self::Subject => "subject:",
+            Self::Filename => "filename:",
+        }
+    }
+}
+
+/// A single parsed query drives both the encrypted index and provider search.
+/// Values are literals. Only the index builds column expressions.
+#[derive(Default)]
 pub struct Filter {
-    text: Vec<String>,
-    after: Option<i64>,
-    before: Option<i64>,
-    files: bool,
-    unread: bool,
-    starred: bool,
-    folder: Option<String>,
-    label: Option<String>,
+    pub text: Vec<(SearchField, String)>,
+    pub after: Option<i64>,
+    pub before: Option<i64>,
+    pub files: bool,
+    pub unread: bool,
+    pub starred: bool,
+    pub folder: Option<String>,
+    pub label: Option<String>,
 }
 fn date(v: &str) -> Result<i64> {
     let format = time::macros::format_description!("[year]-[month]-[day]");
@@ -59,17 +82,17 @@ fn tokens(input: &str) -> Vec<String> {
 }
 impl Filter {
     pub fn parse(input: &str) -> Result<Self> {
-        if input.len() > 2048 {
+        if input.len() > 2048 || input.contains(char::is_control) {
             return Err(Error::Invalid);
         }
         let mut f = Self::default();
         for part in tokens(input) {
             let (prefix, word) = part.split_once(':').unwrap_or(("", &part));
             let field = match prefix.to_ascii_lowercase().as_str() {
-                "from" | "sender" => "sender:",
-                "to" | "recipient" => "recipients:",
-                "subject" => "subject:",
-                "file" | "filename" => "filename:",
+                "from" | "sender" => SearchField::Sender,
+                "to" | "recipient" => SearchField::Recipients,
+                "subject" => SearchField::Subject,
+                "file" | "filename" => SearchField::Filename,
                 "after" | "since" => {
                     f.after = Some(date(word)?);
                     continue;
@@ -97,16 +120,22 @@ impl Filter {
                     continue;
                 }
                 "in" | "folder" => {
+                    if word.is_empty() {
+                        return Err(Error::Invalid);
+                    }
                     f.folder = Some(word.to_owned());
                     continue;
                 }
                 "label" => {
+                    if word.is_empty() {
+                        return Err(Error::Invalid);
+                    }
                     f.label = Some(word.to_owned());
                     continue;
                 }
-                _ => "",
+                _ => SearchField::Any,
             };
-            let term = if field.is_empty() {
+            let term = if field == SearchField::Any {
                 part.as_str()
             } else {
                 word
@@ -115,7 +144,7 @@ impl Filter {
                 return Err(Error::Invalid);
             }
             // Prefix on the final token gives incremental search without exposing FTS syntax.
-            f.text.push(format!("{field}\"{term}\"*"));
+            f.text.push((field, term.to_owned()));
         }
         if f.text.len() > 48 {
             return Err(Error::Invalid);
@@ -177,7 +206,12 @@ impl Mailbox {
             );
             if !f.text.is_empty() {
                 sql.push_str(" AND rowid IN (SELECT rowid FROM search WHERE search MATCH ?)");
-                values.push(f.text.join(" AND ").into())
+                let match_terms: Vec<_> = f
+                    .text
+                    .iter()
+                    .map(|(field, word)| format!("{}\"{word}\"*", field.column()))
+                    .collect();
+                values.push(match_terms.join(" AND ").into())
             }
             if let Some(d) = f.after {
                 sql.push_str(" AND sent_at>=?");
@@ -201,10 +235,9 @@ impl Mailbox {
                 values.push(v.into())
             }
             if let Some(v) = f.label {
-                sql.push_str(
-                    " AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value=? COLLATE NOCASE)",
-                );
-                values.push(v.into())
+                sql.push_str(crate::rules::LABEL_FILTER);
+                values.push(v.clone().into());
+                values.push(v.to_lowercase().into());
             }
             sql.push(')');
         }

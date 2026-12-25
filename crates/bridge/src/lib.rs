@@ -36,7 +36,9 @@ fn open(path: &str, base64: &str) -> Option<u64> {
     }
     let engine = Engine::open(Path::new(path), &key).ok()?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    if id == 0 {return None;}
+    if id == 0 {
+        return None;
+    }
     let instance = Arc::new(Instance {
         engine,
         closed: false.into(),
@@ -77,11 +79,19 @@ fn call(handle: u64, id: u64, payload: &str) -> Result<String, Error> {
     }
     let guard = Guard(app, id);
     let request: Request = serde_json::from_str(payload)?;
+    #[cfg(feature = "benchmark")]
+    let started = std::time::Instant::now();
     let result = guard.0.engine.run(request, cancelled)?;
+    #[cfg(feature = "benchmark")]
+    let engine_ns = started.elapsed().as_nanos() as u64;
     if guard.0.closed.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
-    Ok(serde_json::to_string(&json!({"ok":true,"data":result}))?)
+    #[cfg(feature = "benchmark")]
+    let reply = json!({"ok":true,"data":result,"engineNs":engine_ns});
+    #[cfg(not(feature = "benchmark"))]
+    let reply = json!({"ok":true,"data":result});
+    Ok(serde_json::to_string(&reply)?)
 }
 fn boundary(f: impl FnOnce() -> Result<String, Error>) -> String {
     match catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Error::Internal)) {

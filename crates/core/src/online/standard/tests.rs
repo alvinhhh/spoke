@@ -1,0 +1,486 @@
+use super::*;
+use spoke_model::{Draft, Message, Mutation, Page};
+use spoke_sync::{Coverage, standard::mail_settings};
+use std::sync::atomic::AtomicUsize;
+
+mod imap;
+mod parent;
+
+#[derive(Clone)]
+struct Fake {
+    settings: MailServerSettings,
+    refused: bool,
+    changed: Arc<AtomicUsize>,
+    sent: Arc<AtomicUsize>,
+    pages: Arc<AtomicUsize>,
+    interrupt: Option<Cancel>,
+    limited: bool,
+    write_failure: Option<Remote>,
+    send_failure: Option<Remote>,
+    checked: Arc<AtomicUsize>,
+}
+
+fn fake(provider: Provider) -> Fake {
+    let mut settings = mail_settings("worker@fastmail.com")
+        .unwrap()
+        .settings
+        .unwrap();
+    settings.provider = provider;
+    if provider == Provider::Pop3 {
+        settings.incoming_host = "pop.fastmail.com".into();
+        settings.incoming_port = 995;
+    }
+    Fake {
+        settings,
+        refused: false,
+        changed: Arc::default(),
+        sent: Arc::default(),
+        pages: Arc::default(),
+        interrupt: None,
+        limited: false,
+        write_failure: None,
+        send_failure: Some(Remote::Ambiguous),
+        checked: Arc::default(),
+    }
+}
+
+impl MailProtocol for Fake {
+    fn settings(&self) -> &MailServerSettings {
+        &self.settings
+    }
+    fn probe(&self) -> spoke_sync::Result<()> {
+        if self.refused {
+            Err(Remote::Unauthorized)
+        } else {
+            Ok(())
+        }
+    }
+    fn receive(
+        &self,
+        id: &str,
+        cursor: Option<&str>,
+        limit: u16,
+        _: bool,
+    ) -> spoke_sync::Result<(Page, Coverage)> {
+        self.pages.fetch_add(1, Ordering::Relaxed);
+        self.probe()?;
+        assert_eq!(limit, if cursor.is_none() { 16 } else { 100 });
+        if let Some(stop) = &self.interrupt {
+            stop.store(true, Ordering::Release);
+        }
+        let msg = Message {
+            account_id: id.into(),
+            id: "item".into(),
+            thread_id: "from server".into(),
+            internet_id: "renewal@example.test".into(),
+            from: "alice@example.test".into(),
+            subject: "Annual renewal".into(),
+            folder: "inbox".into(),
+            at: 11111,
+            unread: true,
+            ..Default::default()
+        };
+        let page = match cursor {
+            None => Page {
+                messages: vec![msg],
+                next: Some("older".into()),
+                ..Default::default()
+            },
+            Some("older") => Page {
+                cursor: Some("delta".into()),
+                ..Default::default()
+            },
+            Some("delta") => Page {
+                messages: vec![msg],
+                cursor: Some("delta".into()),
+                ..Default::default()
+            },
+            _ => return Err(Remote::Expired),
+        };
+        Ok((
+            page,
+            Coverage {
+                limited: self.limited,
+                ..Coverage::default()
+            },
+        ))
+    }
+    fn find(&self, _: &str, id: &str) -> spoke_sync::Result<Message> {
+        assert_eq!(id, "gone");
+        self.checked.fetch_add(1, Ordering::Relaxed);
+        Err(Remote::NotFound)
+    }
+    fn change(&self, uid: &str, _: &Mutation) -> spoke_sync::Result<Option<String>> {
+        assert_eq!(uid, "item");
+        self.changed.fetch_add(1, Ordering::Relaxed);
+        if let Some(e) = self.write_failure {
+            return Err(e);
+        }
+        Ok(None)
+    }
+    fn submit(
+        &self,
+        account: &Account,
+        draft: &Draft,
+        _: Option<&Message>,
+        _: &str,
+        _: &spoke_sync::DeliveryOptions,
+    ) -> spoke_sync::Result<()> {
+        assert_eq!(account.id, draft.account_id);
+        assert_eq!(account.email, self.settings.email);
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        self.send_failure.map_or(Ok(()), Err)
+    }
+}
+
+impl Fake {
+    fn register(&self, engine: &Engine) -> String {
+        let profile = engine.connect_servers(self, None, &Arc::default()).unwrap();
+        profile["id"].as_str().unwrap().to_owned()
+    }
+    fn refresh(&self, engine: &Engine, id: &str) -> Result<Value> {
+        engine.refresh_servers(
+            id,
+            false,
+            &self.interrupt.clone().unwrap_or_default(),
+            |settings, _| {
+                assert!(settings == self.settings);
+                Ok(self.clone())
+            },
+        )
+    }
+}
+
+#[test]
+fn refusal_creates_no_account_and_suspends_refresh_until_explicit_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = [48; 32];
+    let app = Engine::open(dir.path(), &key).unwrap();
+    let mut server = fake(Provider::Imap);
+    server.refused = true;
+    assert_eq!(
+        app.connect_servers(&server, None, &Arc::default()),
+        Err(Error::Unauthorized)
+    );
+    assert!(app.lock().unwrap().store.accounts().is_empty());
+    server.refused = false;
+    let id = server.register(&app);
+    assert_eq!(id, server.register(&app));
+    assert!(app.server_settings(&id).unwrap() == server.settings);
+    server.refused = true;
+    assert_eq!(server.refresh(&app, &id), Err(Error::Unauthorized));
+    drop(app);
+    let app = Engine::open(dir.path(), &key).unwrap();
+    server.refused = false;
+    assert_eq!(server.refresh(&app, &id), Err(Error::Unauthorized));
+    assert_eq!(server.pages.load(Ordering::Relaxed), 1);
+    app.connect_servers(&server, Some(&id), &Arc::default())
+        .unwrap();
+    assert!(server.refresh(&app, &id).is_ok());
+    let mut changed = server.clone();
+    changed.settings.smtp_host = "different.example.test".into();
+    assert_eq!(
+        app.connect_servers(&changed, Some(&id), &Arc::default()),
+        Err(Error::WrongAccount)
+    );
+    assert_eq!(
+        app.refresh_servers(&id, false, &Arc::default(), |_, _| Ok(changed)),
+        Err(Error::WrongAccount)
+    );
+    assert_eq!(
+        app.online(&id, "fixture".into(), None, false, &Arc::default()),
+        Err(Error::WrongAccount)
+    );
+    assert_eq!(server.pages.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn pop_flags_survive_a_replayed_uid_and_undo_never_changes_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &[48; 32]).unwrap();
+    let server = fake(Provider::Pop3);
+    let id = server.register(&app);
+    assert_eq!(server.refresh(&app, &id).unwrap()["incomplete"], true);
+    let tid = String::from("renewal@example.test");
+    app.lock()
+        .unwrap()
+        .store
+        .mailbox_mut(&id)
+        .unwrap()
+        .mutate(std::slice::from_ref(&tid), &Mutation::Archive, "archive")
+        .unwrap();
+    assert_eq!(server.refresh(&app, &id).unwrap()["more"], false);
+    server.refresh(&app, &id).unwrap();
+    let mut s = app.lock().unwrap();
+    let m = s.store.mailbox_mut(&id).unwrap();
+    assert_eq!(m.message("item").unwrap().folder, "archive");
+    assert_eq!(m.undo("archive").unwrap(), vec![tid]);
+    assert_eq!(m.message("item").unwrap().folder, "inbox");
+    assert_eq!(m.pending_counts().unwrap(), (0, 0));
+    assert_eq!(server.changed.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn cancellation_during_fetch_and_expired_cursors_do_not_advance_the_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &[48; 32]).unwrap();
+    let mut server = fake(Provider::Imap);
+    let id = server.register(&app);
+    server.interrupt = Some(Arc::default());
+    assert_eq!(server.refresh(&app, &id), Err(Error::Cancelled));
+    {
+        let state = app.lock().unwrap();
+        let mailbox = state.store.mailbox(&id).unwrap();
+        assert!(mailbox.message("item").is_err());
+        assert!(mailbox.get::<Checkpoint>("sync").unwrap().is_none());
+        mailbox
+            .set(
+                "sync",
+                &Checkpoint {
+                    anchor: Some("expired".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    server.interrupt = None;
+    assert_eq!(server.refresh(&app, &id).unwrap()["recovering"], true);
+    assert_eq!(server.refresh(&app, &id).unwrap()["changed"], 1);
+    app.lock()
+        .unwrap()
+        .store
+        .mailbox_mut(&id)
+        .unwrap()
+        .mutate(
+            &["renewal@example.test".into()],
+            &Mutation::Read { value: true },
+            "read",
+        )
+        .unwrap();
+    server.refresh(&app, &id).unwrap();
+    assert_eq!(server.changed.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn smtp_response_loss_is_durable_and_never_resubmits() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = [48; 32];
+    let app = Engine::open(dir.path(), &key).unwrap();
+    let server = fake(Provider::Imap);
+    let id = server.register(&app);
+    {
+        let mut state = app.lock().unwrap();
+        let m = state.store.mailbox_mut(&id).unwrap();
+        let mut draft = compose::compose(m, None, Mode::New, None, now() - 60).unwrap();
+        draft.to = "foo@example.org".into();
+        draft.subject = "Review".into();
+        draft.body = "Please check.".into();
+        draft.revision = 1;
+        m.save(&draft, now() - 50).unwrap();
+        m.queue(&draft, now() - 30).unwrap();
+    }
+    assert_eq!(server.refresh(&app, &id), Err(Error::Uncertain));
+    drop(app);
+    let app = Engine::open(dir.path(), &key).unwrap();
+    for _ in 0..3 {
+        server.refresh(&app, &id).unwrap();
+    }
+    assert_eq!(server.sent.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        app.lock()
+            .unwrap()
+            .store
+            .mailbox(&id)
+            .unwrap()
+            .uncertain_sends()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn short_pass_does_not_stick_and_a_gap_never_removes_mail_based_on_a_list() {
+    let root = tempfile::tempdir().unwrap();
+    let key = [61; 32];
+    let app = Engine::open(root.path(), &key).unwrap();
+    let mut server = fake(Provider::Imap);
+    let id = server.register(&app);
+    {
+        let mut s = app.lock().unwrap();
+        let m = s.store.mailbox_mut(&id).unwrap();
+        m.apply(
+            &Page {
+                messages: vec![Message {
+                    id: "gone".into(),
+                    account_id: id.clone(),
+                    thread_id: "old".into(),
+                    from: "jo@studio.test".into(),
+                    subject: "old subject".into(),
+                    folder: "inbox".into(),
+                    body: "keep this until checked".into(),
+                    at: 20,
+                    ..Message::default()
+                }],
+                ..Page::default()
+            },
+            None,
+        )
+        .unwrap();
+        m.set(
+            "sync",
+            &Checkpoint {
+                anchor: Some("expired".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(server.refresh(&app, &id).unwrap()["recovering"], true);
+    server.limited = true;
+    assert_eq!(server.refresh(&app, &id).unwrap()["more"], true);
+    drop(app);
+    let app = Engine::open(root.path(), &key).unwrap();
+    server.limited = false;
+    let page = server.refresh(&app, &id).unwrap();
+    assert_eq!(page["more"], false);
+    assert_eq!(page["incomplete"], true);
+    assert_eq!(server.checked.load(Ordering::Relaxed), 0);
+    assert!(
+        app.lock()
+            .unwrap()
+            .store
+            .mailbox(&id)
+            .unwrap()
+            .message("gone")
+            .is_ok()
+    );
+    let next = server.refresh(&app, &id).unwrap();
+    assert_eq!(next["incomplete"], false);
+    assert_eq!(server.checked.load(Ordering::Relaxed), 1);
+    assert!(
+        app.lock()
+            .unwrap()
+            .store
+            .mailbox(&id)
+            .unwrap()
+            .message("gone")
+            .is_err()
+    );
+}
+
+#[test]
+fn temporary_write_failure_keeps_pull_available_without_a_retry_loop() {
+    let root = tempfile::tempdir().unwrap();
+    let key = [62; 32];
+    let app = Engine::open(root.path(), &key).unwrap();
+    let mut server = fake(Provider::Imap);
+    let id = server.register(&app);
+    server.refresh(&app, &id).unwrap();
+    app.lock()
+        .unwrap()
+        .store
+        .mailbox_mut(&id)
+        .unwrap()
+        .mutate(
+            &["renewal@example.test".into()],
+            &Mutation::Read { value: true },
+            "read",
+        )
+        .unwrap();
+    server.write_failure = Some(Remote::Server);
+    assert_eq!(server.refresh(&app, &id).unwrap()["more"], false);
+    drop(app);
+    let app = Engine::open(root.path(), &key).unwrap();
+    let status = server.refresh(&app, &id).unwrap();
+    assert_eq!(status["more"], false);
+    assert_eq!(server.changed.load(Ordering::Relaxed), 1);
+    assert_eq!(server.pages.load(Ordering::Relaxed), 3);
+    {
+        let s = app.lock().unwrap();
+        let m = s.store.mailbox(&id).unwrap();
+        assert_eq!(m.pending_counts().unwrap(), (1, 0));
+        assert!(!m.message("item").unwrap().unread);
+        m.set("writeRetryAfter", &(now() - 1)).unwrap();
+    }
+    server.write_failure = None;
+    server.refresh(&app, &id).unwrap();
+    assert_eq!(server.changed.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        app.lock()
+            .unwrap()
+            .store
+            .mailbox(&id)
+            .unwrap()
+            .pending_counts()
+            .unwrap(),
+        (0, 0)
+    );
+}
+
+fn queue_delivery(app: &Engine, id: &str) {
+    let mut state = app.lock().unwrap();
+    let m = state.store.mailbox_mut(id).unwrap();
+    let mut draft = compose::compose(m, None, Mode::New, None, now() - 60).unwrap();
+    draft.to = "booking@example.test".into();
+    draft.subject = "Seating".into();
+    draft.body = "How many seats are left?".into();
+    draft.revision = 1;
+    m.save(&draft, now() - 50).unwrap();
+    m.queue(&draft, now() - 30).unwrap();
+}
+
+#[test]
+fn smtp_failures_never_suspend_incoming_mail_or_claim_another_send() {
+    for failure in [
+        Remote::Unauthorized,
+        Remote::Server,
+        Remote::Offline,
+        Remote::RateLimited { retry_after: 250 },
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [9; 32];
+        let app = Engine::open(dir.path(), &key).unwrap();
+        let mut server = fake(Provider::Imap);
+        let id = server.register(&app);
+        queue_delivery(&app, &id);
+        server.send_failure = Some(failure);
+        let pass = server.refresh(&app, &id).unwrap();
+        let expected = if failure == Remote::Unauthorized {
+            "smtpLogin"
+        } else {
+            "smtpUnavailable"
+        };
+        assert_eq!(pass["outgoingError"], expected);
+        assert_eq!(pass["more"], true);
+        {
+            let s = app.lock().unwrap();
+            let m = s.store.mailbox(&id).unwrap();
+            assert_eq!(m.message("item").unwrap().subject, "Annual renewal");
+            assert!(m.get::<bool>("loginRequired").unwrap().is_none());
+            assert!(m.get::<i64>("retryAfter").unwrap().is_none());
+            assert_eq!(m.outbox().unwrap()[0].state, "queued");
+        }
+        drop(app);
+        let app = Engine::open(dir.path(), &key).unwrap();
+        for _ in 0..2 {
+            let pass = server.refresh(&app, &id).unwrap();
+            assert_eq!(pass["outgoingError"], expected);
+            assert_eq!(pass["more"], false);
+        }
+        assert_eq!(server.pages.load(Ordering::Relaxed), 3);
+        assert_eq!(server.sent.load(Ordering::Relaxed), 1);
+        app.connect_servers(&server, Some(&id), &Arc::default())
+            .unwrap();
+        assert!(
+            app.lock()
+                .unwrap()
+                .store
+                .mailbox(&id)
+                .unwrap()
+                .get::<String>("outgoingError")
+                .unwrap()
+                .is_none()
+        );
+    }
+}

@@ -144,16 +144,9 @@ pub fn compose(
     m.origin(&d, &sender, parent.as_deref(), now)?;
     Ok(d)
 }
+/// Only the headers that a reply repeats. Another client may have moved or deleted the message.
 pub fn parent(m: &Mailbox, item: &spoke_store::Delivery) -> Result<Option<Message>> {
-    if let (Some(tid), Some(pid)) = (&item.draft.thread_id, &item.parent) {
-        let message = m
-            .thread(tid)?
-            .into_iter()
-            .find(|x| &x.id == pid)
-            .ok_or(Error::Conflict)?;
-        return Ok(Some(message));
-    }
-    Ok(None)
+    Ok(m.parent(item)?)
 }
 pub fn validate(m: &Mailbox, d: &Draft) -> Result<()> {
     let sender = m.sender(d)?;

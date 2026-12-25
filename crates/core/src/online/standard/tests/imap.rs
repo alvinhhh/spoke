@@ -1,0 +1,402 @@
+use super::*;
+use std::{collections::VecDeque, sync::Mutex};
+
+const SOURCE: &str = "imap:SU5CT1g:1:2";
+const ARCHIVED: &str = "imap:QXJjaGl2ZQ:2:94";
+const RESTORED: &str = "imap:SU5CT1g:1:9";
+const THREAD: &str = "renewal@example.test";
+const KEY: [u8; 32] = [52; 32];
+
+// Check the order as well as the UID. A write before the end of a pass
+// could target a stale UID even if a later refresh repairs the cache.
+#[derive(Debug)]
+enum Call {
+    Write(&'static str, Mutation, spoke_sync::Result<Option<String>>),
+    Pull(Page),
+    Limited(Page),
+    Check(&'static str, spoke_sync::Result<bool>),
+    Missing(&'static str),
+}
+use Call::*;
+
+struct Imap {
+    settings: MailServerSettings,
+    calls: Arc<Mutex<VecDeque<Call>>>,
+}
+
+impl Imap {
+    fn next(&self) -> Call {
+        self.calls
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected IMAP call")
+    }
+}
+
+impl MailProtocol for Imap {
+    fn settings(&self) -> &MailServerSettings {
+        &self.settings
+    }
+    fn probe(&self) -> spoke_sync::Result<()> {
+        Ok(())
+    }
+    fn receive(
+        &self,
+        id: &str,
+        _: Option<&str>,
+        _: u16,
+        _: bool,
+    ) -> spoke_sync::Result<(Page, Coverage)> {
+        let (mut page, limited) = match self.next() {
+            Pull(page) => (page, false),
+            Limited(page) => (page, true),
+            other => panic!("unexpected pull before {other:?}"),
+        };
+        for m in &mut page.messages {
+            m.account_id = id.into();
+        }
+        Ok((
+            page,
+            Coverage {
+                limited,
+                ..Coverage::default()
+            },
+        ))
+    }
+    fn imap_present(&self, _: &str, uid: &str) -> spoke_sync::Result<bool> {
+        let (expected, result) = match self.next() {
+            Missing(expected) => (expected, Ok(false)),
+            Check(expected, result) => (expected, result),
+            other => panic!("unexpected lookup of {uid} before {other:?}"),
+        };
+        assert_eq!(uid, expected);
+        result
+    }
+    fn change(&self, uid: &str, op: &Mutation) -> spoke_sync::Result<Option<String>> {
+        let Write(expected, action, result) = self.next() else {
+            panic!("unexpected {op:?} on {uid}")
+        };
+        assert_eq!(uid, expected);
+        assert_eq!(op, &action);
+        result
+    }
+    fn submit(
+        &self,
+        _: &Account,
+        _: &Draft,
+        _: Option<&Message>,
+        _: &str,
+        _: &spoke_sync::DeliveryOptions,
+    ) -> spoke_sync::Result<()> {
+        panic!("unexpected SMTP submission")
+    }
+}
+
+fn refresh<const N: usize>(app: &Engine, id: &str, calls: [Call; N], more: bool, incomplete: bool) {
+    let calls = Arc::new(Mutex::new(VecDeque::from(calls)));
+    let status = app
+        .refresh_servers(id, false, &Arc::default(), |settings, _| {
+            Ok(Imap {
+                settings,
+                calls: calls.clone(),
+            })
+        })
+        .unwrap();
+    let remaining = calls.lock().unwrap();
+    assert!(remaining.is_empty(), "missing IMAP calls: {remaining:?}");
+    assert_eq!(status["more"], more);
+    assert_eq!(status["incomplete"], incomplete);
+}
+
+fn mail(uid: &str) -> Message {
+    Message {
+        id: uid.into(),
+        internet_id: THREAD.into(),
+        from: "alice@example.test".into(),
+        at: 11111,
+        subject: "Annual renewal".into(),
+        body: "Renew by Friday.".into(),
+        folder: if matches!(uid, SOURCE | RESTORED) {
+            "inbox"
+        } else {
+            "archive"
+        }
+        .into(),
+        unread: true,
+        ..Default::default()
+    }
+}
+
+fn page(messages: Vec<Message>) -> Call {
+    Pull(Page {
+        messages,
+        cursor: Some("delta".into()),
+        ..Page::default()
+    })
+}
+
+fn start(app: &Engine, op: Mutation) -> String {
+    let id = fake(Provider::Imap).register(app);
+    refresh(app, &id, [page(vec![mail(SOURCE)])], false, false);
+    let mut state = app.lock().unwrap();
+    let m = state.store.mailbox_mut(&id).unwrap();
+    assert_eq!(m.mutate(&[THREAD.into()], &op, "edit").unwrap(), 1);
+    id
+}
+
+fn undo(app: &Engine, id: &str) {
+    let mut state = app.lock().unwrap();
+    let m = state.store.mailbox_mut(id).unwrap();
+    assert_eq!(m.pending_counts().unwrap(), (1, 0));
+    assert_eq!(m.undo("edit").unwrap(), vec![THREAD]);
+    assert_eq!(m.pending_counts().unwrap(), (1, 0));
+    assert_eq!(m.message(SOURCE).unwrap().folder, "inbox");
+    assert!(m.message(SOURCE).unwrap().unread);
+}
+
+fn expire_backoff(app: &Engine, id: &str) {
+    let state = app.lock().unwrap();
+    let m = state.store.mailbox(id).unwrap();
+    assert!(m.get::<i64>("writeRetryAfter").unwrap().is_some());
+    m.clear("writeRetryAfter").unwrap();
+}
+
+fn check_restored(app: &Engine, id: &str) {
+    let reverse = Mutation::Move {
+        folder: "inbox".into(),
+    };
+    refresh(
+        app,
+        id,
+        [
+            Write(ARCHIVED, reverse, Ok(Some(RESTORED.into()))),
+            page(vec![mail(RESTORED)]),
+        ],
+        false,
+        false,
+    );
+    let state = app.lock().unwrap();
+    let m = state.store.mailbox(id).unwrap();
+    assert_eq!(m.pending_counts().unwrap(), (0, 0));
+    let thread = m.thread(THREAD).unwrap();
+    assert_eq!(thread.len(), 1);
+    assert_eq!(thread[0].id, RESTORED);
+    assert_eq!(thread[0].folder, "inbox");
+}
+
+#[test]
+fn committed_move_with_lost_reply_requires_a_direct_check_before_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let id = start(&app, Mutation::Archive);
+    // A stale list still shows the source. The individual lookup proves it is gone.
+    refresh(
+        &app,
+        &id,
+        [
+            Write(SOURCE, Mutation::Archive, Err(Remote::Ambiguous)),
+            page(vec![mail(SOURCE)]),
+            Missing(SOURCE),
+        ],
+        false,
+        true,
+    );
+    undo(&app, &id);
+    drop(app);
+
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    expire_backoff(&app, &id);
+    refresh(&app, &id, [page(vec![mail(ARCHIVED)])], true, false);
+    check_restored(&app, &id);
+}
+
+#[test]
+fn move_without_copyuid_defers_undo_until_the_last_page_rules_out_duplicates() {
+    for duplicate in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        let id = start(&app, Mutation::Archive);
+        refresh(
+            &app,
+            &id,
+            [
+                Write(SOURCE, Mutation::Archive, Ok(None)),
+                Pull(Page {
+                    messages: vec![mail(ARCHIVED)],
+                    next: Some("older".into()),
+                    ..Page::default()
+                }),
+            ],
+            true,
+            true,
+        );
+        undo(&app, &id);
+        if duplicate {
+            let other = "imap:QXJjaGl2ZQ:2:95";
+            refresh(&app, &id, [page(vec![mail(other)])], false, true);
+            refresh(&app, &id, [page(vec![])], false, false);
+            let state = app.lock().unwrap();
+            let m = state.store.mailbox(&id).unwrap();
+            assert_eq!(m.pending_counts().unwrap(), (0, 1));
+            assert_eq!(m.lost_edits().unwrap(), 1);
+            for uid in [ARCHIVED, other] {
+                assert_eq!(m.message(uid).unwrap().folder, "archive");
+            }
+        } else {
+            refresh(&app, &id, [page(vec![])], true, false);
+            check_restored(&app, &id);
+        }
+    }
+}
+
+#[test]
+fn ambiguous_store_echo_preserves_the_original_flag_for_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let read = Mutation::Read { value: true };
+    let id = start(&app, read.clone());
+    let echo = Message {
+        unread: false,
+        ..mail(SOURCE)
+    };
+    refresh(
+        &app,
+        &id,
+        [
+            Write(SOURCE, read, Err(Remote::Ambiguous)),
+            page(vec![echo.clone()]),
+        ],
+        false,
+        false,
+    );
+    undo(&app, &id);
+    refresh(&app, &id, [page(vec![echo])], false, false);
+    expire_backoff(&app, &id);
+    refresh(
+        &app,
+        &id,
+        [
+            Write(SOURCE, Mutation::Read { value: false }, Ok(None)),
+            page(vec![mail(SOURCE)]),
+        ],
+        false,
+        false,
+    );
+    let state = app.lock().unwrap();
+    let m = state.store.mailbox(&id).unwrap();
+    assert!(m.message(SOURCE).unwrap().unread);
+    assert_eq!(m.pending_counts().unwrap(), (0, 0));
+}
+
+#[test]
+fn source_gone_before_write_can_still_be_undone_in_the_new_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let id = start(&app, Mutation::Archive);
+    refresh(
+        &app,
+        &id,
+        [
+            Write(SOURCE, Mutation::Archive, Err(Remote::NotFound)),
+            Pull(Page {
+                messages: vec![mail(ARCHIVED)],
+                removed: vec![SOURCE.into()],
+                cursor: Some("archived".into()),
+                ..Page::default()
+            }),
+        ],
+        false,
+        false,
+    );
+    let mut state = app.lock().unwrap();
+    let m = state.store.mailbox_mut(&id).unwrap();
+    assert_eq!(m.pending_counts().unwrap(), (0, 0));
+    assert_eq!(m.undo("edit").unwrap(), [THREAD]);
+    drop(state);
+    check_restored(&app, &id);
+}
+
+#[test]
+fn a_limited_or_paged_refresh_verifies_the_source_and_defers_failed_lookups() {
+    for (paged, answer) in [
+        (false, Ok(true)),
+        (true, Ok(true)),
+        (false, Err(Remote::Server)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        let id = start(&app, Mutation::Archive);
+        let pull = if paged {
+            Pull(Page {
+                next: Some("older".into()),
+                ..Page::default()
+            })
+        } else {
+            Limited(Page {
+                cursor: Some("limited".into()),
+                ..Page::default()
+            })
+        };
+        refresh(
+            &app,
+            &id,
+            [
+                Write(SOURCE, Mutation::Archive, Err(Remote::Ambiguous)),
+                pull,
+                Check(SOURCE, answer),
+            ],
+            paged,
+            true,
+        );
+        drop(app);
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        expire_backoff(&app, &id);
+        if answer.is_ok() {
+            refresh(
+                &app,
+                &id,
+                [
+                    Write(SOURCE, Mutation::Archive, Ok(Some(ARCHIVED.into()))),
+                    page(vec![mail(ARCHIVED)]),
+                ],
+                false,
+                false,
+            );
+        } else {
+            refresh(&app, &id, [page(vec![])], false, true);
+            let state = app.lock().unwrap();
+            let m = state.store.mailbox(&id).unwrap();
+            assert!(m.move_to_verify(now()).unwrap().is_none());
+            assert_eq!(
+                m.move_to_verify(now() + 3600).unwrap().as_deref(),
+                Some(SOURCE)
+            );
+        }
+    }
+}
+
+#[test]
+fn an_imap_conflict_never_repeats_the_move_on_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let id = start(&app, Mutation::Archive);
+    refresh(
+        &app,
+        &id,
+        [
+            Write(SOURCE, Mutation::Archive, Err(Remote::Conflict)),
+            page(vec![mail(ARCHIVED), mail(SOURCE)]),
+        ],
+        false,
+        false,
+    );
+    for _ in 0..2 {
+        refresh(&app, &id, [page(vec![])], false, false);
+    }
+    let state = app.lock().unwrap();
+    let m = state.store.mailbox(&id).unwrap();
+    assert_eq!(m.pending_counts().unwrap(), (0, 1));
+    assert_eq!(m.message(SOURCE).unwrap().folder, "inbox");
+    assert_eq!(m.message(ARCHIVED).unwrap().folder, "archive");
+}

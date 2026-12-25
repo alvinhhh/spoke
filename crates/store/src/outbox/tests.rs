@@ -661,6 +661,62 @@ mod draft_sync {
     }
 }
 
+/// IMAP and POP3 accounts. Their drafts have no copy that another client could send or change.
+#[test]
+fn drafts_of_standard_accounts_stay_here_and_are_sent_without_a_look_at_a_copy() {
+    for provider in [Provider::Imap, Provider::Pop3] {
+        for leftover in [false, true] {
+            let mut m = mailbox();
+            m.account.provider = provider;
+            let d = draft("d", "one");
+            compose(&m, &d);
+            if leftover {
+                // As if a build without this rule had uploaded it, and somebody else had changed it.
+                m.db.execute_batch(
+                    r#"UPDATE drafts SET remote='{"id":"7","revision":"8"}',synced=-3;
+                    INSERT INTO draft_copies(draft,internet_id,doubt) VALUES('d','old@spoke.invalid',50);"#,
+                )
+                .unwrap();
+            }
+            assert!(m.claim_draft(9999).unwrap().is_none());
+            m.save(&edited(&d, "two"), 200).unwrap();
+            assert!(m.claim_draft(9999).unwrap().is_none());
+            let d = edited(&edited(&d, "two"), "three");
+            assert_eq!(m.queue(&d, 300).unwrap().state, "queued");
+            // The server is busy, and then the connection breaks after the whole text was sent.
+            for (now, outcome) in [
+                (310, SendOutcome::Retry { at: 400 }),
+                (400, SendOutcome::Unknown),
+            ] {
+                let job = m.claim(now).unwrap().unwrap();
+                assert!(job.copy.is_none(), "{provider:?}");
+                assert_eq!(job.draft, d);
+                m.settle(&job, outcome).unwrap();
+            }
+            assert!(m.claim(99_999).unwrap().is_none(), "sent twice");
+            let waiting = m.uncertain_sends().unwrap().remove(0);
+            assert!(waiting.submitted, "it may have gone out");
+            // The server filed it in Sent. With POP3 a person has to answer instead.
+            receive(
+                &mut m,
+                Message {
+                    account_id: "work".into(),
+                    id: "1".into(),
+                    thread_id: "t".into(),
+                    internet_id: waiting.internet_id,
+                    from: ME.into(),
+                    folder: "sent".into(),
+                    at: 401,
+                    ..Message::default()
+                },
+            );
+            assert!(m.outbox().unwrap().is_empty() && m.drafts().unwrap().is_empty());
+            assert!(!m.has_unsent().unwrap());
+            assert!(m.claim_draft(99_999).unwrap().is_none());
+        }
+    }
+}
+
 mod evidence_of_sending {
     use super::*;
 
@@ -1004,6 +1060,565 @@ mod evidence_of_sending {
         receive(&mut m, copy(&job.internet_id, "t", 5000));
         reopen(&m);
         assert_eq!(state(&m, "d").as_deref(), Some("dismissed"));
+    }
+}
+
+/// Another mail program changes, deletes or sends the copy that the provider holds of a draft.
+mod another_client {
+    use super::*;
+
+    const BOTH: [Provider; 2] = [Provider::Graph, Provider::Gmail];
+
+    /// A version of the copy, as `online/delivery.rs` stores it.
+    fn reference(p: Provider, version: u32) -> String {
+        let (id, revision) = match p {
+            Provider::Graph => ("item", format!("W/\"v{version}\"")),
+            _ => ("draft", format!("message {version}")),
+        };
+        serde_json::json!({"id":id,"revision":revision}).to_string()
+    }
+    /// The same version in a feed.
+    fn listed(p: Provider, version: u32, mid: &str, d: &Draft) -> Message {
+        let (id, revision) = match p {
+            Provider::Graph => ("item".into(), format!("v{version}")),
+            _ => (format!("message {version}"), (1000 + version).to_string()),
+        };
+        Message {
+            account_id: "work".into(),
+            id,
+            revision,
+            thread_id: "t".into(),
+            internet_id: mid.into(),
+            from: ME.into(),
+            to: vec![d.to.clone()],
+            bcc: vec![d.bcc.clone()],
+            subject: d.subject.clone(),
+            body: d.body.clone(),
+            folder: "drafts".into(),
+            at: 5000 + i64::from(version),
+            ..Message::default()
+        }
+    }
+    /// The copy after that program has sent it. Graph keeps the item. Gmail makes another message.
+    fn sent(p: Provider, mid: &str, d: &Draft) -> Message {
+        Message {
+            folder: "sent".into(),
+            ..listed(p, 9, mid, d)
+        }
+    }
+    fn first() -> Draft {
+        Draft {
+            bcc: "lee@paper.example".into(),
+            remind_at: Some(99_999),
+            ..draft("d", "one")
+        }
+    }
+    /// Uploads the draft as version 1. Returns the Message-ID of the copy too.
+    fn synced(p: Provider) -> (Mailbox, Draft, String) {
+        let mut m = mailbox();
+        m.account.provider = p;
+        let d = first();
+        compose(&m, &d);
+        let j = m.claim_draft(110).unwrap().unwrap();
+        assert!(!j.check);
+        m.settle_draft(&j, DraftOutcome::Saved(&reference(p, 1)), 110)
+            .unwrap();
+        (m, d, j.delivery.internet_id)
+    }
+    fn troubles(m: &Mailbox) -> Vec<String> {
+        let rows = m.draft_troubles().unwrap();
+        rows.into_iter().map(|t| t.state).collect()
+    }
+    fn waiting(m: &Mailbox) -> Vec<String> {
+        let rows = m.outbox().unwrap();
+        rows.into_iter().map(|o| o.state).collect()
+    }
+    /// The feed shows a version that nobody here has written.
+    fn suspect(m: &mut Mailbox, mid: &str, version: u32) {
+        let theirs = edited(&first(), "their text");
+        let p = m.account.provider;
+        receive(m, listed(p, version, mid, &theirs));
+    }
+
+    #[test]
+    fn only_a_version_we_cannot_account_for_is_looked_at() {
+        type Change = fn(&mut Message);
+        let cases: [(&str, u32, bool, Change); 11] = [
+            ("our version", 1, false, |_| {}),
+            ("our version, no hidden recipients", 1, false, |m| {
+                m.bcc.clear()
+            }),
+            ("our version, not loaded", 1, false, |m| {
+                m.body.clear();
+                m.labels = vec!["spoke:body-unavailable".into()]
+            }),
+            ("our text, processed again", 2, false, |m| {
+                m.body = "one\r\n".into()
+            }),
+            ("no hidden recipients", 2, true, |m| m.bcc.clear()),
+            ("another text", 2, true, |m| m.body = "their text".into()),
+            ("not loaded", 2, true, |m| {
+                m.labels = vec!["spoke:body-unavailable".into()]
+            }),
+            ("a file", 2, true, |m| {
+                m.attachments = vec![spoke_model::Attachment {
+                    name: "a.txt".into(),
+                    mime: "text/plain".into(),
+                    data: "YWJj".into(),
+                }]
+            }),
+            ("thrown away", 1, true, |m| m.folder = "trash".into()),
+            ("filed elsewhere", 1, true, |m| m.folder = "archive".into()),
+            ("not a draft of ours", 2, false, |m| {
+                m.internet_id = "other@paper.example".into();
+                m.id = "another item".into()
+            }),
+        ];
+        for p in BOTH {
+            for (name, version, look, change) in cases {
+                for queued in [false, true] {
+                    let about = format!("{p:?}, {name}, queued {queued}");
+                    let (mut m, d, mid) = synced(p);
+                    if queued {
+                        m.queue(&d, 200).unwrap();
+                    }
+                    let mut message = listed(p, version, &mid, &d);
+                    change(&mut message);
+                    receive(&mut m, message.clone());
+                    // An unknown version is no proof of anything, so nothing is held yet.
+                    assert!(m.conflicts().unwrap().is_empty(), "{about}");
+                    assert_eq!(waiting(&m), vec!["queued"; usize::from(queued)], "{about}");
+                    let shown = if look && !queued { 1 } else { 0 };
+                    assert_eq!(troubles(&m), vec!["unconfirmed"; shown], "{about}");
+                    let job = m.claim_draft(300).unwrap();
+                    assert_eq!(job.is_some(), look, "{about}");
+                    let Some(job) = job else { continue };
+                    assert!(job.check && !job.discard && !job.reconcile, "{about}");
+                    assert_eq!(job.remote, Some(reference(p, 1)));
+                    assert!(job.wrote_draft(&d));
+                    assert!(m.claim_draft(300).unwrap().is_none(), "looked at twice");
+                    // It was nothing. The feed repeats itself, but we know that version by now.
+                    m.settle_draft(&job, DraftOutcome::Saved(&reference(p, 2)), 301)
+                        .unwrap();
+                    assert!(troubles(&m).is_empty(), "{about}");
+                    receive(&mut m, listed(p, 2, &mid, &edited(&d, "whatever")));
+                    assert!(m.claim_draft(9999).unwrap().is_none(), "{about}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_that_fails_leaves_everything_as_it_was() {
+        let (mut m, d, mid) = synced(Provider::Graph);
+        suspect(&mut m, &mid, 2);
+        let mut now = 200;
+        for outcome in [
+            DraftOutcome::Retry { at: 0 },
+            DraftOutcome::Unknown,
+            DraftOutcome::Rejected,
+            DraftOutcome::Retry { at: 1000 },
+        ] {
+            let job = m.claim_draft(now).unwrap().unwrap();
+            assert!(job.check && !job.reconcile, "{outcome:?}");
+            m.settle_draft(&job, outcome, now).unwrap();
+            let open = m.draft_troubles().unwrap().remove(0);
+            assert_eq!(open.state, "unconfirmed", "{outcome:?}");
+            assert!(open.retry_at > now && m.claim_draft(open.retry_at - 1).unwrap().is_none());
+            now = open.retry_at;
+        }
+        assert_eq!(now, 1000);
+        // Whoever was looking is gone. Nothing was written, so there is no doubt about that.
+        m.claim_draft(now).unwrap().unwrap();
+        reopen(&m);
+        let job = m.claim_draft(now).unwrap().unwrap();
+        assert!(job.check && !job.reconcile);
+        assert_eq!(job.remote, Some(reference(Provider::Graph, 1)));
+        // Work goes on meanwhile, and the next upload continues from the version that was seen.
+        let second = edited(&d, "two");
+        m.save(&second, now + 1).unwrap();
+        m.settle_draft(
+            &job,
+            DraftOutcome::Saved(&reference(Provider::Graph, 2)),
+            now + 2,
+        )
+        .unwrap();
+        let upload = m.claim_draft(now + 10).unwrap().unwrap();
+        assert_eq!((upload.check, &upload.delivery.draft), (false, &second));
+        assert_eq!(upload.remote, Some(reference(Provider::Graph, 2)));
+        assert!(upload.wrote_draft(&d) && upload.wrote_draft(&second));
+    }
+
+    #[test]
+    fn a_change_or_a_loss_that_is_found_stops_what_is_waiting() {
+        for queued in [false, true] {
+            for (outcome, trouble, held) in [
+                (DraftOutcome::Conflict, "conflict", "failed"),
+                (DraftOutcome::Missing, "missing", "uncertain"),
+            ] {
+                let about = format!("{outcome:?}, queued {queued}");
+                let (mut m, d, mid) = synced(Provider::Gmail);
+                let conflict = outcome == DraftOutcome::Conflict;
+                if queued {
+                    m.queue(&d, 120).unwrap();
+                }
+                suspect(&mut m, &mid, 2);
+                let job = m.claim_draft(125).unwrap().unwrap();
+                m.settle_draft(&job, outcome, 126).unwrap();
+                reopen(&m);
+                assert!(m.claim(99_999).unwrap().is_none(), "{about}");
+                assert!(m.claim_draft(99_999).unwrap().is_none(), "{about}");
+                if queued {
+                    assert_eq!(waiting(&m), [held], "{about}");
+                    let back = if conflict {
+                        m.cancel("d")
+                    } else {
+                        let open = m.uncertain_sends().unwrap().remove(0);
+                        assert!(!open.submitted, "it never left");
+                        assert_eq!(m.confirm_sent(&open.internet_id), Ok(false));
+                        m.abandon("d", &open.internet_id, true)
+                    };
+                    assert_eq!(back, Ok(d.clone()), "{about}");
+                }
+                assert_eq!(troubles(&m), [trouble], "{about}");
+                assert_eq!(m.drafts().unwrap(), std::slice::from_ref(&d));
+                // Now it is up to the user. A conflict needs a choice between the versions.
+                if conflict {
+                    assert_eq!(m.queue(&d, 200), Err(Error::Conflict));
+                    assert_eq!(m.keep_local("d"), Ok(d.clone()));
+                }
+                assert_eq!(m.queue(&d, 200).unwrap().state, "queued", "{about}");
+                let send = m.claim(210).unwrap().unwrap();
+                assert!(send.copy.is_none(), "nobody holds this version, {about}");
+                m.settle(&send, SendOutcome::Submitted).unwrap();
+                assert!(waiting(&m).is_empty() && m.drafts().unwrap().is_empty());
+                assert!(m.claim_draft(99_999).unwrap().is_none(), "{about}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_it_has_sent_does_not_go_out_again() {
+        for p in BOTH {
+            for state in ["editor", "queued", "uncertain", "failed"] {
+                for text in ["the same", "outdated", "changed", "not loaded"] {
+                    for renamed in [false, true] {
+                        if renamed && p == Provider::Gmail {
+                            // Nothing in the feed connects that message with the draft.
+                            continue;
+                        }
+                        let about = format!("{p:?}, {state}, {text}, renamed {renamed}");
+                        let (mut m, mut d, mid) = synced(p);
+                        let wire = if renamed { "new@paper.example" } else { &mid };
+                        let mut copy = sent(p, wire, &d);
+                        match text {
+                            "outdated" => {
+                                d = edited(&d, "two");
+                                m.save(&d, 111).unwrap();
+                            }
+                            "changed" => copy.body.push_str("\n-- \nSent from my phone"),
+                            "not loaded" => copy.labels = vec!["spoke:body-unavailable".into()],
+                            _ => {}
+                        }
+                        if state != "editor" {
+                            m.queue(&d, 120).unwrap();
+                        }
+                        if matches!(state, "uncertain" | "failed") {
+                            let job = m.claim(130).unwrap().unwrap();
+                            let unknown = state == "uncertain";
+                            let outcome = [SendOutcome::Failed, SendOutcome::Unknown];
+                            m.settle(&job, outcome[usize::from(unknown)]).unwrap();
+                        }
+                        receive(&mut m, copy.clone());
+                        assert!(m.claim(99_999).unwrap().is_none(), "sent twice, {about}");
+                        if text == "not loaded" {
+                            // Later the feed has the rest of it.
+                            assert_ne!(waiting(&m), ["queued"], "{about}");
+                            assert_eq!(m.draft("d").unwrap().as_ref(), Some(&d));
+                            copy.labels.clear();
+                            receive(&mut m, copy.clone());
+                        }
+
+                        let same = matches!(text, "the same" | "not loaded");
+                        if same && state == "editor" {
+                            // Nobody asked for it to be sent from here, so it is only marked.
+                            assert_eq!(m.drafts().unwrap(), std::slice::from_ref(&d));
+                            assert!(m.earlier_sends().unwrap()[0].unchanged, "{about}");
+                            assert!(m.reminders().unwrap().is_empty());
+                            assert_eq!(m.queue(&d, 200).unwrap().state, "submitted");
+                        }
+                        if same {
+                            assert!(waiting(&m).is_empty(), "{about}");
+                            assert_eq!(m.draft("d").unwrap(), None, "{about}");
+                            // The reminder waits for an answer to what did go out.
+                            assert_eq!(super::state(&m, "d").as_deref(), Some("active"));
+                            receive(
+                                &mut m,
+                                Message {
+                                    account_id: "work".into(),
+                                    id: "reply".into(),
+                                    thread_id: "t".into(),
+                                    internet_id: "reply@paper.example".into(),
+                                    in_reply_to: if renamed { "" } else { wire }.into(),
+                                    from: MAYA.into(),
+                                    folder: "inbox".into(),
+                                    at: 6000,
+                                    ..Message::default()
+                                },
+                            );
+                            assert_eq!(super::state(&m, "d").as_deref(), Some("answered"));
+                        } else {
+                            // The user has to know, and nothing they wrote is lost.
+                            let earlier = m.earlier_sends().unwrap();
+                            assert_eq!(earlier.len(), 1, "{about}");
+                            assert_eq!(earlier[0].internet_id, mid);
+                            assert!(!earlier[0].unchanged && earlier[0].sent_at == copy.at);
+                            assert_eq!(m.draft("d").unwrap().as_ref(), Some(&d), "{about}");
+                            let back = match state {
+                                "editor" => m.draft("d").map(Option::unwrap),
+                                "failed" => m.cancel("d"),
+                                _ => {
+                                    assert_eq!(waiting(&m), ["uncertain"], "{about}");
+                                    let open = m.uncertain_sends().unwrap().remove(0);
+                                    assert_eq!(open.submitted, state == "uncertain");
+                                    m.abandon("d", &open.internet_id, true)
+                                }
+                            };
+                            assert_eq!(back.as_ref(), Ok(&d), "{about}");
+                            // Told once. The feed may repeat itself after they decided.
+                            assert_eq!(m.queue(&d, 200).unwrap().state, "queued");
+                            receive(&mut m, copy.clone());
+                            reopen(&m);
+                            let send = m.claim(210).unwrap().expect(&about);
+                            assert_eq!(send.draft, d);
+                            m.settle(&send, SendOutcome::Submitted).unwrap();
+                        }
+                        // With Graph the copy is the message in Sent now, which is not ours to delete.
+                        let cleanup = m.claim_draft(99_999).unwrap();
+                        assert_eq!(cleanup.is_some(), p == Provider::Gmail, "{about}");
+                        if let Some(j) = cleanup {
+                            assert!(j.discard && j.remote == Some(reference(p, 1)));
+                            m.settle_draft(&j, DraftOutcome::Removed, 99_999).unwrap();
+                        }
+                        assert!(m.claim_draft(199_999).unwrap().is_none(), "{about}");
+                        assert!(!m.has_unsent().unwrap());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_our_own_mail_in_sent_shows_that_it_was_sent() {
+        type Change = fn(&mut Message);
+        let cases: [(&str, bool, Change); 9] = [
+            ("sent", true, |_| {}),
+            ("to oneself", true, |m| {
+                m.folder = "inbox".into();
+                m.labels = vec!["INBOX".into(), "SENT".into()]
+            }),
+            ("still a draft", false, |m| m.labels = vec!["DRAFT".into()]),
+            ("in drafts", false, |m| m.folder = "drafts".into()),
+            ("in the trash", false, |m| m.folder = "trash".into()),
+            ("spam", false, |m| m.folder = "spam".into()),
+            ("filed elsewhere", false, |m| m.folder = "archive".into()),
+            ("in the inbox", false, |m| m.folder = "inbox".into()),
+            ("somebody else", false, |m| m.from = MAYA.into()),
+        ];
+        for p in BOTH {
+            for (name, proof, change) in cases {
+                // Outside of Gmail a label is any word the user has chosen.
+                let proof = proof && (p == Provider::Gmail || name != "to oneself");
+                let (mut m, d, mid) = synced(p);
+                m.queue(&d, 120).unwrap();
+                let mut copy = sent(p, &mid, &d);
+                change(&mut copy);
+                receive(&mut m, copy);
+                assert_eq!(waiting(&m).is_empty(), proof, "{p:?}, {name}");
+                assert!(m.earlier_sends().unwrap().is_empty(), "{p:?}, {name}");
+                // Whatever it is, somebody looks before the message goes out.
+                let job = m.claim(130).unwrap();
+                assert_eq!(job.is_none(), proof, "{p:?}, {name}");
+                assert!(job.is_none_or(|j| j.copy.is_some()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_before_sending_can_hold_the_message() {
+        for p in BOTH {
+            for conflict in [false, true] {
+                let about = format!("{p:?}, conflict {conflict}");
+                let (mut m, d, mid) = synced(p);
+                let d = edited(&d, "two");
+                m.queue(&d, 120).unwrap();
+                let job = m.claim(130).unwrap().unwrap();
+                let copy = job.copy.as_ref().unwrap();
+                assert_eq!(copy.internet_id, mid);
+                assert_ne!(job.internet_id, mid, "a lookup must tell them apart");
+                assert_eq!(copy.remote, Some(reference(p, 1)));
+                // The copy may be older than what goes out now.
+                assert!(copy.wrote_draft(&first()));
+                assert!(!copy.wrote_draft(&edited(&d, "their text")));
+                let outcome = if conflict {
+                    SendOutcome::Conflict
+                } else {
+                    SendOutcome::Missing
+                };
+                m.settle(&job, outcome).unwrap();
+                for _ in 0..2 {
+                    assert_eq!(waiting(&m), [if conflict { "failed" } else { "uncertain" }]);
+                    assert_eq!(m.draft("d").unwrap().as_ref(), Some(&d), "{about}");
+                    assert!(m.claim(99_999).unwrap().is_none(), "{about}");
+                    assert!(m.claim_draft(99_999).unwrap().is_none(), "{about}");
+                    reopen(&m);
+                }
+                assert_eq!(m.conflicts().unwrap().len(), usize::from(conflict));
+                assert_eq!(m.uncertain_sends().unwrap().len(), usize::from(!conflict));
+                assert!(m.uncertain_sends().unwrap().iter().all(|u| !u.submitted));
+                assert_eq!(m.confirm_sent(&job.internet_id), Ok(false), "{about}");
+                if conflict {
+                    assert_eq!(m.cancel("d"), Ok(d.clone()));
+                    assert_eq!(troubles(&m), ["conflict"]);
+                    continue;
+                }
+                // The Sent feed was only a little late. Exchange has given it another Message-ID.
+                let wire = if p == Provider::Graph {
+                    "new@paper.example"
+                } else {
+                    &mid
+                };
+                receive(&mut m, sent(p, wire, &d));
+                assert!(waiting(&m).is_empty(), "{about}");
+                assert_eq!(m.draft("d").unwrap(), None);
+                assert!(m.claim_draft(99_999).unwrap().is_none(), "nothing is left");
+            }
+        }
+    }
+
+    #[test]
+    fn an_attempt_before_the_look_still_counts_as_one() {
+        let (mut m, d, _) = synced(Provider::Graph);
+        m.queue(&d, 120).unwrap();
+        let lost = m.claim(130).unwrap().unwrap();
+        m.settle(&lost, SendOutcome::Retry { at: 200 }).unwrap();
+        let job = m.claim(200).unwrap().unwrap();
+        m.settle(&job, SendOutcome::Missing).unwrap();
+        let open = m.uncertain_sends().unwrap().remove(0);
+        assert_eq!((open.submitted, open.attempted_at), (true, 130));
+        // The Message-ID stays, in case that one did get through.
+        m.abandon("d", &open.internet_id, true).unwrap();
+        m.queue(&d, 300).unwrap();
+        let again = m.claim(310).unwrap().unwrap();
+        assert_eq!(again.internet_id, lost.internet_id);
+    }
+
+    #[test]
+    fn what_is_found_out_during_a_request_counts_afterwards() {
+        for p in BOTH {
+            for (text, held) in [("one", false), ("their text", true)] {
+                for (outcome, left) in [
+                    (SendOutcome::Retry { at: 0 }, "uncertain"),
+                    (SendOutcome::Unknown, "uncertain"),
+                    (SendOutcome::Failed, "failed"),
+                ] {
+                    let about = format!("{p:?}, {text}, {outcome:?}");
+                    let (mut m, d, mid) = synced(p);
+                    m.queue(&d, 120).unwrap();
+                    let job = m.claim(130).unwrap().unwrap();
+                    // A search shows the Sent message.
+                    receive(&mut m, sent(p, &mid, &edited(&d, text)));
+                    let result = m.settle(&job, outcome);
+                    if !held {
+                        assert_eq!(result, Err(Error::Conflict), "it is settled, {about}");
+                        assert!(waiting(&m).is_empty(), "{about}");
+                        continue;
+                    }
+                    result.unwrap();
+                    if p == Provider::Gmail && left == "uncertain" {
+                        // There the draft itself may be left. The next look tells.
+                        let next = m.claim(99_999).unwrap();
+                        assert!(next.is_none_or(|j| j.copy.is_some()), "{about}");
+                        continue;
+                    }
+                    assert_eq!(waiting(&m), [left], "{about}");
+                    assert!(m.claim(99_999).unwrap().is_none(), "{about}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_was_never_confirmed_can_be_sent_too() {
+        for text in ["one", "their text"] {
+            for given_up in [false, true] {
+                let about = format!("{text}, given up {given_up}");
+                let mut m = mailbox();
+                let d = first();
+                compose(&m, &d);
+                let upload = m.claim_draft(110).unwrap().unwrap();
+                m.settle_draft(&upload, DraftOutcome::Unknown, 110).unwrap();
+                if given_up {
+                    let lookup = m.claim_draft(5000).unwrap().unwrap();
+                    m.settle_draft(&lookup, DraftOutcome::Missing, 5000)
+                        .unwrap();
+                }
+                m.queue(&d, 5001).unwrap();
+                let mid = upload.delivery.internet_id;
+                receive(&mut m, sent(Provider::Gmail, &mid, &edited(&d, text)));
+                assert!(m.claim(99_999).unwrap().is_none(), "{about}");
+                let left = if text == "one" { 0 } else { 1 };
+                assert_eq!(waiting(&m), vec!["uncertain"; left], "{about}");
+                assert_eq!(m.earlier_sends().unwrap().len(), left, "{about}");
+                // It was found, so nobody has to look for it any longer.
+                assert!(m.claim_draft(99_999).unwrap().is_none(), "{about}");
+            }
+        }
+    }
+
+    #[test]
+    fn it_can_send_the_old_copy_after_there_is_a_new_one() {
+        let (mut m, d, old) = synced(Provider::Gmail);
+        suspect(&mut m, &old, 2);
+        let job = m.claim_draft(200).unwrap().unwrap();
+        m.settle_draft(&job, DraftOutcome::Missing, 200).unwrap();
+        m.retry_draft("d").unwrap();
+        let job = m.claim_draft(210).unwrap().unwrap();
+        assert_ne!(job.delivery.internet_id, old);
+        let second = reference(Provider::Gmail, 5);
+        m.settle_draft(&job, DraftOutcome::Saved(&second), 211)
+            .unwrap();
+        m.queue(&d, 220).unwrap();
+        receive(&mut m, sent(Provider::Gmail, &old, &d));
+        assert!(waiting(&m).is_empty() && m.draft("d").unwrap().is_none());
+        // The new copy is a leftover now.
+        let cleanup = m.claim_draft(300).unwrap().unwrap();
+        assert!(cleanup.discard && cleanup.remote == Some(second));
+    }
+
+    #[test]
+    fn proof_is_preferred_to_an_attempt_that_was_given_up() {
+        let (mut m, d, mid) = synced(Provider::Gmail);
+        m.queue(&d, 120).unwrap();
+        let job = m.claim(130).unwrap().unwrap();
+        m.settle(&job, SendOutcome::Unknown).unwrap();
+        m.abandon("d", &job.internet_id, true).unwrap();
+        receive(&mut m, sent(Provider::Gmail, &mid, &d));
+        // Both are about exactly this text, but only one of them is known to have gone out.
+        assert_eq!(m.queue(&d, 200).unwrap().state, "submitted");
+        assert!(m.claim(99_999).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_conflict_that_an_older_build_left_in_the_queue_does_not_go_out() {
+        let (mut m, d, _) = synced(Provider::Gmail);
+        m.queue(&d, 120).unwrap();
+        m.db.execute("UPDATE drafts SET conflict=4", []).unwrap();
+        reopen(&m);
+        assert_eq!(waiting(&m), ["failed"]);
+        assert!(m.claim(99_999).unwrap().is_none());
+        assert_eq!(m.cancel("d"), Ok(d.clone()));
+        assert_eq!(m.keep_local("d"), Ok(d));
     }
 }
 

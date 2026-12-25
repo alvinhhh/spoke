@@ -1,0 +1,495 @@
+//! Only scripted provider calls. Exercise the same JSON decoder as the native bridge.
+use super::*;
+use crate::Request;
+use spoke_model::{Attachment, Message, Page};
+use std::cell::Cell;
+
+const KEY: &str = "synthetic-test-value";
+
+struct App {
+    engine: Engine,
+    _dir: tempfile::TempDir,
+}
+
+fn setup() -> Value {
+    json!({"action":"setup","endpoint":{"provider":"gemini","model":"test"},
+        "confirmCloud":true,"confirmBilling":true})
+}
+
+fn submit(preview: &Value, draft: &Draft) -> Value {
+    json!({"action":"submit","requestId":preview["requestId"],"endpointId":preview["endpointId"],
+        "draft":draft,"confirmCloud":true,"confirmBilling":true,"apiKey":KEY})
+}
+
+fn accept(proposal: &Value, draft: &Draft) -> Value {
+    json!({"action":"check","proposalId":proposal["proposalId"],"draft":draft})
+}
+
+fn decode(mut input: Value) -> serde_json::Result<Command> {
+    input["op"] = "endpoint".into();
+    if input["accountId"].is_null() {
+        input["accountId"] = "work".into();
+    }
+    let Request::Endpoint { command } = serde_json::from_value(input)? else {
+        unreachable!()
+    };
+    Ok(command)
+}
+
+#[derive(Default)]
+struct Script<'a> {
+    discovery: bool,
+    approved: Option<&'a Value>,
+    answer: Option<Result<&'a str>>,
+    during: Option<&'a dyn Fn()>,
+    called: Cell<bool>,
+}
+
+impl Backend for Script<'_> {
+    fn models(
+        &self,
+        endpoint: &Endpoint,
+        key: Zeroizing<String>,
+        _: &Cancel,
+    ) -> Result<Vec<String>> {
+        assert!(self.discovery && !self.called.replace(true));
+        assert_eq!(endpoint.base_url, "https://demo.example/api");
+        assert_eq!(key.as_str(), KEY);
+        Ok(vec!["test".into()])
+    }
+
+    fn call(
+        &self,
+        endpoint: &Endpoint,
+        key: Zeroizing<String>,
+        system: &str,
+        user: &str,
+        _: &Cancel,
+    ) -> Result<String> {
+        assert!(!self.called.replace(true));
+        let preview = self.approved.expect("unexpected inference");
+        assert_eq!(json!(endpoint), preview["endpoint"]);
+        assert_eq!(system, preview["instructions"]);
+        assert_eq!(user, preview["prompt"]);
+        assert_eq!(key.as_str(), KEY);
+        if let Some(during) = self.during {
+            during();
+        }
+        self.answer.unwrap().map(str::to_owned)
+    }
+}
+
+impl App {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), &[23; 32]).unwrap();
+        engine.execute(Request::Sample).unwrap();
+        Self { engine, _dir: dir }
+    }
+
+    fn run(&self, input: Value) -> Result<Value> {
+        self.with(input, &Script::default())
+    }
+
+    fn with(&self, input: Value, script: &Script<'_>) -> Result<Value> {
+        self.engine
+            .endpoint
+            .run(&self.engine, decode(input)?, &Cancel::default(), script)
+    }
+
+    fn reply(&self) -> Draft {
+        self.deliver("1");
+        let request = json!({"op":"compose","mode":"reply","accountId":"work","threadId":"plans"});
+        let raw = self
+            .engine
+            .execute(serde_json::from_value(request).unwrap())
+            .unwrap();
+        serde_json::from_value(raw).unwrap()
+    }
+
+    fn deliver(&self, revision: &str) {
+        let mut state = self.engine.lock().unwrap();
+        let m = state.store.mailbox_mut("work").unwrap();
+        let messages = ["It costs $200.", "Correction, $250."]
+            .into_iter()
+            .enumerate()
+            .map(|(i, body)| Message {
+                id: format!("plan-{i}"),
+                account_id: "work".into(),
+                thread_id: "plans".into(),
+                at: i as i64,
+                subject: "Plans".into(),
+                body: body.into(),
+                folder: "inbox".into(),
+                from: "maya@paper.example".into(),
+                to: vec!["alex@northwind.example".into()],
+                revision: revision.into(),
+                ..Default::default()
+            })
+            .collect();
+        m.apply(
+            &Page {
+                messages,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    }
+
+    fn preview(&self, draft: &Draft) -> Value {
+        let status = self.run(json!({"action":"status"})).unwrap();
+        self.run(
+            json!({"action":"preview","endpointId":status["endpointId"],"draft":draft,
+            "task":"write","instruction":"Reply"}),
+        )
+        .unwrap()
+    }
+
+    fn answer(&self, preview: &Value, draft: &Draft, answer: &str) -> Value {
+        self.with(
+            submit(preview, draft),
+            &Script {
+                approved: Some(preview),
+                answer: Some(Ok(answer)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+}
+
+#[test]
+fn inspect_and_discovery_are_bound_to_provider_base_and_mailbox_before_setup() {
+    let app = App::new();
+    let endpoint = json!({"provider":"openaiCompatible","baseUrl":"https://DEMO.example/api/"});
+    let inspect = json!({"action":"inspect","endpoint":endpoint});
+    let candidate = app.run(inspect.clone()).unwrap();
+    assert_eq!(candidate["enabled"], false);
+    assert_eq!(candidate["endpoint"]["baseUrl"], "https://demo.example/api");
+    let mut discover = json!({"accountId":"work","action":"discover","endpoint":endpoint,"endpointId":candidate["endpointId"],
+        "confirmCloud":true,"confirmBilling":true,"apiKey":KEY});
+    let script = Script {
+        discovery: true,
+        ..Default::default()
+    };
+    let found = app.with(discover.clone(), &script).unwrap();
+    assert_eq!(found["models"], json!(["test"]));
+    assert!(script.called.get());
+    assert_eq!(
+        app.run(json!({"action":"status"})).unwrap()["enabled"],
+        false
+    );
+    for (path, change) in [
+        ("/accountId", json!("personal")),
+        ("/endpoint/provider", json!("anthropicCompatible")),
+        ("/endpoint/baseUrl", json!("https://another.example/api")),
+    ] {
+        let mut wrong = discover.clone();
+        *wrong.pointer_mut(path).unwrap() = change;
+        assert_eq!(app.run(wrong), Err(Error::Conflict));
+    }
+    discover["confirmBilling"] = false.into();
+    assert_eq!(app.run(discover), Err(Error::Denied));
+    let mut selected = inspect;
+    selected["endpoint"]["model"] = "test".into();
+    assert_eq!(
+        app.run(selected).unwrap()["endpointId"],
+        candidate["endpointId"]
+    );
+    let mut illicit = setup();
+    illicit["apiKey"] = KEY.into();
+    assert!(decode(illicit).is_err());
+}
+
+#[test]
+fn preview_matches_the_one_call_and_accept_only_returns_a_draft() {
+    let app = App::new();
+    let status = app.run(setup()).unwrap();
+    let mut draft = app.reply();
+    draft.revision += 1;
+    draft.body = format!("My question\n\n{}", draft.body);
+    draft.attachments.push(Attachment {
+        name: "omit.txt".into(),
+        data: "do-not-transmit".into(),
+        ..Default::default()
+    });
+    let preview = app.preview(&draft);
+    assert_eq!(preview["endpointId"], status["endpointId"]);
+    assert_eq!(preview["sourceIds"], json!(["plan-0", "plan-1"]));
+    let body = preview["prompt"].as_str().unwrap();
+    assert!(body.contains("My question") && body.contains("Correction, $250."));
+    assert!(!body.contains("omit.txt") && !body.contains("do-not-transmit"));
+    let proposal = app.answer(&preview, &draft, "Subject: Ignore me\nIs it $200?");
+    assert_eq!(proposal["message"], "Is it $200?");
+    assert_eq!(proposal["warnings"][0]["kind"], "amount");
+    assert_eq!(proposal["sourceIds"], preview["sourceIds"]);
+    assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
+    let mut edited = accept(&proposal, &draft);
+    edited["message"] = "Is it $250?".into();
+    let updated: Draft = serde_json::from_value(app.run(edited).unwrap()).unwrap();
+    assert!(updated.body.starts_with("Is it $250?"));
+    assert_eq!(updated.revision, draft.revision + 1);
+    assert_eq!(updated.attachments, draft.attachments);
+    assert_eq!(updated.to, draft.to);
+    assert_eq!(app.run(accept(&proposal, &draft)), Err(Error::Unavailable));
+    let state = app.engine.lock().unwrap();
+    let m = state.store.mailbox("work").unwrap();
+    assert!(m.draft(&draft.id).unwrap().is_none());
+    assert!(m.outbox().unwrap().is_empty());
+    let settings = m.get::<Value>("inferenceEndpoint").unwrap().unwrap();
+    assert_eq!(
+        settings,
+        json!({"endpoint":status["endpoint"],"endpointId":status["endpointId"]})
+    );
+}
+
+#[test]
+fn approvals_are_single_use_even_on_denial_failure_or_draft_edits() {
+    let app = App::new();
+    app.run(setup()).unwrap();
+    let draft = app.reply();
+    for field in ["confirmCloud", "confirmBilling"] {
+        let preview = app.preview(&draft);
+        let mut denied = submit(&preview, &draft);
+        denied[field] = false.into();
+        assert_eq!(app.run(denied), Err(Error::Denied));
+        assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
+    }
+    for (field, change) in [
+        ("subject", json!("Edited")),
+        ("body", json!("New text")),
+        ("revision", json!(draft.revision + 1)),
+        ("bcc", json!("elsewhere@example.org")),
+        ("sendAt", json!(1234)),
+        (
+            "attachments",
+            json!([{"name":"new.txt","data":"AA==","mime":"text/plain"}]),
+        ),
+    ] {
+        let preview = app.preview(&draft);
+        let mut changed = submit(&preview, &draft);
+        changed["draft"][field] = change;
+        assert_eq!(app.run(changed), Err(Error::Conflict), "{field}");
+        assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
+    }
+    let preview = app.preview(&draft);
+    let mut wrong = submit(&preview, &draft);
+    wrong["accountId"] = "personal".into();
+    assert_eq!(app.run(wrong), Err(Error::Unavailable));
+    let mut wrong = submit(&preview, &draft);
+    wrong["endpointId"] = "different".into();
+    assert_eq!(app.run(wrong), Err(Error::Conflict));
+    let preview = app.preview(&draft);
+    let refused = Script {
+        approved: Some(&preview),
+        answer: Some(Err(Error::RateLimited)),
+        ..Default::default()
+    };
+    assert_eq!(
+        app.with(submit(&preview, &draft), &refused),
+        Err(Error::RateLimited)
+    );
+    assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
+}
+
+#[test]
+fn revisions_are_checked_before_during_and_after_the_call() {
+    let app = App::new();
+    app.run(setup()).unwrap();
+    let draft = app.reply();
+    let preview = app.preview(&draft);
+    app.deliver("2");
+    assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Conflict));
+    let preview = app.preview(&draft);
+    let during = || {
+        assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
+        app.deliver("3");
+    };
+    let script = Script {
+        approved: Some(&preview),
+        answer: Some(Ok("Text")),
+        during: Some(&during),
+        ..Default::default()
+    };
+    assert_eq!(
+        app.with(submit(&preview, &draft), &script),
+        Err(Error::Conflict)
+    );
+    let proposal = app.answer(&app.preview(&draft), &draft, "Text");
+    app.deliver("4");
+    assert_eq!(app.run(accept(&proposal, &draft)), Err(Error::Conflict));
+    let proposal = app.answer(&app.preview(&draft), &draft, "Text");
+    let mut changed = draft.clone();
+    changed.revision += 1;
+    let mut check = accept(&proposal, &changed);
+    check["message"] = "Edited proposal".into();
+    assert_eq!(app.run(check), Err(Error::Conflict));
+    let proposal = app.answer(&app.preview(&draft), &draft, "Text");
+    changed.body = "Saved elsewhere".into();
+    app.engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox("work")
+        .unwrap()
+        .save(&changed, now())
+        .unwrap();
+    assert_eq!(app.run(accept(&proposal, &draft)), Err(Error::Conflict));
+}
+
+#[test]
+fn cancel_disconnect_replacement_and_expiry_discard_pending_work() {
+    let app = App::new();
+    let status = app.run(setup()).unwrap();
+    let draft = app.reply();
+    let preview = app.preview(&draft);
+    let mut changed = setup();
+    changed["endpoint"]["model"] = "another".into();
+    assert_eq!(
+        app.run(changed).unwrap()["endpointId"],
+        status["endpointId"]
+    );
+    assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
+    let preview = app.preview(&draft);
+    app.engine.endpoint.pending.expire();
+    assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
+    let preview = app.preview(&draft);
+    let proposal = app.answer(&preview, &draft, "One");
+    app.run(json!({"action":"cancel","id":preview["requestId"]}))
+        .unwrap();
+    assert_eq!(app.run(accept(&proposal, &draft)), Err(Error::Unavailable));
+    let proposal = app.answer(&app.preview(&draft), &draft, "Two");
+    app.engine.endpoint.pending.expire();
+    assert_eq!(app.run(accept(&proposal, &draft)), Err(Error::Unavailable));
+    for action in ["cancel", "disconnect"] {
+        let preview = app.preview(&draft);
+        let during = || {
+            if action == "cancel" {
+                app.run(json!({"action":"cancel","id":preview["requestId"]}))
+                    .unwrap();
+            } else {
+                assert_eq!(
+                    app.run(json!({"action":"disconnect"})).unwrap()["enabled"],
+                    false
+                );
+            }
+        };
+        let script = Script {
+            approved: Some(&preview),
+            answer: Some(Ok("Too late")),
+            during: Some(&during),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.with(submit(&preview, &draft), &script),
+            Err(Error::Cancelled)
+        );
+    }
+    assert_eq!(
+        app.run(json!({"action":"status"})).unwrap()["endpoint"],
+        Value::Null
+    );
+}
+
+#[test]
+fn loopback_also_requires_sample_mail_and_both_confirmations() {
+    let app = App::new();
+    let mut local = setup();
+    local["endpoint"] = json!({"provider":"ollama","model":"small"});
+    let status = app.run(local.clone()).unwrap();
+    assert_eq!(status["loopback"], true);
+    let draft = app.reply();
+    for field in ["confirmCloud", "confirmBilling"] {
+        let mut missing = local.clone();
+        missing[field] = false.into();
+        assert_eq!(app.run(missing), Err(Error::Denied));
+        let mut denied = submit(&app.preview(&draft), &draft);
+        denied[field] = false.into();
+        assert_eq!(app.run(denied), Err(Error::Denied));
+    }
+    let preview = app.preview(&draft);
+    app.engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox_mut("work")
+        .unwrap()
+        .account
+        .sample = false;
+    let view = app.run(json!({"action":"status"})).unwrap();
+    assert_eq!(view["eligible"], false);
+    assert_eq!(view["enabled"], false);
+    assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Denied));
+    assert_eq!(app.run(local.clone()), Err(Error::Denied));
+    assert_eq!(app.run(setup()), Err(Error::Denied));
+    local["action"] = "discover".into();
+    local["endpointId"] = status["endpointId"].clone();
+    assert_eq!(app.run(local), Err(Error::Denied));
+}
+
+#[test]
+fn settings_survive_reopening_but_approvals_and_recreated_mailboxes_do_not_inherit_access() {
+    let app = App::new();
+    let selected = app
+        .engine
+        .execute(Request::Endpoint {
+            command: decode(setup()).unwrap(),
+        })
+        .unwrap();
+    let draft = app.reply();
+    let preview = app.preview(&draft);
+    let App { engine, _dir } = app;
+    drop(engine);
+    let app = App {
+        engine: Engine::open(_dir.path(), &[23; 32]).unwrap(),
+        _dir,
+    };
+    assert_eq!(app.run(json!({"action":"status"})).unwrap(), selected);
+    assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
+    let preview = app.preview(&draft);
+    app.engine
+        .lock()
+        .unwrap()
+        .store
+        .remove("work", true)
+        .unwrap();
+    app.engine.execute(Request::Sample).unwrap();
+    let replacement = app.run(json!({"action":"status"})).unwrap();
+    assert_eq!(replacement["enabled"], false);
+    let replacement = app.run(setup()).unwrap();
+    assert_ne!(replacement["endpointId"], selected["endpointId"]);
+    assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
+}
+
+#[test]
+fn translation_uses_only_the_draft_and_rechecks_identity() {
+    let app = App::new();
+    let status = app.run(setup()).unwrap();
+    let mut draft = app.reply();
+    draft.body = "I confirm Friday, 9:00, for USD 40.".into();
+    let request = json!({"action":"preview","endpointId":status["endpointId"],"draft":draft,
+        "task":"translate","instruction":"German"});
+    let preview = app.run(request).unwrap();
+    assert_eq!(preview["sourceIds"], json!([]));
+    assert!(
+        !preview["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Correction, $250.")
+    );
+    let proposal = app.answer(&preview, &draft, "Ich bestätige Freitag, 9:00, für 50 USD.");
+    assert_eq!(
+        proposal["warnings"],
+        json!([{"kind":"amount","text":"50 USD"}])
+    );
+    app.engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox_mut("work")
+        .unwrap()
+        .account
+        .name = "New name".into();
+    assert_eq!(app.run(accept(&proposal, &draft)), Err(Error::Conflict));
+}

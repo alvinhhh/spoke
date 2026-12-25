@@ -1,8 +1,11 @@
 use super::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use mail_builder::{MessageBuilder, encoders::base64::base64_encode_mime, mime::MimePart};
+use mail_builder::{
+    MessageBuilder, encoders::base64::base64_encode_mime, headers::raw::Raw, mime::MimePart,
+};
 use mail_parser::{Addr, Address};
 use spoke_model::{Account, Attachment, Draft, Message};
+use url::Url;
 
 mod html;
 mod parts;
@@ -12,10 +15,13 @@ const MAX_ATTACHMENTS: usize = 512;
 const MAX_HEADER: usize = 8192;
 const MAX_ID: usize = 900;
 const MAX_REFERENCES: usize = 16 * 1024;
+const RECEIPT: &str = "Disposition-Notification-To";
 
 /// Text output for native plain-text controls. Never pass it to an HTML renderer.
 pub fn html_to_text(html: &str) -> String {
-    html::to_text(html).unwrap_or_else(|_| "HTML message too large to display".into())
+    html::to_text(html, &mut html::Images::default(), true)
+        .map(|body| body.text)
+        .unwrap_or_else(|_| "HTML message too large to display".into())
 }
 
 /// Uses one kind of line ending and drops NUL, where some native text would end.
@@ -58,18 +64,23 @@ fn media_type(mime: &str) -> bool {
         })
 }
 
-/// Leaves room for a prefix such as `Re: ` within the limit for sent headers.
+/// Largest prefix below the byte limit ending at a character boundary.
+fn prefix_bytes(s: &str, limit: usize) -> &str {
+    let mut end = s.len().min(limit);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Leave room for a reply prefix within the limit for sent headers.
 fn header_text(text: &str) -> String {
     let mut s: String = text
         .chars()
         .filter(|&c| !reorders(c))
         .map(|c| if breaks_line(c) { ' ' } else { c })
         .collect();
-    let mut end = s.len().min(MAX_HEADER - 192);
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.truncate(end);
+    s.truncate(prefix_bytes(&s, MAX_HEADER - 192).len());
     s
 }
 
@@ -87,7 +98,10 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
         return Err(Error::Protocol);
     }
     let mail = parts::Entity::message(raw)?;
-    let (body, attachments) = mail.content()?;
+    let mut images = html::Images::default();
+    let (body, attachments) = mail.content(&mut images)?;
+    let (body, body_runs) = body.finish();
+    let receipt_requested = mail.receipt_requested;
     let mail = &mail.headers;
     let from = mail.from().and_then(|a| a.first());
     let reply_to = mail.reply_to().and_then(|a| a.first());
@@ -115,7 +129,11 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
             .map(|id| header_id(id))
             .collect(),
         body,
+        body_runs,
         attachments,
+        remote_images: images.remote,
+        suspected_trackers: images.suspected,
+        receipt_requested,
         ..Default::default()
     })
 }
@@ -288,6 +306,74 @@ pub fn outgoing(
     parent: Option<&Message>,
     internet_id: &str,
 ) -> Result<Vec<u8>> {
+    outgoing_with_options(
+        account,
+        draft,
+        parent,
+        internet_id,
+        &DeliveryOptions::default(),
+    )
+}
+
+/// Explicit per-send choices. Neither is inherited from incoming messages.
+#[derive(Clone, Default)]
+pub struct DeliveryOptions {
+    pub request_receipt: bool,
+    pub pixel_url: Option<String>,
+}
+
+fn pixel_html(body: &str, src: &str) -> Result<String> {
+    if src.len() > 512 {
+        return Err(Error::Invalid);
+    }
+    let url = Url::parse(src).map_err(|_| Error::Invalid)?;
+    let token = url
+        .path()
+        .strip_prefix("/v1/p/")
+        .and_then(|s| s.strip_suffix(".gif"))
+        .ok_or(Error::Invalid)?;
+    // Reconstruct from the origin to reject credentials, query strings, fragments
+    // and input the URL parser would silently normalize.
+    if url.scheme() != "https"
+        || src != format!("{}{}", url.origin().ascii_serialization(), url.path())
+        || !src
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":/.-_[]".contains(&b))
+        || token.len() != 43
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(Error::Invalid);
+    }
+    // Stop expansion before a large draft can allocate several times the MIME limit.
+    let mut html = String::from("<div style=\"white-space:pre-wrap\">");
+    for c in body.chars() {
+        match c {
+            '&' => html.push_str("&amp;"),
+            '<' => html.push_str("&lt;"),
+            '>' => html.push_str("&gt;"),
+            '"' => html.push_str("&quot;"),
+            '\'' => html.push_str("&#39;"),
+            _ => html.push(c),
+        }
+        if html.len() + body.len() > MAX_MIME {
+            return Err(Error::TooLarge);
+        }
+    }
+    html.push_str("</div><img width=\"1\" height=\"1\" alt=\"\" src=\"");
+    html.push_str(src);
+    html.push_str("\">");
+    Ok(html)
+}
+
+pub fn outgoing_with_options(
+    account: &Account,
+    draft: &Draft,
+    parent: Option<&Message>,
+    internet_id: &str,
+    options: &DeliveryOptions,
+) -> Result<Vec<u8>> {
     if account.id.is_empty()
         || draft.account_id != account.id
         || parent.is_some_and(|p| {
@@ -303,11 +389,18 @@ pub fn outgoing(
     address(&account.email)?;
     header(&account.name)?;
     header(&draft.subject)?;
+    let body = newlines(&draft.body);
     let mut builder = MessageBuilder::new()
         .from((account.name.as_str(), account.email.as_str()))
         .message_id(message_id(internet_id)?)
         .subject(draft.subject.as_str())
-        .text_body(newlines(&draft.body));
+        .text_body(body.as_str());
+    if options.request_receipt {
+        builder = builder.header(RECEIPT, Raw::new(account.email.as_str()));
+    }
+    if let Some(src) = &options.pixel_url {
+        builder = builder.html_body(pixel_html(&body, src)?);
+    }
     let to = recipients(&draft.to)?;
     let cc = recipients(&draft.cc)?;
     let bcc = recipients(&draft.bcc)?;

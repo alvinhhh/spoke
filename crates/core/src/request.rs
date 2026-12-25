@@ -15,7 +15,19 @@ pub enum Mode {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Request {
+    #[cfg(feature = "benchmark")]
+    BenchmarkSeed {
+        per_account: Option<usize>,
+    },
+    #[cfg(feature = "benchmark")]
+    BenchmarkBackfill {
+        account_id: String,
+    },
     Accounts,
+    Snippets {
+        #[serde(flatten)]
+        command: crate::snippets::Command,
+    },
     Signature {
         account_id: String,
         text: String,
@@ -36,6 +48,21 @@ pub enum Request {
         account_id: String,
         message_id: String,
         index: usize,
+    },
+    Achievements {
+        account_id: String,
+        offset_minutes: i32,
+        action: spoke_store::achievements::AchievementAction,
+    },
+    Rules {
+        account_id: String,
+        #[serde(flatten)]
+        command: spoke_store::rules::RulesCommand,
+    },
+    CleanupArchive {
+        account_id: String,
+        sender: String,
+        thread_ids: Vec<String>,
     },
     Mutate {
         keys: Vec<ThreadKey>,
@@ -112,12 +139,33 @@ pub enum Request {
         account_id: String,
         discard_unsent: Option<bool>,
     },
+    MailSettings {
+        email: String,
+    },
+    ServerSettings {
+        account_id: String,
+    },
+    ConnectStandard {
+        settings: spoke_sync::standard::MailServerSettings,
+        app_password: String,
+        expected_id: Option<String>,
+    },
+    SyncStandard {
+        account_id: String,
+        app_password: String,
+        #[serde(default)]
+        background: bool,
+    },
     Connect {
         provider: Provider,
         token: String,
         expected_id: Option<String>,
     },
     Sync {
+        account_id: String,
+        token: String,
+    },
+    BackgroundSync {
         account_id: String,
         token: String,
     },
@@ -128,6 +176,10 @@ pub enum Request {
     },
     GoogleStart {
         client_id: String,
+        login_hint: Option<String>,
+    },
+    GoogleCancel {
+        session: String,
     },
     GoogleFinish {
         session: String,
@@ -156,6 +208,9 @@ pub enum Request {
         thread_id: String,
     },
     Status {
+        account_id: String,
+    },
+    DismissLostEdits {
         account_id: String,
     },
     Retry {
@@ -194,6 +249,10 @@ pub enum Request {
     ClearStyle {
         account_id: String,
     },
+    #[serde(rename = "getAI")]
+    GetAI {
+        account_id: String,
+    },
     GetStyle {
         account_id: String,
     },
@@ -223,8 +282,35 @@ pub enum Request {
         daily_limit: u32,
         excluded_senders: Vec<String>,
     },
+    Tracking {
+        account_id: String,
+        #[serde(flatten)]
+        command: crate::online::tracking::Command,
+    },
+    Endpoint {
+        #[serde(flatten)]
+        command: crate::endpoint::Command,
+    },
+    Pairing {
+        #[serde(flatten)]
+        command: crate::pairing::Command,
+    },
+    DeviceModel {
+        #[serde(flatten)]
+        command: crate::device_model::Command,
+    },
     Predraft {
         account_id: String,
         thread_id: String,
+    },
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    Chatgpt {
+        #[serde(flatten)]
+        command: crate::chatgpt::Command,
+    },
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    Handoff {
+        #[serde(flatten)]
+        command: crate::handoff::Command,
     },
 }

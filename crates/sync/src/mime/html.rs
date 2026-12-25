@@ -7,6 +7,9 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use std::borrow::Cow;
 use url::Url;
 
+mod body;
+pub(super) use body::Body;
+
 const MAX_HTML: usize = 4 * 1024 * 1024;
 const MAX_TAGS: usize = 100_000;
 const MAX_DEPTH: usize = 256;
@@ -16,28 +19,141 @@ const MAX_LINK: usize = 8192;
 /// Characters that could end or disguise a link in plain text.
 const LINK: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>');
 
-const ATTRIBUTES: [&str; 9] = [
+const ATTRIBUTES: [&str; 13] = [
     "alt",
     "aria-hidden",
     "aria-label",
     "hidden",
+    "height",
     "href",
+    "src",
+    "srcset",
     "style",
     "title",
     "type",
     "value",
+    "width",
 ];
 
-pub(super) fn to_text(html: &str) -> Result<String> {
-    if html.len() > MAX_HTML || html.bytes().filter(|&b| b == b'<').nth(MAX_TAGS).is_some() {
+#[derive(Default)]
+pub(super) struct Images {
+    pub remote: u32,
+    pub suspected: u32,
+}
+
+impl Images {
+    /// Count elements, not alternative resolutions of the same image. The
+    /// attributes and any identifying tokens stay local to this inspection.
+    fn inspect(&mut self, tag: &Tag, hidden: bool) {
+        let mut remote = false;
+        let mut suspicious = false;
+        let mut inspect = |src: &str| {
+            let src = src.trim_ascii();
+            // A data URI or query string can be as large as the entire body.
+            // Only inspect a bounded prefix for a remote origin and pixel hints.
+            let src = super::prefix_bytes(src, MAX_LINK);
+            let absolute;
+            let src = if src.starts_with("//") {
+                absolute = format!("https:{src}");
+                &absolute
+            } else {
+                src
+            };
+            let Ok(url) = Url::parse(src) else { return };
+            if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+                return;
+            }
+            remote = true;
+            const HINTS: [&str; 7] = [
+                "pixel", "beacon", "open", "track", "tracking", "tracker", "1x1",
+            ];
+            suspicious |= url
+                .as_str()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| HINTS.iter().any(|hint| word.eq_ignore_ascii_case(hint)));
+        };
+        if tag.name != "source"
+            && let Some(src) = tag.get("src")
+        {
+            inspect(&src);
+        }
+        if tag.name != "input"
+            && let Some(set) = tag.get("srcset")
+        {
+            // A URL can include commas (in particular data: images). Skip
+            // descriptors up to the next separator after each URL.
+            let mut rest = set.as_ref();
+            while !rest.is_empty() {
+                rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+                let end = rest
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or(rest.len());
+                let (src, tail) = rest.split_at(end);
+                inspect(src.trim_end_matches(','));
+                rest = if src.ends_with(',') {
+                    tail
+                } else {
+                    tail.split_once(',').map_or("", |(_, tail)| tail)
+                };
+            }
+        }
+        if remote {
+            self.remote += 1;
+            if hidden || suspicious || small_image(tag) {
+                self.suspected += 1;
+            }
+        }
+    }
+}
+
+fn small_image(tag: &Tag) -> bool {
+    let tiny = |s: &str| {
+        let s = s.trim().to_ascii_lowercase();
+        s.strip_suffix("px")
+            .unwrap_or(&s)
+            .trim()
+            .parse::<f32>()
+            .is_ok_and(|n| (0.0..=2.0).contains(&n))
+    };
+    ["width", "height"]
+        .iter()
+        .any(|key| tag.get(key).is_some_and(|s| tiny(&s)))
+        || tag.get("style").is_some_and(|style| {
+            style.split(';').any(|rule| {
+                let Some((key, value)) = rule.split_once(':') else {
+                    return false;
+                };
+                let value = value.split('!').next().unwrap_or_default().trim();
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "width" | "height" | "max-width" | "max-height" => tiny(value),
+                    "opacity" => value.trim_end_matches('%').parse::<f32>() == Ok(0.0),
+                    _ => false,
+                }
+            })
+        })
+}
+
+pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Body> {
+    // Large alternate versions must not prevent reading a usable plain body.
+    // Inspect only their bounded prefix, ending before any incomplete tag.
+    let prefix = super::prefix_bytes(html, MAX_HTML);
+    let end = prefix
+        .match_indices('<')
+        .nth(MAX_TAGS)
+        .map_or(prefix.len(), |(n, _)| n);
+    if show && end < html.len() {
         return Err(Error::TooLarge);
     }
-    let html = newlines(html);
+    let html = newlines(&prefix[..end]);
     let mut reader = Reader { rest: &html };
     let mut page = Page::default();
     while let Some(token) = reader.next() {
         match token {
-            Token::Text(text) => page.text(&decode(text, true)),
+            Token::Text(text) => {
+                if show {
+                    page.text(&decode(text, true));
+                }
+            }
             Token::End(name) => page.end(&name),
             Token::Start(tag) => {
                 let name = tag.name.as_str();
@@ -47,23 +163,38 @@ pub(super) fn to_text(html: &str) -> Result<String> {
                     reader.raw(name);
                     continue;
                 }
-                page.start(&tag);
+                page.start(&tag, images, show);
                 if matches!(name, "pre" | "textarea") {
                     reader.rest = reader.rest.strip_prefix('\n').unwrap_or(reader.rest);
                 }
                 match name {
-                    "textarea" if raw => page.text(&decode(reader.raw(name), true)),
-                    "xmp" if raw => page.text(reader.raw(name)),
-                    "plaintext" if raw => page.text(reader.take(reader.rest.len())),
+                    "textarea" | "xmp" | "plaintext" if raw => {
+                        let text = if name == "plaintext" {
+                            reader.take(reader.rest.len())
+                        } else {
+                            reader.raw(name)
+                        };
+                        if show {
+                            if name == "textarea" {
+                                page.text(&decode(text, true));
+                            } else {
+                                page.text(text);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
         }
     }
     page.end_link();
-    Ok(page.out.trim().to_owned())
+    Ok(page.body.trimmed())
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "One token at a time is cheaper than allocating a box for every start tag"
+)]
 enum Token<'a> {
     Text(&'a str),
     Start(Tag<'a>),
@@ -244,6 +375,7 @@ enum Gap {
 
 struct Element {
     name: String,
+    style: u8,
     hidden: bool,
     pre: bool,
     foreign: bool,
@@ -264,7 +396,7 @@ struct Link {
 
 #[derive(Default)]
 struct Page {
-    out: String,
+    body: Body,
     gap: Gap,
     open: Vec<Element>,
     /// How many open elements hide their contents, keep white space or are foreign.
@@ -277,7 +409,7 @@ struct Page {
 }
 
 impl Page {
-    fn start(&mut self, tag: &Tag) {
+    fn start(&mut self, tag: &Tag, images: &mut Images, render: bool) {
         let name = tag.name.as_str();
         // The first HTML element ends a drawing that was left open.
         if let Some(n) = self.foreign()
@@ -289,6 +421,14 @@ impl Page {
         self.imply(name);
         let hidden = tag.hidden();
         let shown = !hidden && self.hidden == 0;
+        if matches!(name, "img" | "source")
+            || (name == "input"
+                && tag
+                    .get("type")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("image")))
+        {
+            images.inspect(tag, !shown);
+        }
         if shown {
             self.surround(name);
         }
@@ -300,7 +440,7 @@ impl Page {
             }
             "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
             | "param" | "source" | "track" | "wbr" => {
-                if shown {
+                if shown && render {
                     self.empty(tag);
                 }
                 return;
@@ -318,6 +458,14 @@ impl Page {
             self.foreign += usize::from(foreign);
             self.open.push(Element {
                 name: name.into(),
+                style: match name {
+                    "b" | "strong" => 1,
+                    "i" | "em" => 2,
+                    "code" | "pre" | "tt" | "kbd" | "samp" => 4,
+                    "h1" => 8, // All heading levels share this name.
+                    "blockquote" => 16,
+                    _ => 0,
+                },
                 hidden,
                 pre,
                 foreign,
@@ -327,7 +475,7 @@ impl Page {
         }
         if name == "a" {
             self.end_link();
-            if shown {
+            if shown && render {
                 self.start_link(tag);
             }
         }
@@ -482,7 +630,7 @@ impl Page {
             .find(|label| !label.trim().is_empty());
         self.link = Some(Link {
             url,
-            start: self.out.len(),
+            start: self.body.text.len(),
             depth: self.open.iter().rposition(|e| e.scope).map_or(0, |n| n + 1),
             label: label.map(Cow::into_owned),
             image: false,
@@ -493,20 +641,20 @@ impl Page {
     fn end_link(&mut self) {
         let Some(link) = self.link.take() else { return };
         let hidden = std::mem::take(&mut self.hidden);
-        if self.out[link.start..].trim().is_empty()
+        if self.body.text[link.start..].trim().is_empty()
             && let Some(label) = link.label
         {
             self.space(Gap::Space);
             self.text(&label);
         }
         self.hidden = hidden;
-        let label = self.out[link.start..].trim();
+        let label = self.body.text[link.start..].trim();
         if !label.is_empty() {
             if !repeats(label, &link.url) {
-                self.out.push_str(" <");
-                self.out.push_str(&link.url);
-                self.out.push('>');
-                self.linked = self.out.len();
+                self.body.text.push_str(" <");
+                self.body.text.push_str(&link.url);
+                self.body.text.push('>');
+                self.linked = self.body.text.len();
             }
         } else if link.image {
             self.space(Gap::Space);
@@ -521,13 +669,14 @@ impl Page {
         if self.hidden > 0 {
             return;
         }
+        let start = self.body.text.len();
         for c in text.chars() {
             match c {
                 '\n' if self.pre > 0 => self.line(),
                 ' ' | '\t' if self.pre > 0 => self.write(c),
                 _ if c.is_whitespace() => self.space(Gap::Space),
                 // Joiners shape the letters around them and mean nothing alone.
-                '\u{200c}' | '\u{200d}' if self.gap != Gap::None || self.out.is_empty() => {}
+                '\u{200c}' | '\u{200d}' if self.gap != Gap::None || self.body.text.is_empty() => {}
                 '\u{ad}'
                 | '\u{34f}'
                 | '\u{180e}'
@@ -538,22 +687,25 @@ impl Page {
                 _ => self.write(c),
             }
         }
+        let style = self.open.iter().fold(0, |mask, e| mask | e.style);
+        self.body.mark(start, style);
     }
 
     fn write(&mut self, c: char) {
-        if !self.out.is_empty() {
+        let out = &mut self.body.text;
+        if !out.is_empty() {
             match std::mem::take(&mut self.gap) {
-                Gap::None if self.linked == self.out.len() && c.is_alphanumeric() => {
-                    self.out.push(' ');
+                Gap::None if self.linked == out.len() && c.is_alphanumeric() => {
+                    out.push(' ');
                 }
                 Gap::None => {}
-                Gap::Space => self.out.push(' '),
-                Gap::Line => self.out.push('\n'),
-                Gap::Blank => self.out.push_str("\n\n"),
+                Gap::Space => out.push(' '),
+                Gap::Line => out.push('\n'),
+                Gap::Blank => out.push_str("\n\n"),
             }
         }
         self.gap = Gap::None;
-        self.out.push(c);
+        out.push(c);
     }
 
     fn space(&mut self, gap: Gap) {

@@ -1,0 +1,11 @@
+[package]
+name = "spoke-mail-fixture"
+description = "Deterministic synthetic mail for tests and release measurements"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+spoke-model.workspace = true

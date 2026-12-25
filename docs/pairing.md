@@ -1,6 +1,6 @@
 # Desktop pairing
 
-A phone or tablet that cannot write a draft itself can ask the user's own desktop for one. Pairing is optional and off. The code is in `crates/pair`. No app uses it yet, so nothing listens, shows a code or creates a key until a host adds it.
+A phone or tablet that cannot write a draft itself can ask the user's own desktop for one. Pairing is optional and off. The [native command interface](paired-device-api.md) wraps the transport in `crates/pair`. The desktop listener requires a Mac, an explicit network choice and confirmation. Only a sample mailbox with its own permission can request a proposal.
 
 Checked on 24 December 2026 between two peers on one computer, over loopback only. It has not run on a real phone, over Wi-Fi, with a camera, with a system keychain or with a real model.
 
@@ -195,7 +195,7 @@ Checked by hand, not part of the suite:
 
 ## Not done yet
 
-- No app, C interface, JNI or C# binding calls the crate. No app has a `SecretStore` or `Journal` for it.
+- The shared engine stores device keys and the removal journal in separate SQLCipher databases. Validate backup exclusion, device loss and recovery on each shipping platform.
 - No run on a real phone or tablet, on iOS or Windows, on a desktop Linux, over Wi-Fi, or with a real camera, keychain, firewall prompt or permission prompt.
 - No real model has written a draft through it.
 - That the desktop refuses a connection from outside the private ranges cannot be tried over loopback. Only the list of ranges is tested.
@@ -203,4 +203,4 @@ Checked by hand, not part of the suite:
 - A phone that suspends the app loses its connection. The request then ends and needs a new approval. That is not tested on a device.
 - The desktop forgets request IDs when it restarts. A recording still cannot be replayed, because every connection has new keys.
 - IPv6 link-local and VPN addresses such as 100.64/10 are refused.
-- This version has had no independent security review.
+- A third-party security audit is still outstanding.

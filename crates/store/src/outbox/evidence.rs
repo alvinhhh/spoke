@@ -1,13 +1,18 @@
 //! What went out under which Message-ID, and who answered it. Mail arrives in any order: a reply
 //! may be cached before its send is settled, and long before the Sent copy.
+//!
+//! Another client can send the provider's copy of a draft. That goes out under the Message-ID of the
+//! copy, and with any content.
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use spoke_model::Provider;
 
 const DOMAIN: &str = "@spoke.invalid";
 
 pub(super) struct Attempt {
     pub internet_id: String,
     pub draft: String,
-    /// The newest draft revision with exactly this content.
+    /// The newest draft revision with exactly this content. -1 if none is known to have it.
     pub revision: i64,
     tid: Option<String>,
     participants: Vec<String>,
@@ -35,7 +40,8 @@ pub(super) fn prepare(db: &Connection, internet_id: &str, d: &Draft, own: &[Stri
         .collect::<Vec<_>>();
     db.execute(
         "INSERT INTO attempts(internet_id,draft,revision,tid,participants,remind_at) VALUES(?1,?2,?3,?4,?5,?6)
-        ON CONFLICT(internet_id) DO UPDATE SET remind_at=excluded.remind_at,retry_at=0",
+        ON CONFLICT(internet_id) DO UPDATE SET revision=excluded.revision,participants=excluded.participants,
+        remind_at=excluded.remind_at,retry_at=0",
         params![
             internet_id,
             d.id,
@@ -44,6 +50,17 @@ pub(super) fn prepare(db: &Connection, internet_id: &str, d: &Draft, own: &[Stri
             json(&people)?,
             d.remind_at
         ],
+    )?;
+    Ok(())
+}
+
+/// Another client may have sent the copy of this draft. Its Message-ID is remembered even if the
+/// draft gets a new copy.
+pub(super) fn expect(db: &Connection, draft: &str, now: i64) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO attempts(internet_id,draft,revision,tid,participants,started)
+        SELECT s.internet_id,s.draft,-1,o.tid,'[]',?2 FROM draft_copies s JOIN origins o ON o.id=s.draft WHERE s.draft=?1",
+        params![draft, now],
     )?;
     Ok(())
 }
@@ -86,22 +103,108 @@ pub(super) fn attempt(db: &Connection, internet_id: &str) -> Result<Option<Attem
 }
 
 pub(super) fn observe(db: &Connection, account: &Account, m: &Message) -> Result<()> {
-    if matches!(m.folder.as_str(), "drafts" | "spam" | "trash") {
+    let own = address::own(account, &m.from).is_some();
+    let hidden = matches!(m.folder.as_str(), "drafts" | "spam" | "trash");
+    // Gmail files mail to oneself in the inbox. Elsewhere the user may call a label anything.
+    let labelled = account.provider == Provider::Gmail && m.labels.iter().any(|l| l == "SENT");
+    let sent = own && !hidden && !is_draft(m) && (m.folder == "sent" || labelled);
+    let ours = own || m.folder == "drafts" || m.internet_id.ends_with(DOMAIN);
+    let copy = if ours && !drafts::local_only(account) {
+        drafts::sighted(db, m, sent)?
+    } else {
+        None
+    };
+    if hidden {
         return Ok(());
     }
-    if address::own(account, &m.from).is_none() {
+    if !own {
         return answer(db, m);
     }
-    sent_copy(db, m)
+    match attempt(db, copy.as_deref().unwrap_or(&m.internet_id))? {
+        Some(a) if a.revision >= 0 => sent_copy(db, &a, m),
+        // Drafts get moved too. Only Sent tells whether somebody has sent one.
+        Some(a) if sent || a.sent_at.is_some() => copy_sent(db, account, &a, m),
+        _ => Ok(()),
+    }
+}
+fn is_draft(m: &Message) -> bool {
+    m.labels.iter().any(|l| l.eq_ignore_ascii_case("draft"))
 }
 /// Our own message under a Message-ID we sent. Not only in Sent: mail to oneself is filed in the
 /// inbox, and Sent copies get moved.
-pub(super) fn sent_copy(db: &Connection, m: &Message) -> Result<()> {
-    let draft = m.labels.iter().any(|l| l.eq_ignore_ascii_case("draft"));
-    match attempt(db, &m.internet_id)? {
-        Some(a) if a.started.is_some() && !draft => deliver(db, &a, Some((&m.thread_id, m.at))),
-        _ => Ok(()),
+pub(super) fn sent_copy(db: &Connection, a: &Attempt, m: &Message) -> Result<()> {
+    if a.started.is_none() || is_draft(m) {
+        return Ok(());
     }
+    deliver(db, a, Some((&m.thread_id, m.at)))
+}
+/// Another client sent the copy of a draft. It may have changed it first, and there may be a later
+/// edit here. A waiting message is done only if exactly its content went out.
+fn copy_sent(db: &Connection, account: &Account, a: &Attempt, m: &Message) -> Result<()> {
+    let copy = Some((m.thread_id.as_str(), m.at));
+    let local = db
+        .query_row(
+            "SELECT payload,EXISTS(SELECT 1 FROM outbox WHERE id=?1) FROM drafts WHERE id=?1 AND conflict<>3",
+            [&a.draft],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    let Some((payload, queued)) = local else {
+        return deliver(db, a, copy);
+    };
+    let mut d: Draft = parse(&payload)?;
+    if content(db, m)?.is_some_and(|c| fingerprint::known(&[fingerprint::of(&d)], &c)) {
+        if !queued {
+            // Nobody has asked for the reminder yet.
+            d.remind_at = None;
+        }
+        prepare(db, &a.internet_id, &d, &address::all_own(account))?;
+        db.execute(
+            "UPDATE outbox SET internet_id=?1 WHERE id=?2 AND state<>'submitted'",
+            params![a.internet_id, d.id],
+        )?;
+        return match attempt(db, &a.internet_id)? {
+            Some(a) => deliver(db, &a, copy),
+            None => Ok(()),
+        };
+    }
+    if a.sent_at.is_none() {
+        // Whoever queues it again has been told.
+        db.execute(
+            "UPDATE outbox SET state='uncertain' WHERE id=?1 AND state='queued'",
+            [&d.id],
+        )?;
+    }
+    db.execute(
+        "UPDATE attempts SET tid=?1,sent_at=?2,confirmed=1 WHERE internet_id=?3",
+        params![m.thread_id, m.at, a.internet_id],
+    )?;
+    Ok(())
+}
+/// A cached message as the draft it was, to compare the two. `None` if parts of it are missing. Its
+/// files have their own table.
+pub(super) fn content(db: &Connection, m: &Message) -> Result<Option<Draft>> {
+    if m.labels.iter().any(|l| l == "spoke:body-unavailable") {
+        return Ok(None);
+    }
+    let mut attachments = m.attachments.clone();
+    for (position, file) in attachments.iter_mut().enumerate() {
+        let bytes: Option<Vec<u8>> = db
+            .prepare_cached("SELECT data FROM files WHERE uid=?1 AND position=?2")?
+            .query_row(params![m.id, position as i64], |r| r.get(0))
+            .optional()?;
+        let Some(bytes) = bytes else { return Ok(None) };
+        file.data = STANDARD.encode(bytes);
+    }
+    Ok(Some(Draft {
+        to: m.to.join(", "),
+        cc: m.cc.join(", "),
+        bcc: m.bcc.join(", "),
+        subject: m.subject.clone(),
+        body: m.body.clone(),
+        attachments,
+        ..Draft::default()
+    }))
 }
 
 /// Records that this exact message went out. `copy` is the thread and time of the provider's copy.
@@ -123,10 +226,11 @@ pub(super) fn deliver(db: &Connection, a: &Attempt, copy: Option<(&str, i64)>) -
     {
         drafts::bury(db, &a.draft)?;
     }
-    // One reminder per draft. It follows the newest version that went out.
+    // One reminder per draft. It follows the newest version that went out, and the last time it did.
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM attempts WHERE draft=?1 AND revision>?2 AND sent_at IS NOT NULL)",
-        params![a.draft, a.revision],
+        "SELECT EXISTS(SELECT 1 FROM attempts WHERE draft=?1 AND (revision>?2 OR revision=?2 AND sent_at>?3)
+            AND sent_at IS NOT NULL)",
+        params![a.draft, a.revision, at],
         |r| r.get(0),
     )? {
         return Ok(());

@@ -39,8 +39,15 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | changes | since:Long | {version:Long,keys:ThreadKey[],reset:Bool} |
 | remove | accountId, discardUnsent?:Bool | null, error unsent requires explicit confirmation. Then remove tokens. |
 | connect | provider (gmail or graph), token:String, expectedId?:String | Account verified by profile. Token lives only in memory. |
-| sync | accountId, token:String | {more:Bool,changed:Int} for one bounded page. |
+| sync | accountId, token:String | {more:Bool,changed:Int,incomplete?:Bool,partial?:Bool} for one page. Graph checks overdue inbox mail first, then continues the saved folder rotation. A partial result means one folder failed while other folders can still load. |
+| backgroundSync | accountId, token:String | Same response as sync. Call once per mailbox per background wake. Checks the inbox before resuming other folders, using up to eight pages and a 20-second HTTP budget. Commits each completed page separately. A write interrupted after dispatch can require reconciliation. |
 | remoteSearch | accountId, token:String, query:String | {more:Bool,changed:Int}. Relist after merge. |
+| chatgpt | accountId, action, action-specific fields | [ChatGPT sign-in and sample requests](chatgpt-api.md), desktop only |
+| handoff | action, action-specific fields | [Claude Code connector](handoff-api.md), desktop only |
+| getAI | accountId | Mailbox settings with route and pre-draft preferences |
+| setPredraft | accountId, enabled, paused, dailyLimit, excludedSenders | null. Requires local assistance and a limit of 0–100 per day |
+| predraft | accountId, threadId | Proposal when eligible. Does not create a draft or change the mailbox |
+| searchFilters | accountId, text | Interpreted search, for display before use |
 | setLocalAI | accountId, enabled:Bool | null. Only after consent. |
 | suggest | accountId, threadId, instruction:String, draft:Draft | Suggestion below. Do not apply automatically. |
 | summary | accountId, threadId | Suggestion |
@@ -56,6 +63,16 @@ For first-run smoke tests, use an isolated directory. Call sample, list(limit 2)
 
 Use `draftRows` with an optional accountId, limit and offset to get compact rows, with no body or attachment bytes. Use `openDraft` with accountId and draftId for the full editable draft. Resolve the sender with `identity` using accountId and draft. A `chooseSender` response requires an explicit authorized sender on a new compose call. Use `signature` with accountId and text to update future drafts.
 
-`deliveryIssues` with accountId returns drafts with upload problems, uncertain sends and earlier sends for a draft that has been edited. A conflicting draft can be kept as an additional copy with `keepLocal`, or discarded locally with `discard`. Resolve both using accountId and draftId. `retryDraft` retries sync after a transient error.
+`deliveryIssues` with accountId returns drafts with upload problems, uncertain sends and earlier sends for a draft that has been edited. A conflicting draft can be kept as an additional copy with `keepLocal`, or discarded locally with `discard`. Resolve both using accountId and draftId. `retryDraft` retries sync after a transient error. The `missing` state means the provider no longer has the draft. It may have been sent or deleted elsewhere. Advise checking Sent. Keep the local copy editable, even after a restart. Create another copy only when the user explicitly chooses **Upload again** with `retryDraft`. A `rejected` draft remains editable. Another edit may fix it. An `unconfirmed` upload may already have succeeded and gets a lookup before any new write.
 
 Once the provider might have accepted a send, never offer undo. A negative Sent lookup is inconclusive. To return a specific unconfirmed message to editing, warn about duplicate delivery, then pass accountId, draftId, internetId and confirmed=true to `abandon` after explicit confirmation. A later Sent match can still appear as an earlier send. The `submitted` state covers acceptance by the provider or a confirmed match. It does not guarantee receipt.
+
+## Proposal review
+
+A suggestion returns a proposalId, expiresAt, revision, sourceIds, message and text. Show the message on its own if the editor keeps the signature and quote separately. The text field contains a full replacement body. Never append both fields.
+
+Before accepting a suggestion, submit the latest draft with accountId and proposalId to `checkSuggestion`. This checks consent, current recipients, draft and thread state without saving. If the draft changes during the call, discard the result. After applying the reviewed body locally, save with a new revision and call `cancelSuggestion` with accountId and proposalId. On dismissal call the same cancellation operation without changing the draft. Alternatively, `applySuggestion` checks and persists the complete draft with its files, increments its revision and returns it. An optional editedBody replaces the suggested message. No suggestion authorizes sending.
+
+## Instrumented builds
+
+Only builds compiled with the Rust `benchmark` feature accept `benchmarkSeed` and `benchmarkBackfill`. Seeding requires an empty store and creates two synthetic accounts with 25,000 messages each by default. Tests can pass `perAccount` in the range 1–25,000. The response reports `messages`, `pageSize` and `anchor`. A backfill call with `accountId` applies one page of older mail through the sync commit path and reports `next`, `messages`, `waitNs` and `holdNs`. Timing values cover the state lock. The success envelope also carries `engineNs` for time inside the Rust command, before response serialization. Shipping builds use the normal library compiled without the feature.

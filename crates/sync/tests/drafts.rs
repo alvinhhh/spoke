@@ -26,6 +26,7 @@ fn known(provider: Provider) -> RemoteDraft {
 /// The reply to a successful write or a check of the draft above.
 fn current(provider: Provider) -> Value {
     match provider {
+        Provider::Imap | Provider::Pop3 => unreachable!("HTTP provider fixture"),
         Gmail => json!({"id":"d1","message":{"id":"m1","labelIds":["DRAFT"]}}),
         Graph => json!({"id":"d1","isDraft":true,"@odata.etag":TAG,
             "bccRecipients":[{"emailAddress":{"address":"AUDIT@example.test"}},{"emailAddress":{"address":"legal@example.test"}}]}),

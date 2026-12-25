@@ -91,7 +91,7 @@ pub fn enabled(m: &Mailbox) -> Result<bool> {
     Ok(settings(m)?.route == Route::Local)
 }
 
-fn require(m: &Mailbox) -> Result<Settings> {
+pub(crate) fn require(m: &Mailbox) -> Result<Settings> {
     let s = settings(m)?;
     if s.route != Route::Local || s.account_id != m.account.id {
         return Err(Error::Denied);
@@ -104,26 +104,50 @@ fn styles(m: &Mailbox) -> Result<Vec<StyleProfile>> {
 }
 
 fn conversation(m: &Mailbox, thread_id: Option<&str>) -> Result<Vec<Message>> {
-    Ok(thread_id.map(|id| m.thread(id)).transpose()?.unwrap_or_default())
+    Ok(thread_id
+        .map(|id| m.thread(id))
+        .transpose()?
+        .unwrap_or_default())
 }
 
-/// Accepts edits that are not saved yet, but never at the cost of saved work.
-/// Clients leave attachments out when they ask for a suggestion, so a copy
-/// without them at the same revision is not the whole draft.
-fn whole(m: &Mailbox, draft: &Draft) -> Result<()> {
-    let Some(saved) = m.draft(&draft.id)? else {
-        return Ok(());
-    };
-    let text = |d: &Draft| [&d.body, &d.to, &d.cc, &d.bcc].map(String::clone);
-    let complete = text(&saved) == text(draft)
-        && saved
-            .attachments
-            .iter()
-            .all(|file| draft.attachments.contains(file));
-    if saved.revision > draft.revision || saved.revision == draft.revision && !complete {
-        return Err(Error::Conflict);
+/// Runs every check on a suggestion against the stored thread and returns the
+/// draft it would produce. Nothing is saved or used up.
+fn review(
+    m: &Mailbox,
+    s: &Settings,
+    suggestion: &Suggestion,
+    draft: &Draft,
+    clock: i64,
+) -> Result<Draft> {
+    if draft.account_id != m.account.id {
+        return Err(Error::WrongAccount);
     }
-    Ok(())
+    m.sender(draft)?;
+    // Edits may be unsaved, but an older copy must not replace saved text.
+    if let Some(saved) = m.draft(&draft.id)? {
+        let same = saved.body == draft.body
+            && saved.to == draft.to
+            && saved.cc == draft.cc
+            && saved.bcc == draft.bcc;
+        if saved.revision > draft.revision || saved.revision == draft.revision && !same {
+            return Err(Error::Conflict);
+        }
+    }
+    // Read the thread again. Mail may have arrived during the review.
+    let messages = conversation(m, draft.thread_id.as_deref())?;
+    Ok(suggestion.apply(s, &m.account, &messages, draft, clock)?)
+}
+
+/// Clients leave files out when they ask for a suggestion. Saving such a copy
+/// at the same revision would delete them from the draft.
+fn keeps_files(m: &Mailbox, draft: &Draft) -> Result<bool> {
+    Ok(m.draft(&draft.id)?.is_none_or(|saved| {
+        saved.revision < draft.revision
+            || saved
+                .attachments
+                .iter()
+                .all(|file| draft.attachments.contains(file))
+    }))
 }
 
 /// The reply that the composer would open for the latest message. Composing it
@@ -153,10 +177,9 @@ fn predraft(m: &Mailbox, thread_id: String, clock: i64) -> Result<Value> {
     let latest = messages.iter().rev().find(|x| x.folder != "drafts");
     let latest = latest.ok_or(Error::Unavailable)?;
     let mut proposals = Proposals::load(m)?;
-    let started = m.drafts()?.iter().any(|d| {
-        d.thread_id.as_ref() == Some(&thread_id)
-            && !spoke_ai::message_text(&m.account, &d.body).trim().is_empty()
-    });
+    let started = m.has_written_reply(&thread_id, |body| {
+        !spoke_ai::message_text(&m.account, body).trim().is_empty()
+    })?;
     if started || proposals.closed.contains(&latest.id) {
         return Err(Error::Unavailable);
     }
@@ -273,6 +296,18 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
             m.set(PROPOSALS, &proposals)?;
             return Ok(view);
         }
+        CheckSuggestion {
+            account_id,
+            proposal_id,
+            draft,
+        } => {
+            let m = state.store.mailbox(&account_id)?;
+            let s = require(m)?;
+            let proposals = Proposals::load(m)?;
+            let proposal = proposals.open.iter().find(|p| p.id == proposal_id);
+            let suggestion = &proposal.ok_or(Error::Unavailable)?.suggestion;
+            review(m, &s, suggestion, &draft, clock)?;
+        }
         ApplySuggestion {
             account_id,
             proposal_id,
@@ -281,22 +316,18 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
         } => {
             let m = state.store.mailbox(&account_id)?;
             let s = require(m)?;
-            if draft.account_id != account_id {
-                return Err(Error::WrongAccount);
-            }
-            m.sender(&draft)?;
             let mut proposals = Proposals::load(m)?;
             let mut suggestion = proposals.take(&proposal_id)?.suggestion;
-            whole(m, &draft)?;
             if let Some(body) = edited_body {
                 if body.trim().is_empty() {
                     return Err(Error::Invalid);
                 }
                 suggestion.body = body;
             }
-            // Read the thread again. Mail may have arrived during the review.
-            let messages = conversation(m, draft.thread_id.as_deref())?;
-            let updated = suggestion.apply(&s, &m.account, &messages, &draft, clock)?;
+            let updated = review(m, &s, &suggestion, &draft, clock)?;
+            if !keeps_files(m, &draft)? {
+                return Err(Error::Conflict);
+            }
             m.save(&updated, clock)?;
             proposals.open.retain(|p| match &p.draft_id {
                 Some(id) => *id != draft.id,
@@ -372,6 +403,7 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
             // Waiting text may already use the greeting.
             m.clear(PROPOSALS)?;
         }
+        GetAI { account_id } => return value(&settings(state.store.mailbox(&account_id)?)?),
         GetStyle { account_id } => {
             let all = styles(state.store.mailbox(&account_id)?)?;
             let Some(latest) = all.last() else {
@@ -604,7 +636,10 @@ mod tests {
         assert_eq!(apply(&mut state, NOW, &id, &twin), Err(Error::Conflict));
 
         deliver(&mut state, vendor("q3", "That offer no longer stands."));
-        assert_eq!(apply(&mut state, NOW + 2, &id, &draft), Err(Error::Conflict));
+        assert_eq!(
+            apply(&mut state, NOW + 2, &id, &draft),
+            Err(Error::Conflict)
+        );
         assert!(saved(&state).is_empty());
         let again = suggest(&mut state, &draft, HOLD).unwrap();
         assert_eq!(
@@ -612,6 +647,70 @@ mod tests {
             "Could you please hold the corrected quote through Friday?"
         );
         assert_eq!(again["sourceIds"], json!([]));
+    }
+
+    #[test]
+    fn a_check_reports_what_applying_would_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ready(&dir);
+        let mut draft = compose(&state, "work", "quote");
+        draft.revision = 1;
+        draft.attachments = vec![Attachment {
+            name: "plan.txt".into(),
+            mime: "text/plain".into(),
+            data: "cGxhbg==".into(),
+        }];
+        let m = state.store.mailbox("work").unwrap();
+        m.save(&draft, NOW).unwrap();
+        let id = suggest(&mut state, &draft, HOLD).unwrap()["proposalId"].clone();
+        let check = |state: &mut State, clock, account: &str, draft: &Draft| {
+            let input = json!({"op":"checkSuggestion","accountId":account,
+                "proposalId":id,"draft":draft});
+            at(state, clock, input)
+        };
+        let stored = |state: &State| {
+            let m = state.store.mailbox("work").unwrap();
+            m.get::<Value>(PROPOSALS).unwrap()
+        };
+        let before = stored(&state);
+        // It can be repeated, and a copy without files is enough to check.
+        let light = Draft {
+            attachments: vec![],
+            ..draft.clone()
+        };
+        for copy in [&draft, &light, &draft] {
+            assert_eq!(check(&mut state, NOW + 1, "work", copy), Ok(Value::Null));
+        }
+        let typed = Draft {
+            body: "Typed during the check".into(),
+            revision: 2,
+            ..draft.clone()
+        };
+        let unsaved = Draft {
+            body: "Typed during the check".into(),
+            ..draft.clone()
+        };
+        for copy in [&typed, &unsaved] {
+            let result = check(&mut state, NOW + 1, "work", copy);
+            assert_eq!(result, Err(Error::Conflict));
+        }
+        let late = check(&mut state, NOW + 900, "work", &draft);
+        assert_eq!(late, Err(Error::Conflict));
+        assert!(check(&mut state, NOW + 1, "personal", &draft).is_err());
+        assert_eq!(stored(&state), before);
+        assert_eq!(saved(&state), [draft.clone()]);
+
+        // New mail and withdrawn consent both end it.
+        deliver(&mut state, vendor("q3", "One more thing."));
+        let stale = check(&mut state, NOW + 2, "work", &draft);
+        assert_eq!(stale, Err(Error::Conflict));
+        run(
+            &mut state,
+            json!({"op":"setLocalAI","accountId":"work","enabled":false}),
+        );
+        let denied = check(&mut state, NOW + 2, "work", &draft);
+        assert_eq!(denied, Err(Error::Denied));
+        assert_eq!(saved(&state), [draft]);
     }
 
     #[test]
@@ -644,7 +743,7 @@ mod tests {
         };
         store(&state, &newer);
         assert_eq!(apply(&mut state, NOW, &id, &draft), Err(Error::Conflict));
-        assert_eq!(saved(&state), [newer.clone()]);
+        assert_eq!(saved(&state).as_slice(), std::slice::from_ref(&newer));
         let updated = apply(&mut state, NOW, &id, &newer).unwrap();
         assert_eq!(updated.revision, 3);
         assert_eq!(updated.attachments, draft.attachments);
@@ -777,9 +876,7 @@ mod tests {
         let mut edit = maya.clone();
         edit["greeting"] = json!("hi");
         edit["examples"] = json!([]);
-        let request = |profile: &Value, account: &str| {
-            json!({"op":"editStyle","accountId":account,"profile":profile})
-        };
+        let request = |profile: &Value, account: &str| json!({"op":"editStyle","accountId":account,"profile":profile});
         let edited = run(&mut state, request(&edit, "work"));
         assert_eq!(edited["greeting"], "hi");
         assert_eq!(edited["examples"], maya["examples"]);
@@ -851,7 +948,10 @@ mod tests {
             ..vendor("w9", "Could you also confirm the venue?")
         };
         deliver(&mut state, mail);
-        assert_eq!(at(&mut state, NOW + 2, ask.clone()), Err(Error::Unavailable));
+        assert_eq!(
+            at(&mut state, NOW + 2, ask.clone()),
+            Err(Error::Unavailable)
+        );
         let m = state.store.mailbox_mut("work").unwrap();
         m.discard(&updated.id).unwrap();
         let next = at(&mut state, NOW + 2, ask.clone()).unwrap();

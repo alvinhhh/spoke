@@ -1,0 +1,820 @@
+//! One call of `page`: what changed comes first, then older mail, newest first.
+use super::{
+    content::{MAX_MESSAGE, Place, Source, revision},
+    cursor::{Folder, Gone, State},
+    folders,
+    session::{Item, Mark, Session, accept},
+    uids::Uids,
+};
+use crate::{Coverage, Error, Result, coverage::Budget};
+use spoke_model::{Message, Page};
+use std::{
+    collections::{HashMap, HashSet},
+    io::{Read, Write},
+};
+
+/// IMAP destinations in which all potential copies have been enumerated.
+/// Older or invalid cursors never authorize a merge on a partial pass.
+pub fn covered(cursor: &str) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct Inventory {
+        complete: Vec<String>,
+    }
+    serde_json::from_str::<Inventory>(cursor)
+        .map(|i| i.complete)
+        .unwrap_or_default()
+}
+
+/// Content loaded by one call. A single message of the largest size still fits.
+const CALL_BYTES: u64 = MAX_MESSAGE as u64;
+/// Messages loaded by one command. Those that arrived are kept if it is cut off.
+const BATCH: usize = 20;
+const BATCH_BYTES: u64 = 4 * 1024 * 1024;
+/// Messages taken from a folder when it is opened for the first time.
+const FIRST: usize = 16;
+/// Folders opened for the first time by one call, unless nothing else is left.
+const STARTS: usize = 3;
+/// Bounds the round trips of one call.
+const VISITS: usize = 20;
+/// A long backlog should not postpone recovery indefinitely.
+const COOLDOWN: u8 = 3;
+const MAX_FOLDERS: usize = 400;
+const MAX_REMOVED: usize = 2000;
+
+fn retryable(error: Error) -> bool {
+    matches!(
+        error,
+        Error::Offline | Error::Server | Error::Protocol | Error::TooLarge
+    )
+}
+
+/// What this call knows about a folder, next to its state in the cursor.
+#[derive(Default)]
+struct Now {
+    title: String,
+    mark: Option<Mark>,
+    /// Its state differs from the last visit.
+    due: bool,
+    /// It cannot be opened at the moment.
+    shut: bool,
+    returned: usize,
+    /// Messages that could not be loaded.
+    failed: Uids,
+}
+
+struct Run<'a, S> {
+    session: Session<S>,
+    account: &'a str,
+    state: State,
+    now: Vec<Now>,
+    open: Option<usize>,
+    skip_failing: bool,
+    room: usize,
+    bytes: u64,
+    budget: Budget,
+    page: Page,
+    limited: bool,
+    failure: Option<Error>,
+    /// No removals may be inferred from a failed folder inventory.
+    inventoried: bool,
+    /// There is something to keep, so an error can wait for the next call.
+    progress: bool,
+}
+
+pub(super) fn page<S: Read + Write>(
+    session: Session<S>,
+    account: &str,
+    state: State,
+    limit: u16,
+    skip_failing: bool,
+) -> Result<(Page, Coverage)> {
+    let mut run = Run {
+        session,
+        account,
+        state,
+        now: Vec::new(),
+        open: None,
+        skip_failing,
+        room: limit.clamp(1, 100).into(),
+        bytes: CALL_BYTES,
+        budget: Budget::default(),
+        page: Page::default(),
+        limited: false,
+        failure: None,
+        inventoried: false,
+        progress: false,
+    };
+    let result = run.work();
+    if let Err(e) = result
+        && !run.progress
+    {
+        return Err(e);
+    }
+    run.finish(result.is_ok())
+}
+
+impl<S: Read + Write> Run<'_, S> {
+    fn work(&mut self) -> Result<()> {
+        self.folders()?;
+        self.inventoried = true;
+        let mut starts = STARTS;
+        for _ in 0..VISITS {
+            if self.room == 0 || self.bytes == 0 {
+                break;
+            }
+            let Some(i) = self.choose(starts > 0) else {
+                break;
+            };
+            let first = self.state.folders[i].mark.is_none();
+            if first && i > 0 {
+                starts = starts.saturating_sub(1);
+            }
+            let cooling = self.state.folders[i].cooldown > 0;
+            match self.visit(i, first) {
+                Ok(()) => self.state.folders[i].cooldown = 0,
+                Err(e) if self.session.lost => {
+                    self.state.folders[i].cooldown = COOLDOWN;
+                    self.limited = true;
+                    // Persist a change in order only once. With no other work
+                    // left, surface the error so the caller can retry content.
+                    if !cooling && retryable(e) {
+                        self.progress |= self.choose(true).is_some_and(|next| next != i);
+                    }
+                    return Err(e);
+                }
+                // One folder that cannot be read must not keep the others from syncing.
+                Err(e) if i > 0 || (retryable(e) && self.replacing(i)) => {
+                    self.now[i].shut = true;
+                    self.limited = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.failure.map_or(Ok(()), Err)
+    }
+
+    fn replacing(&self, i: usize) -> bool {
+        let folder = &self.state.folders[i];
+        folder.mark.is_none() && self.state.gone.iter().any(|g| g.name == folder.name)
+    }
+
+    fn visit(&mut self, i: usize, first: bool) -> Result<()> {
+        if (self.now[i].due || self.open != Some(i)) && !self.refresh(i)? {
+            return Ok(());
+        }
+        let count = if first { FIRST } else { self.room };
+        let picks = self.picks(i, count.min(self.room));
+        self.deliver(i, &picks)
+    }
+
+    /// Lists the folders and finds those that changed since the last call.
+    fn folders(&mut self) -> Result<()> {
+        let mut listed = folders::arrange(self.session.list()?);
+        self.limited = listed.len() > MAX_FOLDERS;
+        listed.truncate(MAX_FOLDERS);
+        let mut known = std::mem::take(&mut self.state.folders);
+        for mailbox in listed {
+            let at = known.iter().position(|f| f.name == mailbox.name);
+            let folder = at.map_or_else(|| Folder::named(&mailbox.name), |at| known.remove(at));
+            self.state.folders.push(folder);
+            self.now.push(Now {
+                title: mailbox.folder,
+                ..Now::default()
+            });
+        }
+        let count = self.state.folders.len();
+        self.state.folders.extend(known);
+        let mut marks = self.marks()?;
+        let missing = self.state.folders.split_off(count);
+        for (folder, mark) in missing.into_iter().zip(marks.split_off(count)) {
+            // A server can leave out a folder for a while. Only a refusal to open it
+            // shows that it is gone.
+            if matches!(mark, Err(Error::NotFound | Error::Forbidden)) {
+                self.lose(&folder.name, folder.validity, folder.have);
+            } else {
+                self.limited = true;
+                self.state.folders.push(folder);
+                self.now.push(Now {
+                    shut: true,
+                    ..Now::default()
+                });
+            }
+        }
+        let round = std::mem::take(&mut self.state.idle);
+        self.state.turn = self.state.turn.wrapping_add(round.into());
+        let turn = self.state.turn as usize % count;
+        for (i, mark) in marks.into_iter().enumerate() {
+            let (folder, now) = (&mut self.state.folders[i], &mut self.now[i]);
+            now.mark = mark.ok();
+            let Some(mark) = now.mark else {
+                self.limited = true;
+                now.shut = i > 0 || folder.defer_status;
+                now.due = !now.shut;
+                continue;
+            };
+            let empty = folder.have.is_empty() && folder.want.is_empty();
+            if mark.messages == 0 && empty {
+                folder.mark = Some(mark);
+                folder.cooldown = 0;
+                continue;
+            }
+            // Without numbered changes a flag can change unnoticed. Each round looks
+            // at the inbox and at one other folder in turn.
+            folder.check |= round && mark.modseq == 0 && !empty && (i == 0 || i == turn);
+            now.due = folder.mark != Some(mark) || folder.check;
+        }
+        Ok(())
+    }
+
+    /// STATUS normally takes one pipeline. If the server closes it, no tag
+    /// identifies the culprit. Probe separately on the next connection, then
+    /// leave just the interrupted folder out for the rest of this round.
+    fn marks(&mut self) -> Result<Vec<Result<Mark>>> {
+        let folders = &mut self.state.folders;
+        let mut marks = vec![Err(Error::Protocol); folders.len()];
+        let mut batch = Vec::new();
+        for (i, folder) in folders.iter_mut().enumerate() {
+            if folder.defer_status && !self.state.idle {
+                continue;
+            }
+            if self.state.isolate || folder.defer_status {
+                match self.session.marks(&[&folder.name]) {
+                    Ok(result) => {
+                        marks[i] = result[0];
+                        folder.defer_status = false;
+                    }
+                    Err(e) => {
+                        if retryable(e) {
+                            folder.defer_status = true;
+                            self.progress = folders.iter().any(|f| !f.defer_status);
+                            self.limited = true;
+                        }
+                        return Err(e);
+                    }
+                }
+            } else {
+                batch.push(i);
+            }
+        }
+        self.state.isolate = false;
+        if !batch.is_empty() {
+            let names: Vec<_> = batch.iter().map(|&i| folders[i].name.as_str()).collect();
+            match self.session.marks(&names) {
+                Ok(result) => {
+                    for (i, mark) in batch.into_iter().zip(result) {
+                        marks[i] = mark;
+                    }
+                }
+                Err(e) => {
+                    if retryable(e) && folders.len() > 1 {
+                        self.state.isolate = true;
+                        self.progress = true;
+                        self.limited = true;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(marks)
+    }
+
+    /// The folder to continue with: changes first, then folders that were never
+    /// opened, then the folder whose next older message is likely the newest.
+    fn choose(&self, start: bool) -> Option<usize> {
+        let folders = self.state.folders.iter().zip(&self.now).enumerate();
+        folders
+            .filter(|(_, (_, now))| !now.shut)
+            .filter_map(|(i, (folder, now))| {
+                let new = folder.mark.is_none();
+                let older = folder.front.map_or(i64::MIN, i64::saturating_neg);
+                let rank = if now.due && (i == 0 || !new) {
+                    (0, 0)
+                } else if !folder.news().minus(&now.failed).is_empty() {
+                    (1, 0)
+                } else if now.due && start {
+                    (2, 0)
+                } else if !folder.want.minus(&now.failed).is_empty() {
+                    (3, older)
+                } else if now.due {
+                    (4, 0)
+                } else {
+                    return None;
+                };
+                Some(((folder.cooldown, rank), i))
+            })
+            .min()
+            .map(|(_, i)| i)
+    }
+
+    fn picks(&self, i: usize, count: usize) -> Vec<u32> {
+        let (folder, failed) = (&self.state.folders[i], &self.now[i].failed);
+        let news = folder.news();
+        let older = folder.want.minus(&news).minus(failed);
+        let news = news.minus(failed);
+        news.newest().chain(older.newest()).take(count).collect()
+    }
+
+    /// Opens a folder and compares its messages and flags with those in the cursor.
+    /// Returns `false` if it cannot be opened.
+    fn refresh(&mut self, i: usize) -> Result<bool> {
+        let due = std::mem::take(&mut self.now[i].due);
+        let name = self.state.folders[i].name.clone();
+        self.open = None;
+        let now = match self.session.open(&name, false)? {
+            Ok(now) => now,
+            // Listed, but not open to this user.
+            Err(Error::NotFound | Error::Forbidden) if i > 0 => {
+                self.now[i].shut = true;
+                self.limited = true;
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        self.open = Some(i);
+        if self.state.folders[i].validity != now.validity {
+            // The server numbered the messages again, so the old IDs mean nothing.
+            let new = Folder {
+                validity: now.validity,
+                ..Folder::named(&name)
+            };
+            let old = std::mem::replace(&mut self.state.folders[i], new);
+            self.lose(&name, old.validity, old.have);
+        }
+        let folder = &self.state.folders[i];
+        // After a restored backup, known UIDs can belong to other messages.
+        let restored = (now.next > 0 && now.next < folder.next) || now.modseq < folder.modseq;
+        let known = folder.have.len() + folder.want.len();
+        let moved = now.next != folder.next || now.next == 0;
+        let mut whole = true;
+        if restored || moved || known != u64::from(self.session.exists) {
+            whole = self.compare(i, restored)?;
+        }
+        self.flags(i, now.modseq, due, restored)?;
+        let folder = &mut self.state.folders[i];
+        folder.check = false;
+        if whole {
+            folder.next = now.next;
+            folder.mark = self.now[i].mark.or(folder.mark);
+        } else {
+            // The folder still looks changed, so the next call compares it again.
+            folder.mark = None;
+            self.limited = true;
+        }
+        Ok(true)
+    }
+
+    /// Finds messages that are new or gone. The full list is only read if the number
+    /// of messages does not add up. Returns whether the server listed all of them.
+    fn compare(&mut self, i: usize, restored: bool) -> Result<bool> {
+        let folder = &self.state.folders[i];
+        let (validity, name) = (folder.validity, folder.name.clone());
+        let known = folder.have.or(&folder.want);
+        let mut all = Uids::default();
+        let mut whole = true;
+        if self.session.exists > 0 {
+            if let Some(top) = known.max().filter(|_| !restored) {
+                let new = self.above(top, u64::MAX)?;
+                // Without a new message, the matching size can be a coincidence.
+                if !new.is_empty() {
+                    all = known.or(&new);
+                }
+            }
+            if all.len() != u64::from(self.session.exists) {
+                (all, whole) = self.everything(&known)?;
+            }
+        }
+        if !whole {
+            all = all.or(&known);
+        }
+        let folder = &mut self.state.folders[i];
+        let lost = folder.have.minus(&all);
+        folder.have = folder.have.and(&all);
+        let want = all.minus(&folder.have);
+        self.progress |= want != folder.want;
+        folder.want = want;
+        if restored {
+            folder.stale = folder.have.clone();
+        }
+        for set in [
+            &mut folder.stale,
+            &mut folder.unseen,
+            &mut folder.flagged,
+            &mut folder.deleted,
+        ] {
+            *set = set.and(&folder.have);
+        }
+        self.lose(&name, validity, lost);
+        Ok(whole)
+    }
+
+    /// Lists the messages above a UID. Some servers cut off a long result without saying
+    /// so, and return the newest part. The rest is asked for until there are `enough`.
+    fn above(&mut self, uid: u32, enough: u64) -> Result<Uids> {
+        let first = uid.saturating_add(1);
+        let mut found = self.session.search(&format!("UID {first}:*"))?.above(uid);
+        while found.len() < enough
+            && let Some(low) = found.min().filter(|&low| low > first)
+        {
+            let older = self.session.search(&format!("UID {first}:{}", low - 1))?;
+            let older = older.above(uid).minus(&found);
+            if older.is_empty() {
+                break;
+            }
+            found = found.or(&older);
+        }
+        Ok(found)
+    }
+
+    /// Lists all messages of the open folder. What an incomplete answer leaves out must
+    /// not count as removed, so the result is compared with the size of the folder.
+    /// Returns `false` with it if they still differ.
+    fn everything(&mut self, known: &Uids) -> Result<(Uids, bool)> {
+        // Mail that arrives during a search is not in its result, so the size counts
+        // that the folder had before.
+        let mut size = u64::from(self.session.exists);
+        let mut all = self.above(0, size)?;
+        if all.len() < size {
+            // The server may not have reported yet that messages were removed.
+            self.session.settle()?;
+            size = self.session.exists.into();
+            all = self.above(0, size)?;
+        }
+        // The size still differs, so ask for the messages that seem to be gone.
+        let gone = known.minus(&all);
+        if all.len() < size
+            && let (Some(first), Some(last)) = (gone.min(), gone.max())
+        {
+            all = all.or(&self.session.existing(first, last, 0)?);
+        }
+        // An empty answer for a folder with messages must not delete all of them.
+        if all.is_empty() && size > 0 {
+            return Err(Error::Protocol);
+        }
+        let whole = all.len() >= size;
+        Ok((all, whole))
+    }
+
+    /// Finds messages whose flags changed. The server either numbers its changes, or
+    /// the current flags are compared with those that were returned.
+    fn flags(&mut self, i: usize, modseq: u64, due: bool, restored: bool) -> Result<()> {
+        let folder = &self.state.folders[i];
+        let before = folder.modseq;
+        let mut stale = folder.stale.clone();
+        if let (Some(first), Some(last)) = (folder.have.min(), folder.have.max()) {
+            if restored {
+                stale = folder.have.clone();
+            } else if before > 0 {
+                if modseq != before {
+                    stale = stale.or(&self.session.existing(first, last, before)?);
+                }
+            } else if due {
+                for (flag, returned) in [
+                    ("UNSEEN", folder.unseen.clone()),
+                    ("FLAGGED", folder.flagged.clone()),
+                    ("DELETED", folder.deleted.clone()),
+                ] {
+                    let current = self.session.search(flag)?;
+                    let current = current.and(&self.state.folders[i].have);
+                    stale = stale.or(&current.differ(&returned));
+                }
+            } else {
+                // Not compared, so changes from now on cannot be told apart yet.
+                return Ok(());
+            }
+        }
+        let folder = &mut self.state.folders[i];
+        folder.stale = stale.and(&folder.have);
+        folder.modseq = modseq;
+        if modseq > 0 {
+            for set in [&mut folder.unseen, &mut folder.flagged, &mut folder.deleted] {
+                *set = Uids::default();
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the given messages of the open folder, as far as the limits allow.
+    fn deliver(&mut self, i: usize, picks: &[u32]) -> Result<()> {
+        if picks.is_empty() {
+            return Ok(());
+        }
+        let set: Uids = picks.iter().copied().collect();
+        let (status, mut items) = Source::items(&mut self.session, &set.to_string())?;
+        let rest = self.session.rest.unwrap_or_default();
+        let refused = accept(status, Error::Server).err();
+        let mut batch: Vec<Item> = Vec::new();
+        let mut bytes = 0;
+        for &uid in picks {
+            let Some(item) = items.remove(&uid) else {
+                match refused {
+                    // The server did not get to it, so the next visit asks again.
+                    _ if uid <= rest => {}
+                    None => self.vanish(i, uid),
+                    // One message can make the server refuse all others with it.
+                    Some(_) if picks.len() > 1 => self.deliver(i, &[uid])?,
+                    Some(_) if self.skip_failing => {
+                        let item = Item {
+                            uid,
+                            ..Item::default()
+                        };
+                        self.outline(i, item)?;
+                    }
+                    Some(e) => self.fail(i, uid, e),
+                }
+                continue;
+            };
+            if item.has("\\Deleted") {
+                self.hide(i, &item);
+                continue;
+            }
+            let size = item.size.unwrap_or_default();
+            if size > MAX_MESSAGE as u64 {
+                self.load(i, std::mem::take(&mut batch))?;
+                bytes = 0;
+                self.outline(i, item)?;
+                continue;
+            }
+            if size > self.bytes {
+                self.bytes = 0;
+                break;
+            }
+            self.bytes -= size;
+            // One message made the page fail repeatedly. The others in its batch only
+            // get through if each is loaded on its own.
+            let alone = self.skip_failing && self.page.messages.len() < BATCH;
+            if bytes + size > BATCH_BYTES || batch.len() == BATCH || alone {
+                self.load(i, std::mem::take(&mut batch))?;
+                bytes = 0;
+            }
+            bytes += size;
+            batch.push(item);
+            if alone {
+                self.load(i, std::mem::take(&mut batch))?;
+                bytes = 0;
+            }
+        }
+        self.load(i, batch)
+    }
+
+    /// Whether the caller gave up on the first message that is still to come.
+    fn stuck(&self) -> bool {
+        self.skip_failing && self.page.messages.is_empty()
+    }
+
+    fn source<'a>(account: &'a str, folder: &'a Folder, now: &'a Now) -> Source<'a> {
+        Source {
+            account,
+            folder: &now.title,
+            name: &folder.name,
+            validity: folder.validity,
+        }
+    }
+
+    fn load(&mut self, i: usize, batch: Vec<Item>) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let order: Vec<u32> = batch.iter().map(|item| item.uid).collect();
+        // The stream may fail for the third time in the content that comes next. Then
+        // the header, which is loaded before, still lets the sync get past it.
+        let mut outline = None;
+        if self.stuck() {
+            let source = Self::source(self.account, &self.state.folders[i], &self.now[i]);
+            outline = Some(source.outline(&mut self.session, &batch[0])?);
+        }
+        let mut waiting: HashMap<u32, (Item, bool)> = batch
+            .into_iter()
+            .map(|item| (item.uid, (item, false)))
+            .collect();
+        let source = Self::source(self.account, &self.state.folders[i], &self.now[i]);
+        let (mut ready, status) = source.load(&mut self.session, &mut waiting);
+        ready.sort_by_key(|(item, _)| order.iter().position(|&uid| uid == item.uid));
+        for (item, message) in ready {
+            self.give(i, &item, message);
+        }
+        let status = match status {
+            Ok(status) => status,
+            Err(e) => {
+                if let Some(message) = outline
+                    && let Some((item, _)) = waiting.remove(&order[0])
+                {
+                    self.give(i, &item, message);
+                }
+                return Err(e);
+            }
+        };
+        let refused = accept(status, Error::Server).map(drop);
+        for uid in &order {
+            let Some((item, empty)) = waiting.remove(uid) else {
+                continue;
+            };
+            match refused {
+                // One message can make the server refuse all others with it.
+                _ if order.len() > 1 => self.load(i, vec![item])?,
+                Ok(()) if !empty => self.vanish(i, *uid),
+                Err(e) if !self.skip_failing && !empty => self.fail(i, *uid, e),
+                _ => self.outline(i, item)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn outline(&mut self, i: usize, item: Item) -> Result<()> {
+        let source = Self::source(self.account, &self.state.folders[i], &self.now[i]);
+        let message = source.outline(&mut self.session, &item)?;
+        self.give(i, &item, message);
+        Ok(())
+    }
+
+    fn give(&mut self, i: usize, item: &Item, message: Message) {
+        let mut message = self.budget.admit(message);
+        message.revision = revision(&message);
+        // It exists, even if the server left it out earlier. If it changed again during
+        // this call, only the last version counts.
+        let folder = &self.state.folders[i];
+        for gone in &mut self.state.gone {
+            if gone.name == folder.name && gone.validity == folder.validity {
+                gone.uids.remove(item.uid);
+            }
+        }
+        self.page.removed.retain(|id| *id != message.id);
+        self.page.messages.retain(|m| m.id != message.id);
+        self.page.messages.push(message);
+        self.now[i].returned += 1;
+        self.note(i, item);
+    }
+
+    /// Another program marked this message as deleted, so it is not shown.
+    fn hide(&mut self, i: usize, item: &Item) {
+        let folder = &self.state.folders[i];
+        if folder.have.contains(item.uid) {
+            let place = Place {
+                name: folder.name.clone(),
+                validity: folder.validity,
+                uid: item.uid,
+            };
+            self.page.removed.push(place.id());
+        }
+        self.note(i, item);
+    }
+
+    /// Remembers that a message was dealt with, and with which flags.
+    fn note(&mut self, i: usize, item: &Item) {
+        let folder = &mut self.state.folders[i];
+        folder.want.remove(item.uid);
+        folder.stale.remove(item.uid);
+        folder.have.insert(item.uid);
+        if folder.have.min() == Some(item.uid) {
+            folder.front = item.date.or(folder.front);
+        }
+        if folder.modseq == 0 {
+            for (set, on) in [
+                (&mut folder.unseen, !item.has("\\Seen")),
+                (&mut folder.flagged, item.has("\\Flagged")),
+                (&mut folder.deleted, item.has("\\Deleted")),
+            ] {
+                if on {
+                    set.insert(item.uid);
+                } else {
+                    set.remove(item.uid);
+                }
+            }
+        }
+        self.room = self.room.saturating_sub(1);
+        self.progress = true;
+    }
+
+    fn vanish(&mut self, i: usize, uid: u32) {
+        let folder = &mut self.state.folders[i];
+        let had = folder.have.contains(uid);
+        folder.forget(uid);
+        let (name, validity) = (folder.name.clone(), folder.validity);
+        if had {
+            self.lose(&name, validity, [uid].into_iter().collect());
+        }
+    }
+
+    fn fail(&mut self, i: usize, uid: u32, e: Error) {
+        self.now[i].failed.insert(uid);
+        self.failure = self.failure.or(Some(e));
+    }
+
+    fn lose(&mut self, name: &str, validity: u32, uids: Uids) {
+        if uids.is_empty() {
+            return;
+        }
+        self.progress = true;
+        self.state.gone.push(Gone {
+            name: name.into(),
+            validity,
+            uids,
+        });
+    }
+
+    /// Reports messages that are gone. When a folder was numbered again, its old
+    /// messages leave in step with the new ones, so it never looks empty meanwhile.
+    /// Returns whether the page limit alone held back any removals.
+    fn release(&mut self) -> bool {
+        // A moved message is gone from one folder and new in another. It is returned
+        // before it is removed, so it does not disappear in between.
+        let mut open = self.state.folders.iter().zip(&self.now);
+        if open.any(|(folder, now)| {
+            let changed = now.due && folder.mark.is_some();
+            !now.shut && (changed || !folder.news().is_empty())
+        }) {
+            return false;
+        }
+        let mut more = false;
+        let mut room = MAX_REMOVED.saturating_sub(self.page.removed.len());
+        for mut gone in std::mem::take(&mut self.state.gone) {
+            let at = self.state.folders.iter().position(|f| f.name == gone.name);
+            let mut held = Uids::default();
+            let mut count = room;
+            if let Some(i) = at {
+                let folder = &self.state.folders[i];
+                if folder.mark.is_none() {
+                    // The new UID list has not been confirmed, even if this
+                    // folder is closed for the rest of the round.
+                    self.limited = true;
+                    self.state.gone.push(gone);
+                    continue;
+                }
+                if folder.validity == gone.validity {
+                    // A restored mailbox can return to its previous validity.
+                    // Keep the old record until its replacement is delivered.
+                    held = gone.uids.and(&folder.want);
+                    gone.uids = gone.uids.minus(&held);
+                } else if self.now[i].due || !folder.want.is_empty() {
+                    count = count.min(self.now[i].returned);
+                    self.now[i].returned -= count.min(gone.uids.len() as usize);
+                }
+            }
+            more |= count == room && gone.uids.len() > room as u64;
+            for uid in gone.uids.take(count) {
+                let place = Place {
+                    name: gone.name.clone(),
+                    validity: gone.validity,
+                    uid,
+                };
+                self.page.removed.push(place.id());
+                room -= 1;
+            }
+            gone.uids = gone.uids.or(&held);
+            if !gone.uids.is_empty() {
+                self.state.gone.push(gone);
+            }
+        }
+        more
+    }
+
+    fn finish(mut self, healthy: bool) -> Result<(Page, Coverage)> {
+        let removals = self.inventoried && self.release();
+        // The caller may apply both lists in any order.
+        let removed: HashSet<&String> = self.page.removed.iter().collect();
+        self.page.messages.retain(|m| !removed.contains(&m.id));
+        let open = self.state.folders.iter().zip(&self.now);
+        let left = open
+            .filter(|(_, now)| !now.shut)
+            .any(|(folder, now)| now.due || !folder.want.is_empty() || !folder.stale.is_empty());
+        // After a failure there can be more that this call did not get to see.
+        let more = left || !healthy || removals;
+        self.limited |= !more && !self.state.gone.is_empty();
+        self.state.idle = !more;
+        if healthy {
+            for folder in &mut self.state.folders {
+                folder.cooldown = folder.cooldown.saturating_sub(1);
+            }
+        }
+        self.state.covered.clear();
+        if healthy && self.inventoried {
+            for (folder, now) in self.state.folders.iter().zip(&self.now) {
+                if !now.shut
+                    && !now.due
+                    && !now.title.is_empty()
+                    && now.mark.is_some()
+                    && folder.mark == now.mark
+                    && folder.want.is_empty()
+                    && folder.stale.is_empty()
+                    && now.failed.is_empty()
+                    && !self.state.gone.iter().any(|gone| gone.name == folder.name)
+                {
+                    self.state.covered.push(now.title.clone());
+                }
+            }
+        }
+        let text = Some(self.state.write()?);
+        if more {
+            self.page.next = text;
+        } else {
+            self.page.cursor = text;
+        }
+        if healthy {
+            self.session.close();
+        }
+        let coverage = Coverage {
+            limited: self.limited,
+            ..Coverage::of(&self.page)
+        };
+        Ok((self.page, coverage))
+    }
+}

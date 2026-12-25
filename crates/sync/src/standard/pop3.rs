@@ -1,0 +1,551 @@
+//! Receives mail over POP3 (RFC 1939) without changing the maildrop.
+//!
+//! There is no DELE. A session that asked for mail also ends without QUIT, because
+//! QUIT lets a server delete what was loaded, or mark it as read, before the caller
+//! has stored it. Without QUIT the server must keep everything (sections 6 and 8).
+//! Message numbers belong to one session, so pages are tracked by unique-id.
+use crate::{
+    Coverage, Error, Result, body_unavailable,
+    coverage::{Budget, placeholder},
+    parse_mime,
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
+use sha2::{Digest, Sha256};
+use spoke_model::{Message, Page};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    io::{self, BufRead, BufReader, Read, Write},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+#[cfg(test)]
+mod tests;
+
+/// Lengths of a status line and a command with their CRLF (RFC 2449, section 4).
+const MAX_STATUS: usize = 512;
+const MAX_COMMAND: usize = 255;
+const MAX_UNIQUE_ID: usize = 70;
+/// Messages that can wait for another try. If more of them fail, the server has a
+/// problem and not the messages.
+const MAX_RETRY: usize = 16;
+/// Changes with the format, so that an unknown cursor starts over.
+const CURSOR: &str = "pop1.";
+
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Of a larger message only the header is loaded. Equals the MIME limit.
+    message: usize,
+    header: usize,
+    /// Mail loaded for a page before the next page takes over.
+    page: usize,
+    listing: usize,
+    /// Older messages of a larger maildrop are left out.
+    messages: u32,
+    /// Time after which a page ends with the messages it has.
+    pause: Duration,
+    /// Time after which the connection is given up.
+    session: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    message: 36 * 1024 * 1024,
+    header: 1024 * 1024,
+    page: 32 * 1024 * 1024,
+    listing: 16 * 1024 * 1024,
+    messages: 100_000,
+    pause: Duration::from_secs(30),
+    session: Duration::from_secs(15 * 60),
+};
+
+/// Signs in and checks that the server can list its mail. Loads no message.
+pub(super) fn probe<S: Read + Write>(io: S, username: &str, secret: &str) -> Result<()> {
+    let mut session = Session::open(io, username, secret, LIMITS)?;
+    session.maildrop("")?;
+    session.quit();
+    Ok(())
+}
+
+/// Loads mail that no earlier page returned, most recent first. Pass `Page.next`,
+/// or else `Page.cursor`, to the next call. An unknown cursor is `Expired`.
+///
+/// A page can be empty and still have a `next`, after one message broke the
+/// connection and was moved behind the others. `Coverage.limited` tells that the
+/// server has mail that could not be loaded.
+///
+/// `Page.removed` is always empty. Servers and other clients clear a maildrop on
+/// their own, so mail that is gone from it can still be wanted here.
+pub(super) fn page<S: Read + Write>(
+    io: S,
+    username: &str,
+    secret: &str,
+    account_id: &str,
+    cursor: Option<&str>,
+    limit: u16,
+) -> Result<(Page, Coverage)> {
+    receive(io, username, secret, account_id, cursor, limit, LIMITS)
+}
+
+fn receive<S: Read + Write>(
+    io: S,
+    username: &str,
+    secret: &str,
+    account_id: &str,
+    cursor: Option<&str>,
+    limit: u16,
+    limits: Limits,
+) -> Result<(Page, Coverage)> {
+    if account_id.is_empty() {
+        return Err(Error::AccountMismatch);
+    }
+    let mut state = match cursor {
+        Some(cursor) => State::decode(cursor).ok_or(Error::Expired)?,
+        None => State::default(),
+    };
+    let mut session = Session::open(io, username, secret, limits)?;
+    let (listed, cut) = session.maildrop(account_id)?;
+    let queue = state.queue(&listed);
+    let mut page = Page::default();
+    let mut more = false;
+    if queue.is_empty() {
+        session.quit();
+    } else {
+        let limit = limit.clamp(1, 100).into();
+        more = load(session, &queue, limit, account_id, &mut state, &mut page)?;
+    }
+    let coverage = Coverage {
+        limited: cut || (!more && !state.retry.is_empty()),
+        ..Coverage::of(&page)
+    };
+    let position = Some(state.encode(&listed));
+    if more {
+        page.next = position;
+    } else {
+        page.cursor = position;
+    }
+    Ok((page, coverage))
+}
+
+/// Loads the first messages of the queue. Returns whether another page should
+/// follow, which is only the case if this one got something done.
+fn load<S: Read + Write>(
+    mut session: Session<S>,
+    queue: &[Entry],
+    limit: usize,
+    account_id: &str,
+    state: &mut State,
+    page: &mut Page,
+) -> Result<bool> {
+    let started = Instant::now();
+    let limits = session.limits;
+    let sizes = session.sizes()?;
+    let (mut tried, mut bytes, mut moved, mut failure) = (0, 0, false, None);
+    for entry in queue.iter().take(limit) {
+        let size = sizes.get(&entry.number).copied().unwrap_or_default();
+        let full = size <= limits.message && bytes + size > limits.page;
+        let slow = started.elapsed() >= limits.pause;
+        if !page.messages.is_empty() && (session.over || full || slow) {
+            break;
+        }
+        tried += 1;
+        let waiting = state.retry.len();
+        state.retry.retain(|key| *key != entry.key);
+        let known = state.retry.len() < waiting;
+        let error = match session.retrieve(entry.number, size) {
+            Ok((raw, whole)) => {
+                bytes += raw.len();
+                page.messages.push(message(&raw, whole, account_id, entry));
+                state.done.insert(entry.key);
+                continue;
+            }
+            Err(e) => e,
+        };
+        // One message must not hold up the others, so it goes last. If it broke the
+        // connection, that takes a page that began with it. Any other message is
+        // the first of the next page and gets the time that it may have lacked.
+        let refused = error == Error::NotFound;
+        let room = state.retry.len() < MAX_RETRY && (refused || page.messages.is_empty());
+        if known || room {
+            state.retry.push(entry.key);
+            moved |= !known;
+        } else if refused {
+            failure = Some(Error::Server);
+            break;
+        }
+        if !refused {
+            failure = Some(error);
+            break;
+        }
+    }
+    let progress = moved || !page.messages.is_empty();
+    match failure {
+        Some(error) if !progress => Err(error),
+        _ => Ok(progress && (failure.is_some() || tried < queue.len())),
+    }
+}
+
+/// Identifies a message within its account, also in a cursor.
+type Key = [u8; 12];
+
+#[derive(Clone, Copy)]
+struct Entry {
+    number: u32,
+    key: Key,
+}
+
+/// A unique-id can hold any visible character, so only its digest is passed on.
+/// The account is included, so a cursor of another account matches nothing.
+fn key(account_id: &str, unique_id: &[u8]) -> Result<Key> {
+    if !(1..=MAX_UNIQUE_ID).contains(&unique_id.len())
+        || !unique_id.iter().all(u8::is_ascii_graphic)
+    {
+        return Err(Error::Protocol);
+    }
+    let digest = Sha256::new()
+        .chain_update(account_id)
+        .chain_update([0])
+        .chain_update(unique_id)
+        .finalize();
+    Ok(std::array::from_fn(|i| digest[i]))
+}
+
+/// What earlier pages did with the messages that are still in the maildrop. Any
+/// other message is new, no matter how the server numbers or orders them.
+#[derive(Default)]
+struct State {
+    done: HashSet<Key>,
+    /// Failed messages, which are tried again after all others.
+    retry: Vec<Key>,
+}
+
+impl State {
+    fn decode(cursor: &str) -> Option<Self> {
+        let keys = |text: &str| -> Option<Vec<Key>> {
+            let bytes = BASE64.decode(text).ok()?;
+            let (keys, rest) = bytes.as_chunks();
+            rest.is_empty().then(|| keys.to_vec())
+        };
+        let (done, retry) = cursor.strip_prefix(CURSOR)?.split_once('.')?;
+        Some(Self {
+            done: keys(done)?.into_iter().collect(),
+            retry: keys(retry)?,
+        })
+    }
+
+    fn encode(&self, listed: &[Entry]) -> String {
+        let keys = listed.iter().map(|entry| entry.key);
+        let done: Vec<Key> = keys.filter(|key| self.done.contains(key)).collect();
+        let [done, retry] = [&done, &self.retry].map(|keys| BASE64.encode(keys.as_flattened()));
+        format!("{CURSOR}{done}.{retry}")
+    }
+
+    /// Returns what is left to load and forgets failed messages that are gone.
+    fn queue(&mut self, listed: &[Entry]) -> Vec<Entry> {
+        let find = |key: &Key| listed.iter().find(|entry| entry.key == *key);
+        let failed: Vec<Entry> = self.retry.iter().filter_map(find).copied().collect();
+        self.retry = failed.iter().map(|entry| entry.key).collect();
+        let new =
+            |entry: &&Entry| !self.done.contains(&entry.key) && !self.retry.contains(&entry.key);
+        listed.iter().filter(new).copied().chain(failed).collect()
+    }
+}
+
+/// Builds a message from what was loaded of it. Mail in POP3 never changes, so the
+/// revision only tells whether the content is there.
+fn message(raw: &[u8], whole: bool, account_id: &str, entry: &Entry) -> Message {
+    let header = header(raw);
+    let mut message = match whole.then(|| parse_mime(raw)) {
+        Some(Ok(message)) => Budget::default().admit(message),
+        _ => placeholder(parse_mime(header).unwrap_or_default()),
+    };
+    if message.at == 0 {
+        message.at = received(header).unwrap_or_default();
+    }
+    let revision = if body_unavailable(&message) { "0" } else { "1" };
+    Message {
+        account_id: account_id.into(),
+        id: format!("pop:{}", BASE64.encode(entry.key)),
+        folder: "inbox".into(),
+        unread: true,
+        revision: revision.into(),
+        ..message
+    }
+}
+
+fn header(raw: &[u8]) -> &[u8] {
+    let start = &raw[..raw.len().min(LIMITS.header)];
+    let end = start.windows(4).position(|w| w == b"\r\n\r\n");
+    end.map_or(start, |end| &start[..end + 2])
+}
+
+/// Returns when the last server accepted the message. POP3 has no date of its own,
+/// and mail that was sent without one would be listed as the oldest.
+fn received(header: &[u8]) -> Option<i64> {
+    const NAME: &[u8] = b"Received:";
+    let mut lines = header.split_inclusive(|&b| b == b'\n');
+    let named = |line: &&[u8]| {
+        line.get(..NAME.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(NAME))
+    };
+    let mut field = lines.find(named)?.to_vec();
+    for line in lines.take_while(|line| line.starts_with(b" ") || line.starts_with(b"\t")) {
+        field.extend_from_slice(line);
+    }
+    let (_, date) = field.split_at(field.iter().rposition(|&b| b == b';')? + 1);
+    let date = [&b"Date:"[..], date].concat();
+    parse_mime(&date).ok().map(|message| message.at)
+}
+
+/// Gives up on a server that keeps a session open with a trickle of data.
+struct Timed<S> {
+    io: S,
+    until: Instant,
+}
+
+impl<S: Read> Read for Timed<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.io.read(buf)
+    }
+}
+
+struct Session<S> {
+    io: BufReader<Timed<S>>,
+    limits: Limits,
+    /// Messages in the maildrop, once it has been listed.
+    count: u32,
+    /// The rest of a reply was not read, so no other reply can be.
+    over: bool,
+}
+
+impl<S: Read + Write> Session<S> {
+    fn new(io: S, limits: Limits) -> Self {
+        let until = Instant::now() + limits.session;
+        Self {
+            io: BufReader::with_capacity(16 * 1024, Timed { io, until }),
+            limits,
+            count: 0,
+            over: false,
+        }
+    }
+
+    fn open(io: S, username: &str, secret: &str, limits: Limits) -> Result<Self> {
+        for text in [username, secret] {
+            // A line break would end the command and start another one.
+            let fits = text.len() <= MAX_COMMAND - "USER \r\n".len();
+            if text.is_empty() || !fits || text.contains(char::is_control) {
+                return Err(Error::Invalid);
+            }
+        }
+        let mut session = Self::new(io, limits);
+        session.status(Error::Server)?;
+        session.ask("USER", username, Error::Unauthorized)?;
+        session.ask("PASS", secret, Error::Unauthorized)?;
+        Ok(session)
+    }
+
+    /// Frees the maildrop at once. Only for a session that loaded no mail.
+    fn quit(mut self) {
+        let _ = self.ask("QUIT", "", Error::Server);
+    }
+
+    /// Lists the messages, most recent first, and tells whether some are left out.
+    fn maildrop(&mut self, account_id: &str) -> Result<(Vec<Entry>, bool)> {
+        let text = self.ask("STAT", "", Error::Server)?;
+        let (count, rest) = word(&text);
+        self.count = u32::try_from(digits(count)?).map_err(|_| Error::Protocol)?;
+        digits(word(rest).0)?;
+        let oldest = self.count.saturating_sub(self.limits.messages);
+        let text = self.listing("UIDL", Error::Unsupported)?;
+        let mut known = HashSet::new();
+        let mut listed = Vec::new();
+        for (number, unique_id) in entries(&text, self.count)? {
+            let key = key(account_id, unique_id)?;
+            // Identical copies of a message can share a unique-id.
+            if number > oldest && known.insert(key) {
+                listed.push(Entry { number, key });
+            }
+        }
+        Ok((listed, oldest > 0))
+    }
+
+    fn sizes(&mut self) -> Result<HashMap<u32, usize>> {
+        let text = self.listing("LIST", Error::Server)?;
+        // More may follow the size.
+        entries(&text, self.count)?
+            .into_iter()
+            .map(|(number, value)| {
+                let size = digits(word(value).0)?;
+                Ok((number, usize::try_from(size).unwrap_or(usize::MAX)))
+            })
+            .collect()
+    }
+
+    fn listing(&mut self, command: &str, refused: Error) -> Result<Vec<u8>> {
+        let mut text = Vec::new();
+        self.ask(command, "", refused)?;
+        self.content(&mut text, self.limits.listing)?;
+        Ok(text)
+    }
+
+    /// Loads a message and tells whether it is whole. `NotFound` means that the
+    /// server refused. After any other error the session cannot be used.
+    fn retrieve(&mut self, number: u32, size: usize) -> Result<(Vec<u8>, bool)> {
+        let large = size > self.limits.message;
+        // Not every server has TOP. The start of the message will do then.
+        let top = large && self.accepts("TOP", &format!("{number} 0"))?;
+        if !top && !self.accepts("RETR", &number.to_string())? {
+            return Err(Error::NotFound);
+        }
+        let limit = if large {
+            self.limits.header
+        } else {
+            self.limits.message
+        };
+        let mut raw = Vec::new();
+        match self.content(&mut raw, limit) {
+            Err(Error::TooLarge) => {
+                self.over = true;
+                Ok((raw, false))
+            }
+            read => read.map(|()| (raw, !top)),
+        }
+    }
+
+    /// Asks for mail. The reason of a refusal does not matter, because servers also
+    /// call the failure to read a single damaged message a temporary system error.
+    fn accepts(&mut self, command: &str, argument: &str) -> Result<bool> {
+        match self.ask(command, argument, Error::NotFound) {
+            Ok(_) => Ok(true),
+            Err(e @ (Error::Offline | Error::Protocol)) => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Sends a command and returns the text after `+OK`. An error reply that does
+    /// not give a reason becomes `refused`.
+    fn ask(&mut self, command: &str, argument: &str, refused: Error) -> Result<Vec<u8>> {
+        self.silent()?;
+        let space = if argument.is_empty() { "" } else { " " };
+        // This allocates once, so no other copy of a password stays in memory.
+        let line = Zeroizing::new([command, space, argument, "\r\n"].concat());
+        let io = &mut self.io.get_mut().io;
+        io.write_all(line.as_bytes())
+            .and_then(|()| io.flush())
+            .map_err(|_| Error::Offline)?;
+        self.status(refused)
+    }
+
+    fn status(&mut self, refused: Error) -> Result<Vec<u8>> {
+        let mut line = Vec::new();
+        self.line(&mut line, MAX_STATUS).map_err(|e| match e {
+            Error::TooLarge => Error::Protocol,
+            _ => e,
+        })?;
+        let (status, text) = word(line.strip_suffix(b"\r\n").ok_or(Error::Protocol)?);
+        match status {
+            b"+OK" => Ok(text.to_vec()),
+            b"-ERR" => Err(reason(text).unwrap_or(refused)),
+            _ => Err(Error::Protocol),
+        }
+    }
+
+    /// Reads the lines of a reply and removes the dots that were added to them.
+    /// Only CRLF ends a line. If a bare LF did, the text of a message could end it
+    /// early and pose as the replies that follow.
+    fn content(&mut self, out: &mut Vec<u8>, limit: usize) -> Result<()> {
+        const END: &[u8] = b".\r\n";
+        let mut start = 0;
+        loop {
+            self.line(out, (limit + END.len()).saturating_sub(out.len()))?;
+            if !out.ends_with(b"\r\n") {
+                continue;
+            }
+            if &out[start..] == END {
+                out.truncate(start);
+                return self.silent();
+            }
+            if out[start] == b'.' {
+                out.remove(start);
+            }
+            start = out.len();
+        }
+    }
+
+    /// Appends everything up to the next LF.
+    fn line(&mut self, out: &mut Vec<u8>, room: usize) -> Result<()> {
+        let mut io = self.io.by_ref().take(room as u64);
+        let read = io.read_until(b'\n', out).map_err(|_| Error::Offline)?;
+        if read > 0 && out.ends_with(b"\n") {
+            Ok(())
+        } else if read == room {
+            Err(Error::TooLarge)
+        } else {
+            Err(Error::Offline)
+        }
+    }
+
+    /// A server only speaks when asked. Anything else that it sent would be taken
+    /// for the reply to the next command.
+    fn silent(&self) -> Result<()> {
+        if self.io.buffer().is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Protocol)
+        }
+    }
+}
+
+/// Reads the response codes of RFC 2449 and RFC 3206. Other text is for people.
+fn reason(text: &[u8]) -> Option<Error> {
+    let end = text.iter().position(|&b| b == b']')?;
+    let code = text[..end].strip_prefix(b"[")?.to_ascii_uppercase();
+    let mut levels = code.split(|&b| b == b'/');
+    match (levels.next()?, levels.next()) {
+        (b"AUTH", _) => Some(Error::Unauthorized),
+        (b"SYS", Some(b"PERM")) => Some(Error::Forbidden),
+        (b"SYS", _) => Some(Error::Server),
+        // Often the page before, until the server notices that its session ended.
+        (b"IN-USE", _) => Some(Error::RateLimited { retry_after: 30 }),
+        // The reply does not say how long to wait.
+        (b"LOGIN-DELAY", _) => Some(Error::RateLimited { retry_after: 300 }),
+        _ => None,
+    }
+}
+
+/// Splits at the first space.
+fn word(text: &[u8]) -> (&[u8], &[u8]) {
+    let mut parts = text.splitn(2, |&b| b == b' ');
+    let mut next = || parts.next().unwrap_or_default();
+    (next(), next())
+}
+
+/// Reads a number. The standard parser would also accept a sign.
+fn digits(text: &[u8]) -> Result<u64> {
+    let text = std::str::from_utf8(text).map_err(|_| Error::Protocol)?;
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Protocol);
+    }
+    text.parse().map_err(|_| Error::Protocol)
+}
+
+/// Splits a listing into message numbers and values, most recent message first.
+fn entries(text: &[u8], count: u32) -> Result<Vec<(u32, &[u8])>> {
+    let mut entries = Vec::new();
+    for line in text.split_inclusive(|&b| b == b'\n') {
+        let (number, value) = word(line.strip_suffix(b"\r\n").ok_or(Error::Protocol)?);
+        let number = u32::try_from(digits(number)?).map_err(|_| Error::Protocol)?;
+        if !(1..=count).contains(&number) {
+            return Err(Error::Protocol);
+        }
+        entries.push((number, value));
+    }
+    entries.sort_unstable_by_key(|entry| Reverse(entry.0));
+    if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(Error::Protocol);
+    }
+    Ok(entries)
+}

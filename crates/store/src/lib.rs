@@ -1,10 +1,14 @@
 //! One SQLCipher catalog under the OS-protected root key, one independently
 //! keyed SQLCipher database per account. No plaintext sidecar search index.
+pub mod achievements;
 mod mail;
 mod operations;
 mod outbox;
 mod overview;
+pub mod pairing;
 mod query;
+pub mod rules;
+pub mod tracking;
 
 pub use mail::Row;
 pub use operations::Pending;
@@ -13,7 +17,7 @@ pub use outbox::{
     UncertainSend,
 };
 pub use overview::DraftRow;
-pub use query::{Filter, View};
+pub use query::{Filter, SearchField, View};
 use rand::TryRngCore;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -116,6 +120,7 @@ fn open_db(path: &Path, key: &[u8]) -> Result<Connection> {
 
 fn apply_schema(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("schema.sql"))?;
+    rules::install(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS missing_content (
          uid TEXT PRIMARY KEY REFERENCES messages(uid) ON DELETE CASCADE
@@ -140,7 +145,7 @@ pub struct Store {
     catalog: Connection,
     boxes: BTreeMap<String, Mailbox>,
     // Drop this last. A concurrent opener must never run recovery against an active send.
-    _owner: Owner,
+    _owner: std::sync::Arc<Owner>,
 }
 pub struct Mailbox {
     pub account: Account,
@@ -209,7 +214,7 @@ impl Store {
             dir: dir.to_owned(),
             catalog,
             boxes: BTreeMap::new(),
-            _owner: Owner(owner),
+            _owner: std::sync::Arc::new(Owner(owner)),
         };
         store.cleanup()?;
         {
@@ -232,7 +237,7 @@ impl Store {
                 let db = open_db(&path, &key)?;
                 apply_schema(&db)?;
                 outbox::migrate_and_recover(&db, account.sample)?;
-                db.execute_batch("UPDATE changes SET status='pending' WHERE status='applying';")?;
+                operations::moves::recover(&db, account.provider)?;
                 store.boxes.insert(
                     id,
                     Mailbox {
@@ -386,7 +391,7 @@ impl Mailbox {
         Ok((
             self.get("incomplete")?.unwrap_or(!self.account.sample)
                 || self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM missing_content) OR EXISTS(SELECT 1 FROM recheck)",
+                    "SELECT EXISTS(SELECT 1 FROM missing_content) OR EXISTS(SELECT 1 FROM recheck) OR EXISTS(SELECT 1 FROM imap_moves)",
                     [],
                     |r| r.get::<_, bool>(0),
                 )?,

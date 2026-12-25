@@ -68,3 +68,46 @@ fn two_mailboxes_search_archive_undo_and_draft_recovery() {
         json!([])
     );
 }
+
+#[test]
+fn sample_history_is_incremental_and_keeps_prior_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = [9; 32];
+    let app = Engine::open(dir.path(), &secret).unwrap();
+    run(&app, json!({"op":"sample"}));
+    let first = run(&app, json!({"op":"list"}));
+    assert!(first["rows"].as_array().unwrap().len() >= 20);
+    for thread in ["quote", "warehouse"] {
+        run(
+            &app,
+            json!({"op":"mutate","keys":[{"accountId":"work","threadId":thread}],"action":{"kind":"archive"}}),
+        );
+    }
+    drop(app);
+    let app = Engine::open(dir.path(), &secret).unwrap();
+    run(&app, json!({"op":"sample"}));
+    let rows = run(&app, json!({"op":"list"}));
+    assert_eq!(
+        first["rows"].as_array().unwrap().len(),
+        rows["rows"].as_array().unwrap().len() + 2
+    );
+    assert!(
+        rows["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["threadId"] != "warehouse" && r["threadId"] != "quote")
+    );
+    let sent = run(
+        &app,
+        json!({"op":"list","view":"sent","accountId":"personal"}),
+    );
+    assert!(sent["rows"].as_array().unwrap().len() >= 2);
+    assert!(
+        sent["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["accountId"] == "personal")
+    );
+}

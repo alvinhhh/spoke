@@ -1,0 +1,1982 @@
+//! Synthetic Microsoft Graph exchanges over the actual scheduler, store and adapter.
+//!
+//! Standing facts are answered at any time: the profile, the folders, the content of known mail
+//! and a change feed without news. Any other request has to be the next one in the script, or the
+//! test fails. There is no network fallback. A test that leaves the order open turns on `lookups`.
+use super::super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use spoke_model::{Draft, Message};
+use spoke_sync::{Method, Request as WireRequest, Response, parse_mime};
+use tempfile::TempDir;
+use url::Url;
+
+type Reply = spoke_sync::Result<Response>;
+/// ID, well-known name, display name and parent.
+type Folder = (&'static str, &'static str, &'static str, &'static str);
+
+const KEY: [u8; 32] = [53; 32];
+/// The directory object of the user. It outlives every change of the address.
+const SUBJECT: &str = "7d0f3a52-1c44-4e0b-9b57-2f6a1d8c9e10";
+const SUCCESSOR: &str = "b1c25e6f-93d0-4a77-8a0e-5c0d7f24e3aa";
+const ME: &str = "dana@northwind.example";
+const DESK: &str = "renewals@filings.example";
+
+// Folder IDs end in padding, which has to survive in paths and links.
+const ROOT: &str = "AAMkAGc3ludGhldGljAAAAAAEIAAA=";
+const INBOX: &str = "AAMkAGc3ludGhldGljAAAAAAEMAAA=";
+const ARCHIVE: &str = "AAMkAGc3ludGhldGljAAAAAAFIAAA=";
+const DRAFTS: &str = "AAMkAGc3ludGhldGljAAAAAAEPAAA=";
+const SENT: &str = "AAMkAGc3ludGhldGljAAAAAAEJAAA=";
+const TRASH: &str = "AAMkAGc3ludGhldGljAAAAAAEKAAA=";
+const FILINGS: &str = "AAMkAGc3ludGhldGljAAAb3kZaAAA=";
+const DELETIONS: &str = "AAMkAGc3ludGhldGljAAAAAAEbAAA=";
+const FOLDERS: [Folder; 7] = [
+    (INBOX, "inbox", "Inbox", ROOT),
+    (ARCHIVE, "archive", "Archive", ROOT),
+    (DRAFTS, "drafts", "Drafts", ROOT),
+    (SENT, "sentitems", "Sent Items", ROOT),
+    (TRASH, "deleteditems", "Deleted Items", ROOT),
+    (FILINGS, "", "Filings", INBOX),
+    // Every mailbox has this one, but no listing shows it.
+    (
+        DELETIONS,
+        "recoverableitemsdeletions",
+        "Deletions",
+        "hidden",
+    ),
+];
+const SENT_LOOKUP: &str = "mailFolders/sentitems/messages";
+const DRAFT_LOOKUP: &str = "mailFolders/drafts/messages";
+const CONTEXT: &str = "https://graph.microsoft.com/v1.0/$metadata#Collection(message)";
+
+/// A request as the provider sees it.
+#[derive(Clone)]
+struct Call {
+    verb: Method,
+    url: Url,
+    prefer: String,
+    if_match: Option<String>,
+    kind: Option<&'static str>,
+    body: Vec<u8>,
+}
+impl Call {
+    fn path(&self) -> &str {
+        let path = self.url.path().trim_start_matches("/v1.0/me");
+        path.trim_start_matches('/')
+    }
+    /// What the script names: the path below the mailbox, or the whole link of a continuation.
+    fn target(&self) -> &str {
+        if self.url.as_str().contains("token=") {
+            self.url.as_str()
+        } else {
+            self.path()
+        }
+    }
+    fn query(&self, key: &str) -> Option<String> {
+        let mut pairs = self.url.query_pairs();
+        pairs.find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
+    }
+    fn json(&self) -> Value {
+        assert_eq!(self.kind, Some("application/json"));
+        serde_json::from_slice(&self.body).unwrap()
+    }
+    /// Graph takes MIME as base64 text.
+    fn mime(&self) -> String {
+        assert_eq!(self.kind, Some("text/plain"));
+        String::from_utf8(STANDARD.decode(&self.body).unwrap()).unwrap()
+    }
+    fn message(&self) -> Message {
+        parse_mime(self.mime().as_bytes()).unwrap()
+    }
+}
+fn names(calls: &[Call]) -> Vec<String> {
+    let name = |c: &Call| format!("{} {}", c.verb, c.path());
+    calls.iter().map(name).collect()
+}
+
+/// The next request, and how it is answered.
+struct Step {
+    verb: Method,
+    target: String,
+    answer: Box<dyn FnOnce(&Call) -> Reply + Send>,
+}
+fn step(verb: Method, target: impl Into<String>, answer: Reply) -> Step {
+    Step {
+        verb,
+        target: target.into(),
+        answer: Box::new(move |_| answer),
+    }
+}
+fn get(target: impl Into<String>, body: Value) -> Step {
+    step(Method::GET, target, ok(body))
+}
+/// A lookup without a match.
+fn nothing(target: &str) -> Step {
+    get(target, json!({"value":[]}))
+}
+fn throttled(verb: Method, target: impl Into<String>) -> Step {
+    let reply = error(429, "ApplicationThrottled").map(|r| Response {
+        retry_after: Some(120),
+        ..r
+    });
+    step(verb, target, reply)
+}
+/// Stores the posted MIME as a draft and returns the new resource.
+fn creation(name: &'static str) -> Step {
+    Step {
+        verb: Method::POST,
+        target: "messages".into(),
+        answer: Box::new(move |call| raw(201, posted(name, call).resource().to_string())),
+    }
+}
+
+fn raw(status: u16, body: impl Into<Vec<u8>>) -> Reply {
+    Ok(Response {
+        status,
+        retry_after: None,
+        body: body.into(),
+    })
+}
+fn ok(body: Value) -> Reply {
+    raw(200, body.to_string())
+}
+fn error(status: u16, code: &str) -> Reply {
+    let detail = json!({"date":"2026-12-24T10:00:00","request-id":"synthetic"});
+    let body = json!({"error":{"code":code,"message":"Synthetic failure.","innerError":detail}});
+    raw(status, body.to_string())
+}
+
+/// The first page of a folder, without a token.
+fn listing(folder: &str) -> String {
+    format!("mailFolders/{folder}/messages/delta")
+}
+/// Links name the folder in another form than the request did.
+fn link(folder: &str, token: &str) -> String {
+    let folder = folder.replace('=', "%3D");
+    format!("https://graph.microsoft.com/v1.0/me/mailfolders('{folder}')/messages/delta?${token}")
+}
+fn skip(folder: &str, token: &str) -> String {
+    link(folder, &format!("skiptoken={token}"))
+}
+fn delta(folder: &str, token: &str) -> String {
+    link(folder, &format!("deltatoken={token}"))
+}
+/// More pages follow this one.
+fn partial(items: &[Value], next: String) -> Value {
+    json!({"@odata.context":CONTEXT,"value":items,"@odata.nextLink":next})
+}
+/// The last page. Its link asks for whatever changes from here on.
+fn complete(items: &[Value], later: String) -> Value {
+    json!({"@odata.context":CONTEXT,"value":items,"@odata.deltaLink":later})
+}
+/// The first listing of a folder on a single page. Its feed starts at `1`.
+fn holds(folder: &str, mail: &[&Mail]) -> Step {
+    let items: Vec<_> = mail.iter().map(|m| m.state()).collect();
+    get(listing(folder), complete(&items, delta(folder, "1")))
+}
+fn news(folder: &str, since: &str, items: &[Value], later: &str) -> Step {
+    let page = complete(items, delta(folder, later));
+    get(delta(folder, since), page)
+}
+
+/// Change keys are base64. Nothing may quote or fold their characters.
+fn change_key(version: u32) -> String {
+    format!("CQAAABYAAADsynthetic/KzowPT+{version:04}=")
+}
+fn etag(version: u32) -> String {
+    format!("W/\"{}\"", change_key(version))
+}
+fn conversation(name: &str) -> String {
+    format!("AAQkAGc3ludGhldGljABAA{name}=")
+}
+fn person(id: &str, mail: Value, sign_in: &str) -> Value {
+    json!({"id":id,"displayName":"Dana Reyes","mail":mail,"userPrincipalName":sign_in})
+}
+fn people(list: &[String]) -> Value {
+    let person = |a: &String| json!({"emailAddress":{"name":a,"address":a}});
+    list.iter().map(person).collect()
+}
+
+/// A message in the mailbox. Its listed state and its content describe the same facts.
+#[derive(Clone)]
+struct Mail {
+    id: String,
+    thread: String,
+    folder: &'static str,
+    version: u32,
+    at: &'static str,
+    read: bool,
+    draft: bool,
+    mime: String,
+}
+fn mail(name: &str, from: &str, subject: &str, text: &str) -> Mail {
+    Mail {
+        id: format!("AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0A{name}"),
+        thread: conversation(name),
+        folder: INBOX,
+        version: 1,
+        at: "2026-12-01T08:00:00Z",
+        read: false,
+        draft: false,
+        mime: format!(
+            "From: {from}\r\nTo: {ME}\r\nSubject: {subject}\r\nMessage-ID: <{name}@mail.example>\r\n\
+            MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n"
+        ),
+    }
+}
+/// The draft that Exchange makes of a posted message.
+fn posted(name: &str, call: &Call) -> Mail {
+    Mail {
+        folder: DRAFTS,
+        draft: true,
+        mime: call.mime(),
+        ..mail(name, "", "", "")
+    }
+}
+impl Mail {
+    fn path(&self) -> String {
+        format!("messages/{}", self.id)
+    }
+    /// The same message after another device moved it.
+    fn moved(&self, folder: &'static str) -> Self {
+        Self {
+            folder,
+            version: self.version + 1,
+            ..self.clone()
+        }
+    }
+    /// The same message after another client changed its text.
+    fn rewritten(&self, text: &str) -> Self {
+        let (head, _) = self.mime.split_once("\r\n\r\n").unwrap();
+        Self {
+            mime: format!("{head}\r\n\r\n{text}\r\n"),
+            version: self.version + 1,
+            ..self.clone()
+        }
+    }
+    fn answering(self, id: &str) -> Self {
+        Self {
+            mime: format!("In-Reply-To: <{id}>\r\nReferences: <{id}>\r\n{}", self.mime),
+            ..self
+        }
+    }
+    /// All that a feed says once a message has left its folder, for whatever reason.
+    fn gone(&self) -> Value {
+        let kind = "#microsoft.graph.message";
+        json!({"@odata.type":kind,"id":self.id,"@removed":{"reason":"deleted"}})
+    }
+    fn internet_id(&self) -> &str {
+        let mut headers = self.mime.lines();
+        let id = headers.find_map(|line| line.strip_prefix("Message-ID: "));
+        id.unwrap()
+    }
+    fn state(&self) -> Value {
+        json!({
+            "@odata.type": "#microsoft.graph.message",
+            "@odata.etag": etag(self.version),
+            "id": self.id,
+            "changeKey": change_key(self.version),
+            "conversationId": self.thread,
+            "parentFolderId": self.folder,
+            "internetMessageId": self.internet_id(),
+            "receivedDateTime": self.at,
+            "isRead": self.read,
+            "flag": {"flagStatus":"notFlagged"},
+            "categories": [],
+            "bccRecipients": []
+        })
+    }
+    /// The whole resource, as a write returns it and as a draft is read back.
+    fn resource(&self) -> Value {
+        let m = parse_mime(self.mime.as_bytes()).unwrap();
+        // Exchange stores properties. Its text has other line endings and one more of them.
+        let text = format!("{}\r\n", m.body.replace('\n', "\r\n"));
+        let mut item = self.state();
+        item["isDraft"] = json!(self.draft);
+        item["subject"] = json!(m.subject);
+        item["body"] = json!({"contentType":"text","content":text});
+        item["from"] = people(&[m.from])[0].clone();
+        item["sender"] = item["from"].clone();
+        item["replyTo"] = json!([]);
+        item["toRecipients"] = people(&m.to);
+        item["ccRecipients"] = people(&m.cc);
+        item["bccRecipients"] = people(&m.bcc);
+        item["attachments"] = json!([]);
+        item
+    }
+}
+
+/// The provider's side. Tests change it as another device or an outage would.
+struct Server {
+    profile: Value,
+    folders: Vec<Folder>,
+    /// What the mailbox holds, by message ID.
+    mail: BTreeMap<String, Mail>,
+    /// Whether messages can be read by ID or Message-ID at any time.
+    lookups: bool,
+    /// Requests that fail every time, by a part of their path.
+    broken: Option<(&'static str, u16, &'static str)>,
+    online: bool,
+    script: VecDeque<Step>,
+    calls: Vec<Call>,
+}
+impl Server {
+    fn answer(&mut self, request: WireRequest) -> Reply {
+        let call = Call {
+            verb: request.method().clone(),
+            url: request.url().clone(),
+            prefer: request.prefer().unwrap_or_default().into(),
+            if_match: request.if_match().map(str::to_owned),
+            kind: request.content_type(),
+            body: request.body().to_vec(),
+        };
+        let mailbox = "https://graph.microsoft.com/v1.0/me";
+        assert!(call.url.as_str().starts_with(mailbox));
+        // Only immutable IDs survive a move, so every single request has to ask for them.
+        assert!(call.prefer.starts_with(r#"IdType="ImmutableId""#));
+        let next = self.script.front();
+        let planned = next.is_some_and(|s| s.verb == call.verb && s.target == call.target());
+        let mut reply = if !self.online {
+            Err(Remote::Offline)
+        } else if planned {
+            (self.script.pop_front().unwrap().answer)(&call)
+        } else {
+            self.standing(&call).unwrap_or_else(|| {
+                let next = next.map_or("nothing", |s| &s.target);
+                panic!("unlisted {} {}, expected {next}", call.verb, call.target())
+            })
+        };
+        if let Some(fields) = call.query("$select")
+            && let Ok(response) = &mut reply
+            && response.status == 200
+        {
+            let expanded = call.query("$expand").unwrap_or_default();
+            let mut body = serde_json::from_slice(&response.body).unwrap();
+            select(&mut body, &format!("{fields},{expanded}"));
+            response.body = body.to_string().into();
+        }
+        self.calls.push(call);
+        reply
+    }
+    fn standing(&self, call: &Call) -> Option<Reply> {
+        if call.verb != Method::GET {
+            return None;
+        }
+        if let Some((part, status, code)) = self.broken
+            && call.path().replace("%3D", "=").contains(part)
+        {
+            return Some(error(status, code));
+        }
+        if call.query("$deltatoken").is_some() {
+            return Some(ok(complete(&[], call.url.to_string())));
+        }
+        let show = |f: &Folder| {
+            let children = self.folders.iter().filter(|child| child.3 == f.0).count();
+            json!({"id":f.0,"displayName":f.2,"parentFolderId":f.3,"childFolderCount":children})
+        };
+        let list = |id: &str| {
+            let children = self.folders.iter().filter(|child| child.3 == id);
+            ok(json!({"value":children.map(show).collect::<Vec<_>>()}))
+        };
+        let path: Vec<_> = call.path().split('/').collect();
+        Some(match path[..] {
+            [""] => ok(self.profile.clone()),
+            ["mailFolders"] => list(ROOT),
+            ["mailFolders", id, "childFolders"] => list(id),
+            ["mailFolders", id] => {
+                let found = self.folders.iter().find(|f| f.0 == id || f.1 == id);
+                found.map_or(error(404, "ErrorItemNotFound"), |f| ok(show(f)))
+            }
+            ["messages", id, "$value"] => raw(200, self.mail.get(id)?.mime.as_str()),
+            ["messages", id] if self.lookups => {
+                let found = self.mail.get(id);
+                found.map_or(error(404, "ErrorItemNotFound"), |m| ok(m.resource()))
+            }
+            ["messages"] | ["mailFolders", _, "messages"] if self.lookups => {
+                let filter = call.query("$filter")?;
+                let within = path
+                    .get(1)
+                    .map(|name| self.folders.iter().find(|f| f.1 == *name));
+                let found = self.mail.values().filter(|m| {
+                    filter == format!("internetMessageId eq '{}'", m.internet_id())
+                        && within.is_none_or(|folder| folder.is_some_and(|f| f.0 == m.folder))
+                });
+                ok(json!({"value":found.map(Mail::resource).collect::<Vec<_>>()}))
+            }
+            _ => return None,
+        })
+    }
+}
+/// Leaves what a request selected, and annotations such as the ETag.
+fn select(body: &mut Value, fields: &str) {
+    if let Some(Value::Array(items)) = body.get_mut("value") {
+        items.iter_mut().for_each(|item| select(item, fields));
+    } else if let Some(item) = body.as_object_mut() {
+        item.retain(|key, _| key.starts_with('@') || fields.split(',').any(|f| f == key));
+    }
+}
+
+struct Wire(Arc<Mutex<Server>>);
+impl Transport for Wire {
+    fn execute(&self, request: WireRequest) -> Reply {
+        self.0.lock().unwrap().answer(request)
+    }
+}
+
+struct Fixture {
+    engine: Option<Engine>,
+    account: Account,
+    server: Arc<Mutex<Server>>,
+    dir: TempDir,
+}
+impl Fixture {
+    fn new(folders: &[&str], mail: &[&Mail]) -> Self {
+        let server = Server {
+            // The sign-in name often differs from the address.
+            profile: person(
+                SUBJECT,
+                json!("Dana@Northwind.example"),
+                "dreyes@northwind.example",
+            ),
+            folders: FOLDERS
+                .into_iter()
+                .filter(|f| f.0 == DELETIONS || folders.contains(&f.0))
+                .collect(),
+            mail: BTreeMap::new(),
+            lookups: false,
+            broken: None,
+            online: true,
+            script: VecDeque::new(),
+            calls: vec![],
+        };
+        let account = Account {
+            id: identity(Provider::Graph, SUBJECT),
+            email: ME.into(),
+            name: "Dana Reyes".into(),
+            provider: Provider::Graph,
+            aliases: vec![],
+            signature: String::new(),
+            sample: false,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), &KEY).unwrap();
+        let registered = engine.lock().unwrap().store.register(account.clone());
+        registered.unwrap();
+        let f = Self {
+            engine: Some(engine),
+            account,
+            server: Arc::new(Mutex::new(server)),
+            dir,
+        };
+        f.mailbox(|m| m.set("subject", &SUBJECT)).unwrap();
+        mail.iter().for_each(|m| f.know(m));
+        f
+    }
+    fn restart(&mut self) {
+        // The store has one owner, so the old one has to go first.
+        self.engine = None;
+        self.engine = Some(Engine::open(self.dir.path(), &KEY).unwrap());
+    }
+    fn engine(&self) -> &Engine {
+        self.engine.as_ref().unwrap()
+    }
+    fn server(&self) -> MutexGuard<'_, Server> {
+        self.server.lock().unwrap()
+    }
+    fn mailbox<R>(&self, work: impl FnOnce(&mut Mailbox) -> R) -> R {
+        let mut state = self.engine().lock().unwrap();
+        work(state.store.mailbox_mut(&self.account.id).unwrap())
+    }
+
+    fn expect(&self, steps: impl IntoIterator<Item = Step>) {
+        self.server().script.extend(steps);
+    }
+    fn know(&self, mail: &Mail) {
+        self.server().mail.insert(mail.id.clone(), mail.clone());
+    }
+    /// The draft that the last creation left in the mailbox, whether or not its answer arrived.
+    fn uploaded(&self, name: &str) -> Mail {
+        let calls = self.writes();
+        let creation = calls.iter().rfind(|c| c.path() == "messages").unwrap();
+        let draft = posted(name, creation);
+        self.know(&draft);
+        draft
+    }
+    /// Every request that could have changed the mailbox.
+    fn writes(&self) -> Vec<Call> {
+        let mut calls = self.server().calls.clone();
+        calls.retain(|c| c.verb != Method::GET);
+        calls
+    }
+    fn done(&self) {
+        let left = self.server().script.front().map(|s| s.target.clone());
+        assert_eq!(left, None, "missing request");
+    }
+
+    /// `Engine::online` from the point where it has a token, over the synthetic connection.
+    fn run(&self, query: Option<&str>) -> Result<Value> {
+        let (id, engine) = (&self.account.id, self.engine());
+        let (generation, failures) = self.mailbox(|m| {
+            (
+                m.generation.clone(),
+                content_failures(m, Poll::Foreground(now())).unwrap(),
+            )
+        });
+        let wire = Wire(self.server.clone());
+        let result = Client::with_transport_bound(self.account.clone(), wire, SUBJECT)
+            .map_err(|e| engine.network_error(id, e))
+            .and_then(|client| {
+                let client = if failures >= 2 && query.is_none() {
+                    client.skip_failing_content()
+                } else {
+                    client
+                };
+                let query = query.map(str::to_owned);
+                engine.pull(&self.account, &client, query, &Arc::default())
+            });
+        record_result(&engine.lock().unwrap(), id, &generation, &result).unwrap();
+        result
+    }
+    fn wake(&self, cancel: &Cancel, deadline: Instant) -> Result<Value> {
+        let mut client =
+            Client::with_transport_bound(self.account.clone(), Wire(self.server.clone()), SUBJECT)?;
+        self.engine()
+            .background(&self.account, &mut client, cancel, deadline)
+    }
+
+    fn sync(&self) -> Result<Value> {
+        self.run(None)
+    }
+    fn search(&self, query: &str) -> Result<Value> {
+        self.run(Some(query))
+    }
+    /// Runs until nothing is left to load.
+    fn settle(&self) {
+        let rests = (0..12).any(|_| self.sync().unwrap()["more"] == false);
+        assert!(rests, "the scheduler never comes to rest");
+    }
+
+    /// One command of a native client.
+    fn ask(&self, mut command: Value) -> Result<Value> {
+        command["accountId"] = json!(self.account.id);
+        let command = serde_json::from_value(command).unwrap();
+        self.engine().execute(command)
+    }
+    fn status(&self) -> Value {
+        self.ask(json!({"op":"status"})).unwrap()
+    }
+    fn issues(&self) -> Value {
+        self.ask(json!({"op":"deliveryIssues"})).unwrap()
+    }
+    /// A local search, while a group is open that does not contain the message.
+    fn find(&self, query: &str) -> Value {
+        let command = json!({"op":"list","view":"important","query":query});
+        self.ask(command).unwrap()
+    }
+    /// The folder of every row that a local search shows.
+    fn places(&self, query: &str) -> Vec<String> {
+        let page = self.find(query);
+        let rows = page["rows"].as_array().unwrap().iter();
+        rows.map(|r| r["folder"].as_str().unwrap().into()).collect()
+    }
+    fn cursor(&self, folder: &str) -> Option<String> {
+        let state = self.mailbox(|m| m.get::<SyncState>("sync")).unwrap();
+        let mut streams = state.unwrap_or_default().streams.into_iter();
+        streams.find(|s| s.folder == folder)?.cursor
+    }
+
+    /// A draft to the filing desk, old enough for autosave.
+    fn draft(&self, text: &str) -> Draft {
+        self.mailbox(|m| {
+            let mut draft = compose::compose(m, None, Mode::New, None, now() - 60).unwrap();
+            draft.to = DESK.into();
+            draft.subject = "Filing slot".into();
+            draft.body = text.into();
+            draft.revision = 1;
+            m.save(&draft, now() - 50).unwrap();
+            draft
+        })
+    }
+    fn edit(&self, draft: &mut Draft, text: &str) {
+        draft.body = text.into();
+        draft.revision += 1;
+        self.mailbox(|m| m.save(draft, now() - 10)).unwrap();
+    }
+    fn retry(&self, draft: &Draft) {
+        let command = json!({"op":"retryDraft","draftId":draft.id});
+        self.ask(command).unwrap();
+    }
+    /// Approves a send whose undo delay is over.
+    fn queue(&self, draft: &Draft) {
+        self.mailbox(|m| m.queue(draft, now() - 40)).unwrap();
+    }
+}
+
+#[test]
+fn another_person_at_the_same_address_gets_no_request_and_no_queued_mail() {
+    let f = Fixture::new(&[INBOX], &[]);
+    f.queue(&f.draft("Please keep our slot."));
+    for profile in [
+        // The address was given to a successor.
+        person(SUCCESSOR, json!(ME), ME),
+        // The same person, now with a mailbox at another address.
+        person(
+            SUBJECT,
+            json!("dana@fabrikam.example"),
+            "dana@fabrikam.example",
+        ),
+        // A guest entry has no mailbox address of its own.
+        person(
+            SUBJECT,
+            json!(null),
+            "dana_northwind.example#EXT#@fabrikam.example",
+        ),
+    ] {
+        f.server().profile = profile;
+        assert_eq!(f.sync(), Err(Error::WrongAccount));
+        assert_eq!(f.search("renewal"), Err(Error::WrongAccount));
+    }
+    // Only the profile was ever requested, and nothing here has moved on.
+    assert_eq!(names(&f.server().calls), ["GET "; 6]);
+    assert_eq!(f.ask(json!({"op":"outbox"})).unwrap()[0]["state"], "queued");
+    assert_eq!(f.cursor("inbox"), None);
+
+    // The scheduler refuses the stored profile of another account before it looks at the token. An
+    // empty token is refused next, so this cannot reach a network either.
+    for (subject, refusal) in [
+        (SUCCESSOR, Error::WrongAccount),
+        (SUBJECT, Error::Unauthorized),
+    ] {
+        f.mailbox(|m| m.set("subject", &subject)).unwrap();
+        assert_eq!(f.ask(json!({"op":"sync","token":""})), Err(refusal));
+    }
+
+    // Some accounts have nothing but a sign-in name, in any case.
+    f.server().profile = person(SUBJECT, json!(null), "DANA@northwind.example");
+    f.expect([
+        nothing(SENT_LOOKUP),
+        nothing("messages"),
+        step(Method::POST, "sendMail", raw(202, "")),
+        holds(INBOX, &[]),
+    ]);
+    f.sync().unwrap();
+    assert_eq!(names(&f.writes()), ["POST sendMail"]);
+    assert_eq!(f.ask(json!({"op":"outbox"})).unwrap(), json!([]));
+    f.done();
+}
+
+#[test]
+fn a_stale_cursor_restarts_one_folder_and_spares_mail_until_it_is_looked_up() {
+    let alpha = mail("alpha", "ana@paper.example", "Alpha", "One.");
+    let beta = mail("beta", "ana@paper.example", "Beta", "Two.");
+    let gamma = mail("gamma", "ana@paper.example", "Gamma", "Three.");
+    let renewal = Mail {
+        folder: FILINGS,
+        ..mail("renewal", DESK, "Filing renewal", "Due soon.")
+    };
+    let mut f = Fixture::new(&[INBOX, FILINGS], &[&alpha, &beta, &gamma, &renewal]);
+    f.expect([
+        get(
+            listing(INBOX),
+            partial(&[alpha.state(), beta.state()], skip(INBOX, "a")),
+        ),
+        get(
+            skip(INBOX, "a"),
+            complete(&[gamma.state()], delta(INBOX, "1")),
+        ),
+        // A page without mail is not the end of a folder.
+        get(listing(FILINGS), partial(&[], skip(FILINGS, "b"))),
+        get(
+            skip(FILINGS, "b"),
+            complete(&[renewal.state()], delta(FILINGS, "1")),
+        ),
+    ]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    let first = f.server().calls.last_mut().unwrap().clone();
+    assert_eq!(first.path(), format!("{}/$value", alpha.path()));
+    // The next start goes on with the second page.
+    f.restart();
+    f.settle();
+    f.done();
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
+    assert_eq!(f.cursor(FILINGS), Some(delta(FILINGS, "1")));
+    assert_eq!(f.mailbox(|m| m.count()), Ok(4));
+    assert_eq!(f.status()["incomplete"], false);
+
+    // Other devices change all three messages in the inbox while its cursor runs out.
+    let read = Mail {
+        read: true,
+        version: 2,
+        ..alpha.clone()
+    };
+    let filed = gamma.moved(FILINGS);
+    let expired = error(410, "SyncStateNotFound");
+    f.expect([step(Method::GET, delta(INBOX, "1"), expired)]);
+    let recovering = json!({"more":true,"changed":0,"recovering":true});
+    assert_eq!(f.sync(), Ok(recovering));
+    f.restart();
+    assert_eq!(f.cursor("inbox"), None);
+    assert_eq!(f.cursor(FILINGS), Some(delta(FILINGS, "1")));
+    for kept in ["alpha", "beta", "gamma"] {
+        assert_eq!(f.places(kept), ["inbox"]);
+        assert_eq!(f.find(kept)["incomplete"], true);
+    }
+
+    // The new listing mentions one of them. The other two are asked for before anything is dropped.
+    f.expect([
+        get(listing(INBOX), complete(&[read.state()], delta(INBOX, "9"))),
+        step(Method::GET, beta.path(), error(404, "ErrorItemNotFound")),
+        get(filed.path(), filed.state()),
+    ]);
+    f.settle();
+    f.done();
+    assert_eq!(f.find("alpha")["rows"][0]["unread"], false);
+    assert!(f.places("beta").is_empty());
+    assert_eq!(f.places("gamma"), [FILINGS]);
+    assert_eq!(f.places("renewal"), [FILINGS]);
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "9")));
+    assert_eq!(f.status()["incomplete"], false);
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_moved_message_is_one_message_whichever_folder_reports_it_first() {
+    let renewal = mail("renewal", DESK, "Filing renewal", "Due soon.");
+    let archived = renewal.moved(ARCHIVE);
+    let returned = archived.moved(INBOX);
+    let f = Fixture::new(&[INBOX, ARCHIVE], &[&renewal]);
+    f.expect([holds(INBOX, &[&renewal]), holds(ARCHIVE, &[])]);
+    f.settle();
+    f.expect([
+        // The inbox loses it before the archive says that it arrived.
+        news(INBOX, "1", &[renewal.gone()], "2"),
+        get(renewal.path(), archived.state()),
+        news(ARCHIVE, "1", &[archived.state()], "2"),
+        // On the way back the inbox has it before the archive reports a removal.
+        news(INBOX, "2", &[returned.state()], "3"),
+        news(ARCHIVE, "2", &[renewal.gone()], "3"),
+        get(renewal.path(), returned.state()),
+    ]);
+    for folder in ["archive", "archive", "inbox", "inbox"] {
+        f.sync().unwrap();
+        assert_eq!(f.places("renewal"), [folder]);
+        assert_eq!(f.mailbox(|m| m.count()), Ok(1));
+        for view in ["inbox", "archive"] {
+            let page = f.ask(json!({"op":"list","view":view})).unwrap();
+            let shown = usize::from(view == folder);
+            assert_eq!(page["rows"].as_array().unwrap().len(), shown);
+        }
+    }
+    f.done();
+}
+
+#[test]
+fn a_removal_counts_once_the_message_itself_is_gone() {
+    let renewal = mail("renewal", DESK, "Filing renewal", "Due soon.");
+    let mut f = Fixture::new(&[INBOX], &[&renewal]);
+    f.expect([holds(INBOX, &[&renewal])]);
+    f.settle();
+    f.expect([
+        news(INBOX, "1", &[renewal.gone()], "2"),
+        step(Method::GET, renewal.path(), Err(Remote::Offline)),
+    ]);
+    assert_eq!(f.sync(), Err(Error::Offline));
+    f.restart();
+    let kept = f.find("renewal");
+    assert_eq!(kept["rows"][0]["folder"], "inbox");
+    assert_eq!(
+        (&kept["incomplete"], &kept["offline"]),
+        (&json!(true), &json!(true))
+    );
+    // The change is not used up. The same page comes again.
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
+    f.expect([
+        news(INBOX, "1", &[renewal.gone()], "2"),
+        step(Method::GET, renewal.path(), error(404, "ErrorItemNotFound")),
+    ]);
+    assert_eq!(f.sync().unwrap()["changed"], 1);
+    let gone = f.find("renewal");
+    assert_eq!(gone["rows"], json!([]));
+    assert_eq!(
+        (&gone["incomplete"], &gone["offline"]),
+        (&json!(false), &json!(false))
+    );
+    f.done();
+}
+
+#[test]
+fn archiving_here_wins_a_race_and_is_undone_from_the_current_version() {
+    let renewal = mail("renewal", DESK, "Filing renewal", "Due soon.");
+    // Another device marks it as read while it is being archived here.
+    let read = Mail {
+        read: true,
+        version: 2,
+        ..renewal.clone()
+    };
+    let archived = read.moved(ARCHIVE);
+    let returned = archived.moved(INBOX);
+    let f = Fixture::new(&[INBOX, ARCHIVE], &[&renewal]);
+    f.expect([holds(INBOX, &[&renewal]), holds(ARCHIVE, &[])]);
+    f.settle();
+    let key = json!({"accountId":f.account.id,"threadId":renewal.thread});
+    let archive = json!({"op":"mutate","keys":[key],"action":{"kind":"archive"}});
+    let receipt = f.ask(archive).unwrap()["receipt"].clone();
+    assert_eq!(f.places("renewal"), ["archive"]);
+    let target = format!("{}/move", renewal.path());
+    f.expect([
+        get(renewal.path(), renewal.state()),
+        step(
+            Method::POST,
+            &target,
+            error(412, "ErrorIrresolvableConflict"),
+        ),
+        get(renewal.path(), read.state()),
+        step(
+            Method::POST,
+            &target,
+            raw(201, archived.resource().to_string()),
+        ),
+        // Both folders then report our own change.
+        news(INBOX, "1", &[renewal.gone()], "2"),
+        get(renewal.path(), archived.state()),
+        news(ARCHIVE, "1", &[archived.state()], "2"),
+    ]);
+    f.settle();
+    f.done();
+    let row = f.find("renewal")["rows"][0].clone();
+    assert_eq!(
+        (&row["folder"], &row["unread"]),
+        (&json!("archive"), &json!(false))
+    );
+    let status = f.status();
+    assert_eq!(
+        (&status["pending"], &status["failed"]),
+        (&json!(0), &json!(0))
+    );
+
+    f.ask(json!({"op":"undo","receipt":receipt})).unwrap();
+    assert_eq!(f.places("renewal"), ["inbox"]);
+    f.expect([
+        get(renewal.path(), archived.state()),
+        step(
+            Method::POST,
+            &target,
+            raw(201, returned.resource().to_string()),
+        ),
+        news(INBOX, "2", &[returned.state()], "3"),
+        news(ARCHIVE, "2", &[renewal.gone()], "3"),
+        get(renewal.path(), returned.state()),
+    ]);
+    f.settle();
+    f.done();
+    assert_eq!(f.places("renewal"), ["inbox"]);
+    let moves: Vec<_> = f
+        .writes()
+        .iter()
+        .map(|c| (c.json()["destinationId"].clone(), c.if_match.clone()))
+        .collect();
+    assert_eq!(
+        moves,
+        [
+            (json!(ARCHIVE), Some(etag(1))),
+            (json!(ARCHIVE), Some(etag(2))),
+            (json!(INBOX), Some(etag(3))),
+        ]
+    );
+}
+
+const NOTICE: &str = "From: State Filings <notices@filings.example>\r\n\
+    To: dana@northwind.example\r\n\
+    Subject: Filing renewal\r\n\
+    Message-ID: <renewal@mail.example>\r\n\
+    MIME-Version: 1.0\r\n\
+    Content-Type: multipart/mixed; boundary=\"part\"\r\n\r\n\
+    --part\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+    Your filing is due on 31 January. Unsubscribe from these notices below.\r\n\
+    --part\r\nContent-Type: application/pdf\r\n\
+    Content-Disposition: attachment; filename=\"notice.pdf\"\r\n\
+    Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQ=\r\n--part--\r\n";
+
+#[test]
+fn a_buried_renewal_found_by_search_survives_an_outage_before_sync_is_complete() {
+    let fresh = mail("fresh", "ana@paper.example", "Lunch", "Noon.");
+    let older = mail("older", "ana@paper.example", "Minutes", "Attached.");
+    let renewal = Mail {
+        folder: FILINGS,
+        at: "2026-03-02T09:30:00Z",
+        mime: NOTICE.into(),
+        ..mail("renewal", "", "", "")
+    };
+    let mut f = Fixture::new(&[INBOX, FILINGS], &[&fresh, &older, &renewal]);
+    f.expect([
+        get(listing(INBOX), partial(&[fresh.state()], skip(INBOX, "a"))),
+        get("messages", json!({"value":[renewal.state()]})),
+    ]);
+    f.sync().unwrap();
+    let before = f.find("filing renewal");
+    assert_eq!(
+        (&before["rows"], &before["incomplete"]),
+        (&json!([]), &json!(true))
+    );
+    let found = json!({"more":false,"changed":1,"incomplete":false});
+    assert_eq!(f.search("filing renewal"), Ok(found));
+    let row = f.find("filing renewal")["rows"][0].clone();
+    assert_eq!(
+        (&row["category"], &row["folder"]),
+        (&json!("newsletters"), &json!(FILINGS))
+    );
+    let calls = f.server().calls.clone();
+    let asked = calls.iter().find(|c| c.path() == "messages").unwrap();
+    // Unquoted local terms are conjunctive, including across fields.
+    assert_eq!(asked.query("$search").unwrap(), "\"filing AND renewal\"");
+    // Graph refuses a search that is also sorted or filtered.
+    assert_eq!(
+        (asked.query("$orderby"), asked.query("$filter")),
+        (None, None)
+    );
+
+    f.server().online = false;
+    assert_eq!(f.sync(), Err(Error::Offline));
+    assert_eq!(f.search("filing renewal"), Err(Error::Offline));
+    f.restart();
+    let cached = f.find("filing renewal");
+    assert_eq!(cached["rows"], json!([row]));
+    assert_eq!(
+        (&cached["incomplete"], &cached["offline"]),
+        (&json!(true), &json!(true))
+    );
+    let thread = f.ask(json!({"op":"thread","threadId":renewal.thread}));
+    let body = thread.unwrap()[0]["body"].clone();
+    assert!(body.as_str().unwrap().contains("due on 31 January"));
+    let file = f.ask(json!({"op":"attachment","messageId":renewal.id,"index":0}));
+    let expected = json!({"name":"notice.pdf","mime":"application/pdf","data":"JVBERi0xLjQ="});
+    assert_eq!(file, Ok(expected));
+
+    // Loading resumes on the second page and reaches the folder without a duplicate.
+    f.server().online = true;
+    f.expect([
+        get(
+            skip(INBOX, "a"),
+            complete(&[older.state()], delta(INBOX, "1")),
+        ),
+        holds(FILINGS, &[&renewal]),
+    ]);
+    f.settle();
+    f.done();
+    let after = f.find("filing renewal");
+    assert_eq!(after["rows"], json!([row]));
+    assert_eq!(
+        (&after["incomplete"], &after["offline"]),
+        (&json!(false), &json!(false))
+    );
+    assert_eq!(f.mailbox(|m| m.count()), Ok(3));
+}
+
+#[test]
+fn an_interrupted_draft_is_found_again_and_takes_the_later_edit() {
+    let mut f = Fixture::new(&[INBOX, DRAFTS], &[]);
+    let mut draft = f.draft("Please keep our slot.");
+    f.expect([
+        step(Method::POST, "messages", Err(Remote::Offline)),
+        holds(INBOX, &[]),
+    ]);
+    f.sync().unwrap();
+    f.restart();
+    assert_eq!(f.issues()["drafts"][0]["state"], "unconfirmed");
+    f.edit(&mut draft, "Please keep our slot. Friday works too.");
+    // The first lookup comes too early. That is no reason for a second draft.
+    f.retry(&draft);
+    f.expect([nothing(DRAFT_LOOKUP)]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.issues()["drafts"][0]["state"], "unconfirmed");
+    // It did arrive, with the text from before the connection broke.
+    f.retry(&draft);
+    let copy = f.uploaded("copy");
+    let edited = copy.rewritten(&draft.body);
+    f.expect([
+        get(DRAFT_LOOKUP, json!({"value":[copy.resource()]})),
+        get(copy.path(), copy.resource()),
+        get(copy.path(), copy.resource()),
+        step(Method::PATCH, copy.path(), ok(edited.resource())),
+        holds(DRAFTS, &[&edited]),
+    ]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.issues()["drafts"], json!([]));
+    assert_eq!(f.ask(json!({"op":"drafts"})).unwrap(), json!([draft]));
+    let writes = f.writes();
+    let update = format!("PATCH {}", copy.path());
+    assert_eq!(names(&writes), ["POST messages", &update]);
+    assert_eq!(writes[1].if_match, Some(etag(1)));
+    let patch = writes[1].json();
+    assert_eq!(patch["body"]["content"], draft.body);
+    let id = format!("<{}>", writes[0].message().internet_id);
+    assert_eq!(patch["internetMessageId"], id);
+    let filter = format!("internetMessageId eq '{id}'");
+    let server = f.server();
+    let lookups = server.calls.iter().filter(|c| c.path() == DRAFT_LOOKUP);
+    assert!(
+        lookups
+            .clone()
+            .all(|c| c.query("$filter").as_ref() == Some(&filter))
+    );
+    assert_eq!(lookups.count(), 2);
+}
+
+#[test]
+fn sending_also_removes_the_copy_that_an_interrupted_save_left_behind() {
+    let f = Fixture::new(&[INBOX, DRAFTS], &[]);
+    let draft = f.draft("Please keep our slot.");
+    f.expect([
+        step(Method::POST, "messages", Err(Remote::Offline)),
+        holds(INBOX, &[]),
+    ]);
+    f.sync().unwrap();
+    let copy = f.uploaded("copy");
+    f.queue(&draft);
+    f.expect([
+        nothing(SENT_LOOKUP),
+        nothing("messages"),
+        // Another client could have sent or changed the copy, so it is looked at first.
+        get(DRAFT_LOOKUP, json!({"value":[copy.resource()]})),
+        get(copy.path(), copy.resource()),
+        step(Method::POST, "sendMail", raw(202, "")),
+        get(DRAFT_LOOKUP, json!({"value":[copy.resource()]})),
+        get(copy.path(), copy.resource()),
+        get(copy.path(), copy.resource()),
+        step(Method::DELETE, copy.path(), raw(204, "")),
+        holds(DRAFTS, &[]),
+    ]);
+    f.settle();
+    f.done();
+    let writes = f.writes();
+    let removal = format!("DELETE {}", copy.path());
+    assert_eq!(names(&writes), ["POST messages", "POST sendMail", &removal]);
+    assert_eq!(writes[2].if_match, Some(etag(1)));
+    // With a shared ID the lookup could return the message that is being sent.
+    assert_ne!(
+        writes[0].message().internet_id,
+        writes[1].message().internet_id
+    );
+    for op in ["drafts", "outbox"] {
+        assert_eq!(f.ask(json!({"op":op})).unwrap(), json!([]));
+    }
+}
+
+#[test]
+fn an_edit_made_elsewhere_stops_the_upload_and_both_texts_survive() {
+    let mut f = Fixture::new(&[INBOX, DRAFTS], &[]);
+    let mut draft = f.draft("Please keep our slot.");
+    f.expect([creation("copy"), holds(INBOX, &[])]);
+    f.sync().unwrap();
+    let ours = f.uploaded("copy");
+    f.edit(&mut draft, "Please keep our slot on Friday.");
+    // Outlook saves another text between our check and our write.
+    let theirs = ours.rewritten("Cancel the slot.");
+    f.know(&theirs);
+    f.expect([
+        get(ours.path(), ours.resource()),
+        step(
+            Method::PATCH,
+            ours.path(),
+            error(412, "ErrorIrresolvableConflict"),
+        ),
+        get(ours.path(), theirs.resource()),
+        get(ours.path(), theirs.resource()),
+        holds(DRAFTS, &[&theirs]),
+    ]);
+    f.settle();
+    f.done();
+    f.restart();
+    // Later rounds do not touch it either.
+    f.settle();
+    let issue = json!([{"draftId":draft.id,"state":"conflict","retryAt":0}]);
+    assert_eq!(f.issues()["drafts"], issue);
+    assert_eq!(f.ask(json!({"op":"drafts"})).unwrap(), json!([draft]));
+    let update = format!("PATCH {}", ours.path());
+    let writes = f.writes();
+    assert_eq!(names(&writes), ["POST messages", &update]);
+    assert_eq!(writes[1].if_match, Some(etag(1)));
+
+    // The user keeps the local text. It becomes another draft next to theirs.
+    let kept = f.ask(json!({"op":"keepLocal","draftId":draft.id}));
+    assert_eq!(kept, Ok(json!(draft)));
+    f.expect([creation("second")]);
+    f.sync().unwrap();
+    f.done();
+    let writes = f.writes();
+    assert_eq!(names(&writes), ["POST messages", &update, "POST messages"]);
+    let (first, second) = (writes[0].message(), writes[2].message());
+    assert_ne!(first.internet_id, second.internet_id);
+    assert_eq!(second.body.trim_end(), draft.body);
+    assert_eq!(f.issues()["drafts"], json!([]));
+}
+
+#[test]
+fn a_new_change_key_on_our_own_text_is_no_conflict() {
+    let f = Fixture::new(&[INBOX, DRAFTS], &[]);
+    let mut draft = f.draft("Please keep our slot.");
+    f.expect([creation("copy"), holds(INBOX, &[])]);
+    f.sync().unwrap();
+    let saved = f.uploaded("copy");
+    // Exchange processes the item once more. The text is what we wrote.
+    let stamped = Mail {
+        version: 2,
+        ..saved.clone()
+    };
+    f.edit(&mut draft, "Please keep our slot on Friday.");
+    let second = stamped.rewritten(&draft.body);
+    let look = || get(saved.path(), stamped.resource());
+    f.expect([
+        look(),
+        look(),
+        look(),
+        look(),
+        step(Method::PATCH, saved.path(), ok(second.resource())),
+        holds(DRAFTS, &[&second]),
+    ]);
+    f.settle();
+    f.done();
+    // The next edit continues from the version that this write returned.
+    f.edit(&mut draft, "Please keep our slot on Monday.");
+    let third = second.rewritten(&draft.body);
+    f.expect([
+        get(saved.path(), second.resource()),
+        step(Method::PATCH, saved.path(), ok(third.resource())),
+    ]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.issues()["drafts"], json!([]));
+    let writes = f.writes();
+    let update = format!("PATCH {}", saved.path());
+    assert_eq!(names(&writes), ["POST messages", &update, &update]);
+    assert_eq!(writes[1].if_match, Some(etag(2)));
+    assert_eq!(writes[2].if_match, Some(etag(3)));
+    assert_eq!(writes[2].json()["body"]["content"], draft.body);
+}
+
+#[test]
+fn an_update_whose_answer_was_lost_is_recognised_as_our_own() {
+    let mut f = Fixture::new(&[INBOX, DRAFTS], &[]);
+    let mut draft = f.draft("Please keep our slot.");
+    f.expect([creation("copy"), holds(INBOX, &[])]);
+    f.sync().unwrap();
+    let first = f.uploaded("copy");
+    f.edit(&mut draft, "Please keep our slot on Friday.");
+    f.expect([
+        get(first.path(), first.resource()),
+        step(Method::PATCH, first.path(), Err(Remote::Offline)),
+    ]);
+    f.sync().unwrap();
+    f.done();
+    f.restart();
+    assert_eq!(f.issues()["drafts"][0]["state"], "unconfirmed");
+    // It had arrived. The next edit has to go on from there.
+    let second = first.rewritten(&draft.body);
+    f.know(&second);
+    f.edit(&mut draft, "Please keep our slot on Monday.");
+    f.retry(&draft);
+    let third = second.rewritten(&draft.body);
+    let look = || get(first.path(), second.resource());
+    f.expect([
+        look(),
+        look(),
+        look(),
+        look(),
+        step(Method::PATCH, first.path(), ok(third.resource())),
+        holds(DRAFTS, &[&third]),
+    ]);
+    f.settle();
+    f.done();
+    assert_eq!(f.issues()["drafts"], json!([]));
+    let writes = f.writes();
+    let update = format!("PATCH {}", first.path());
+    assert_eq!(names(&writes), ["POST messages", &update, &update]);
+    assert_eq!(writes[1].if_match, Some(etag(1)));
+    assert_eq!(writes[2].if_match, Some(etag(2)));
+    assert_eq!(writes[2].json()["body"]["content"], draft.body);
+}
+
+/// What Exchange keeps if it drops the hidden recipients.
+fn bare(mail: Mail) -> Mail {
+    let lines = mail.mime.split_inclusive("\r\n");
+    let mime = lines.filter(|line| !line.starts_with("Bcc:")).collect();
+    Mail { mime, ..mail }
+}
+/// We notice that, but no answer to the correction arrives.
+fn unanswered_correction() -> [Step; 2] {
+    let target = mail("copy", "", "", "").path();
+    [
+        Step {
+            verb: Method::POST,
+            target: "messages".into(),
+            answer: Box::new(|call| raw(201, bare(posted("copy", call)).resource().to_string())),
+        },
+        step(Method::PATCH, target, Err(Remote::Offline)),
+    ]
+}
+
+#[test]
+fn a_lost_correction_of_hidden_recipients_is_no_conflict() {
+    let f = Fixture::new(&[INBOX, DRAFTS], &[]);
+    let mut draft = f.draft("");
+    draft.bcc = "lee@northwind.example".into();
+    f.edit(&mut draft, "Please keep our slot.");
+    f.expect(unanswered_correction());
+    f.expect([holds(INBOX, &[])]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.issues()["drafts"][0]["state"], "unconfirmed");
+    // Only the answer was lost. The copy is complete, so the next save goes on from it.
+    let corrected = Mail {
+        version: 2,
+        ..f.uploaded("copy")
+    };
+    f.know(&corrected);
+    f.server().lookups = true;
+    f.retry(&draft);
+    let saved = Mail {
+        version: 3,
+        ..corrected.clone()
+    };
+    f.expect([step(Method::PATCH, saved.path(), ok(saved.resource()))]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.issues()["drafts"], json!([]));
+    let update = f.writes().pop().unwrap();
+    assert_eq!(update.if_match, Some(etag(2)));
+    let hidden = update.json()["bccRecipients"].clone();
+    assert_eq!(hidden[0]["emailAddress"]["address"], draft.bcc);
+}
+
+#[test]
+fn a_copy_without_its_hidden_recipients_is_left_to_the_user() {
+    // Either Exchange dropped them and the correction never arrived, or the copy was complete and
+    // the user has removed them in Outlook. Without the first version both look the same.
+    for removed in [false, true] {
+        let f = Fixture::new(&[INBOX, DRAFTS], &[]);
+        let mut draft = f.draft("");
+        draft.bcc = "lee@northwind.example".into();
+        f.edit(&mut draft, "Please keep our slot.");
+        if removed {
+            f.expect([step(Method::POST, "messages", Err(Remote::Offline))]);
+        } else {
+            f.expect(unanswered_correction());
+        }
+        f.expect([holds(INBOX, &[])]);
+        f.sync().unwrap();
+        f.done();
+        assert_eq!(f.issues()["drafts"][0]["state"], "unconfirmed");
+        let copy = Mail {
+            version: 1 + u32::from(removed),
+            ..bare(f.uploaded("copy"))
+        };
+        f.know(&copy);
+        f.server().lookups = true;
+        let before = f.writes().len();
+        f.retry(&draft);
+        f.sync().unwrap();
+        // Adding the recipient again would undo a decision. Leaving it out here would lose one.
+        let issue = json!([{"draftId":draft.id,"state":"conflict","retryAt":0}]);
+        assert_eq!(f.issues()["drafts"], issue);
+        assert_eq!(f.ask(json!({"op":"drafts"})).unwrap(), json!([draft]));
+        let refused = f.mailbox(|m| m.queue(&draft, now()));
+        assert_eq!(refused, Err(spoke_store::Error::Conflict));
+        assert_eq!(f.writes().len(), before);
+        // The user keeps the version of this device, with everyone it is meant for.
+        f.ask(json!({"op":"keepLocal","draftId":draft.id})).unwrap();
+        f.expect([creation("second"), holds(DRAFTS, &[&copy])]);
+        f.sync().unwrap();
+        f.done();
+        assert_eq!(f.issues()["drafts"], json!([]));
+        let writes = f.writes().split_off(before);
+        assert_eq!(names(&writes), ["POST messages"]);
+        assert_eq!(writes[0].message().bcc, [draft.bcc]);
+    }
+}
+
+#[test]
+fn a_file_added_later_stays_on_this_device_until_the_message_is_sent() {
+    let f = Fixture::new(&[INBOX, DRAFTS], &[]);
+    let mut draft = f.draft("Please keep our slot.");
+    f.expect([creation("copy"), holds(INBOX, &[])]);
+    f.sync().unwrap();
+    let copy = f.uploaded("copy");
+    draft.attachments.push(spoke_model::Attachment {
+        name: "slot.pdf".into(),
+        mime: "application/pdf".into(),
+        data: "JVBERi0xLjQ=".into(),
+    });
+    // An update cannot carry the file. Without it the copy would look complete, so nothing is
+    // written, also not for later edits.
+    f.edit(&mut draft, "Please keep our slot, see the file.");
+    f.expect([get(copy.path(), copy.resource()), holds(DRAFTS, &[&copy])]);
+    f.settle();
+    f.edit(&mut draft, "Please keep our slot, see the attached file.");
+    f.retry(&draft);
+    f.expect([get(copy.path(), copy.resource())]);
+    f.sync().unwrap();
+    f.done();
+    let issue = json!([{"draftId":draft.id,"state":"rejected","retryAt":0}]);
+    assert_eq!(f.issues()["drafts"], issue);
+    assert_eq!(f.ask(json!({"op":"drafts"})).unwrap(), json!([draft]));
+    assert_eq!(names(&f.writes()), ["POST messages"]);
+    // The recipient gets everything, and the outdated copy goes away.
+    f.queue(&draft);
+    f.expect([
+        nothing(SENT_LOOKUP),
+        nothing("messages"),
+        // Nobody else has changed or sent the outdated copy.
+        get(copy.path(), copy.resource()),
+        step(Method::POST, "sendMail", raw(202, "")),
+        get(copy.path(), copy.resource()),
+        step(Method::DELETE, copy.path(), raw(204, "")),
+    ]);
+    f.sync().unwrap();
+    f.done();
+    let writes = f.writes();
+    let removal = format!("DELETE {}", copy.path());
+    assert_eq!(names(&writes), ["POST messages", "POST sendMail", &removal]);
+    let sent = writes[1].message();
+    assert_eq!(sent.attachments, draft.attachments);
+    assert_eq!(sent.body.trim_end(), draft.body);
+}
+
+#[test]
+fn a_throttled_draft_is_created_later_and_not_searched_for() {
+    let f = Fixture::new(&[INBOX, DRAFTS], &[]);
+    let draft = f.draft("Please keep our slot.");
+    f.expect([throttled(Method::POST, "messages")]);
+    let before = now();
+    assert_eq!(f.sync(), Err(Error::RateLimited));
+    f.done();
+    let issue = f.issues()["drafts"][0].clone();
+    assert_eq!(
+        (&issue["draftId"], &issue["state"]),
+        (&json!(draft.id), &json!("retrying"))
+    );
+    let at = issue["retryAt"].as_i64().unwrap();
+    assert!((before + 120..=now() + 120).contains(&at));
+    // A refusal leaves no doubt. Nothing was created, so there is nothing to look for.
+    let early = f.mailbox(|m| m.claim_draft(now() + 60)).unwrap();
+    assert!(early.is_none());
+    let due = f.mailbox(|m| m.claim_draft(now() + 121)).unwrap().unwrap();
+    assert_eq!((due.reconcile, due.remote), (false, None));
+    let id = f.writes()[0].message().internet_id;
+    assert_eq!(due.delivery.internet_id, id);
+}
+
+#[test]
+fn an_edit_made_elsewhere_does_not_go_unnoticed_until_the_next_local_edit() {
+    let f = Fixture::new(&[INBOX, DRAFTS], &[]);
+    let draft = f.draft("Please keep our slot.");
+    f.expect([creation("copy"), holds(INBOX, &[])]);
+    f.sync().unwrap();
+    let ours = f.uploaded("copy");
+    f.expect([holds(DRAFTS, &[&ours])]);
+    f.settle();
+    // The user goes on writing in Outlook. Nothing is waiting to be uploaded here.
+    let theirs = ours.rewritten("Please cancel our slot.");
+    f.know(&theirs);
+    f.server().lookups = true;
+    f.expect([news(DRAFTS, "1", &[theirs.state()], "2")]);
+    f.settle();
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(names(&f.writes()), ["POST messages"]);
+    let adopted = f.ask(json!({"op":"drafts"})).unwrap()[0]["body"] == "Please cancel our slot.";
+    let flagged = f.issues()["drafts"] != json!([]);
+    let sendable = f.mailbox(|m| m.queue(&draft, now())).is_ok();
+    assert!(
+        adopted || flagged || !sendable,
+        "the outdated text can be sent without a warning"
+    );
+}
+
+#[test]
+fn a_draft_thrown_away_elsewhere_is_not_edited_in_the_trash() {
+    let f = Fixture::new(&[INBOX, DRAFTS, TRASH], &[]);
+    let mut draft = f.draft("Please keep our slot.");
+    f.expect([creation("copy"), holds(INBOX, &[])]);
+    f.sync().unwrap();
+    // In Deleted Items it keeps its ID, is still a draft and would accept a write.
+    let trashed = f.uploaded("copy").moved(TRASH);
+    f.edit(&mut draft, "Please keep our slot on Friday.");
+    f.expect([
+        get(trashed.path(), trashed.resource()),
+        get(trashed.path(), trashed.resource()),
+        holds(DRAFTS, &[]),
+        holds(TRASH, &[&trashed]),
+    ]);
+    f.settle();
+    f.done();
+    let issue = json!([{"draftId":draft.id,"state":"missing","retryAt":0}]);
+    assert_eq!(f.issues()["drafts"], issue);
+    assert_eq!(f.ask(json!({"op":"drafts"})).unwrap(), json!([draft]));
+    assert_eq!(names(&f.writes()), ["POST messages"]);
+    // Only a person can ask for another copy.
+    f.retry(&draft);
+    f.expect([creation("second")]);
+    f.sync().unwrap();
+    f.done();
+    let writes = f.writes();
+    assert_eq!(names(&writes), ["POST messages", "POST messages"]);
+    let (first, second) = (writes[0].message(), writes[1].message());
+    assert_ne!(first.internet_id, second.internet_id);
+    assert_eq!(second.body.trim_end(), draft.body);
+    assert_eq!(f.issues()["drafts"], json!([]));
+}
+
+#[test]
+fn an_unanswered_send_is_never_repeated_and_the_sent_copy_settles_it() {
+    let mut f = Fixture::new(&[INBOX, SENT], &[]);
+    let draft = f.draft("Please keep our slot.");
+    f.queue(&draft);
+    f.expect([
+        nothing(SENT_LOOKUP),
+        nothing("messages"),
+        step(Method::POST, "sendMail", error(504, "UnknownError")),
+    ]);
+    assert_eq!(f.sync(), Err(Error::Uncertain));
+    f.restart();
+    let submitted = f.writes()[0].clone();
+    let id = submitted.message().internet_id;
+    let copy = Mail {
+        folder: SENT,
+        mime: submitted.mime(),
+        ..mail("sent", "", "", "")
+    };
+    f.know(&copy);
+    // Exchange keeps outgoing mail in Drafts until it is handed over. That proves nothing.
+    let waiting = Mail {
+        folder: DRAFTS,
+        draft: true,
+        ..copy.clone()
+    };
+    f.expect([
+        nothing(SENT_LOOKUP),
+        get("messages", json!({"value":[waiting.resource()]})),
+        holds(INBOX, &[]),
+    ]);
+    f.sync().unwrap();
+    let issue = f.issues()["uncertain"][0].clone();
+    assert_eq!(
+        (&issue["draftId"], &issue["internetId"]),
+        (&json!(draft.id), &json!(id))
+    );
+    let cancel = json!({"op":"cancelSend","draftId":draft.id});
+    let uncertain = Error::Store(spoke_store::Error::Uncertain);
+    assert_eq!(f.ask(cancel), Err(uncertain));
+    // Two more rounds find nothing, then the Sent folder is listed.
+    f.expect([
+        nothing(SENT_LOOKUP),
+        nothing("messages"),
+        nothing(SENT_LOOKUP),
+        nothing("messages"),
+        holds(SENT, &[&copy]),
+    ]);
+    f.settle();
+    f.done();
+    // Nothing is left to look for.
+    f.settle();
+    assert_eq!(f.ask(json!({"op":"outbox"})).unwrap(), json!([]));
+    assert_eq!(f.ask(json!({"op":"drafts"})).unwrap(), json!([]));
+    assert_eq!(f.issues()["uncertain"], json!([]));
+    assert_eq!(names(&f.writes()), ["POST sendMail"]);
+    let filter = format!("internetMessageId eq '<{id}>'");
+    let calls = f.server().calls.clone();
+    let mut lookups = calls.iter().filter_map(|c| c.query("$filter"));
+    assert!(lookups.all(|asked| asked == filter));
+}
+
+#[test]
+fn throttling_inside_a_page_stores_nothing_and_holds_back_later_requests() {
+    let alpha = mail("alpha", "ana@paper.example", "Alpha", "One.");
+    let beta = mail("beta", "ana@paper.example", "Beta", "Two.");
+    let mut f = Fixture::new(&[INBOX], &[&alpha, &beta]);
+    f.expect([
+        holds(INBOX, &[&alpha, &beta]),
+        throttled(Method::GET, format!("{}/$value", alpha.path())),
+    ]);
+    let before = now();
+    assert_eq!(f.sync(), Err(Error::RateLimited));
+    f.done();
+    let until = f.status()["retryAfter"].as_i64().unwrap();
+    assert!((before + 120..=now() + 120).contains(&until));
+    assert_eq!(f.mailbox(|m| m.count()), Ok(0));
+    assert_eq!(f.cursor("inbox"), None);
+    // The commands themselves wait, also after a restart. Without the pause they would refuse the
+    // empty token instead, so this cannot reach a network either.
+    f.restart();
+    for op in ["sync", "remoteSearch"] {
+        let command = json!({"op":op,"token":"","query":"alpha"});
+        assert_eq!(f.ask(command), Err(Error::RateLimited));
+    }
+    assert_eq!(f.status()["retryAfter"], until);
+    assert_eq!(f.status()["incomplete"], true);
+    // The time is up. The same page is loaded once more, now in full.
+    f.mailbox(|m| m.set("retryAfter", &(now() - 1))).unwrap();
+    f.expect([holds(INBOX, &[&alpha, &beta])]);
+    f.settle();
+    f.done();
+    assert_eq!(f.mailbox(|m| m.count()), Ok(2));
+    assert_eq!(f.status()["retryAfter"], json!(null));
+}
+
+#[test]
+fn a_throttled_send_waits_in_the_queue_and_is_not_in_doubt() {
+    let f = Fixture::new(&[INBOX], &[]);
+    f.queue(&f.draft("Please keep our slot."));
+    f.expect([
+        nothing(SENT_LOOKUP),
+        nothing("messages"),
+        throttled(Method::POST, "sendMail"),
+    ]);
+    assert_eq!(f.sync(), Err(Error::RateLimited));
+    f.done();
+    assert_eq!(f.ask(json!({"op":"outbox"})).unwrap()[0]["state"], "queued");
+    assert_eq!(f.issues()["uncertain"], json!([]));
+    // Nobody picks it up before the time is up. Then it is the same message.
+    let id = f.writes()[0].message().internet_id;
+    let early = f.mailbox(|m| m.claim(now() + 60)).unwrap();
+    assert!(early.is_none());
+    let due = f.mailbox(|m| m.claim(now() + 121)).unwrap();
+    assert_eq!(due.unwrap().internet_id, id);
+}
+
+#[test]
+fn a_reply_read_on_another_device_ends_the_follow_up() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT], &[]);
+    let mut draft = f.draft("Can you confirm our slot?");
+    let due = now() + 3 * 86_400;
+    draft.remind_at = Some(due);
+    draft.revision += 1;
+    f.queue(&draft);
+    f.expect([
+        nothing(SENT_LOOKUP),
+        nothing("messages"),
+        step(Method::POST, "sendMail", raw(202, "")),
+        holds(INBOX, &[]),
+    ]);
+    f.sync().unwrap();
+    let submitted = f.writes()[0].clone();
+    let id = submitted.message().internet_id;
+    let thread = conversation("slot");
+    // Someone who was not asked writes in the same conversation.
+    let aside = Mail {
+        thread: thread.clone(),
+        ..mail("aside", "lee@northwind.example", "Re: Filing slot", "Wait.")
+    }
+    .answering(&id);
+    // The phone showed the answer first and archived it, so the inbox here never has it.
+    let answer = Mail {
+        thread: thread.clone(),
+        folder: ARCHIVE,
+        read: true,
+        version: 3,
+        ..mail(
+            "answer",
+            "Filing Desk <Renewals@Filings.example>",
+            "Re: Filing slot",
+            "Confirmed.",
+        )
+    }
+    .answering(&id);
+    let copy = Mail {
+        thread: thread.clone(),
+        folder: SENT,
+        mime: submitted.mime(),
+        ..mail("sent", "", "", "")
+    };
+    for m in [&aside, &answer, &copy] {
+        f.know(m);
+    }
+    f.expect([
+        news(INBOX, "1", &[aside.state()], "2"),
+        holds(ARCHIVE, &[&answer]),
+        holds(SENT, &[&copy]),
+    ]);
+    // The answer is known before the Sent copy is. That copy must not bring the reminder back.
+    for expected in ["active", "answered", "answered"] {
+        f.sync().unwrap();
+        let reminders = f.ask(json!({"op":"reminders"})).unwrap();
+        assert_eq!(reminders[0]["state"], expected);
+    }
+    f.done();
+    f.restart();
+    let reminder = json!([{"draftId":draft.id,"threadId":thread,"due":due,"state":"answered"}]);
+    assert_eq!(f.ask(json!({"op":"reminders"})), Ok(reminder));
+    let late = f.mailbox(|m| m.list(View::Reminders, "", due + 1, 10, Arc::default()));
+    assert_eq!(late, Ok(vec![]));
+    assert_eq!(names(&f.writes()), ["POST sendMail"]);
+}
+
+#[test]
+fn mail_deleted_between_a_search_and_the_first_listing_of_its_folder_disappears() {
+    let renewal = Mail {
+        folder: FILINGS,
+        ..mail("renewal", DESK, "Filing renewal", "Due soon.")
+    };
+    let f = Fixture::new(&[INBOX, FILINGS], &[&renewal]);
+    f.expect([
+        holds(INBOX, &[]),
+        get("messages", json!({"value":[renewal.state()]})),
+    ]);
+    f.sync().unwrap();
+    f.search("filing renewal").unwrap();
+    assert_eq!(f.places("filing renewal"), [FILINGS]);
+    // Another device deletes it. A first listing reports no removals, it is just not there.
+    f.expect([
+        holds(FILINGS, &[]),
+        step(Method::GET, renewal.path(), error(404, "ErrorItemNotFound")),
+    ]);
+    f.settle();
+    let left = f.places("filing renewal");
+    assert!(left.is_empty(), "deleted mail stays in the cache for good");
+    f.done();
+}
+
+#[test]
+fn a_stale_search_page_restarts_the_search_and_asks_for_no_sign_in() {
+    let renewal = mail("renewal", DESK, "Filing renewal", "Due soon.");
+    let mut f = Fixture::new(&[INBOX], &[&renewal]);
+    let next = "https://graph.microsoft.com/v1.0/me/messages?$search=%22renewal%22&$skiptoken=old";
+    f.expect([get("messages", json!({"value":[],"@odata.nextLink":next}))]);
+    assert_eq!(f.search("renewal").unwrap()["more"], true);
+    // The same search some days later. The stored link has run out.
+    f.restart();
+    f.expect([
+        step(Method::GET, next, error(400, "BadRequest")),
+        get("messages", json!({"value":[renewal.state()]})),
+    ]);
+    let mut result = f.search("renewal");
+    if result.as_ref().is_ok_and(|r| r["more"] == true) {
+        result = f.search("renewal");
+    }
+    assert_eq!(result.map(|r| r["more"].clone()), Ok(json!(false)));
+    assert_eq!(f.places("renewal"), ["inbox"]);
+    f.done();
+}
+
+/// Failures that can last for one folder while the others work.
+const LASTING: [(u16, &str); 2] = [
+    (403, "ErrorAccessDenied"),
+    (500, "ErrorInternalServerError"),
+];
+
+#[test]
+fn a_folder_that_keeps_failing_neither_holds_up_the_inbox_nor_looks_complete() {
+    for (status, code) in LASTING {
+        let fresh = mail("fresh", "ana@paper.example", "Lunch", "Noon.");
+        let filed = Mail {
+            folder: ARCHIVE,
+            ..mail("filed", DESK, "Filed", "For the record.")
+        };
+        let f = Fixture::new(&[INBOX, ARCHIVE, FILINGS], &[&fresh, &filed]);
+        f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[]), holds(FILINGS, &[])]);
+        f.settle();
+        f.server().broken = Some((ARCHIVE, status, code));
+        f.sync().unwrap();
+        let partial = f.sync().unwrap();
+        assert_eq!(partial["partial"], true);
+        assert_eq!(partial["incomplete"], true);
+        assert_ne!(f.status()["offline"], true);
+        let last = f.server().calls.last().unwrap().url.to_string();
+        assert_eq!(last, delta(ARCHIVE, "1"));
+        // New mail arrives while the archive fails. No round may forget that something is missing.
+        f.expect([news(INBOX, "1", &[fresh.state()], "2")]);
+        for round in 0..7 {
+            let complete = f.find("filed")["incomplete"] == false;
+            assert!(!complete, "round {round} of {code}");
+            let _ = f.sync();
+        }
+        f.done();
+        assert_eq!(f.places("lunch"), ["inbox"], "{code}");
+        // The archive goes on from where it was.
+        f.server().broken = None;
+        f.expect([news(ARCHIVE, "1", &[filed.state()], "2")]);
+        for _ in 0..4 {
+            f.sync().unwrap();
+        }
+        f.done();
+        f.settle();
+        assert_eq!(f.places("filed"), ["archive"]);
+        assert_eq!(f.status()["incomplete"], false);
+    }
+}
+
+#[test]
+fn a_folder_list_that_keeps_failing_does_not_hold_up_the_inbox() {
+    for (status, code) in LASTING {
+        let fresh = mail("fresh", "ana@paper.example", "Lunch", "Noon.");
+        let f = Fixture::new(&[INBOX, FILINGS], &[&fresh]);
+        f.expect([holds(INBOX, &[]), holds(FILINGS, &[])]);
+        f.settle();
+        // An hour later the folders are listed again, but not those inside the inbox.
+        f.mailbox(|m| {
+            let mut state = m.get::<SyncState>("sync").unwrap().unwrap();
+            state.discovered -= 4000;
+            m.set("sync", &state).unwrap();
+        });
+        f.server().broken = Some(("childFolders", status, code));
+        f.expect([news(INBOX, "1", &[fresh.state()], "2")]);
+        for _ in 0..4 {
+            let _ = f.sync();
+        }
+        assert_eq!(
+            f.places("lunch"),
+            ["inbox"],
+            "after {code} in the folder list"
+        );
+        f.done();
+    }
+}
+
+#[test]
+fn unreadable_content_counts_against_its_own_folder_only() {
+    let damaged = Mail {
+        folder: ARCHIVE,
+        ..mail("damaged", DESK, "Filing renewal", "Due soon.")
+    };
+    let fresh = mail("fresh", "ana@paper.example", "Lunch", "Noon.");
+    let f = Fixture::new(&[INBOX, ARCHIVE], &[&damaged, &fresh]);
+    let refused = |m: &Mail| {
+        let target = format!("{}/$value", m.path());
+        step(Method::GET, target, error(500, "ErrorInternalServerError"))
+    };
+    f.expect([
+        holds(INBOX, &[]),
+        holds(ARCHIVE, &[&damaged]),
+        refused(&damaged),
+        holds(ARCHIVE, &[&damaged]),
+        refused(&damaged),
+    ]);
+    for _ in 0..5 {
+        let _ = f.sync();
+    }
+    f.done();
+    assert!(f.places("renewal").is_empty());
+    // Two rounds have failed in the archive, so it may take the headers alone. The inbox may not
+    // when its first message fails.
+    f.server().lookups = true;
+    f.expect([news(INBOX, "1", &[fresh.state()], "2"), refused(&fresh)]);
+    let _ = f.sync();
+    f.done();
+    assert!(f.places("lunch").is_empty());
+    f.expect([
+        holds(ARCHIVE, &[&damaged]),
+        refused(&damaged),
+        news(INBOX, "1", &[fresh.state()], "2"),
+    ]);
+    let _ = f.sync();
+    assert_eq!(f.places("renewal"), ["archive"]);
+    for _ in 0..4 {
+        f.sync().unwrap();
+    }
+    f.done();
+    // Both are complete in the end, with their text.
+    assert_eq!(f.places("noon"), ["inbox"]);
+    assert_eq!(f.places("due soon"), ["archive"]);
+    assert_eq!(f.status()["incomplete"], false);
+}
+
+#[test]
+fn another_archive_folder_is_listed_from_the_start() {
+    let filed = Mail {
+        folder: FILINGS,
+        ..mail("filed", DESK, "Filed", "For the record.")
+    };
+    let f = Fixture::new(&[INBOX, ARCHIVE, FILINGS], &[&filed]);
+    f.expect([
+        holds(INBOX, &[]),
+        holds(ARCHIVE, &[]),
+        holds(FILINGS, &[&filed]),
+    ]);
+    f.settle();
+    // Outlook lets the user choose the archive folder. The well-known name follows the choice.
+    for folder in &mut f.server().folders {
+        folder.1 = match folder.0 {
+            ARCHIVE => "",
+            FILINGS => "archive",
+            _ => folder.1,
+        };
+    }
+    f.expect([get(
+        listing(FILINGS),
+        complete(&[filed.state()], delta(FILINGS, "2")),
+    )]);
+    let rounds: Vec<_> = (0..5).map(|_| f.sync()).collect();
+    let cursor = f.cursor("archive");
+    assert_eq!(cursor, Some(delta(FILINGS, "2")), "{rounds:?}");
+    assert_eq!(f.places("filed"), ["archive"]);
+    f.done();
+}
+
+#[test]
+fn a_scheduled_message_that_another_device_sent_does_not_go_out_again() {
+    let f = Fixture::new(&[INBOX, DRAFTS, SENT], &[]);
+    let mut draft = f.draft("Please keep our slot.");
+    f.expect([creation("copy"), holds(INBOX, &[])]);
+    f.sync().unwrap();
+    let copy = f.uploaded("copy");
+    draft.send_at = Some(now() + 3600);
+    draft.revision += 1;
+    f.queue(&draft);
+    // The user finds the draft on the phone and sends it from there. It keeps its Message-ID.
+    let sent = Mail {
+        draft: false,
+        ..copy.moved(SENT)
+    };
+    f.expect([holds(DRAFTS, &[]), holds(SENT, &[&sent])]);
+    f.settle();
+    f.done();
+    let again = f.mailbox(|m| m.claim(now() + 3601)).unwrap();
+    assert!(again.is_none(), "the recipient would get it twice");
+}
+
+#[test]
+fn a_device_that_wakes_up_late_does_not_repeat_a_send_from_the_phone() {
+    let f = Fixture::new(&[INBOX, DRAFTS, SENT], &[]);
+    let draft = f.draft("Please keep our slot.");
+    f.expect([creation("copy"), holds(INBOX, &[])]);
+    f.sync().unwrap();
+    let copy = f.uploaded("copy");
+    // The message becomes due while this device is asleep. By then the user has sent the synced
+    // draft from the phone, and no feed has told us yet.
+    f.queue(&draft);
+    f.know(&Mail {
+        draft: false,
+        ..copy.moved(SENT)
+    });
+    f.server().lookups = true;
+    f.expect([step(Method::POST, "sendMail", raw(202, ""))]);
+    let _ = f.sync();
+    let writes = names(&f.writes());
+    assert_eq!(writes, ["POST messages"], "the recipient gets it twice");
+    let outbox = f.ask(json!({"op":"outbox"})).unwrap();
+    assert!(
+        outbox
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["state"] != "queued")
+    );
+}
+
+#[test]
+fn an_uploaded_reply_does_not_pose_as_the_latest_mail_of_its_thread() {
+    let question = mail(
+        "question",
+        "Ana <ana@paper.example>",
+        "Quote",
+        "Can you confirm?",
+    );
+    let f = Fixture::new(&[INBOX, DRAFTS], &[&question]);
+    f.expect([holds(INBOX, &[&question]), holds(DRAFTS, &[])]);
+    f.settle();
+    let row = || f.ask(json!({"op":"list"})).unwrap()["rows"][0].clone();
+    let before = row();
+    let command = json!({"op":"compose","mode":"reply","threadId":question.thread});
+    let mut reply: Draft = serde_json::from_value(f.ask(command).unwrap()).unwrap();
+    f.edit(&mut reply, "Not yet decided.");
+    f.expect([creation("reply")]);
+    f.sync().unwrap();
+    // The folder then lists our own upload in the same conversation.
+    let copy = Mail {
+        thread: question.thread.clone(),
+        at: "2026-12-02T08:00:00Z",
+        ..f.uploaded("reply")
+    };
+    f.expect([news(DRAFTS, "1", &[copy.state()], "2")]);
+    f.sync().unwrap();
+    f.done();
+    let shown = |row: Value| ["sender", "preview", "at", "category"].map(|key| row[key].clone());
+    assert_eq!(shown(row()), shown(before));
+}
+
+#[test]
+fn a_short_wake_checks_inbox_and_finishes_the_interrupted_rotation() {
+    let lunch = mail("lunch", DESK, "Lunch", "Friday noon");
+    let filing = Mail {
+        folder: FILINGS,
+        ..mail("due", DESK, "Permit", "Thursday")
+    };
+    let f = Fixture::new(&[INBOX, ARCHIVE, FILINGS], &[&lunch, &filing]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[]), holds(FILINGS, &[])]);
+    f.settle();
+    f.sync().unwrap();
+    f.server().broken = Some((ARCHIVE, 500, "ErrorInternalServerError"));
+    let start = f.server().calls.len();
+    f.expect([
+        news(INBOX, "1", &[lunch.state()], "2"),
+        news(FILINGS, "1", &[filing.state()], "2"),
+    ]);
+    let answer = f
+        .wake(&Arc::default(), Instant::now() + Duration::from_secs(20))
+        .unwrap();
+    f.done();
+    assert_eq!(answer["changed"], 2);
+    assert_eq!(answer["more"], false);
+    assert_eq!(answer["incomplete"], true);
+    let feeds: Vec<_> = f.server().calls[start..]
+        .iter()
+        .filter(|c| c.query("$deltatoken").is_some())
+        .map(|call| call.url.to_string())
+        .collect();
+    assert_eq!(
+        feeds,
+        [delta(INBOX, "1"), delta(ARCHIVE, "1"), delta(FILINGS, "1")]
+    );
+    f.server().broken = None;
+    f.settle();
+    assert_eq!(f.status()["incomplete"], false);
+    assert_eq!(f.places("lunch"), ["inbox"]);
+    assert_eq!(f.places("permit"), [FILINGS]);
+}
+
+#[test]
+fn a_closed_window_or_cancellation_never_starts_another_page() {
+    let f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    let answer = f.wake(&Arc::default(), Instant::now()).unwrap();
+    assert_eq!(answer["more"], true);
+    assert_eq!(answer["changed"], 0);
+    let cancel = Arc::new(AtomicBool::new(true));
+    assert_eq!(
+        f.wake(&cancel, Instant::now() + Duration::from_secs(20)),
+        Err(Error::Cancelled)
+    );
+    // The synthetic profile is bound before the window starts.
+    assert!(f.server().calls.iter().all(|call| call.path().is_empty()));
+}
+
+#[test]
+fn foreground_refresh_rechecks_an_overdue_inbox_without_skipping_a_folder() {
+    let f = Fixture::new(&[INBOX, ARCHIVE, FILINGS], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[]), holds(FILINGS, &[])]);
+    f.settle();
+    f.sync().unwrap();
+    f.mailbox(|m| {
+        let mut state = m.get::<SyncState>("sync").unwrap().unwrap();
+        assert_eq!(state.turn, 1);
+        state.last_inbox_check -= 60;
+        m.set("sync", &state).unwrap();
+    });
+    f.expect([news(INBOX, "1", &[], "2"), news(ARCHIVE, "1", &[], "2")]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    f.done();
+}
+
+#[test]
+fn a_routine_folder_rotation_does_not_look_like_backfill() {
+    let f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+    assert_eq!(f.sync().unwrap()["incomplete"], true);
+    f.settle();
+    let routine = f.sync().unwrap();
+    assert_eq!(routine["more"], true);
+    assert_eq!(routine["incomplete"], false);
+    assert_eq!(f.status()["incomplete"], false);
+    f.done();
+}

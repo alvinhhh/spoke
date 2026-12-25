@@ -93,6 +93,7 @@ pub fn writes(requests: &[Request]) -> usize {
 
 fn profile(provider: Provider) -> Value {
     match provider {
+        Provider::Imap | Provider::Pop3 => unreachable!("HTTP provider fixture"),
         Provider::Gmail => json!({"emailAddress":"me@example.test","historyId":"100"}),
         Provider::Graph => json!({"id":"subject","mail":"ME@example.test","displayName":"User"}),
     }
@@ -283,6 +284,7 @@ impl Transport for Mailbox {
             return Err(Error::Offline);
         }
         let result = match self.provider {
+            Provider::Imap | Provider::Pop3 => unreachable!("HTTP provider fixture"),
             _ if matches!(path[..], [] | ["profile"]) => ok(profile(self.provider)),
             Provider::Gmail => state.gmail(&r, &path),
             Provider::Graph => state.graph(&r, &path),

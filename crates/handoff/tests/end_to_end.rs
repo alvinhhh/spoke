@@ -20,7 +20,18 @@ fn a_session_reads_the_preview_and_returns_one_draft() {
     let context = session.read().unwrap();
     assert_eq!(context["untrustedEmail"], json!(preview.shared));
     assert_eq!(context.as_object().unwrap().len(), 4);
-    let text = context.to_string();
+    // The random base64url capability can contain two-letter IDs by chance.
+    // Validate it separately and check everything else that the reader sees.
+    let mut visible = context.clone();
+    let capability = visible.as_object_mut().unwrap().remove("handoff").unwrap();
+    let token = capability.as_str().unwrap();
+    assert_eq!(token.len(), 22);
+    assert!(
+        token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    );
+    let text = visible.to_string();
     for private in [OWNER, MAYA, "unsent words", "Northwind Studio", "q1", "d1"] {
         assert!(!text.contains(private), "{private}");
     }

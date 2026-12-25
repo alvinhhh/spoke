@@ -5,12 +5,21 @@ use serde::{Deserialize, Serialize};
 /// A larger message can still be indexed by envelope and fetched on demand.
 pub const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_ATTACHMENT_COUNT: usize = 256;
+pub const MAX_BODY_RUNS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Provider {
     Gmail,
     Graph,
+    Imap,
+    Pop3,
+}
+impl Provider {
+    /// Mailboxes authenticated directly at an incoming and an outgoing server.
+    pub const fn is_standard(self) -> bool {
+        matches!(self, Self::Imap | Self::Pop3)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +42,15 @@ pub struct Attachment {
     pub data: String,
 }
 
+/// Non-overlapping ranges in the displayed body, measured in UTF-16 code units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyRun {
+    pub start: u32,
+    pub length: u32,
+    /// Combined flags for bold (1), italic (2), code (4), heading (8) and quote (16).
+    pub style: u8,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Message {
@@ -50,12 +68,18 @@ pub struct Message {
     pub reply_to: String,
     pub subject: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_runs: Vec<BodyRun>,
     pub at: i64,
     pub unread: bool,
     pub starred: bool,
     pub folder: String,
     pub labels: Vec<String>,
     pub attachments: Vec<Attachment>,
+    /// Counts only. The safe reader cannot fetch an image URL from these fields.
+    pub remote_images: u32,
+    pub suspected_trackers: u32,
+    pub receipt_requested: bool,
     pub revision: String,
 }
 

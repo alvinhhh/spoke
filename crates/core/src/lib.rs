@@ -1,11 +1,21 @@
 //! Application commands. Platform code schedules these on worker queues.
 //! No network task may hold the local state mutex during I/O.
 mod assistant;
+#[cfg(feature = "benchmark")]
+mod benchmark;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod chatgpt;
 mod compose;
+mod device_model;
+mod endpoint;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod handoff;
 mod oauth;
 mod online;
+mod pairing;
 mod request;
 mod sample;
+mod snippets;
 
 pub use request::{Mode, Request};
 use serde::Serialize;
@@ -26,6 +36,8 @@ use std::{
 pub enum Error {
     #[error(transparent)]
     Store(#[from] spoke_store::Error),
+    #[error("{0}")]
+    Pairing(&'static str),
     #[error("invalid")]
     Invalid,
     #[error("unavailable")]
@@ -38,8 +50,14 @@ pub enum Error {
     Conflict,
     #[error("uncertain")]
     Uncertain,
+    #[error("certificate")]
+    Certificate,
     #[error("offline")]
     Offline,
+    #[error("smtpLogin")]
+    SmtpLogin,
+    #[error("smtpUnavailable")]
+    SmtpUnavailable,
     #[error("unauthorized")]
     Unauthorized,
     #[error("denied")]
@@ -60,6 +78,8 @@ impl From<spoke_sync::Error> for Error {
     fn from(e: spoke_sync::Error) -> Self {
         use spoke_sync::Error as S;
         match e {
+            S::Certificate => Self::Certificate,
+            S::WindowClosed => Self::Cancelled,
             S::AccountMismatch => Self::WrongAccount,
             S::Offline | S::Server => Self::Offline,
             S::Unauthorized | S::Expired => Self::Unauthorized,
@@ -210,7 +230,18 @@ impl State {
                 None => m.snooze(&tids, until, &receipt),
             };
             match changed {
-                Ok(_) => n += m.check_undo(&receipt)?.len(),
+                Ok(_) => {
+                    n += m.check_undo(&receipt)?.len();
+                    if (m.account.sample || m.account.provider == model::Provider::Pop3)
+                        && matches!(
+                            &operation,
+                            Some(Mutation::Archive | Mutation::Trash | Mutation::Move { .. })
+                        )
+                    {
+                        // Optional progress must never fail a committed mailbox action.
+                        let _ = m.record_clearance(now());
+                    }
+                }
                 Err(e) => {
                     for prior in self.store.iter_mut() {
                         prior.undo(&receipt)?;
@@ -229,10 +260,23 @@ pub struct Engine {
     local: Arc<Mutex<State>>,
     busy: Mutex<HashSet<String>>,
     oauth: oauth::Sessions,
+    device_model: device_model::Service,
+    pairing: pairing::Service,
+    endpoint: endpoint::Service,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    chatgpt: chatgpt::Service,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    handoff: handoff::Service,
 }
 impl Engine {
     pub fn open(dir: &Path, key: &[u8; 32]) -> Result<Self> {
-        let store = Store::open(dir, key)?;
+        let mut store = Store::open(dir, key)?;
+        sample::upgrade(&mut store)?;
+        let clock = now();
+        for m in store.iter() {
+            m.prune_images(clock)?;
+        }
+        let _ = pairing::Service::finish_removal(&mut store);
         Ok(Self {
             local: Arc::new(Mutex::new(State {
                 store,
@@ -241,10 +285,67 @@ impl Engine {
             })),
             busy: Mutex::default(),
             oauth: Default::default(),
+            device_model: Default::default(),
+            pairing: Default::default(),
+            endpoint: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            chatgpt: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            handoff: handoff::Service::default(),
         })
     }
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
         self.local.lock().map_err(|_| Error::Internal)
+    }
+    /// Whether a mailbox can go now. Asked again once its ChatGPT sign-in is erased.
+    fn check_remove(&self, state: &State, account_id: &str, discard: bool) -> Result<()> {
+        if self
+            .busy
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .contains(account_id)
+        {
+            return Err(Error::Conflict);
+        }
+        if !discard && state.store.mailbox(account_id)?.has_unsent()? {
+            return Err(spoke_store::Error::Unsent.into());
+        }
+        Ok(())
+    }
+    fn remove(&self, account_id: &str, discard: bool) -> Result<Value> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let generation = {
+            let state = self.lock()?;
+            self.check_remove(&state, account_id, discard)?;
+            let generation = state.store.mailbox(account_id)?.generation.clone();
+            drop(state);
+            // Can wait for the network, so never hold the state lock here.
+            self.chatgpt.forget(self, account_id)?;
+            generation
+        };
+        let mut state = self.lock()?;
+        self.check_remove(&state, account_id, discard)?;
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if state.store.mailbox(account_id)?.generation != generation
+            || chatgpt::connected(state.store.mailbox(account_id)?)?
+        {
+            // A newly added account with the same address owns a different
+            // store. The earlier approval must never delete that store.
+            return Err(Error::Conflict);
+        }
+        let result = state.store.remove(account_id, discard);
+        // A catalogue deletion can commit before removal of an encrypted
+        // sidecar fails. Invalidate outstanding grants at the commit point.
+        if state.store.mailbox(account_id).is_err() {
+            self.device_model.forget(account_id);
+            self.pairing.forget(account_id);
+            self.endpoint.forget(account_id);
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            self.handoff.forget(account_id);
+            state.changed(vec![]);
+        }
+        result?;
+        Ok(Value::Null)
     }
     pub fn execute(&self, r: Request) -> Result<Value> {
         self.run(r, Arc::new(AtomicBool::new(false)))
@@ -253,23 +354,88 @@ impl Engine {
         use Request::*;
         check(&cancel)?;
         match r {
-            GoogleStart { client_id } => return self.oauth.start(&client_id),
+            Tracking {
+                account_id,
+                command,
+            } => return self.tracking(&account_id, command, &cancel),
+            Pairing { command } => return self.pairing.execute(self, command, &cancel),
+            Endpoint { command } => return self.endpoint.execute(self, command, &cancel),
+            DeviceModel { command } => return self.device_model.execute(self, command, &cancel),
+            GoogleStart {
+                client_id,
+                login_hint,
+            } => return self.oauth.start(&client_id, login_hint.as_deref()),
+            GoogleCancel { session } => return self.oauth.cancel(&session),
             GoogleFinish { session } => return self.oauth.finish(&session, &cancel),
             GoogleRefresh {
                 client_id,
                 refresh_token,
             } => return oauth::refresh(&client_id, refresh_token),
+            MailSettings { email } => return value(&spoke_sync::standard::mail_settings(&email)?),
+            ServerSettings { account_id } => return value(&self.server_settings(&account_id)?),
+            ConnectStandard {
+                settings,
+                app_password,
+                expected_id,
+            } => {
+                let server = spoke_sync::standard::Server::new(
+                    settings,
+                    zeroize::Zeroizing::new(app_password),
+                    std::time::Instant::now() + std::time::Duration::from_secs(90),
+                    cancel.clone(),
+                )?;
+                return self.connect_servers(&server, expected_id.as_deref(), &cancel);
+            }
+            SyncStandard {
+                account_id,
+                app_password,
+                background,
+            } => {
+                let secret = zeroize::Zeroizing::new(app_password);
+                return self.refresh_servers(
+                    &account_id,
+                    background,
+                    &cancel,
+                    |settings, deadline| {
+                        spoke_sync::standard::Server::new(
+                            settings,
+                            secret,
+                            deadline,
+                            cancel.clone(),
+                        )
+                    },
+                );
+            }
             Connect {
                 provider,
                 token,
                 expected_id,
             } => return self.connect(provider, token, expected_id, &cancel),
-            Sync { account_id, token } => return self.online(&account_id, token, None, &cancel),
+            Sync { account_id, token } => {
+                return self.online(&account_id, token, None, false, &cancel);
+            }
+            BackgroundSync { account_id, token } => {
+                return self.online(&account_id, token, None, true, &cancel);
+            }
+            #[cfg(feature = "benchmark")]
+            BenchmarkSeed { per_account } => return self.seed_benchmark(per_account, &cancel),
+            #[cfg(feature = "benchmark")]
+            BenchmarkBackfill { account_id } => {
+                return self.backfill_benchmark(&account_id, &cancel);
+            }
             RemoteSearch {
                 account_id,
                 token,
                 query,
-            } => return self.online(&account_id, token, Some(query), &cancel),
+            } => return self.online(&account_id, token, Some(query), false, &cancel),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            Chatgpt { command } => return self.chatgpt.execute(self, command, &cancel),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            Handoff { command } => return self.handoff.execute(self, command, &cancel),
+            Remove {
+                account_id,
+                discard_unsent,
+            } => return self.remove(&account_id, discard_unsent.unwrap_or(false)),
             _ => {}
         }
         let mut state = self.lock()?;
@@ -277,6 +443,7 @@ impl Engine {
         let clock = now();
         match r {
             Accounts => return value(&state.store.accounts()),
+            Snippets { command } => return snippets::execute(&mut state, command),
             Signature { account_id, text } => {
                 return value(&state.store.set_signature(&account_id, &text)?);
             }
@@ -316,6 +483,56 @@ impl Engine {
                         .mailbox(&account_id)?
                         .attachment(&message_id, index)?,
                 );
+            }
+            Achievements {
+                account_id,
+                offset_minutes,
+                action,
+            } => {
+                return value(&state.store.mailbox(&account_id)?.achievements(
+                    action,
+                    clock,
+                    offset_minutes,
+                )?);
+            }
+            Rules {
+                account_id,
+                command,
+            } => {
+                use spoke_store::rules::RulesCommand::*;
+                let edited = matches!(
+                    &command,
+                    Apply { .. } | Undo { .. } | Remove { .. } | Restore { .. }
+                );
+                let response = state.store.mailbox(&account_id)?.rules(command, clock)?;
+                if edited {
+                    state.changed(vec![]);
+                }
+                return Ok(response);
+            }
+            CleanupArchive {
+                account_id,
+                sender,
+                thread_ids,
+            } => {
+                if thread_ids.is_empty() || thread_ids.len() > 100 {
+                    return Err(Error::Invalid);
+                }
+                let mailbox = state.store.mailbox(&account_id)?;
+                // A preview can outlive a reply or a new draft. Check the full
+                // selection again with the store lock held and fail as a unit.
+                let mut allowed = mailbox
+                    .cleanup_candidates(&sender, clock)?
+                    .into_iter()
+                    .collect::<HashSet<_>>();
+                let mut keys = Vec::with_capacity(thread_ids.len());
+                for tid in thread_ids {
+                    if !allowed.remove(&tid) {
+                        return Err(Error::Store(spoke_store::Error::Conflict));
+                    }
+                    keys.push(key(mailbox, &tid));
+                }
+                return state.mutate(keys, Some(Mutation::Archive), 0);
             }
             Mutate { keys, action } => return state.mutate(keys, Some(action), 0),
             Snooze { keys, until } => return state.mutate(keys, None, until),
@@ -458,6 +675,7 @@ impl Engine {
             Tick => {
                 let mut keys = vec![];
                 for m in state.store.iter_mut() {
+                    m.prune_images(clock)?;
                     keys.extend(sample::tick(m, clock)?);
                 }
                 if !keys.is_empty() {
@@ -465,30 +683,17 @@ impl Engine {
                 }
             }
             Changes { since } => return Ok(state.changes(since)),
-            Remove {
-                account_id,
-                discard_unsent,
-            } => {
-                if self
-                    .busy
-                    .lock()
-                    .map_err(|_| Error::Internal)?
-                    .contains(&account_id)
-                {
-                    return Err(Error::Conflict);
-                }
-                state
-                    .store
-                    .remove(&account_id, discard_unsent.unwrap_or(false))?;
-                state.changed(vec![]);
-            }
             Status { account_id } => {
                 let m = state.store.mailbox(&account_id)?;
                 let (part, offline) = m.status()?;
                 let (pending, failed) = m.pending_counts()?;
                 return Ok(
-                    json!({"incomplete":part,"offline":offline,"pending":pending,"failed":failed,"conflicts":m.conflicts()?,"localAI":assistant::enabled(m)?,"retryAfter":m.get::<i64>("retryAfter")?}),
+                    json!({"incomplete":part,"offline":offline,"pending":pending,"failed":failed,"lostEdits":m.lost_edits()?,"conflicts":m.conflicts()?,"localAI":assistant::enabled(m)?,"deviceModel":device_model::enabled(m)?,"retryAfter":m.get::<i64>("retryAfter")?,"outgoingError":m.get::<String>("outgoingError")?}),
                 );
+            }
+            DismissLostEdits { account_id } => {
+                state.store.mailbox(&account_id)?.dismiss_lost()?;
+                state.changed(vec![]);
             }
             Retry { account_id } => {
                 state.store.mailbox(&account_id)?.retry_failed()?;
@@ -544,7 +749,21 @@ impl Engine {
                         .unwrap_or_default(),
                 );
             }
-            other => return assistant::execute(&mut state, other, clock),
+            other => {
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                let changed = match &other {
+                    SetLocalAI { account_id, .. } | SetLocalAi { account_id, .. } => {
+                        Some(account_id.clone())
+                    }
+                    _ => None,
+                };
+                let result = assistant::execute(&mut state, other, clock)?;
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                if let Some(account_id) = changed {
+                    self.handoff.forget(&account_id);
+                }
+                return Ok(result);
+            }
         }
         Ok(Value::Null)
     }

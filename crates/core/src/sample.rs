@@ -28,7 +28,53 @@ pub fn install(store: &mut Store, now: i64) -> Result<Vec<Account>> {
         }
         m.apply(&page, Some(("seeded", "true")))?;
     }
+    upgrade(store)?;
     Ok(store.accounts())
+}
+
+/// Older sample installations keep their read state, edits and ordering.
+/// Only add the extra conversations to a previously seeded sample mailbox.
+pub fn upgrade(store: &mut Store) -> Result<()> {
+    for m in store.iter_mut() {
+        if !m.account.sample
+            || !m.get::<bool>("seeded")?.unwrap_or(false)
+            || m.get::<bool>("sampleHistory")?.unwrap_or(false)
+        {
+            continue;
+        }
+        let (id, offset) = match m.account.id.as_str() {
+            "work" => ("q2", 125),
+            "personal" => ("p1", 840),
+            _ => continue,
+        };
+        let anchor = match m.message(id) {
+            Ok(mail) => mail.at.saturating_add(offset),
+            // A different fixture can also use the sample account IDs.
+            Err(spoke_store::Error::Unavailable) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let history: Vec<Message> =
+            serde_json::from_str(include_str!("../../../fixtures/history.json"))?;
+        let mut page = Page::default();
+        for mut mail in history
+            .into_iter()
+            .filter(|mail| mail.account_id == m.account.id)
+        {
+            mail.at = mail.at.saturating_add(anchor);
+            if mail.to.is_empty() {
+                mail.to.push(m.account.email.clone());
+            }
+            mail.internet_id = format!(
+                "{}@{}",
+                mail.id,
+                mail.from.split_once('@').ok_or(Error::Invalid)?.1
+            );
+            mail.revision = "1".into();
+            page.messages.push(mail);
+        }
+        m.apply(&page, Some(("sampleHistory", "true")))?;
+    }
+    Ok(())
 }
 
 pub fn tick(m: &mut spoke_store::Mailbox, now: i64) -> Result<Vec<ThreadKey>> {

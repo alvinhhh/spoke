@@ -80,8 +80,10 @@ pub(super) fn adopt(db: &Connection) -> Result<()> {
         let Ok(m) = parse::<Message>(&payload) else {
             continue;
         };
-        if address::addresses(&m.from) == address::addresses(&sender) {
-            evidence::sent_copy(db, &m)?;
+        if address::addresses(&m.from) == address::addresses(&sender)
+            && let Some(a) = evidence::attempt(db, &m.internet_id)?
+        {
+            evidence::sent_copy(db, &a, &m)?;
         }
     }
     Ok(())

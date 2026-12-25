@@ -21,10 +21,11 @@ pub(crate) const GOOGLE_USERINFO: &str = "https://openidconnect.googleapis.com/v
 pub(crate) const GRAPH: &str = "https://graph.microsoft.com/v1.0/me";
 const MAX_RESPONSE: usize = 56 * 1024 * 1024;
 
-pub(crate) fn origin(p: Provider) -> &'static str {
+pub(crate) fn origin(p: Provider) -> Result<&'static str> {
     match p {
-        Provider::Gmail => GMAIL,
-        Provider::Graph => GRAPH,
+        Provider::Gmail => Ok(GMAIL),
+        Provider::Graph => Ok(GRAPH),
+        Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
     }
 }
 
@@ -81,7 +82,7 @@ impl Request {
     }
 
     pub(crate) fn endpoint(p: Provider, method: Method, path: &[&str]) -> Result<Self> {
-        let mut url = Url::parse(origin(p)).map_err(|_| Error::Invalid)?;
+        let mut url = Url::parse(origin(p)?).map_err(|_| Error::Invalid)?;
         for &s in path {
             if s.is_empty()
                 || s.len() > 2048
@@ -147,6 +148,9 @@ pub struct Response {
 
 pub trait Transport: Send + Sync {
     fn execute(&self, request: Request) -> Result<Response>;
+    fn mail_protocol(&self) -> Option<&dyn crate::standard::MailProtocol> {
+        None
+    }
 }
 
 pub struct Http {
@@ -159,6 +163,7 @@ pub struct Http {
 impl Http {
     pub(crate) fn new(provider: Provider, token: String) -> Result<Self> {
         let token = Zeroizing::new(token);
+        origin(provider)?;
         if token.is_empty() || token.len() > 65536 || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Error::Unauthorized);
         }
@@ -219,7 +224,7 @@ impl Http {
         let rest = req
             .url
             .as_str()
-            .strip_prefix(origin(self.provider))
+            .strip_prefix(origin(self.provider)?)
             .ok_or(Error::Invalid)?;
         if !(rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'))
             || req.url.fragment().is_some()

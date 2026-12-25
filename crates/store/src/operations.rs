@@ -1,12 +1,14 @@
 //! Local edits and their delivery to the provider.
 //!
 //! An edit shows at once and waits as `pending`. A worker marks it `applying` for the
-//! provider call, which ends as `done` or `failed`. A lost answer returns it to `pending`,
+//! provider call, which ends as `done` or `failed`. An uncertain MOVE waits in `checking`.
+//! A lost answer to a flag change returns it to `pending`,
 //! and so does a restart. A `cancelled` change is never sent again.
 //!
 //! Operations set absolute states, so sending one twice is safe. Calls for one message run
 //! in order, one at a time. Undo withdraws an edit that was never sent. Otherwise the
 //! provider may hold it, and undo queues a reversal behind it.
+pub(crate) mod moves;
 use super::*;
 use serde::{Deserialize, Serialize};
 use spoke_model::{Message, Mutation};
@@ -18,6 +20,9 @@ pub struct Pending {
     pub seq: i64,
     pub uid: String,
     pub thread_id: String,
+    /// IMAP checks this header before changing a UID on restored mailboxes.
+    #[serde(skip)]
+    pub internet_id: String,
     pub action: Mutation,
 }
 
@@ -62,7 +67,7 @@ fn select(db: &Connection, filter: &str, params: impl rusqlite::Params) -> Resul
 fn queue(db: &Connection, uid: &str) -> Result<Vec<Change>> {
     select(
         db,
-        "uid=?1 AND status IN ('applying','pending') AND undone%2=0 ORDER BY seq",
+        "uid=?1 AND status IN ('applying','pending','checking') AND undone%2=0 ORDER BY seq",
         [uid],
     )
 }
@@ -73,6 +78,7 @@ fn record(
     op: &Mutation,
     inverse: &Mutation,
     status: &str,
+    provider: spoke_model::Provider,
 ) -> Result<()> {
     db.prepare_cached(
         "INSERT INTO changes(receipt,tid,uid,operation,inverse,status) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -85,6 +91,9 @@ fn record(
         json(inverse)?,
         status
     ])?;
+    if status == "pending" && provider == spoke_model::Provider::Imap {
+        moves::remember(db, db.last_insert_rowid(), m, op)?;
+    }
     Ok(())
 }
 fn retire(db: &Connection, seq: i64) -> Result<()> {
@@ -183,6 +192,31 @@ fn load(db: &Connection, uid: &str) -> Result<Option<Message>> {
         .map(|raw| parse(&raw))
         .transpose()
 }
+pub(crate) fn rekey_move(db: &Connection, old: &str, new: &str) -> Result<()> {
+    if load(db, new)?.is_some() {
+        return Err(Error::Conflict);
+    }
+    let mut message = load(db, old)?.ok_or(Error::Unavailable)?;
+    message.id = new.to_owned();
+    // Older caches have immediate foreign keys. Keep the original rowid so
+    // the search index and conversation's newest pointer both stay valid.
+    db.execute_batch("PRAGMA defer_foreign_keys=ON")?;
+    db.execute(
+        "UPDATE messages SET uid=?1,payload=?2 WHERE uid=?3",
+        params![new, json(&message)?, old],
+    )?;
+    for query in [
+        "UPDATE files SET uid=?1 WHERE uid=?2",
+        "UPDATE recheck SET uid=?1 WHERE uid=?2",
+        "UPDATE missing_content SET uid=?1 WHERE uid=?2",
+        "UPDATE changes SET uid=?1 WHERE uid=?2",
+        "UPDATE origins SET parent=?1 WHERE parent=?2",
+    ] {
+        db.execute(query, [new, old])?;
+    }
+    Ok(())
+}
+
 fn update(db: &Connection, m: &Message) -> Result<()> {
     db.prepare_cached(
         "UPDATE messages SET folder=?1,unread=?2,starred=?3,labels=?4,payload=?5 WHERE uid=?6",
@@ -225,9 +259,9 @@ fn revertible(db: &Connection, receipt: &str) -> Result<Vec<String>> {
         return Err(Error::Invalid);
     }
     if db.query_row(
-        "WITH mine AS (SELECT seq,tid,uid FROM changes WHERE receipt=?1 AND undone%2=0)
+        "WITH mine AS (SELECT seq,tid,uid FROM changes WHERE receipt=?1 AND undone%2=0 AND status<>'lost')
          SELECT EXISTS(SELECT 1 FROM changes WHERE seq>(SELECT min(seq) FROM mine) AND receipt NOT IN ('',?1)
-         AND undone%2=0 AND status<>'failed' AND (tid IN (SELECT tid FROM mine) OR uid IN (SELECT uid FROM mine)))",
+         AND undone%2=0 AND status NOT IN ('failed','lost') AND (tid IN (SELECT tid FROM mine) OR uid IN (SELECT uid FROM mine)))",
         [receipt],
         |r| r.get::<_, bool>(0),
     )? {
@@ -236,7 +270,7 @@ fn revertible(db: &Connection, receipt: &str) -> Result<Vec<String>> {
     Ok(db
         .prepare(
             "SELECT coalesce(m.tid,c.tid) AS thread FROM changes c LEFT JOIN messages m ON m.uid=c.uid
-             WHERE c.receipt=?1 AND c.undone%2=0 AND (c.uid IS NULL OR m.uid IS NOT NULL)
+             WHERE c.receipt=?1 AND c.undone%2=0 AND c.status<>'lost' AND (c.uid IS NULL OR m.uid IS NOT NULL)
              GROUP BY thread ORDER BY min(c.seq)",
         )?
         .query_map([receipt], |r| r.get(0))?
@@ -248,13 +282,15 @@ impl Mailbox {
         if receipt.is_empty() || !valid(op) {
             return Err(Error::Invalid);
         }
-        let status = if self.account.sample {
+        let status = if self.account.sample || self.account.provider == spoke_model::Provider::Pop3
+        {
             "done"
         } else {
             "pending"
         };
         let tx = self.db.transaction()?;
         let mut count = 0;
+        let mut removed_from_inbox = false;
         for tid in tids {
             let messages = tx
                 .prepare_cached("SELECT payload FROM messages WHERE tid=?1")?
@@ -271,11 +307,29 @@ impl Mailbox {
                 if inverse == value(&m, op) {
                     continue;
                 }
+                removed_from_inbox |= matches!(&inverse, Mutation::Move { folder } if folder == "inbox")
+                    && m.folder != "inbox";
                 update(&tx, &m)?;
-                record(&tx, receipt, &m, op, &inverse, status)?;
+                let target = if outbox::local_sent::local(&self.account, &m.id) {
+                    "done"
+                } else {
+                    status
+                };
+                record(
+                    &tx,
+                    receipt,
+                    &m,
+                    op,
+                    &inverse,
+                    target,
+                    self.account.provider,
+                )?;
                 count += 1;
             }
             mail::rebuild(&tx, tid)?;
+        }
+        if removed_from_inbox {
+            achievements::cleared(&tx, self.account.sample, receipt)?;
         }
         tx.commit()?;
         Ok(count)
@@ -320,7 +374,7 @@ impl Mailbox {
         let mut touched = vec![];
         for c in select(
             &tx,
-            "receipt=?1 AND uid IS NOT NULL AND undone%2=0 ORDER BY seq DESC",
+            "receipt=?1 AND uid IS NOT NULL AND undone%2=0 AND status<>'lost' ORDER BY seq DESC",
             [receipt],
         )? {
             let Some(mut m) = load(&tx, &c.uid)? else {
@@ -342,8 +396,20 @@ impl Mailbox {
             if revert {
                 perform(&mut m, &c.inverse);
                 update(&tx, &m)?;
-                if !self.account.sample && (c.status == "done" || c.attempts > 0) {
-                    record(&tx, "", &m, &c.inverse, beneath, "pending")?;
+                if !self.account.sample
+                    && self.account.provider != spoke_model::Provider::Pop3
+                    && !outbox::local_sent::local(&self.account, &m.id)
+                    && (c.status == "done" || c.attempts > 0)
+                {
+                    record(
+                        &tx,
+                        "",
+                        &m,
+                        &c.inverse,
+                        beneath,
+                        "pending",
+                        self.account.provider,
+                    )?;
                 }
             }
             if revert || c.status == "failed" {
@@ -373,7 +439,7 @@ impl Mailbox {
         // A change in flight stays `applying` until its answer arrives.
         tx.execute(
             "UPDATE changes SET undone=undone|1,status=CASE WHEN status IN ('pending','failed') THEN 'cancelled' ELSE status END
-             WHERE receipt=?1 AND undone%2=0",
+             WHERE receipt=?1 AND undone%2=0 AND status<>'lost'",
             [receipt],
         )?;
         touched.reverse();
@@ -382,11 +448,14 @@ impl Mailbox {
         for tid in &touched {
             mail::rebuild(&tx, tid)?;
         }
+        if !touched.is_empty() {
+            achievements::reversed(&tx, self.account.sample, receipt)?;
+        }
         tx.commit()?;
         Ok(touched)
     }
     pub fn take_pending(&mut self) -> Result<Option<Pending>> {
-        if self.account.sample {
+        if self.account.sample || self.account.provider == spoke_model::Provider::Pop3 {
             return Ok(None);
         }
         let tx = self.db.transaction()?;
@@ -399,14 +468,15 @@ impl Mailbox {
         while let Some(c) = select(
             &tx,
             "status='pending' AND NOT EXISTS(SELECT 1 FROM changes busy WHERE busy.uid=changes.uid AND busy.status='applying')
+             AND NOT EXISTS(SELECT 1 FROM imap_moves im WHERE im.uid=changes.uid)
              ORDER BY seq LIMIT 1",
             [],
         )?
         .pop()
         {
-            let Some(thread_id) = tx
-                .query_row("SELECT tid FROM messages WHERE uid=?1", [&c.uid], |r| {
-                    r.get(0)
+            let Some((thread_id, internet_id)) = tx
+                .query_row("SELECT tid,internet_id FROM messages WHERE uid=?1", [&c.uid], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
                 })
                 .optional()?
             else {
@@ -428,6 +498,7 @@ impl Mailbox {
                 seq: c.seq,
                 uid: c.uid,
                 thread_id,
+                internet_id,
                 action: c.op,
             });
             break;
@@ -439,11 +510,52 @@ impl Mailbox {
     /// after which the provider may have applied it or not. Any other failure is a refusal,
     /// and the mailbox goes back to showing the provider's version.
     pub fn complete_pending(&self, seq: i64, success: bool, retry: bool) -> Result<()> {
+        self.complete_pending_with_id(seq, success, retry, None)
+    }
+    /// An IMAP MOVE can assign a new UID. Change it in the same transaction as
+    /// the acknowledgment, including any reversal queued while MOVE was in flight.
+    pub fn complete_pending_with_id(
+        &self,
+        seq: i64,
+        success: bool,
+        retry: bool,
+        replacement: Option<&str>,
+    ) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         // It may have been answered, requeued or deleted since the call began.
-        let Some(c) = select(&tx, "seq=?1 AND status='applying'", [seq])?.pop() else {
+        let Some(mut c) = select(&tx, "seq=?1 AND status='applying'", [seq])?.pop() else {
             return Ok(());
         };
+        if success
+            && !retry
+            && replacement.is_none()
+            && self.account.provider == spoke_model::Provider::Imap
+            && property(&c.op).0 == 0
+        {
+            moves::hold(&tx, &c, true)?;
+            tx.commit()?;
+            return Ok(());
+        }
+        if let Some(uid) = replacement {
+            if !success
+                || retry
+                || self.account.provider != spoke_model::Provider::Imap
+                || property(&c.op).0 != 0
+                || !uid.starts_with("imap:")
+                || uid.len() > 4096
+                || uid.chars().any(char::is_control)
+            {
+                return Err(Error::Invalid);
+            }
+            if c.uid != uid {
+                if load(&tx, uid)?.is_some() {
+                    moves::merge(&tx, &c.uid, uid)?;
+                } else {
+                    rekey_move(&tx, &c.uid, uid)?;
+                }
+                c.uid = uid.to_owned();
+            }
+        }
         let refused = !success && !retry;
         // Only a refused first attempt proves that the provider never had the change.
         let untouched = refused && c.attempts == 1;
@@ -490,9 +602,26 @@ impl Mailbox {
         Ok(())
     }
     pub fn pending_counts(&self) -> Result<(u32, u32)> {
-        Ok(self.db.query_row("SELECT (SELECT count(*) FROM changes WHERE status IN ('applying','pending') AND undone%2=0),
-            (SELECT count(*) FROM changes WHERE status='failed' AND undone%2=0)",[],|r|Ok((r.get(0)?,r.get(1)?)))?)
+        Ok(self.db.query_row("SELECT (SELECT count(*) FROM changes WHERE status IN ('applying','pending','checking') AND undone%2=0),
+            (SELECT count(*) FROM changes WHERE status IN ('failed','lost') AND undone%2=0)",[],|r|Ok((r.get(0)?,r.get(1)?)))?)
     }
+    pub fn lost_edits(&self) -> Result<u32> {
+        Ok(self.db.query_row(
+            "SELECT count(*) FROM changes WHERE status='lost' AND undone%2=0",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Acknowledge changes for retired UIDs. They cannot be replayed.
+    pub fn dismiss_lost(&self) -> Result<()> {
+        self.db.execute(
+            "UPDATE changes SET status='cancelled',undone=undone|1 WHERE status='lost'",
+            [],
+        )?;
+        Ok(())
+    }
+
     /// Shows refused changes again and puts them back in the queue.
     pub fn retry_failed(&self) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;

@@ -1,13 +1,15 @@
 //! Random histories against a simulated provider: a person who writes, sends and changes their mind,
-//! a second mail client, a worker whose requests fail in every way, restarts, and mail that arrives
-//! late, twice or out of order. The worker follows the same steps as `online/delivery.rs`.
+//! a second mail client that changes, deletes and sends the same drafts, a worker whose requests fail
+//! in every way, restarts, and mail that arrives late, twice or out of order. The worker follows the
+//! same steps as `online/delivery.rs`. Half of the histories name things like Graph, half like Gmail.
 //!
 //! A failure prints its history and seed. `SPOKE_SEEDS=34-34` repeats that one, `1-5000` tries more.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Every one of these must have happened, or the histories prove little.
-const COVERED: [&str; 21] = [
+const COVERED: [&str; 29] = [
     "abandoned",
     "answered",
     "cancelled",
@@ -15,20 +17,56 @@ const COVERED: [&str; 21] = [
     "conflict",
     "copy deleted",
     "copy found again",
+    "copy looked at",
     "copy never arrived",
     "discarded",
+    "edit found before sending",
+    "edit found by a look",
     "found to be sent already",
     "given up copy deleted",
     "kept local",
     "known copy gone",
+    "known Sent item under another ID",
     "late copy deleted",
+    "loss found before sending",
     "looked in vain",
     "missing copy replaced",
     "own copy with another version",
-    "sent and settled",
-    "settled by sent copy",
     "queued while missing",
+    "sent and settled",
     "sent, but taken back before",
+    "sent by the other client",
+    "sent by the other client before it was queued",
+    "sent by the other client with another text",
+    "settled by sent copy",
+];
+
+type Step = (usize, fn(&mut World));
+
+/// What happens, and how often. If a situation in `COVERED` becomes too rare, change these weights.
+/// `--nocapture` shows in how many histories each one occurred.
+const STEPS: [Step; 19] = [
+    (3, World::compose),
+    (3, |w| w.edit(false)),
+    (2, |w| w.edit(true)),
+    (1, World::save_late),
+    (5, World::queue),
+    (1, World::cancel),
+    (1, World::discard),
+    (4, World::abandon),
+    (6, World::keep_local),
+    (9, World::other_client),
+    (4, World::some_sent_copy_arrives),
+    (1, World::reply_arrives),
+    (6, World::start_send),
+    (9, |w| {
+        w.start_sync();
+    }),
+    (8, World::advance_send),
+    (16, World::advance_sync),
+    (3, World::ask_again),
+    (7, World::draft_copy_arrives),
+    (1, World::interrupt),
 ];
 
 struct Dice(u64);
@@ -60,8 +98,10 @@ struct Mine {
     missing: bool,
     /// The other client has changed a copy of it.
     disputed: bool,
-    /// The other client has deleted a copy of it.
+    /// The other client has deleted or sent a copy of it.
     deleted: bool,
+    /// The item that we know its copy by.
+    item: Option<u32>,
 }
 struct RemoteCopy {
     draft: String,
@@ -80,6 +120,31 @@ struct Sent {
     tid: String,
     at: i64,
     answered: bool,
+    /// The other client did this.
+    theirs: Option<Theirs>,
+}
+struct Theirs {
+    /// The copy it was. Graph keeps the item, but either provider can replace the Message-ID.
+    key: u32,
+    content: Draft,
+    renamed: bool,
+    /// The person at this device cannot know yet.
+    secret: bool,
+    /// The feed has shown it, and it was recognised as a copy of the draft.
+    noticed: bool,
+    /// It had the text of the draft when it was noticed. What was asked for as a reminder.
+    same: bool,
+    remind: Option<i64>,
+}
+
+/// The key and the version in a reference.
+fn version(reference: &str) -> (u32, u32) {
+    let r: serde_json::Value = serde_json::from_str(reference).unwrap();
+    let tag = r["revision"].as_str().unwrap().trim_end_matches('"');
+    let (key, version) = tag.rsplit_once('-').unwrap();
+    let key = key.trim_start_matches(|c: char| !c.is_ascii_digit());
+    assert!(r["id"].as_str().unwrap().ends_with(&format!(" {key}")));
+    (key.parse().unwrap(), version.parse().unwrap())
 }
 
 /// What becomes of a request and of its answer.
@@ -119,8 +184,28 @@ impl<J, A> Flight<J, A> {
     }
 }
 
+/// A draft as a feed lists it.
+fn shown(d: &Draft, mid: &str, id: String, folder: &str) -> Message {
+    let list = |field: &str| vec![field.to_owned(); usize::from(!field.is_empty())];
+    Message {
+        account_id: "work".into(),
+        id,
+        thread_id: d.thread_id.clone().unwrap_or_else(|| "new".into()),
+        internet_id: mid.into(),
+        from: ME.into(),
+        to: list(&d.to),
+        bcc: list(&d.bcc),
+        subject: d.subject.clone(),
+        body: d.body.clone(),
+        folder: folder.into(),
+        ..Message::default()
+    }
+}
+
 struct World {
     dice: Dice,
+    /// The connection is good, so most of the trouble comes from the other client.
+    calm: bool,
     now: i64,
     /// How far the provider's clock is ahead.
     skew: i64,
@@ -136,11 +221,16 @@ struct World {
     removed: BTreeSet<String>,
     /// The draft that each of them was made for.
     owners: BTreeMap<String, String>,
+    /// Copies that were reported missing. They are still recognised in Sent.
+    lost: BTreeSet<String>,
+    /// Every version of every copy, as the feed lists it.
+    listed: Vec<Message>,
     sent: Vec<Sent>,
     /// How often a text may still go out: once each time it is queued.
     asked: BTreeMap<String, u32>,
     remind: BTreeMap<String, Option<i64>>,
-    mids: BTreeMap<String, String>,
+    /// The Message-ID of each text that was picked up, and how often it may have been handed over.
+    mids: BTreeMap<String, (String, u32)>,
     sends: Vec<Flight<Delivery, SendOutcome>>,
     syncs: Vec<Flight<DraftSync, Answer>>,
     serial: u32,
@@ -158,11 +248,16 @@ impl Drop for World {
 impl World {
     fn new(seed: u64) -> Self {
         let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut mail = mailbox();
+        if seed.is_multiple_of(2) {
+            mail.account.provider = Provider::Graph;
+        }
         Self {
             now: 1_000_000,
             skew: dice.roll(4001) as i64 - 2000,
             dice,
-            mail: mailbox(),
+            calm: (seed / 2).is_multiple_of(2),
+            mail,
             mine: vec![],
             copies: BTreeMap::new(),
             late: vec![],
@@ -170,6 +265,8 @@ impl World {
             arrived: BTreeSet::new(),
             removed: BTreeSet::new(),
             owners: BTreeMap::new(),
+            lost: BTreeSet::new(),
+            listed: vec![],
             sent: vec![],
             asked: BTreeMap::new(),
             remind: BTreeMap::new(),
@@ -197,10 +294,30 @@ impl World {
     fn index(&self, id: &str) -> usize {
         self.mine.iter().position(|m| m.draft.id == id).unwrap()
     }
+    /// Whether we can know that this text went out.
     fn went_out(&self, text: &str) -> bool {
-        self.sent.iter().any(|s| s.text == text)
+        let known = |s: &Sent| s.theirs.as_ref().is_none_or(|t| t.noticed);
+        self.sent.iter().any(|s| s.text == text && known(s))
+    }
+    fn graph(&self) -> bool {
+        self.mail.account.provider == Provider::Graph
+    }
+    /// The ID of a copy and of its version.
+    fn names(&self, key: u32, version: u32) -> (String, String) {
+        if self.graph() {
+            (format!("item {key}"), format!("W/\"{key}-{version}\""))
+        } else {
+            (format!("draft {key}"), format!("message {key}-{version}"))
+        }
+    }
+    fn reference(&self, key: u32, version: u32) -> String {
+        let (id, revision) = self.names(key, version);
+        serde_json::json!({"id":id,"revision":revision}).to_string()
     }
     fn fate(&mut self) -> Fate {
+        if self.calm && self.dice.roll(6) > 0 {
+            return Fate::Fine;
+        }
         let all = [
             Fate::Fine,
             Fate::Fine,
@@ -219,33 +336,13 @@ impl World {
             self.now += self.dice.roll(5000) as i64;
         }
         self.late_arrivals();
-        // With these weights each situation in `COVERED` occurs in at least 5 of the 60 histories.
-        match self.dice.roll(78) {
-            0..=2 => self.compose(),
-            3..=5 => self.edit(false),
-            6..=7 => self.edit(true),
-            8 => self.save_late(),
-            9..=13 => self.queue(),
-            14 => self.cancel(),
-            15 => self.discard(),
-            16..=19 => self.abandon(),
-            20..=25 => self.keep_local(),
-            26..=29 => self.other_client(),
-            30..=33 => {
-                let all = (0..self.sent.len()).collect::<Vec<_>>();
-                if let Some(i) = self.dice.pick(&all) {
-                    self.sent_copy_arrives(i);
-                }
+        let mut roll = self.dice.roll(STEPS.iter().map(|(weight, _)| weight).sum());
+        for (weight, act) in STEPS {
+            if roll < weight {
+                act(self);
+                break;
             }
-            34 => self.reply_arrives(),
-            35..=40 => self.start_send(),
-            41..=49 => {
-                self.start_sync();
-            }
-            50..=57 => self.advance_send(),
-            58..=73 => self.advance_sync(),
-            74..=76 => self.ask_again(),
-            _ => self.interrupt(),
+            roll -= weight;
         }
         // Whatever did something has left a line.
         if self.history.len() > before {
@@ -262,6 +359,9 @@ impl World {
         let n = self.mine.len();
         let mut d = draft(&format!("d{n}"), &self.text());
         d.thread_id = (self.dice.roll(2) == 0).then(|| format!("thread {n}"));
+        if self.dice.roll(3) == 0 {
+            d.bcc = "lee@paper.example".into();
+        }
         self.note(format!("compose {} {:?}", d.id, d.body));
         self.mail.origin(&d, ME, None, self.now).unwrap();
         self.mail.save(&d, self.now).unwrap();
@@ -272,6 +372,7 @@ impl World {
             missing: false,
             disputed: false,
             deleted: false,
+            item: None,
         });
     }
     fn edit(&mut self, unchanged: bool) {
@@ -312,12 +413,22 @@ impl World {
             return;
         }
         self.remind.insert(d.body.clone(), d.remind_at);
-        if self.mine[i].missing {
+        let earlier = self.mail.earlier_sends().unwrap();
+        if self.mine[i].missing || earlier.iter().any(|e| e.draft_id == d.id) {
             self.seen.insert("queued while missing");
+            // They want this to go out nevertheless.
+            self.told(i);
         }
         self.mine[i].place = if result.unwrap().state == "submitted" {
             assert!(self.went_out(&d.body), "it was never sent");
             self.seen.insert("found to be sent already");
+            for s in self.sent.iter_mut().filter(|s| s.text == d.body) {
+                if let Some(t) = s.theirs.as_mut().filter(|t| t.same) {
+                    t.remind = d.remind_at;
+                    self.seen
+                        .insert("sent by the other client before it was queued");
+                }
+            }
             Place::Gone
         } else {
             *self.asked.entry(d.body.clone()).or_default() += 1;
@@ -415,13 +526,23 @@ impl World {
     }
     /// The next upload makes another copy.
     fn replace_copy(&mut self, i: usize) {
+        self.told(i);
         self.mine[i].copy.clear();
+        self.mine[i].item = None;
         self.seen
             .insert(if std::mem::take(&mut self.mine[i].missing) {
                 "missing copy replaced"
             } else {
                 "kept local"
             });
+    }
+
+    /// They know that the other client may have sent it, and have decided what to do.
+    fn told(&mut self, i: usize) {
+        let id = &self.mine[i].draft.id;
+        let sent = self.sent.iter_mut().filter(|s| &s.draft == id);
+        sent.filter_map(|s| s.theirs.as_mut())
+            .for_each(|t| t.secret = false);
     }
 
     // The provider.
@@ -431,24 +552,109 @@ impl World {
         let Some(key) = self.dice.pick(&keys) else {
             return;
         };
-        let what = self.dice.roll(4);
+        let what = self.dice.roll(7);
+        let (edited, deleted, sent) = (what < 2, what == 2, what > 4);
         let text = self.text();
         let copy = self.copies.get_mut(&key).unwrap();
         // Reading or moving it makes a new version too.
         copy.version += 1;
         let id = copy.draft.clone();
-        if what == 0 {
+        if edited {
             copy.content.body = format!("their {text}");
             copy.foreign = true;
-        } else if what == 1 {
-            self.copies.remove(&key);
         }
+        self.list(key);
         let i = self.index(&id);
-        self.mine[i].disputed |= what == 0;
-        self.mine[i].deleted |= what == 1;
-        self.note(format!("other client {what} on copy {key} of {id}"));
+        self.mine[i].disputed |= edited;
+        self.mine[i].deleted |= deleted || sent;
+        self.note(format!(
+            "other client on copy {key} of {id}: edited {edited}, deleted {deleted}, sent {sent}"
+        ));
+        if deleted || sent {
+            let copy = self.copies.remove(&key).unwrap();
+            if sent {
+                self.sent_by_other_client(key, copy);
+            }
+        }
+    }
+    fn sent_by_other_client(&mut self, key: u32, copy: RemoteCopy) {
+        let mine = &self.mine[self.index(&copy.draft)];
+        // Anything else was given up here before.
+        let secret = mine.copy == copy.mid && !mine.missing;
+        let renamed = self.dice.roll(3) == 0;
+        let mid = if renamed {
+            format!("renamed-{key}@paper.example")
+        } else {
+            copy.mid
+        };
+        let tid = copy.content.thread_id.clone();
+        self.note(format!("it was sent as {mid}"));
+        self.sent.push(Sent {
+            draft: copy.draft,
+            text: copy.content.body.clone(),
+            tid: tid.unwrap_or_else(|| format!("new {key}")),
+            mid,
+            at: self.now + self.skew,
+            answered: false,
+            theirs: Some(Theirs {
+                key,
+                content: copy.content,
+                renamed,
+                secret,
+                noticed: false,
+                same: false,
+                remind: None,
+            }),
+        });
+    }
+    /// A version of a copy as the feed shows it, now or later. Hidden recipients can be missing.
+    fn list(&mut self, key: u32) {
+        let copy = &self.copies[&key];
+        let (id, revision) = self.names(key, copy.version);
+        let (id, revision) = if self.graph() {
+            let tag = revision.trim_start_matches("W/").trim_matches('"');
+            (id, tag.to_owned())
+        } else {
+            (revision, self.listed.len().to_string())
+        };
+        let hidden = self.dice.roll(3) > 0;
+        let message = shown(&copy.content, &copy.mid, id, "drafts");
+        self.listed.push(Message {
+            revision,
+            bcc: if hidden { message.bcc.clone() } else { vec![] },
+            at: self.now + self.skew,
+            ..message
+        });
+    }
+    /// Which of so many items a feed reports. Most of the time it is up to date.
+    fn news(&mut self, count: usize) -> Option<usize> {
+        let first = if self.dice.roll(4) == 0 {
+            0
+        } else {
+            count.saturating_sub(4)
+        };
+        (count > 0).then(|| first + self.dice.roll(count - first))
+    }
+    fn draft_copy_arrives(&mut self) {
+        let Some(i) = self.news(self.listed.len()) else {
+            return;
+        };
+        let message = self.listed[i].clone();
+        self.note(format!(
+            "draft {} {} {:?} arrives",
+            message.id, message.revision, message.body
+        ));
+        receive(&mut self.mail, message);
+    }
+    fn some_sent_copy_arrives(&mut self) {
+        if let Some(i) = self.news(self.sent.len()) {
+            self.sent_copy_arrives(i);
+        }
     }
     fn sent_copy_arrives(&mut self, i: usize) {
+        if self.sent[i].theirs.is_some() {
+            return self.their_copy_arrives(i);
+        }
         let s = &self.sent[i];
         let place = self.mine[self.index(&s.draft)].place;
         let message = Message {
@@ -469,6 +675,78 @@ impl World {
         }
         if place == Place::Editor {
             self.seen.insert("sent, but taken back before");
+        }
+    }
+    fn their_copy_arrives(&mut self, i: usize) {
+        let graph = self.graph();
+        let s = &self.sent[i];
+        let t = s.theirs.as_ref().unwrap();
+        let id = if graph {
+            format!("item {}", t.key)
+        } else {
+            format!("sent {}", t.key)
+        };
+        let message = Message {
+            thread_id: s.tid.clone(),
+            at: s.at,
+            ..shown(&t.content, &s.mid, id, "sent")
+        };
+        let n = self.index(&s.draft);
+        let mine = &self.mine[n];
+        let id = mine.draft.id.clone();
+        // The copy in use is known by its Message-ID, and by its item if there was ever an answer. An
+        // older one is remembered by its Message-ID only.
+        let item = graph && mine.item == Some(t.key);
+        let current = item || !mine.copy.is_empty() && mine.copy == s.mid;
+        let live = self.mail.draft(&id).unwrap().is_some();
+        let known = live && (current || self.lost.contains(&s.mid));
+        let (first, renamed) = (!t.noticed, t.renamed);
+        let same = s.text == mine.draft.body;
+        let state = self.listed(&id);
+        self.note(format!(
+            "their copy of {id} {:?} arrives",
+            self.sent[i].text
+        ));
+        receive(&mut self.mail, message);
+        if !known {
+            return;
+        }
+        let conflict = self.mail.conflicts().unwrap().contains(&id);
+        if current && (item || self.mine[n].item.is_none()) && !conflict {
+            // That was the copy itself, so there is none now.
+            self.mine[n].missing = true;
+        }
+        if current {
+            let copy = self.mine[n].copy.clone();
+            self.lost.insert(copy);
+        }
+        if renamed {
+            self.seen.insert("known Sent item under another ID");
+        }
+        let now = self.listed(&id);
+        let mut remind = None;
+        match state.as_deref() {
+            Some(_) if same => {
+                assert_eq!(now, None, "it has been sent");
+                remind = self.remind[&self.sent[i].text];
+                // It must not go out from here any more, unless that is under way.
+                let text = self.sent[i].text.clone();
+                let mut open = self.sends.iter().filter(|f| f.answer.is_none());
+                let open = open.any(|f| f.job.draft.body == text);
+                self.asked.insert(text, u32::from(open));
+                self.seen.insert("sent by the other client");
+            }
+            Some("queued") if first => {
+                assert_ne!(now.as_deref(), Some("queued"), "nobody was told");
+                self.seen
+                    .insert("sent by the other client with another text");
+            }
+            _ => assert_eq!(now, state),
+        }
+        let t = self.sent[i].theirs.as_mut().unwrap();
+        t.noticed = true;
+        if same && !t.same {
+            (t.same, t.remind) = (true, remind);
         }
     }
     fn reply_arrives(&mut self) {
@@ -495,18 +773,29 @@ impl World {
         receive(&mut self.mail, message);
     }
     /// The provider accepts a message.
-    fn accept(&mut self, mid: &str, d: &Draft) {
+    fn accept(&mut self, job: &Delivery) {
+        let (mid, d) = (&job.internet_id, &job.draft);
         self.note(format!("{} {:?} goes out", d.id, d.body));
+        // Nobody can find a copy that was renamed before its creation was ever confirmed.
+        let blind = job.copy.as_ref().is_some_and(|c| c.remote.is_none());
+        let unknown = self.sent.iter().filter(|s| s.draft == d.id);
+        let mut unknown = unknown.filter_map(|s| s.theirs.as_ref());
+        assert!(
+            !unknown.any(|t| t.secret && !(blind && t.renamed)),
+            "{} was sent by the other client, and nobody was told",
+            d.id
+        );
         let asked = self.asked.entry(d.body.clone()).or_default();
         assert!(*asked > 0, "{:?} went out twice or unasked", d.body);
         *asked -= 1;
         self.sent.push(Sent {
             draft: d.id.clone(),
-            mid: mid.into(),
+            mid: mid.clone(),
             text: d.body.clone(),
             tid: d.thread_id.clone().unwrap_or_else(|| format!("new {mid}")),
             at: self.now + self.skew,
             answered: false,
+            theirs: None,
         });
     }
     /// A new copy exists from now on.
@@ -516,7 +805,8 @@ impl World {
         self.note(format!("copy {key} of {} is there", copy.draft));
         self.arrived.insert(copy.mid.clone());
         self.copies.insert(key, copy);
-        format!("{key}/1")
+        self.list(key);
+        self.reference(key, 1)
     }
     fn late_arrivals(&mut self) {
         let (due, later) = std::mem::take(&mut self.late)
@@ -530,13 +820,33 @@ impl World {
     /// What the online worker does with a draft.
     fn upload(&mut self, job: &DraftSync, fate: Fate) -> Answer {
         let mid = &job.delivery.internet_id;
+        if job.check {
+            // This only reads, so a lost answer does no harm.
+            return match fate {
+                Fate::Busy => Answer::Retry,
+                Fate::Refused => Answer::Rejected,
+                Fate::Lost | Fate::AnswerLost => Answer::Unknown,
+                Fate::Fine => {
+                    let (key, _) = version(job.remote.as_ref().unwrap());
+                    match self.copies.get(&key) {
+                        None => Answer::Missing,
+                        Some(c) if job.wrote_draft(&c.content) => {
+                            Answer::Saved(self.reference(key, c.version))
+                        }
+                        Some(_) => {
+                            self.seen.insert("edit found by a look");
+                            Answer::Conflict
+                        }
+                    }
+                }
+            };
+        }
         let found = if let Some(reference) = &job.remote {
-            let (key, version) = reference.split_once('/').unwrap();
-            let key = key.parse::<u32>().unwrap();
+            let (key, version) = version(reference);
             match self.copies.get(&key) {
                 None if job.discard => return Answer::Removed,
                 None => return Answer::Missing,
-                Some(c) if c.version.to_string() != version => {
+                Some(c) if c.version != version => {
                     if !job.wrote_draft(&c.content) {
                         return Answer::Conflict;
                     }
@@ -587,7 +897,9 @@ impl World {
             } else {
                 copy.version += 1;
                 copy.content = content.clone();
-                Answer::Saved(format!("{key}/{}", copy.version))
+                let version = copy.version;
+                self.list(key);
+                Answer::Saved(self.reference(key, version))
             }
         } else {
             assert!(!job.discard, "there is nothing to delete");
@@ -631,10 +943,18 @@ impl World {
         let known = self
             .mids
             .entry(text.clone())
-            .or_insert(job.internet_id.clone());
-        assert_eq!(*known, job.internet_id);
-        let same = self.mids.values().filter(|mid| **mid == job.internet_id);
+            .or_insert((job.internet_id.clone(), 0));
+        assert_eq!(known.0, job.internet_id);
+        known.1 += 1;
+        let same = self
+            .mids
+            .values()
+            .filter(|known| known.0 == job.internet_id);
         assert_eq!(same.count(), 1);
+        assert!(
+            !self.owners.contains_key(&job.internet_id),
+            "that is a copy"
+        );
         self.note(format!("claim {} {text:?}", job.draft.id));
         self.sends.push(Flight::new(job, self.now));
     }
@@ -646,11 +966,19 @@ impl World {
         let mid = &job.delivery.internet_id;
         let busy = self.syncs.iter().any(|f| {
             let other = &f.job.delivery;
-            let same = other.draft.id == d.id || &other.internet_id == mid;
+            // A request about a copy that is known to be gone cannot do anything any more.
+            let open = other.draft.id == d.id && !self.lost.contains(&other.internet_id);
+            let same = open || &other.internet_id == mid;
             same && f.valid && f.until >= self.now
         });
         assert!(!busy, "claimed twice");
-        if job.discard {
+        if job.check {
+            let mine = &self.mine[self.index(&d.id)];
+            assert_eq!((&mine.draft, &mine.copy), (d, mid));
+            assert!(mine.place != Place::Gone && !mine.missing && job.remote.is_some());
+            assert!(!job.discard && !job.reconcile);
+            self.seen.insert("copy looked at");
+        } else if job.discard {
             let owner = &self.mine[self.index(&self.owners[mid])];
             assert!(d.body.is_empty() && (job.reconcile || job.remote.is_some()));
             assert!(owner.place == Place::Gone || &owner.copy != mid, "in use");
@@ -665,8 +993,8 @@ impl World {
             assert_eq!(*owner, d.id);
         }
         self.note(format!(
-            "claim draft {} {:?} remote {:?} discard {} reconcile {} conclusive {}",
-            d.id, d.body, job.remote, job.discard, job.reconcile, job.conclusive
+            "claim draft {} {:?} remote {:?} check {} discard {} reconcile {} conclusive {}",
+            d.id, d.body, job.remote, job.check, job.discard, job.reconcile, job.conclusive
         ));
         self.syncs.push(Flight::new(job, self.now));
         true
@@ -678,8 +1006,14 @@ impl World {
         } else {
             fate
         };
+        if !matches!(fate, Fate::Lost | Fate::Busy)
+            && let Some(outcome) = self.look(&flight.job)
+        {
+            flight.answer = Some(outcome);
+            return;
+        }
         if matches!(fate, Fate::Fine | Fate::AnswerLost) {
-            self.accept(&flight.job.internet_id, &flight.job.draft);
+            self.accept(&flight.job);
         }
         flight.answer = Some(match fate {
             Fate::Fine => SendOutcome::Submitted,
@@ -687,6 +1021,62 @@ impl World {
             Fate::Busy => SendOutcome::Retry { at: self.now + 30 },
             Fate::Refused => SendOutcome::Failed,
         });
+    }
+    /// Right before a message goes out: what has become of the copy of its draft?
+    fn look(&mut self, job: &Delivery) -> Option<SendOutcome> {
+        let copy = job.copy.as_ref()?;
+        let found = match &copy.remote {
+            Some(reference) => {
+                let (key, version) = version(reference);
+                let same = |c: &RemoteCopy| c.version == version || copy.wrote_draft(&c.content);
+                self.copies.get(&key).map(same)
+            }
+            None => {
+                let mut all = self.copies.values();
+                match all.find(|c| c.mid == copy.internet_id) {
+                    Some(c) => Some(copy.wrote_draft(&c.content)),
+                    // No trace of it is no reason to wait.
+                    None => (!self.sent.iter().any(|s| s.mid == copy.internet_id)).then_some(true),
+                }
+            }
+        };
+        let owner = &self.mine[self.index(&job.draft.id)];
+        let outcome = match found {
+            Some(true) => return None,
+            Some(false) => {
+                assert!(owner.disputed, "a false conflict");
+                self.seen.insert("edit found before sending");
+                SendOutcome::Conflict
+            }
+            None => {
+                assert!(owner.deleted, "it is not missing");
+                self.seen.insert("loss found before sending");
+                SendOutcome::Missing
+            }
+        };
+        self.note(format!("{} is held: {outcome:?}", job.draft.id));
+        Some(outcome)
+    }
+    fn report_send(&mut self, job: &Delivery, outcome: SendOutcome) -> Result<()> {
+        let conflicts = self.mail.conflicts().unwrap();
+        let result = self.mail.settle(job, outcome);
+        let stopped = matches!(outcome, SendOutcome::Missing | SendOutcome::Conflict);
+        let settled = self.listed(&job.draft.id).is_none();
+        if stopped && result.is_ok() && !settled {
+            // It never left, so its Message-ID is free unless there was another attempt.
+            let known = self.mids.get_mut(&job.draft.body).unwrap();
+            known.1 -= 1;
+            if known.1 == 0 {
+                self.mids.remove(&job.draft.body);
+            }
+            let i = self.index(&job.draft.id);
+            if outcome == SendOutcome::Missing {
+                self.mine[i].missing |= !conflicts.contains(&job.draft.id);
+                let copy = self.mine[i].copy.clone();
+                self.lost.insert(copy);
+            }
+        }
+        result
     }
     fn handle_sync(&mut self, flight: &mut Flight<DraftSync, Answer>, fate: Fate) {
         let answer = if self.now > flight.until {
@@ -729,13 +1119,26 @@ impl World {
             Answer::Missing => DraftOutcome::Missing,
         };
         let result = self.mail.settle_draft(job, outcome, self.now);
-        if outcome == DraftOutcome::Missing && result.is_ok() && !job.discard {
+        if result.is_ok() && !job.discard {
             let i = self.index(&job.delivery.draft.id);
-            self.mine[i].missing = true;
+            match outcome {
+                DraftOutcome::Missing => {
+                    // A conflict needs a decision anyway.
+                    let conflicts = self.mail.conflicts().unwrap();
+                    self.mine[i].missing = !conflicts.contains(&self.mine[i].draft.id);
+                    self.lost.insert(job.delivery.internet_id.clone());
+                }
+                // That was before it went missing, if it did.
+                DraftOutcome::Saved(reference) => {
+                    self.mine[i].item = Some(version(reference).0);
+                }
+                _ => {}
+            }
         }
         result
     }
-    /// A report is refused only if the claim ran out or the app was restarted.
+    /// A report is refused only if the claim ran out, the app was restarted, or the other client's
+    /// message has settled the matter.
     fn accepted(&mut self, result: Result<()>, valid: bool, until: i64) {
         if valid && self.now <= until {
             assert_eq!(result, Ok(()));
@@ -756,7 +1159,8 @@ impl World {
             self.sends.push(flight);
             return;
         };
-        let result = self.mail.settle(&flight.job, outcome);
+        let settled = self.listed(&flight.job.draft.id).is_none();
+        let result = self.report_send(&flight.job, outcome);
         self.note(format!(
             "report {} {outcome:?}: {result:?}",
             flight.job.draft.id
@@ -764,7 +1168,7 @@ impl World {
         if outcome == SendOutcome::Submitted && result.is_ok() {
             self.seen.insert("sent and settled");
         }
-        self.accepted(result, flight.valid, flight.until);
+        self.accepted(result, flight.valid && !settled, flight.until);
     }
     fn advance_sync(&mut self) {
         if self.syncs.is_empty() {
@@ -775,7 +1179,8 @@ impl World {
         let Some(answer) = flight.answer.clone() else {
             let mut fate = self.fate();
             let job = &flight.job;
-            if job.remote.is_none() && !job.reconcile && self.dice.roll(3) == 0 {
+            let first = job.remote.is_none() && !job.reconcile;
+            if first && !self.calm && self.dice.roll(3) == 0 {
                 // What gets lost here is the hardest to clean up.
                 fate = Fate::Lost;
             }
@@ -783,12 +1188,17 @@ impl World {
             self.syncs.push(flight);
             return;
         };
+        let item = &flight.job.delivery;
+        let mine = &self.mine[self.index(&self.owners[&item.internet_id])];
+        let replaced = !flight.job.discard && mine.copy != item.internet_id;
         let result = self.report(&flight.job, &answer);
-        self.note(format!(
-            "report copy of {}: {result:?}",
-            flight.job.delivery.draft.id
-        ));
-        self.accepted(result, flight.valid, flight.until);
+        self.note(format!("report copy of {}: {result:?}", item.draft.id));
+        if replaced {
+            // The draft has another copy, so nobody wants to know.
+            assert_eq!(result, Err(Error::Conflict));
+        } else {
+            self.accepted(result, flight.valid, flight.until);
+        }
     }
     /// The worker, or the whole app, stops. Requests that are under way may still get through.
     fn interrupt(&mut self) {
@@ -873,9 +1283,14 @@ impl World {
                     self.sent_copy_arrives(i);
                 }
             }
-            while let Some(job) = self.mail.claim(self.now).unwrap() {
-                self.accept(&job.internet_id, &job.draft);
-                self.mail.settle(&job, SendOutcome::Submitted).unwrap();
+            loop {
+                self.start_send();
+                let Some(mut flight) = self.sends.pop() else {
+                    break;
+                };
+                self.handle_send(&mut flight, Fate::Fine);
+                let outcome = flight.answer.unwrap();
+                self.report_send(&flight.job, outcome).unwrap();
             }
             self.check();
             let conflicts = self.mail.conflicts().unwrap();
@@ -928,12 +1343,31 @@ impl World {
             }
             self.check_sent(m);
         }
-        let graves = "SELECT count(*) FROM drafts WHERE conflict=3";
-        let graves: i64 = self.mail.db.query_row(graves, [], |r| r.get(0)).unwrap();
-        assert_eq!(graves, 0);
+        for (what, rest) in [
+            ("graves", "conflict=3"),
+            ("open questions", "synced<-1 AND conflict=0"),
+        ] {
+            let rest = format!("SELECT count(*) FROM drafts WHERE {rest}");
+            let rest: i64 = self.mail.db.query_row(&rest, [], |r| r.get(0)).unwrap();
+            assert_eq!(rest, 0, "{what}");
+        }
     }
     fn check_sent(&self, m: &Mine) {
-        let sent = || self.sent.iter().filter(move |s| s.draft == m.draft.id);
+        // What the other client did counts as far as we can know about it.
+        let noticed = |s: &Sent| s.theirs.as_ref().is_none_or(|t| t.noticed);
+        let sent = || {
+            let all = self.sent.iter().filter(move |s| s.draft == m.draft.id);
+            all.filter(move |s| noticed(s))
+        };
+        // A renamed copy is listed by the ID that we gave it. Only Graph still tells which one it was.
+        let given = |s: &Sent| match &s.theirs {
+            Some(t) if t.renamed => {
+                let (item, _) = self.names(t.key, 0);
+                let mut versions = self.listed.iter();
+                versions.find(|c| c.id == item).unwrap().internet_id.clone()
+            }
+            _ => s.mid.clone(),
+        };
         let earlier = self.mail.earlier_sends().unwrap();
         let earlier = earlier
             .into_iter()
@@ -942,20 +1376,30 @@ impl World {
             .collect::<BTreeSet<_>>();
         let expected = sent()
             .filter(|_| m.place != Place::Gone)
-            .map(|s| (s.mid.clone(), s.text == m.draft.body))
+            .map(|s| (given(s), s.text == m.draft.body))
             .collect::<BTreeSet<_>>();
         assert_eq!(earlier, expected, "{}", m.draft.id);
 
+        // A reminder follows what was sent from here, or what it would have been.
+        let counts = |s: &&Sent| s.theirs.as_ref().is_none_or(|t| t.same);
+        let sent = || sent().filter(counts);
         let reminders = self.mail.reminders().unwrap();
         let reminder = reminders.iter().find(|r| r.draft_id == m.draft.id);
         // Texts are numbered.
         let newest = sent().max_by_key(|s| s.text[5..].parse::<u32>().unwrap());
-        let due = newest.and_then(|s| self.remind[&s.text]);
+        let due = newest.and_then(|s| match &s.theirs {
+            Some(t) => t.remind,
+            None => self.remind[&s.text],
+        });
         assert_eq!(reminder.map(|r| r.due), due, "{}", m.draft.id);
         let (Some(reminder), Some(newest)) = (reminder, newest) else {
             return;
         };
         assert_eq!(reminder.thread_id, newest.tid);
+        if newest.theirs.as_ref().is_some_and(|t| t.renamed) {
+            // An answer names a message that we do not know.
+            return;
+        }
         if sent().any(|s| s.mid == newest.mid && s.answered) {
             assert_eq!(reminder.state, "answered");
         } else if sent().all(|s| !s.answered) {
@@ -971,19 +1415,37 @@ fn random_histories_lose_nothing_and_send_nothing_twice() {
         let (first, last) = range.split_once('-').unwrap();
         (first.parse().unwrap(), last.parse().unwrap())
     });
-    let mut seen = BTreeSet::new();
-    for seed in first..=last {
-        let mut world = World::new(seed);
-        for _ in 0..300 {
-            world.step();
+    let next = AtomicU64::new(first);
+    let play = || {
+        let mut seen = vec![];
+        loop {
+            let seed = next.fetch_add(1, Ordering::Relaxed);
+            if seed > last {
+                return seen;
+            }
+            let mut world = World::new(seed);
+            for _ in 0..300 {
+                world.step();
+            }
+            world.settle_down();
+            if world.sent.iter().any(|s| s.answered) {
+                world.seen.insert("answered");
+            }
+            seen.extend(std::mem::take(&mut world.seen));
         }
-        world.settle_down();
-        if world.sent.iter().any(|s| s.answered) {
-            world.seen.insert("answered");
+    };
+    // In how many histories each situation occurred.
+    let mut seen = BTreeMap::new();
+    std::thread::scope(|scope| {
+        for player in [(); 4].map(|()| scope.spawn(play)) {
+            for what in player.join().unwrap() {
+                *seen.entry(what).or_insert(0) += 1;
+            }
         }
-        seen.append(&mut world.seen);
-    }
+    });
+    eprintln!("{seen:#?}");
     if asked.is_none() {
+        let seen = seen.into_keys().collect::<BTreeSet<_>>();
         assert_eq!(seen, BTreeSet::from(COVERED));
     }
 }

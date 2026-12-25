@@ -51,14 +51,8 @@ fn thread_id(db: &Connection, m: &Message) -> Result<String> {
         })
         .clone())
 }
-fn link(word: &str) -> bool {
-    let start = word.trim_start_matches(['<', '(', '[']);
-    ["https://", "http://", "mailto:"].iter().any(|prefix| {
-        start
-            .get(..prefix.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-    })
-}
+
+mod preview;
 
 fn classify(m: &Message) -> (&'static str, &'static str) {
     if m.labels.iter().any(|v| {
@@ -76,14 +70,14 @@ fn classify(m: &Message) -> (&'static str, &'static str) {
     } else if m
         .body
         .split_whitespace()
-        .any(|word| word.contains('?') && !link(word))
+        .any(|word| word.contains('?') && !preview::link(word))
     {
         ("needsReply", "The latest message contains a question")
     } else {
         ("other", "No matching rule")
     }
 }
-fn insert(
+pub(crate) fn insert(
     db: &Connection,
     account: &Account,
     m: &Message,
@@ -101,7 +95,18 @@ fn insert(
         return Err(Error::Invalid);
     }
     let mut mail = m.clone();
-    mail.thread_id = thread_id(db, m)?;
+    // IMAP has no provider thread ID. Keep an existing conversation stable
+    // when an older parent arrives midway through a backfill.
+    mail.thread_id = match old {
+        Some(prior)
+            if account.provider == spoke_model::Provider::Imap
+                && m.thread_id.is_empty()
+                && prior.internet_id == m.internet_id =>
+        {
+            prior.thread_id.clone()
+        }
+        _ => thread_id(db, m)?,
+    };
     let placeholder = mail.labels.iter().any(|l| l == "spoke:body-unavailable");
     // A metadata-only refresh is not evidence that an immutable received
     // message lost its contents. Never restore bytes from a different part.
@@ -114,6 +119,7 @@ fn insert(
         prior.filter(|v| !v.body.is_empty() && (placeholder || mail.body.is_empty()))
     {
         mail.body.clone_from(&prior.body);
+        mail.body_runs.clone_from(&prior.body_runs);
         if mail.attachments.is_empty() {
             mail.attachments.clone_from(&prior.attachments);
         }
@@ -124,6 +130,9 @@ fn insert(
             mail.sender_name.clone_from(&prior.sender_name);
             mail.reply_to.clone_from(&prior.reply_to);
             mail.subject.clone_from(&prior.subject);
+            mail.remote_images = prior.remote_images;
+            mail.suspected_trackers = prior.suspected_trackers;
+            mail.receipt_requested = prior.receipt_requested;
             mail.internet_id.clone_from(&prior.internet_id);
             mail.in_reply_to.clone_from(&prior.in_reply_to);
             mail.references.clone_from(&prior.references);
@@ -131,6 +140,22 @@ fn insert(
             if mail.at <= 0 {
                 mail.at = prior.at;
             }
+        }
+    }
+    outbox::local_sent::restore_blind_recipients(db, account, &mut mail, prior)?;
+    if account.provider == spoke_model::Provider::Pop3
+        && let Some(prior) = prior
+    {
+        // POP3 has no per-message folders or flags. Replaying a UIDL after
+        // reconnect must not move archived mail back into the inbox.
+        mail.folder.clone_from(&prior.folder);
+        mail.starred = prior.starred;
+        mail.unread = prior.unread;
+        let unavailable = mail.labels.iter().any(|l| l == "spoke:body-unavailable");
+        mail.labels.clone_from(&prior.labels);
+        mail.labels.retain(|l| l != "spoke:body-unavailable");
+        if unavailable {
+            mail.labels.push("spoke:body-unavailable".into());
         }
     }
     operations::overlay(db, &mut mail)?;
@@ -150,18 +175,7 @@ fn insert(
         };
         data.push(bytes);
     }
-    // The reader retains the full link. Keep the inbox useful even when a
-    // mailing list starts with a long tracking URL or an isolated image.
-    let lead: String = mail.body.chars().take(2048).collect();
-    let preview = lead
-        .split_whitespace()
-        .filter(|word| !link(word) || word.len() <= 64)
-        .take(130)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(260)
-        .collect::<String>();
+    let preview = preview::snippet(&mail.body);
     let sender = if mail.sender_name.trim().is_empty() {
         &mail.from
     } else {
@@ -173,6 +187,9 @@ fn insert(
         sender=excluded.sender,subject=excluded.subject,preview=excluded.preview,folder=excluded.folder,unread=excluded.unread,
         starred=excluded.starred,has_files=excluded.has_files,labels=excluded.labels,payload=excluded.payload RETURNING rowid")?
         .query_row(params![mail.id,mail.thread_id,mail.at,mail.internet_id,sender,mail.subject,preview,mail.folder,mail.unread,mail.starred,!data.is_empty(),json(&mail.labels)?,json(&mail)?],|r|r.get(0))?;
+    if !placeholder && old.is_none_or(|m| m.labels.iter().any(|l| l == "spoke:body-unavailable")) {
+        crate::rules::observe(db, &mail)?;
+    }
     db.prepare_cached("DELETE FROM files WHERE uid=?1")?
         .execute([&mail.id])?;
     for (idx, bytes) in data.into_iter().enumerate() {
@@ -209,7 +226,9 @@ fn insert(
         db.prepare_cached("UPDATE changes SET undone=undone|1 WHERE uid IS NULL AND tid=?1")?
             .execute([&mail.thread_id])?;
     }
-    outbox::observe(db, account, &mail)?;
+    if !outbox::local_sent::local(account, &mail.id) {
+        outbox::observe(db, account, &mail)?;
+    }
     Ok(mail.thread_id)
 }
 pub(crate) fn rebuild(db: &Connection, tid: &str) -> Result<()> {
@@ -235,11 +254,11 @@ impl Mailbox {
     pub fn mark_gap(&self, folder: Option<&str>) -> Result<()> {
         match folder {
             None => self.db.execute(
-                "INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM messages",
+                "INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM messages WHERE uid NOT GLOB 'smtp-copy:*'",
                 [],
             )?,
             Some(folder) => self.db.execute(
-                "INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM messages WHERE folder=?1",
+                "INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM messages WHERE folder=?1 AND uid NOT GLOB 'smtp-copy:*'",
                 [folder],
             )?,
         };
@@ -251,7 +270,9 @@ impl Mailbox {
         Ok(self
             .db
             .query_row(
-                "SELECT uid FROM recheck WHERE retry_after<=?1 ORDER BY retry_after,uid LIMIT 1",
+                "SELECT uid FROM recheck WHERE retry_after<=?1
+                 AND NOT EXISTS(SELECT 1 FROM imap_moves WHERE imap_moves.uid=recheck.uid)
+                 ORDER BY retry_after,uid LIMIT 1",
                 [clock],
                 |row| row.get(0),
             )
@@ -269,16 +290,63 @@ impl Mailbox {
     /// Commits a complete page and its continuation together. A crash before
     /// commit replays only upserts, never a partially advanced checkpoint.
     pub fn apply(&mut self, page: &Page, checkpoint: Option<(&str, &str)>) -> Result<Vec<String>> {
+        self.apply_page(page, checkpoint, Some(&[]), false)
+    }
+
+    /// Resolve a missing MOVE mapping only after seeing possible duplicates.
+    pub fn apply_sync(&mut self, page: &Page, state: &str, complete: bool) -> Result<Vec<String>> {
+        self.apply_page(
+            page,
+            Some(("sync", state)),
+            if complete { None } else { Some(&[]) },
+            complete,
+        )
+    }
+
+    /// A folder elsewhere in the account may be inaccessible or backfilling.
+    /// Use only destinations fully listed by the IMAP adapter in this pass.
+    pub fn apply_imap_page(
+        &mut self,
+        page: &Page,
+        state: &str,
+        folders: &[String],
+    ) -> Result<Vec<String>> {
+        if self.account.provider != spoke_model::Provider::Imap {
+            return Err(Error::WrongAccount);
+        }
+        self.apply_page(
+            page,
+            Some(("sync", state)),
+            Some(folders),
+            page.next.is_none(),
+        )
+    }
+
+    fn apply_page(
+        &mut self,
+        page: &Page,
+        checkpoint: Option<(&str, &str)>,
+        covered: Option<&[String]>,
+        end_of_pass: bool,
+    ) -> Result<Vec<String>> {
+        let imap = self.account.provider == spoke_model::Provider::Imap;
         let tx = self.db.transaction()?;
         let mut touched = BTreeSet::new();
         for id in &page.removed {
+            if imap && operations::moves::missing(&tx, id)? {
+                continue;
+            }
             let existing: Option<(i64, String)> = tx
                 .query_row("SELECT rowid,tid FROM messages WHERE uid=?1", [id], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })
                 .optional()?;
             if let Some((rid, tid)) = existing {
-                operations::removed(&tx, id)?;
+                if imap {
+                    operations::moves::lost(&tx, id)?;
+                } else {
+                    operations::removed(&tx, id)?;
+                }
                 tx.execute("DELETE FROM search WHERE rowid=?1", [rid])?;
                 tx.execute("DELETE FROM messages WHERE rowid=?1", [rid])?;
                 touched.insert(tid);
@@ -288,6 +356,13 @@ impl Mailbox {
             if m.account_id != self.account.id {
                 return Err(Error::WrongAccount);
             }
+            if imap {
+                operations::moves::check_identity(&tx, m, &mut touched)?;
+                if operations::moves::source(&tx, &m.id, checkpoint.is_none())? {
+                    continue;
+                }
+            }
+            outbox::local_sent::adopt(&tx, &self.account, m)?;
             let old = tx
                 .prepare_cached("SELECT payload FROM messages WHERE uid=?1")?
                 .query_row([&m.id], |r| r.get::<_, String>(0))
@@ -308,8 +383,18 @@ impl Mailbox {
             }
             touched.insert(insert(&tx, &self.account, m, old.as_ref())?);
         }
+        if imap && covered.is_none_or(|folders| !folders.is_empty()) {
+            operations::moves::finish(&tx, &mut touched, covered, end_of_pass)?;
+        }
         for tid in &touched {
             rebuild(&tx, tid)?;
+        }
+        if page
+            .messages
+            .iter()
+            .any(|message| message.folder == "inbox")
+        {
+            achievements::received(&tx, self.account.sample)?;
         }
         if let Some((k, state)) = checkpoint {
             if !matches!(

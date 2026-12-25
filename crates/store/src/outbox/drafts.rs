@@ -1,6 +1,9 @@
 //! Keeps the provider's copy of a draft in step with the local one. `drafts.conflict` says what
 //! the draft is. `draft_copies` says what is known about the provider's copy, so trouble there never
-//! gets in the way of editing, sending or discarding.
+//! gets in the way of editing or discarding. Sending waits if another client may have sent the copy.
+//!
+//! `drafts.synced` is the revision that the copy holds, or -1 without one. It is -2 - revision once the
+//! copy was seen in a state we cannot account for, until someone has looked at the copy itself.
 use super::*;
 
 /// Discarded or sent, but the provider may still hold a copy. Never shown and never saved again.
@@ -8,9 +11,47 @@ const TOMBSTONE: i64 = 3;
 /// Another client changed the provider's copy. Synced again once the user has decided.
 pub(super) const CONFLICT: i64 = 4;
 /// `draft_copies.rejected` when the copy is gone. No revision is uploaded until a person asks.
+/// `drafts.remote` then says what it was, because it may still turn up in Sent.
 const MISSING: i64 = i64::MAX;
 /// How long a copy that never turned up is looked for.
 const WEEK: i64 = 7 * 86_400;
+/// `draft_copies.busy` while a request may change the copy, and while it only looks at it.
+const WRITING: i64 = 1;
+const LOOKING: i64 = 2;
+
+/// The copy that a provider holds of a draft, as far as this mailbox knows.
+pub struct DraftCopy {
+    /// What it was created under. The message itself is sent with another Message-ID.
+    pub internet_id: String,
+    /// `None` if the answer to its creation was lost. Look it up by `internet_id`.
+    pub remote: Option<String>,
+    written: Vec<String>,
+}
+impl DraftCopy {
+    /// Like `DraftSync::wrote_draft`.
+    pub fn wrote_draft(&self, copy: &Draft) -> bool {
+        fingerprint::known(&self.written, copy)
+    }
+}
+
+/// The provider's name for a copy and its version, as `online/delivery.rs` stores them.
+#[derive(Deserialize)]
+struct Reference {
+    id: String,
+    revision: String,
+}
+impl Reference {
+    /// Graph keeps the ID of a draft when it is changed, moved or sent. At Gmail every edit makes
+    /// another message, and the revision is the ID of that.
+    fn names(&self, m: &Message) -> bool {
+        m.id == self.id || m.id == self.revision
+    }
+    /// Whether this is the version we know. Graph lists the change key that is part of the ETag.
+    fn shows(&self, m: &Message) -> bool {
+        let tag = self.revision.strip_prefix("W/").unwrap_or(&self.revision);
+        m.id == self.revision || m.id == self.id && tag.trim_matches('"') == m.revision
+    }
+}
 
 pub struct DraftSync {
     started: i64,
@@ -23,6 +64,9 @@ pub struct DraftSync {
     pub delivery: Delivery,
     pub remote: Option<String>,
     pub discard: bool,
+    /// The copy was seen in a state we cannot account for. Look at it and write nothing. Report
+    /// `Saved` with its current reference if it still is our own, else `Conflict` or `Missing`.
+    pub check: bool,
     /// An earlier request may have created a copy whose reference was lost. Look it up by
     /// `delivery.internet_id` and go on from there. Do not create another one.
     pub reconcile: bool,
@@ -53,11 +97,13 @@ pub enum DraftOutcome<'a> {
     Unknown,
     /// Nothing was changed, and this revision will never be accepted.
     Rejected,
-    /// Another client changed the provider's copy.
+    /// Another client changed the provider's copy. A message that is waiting in the outbox is held.
     Conflict,
     /// The provider holds no copy: the known one is gone, or a `conclusive` lookup found nothing.
-    /// Editing and sending go on. Another copy is made only if a person asks for it. For a `discard`
-    /// job the lookup is repeated during a week, in case the copy turns up late.
+    /// Another client may have sent it, so a message that is waiting in the outbox is held. Editing
+    /// goes on, and so does sending once a person asks for it again. Another copy is made only on
+    /// request. For a `discard` job the lookup is repeated during a week, in case the copy turns up
+    /// late.
     Missing,
 }
 
@@ -73,11 +119,12 @@ pub struct DraftTrouble {
 
 /// Takes a draft out of use. An empty tombstone stays while the provider may hold our copy.
 pub(super) fn bury(db: &Connection, id: &str) -> Result<()> {
+    parents::forget(db, id)?;
     let row = db
         .query_row(
-            "SELECT d.conflict,d.payload,d.remote IS NOT NULL OR coalesce(s.busy OR s.doubt,0)
+            "SELECT d.conflict,d.payload,(d.remote IS NOT NULL AND coalesce(s.rejected,-1)<>?2) OR coalesce(s.busy OR s.doubt,0)
             FROM drafts d LEFT JOIN draft_copies s ON s.draft=d.id WHERE d.id=?1",
-            [id],
+            params![id, MISSING],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -151,7 +198,131 @@ fn renew(db: &Connection, id: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn missing(db: &Connection, id: &str) -> Result<bool> {
+/// What a feed or a search says about the copy of a draft. That can be old or lack recipients, so an
+/// unknown version does not prove an edit. It only calls for a look at the copy itself. `sent` means
+/// that the message is in Sent. If it is a copy, its Message-ID is returned.
+pub(super) fn sighted(db: &Connection, m: &Message, sent: bool) -> Result<Option<String>> {
+    // This runs for every message of our own. Only a match may read the row of a draft, because the
+    // reference is stored behind the text and up to 32 MB of files.
+    let found = db
+        .prepare_cached(
+            "SELECT d.id,s.internet_id,d.remote,s.written FROM drafts d JOIN draft_copies s ON s.draft=d.id
+            WHERE d.id IN (SELECT draft FROM draft_copies WHERE internet_id=?1 UNION ALL
+                SELECT id FROM drafts INDEXED BY draft_references WHERE remote IS NOT NULL AND instr(remote,?2))
+            AND d.conflict<>?3",
+        )?
+        .query_map(params![m.internet_id, m.id, TOMBSTONE], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, internet_id, remote, written) in found {
+        let known = remote.and_then(|text| parse::<Reference>(&text).ok());
+        if internet_id != m.internet_id && !known.as_ref().is_some_and(|r| r.names(m)) {
+            continue;
+        }
+        if sent {
+            evidence::expect(db, &id, m.at)?;
+            if known.is_some_and(|r| r.id != m.id) {
+                // This is another message. The draft may still be there.
+                suspect(db, &id)?;
+            } else {
+                // The copy itself went out, so there is none left to look for.
+                db.execute("UPDATE draft_copies SET doubt=0 WHERE draft=?1", [&id])?;
+                if !missing(db, &id)? {
+                    lose(db, &id, m.at)?;
+                }
+            }
+            return Ok(Some(internet_id));
+        }
+        let ours = m.folder == "drafts"
+            && (known.is_some_and(|r| r.shows(m))
+                || evidence::content(db, m)?.is_some_and(|c| {
+                    parse::<Vec<String>>(&written).is_ok_and(|w| fingerprint::known(&w, &c))
+                }));
+        if !ours {
+            suspect(db, &id)?;
+        }
+    }
+    Ok(None)
+}
+/// Asks for a look at a known copy.
+fn suspect(db: &Connection, id: &str) -> Result<()> {
+    db.execute(
+        "UPDATE drafts SET synced=-2-synced WHERE id=?1 AND synced>=0 AND remote IS NOT NULL AND conflict=0",
+        [id],
+    )?;
+    Ok(())
+}
+/// The copy is gone, or it never arrived. Another client may have sent it.
+pub(super) fn lose(db: &Connection, id: &str, now: i64) -> Result<()> {
+    evidence::expect(db, id, now)?;
+    // One whose reference was never known may still turn up.
+    db.execute(
+        "UPDATE draft_copies SET rejected=?2,
+        doubt=CASE WHEN (SELECT remote FROM drafts WHERE id=?1) IS NULL THEN doubt ELSE 0 END WHERE draft=?1",
+        params![id, MISSING],
+    )?;
+    db.execute("UPDATE drafts SET synced=-1 WHERE id=?1", [id])?;
+    hold(db, id, true)
+}
+/// The copy holds another client's work. The user has to choose between the versions.
+pub(super) fn dispute(db: &Connection, id: &str) -> Result<()> {
+    db.execute(
+        "UPDATE drafts SET conflict=?1 WHERE id=?2",
+        params![CONFLICT, id],
+    )?;
+    hold(db, id, true)
+}
+/// Keeps a waiting message from going out by itself once another client has touched its draft. A copy
+/// that was missing before the message was queued does not count: whoever queued it had been told.
+pub(super) fn hold(db: &Connection, id: &str, copied: bool) -> Result<()> {
+    db.execute(
+        "UPDATE outbox SET state=CASE WHEN (SELECT conflict FROM drafts WHERE id=?1)=?2 THEN 'failed' ELSE 'uncertain' END
+        WHERE id=?1 AND state='queued' AND EXISTS(SELECT 1 FROM drafts d JOIN draft_copies s ON s.draft=d.id
+            WHERE d.id=?1 AND (d.conflict=?2 OR (?3 AND s.rejected=?4)))",
+        params![id, CONFLICT, copied, MISSING],
+    )?;
+    Ok(())
+}
+/// Whether drafts stay on this device. Then there is no copy to upload, to look at or to lose.
+pub(super) fn local_only(account: &Account) -> bool {
+    account.sample || account.provider.is_standard()
+}
+/// The provider's copy of a message that is about to go out. `None` if there never was one, or if it
+/// was known to be gone when the user asked for the message to be sent.
+pub(super) fn copy(db: &Connection, account: &Account, id: &str) -> Result<Option<DraftCopy>> {
+    if local_only(account) {
+        return Ok(None);
+    }
+    let row = db
+        .query_row(
+            "SELECT s.internet_id,d.remote,s.written FROM drafts d JOIN draft_copies s ON s.draft=d.id
+            WHERE d.id=?1 AND coalesce(s.rejected,-1)<>?2 AND (d.remote IS NOT NULL OR s.busy OR s.doubt)",
+            params![id, MISSING],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(internet_id, remote, written)| {
+        Ok(DraftCopy {
+            internet_id,
+            remote,
+            written: parse(&written)?,
+        })
+    })
+    .transpose()
+}
+pub(super) fn missing(db: &Connection, id: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM draft_copies WHERE draft=?1 AND rejected=?2)",
         params![id, MISSING],
@@ -171,26 +342,28 @@ fn erase(db: &Connection, id: &str) -> Result<()> {
 /// Syncs whose owner is gone may or may not have reached the provider.
 pub(super) fn interrupted(db: &Connection, started_before: i64) -> Result<()> {
     db.execute(
-        "UPDATE draft_copies SET busy=0,doubt=max(started,1) WHERE busy=1 AND started<?1",
-        [started_before],
+        "UPDATE draft_copies SET busy=0,doubt=CASE busy WHEN ?2 THEN max(started,1) ELSE doubt END
+        WHERE busy<>0 AND started<?1",
+        [started_before, WRITING],
     )?;
     Ok(())
 }
 
 impl Mailbox {
     pub fn claim_draft(&mut self, now: i64) -> Result<Option<DraftSync>> {
-        if self.account.sample {
+        if local_only(&self.account) {
             return Ok(None);
         }
         let tx = self.db.unchecked_transaction()?;
         interrupted(&tx, now.saturating_sub(LEASE))?;
         let row = tx
             .query_row(
-                "SELECT d.payload,d.remote,d.conflict=?2,coalesce(s.doubt,0),coalesce(s.written,'[]'),s.internet_id,o.sender,o.parent
+                "SELECT d.payload,d.remote,d.conflict=?2,d.conflict<>?2 AND d.synced<-1,
+                    coalesce(s.doubt,0),coalesce(s.written,'[]'),s.internet_id,o.sender,o.parent
                 FROM drafts d JOIN origins o ON o.id=d.id LEFT JOIN draft_copies s ON s.draft=d.id
                 WHERE coalesce(s.busy,0)=0 AND coalesce(s.retry_at,0)<=?1 AND (d.conflict=?2 OR (d.conflict<>?3
-                    AND d.synced<d.revision AND d.updated<=?1-3 AND coalesce(s.rejected,-1)<d.revision
-                    AND d.id NOT IN (SELECT id FROM outbox)))
+                    AND (d.synced<-1 OR (d.synced<d.revision AND d.updated<=?1-3
+                        AND coalesce(s.rejected,-1)<d.revision AND d.id NOT IN (SELECT id FROM outbox)))))
                 ORDER BY coalesce(s.retry_at,0),d.updated,d.id LIMIT 1",
                 params![now, TOMBSTONE, CONFLICT],
                 |r| {
@@ -198,23 +371,25 @@ impl Mailbox {
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<String>>(1)?,
                         r.get::<_, bool>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, Option<String>>(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((payload, remote, discard, doubt, before, internet_id, sender, parent)) = row
+        let Some((payload, remote, discard, check, doubt, before, internet_id, sender, parent)) =
+            row
         else {
             tx.commit()?;
             return Ok(None);
         };
         let draft: Draft = parse(&payload)?;
         let mut written: Vec<String> = parse(&before)?;
-        if !discard {
+        if !discard && !check {
             let content = fingerprint::of(&draft);
             written.retain(|w| *w != content);
             written.push(content);
@@ -222,10 +397,23 @@ impl Mailbox {
         let internet_id = internet_id.unwrap_or_else(evidence::message_id);
         let claim = random_id();
         tx.execute(
-            "INSERT INTO draft_copies(draft,internet_id,claim,busy,started,written) VALUES(?1,?2,?3,1,?4,?5)
-            ON CONFLICT(draft) DO UPDATE SET claim=excluded.claim,busy=1,started=excluded.started,written=excluded.written",
-            params![draft.id, internet_id, claim, now, json(&written)?],
+            "INSERT INTO draft_copies(draft,internet_id,claim,busy,started,written) VALUES(?1,?2,?3,?4,?5,?6)
+            ON CONFLICT(draft) DO UPDATE SET claim=excluded.claim,busy=excluded.busy,started=excluded.started,written=excluded.written",
+            params![
+                draft.id,
+                internet_id,
+                claim,
+                if check { LOOKING } else { WRITING },
+                now,
+                json(&written)?
+            ],
         )?;
+        // Only an upload has to name the message that the draft answers.
+        let (parent, headers) = if discard || check {
+            (parent, None)
+        } else {
+            parents::find(&tx, &draft.id, parent)?
+        };
         tx.commit()?;
         Ok(Some(DraftSync {
             started: now,
@@ -239,11 +427,15 @@ impl Mailbox {
                 internet_id,
                 sender,
                 parent,
+                headers,
+                copy: None,
                 generation: self.generation.clone(),
                 claim,
+                previous: None,
             },
             remote,
             discard,
+            check,
         }))
     }
     /// Reports what became of a claimed sync. `Conflict` means the claim was taken over.
@@ -253,19 +445,48 @@ impl Mailbox {
             return Err(Error::WrongAccount);
         }
         let tx = self.db.unchecked_transaction()?;
-        let (state, stored, tries): (i64, bool, u32) = tx
+        let (state, stored, tries, refused, open): (i64, bool, u32, Option<i64>, i64) = tx
             .query_row(
-                "SELECT d.conflict,d.remote IS NOT NULL,s.tries FROM drafts d
+                "SELECT d.conflict,d.remote IS NOT NULL,s.tries,s.rejected,s.doubt FROM drafts d
                 JOIN draft_copies s ON s.draft=d.id WHERE d.id=?1 AND s.claim=?2",
                 params![d.id, job.delivery.claim],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?
             .ok_or(Error::Conflict)?;
         let buried = state == TOMBSTONE;
+        let lost = !buried && refused == Some(MISSING);
         let waiting = job.reconcile && !job.conclusive;
         let (doubt, rejected, retry_at) = match outcome {
-            DraftOutcome::Saved(remote) if !job.discard => {
+            DraftOutcome::Removed if job.discard => {
+                erase(&tx, &d.id)?;
+                return Ok(tx.commit()?);
+            }
+            DraftOutcome::Saved(_) if job.discard => return Err(Error::Invalid),
+            DraftOutcome::Removed => return Err(Error::Invalid),
+            // While the request was open the copy was found in Sent. All that it saw is older, but its
+            // reference still helps to recognise the copy.
+            _ if lost => {
+                if let DraftOutcome::Saved(remote) = outcome {
+                    tx.execute(
+                        "UPDATE drafts SET remote=?1 WHERE id=?2",
+                        params![remote, d.id],
+                    )?;
+                }
+                (open, refused, 0)
+            }
+            DraftOutcome::Saved(remote) if job.check => {
+                tx.execute(
+                    "UPDATE drafts SET remote=?1,synced=-2-synced WHERE id=?2 AND synced<-1",
+                    params![remote, d.id],
+                )?;
+                tx.execute(
+                    "UPDATE draft_copies SET claim=NULL,busy=0,tries=0,retry_at=0 WHERE draft=?1",
+                    [&d.id],
+                )?;
+                return Ok(tx.commit()?);
+            }
+            DraftOutcome::Saved(remote) => {
                 tx.execute(
                     "UPDATE drafts SET remote=?1,synced=?2 WHERE id=?3",
                     params![remote, d.revision, d.id],
@@ -277,21 +498,16 @@ impl Mailbox {
                 )?;
                 return Ok(tx.commit()?);
             }
-            DraftOutcome::Removed if job.discard => {
-                erase(&tx, &d.id)?;
-                return Ok(tx.commit()?);
-            }
-            DraftOutcome::Saved(_) | DraftOutcome::Removed => return Err(Error::Invalid),
+            // Nothing was written, so all that was known still holds. The question stays open.
+            DraftOutcome::Unknown | DraftOutcome::Rejected if job.check => (job.doubt, refused, 0),
+            DraftOutcome::Retry { at } if job.check => (job.doubt, refused, at),
             // The other client's version stays, whatever became of ours.
             DraftOutcome::Conflict if buried => {
                 erase(&tx, &d.id)?;
                 return Ok(tx.commit()?);
             }
             DraftOutcome::Conflict => {
-                tx.execute(
-                    "UPDATE drafts SET conflict=?1 WHERE id=?2",
-                    params![CONFLICT, d.id],
-                )?;
+                dispute(&tx, &d.id)?;
                 (job.doubt, None, 0)
             }
             // It only looked for the result of an earlier request, and cannot say yet.
@@ -307,10 +523,7 @@ impl Mailbox {
                 (job.doubt, None, now.saturating_add(age))
             }
             DraftOutcome::Missing => {
-                tx.execute(
-                    "UPDATE drafts SET remote=NULL,synced=-1 WHERE id=?1",
-                    [&d.id],
-                )?;
+                lose(&tx, &d.id, now)?;
                 let doubt = if job.reconcile { job.doubt } else { 0 };
                 (doubt, Some(MISSING), 0)
             }
@@ -358,17 +571,17 @@ impl Mailbox {
             .query_map([CONFLICT], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
-    /// Drafts whose latest edit has not reached the provider, and why. Once a draft is in the outbox
-    /// only a conflict still matters.
+    /// Drafts whose latest edit has not reached the provider, or whose copy may have been changed there,
+    /// and why. Once a draft is in the outbox only a conflict still matters.
     pub fn draft_troubles(&self) -> Result<Vec<DraftTrouble>> {
         Ok(self
             .db
             .prepare(
                 "SELECT d.id,CASE WHEN d.conflict=?1 THEN 'conflict' WHEN s.rejected=?3 THEN 'missing'
-                    WHEN s.rejected=d.revision THEN 'rejected' WHEN s.doubt THEN 'unconfirmed' ELSE 'retrying' END,
+                    WHEN s.rejected=d.revision THEN 'rejected' WHEN s.doubt OR d.synced<-1 THEN 'unconfirmed' ELSE 'retrying' END,
                     CASE WHEN d.conflict=?1 OR s.rejected>=d.revision THEN 0 ELSE s.retry_at END
                 FROM drafts d JOIN draft_copies s ON s.draft=d.id WHERE d.conflict=?1 OR (d.conflict<>?2
-                    AND d.synced<d.revision AND s.busy=0 AND (s.doubt OR s.tries>0)
+                    AND d.synced<d.revision AND (s.rejected=?3 OR (s.busy=0 AND (s.doubt OR s.tries>0 OR d.synced<-1)))
                     AND d.id NOT IN (SELECT id FROM outbox)) ORDER BY d.updated DESC,d.id",
             )?
             .query_map([CONFLICT, TOMBSTONE, MISSING], |r| {

@@ -1,0 +1,497 @@
+use super::*;
+
+/// A change by someone else.
+fn disturb(server: &mut Server, random: &mut Random) {
+    let names: Vec<String> = server.folders.iter().map(|f| f.name.clone()).collect();
+    let name = names[random.below(names.len())].as_str();
+    let uids: Vec<u32> = server.folder(name).mail.iter().map(|m| m.uid).collect();
+    let uid = uids.get(random.below(uids.len().max(1))).copied();
+    let number = server.modseq;
+    match (random.below(14), uid) {
+        (0..=3, _) => _ = server.deliver(name, &format!("Mail {number}")),
+        (4..=7, Some(uid)) => {
+            // Other flags are not compared if the server does not number its changes.
+            let flags = if server.has("CONDSTORE") { 4 } else { 3 };
+            let flag = ["\\Seen", "\\Flagged", "\\Deleted", "Work"][random.below(flags)];
+            server.flag(name, uid, flag, random.below(2) == 0);
+        }
+        (8, Some(uid)) => server.expunge(name, uid),
+        (9 | 10, Some(uid)) => {
+            let target = names[random.below(names.len())].as_str();
+            server.shift(name, uid, target);
+        }
+        (11, _) => server.renumber(name),
+        (12, _) if name.starts_with("Project") => server.folders.retain(|f| f.name != name),
+        (12, _) if names.len() < 9 => {
+            // A folder that is created again must not have the old number.
+            let name = format!("Project {}", random.below(3));
+            if server.find(&name).is_none() {
+                let folder = Folder::new(&name, "", 1000 + number as u32);
+                server.folders.push(folder);
+            }
+        }
+        (13, _) if name != "INBOX" => {
+            let folder = server.folder(name);
+            match random.below(3) {
+                0 => folder.listed ^= true,
+                1 => folder.refused ^= true,
+                _ => folder.search = folder.search.xor(Some("OK nothing")),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Runs many syncs with random changes before and during each, and with connections
+/// that end at random. In the end the store has to match the server.
+fn survive(caps: &str, limit: usize, first: u64) {
+    for seed in first..first + seeds() as u64 {
+        let server = shared(caps);
+        server.borrow_mut().limit = limit;
+        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut store = Store::default();
+        for _ in 0..20 {
+            for _ in 0..random.below(7) {
+                disturb(&mut server.borrow_mut(), &mut random);
+            }
+            if random.below(2) == 0 {
+                let mut other = Random(random.0 | 1);
+                let event = move |server: &mut Server| {
+                    for _ in 0..3 {
+                        disturb(server, &mut other);
+                    }
+                };
+                server.borrow_mut().meanwhile = Some((random.below(30), Box::new(event)));
+            }
+            let mut io = Connection::new(&server);
+            io.chunk = 1 + random.below(300);
+            if random.below(3) == 0 {
+                io.cut = Some(random.below(9000));
+            }
+            let size = 1 + random.below(30) as u16;
+            if let Err(e) = store.call(io, size, false) {
+                let passing = [Error::Offline, Error::Server, Error::Protocol];
+                assert!(passing.contains(&e), "seed {seed}: {e:?}");
+            }
+        }
+        {
+            let mut server = server.borrow_mut();
+            server.meanwhile = None;
+            for folder in &mut server.folders {
+                (folder.listed, folder.refused, folder.search) = (true, false, None);
+            }
+        }
+        store.settle(&server);
+        println!("seed {seed}");
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn random_changes_end_in_the_state_of_a_modern_server() {
+    survive(MODERN, 0, 1);
+}
+
+#[test]
+fn random_changes_end_in_the_state_of_a_server_without_extensions() {
+    survive(BASIC, 0, 100_000);
+}
+
+#[test]
+fn random_changes_end_in_the_state_of_a_server_with_the_second_revision() {
+    survive(SECOND, 0, 200_000);
+}
+
+#[test]
+fn random_changes_end_in_the_state_of_a_server_with_a_message_limit() {
+    survive(&format!("{MODERN} MESSAGELIMIT=3"), 3, 300_000);
+    survive(&format!("{BASIC} MESSAGELIMIT=2"), 2, 400_000);
+}
+
+#[test]
+fn random_changes_end_in_the_state_of_a_server_that_hides_its_limit() {
+    survive(MODERN, 3, 500_000);
+}
+
+/// Adds messages with numbered subjects.
+fn fill(server: &Shared, name: &str, count: usize) {
+    for n in 1..=count {
+        let subject = format!("{name} {n:03}");
+        server.borrow_mut().deliver(name, &subject);
+    }
+}
+
+fn filled(caps: &str) -> (Shared, Store) {
+    let server = shared(caps);
+    fill(&server, "INBOX", 9);
+    fill(&server, "Sent", 4);
+    fill(&server, "Archive", 2);
+    let mut store = Store::default();
+    store.sync(&server, 100);
+    assert_same(&store, &server);
+    server.borrow_mut().log.clear();
+    (server, store)
+}
+
+#[test]
+fn the_newest_mail_comes_first_and_one_sign_in_brings_many_messages() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 150);
+    fill(&server, "Sent", 30);
+    let mut store = Store::default();
+    let (ids, coverage) = store.call(Connection::new(&server), 16, false).unwrap();
+    let newest = (135..=150).rev().map(|uid| id("INBOX", 11, uid));
+    assert_eq!(ids, newest.collect::<Vec<_>>());
+    assert!(coverage.is_complete() && !store.done);
+    // The next call starts with the other folder and goes on with older mail.
+    let (ids, _) = store.call(Connection::new(&server), 100, false).unwrap();
+    assert_eq!(ids.len(), 100);
+    assert_eq!(ids[0], id("Sent", 12, 30));
+    assert_eq!(ids[16], id("INBOX", 11, 134));
+    store.sync(&server, 100);
+    assert_eq!((store.received, server.borrow().logins), (180, 3));
+    assert_same(&store, &server);
+    assert_harmless(&server);
+}
+
+#[test]
+fn a_refresh_opens_only_what_changed() {
+    let (server, mut store) = filled(MODERN);
+    let opened = || {
+        let log = std::mem::take(&mut server.borrow_mut().log);
+        let opened = log.into_iter().filter(|c| c.starts_with("EXAMINE"));
+        opened.collect::<Vec<_>>()
+    };
+    store.sync(&server, 100);
+    assert!(opened().is_empty());
+    server.borrow_mut().flag("Sent", 2, "\\Flagged", true);
+    store.sync(&server, 100);
+    assert_eq!(opened(), ["EXAMINE \"Sent\""]);
+    assert_eq!(store.received, 16);
+    assert_same(&store, &server);
+}
+
+/// Repeats a sync with a connection that ends after each number of bytes.
+fn cut_everywhere(server: &Shared, before: &Store, error: Option<Error>) {
+    let io = Connection::new(server);
+    let sent = io.sent.clone();
+    let mut whole = before.clone();
+    whole.call(io, 100, false).unwrap();
+    assert!(whole.done);
+    let total = *sent.borrow();
+    for cut in (0..total).step_by(1 + total / (10 * seeds())) {
+        let mut store = before.clone();
+        let mut io = Connection::new(server);
+        (io.cut, io.error, io.chunk) = (Some(cut), error, 1 + cut % 90);
+        match store.call(io, 100, false) {
+            // What claims to be complete has to be.
+            Ok(_) if store.done => assert_same(&store, server),
+            Ok(_) => {}
+            Err(e) => {
+                assert_eq!(e, error.unwrap_or(Error::Offline));
+                assert_eq!(store.cursor, before.cursor);
+            }
+        }
+        store.sync(server, 100);
+        assert_same(&store, server);
+        assert_eq!(store.received, whole.received, "cut after {cut} bytes");
+    }
+}
+
+#[test]
+fn a_connection_that_ends_anywhere_neither_loses_nor_repeats_mail() {
+    for caps in [MODERN, BASIC] {
+        let (server, store) = filled(caps);
+        cut_everywhere(&server, &Store::default(), None);
+        {
+            let mut server = server.borrow_mut();
+            server.flag("INBOX", 3, "\\Flagged", true);
+            server.expunge("INBOX", 5);
+            server.shift("INBOX", 7, "Archive");
+            server.deliver("INBOX", "New");
+            server.renumber("Sent");
+        }
+        cut_everywhere(&server, &store, None);
+        cut_everywhere(&server, &store, Some(Error::WindowClosed));
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn a_folder_with_new_numbers_is_replaced_step_by_step() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 40);
+    let mut store = Store::default();
+    store.sync(&server, 100);
+    server.borrow_mut().renumber("INBOX");
+    for calls in 1.. {
+        store.call(Connection::new(&server), 10, false).unwrap();
+        // It neither looks empty in between nor shows everything twice.
+        assert_eq!(store.mail.len(), 40);
+        if store.done {
+            assert_eq!(calls, 4);
+            break;
+        }
+    }
+    assert_same(&store, &server);
+}
+
+#[test]
+fn a_restored_backup_replaces_mail_that_has_the_same_number() {
+    for caps in [MODERN, BASIC] {
+        let (server, mut store) = filled(caps);
+        {
+            let mut server = server.borrow_mut();
+            let folder = server.folder("INBOX");
+            folder.mail.truncate(5);
+            folder.next = 6;
+            folder.modseq = 5;
+            server.modseq = 5;
+            server.deliver("INBOX", "Another message");
+        }
+        store.sync(&server, 100);
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn mail_is_removed_only_if_its_folder_is_really_gone() {
+    for caps in [MODERN, BASIC] {
+        let (server, mut store) = filled(caps);
+        let all = store.subjects().len();
+        // Not listed for a while, or not open for a while.
+        server.borrow_mut().folder("Archive").listed = false;
+        store.sync(&server, 100);
+        assert_eq!(store.mail.len(), all);
+        server.borrow_mut().folder("Archive").listed = true;
+        server.borrow_mut().folder("Archive").refused = true;
+        store.sync(&server, 100);
+        assert_eq!(store.mail.len(), all);
+        server.borrow_mut().folder("Archive").refused = false;
+        store.sync(&server, 100);
+        assert_eq!(store.received, all);
+        server.borrow_mut().folders.retain(|f| f.name != "Archive");
+        store.sync(&server, 100);
+        assert_eq!(store.mail.len(), all - 2);
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn a_wrong_answer_about_one_folder_removes_nothing_and_does_not_stop_the_others() {
+    type Lie = fn(&mut Folder);
+    let lies: [Lie; 3] = [
+        |f| f.search = Some("OK nothing"),
+        |f| f.search = Some("NO [SERVERBUG] the index is broken"),
+        |f| f.counted = false,
+    ];
+    for caps in [MODERN, BASIC] {
+        for lie in lies {
+            let (server, mut store) = filled(caps);
+            server.borrow_mut().expunge("Sent", 2);
+            server.borrow_mut().deliver("Sent", "Hidden");
+            server.borrow_mut().deliver("Archive", "New");
+            lie(server.borrow_mut().folder("Sent"));
+            let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+            assert!(coverage.limited && store.done);
+            let subjects = store.subjects();
+            assert!(subjects.contains(&"New") && !subjects.contains(&"Hidden"));
+            for uid in [1, 3, 4] {
+                assert!(store.mail.contains_key(&id("Sent", 12, uid)));
+            }
+            // It is looked at again until the answers make sense.
+            server.borrow_mut().folder("Sent").search = None;
+            server.borrow_mut().folder("Sent").counted = true;
+            store.sync(&server, 100);
+            assert_same(&store, &server);
+
+            // The inbox is too important to go on without it.
+            server.borrow_mut().deliver("INBOX", "Newer");
+            lie(server.borrow_mut().folder("INBOX"));
+            let before = store.mail.len();
+            let result = store.call(Connection::new(&server), 100, false);
+            assert!(result.is_err() || result.is_ok_and(|(_, c)| c.limited));
+            assert_eq!(store.mail.len(), before);
+        }
+    }
+}
+
+#[test]
+fn mail_marked_as_deleted_is_hidden_until_the_mark_is_gone() {
+    for caps in [MODERN, BASIC] {
+        let (server, mut store) = filled(caps);
+        for deleted in [true, false, true] {
+            server.borrow_mut().flag("INBOX", 4, "\\Deleted", deleted);
+            store.sync(&server, 100);
+            let shown = store.mail.contains_key(&id("INBOX", 11, 4));
+            assert_eq!(shown, !deleted);
+            assert_same(&store, &server);
+        }
+        server.borrow_mut().expunge("INBOX", 4);
+        store.sync(&server, 100);
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn a_moved_message_does_not_disappear_in_between() {
+    for caps in [MODERN, BASIC] {
+        let (server, mut store) = filled(caps);
+        let before: Vec<String> = store.subjects().iter().map(|s| s.to_string()).collect();
+        fill(&server, "INBOX", 3);
+        server.borrow_mut().shift("INBOX", 2, "Archive");
+        server.borrow_mut().shift("INBOX", 8, "Trash");
+        store.done = false;
+        while !store.done {
+            store.call(Connection::new(&server), 1, false).unwrap();
+            let now = store.subjects();
+            assert!(before.iter().all(|s| now.contains(&s.as_str())));
+        }
+        assert_same(&store, &server);
+    }
+}
+
+/// Calls the way the caller does: after two failures it skips what fails.
+fn persist(server: &Shared, store: &mut Store) -> usize {
+    let mut failures = 0;
+    for calls in 1..100 {
+        match store.call(Connection::new(server), 100, failures >= 2) {
+            Ok(_) if store.done => return calls,
+            Ok(_) => failures = 0,
+            Err(_) => failures += 1,
+        }
+        assert!(failures < 3, "it fails although it may skip");
+    }
+    panic!("the sync never ends");
+}
+
+#[test]
+fn mail_that_cannot_be_loaded_becomes_a_placeholder_and_stops_nothing_else() {
+    for caps in [MODERN, BASIC] {
+        for trouble in [Trouble::Content, Trouble::Everything, Trouble::Crash] {
+            let server = shared(caps);
+            fill(&server, "INBOX", 30);
+            fill(&server, "Archive", 3);
+            server.borrow_mut().mail("INBOX", 12).trouble = trouble;
+            let mut store = Store::default();
+            let calls = persist(&server, &mut store);
+            assert!(calls <= 10, "{trouble:?} took {calls} calls");
+            assert_eq!(store.mail.len(), 33);
+            let broken = id("INBOX", 11, 12);
+            for (id, message) in &store.mail {
+                assert_eq!(body_unavailable(message), *id == broken);
+                let known = trouble != Trouble::Everything || *id != broken;
+                assert_eq!(!message.subject.is_empty(), known);
+            }
+            // Later it can be loaded on its own.
+            let load = || message(Connection::new(&server), "ada", "pw", "acct", &broken);
+            assert!(load().is_err());
+            server.borrow_mut().mail("INBOX", 12).trouble = Trouble::None;
+            store.mail.insert(broken.clone(), load().unwrap());
+            assert_same(&store, &server);
+            assert_harmless(&server);
+        }
+    }
+}
+
+#[test]
+fn a_message_above_the_size_limit_is_listed_without_its_content() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 3);
+    server.borrow_mut().mail("INBOX", 2).size = Some(37 << 20);
+    let mut store = Store::default();
+    let (ids, coverage) = store.call(Connection::new(&server), 10, false).unwrap();
+    assert_eq!((ids.len(), coverage.unavailable, store.done), (3, 1, true));
+    let large = id("INBOX", 11, 2);
+    let alone = message(Connection::new(&server), "ada", "pw", "acct", &large).unwrap();
+    for message in [&store.mail[&large], &alone] {
+        assert!(body_unavailable(message) && message.body.is_empty());
+        assert_eq!(message.subject, "INBOX 002");
+    }
+    let loads = |c: &&String| c.starts_with("UID FETCH 2 ") && c.contains("BODY.PEEK[]");
+    assert_eq!(server.borrow().log.iter().filter(loads).count(), 0);
+}
+
+#[test]
+fn large_messages_are_spread_over_several_calls() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 3);
+    for uid in 1..=3 {
+        server.borrow_mut().mail("INBOX", uid).size = Some(20 << 20);
+    }
+    let mut store = Store::default();
+    for uid in [3, 2, 1] {
+        let (ids, _) = store.call(Connection::new(&server), 10, false).unwrap();
+        assert_eq!(ids, [id("INBOX", 11, uid)]);
+    }
+    assert!(store.done);
+}
+
+#[test]
+fn one_message_can_be_loaded_again_while_it_exists() {
+    for caps in [MODERN, BASIC, SECOND] {
+        let (server, store) = filled(caps);
+        let load = |id: &str| message(Connection::new(&server), "ada", "pw", "acct", id);
+        for (id, message) in &store.mail {
+            assert_eq!(&load(id).unwrap(), message);
+        }
+        for (name, validity, uid) in [("INBOX", 11, 10), ("INBOX", 12, 1), ("Other", 11, 1)] {
+            assert_eq!(load(&id(name, validity, uid)), Err(Error::NotFound));
+        }
+        server.borrow_mut().flag("INBOX", 1, "\\Deleted", true);
+        assert_eq!(load(&id("INBOX", 11, 1)), Err(Error::NotFound));
+    }
+}
+
+#[test]
+fn an_unreadable_cursor_is_reported_before_the_first_byte() {
+    for cursor in [
+        "",
+        "{}",
+        "null",
+        "uid 7",
+        r#"{"v":2,"f":[]}"#,
+        r#"{"v":1}"#,
+        r#"{"v":1,"f":[{"n":"INBOX","h":"!"}]}"#,
+    ] {
+        let result = page(Untouched, "ada", "pw", "acct", Some(cursor), 10, false);
+        assert_eq!(result.unwrap_err(), Error::Expired, "{cursor}");
+    }
+}
+
+#[test]
+fn a_mailbox_with_too_many_folders_says_that_it_is_incomplete() {
+    let server = shared(MODERN);
+    for n in 0..400 {
+        let folder = Folder::new(&format!("List {n}"), "", 100 + n);
+        server.borrow_mut().folders.push(folder);
+    }
+    let mut store = Store::default();
+    let (_, coverage) = store.call(Connection::new(&server), 10, false).unwrap();
+    assert!(coverage.limited && store.done);
+}
+
+#[test]
+fn a_cursor_stays_small_in_a_large_mailbox() {
+    let server = shared(MODERN);
+    fill(&server, "INBOX", 300);
+    let mut store = Store::default();
+    store.sync(&server, 100);
+    assert!(store.cursor.unwrap().len() < 1000);
+}
+
+#[test]
+fn a_single_folder_omission_is_not_evidence_to_delete_cached_mail() {
+    let server = shared(MODERN);
+    let uid = server.borrow_mut().deliver("Archive", "Open invoice");
+    let key = id("Archive", 13, uid);
+    let load = || message(Connection::new(&server), "ada", "pw", "acct", &key);
+    assert!(load().is_ok());
+    server.borrow_mut().folder("Archive").listed = false;
+    assert_eq!(load(), Err(Error::Forbidden));
+    server.borrow_mut().folder("Archive").listed = true;
+    assert!(load().is_ok());
+    server.borrow_mut().expunge("Archive", uid);
+    assert_eq!(load(), Err(Error::NotFound));
+}

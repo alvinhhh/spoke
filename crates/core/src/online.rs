@@ -1,9 +1,13 @@
 mod delivery;
+mod search;
+mod standard;
+pub mod tracking;
 use super::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use spoke_model::{Account, Provider};
 use spoke_sync::{Client, Error as Remote, RemoteDraft, Transport};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 // Cursor and next have different lifetimes. For Gmail the continuation embeds
@@ -14,18 +18,63 @@ struct Stream {
     cursor: Option<String>,
     next: Option<String>,
     rounds: u64,
+    #[serde(default)]
+    failures: u8,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct SyncState {
     streams: Vec<Stream>,
     turn: usize,
     discovered: i64,
+    #[serde(default)]
+    retry_discovery: i64,
+    #[serde(default)]
+    last_inbox_check: i64,
+}
+
+#[derive(Clone, Copy)]
+enum Poll {
+    Foreground(i64),
+    Wake,
+    Continue,
+}
+
+impl SyncState {
+    fn index(&self, poll: Poll) -> usize {
+        let turn = self.turn % self.streams.len().max(1);
+        let priority = match poll {
+            Poll::Wake => true,
+            Poll::Foreground(time) => {
+                time.saturating_sub(self.last_inbox_check) >= 30 || self.last_inbox_check > time
+            }
+            Poll::Continue => false,
+        };
+        if priority
+            && let Some(inbox) = self
+                .streams
+                .iter()
+                .position(|stream| stream.folder == "inbox")
+        {
+            return inbox;
+        }
+        turn
+    }
+
+    fn more(&self, graph: bool) -> bool {
+        (graph && self.discovered == 0 && self.retry_discovery == 0)
+            || self.streams.iter().any(|stream| {
+                stream.failures == 0 && (stream.cursor.is_none() || stream.next.is_some())
+            })
+            || self.turn != 0
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Search {
     query: String,
     next: Option<String>,
     hits: usize,
+    #[serde(default)]
+    limited: bool,
 }
 struct Lease<'a>(&'a Mutex<HashSet<String>>, String);
 impl Drop for Lease<'_> {
@@ -36,19 +85,114 @@ impl Drop for Lease<'_> {
     }
 }
 fn identity(p: Provider, subject: &str) -> String {
-    let scheme = if p == Provider::Gmail {
-        "gmail"
-    } else {
-        "graph"
+    let scheme = match p {
+        Provider::Gmail => "gmail",
+        Provider::Graph => "graph",
+        Provider::Imap => "imap",
+        Provider::Pop3 => "pop3",
     };
     format!("{scheme}-{:x}", Sha256::digest(subject.as_bytes()))
+}
+// A failing folder must not block a healthy inbox or cause a
+// lower-fidelity import from a different folder.
+fn content_failures(m: &Mailbox, poll: Poll) -> Result<u8> {
+    let cursor = m.get::<SyncState>("sync")?.unwrap_or_default();
+    let index = cursor.index(poll);
+    Ok(cursor
+        .streams
+        .get(index)
+        .map_or(0, |stream| stream.failures))
 }
 fn temporary(e: Remote) -> bool {
     matches!(
         e,
-        Remote::RateLimited { .. } | Remote::Server | Remote::Offline | Remote::Unauthorized
+        Remote::RateLimited { .. }
+            | Remote::Server
+            | Remote::Offline
+            | Remote::Unauthorized
+            | Remote::WindowClosed
     )
 }
+pub(super) fn record_result(
+    state: &State,
+    id: &str,
+    generation: &str,
+    result: &Result<Value>,
+) -> Result<()> {
+    let m = state.store.mailbox(id)?;
+    if m.generation != generation {
+        return Err(Error::WrongAccount);
+    }
+    m.set(
+        "offline",
+        &matches!(result, Err(Error::Offline | Error::Unauthorized)),
+    )?;
+    if result.is_ok() {
+        m.clear("retryAfter")?;
+    }
+    if matches!(result, Err(Error::RateLimited)) && m.get::<i64>("retryAfter")?.unwrap_or(0) < now()
+    {
+        m.set("retryAfter", &(now() + 60))?;
+    }
+    Ok(())
+}
+
+fn record_refresh(m: &Mailbox, result: &Result<Value>) -> Result<()> {
+    // Search traffic and old cached snapshots cannot certify today's inbox.
+    if matches!(result, Ok(page) if page["incomplete"] == false && page["more"] == false)
+        && m.status()? == (false, false)
+    {
+        let at = now();
+        m.set("lastFullRefresh", &at)?;
+        m.record_clearance(at)?;
+    } else {
+        m.clear("lastFullRefresh")?;
+    }
+    Ok(())
+}
+
+/// A page and the cursor that describes it must reach the cache together.
+pub(super) fn commit_page(
+    state: &mut State,
+    id: &str,
+    page: &model::Page,
+    cursor: &str,
+    more: bool,
+) -> Result<(usize, u32)> {
+    let m = state.store.mailbox_mut(id)?;
+    let touched = if more && m.account.provider == Provider::Imap {
+        let covered = page
+            .next
+            .as_deref()
+            .or(page.cursor.as_deref())
+            .map(spoke_sync::standard::imap_covered_folders)
+            .unwrap_or_default();
+        m.apply_imap_page(page, cursor, &covered)?
+    } else {
+        m.apply_sync(page, cursor, !more)?
+    };
+    // Report immediate work only. A blocked write stays visible in pending_counts
+    // without causing every client to re-fetch its whole inbox in a tight loop.
+    let pending = if m.get::<i64>("writeRetryAfter")?.unwrap_or(0) > now() {
+        0
+    } else {
+        m.ready_edits()?
+    };
+    m.set("incomplete", &more)?;
+    let n = touched.len();
+    if n != 0 {
+        let keys = touched
+            .into_iter()
+            .map(|thread_id| ThreadKey {
+                account_id: id.to_owned(),
+                thread_id,
+            })
+            .collect();
+        state.changed(keys);
+    }
+    Ok((n, pending))
+}
+
 impl Engine {
     pub(super) fn connect(
         &self,
@@ -58,6 +202,9 @@ impl Engine {
         cancel: &Cancel,
     ) -> Result<Value> {
         check(cancel)?;
+        if provider.is_standard() {
+            return Err(Error::Invalid);
+        }
         let p = Client::profile(provider, token)?;
         let id = identity(provider, &p.id);
         if expected.as_ref().is_some_and(|e| *e != id) {
@@ -67,6 +214,13 @@ impl Engine {
         check(cancel)?;
         if expected.is_some() {
             s.store.mailbox(&id)?;
+        }
+        if s.store.accounts().iter().any(|old| {
+            old.provider == provider && old.id != id && old.email.eq_ignore_ascii_case(&p.email)
+        }) {
+            // A different person now owns this address. Never merge their
+            // credentials or cached data with the previous mailbox.
+            return Err(Error::WrongAccount);
         }
         let a = Account {
             id: id.clone(),
@@ -90,13 +244,14 @@ impl Engine {
         id: &str,
         token: String,
         query: Option<String>,
+        background: bool,
         cancel: &Cancel,
     ) -> Result<Value> {
         let token = Zeroizing::new(token);
         let (account, generation, subject) = {
             let s = self.lock()?;
             let m = s.store.mailbox(id)?;
-            if m.account.sample {
+            if m.account.sample || m.account.provider.is_standard() {
                 return Err(Error::WrongAccount);
             }
             if m.get::<i64>("retryAfter")?.unwrap_or(0) > now() {
@@ -117,53 +272,91 @@ impl Engine {
             (m.account.clone(), m.generation.clone(), subject)
         };
         let _lease = Lease(&self.busy, id.to_owned());
+        let refreshing = query.is_none();
         let result = (|| {
             check(cancel)?;
-            let client = Client::new_bound(account.clone(), token.to_string(), &subject)
-                .map_err(|err| self.network_error(id, err))?;
-            let failures = self
-                .lock()?
-                .store
-                .mailbox(id)?
-                .get::<u8>("contentFailures")?
-                .unwrap_or_default();
-            let client = if failures >= 2 && query.is_none() {
-                client.skip_failing_content()
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut client = if background {
+                Client::background(account.clone(), token.to_string(), &subject, deadline)
             } else {
-                client
-            };
+                Client::new_bound(account.clone(), token.to_string(), &subject)
+            }
+            .map_err(|err| self.network_error(id, err))?;
             check(cancel)?;
-            self.pull(&account, &client, query, cancel)
+            if background {
+                return self.background(&account, &mut client, cancel, deadline);
+            }
+            // Use the same slot for the failure policy and the network request,
+            // even if pushing local changes takes us past the priority threshold.
+            let poll = Poll::Foreground(now());
+            if query.is_none() {
+                let failures = content_failures(self.lock()?.store.mailbox(id)?, poll)?;
+                client.set_content_retry(failures >= 2);
+            }
+            self.pull_page(&account, &client, query, cancel, poll)
         })();
         let s = self.lock()?;
-        let m = s.store.mailbox(id)?;
-        if m.generation != generation {
-            return Err(Error::WrongAccount);
-        }
-        m.set(
-            "offline",
-            &matches!(
-                result,
-                Err(Error::Offline | Error::Unauthorized | Error::Denied)
-            ),
-        )?;
-        if result.is_ok() {
-            m.clear("retryAfter")?;
-        }
-        if matches!(result, Err(Error::RateLimited))
-            && m.get::<i64>("retryAfter")?.unwrap_or(0) < now()
-        {
-            m.set("retryAfter", &(now() + 60))?;
+        record_result(&s, id, &generation, &result)?;
+        if refreshing {
+            record_refresh(s.store.mailbox(id)?, &result)?;
         }
         result
     }
 
+    /// Give recent mail one turn before continuing the saved folder rotation.
+    /// Reuse the verified connection, but never resubmit writes for each page.
+    fn background<T: Transport>(
+        &self,
+        a: &Account,
+        client: &mut Client<T>,
+        cancel: &Cancel,
+        deadline: Instant,
+    ) -> Result<Value> {
+        let mut changed = 0u64;
+        let mut result = json!({"changed":0, "more":true, "incomplete":true});
+        for page in 0..8 {
+            check(cancel)?;
+            if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(500) {
+                break;
+            }
+            let poll = if page == 0 {
+                Poll::Wake
+            } else {
+                Poll::Continue
+            };
+            let failures = content_failures(self.lock()?.store.mailbox(&a.id)?, poll)?;
+            client.set_content_retry(failures >= 2);
+            result = match self.pull_page(a, client, None, cancel, poll) {
+                Err(Error::Cancelled) if !cancel.load(Ordering::Acquire) => break,
+                other => other?,
+            };
+            changed += result["changed"].as_u64().ok_or(Error::Internal)?;
+            if result["more"] != true {
+                break;
+            }
+        }
+        result["changed"] = json!(changed);
+        Ok(result)
+    }
+
+    #[cfg(test)]
     fn pull<T: Transport>(
         &self,
         a: &Account,
         client: &Client<T>,
         query: Option<String>,
         cancel: &Cancel,
+    ) -> Result<Value> {
+        self.pull_page(a, client, query, cancel, Poll::Foreground(now()))
+    }
+
+    fn pull_page<T: Transport>(
+        &self,
+        a: &Account,
+        client: &Client<T>,
+        query: Option<String>,
+        cancel: &Cancel,
+        poll: Poll,
     ) -> Result<Value> {
         let id = &a.id;
         let graph = a.provider == Provider::Graph;
@@ -183,13 +376,27 @@ impl Engine {
                     ..Default::default()
                 };
             }
-            let (page, coverage) = client
-                .search_with_coverage(&search.query, search.next.as_deref(), 20)
-                .map_err(|e| self.network_error(id, e))?;
+            let plan = search::Plan::new(a.provider, &search.query)?;
+            let first = plan.fetch(client, search.next.as_deref());
+            let (page, coverage) = match first {
+                Err(Remote::Expired) if search.next.is_some() => {
+                    // A page can expire independently of mailbox consent.
+                    // Restart just this query, merging by provider message ID.
+                    check(cancel)?;
+                    self.lock()?.store.mailbox(id)?.clear("remoteSearch")?;
+                    search.next = None;
+                    search.hits = 0;
+                    search.limited = false;
+                    plan.fetch(client, None)
+                }
+                result => result,
+            }
+            .map_err(|e| self.network_error(id, e))?;
             check(cancel)?;
             search.next = page.next.clone();
             search.hits += page.messages.len();
-            let truncated = !coverage.is_complete();
+            search.limited |= !coverage.is_complete();
+            let truncated = search.limited;
             let more = search.next.is_some();
             let mut s = self.lock()?;
             let m = s.store.mailbox_mut(id)?;
@@ -213,7 +420,9 @@ impl Engine {
             }
             return Ok(json!({"more":more,"changed":n,"incomplete":truncated||more}));
         }
-        self.push(id, client, cancel)?;
+        if !matches!(poll, Poll::Continue) {
+            self.push(id, client, cancel)?;
+        }
         check(cancel)?;
         let mut cursor = self
             .lock()?
@@ -226,8 +435,34 @@ impl Engine {
                 folder: if graph { "inbox" } else { "all" }.into(),
                 ..Default::default()
             });
-        } else if graph && cursor.discovered + 3600 < now() {
-            let folders = client.folders().map_err(|e| self.network_error(id, e))?;
+        } else if graph
+            && cursor.discovered.saturating_add(3600) < now()
+            && cursor.retry_discovery <= now()
+        {
+            let folders = match client.folders() {
+                Ok(folders) => {
+                    cursor.discovered = now();
+                    cursor.retry_discovery = 0;
+                    folders
+                }
+                Err(
+                    e @ (Remote::Offline
+                    | Remote::Unauthorized
+                    | Remote::RateLimited { .. }
+                    | Remote::AccountMismatch
+                    | Remote::WindowClosed),
+                ) => {
+                    self.lock()?.store.mailbox(id)?.set("incomplete", &true)?;
+                    return Err(self.network_error(id, e));
+                }
+                Err(_) => {
+                    // Discovery and individual folder deltas have separate
+                    // permission and availability boundaries. Keep polling
+                    // the streams we already know about.
+                    cursor.retry_discovery = now() + 300;
+                    Vec::new()
+                }
+            };
             for folder in folders {
                 if !cursor.streams.iter().any(|s| s.folder == folder.id) {
                     cursor.streams.push(Stream {
@@ -236,46 +471,80 @@ impl Engine {
                     })
                 }
             }
-            cursor.discovered = now();
         }
         check(cancel)?;
-        let i = cursor.turn % cursor.streams.len();
+        let previous = cursor.turn % cursor.streams.len();
+        let i = cursor.index(poll);
+        // A priority poll borrows a slot. Resume the interrupted rotation.
+        let next_turn = if i == previous {
+            (i + 1) % cursor.streams.len()
+        } else {
+            previous
+        };
         let stream = &mut cursor.streams[i];
+        let first_listing = graph && stream.cursor.is_none() && stream.next.is_none();
         let fetched = if let Some(anchor) = stream.cursor.as_deref() {
             client.changes(&stream.folder, Some(anchor), stream.next.as_deref(), 16)
         } else {
             client.backfill(&stream.folder, stream.next.as_deref(), 12)
         };
         check(cancel)?;
+        if stream.folder == "inbox" {
+            cursor.last_inbox_check = now();
+        }
         let page = match fetched {
             Ok(p) => p,
             Err(Remote::Expired) => {
+                let scope = graph.then(|| stream.folder.clone());
                 stream.cursor = None;
                 stream.next = None;
                 stream.rounds = 0;
+                stream.failures = 0;
                 let s = self.lock()?;
                 let m = s.store.mailbox(id)?;
+                m.mark_gap(scope.as_deref())?;
+                m.set("incomplete", &true)?;
+                m.set("sync", &cursor)?;
+                return Ok(json!({"more":true,"changed":0,"recovering":true}));
+            }
+            Err(Remote::NotFound) if graph && stream.folder != "inbox" => {
+                // A deleted folder has no continuation. Other folders must
+                // continue, even if a mailbox move is still propagating.
+                let gone = cursor.streams.remove(i);
+                cursor.turn = i % cursor.streams.len().max(1);
+                let state = self.lock()?;
+                let m = state.store.mailbox(id)?;
+                m.mark_gap(Some(&gone.folder))?;
                 m.set("incomplete", &true)?;
                 m.set("sync", &cursor)?;
                 return Ok(json!({"more":true,"changed":0,"recovering":true}));
             }
             Err(Remote::RateLimited { retry_after }) => {
-                self.lock()?
-                    .store
-                    .mailbox(id)?
-                    .set("retryAfter", &(now() + retry_after.clamp(1, 86400) as i64))?;
+                let state = self.lock()?;
+                let m = state.store.mailbox(id)?;
+                m.set("incomplete", &true)?;
+                m.set("retryAfter", &(now() + retry_after.clamp(1, 86400) as i64))?;
                 return Err(Error::RateLimited);
             }
+            Err(Remote::WindowClosed) => return Err(Error::Cancelled),
             Err(e) => {
-                if matches!(e, Remote::Server | Remote::Protocol | Remote::TooLarge) {
-                    let state = self.lock()?;
-                    let m = state.store.mailbox(id)?;
-                    let failures = m
-                        .get::<u8>("contentFailures")?
-                        .unwrap_or(0)
-                        .saturating_add(1);
-                    m.set("contentFailures", &failures)?;
-                    m.set("incomplete", &true)?;
+                let state = self.lock()?;
+                let m = state.store.mailbox(id)?;
+                m.set("incomplete", &true)?;
+                if !matches!(
+                    e,
+                    Remote::Offline | Remote::Unauthorized | Remote::AccountMismatch
+                ) {
+                    stream.failures = stream.failures.saturating_add(1);
+                    cursor.turn = next_turn;
+                    m.set("sync", &cursor)?;
+                    if graph
+                        && cursor.streams.len() > 1
+                        && matches!(e, Remote::Forbidden | Remote::Server | Remote::Protocol)
+                    {
+                        return Ok(json!({"changed":0, "more":cursor.more(graph),
+                            "incomplete":true, "partial":true}));
+                    }
                 }
                 return Err(e.into());
             }
@@ -283,38 +552,89 @@ impl Engine {
         if page.next.is_some() && stream.next == page.next {
             return Err(Error::Unavailable);
         }
+        if first_listing {
+            // A search may have populated the cache before the first delta.
+            // Verify any IDs the complete first listing does not cover.
+            self.lock()?
+                .store
+                .mailbox(id)?
+                .mark_gap(Some(&stream.folder))?;
+        }
+        stream.failures = 0;
         stream.next = page.next.clone();
         if stream.next.is_none() {
             stream.cursor = Some(page.cursor.clone().ok_or(Error::Unavailable)?);
             stream.rounds = stream.rounds.saturating_add(1);
         }
-        cursor.turn = (i + 1) % cursor.streams.len();
-        let more = (graph && cursor.discovered == 0)
+        cursor.turn = next_turn;
+        let more = cursor.more(graph);
+        // A routine poll of the next folder need not show a backfill banner.
+        let incomplete = graph && cursor.discovered == 0
+            || cursor.retry_discovery != 0
             || cursor
                 .streams
                 .iter()
-                .any(|s| s.cursor.is_none() || s.next.is_some())
-            || cursor.turn != 0;
+                .any(|s| s.cursor.is_none() || s.next.is_some() || s.failures != 0);
         let mut s = self.lock()?;
         check(cancel)?;
-        let m = s.store.mailbox_mut(id)?;
-        let touched = m.apply(&page, Some(("sync", &serde_json::to_string(&cursor)?)))?;
-        let pending = m.pending_counts()?.0;
-        m.set("incomplete", &more)?;
-        m.clear("contentFailures")?;
-        let n = touched.len();
-        if n > 0 {
-            s.changed(
+        let (n, pending) = commit_page(
+            &mut s,
+            id,
+            &page,
+            &serde_json::to_string(&cursor)?,
+            incomplete,
+        )?;
+        drop(s);
+        // Only after a complete pass do unmatched IDs need their own fetch.
+        // A 404 for the message itself is evidence for removal. Its absence
+        // from a list, a partial page, or a failed request never is.
+        let (repaired, remains) = if more {
+            (0, false)
+        } else {
+            self.recover_one(id, client, cancel)?
+        };
+        let incomplete = incomplete || remains || self.lock()?.store.mailbox(id)?.status()?.0;
+        Ok(json!({"more":more||pending>0||remains,"changed":n+repaired,"incomplete":incomplete}))
+    }
+
+    fn recover_one<T: Transport>(
+        &self,
+        id: &str,
+        client: &Client<T>,
+        cancel: &Cancel,
+    ) -> Result<(usize, bool)> {
+        check(cancel)?;
+        let Some(uid) = self.lock()?.store.mailbox(id)?.next_recheck(now())? else {
+            return Ok((0, false));
+        };
+        let mut page = spoke_model::Page::default();
+        match client.message(&uid) {
+            Ok(mail) if mail.account_id == id && mail.id == uid => page.messages.push(mail),
+            Ok(_) => return Err(Error::WrongAccount),
+            Err(Remote::NotFound) => page.removed.push(uid.clone()),
+            Err(e) if temporary(e) => return Err(self.network_error(id, e)),
+            Err(_) => {} // Postpone a permanently unreadable body.
+        }
+        check(cancel)?;
+        let mut state = self.lock()?;
+        let m = state.store.mailbox_mut(id)?;
+        let touched = m.apply(&page, None)?;
+        m.defer_recheck(&uid, now() + 3600)?;
+        let remains = m.next_recheck(now())?.is_some()
+            || (m.get::<i64>("writeRetryAfter")?.unwrap_or(0) <= now() && m.ready_edits()? > 0);
+        let count = touched.len();
+        if count > 0 {
+            state.changed(
                 touched
                     .into_iter()
                     .map(|thread_id| ThreadKey {
-                        account_id: id.clone(),
+                        account_id: id.to_owned(),
                         thread_id,
                     })
                     .collect(),
-            )
+            );
         }
-        Ok(json!({"more":more||pending>0,"changed":n}))
+        Ok((count, remains))
     }
 }
 

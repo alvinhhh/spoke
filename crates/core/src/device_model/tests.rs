@@ -1,0 +1,659 @@
+//! What needs more than the app's side of the engine: time that passes, mail that arrives, and the
+//! limits. crates/core/tests/device_model.rs has the rest. All mail is made up.
+use super::*;
+use spoke_model::Page;
+
+const KEY: [u8; 32] = [0x6c; 32];
+
+struct App {
+    engine: Engine,
+    _dir: tempfile::TempDir,
+}
+
+impl App {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), &KEY).unwrap();
+        let app = Self { engine, _dir: dir };
+        app.run(json!({"op":"sample"})).unwrap();
+        let on = json!({"op":"deviceModel","action":"consent","accountId":"work","enabled":true});
+        app.run(on).unwrap();
+        app
+    }
+
+    fn run(&self, request: Value) -> Result<Value> {
+        self.engine
+            .execute(serde_json::from_value(request).unwrap())
+    }
+
+    fn deliver(&self, messages: Vec<Message>) {
+        let page = Page {
+            messages,
+            ..Default::default()
+        };
+        let mut state = self.engine.lock().unwrap();
+        let m = state.store.mailbox_mut("work").unwrap();
+        m.apply(&page, None).unwrap();
+    }
+
+    fn reply(&self, thread: &str) -> Draft {
+        let request = json!({"op":"compose","mode":"reply","accountId":"work","threadId":thread});
+        serde_json::from_value(self.run(request).unwrap()).unwrap()
+    }
+
+    fn begin(&self, draft: &Draft) -> Value {
+        self.run(
+            json!({"op":"deviceModel","action":"begin","accountId":"work","draft":draft,
+            "task":"write","instruction":"Answer"}),
+        )
+        .unwrap()
+    }
+
+    fn finish(&self, request: &Value, draft: &Draft, text: &str) -> Result<Value> {
+        self.run(
+            json!({"op":"deviceModel","action":"finish","accountId":"work",
+            "requestId":request["requestId"],"draft":draft,"text":text}),
+        )
+    }
+
+    fn check(&self, proposal: &Value, draft: &Draft) -> Result<Value> {
+        self.run(
+            json!({"op":"deviceModel","action":"check","accountId":"work",
+            "proposalId":proposal["proposalId"],"draft":draft}),
+        )
+    }
+
+    /// What the model would read in reply to one message.
+    fn prompt(&self, body: &str) -> String {
+        self.deliver(vec![mail("only", 0, body)]);
+        let request = self.begin(&self.reply("plans"));
+        assert_eq!(request["sourceIds"], json!(["only"]));
+        request["prompt"].as_str().unwrap().into()
+    }
+
+    /// Kind and words of every warning about an answer to one message.
+    fn warnings(&self, body: &str, text: &str) -> Vec<String> {
+        self.deliver(vec![mail("only", 0, body)]);
+        let draft = self.reply("plans");
+        let proposal = self.finish(&self.begin(&draft), &draft, text).unwrap();
+        let list = proposal["warnings"].as_array().unwrap().iter();
+        list.map(|w| {
+            let [kind, text] = ["kind", "text"].map(|key| w[key].as_str().unwrap());
+            format!("{kind}: {text}")
+        })
+        .collect()
+    }
+}
+
+/// A message from Maya to Alex, one of a conversation.
+fn mail(id: &str, at: i64, body: &str) -> Message {
+    Message {
+        account_id: "work".into(),
+        id: id.into(),
+        thread_id: "plans".into(),
+        subject: "Plans".into(),
+        body: body.into(),
+        at,
+        folder: "inbox".into(),
+        from: "maya@paper.example".into(),
+        to: vec!["alex@northwind.example".into()],
+        revision: "1".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn new_or_changed_mail_ends_a_request_and_a_review() {
+    let app = App::new();
+    let first = || mail("m1", 0, "Shall we meet?");
+    let changes: [Vec<Message>; 5] = [
+        vec![mail("m2", 9, "Never mind, I found someone.")],
+        vec![mail("m1", 0, "Shall we not meet?")],
+        vec![Message {
+            reply_to: "someone@else.example".into(),
+            ..first()
+        }],
+        vec![Message {
+            cc: vec!["theo@northwind.example".into()],
+            ..first()
+        }],
+        vec![Message {
+            folder: "trash".into(),
+            ..first()
+        }],
+    ];
+    for change in changes {
+        let remove = Page {
+            removed: vec!["m1".into(), "m2".into()],
+            ..Default::default()
+        };
+        let reset = || {
+            let mut state = app.engine.lock().unwrap();
+            let m = state.store.mailbox_mut("work").unwrap();
+            m.apply(&remove, None).unwrap();
+        };
+        reset();
+        app.deliver(vec![first()]);
+        let draft = app.reply("plans");
+        let request = app.begin(&draft);
+        app.deliver(change.clone());
+        assert_eq!(app.finish(&request, &draft, "Yes."), Err(Error::Conflict));
+
+        reset();
+        app.deliver(vec![first()]);
+        let draft = app.reply("plans");
+        let proposal = app.finish(&app.begin(&draft), &draft, "Yes.").unwrap();
+        app.deliver(change);
+        assert_eq!(app.check(&proposal, &draft), Err(Error::Conflict));
+
+        // Nothing is left of the conversation.
+        reset();
+        app.deliver(vec![first()]);
+        let draft = app.reply("plans");
+        let request = app.begin(&draft);
+        reset();
+        assert_eq!(app.finish(&request, &draft, "Yes."), Err(Error::Conflict));
+    }
+}
+
+#[test]
+fn reading_filing_and_syncing_change_nothing() {
+    let app = App::new();
+    app.deliver(vec![mail("m1", 0, "Shall we meet?")]);
+    let draft = app.reply("plans");
+    let request = app.begin(&draft);
+    let seen = Message {
+        unread: true,
+        starred: true,
+        folder: "archive".into(),
+        labels: vec!["Travel".into()],
+        revision: "2".into(),
+        ..mail("m1", 0, "Shall we meet?")
+    };
+    // The provider's copy of this very draft can turn up as well.
+    let copy = Message {
+        folder: "drafts".into(),
+        from: "alex@northwind.example".into(),
+        ..mail("copy", 9, "Yes, let's.")
+    };
+    app.deliver(vec![seen, copy]);
+    let proposal = app.finish(&request, &draft, "Yes.").unwrap();
+    assert_eq!(proposal["sourceIds"], json!(["m1"]));
+    app.deliver(vec![mail("m1", 0, "Shall we meet?")]);
+    app.check(&proposal, &draft).unwrap();
+}
+
+#[test]
+fn time_ends_requests_and_reviews_by_either_clock() {
+    let app = App::new();
+    let draft = app.reply("quote");
+    let clocks: [fn(&mut Open); 2] = [
+        |open| open.expires_at = now(),
+        |open| open.until = Instant::now(),
+    ];
+    for pass in clocks {
+        let late = || pass(&mut app.engine.device_model.open()[0]);
+        let request = app.begin(&draft);
+        late();
+        let refused = app.finish(&request, &draft, "Yes.");
+        assert_eq!(refused, Err(Error::Unavailable));
+
+        let proposal = app.finish(&app.begin(&draft), &draft, "Yes.").unwrap();
+        late();
+        assert_eq!(app.check(&proposal, &draft), Err(Error::Unavailable));
+
+        // Whatever the app does next drops the text.
+        app.finish(&app.begin(&draft), &draft, "Yes.").unwrap();
+        late();
+        app.run(json!({"op":"deviceModel","action":"status","accountId":"work"}))
+            .unwrap();
+        assert!(app.engine.device_model.open().is_empty());
+    }
+}
+
+#[test]
+fn only_the_latest_requests_stay_open() {
+    let app = App::new();
+    let drafts: Vec<Draft> = (0..MAX_OPEN + 1).map(|_| app.reply("quote")).collect();
+    let requests: Vec<Value> = drafts.iter().map(|draft| app.begin(draft)).collect();
+    assert_eq!(app.engine.device_model.open().len(), MAX_OPEN);
+    let mut answers = drafts.iter().zip(&requests);
+    let (draft, request) = answers.next().unwrap();
+    let oldest = app.finish(request, draft, "Yes.");
+    assert_eq!(oldest, Err(Error::Unavailable));
+    for (draft, request) in answers {
+        app.finish(request, draft, "Yes.").unwrap();
+    }
+}
+
+#[test]
+fn an_unreadable_record_of_consent_is_no_consent() {
+    let app = App::new();
+    let draft = app.reply("quote");
+    let begin = json!({"op":"deviceModel","action":"begin","accountId":"work","draft":draft,
+        "task":"write"});
+    // The app can't start without this answer, so a damaged record must not spoil it.
+    let enabled = || {
+        let status = json!({"op":"status","accountId":"work"});
+        app.run(status).unwrap()["deviceModel"].clone()
+    };
+    assert_eq!(enabled(), true);
+    for record in [
+        json!({"accountId":"personal","onDeviceOnly":true}),
+        json!({"accountId":"work","onDeviceOnly":false}),
+        json!({"accountId":"work"}),
+        json!(true),
+    ] {
+        {
+            let state = app.engine.lock().unwrap();
+            let m = state.store.mailbox("work").unwrap();
+            m.set(CONSENT, &record).unwrap();
+        }
+        assert_eq!(enabled(), false, "{record}");
+        assert_eq!(app.run(begin.clone()), Err(Error::Denied), "{record}");
+    }
+    let on = json!({"op":"deviceModel","action":"consent","accountId":"work","enabled":true});
+    app.run(on).unwrap();
+    assert_eq!(enabled(), true);
+    app.run(begin).unwrap();
+}
+
+#[test]
+fn an_account_that_was_added_again_is_another_one() {
+    let app = App::new();
+    let new = json!({"op":"compose","mode":"new","accountId":"work"});
+    let draft: Draft = serde_json::from_value(app.run(new).unwrap()).unwrap();
+    let request = app.begin(&draft);
+    {
+        // Even if nobody called `forget`, and with the very same draft.
+        let mut state = app.engine.lock().unwrap();
+        let account = state.store.mailbox("work").unwrap().account.clone();
+        state.store.remove("work", true).unwrap();
+        state.store.register(account).unwrap();
+        let m = state.store.mailbox("work").unwrap();
+        let consent = json!({"accountId":"work","onDeviceOnly":true});
+        m.set(CONSENT, &consent).unwrap();
+        m.origin(&draft, "alex@northwind.example", None, now())
+            .unwrap();
+    }
+    let refused = app.finish(&request, &draft, "Yes.");
+    assert_eq!(refused, Err(Error::Conflict));
+}
+
+#[test]
+fn a_reply_quotes_only_mail_that_its_readers_have_seen() {
+    let app = App::new();
+    let to = |people: &[&str]| people.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    app.deliver(vec![
+        mail("open", 1, "Let's talk about the budget."),
+        Message {
+            from: "lena@northwind.example".into(),
+            ..mail("aside", 2, "Maya's price is far too high.")
+        },
+        Message {
+            from: "alex@northwind.example".into(),
+            to: to(&["lena@northwind.example"]),
+            ..mail("mine", 3, "I agree, but don't tell her.")
+        },
+        Message {
+            from: "Alex <ALEX@northwind.example>".into(),
+            to: to(&["Maya <Maya@Paper.example>"]),
+            folder: "sent".into(),
+            ..mail("sent", 4, "Can you send the numbers?")
+        },
+        Message {
+            folder: "spam".into(),
+            ..mail("junk", 5, "Cheap prints!")
+        },
+        // Too large to load.
+        mail("large", 6, ""),
+        // Everyone saw it, but a reply to Maya alone is no answer to Lena.
+        Message {
+            from: "lena@northwind.example".into(),
+            to: to(&["alex@northwind.example", "maya@paper.example"]),
+            ..mail("group", 7, "The sample looks good.")
+        },
+        mail("last", 8, "Here they are."),
+    ]);
+    let draft = app.reply("plans");
+    let sources = |change: &dyn Fn(&mut Draft)| {
+        let mut draft = draft.clone();
+        change(&mut draft);
+        let request = app.begin(&draft);
+        let prompt = request["prompt"].as_str().unwrap();
+        for private in ["too high", "don't tell", "Cheap"] {
+            let readers = [&draft.to, &draft.cc, &draft.bcc].map(String::as_str);
+            assert!(!prompt.contains(private), "{private} to {readers:?}");
+        }
+        let count = request["sourceIds"].as_array().unwrap().len();
+        assert_eq!(request["omitted"], 8 - count);
+        request["sourceIds"].clone()
+    };
+    let all = json!(["open", "sent", "last"]);
+    assert_eq!(sources(&|_| {}), all);
+    // Someone new in Cc or Bcc was the user's own choice.
+    assert_eq!(sources(&|d| d.cc = "new@else.example".into()), all);
+    assert_eq!(sources(&|d| d.bcc = "new@else.example".into()), all);
+    assert_eq!(sources(&|d| d.cc = "alex@northwind.example".into()), all);
+    // Lena took part and saw only some of it.
+    let group = json!(["group"]);
+    assert_eq!(sources(&|d| d.cc = "lena@northwind.example".into()), group);
+    assert_eq!(sources(&|d| d.bcc = "Lena@northwind.example".into()), group);
+    assert_eq!(sources(&|d| d.to += "; new@else.example"), json!([]));
+}
+
+#[test]
+fn mail_that_asks_for_answers_elsewhere_can_be_answered() {
+    let app = App::new();
+    app.deliver(vec![Message {
+        reply_to: "Help desk <help@paper.example>".into(),
+        ..mail("m1", 0, "Which size do you need?")
+    }]);
+    let draft = app.reply("plans");
+    assert_eq!(draft.to, "Help desk <help@paper.example>");
+    assert_eq!(app.begin(&draft)["sourceIds"], json!(["m1"]));
+}
+
+#[test]
+fn a_follow_up_is_not_an_answer() {
+    let app = App::new();
+    app.deliver(vec![
+        mail("m1", 1, "Shall we meet?"),
+        Message {
+            from: "alex@northwind.example".into(),
+            to: vec!["maya@paper.example".into()],
+            folder: "sent".into(),
+            ..mail("m2", 2, "Yes, when?")
+        },
+    ]);
+    let request = app.begin(&app.reply("plans"));
+    let prompt = request["prompt"].as_str().unwrap();
+    assert!(prompt.contains("It follows up on their last one."));
+    let quoted = "\n\nFrom another person:\n> Shall we meet?\n\nFrom the user:\n> Yes, when?\n\n";
+    assert!(prompt.contains(quoted), "{prompt}");
+}
+
+#[test]
+fn long_conversations_and_messages_stay_within_the_limit() {
+    let app = App::new();
+    let size = |request: &Value| request["prompt"].as_str().unwrap().chars().count();
+    // Room for the newest few only.
+    let body = "All sorts of plans for the garden and the house. ".repeat(35);
+    app.deliver((0..9).map(|i| mail(&format!("m{i}"), i, &body)).collect());
+    let request = app.begin(&app.reply("plans"));
+    assert_eq!(request["sourceIds"], json!(["m5", "m6", "m7", "m8"]));
+    assert_eq!(request["omitted"], 5);
+    assert_eq!(request["shortened"], false);
+    assert!(size(&request) < 9_000);
+
+    // Tiny messages take more room for their labels than for their text.
+    app.deliver(
+        (0..300)
+            .map(|i| mail(&format!("n{i}"), 10 + i, "ok"))
+            .collect(),
+    );
+    let request = app.begin(&app.reply("plans"));
+    assert!(size(&request) < 9_000);
+
+    for (word, most) in [("garden ", 9_000), ("\n\u{1f33f}\n", 7_000), ("庭", 2_500)] {
+        let long = mail("long", 5_000, &format!("Start {}", word.repeat(100_000)));
+        app.deliver(vec![long]);
+        let request = app.begin(&app.reply("plans"));
+        assert_eq!(request["sourceIds"], json!(["long"]));
+        assert_eq!(request["shortened"], true);
+        assert!(size(&request) < most, "{word}: {}", size(&request));
+        let prompt = request["prompt"].as_str().unwrap();
+        assert!(prompt.contains("\n> Start"));
+        assert!(prompt.contains("\n> [the rest is left out]\n"));
+    }
+
+    // Half a number would be another number.
+    let app = App::new();
+    for start in ["", "a", "ab", "abc"] {
+        let prompt = app.prompt(&format!("{start} {}", "1234567庭".repeat(2_000)));
+        let quoted = prompt.lines().filter(|line| line.contains("庭"));
+        let numbers = quoted.flat_map(|line| line.split(|c: char| !c.is_ascii_digit()));
+        assert!(numbers.filter(|n| !n.is_empty()).all(|n| n == "1234567"));
+    }
+}
+
+#[test]
+fn a_conversation_of_quotes_alone_is_not_read_to_the_end() {
+    let app = App::new();
+    let quotes = "> an old line\n".repeat(20_000);
+    let sources = |newer: i64| {
+        let newer = (1..=newer).map(|i| mail(&format!("m{i}"), i, &quotes));
+        let all = [mail("first", 0, "Shall we meet?")]
+            .into_iter()
+            .chain(newer);
+        app.deliver(all.collect());
+        app.begin(&app.reply("plans"))["sourceIds"].clone()
+    };
+    assert_eq!(sources(4), json!(["first"]));
+    assert_eq!(sources(5), json!([]));
+}
+
+#[test]
+fn credentials_links_and_addresses_stay_out() {
+    let app = App::new();
+    let prompt = app.prompt(
+        "Your password is below.\n\nhunter2\n\
+        The pin is 4711.\n\
+        Key: sk4f9example000000000000\n\
+        Card 4111 1111 1111 1111, thanks\n\
+        Number 123-45-6789\n\
+        Pass\u{200b}word: swordfish\n\
+        See https://paper.example/reset?id=abc123 or mail maya@paper.example, room 12.\n\
+        詳細はhttps://paper.example/aをご覧ください",
+    );
+    for secret in [
+        "hunter2",
+        "4711",
+        "sk4f9",
+        "4111",
+        "6789",
+        "swordfish",
+        "abc123",
+        "maya@",
+    ] {
+        assert!(!prompt.contains(secret), "{secret}\n---\n{prompt}");
+    }
+    assert!(prompt.contains("\n> [left out]\n>\n> [left out]\n> See [link] or mail [address]"));
+    assert!(prompt.contains(" room 12."));
+    assert!(prompt.contains("詳細は[link]をご覧ください"));
+    // Seven lines, however few notes stand in for them.
+    let request = app.begin(&app.reply("plans"));
+    assert_eq!(request["withheld"], 7);
+}
+
+#[test]
+fn quoted_mail_goes_and_answers_between_the_lines_stay() {
+    let app = App::new();
+    let prompt = app.prompt(
+        "Hi Alex,\n\nOn Mon, 5 Jan at 10:00, Alex Chen <alex@northwind.example>\nwrote:\n\
+        > Is the paper white?\nNo, it is cream.\n\n> And the cover?\nBlue.\n\n-- \nMaya\nPaper Inc.",
+    );
+    let expected = "\n> Hi Alex,\n>\n> No, it is cream.\n> Blue.\n\nQuoted lines";
+    assert!(prompt.contains(expected), "{prompt}");
+    let prompt = app.prompt(
+        "Yes, that works.\n\nFrom: Alex Chen\nSent: Monday\nTo: Maya\nSubject: Plans\n\nOld text",
+    );
+    assert!(
+        prompt.contains("\n> Yes, that works.\n\nQuoted lines"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn numbers_match_however_they_are_written() {
+    let app = App::new();
+    let none: [&str; 0] = [];
+    let mail = "It is EUR 1,250.00 for 12.500 sheets, 5% off, at 9:00 on 05.03.2027 in Q3, or 7k.";
+    for text in [
+        "1.250 € for 12,500 sheets",
+        "€1250 for 12 500 sheets",
+        "1 250,00 euros, 5 % off",
+        "EUR 1’250.00 at 09:00",
+        "１２５０ euro on 5 March 2027, or 5/3/2027",
+        "The third quarter (Q3), 7K, and:\n1. first\n2) second\n",
+    ] {
+        let found = app.warnings(mail, text);
+        let unknown: Vec<_> = found.iter().filter(|w| *w != "detail: March").collect();
+        assert_eq!(unknown, none, "{text}");
+    }
+    for (text, expected) in [
+        ("$1,250", "amount: $1,250"),
+        ("1,250 dollars", "amount: 1,250 dollars"),
+        ("€1,251", "amount: €1,251"),
+        ("€1.25", "amount: €1.25"),
+        ("€125k", "amount: €125k"),
+        ("6% off", "detail: 6%"),
+        ("8 sheets", "detail: 8"),
+        ("at 9:30", "detail: 9:30"),
+        ("on 2027-03-06", "detail: 2027-03-06"),
+        ("in Q4", "detail: Q4"),
+        ("7 sheets", "detail: 7"),
+    ] {
+        assert_eq!(app.warnings(mail, text), [expected], "{text}");
+    }
+}
+
+#[test]
+fn words_are_checked_in_other_languages_too() {
+    let app = App::new();
+    let none: [&str; 0] = [];
+    let mail = "Können wir am Freitag sprechen? Der Termin im März passt.";
+    assert_eq!(app.warnings(mail, "Yes, on Friday. And in March."), none);
+    assert_eq!(app.warnings(mail, "金曜日にお願いします。"), none);
+    assert_eq!(
+        app.warnings(
+            mail,
+            "Gern am Montagabend. Die Datei ist im Anhang. Ich bestätige."
+        ),
+        [
+            "detail: Montagabend",
+            "attachment: Anhang",
+            "commitment: bestätige"
+        ]
+    );
+    assert_eq!(
+        app.warnings(mail, "周五我同意。请看附件。"),
+        ["attachment: 附件", "commitment: 我同意"]
+    );
+    // No claim in these.
+    for text in [
+        "Der Zusammenhang ist klar.",
+        "We won 5 awards? No.",
+        "I have your order and will look at it.",
+        "We're ahead of time.",
+        "I need more time, e.g. two days.",
+    ] {
+        let found = app.warnings("We won 5 awards.", text);
+        assert_eq!(found, none, "{text}");
+    }
+}
+
+#[test]
+fn a_translation_is_checked_for_what_every_language_shares() {
+    let app = App::new();
+    app.deliver(vec![mail("only", 0, "When?")]);
+    let mut draft = app.reply("plans");
+    draft.body = "I confirm Friday, 9:00, for USD 40.".into();
+    let request = json!({"op":"deviceModel","action":"begin","accountId":"work","draft":draft,
+        "task":"translate","instruction":"German"});
+    let translate = |text: &str| {
+        let request = app.run(request.clone()).unwrap();
+        app.finish(&request, &draft, text).unwrap()["warnings"].clone()
+    };
+    assert_eq!(
+        translate("Ich bestätige Freitag, 9:00, für 40 USD."),
+        json!([])
+    );
+    assert_eq!(
+        translate("Ich bestätige Freitag, 9:00, für 50 USD."),
+        json!([{"kind":"amount","text":"50 USD"}])
+    );
+}
+
+#[test]
+fn the_list_of_warnings_stays_short() {
+    let app = App::new();
+    let text = (10..60).map(|i| format!("{i} ")).collect::<String>() + &"x7".repeat(200);
+    let found = app.warnings("Hello", &text);
+    assert_eq!(found.len(), 12);
+    let long = format!("[{}]", "date ".repeat(40));
+    let found = app.warnings("Hello", &long);
+    assert_eq!(found[0].chars().count(), "placeholder: ".len() + 80);
+}
+
+/// Nothing may panic while the mailboxes are locked, because that would end the app's work with
+/// them. So put pieces that need care together in every way.
+#[test]
+fn odd_text_breaks_nothing() {
+    const PIECES: [&str; 40] = [
+        "1",
+        "250",
+        "0",
+        ".",
+        ",",
+        "'",
+        "’",
+        " ",
+        "\u{a0}",
+        "\n",
+        "\r\n",
+        "\r",
+        "\t",
+        "k",
+        "%",
+        "$",
+        "€",
+        "USD",
+        "元",
+        "５",
+        "٣",
+        "é",
+        "庭",
+        "\u{1f33f}\u{fe0f}",
+        "\u{200d}",
+        "\u{202e}",
+        "[",
+        "]",
+        ">",
+        "-- ",
+        "On ",
+        "wrote:",
+        "I ",
+        "accept ",
+        "go ",
+        "ahead",
+        "https://",
+        "a@b.example",
+        "password ",
+        "Friday",
+    ];
+    let app = App::new();
+    let mut seed: u32 = 7;
+    let mut odd = |count: usize| {
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            PIECES[(seed >> 16) as usize % PIECES.len()]
+        };
+        (0..count).map(|_| next()).collect::<String>()
+    };
+    for round in 0..150 {
+        app.deliver(vec![Message {
+            subject: odd(4).replace(['\r', '\n'], " "),
+            ..mail("only", 0, &odd(round * 3))
+        }]);
+        let mut draft = app.reply("plans");
+        draft.body = format!("{}{}", odd(9), draft.body);
+        let request = app.begin(&draft);
+        let Ok(proposal) = app.finish(&request, &draft, &odd(60)) else {
+            // No text was left after cleaning it.
+            continue;
+        };
+        let updated = app.check(&proposal, &draft).unwrap();
+        assert_eq!(updated["body"], proposal["text"]);
+    }
+}

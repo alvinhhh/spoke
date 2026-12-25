@@ -1,5 +1,7 @@
 //! Deterministic provider exchanges over the actual scheduler, store and adapter.
 //! Unlisted requests fail the test. The transport has no network fallback.
+mod graph;
+mod tracked_send;
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use spoke_model::Draft;
@@ -43,6 +45,11 @@ impl Wire {
 struct TransportFixture(Arc<Wire>);
 impl Transport for TransportFixture {
     fn execute(&self, request: WireRequest) -> spoke_sync::Result<Response> {
+        if request.url().as_str() == "https://openidconnect.googleapis.com/v1/userinfo" {
+            assert_eq!(request.method(), Method::GET);
+            assert!(request.body().is_empty());
+            return get("userinfo", json!({"sub":"google-subject-1"})).reply;
+        }
         let call = self
             .0
             .0
@@ -94,9 +101,12 @@ impl Fixture {
             .unwrap();
         let wire = Wire::new();
         wire.expect([get("profile", json!({"emailAddress":email}))]);
-        let client =
-            Client::with_transport_bound(account.clone(), TransportFixture(wire.clone()), email)
-                .unwrap();
+        let client = Client::with_transport_bound(
+            account.clone(),
+            TransportFixture(wire.clone()),
+            "google-subject-1",
+        )
+        .unwrap();
         Self {
             engine,
             client,
@@ -305,4 +315,162 @@ fn ambiguous_draft_create_and_a_new_edit_do_not_post_a_second_copy() {
     assert_eq!(m.draft(&draft.id).unwrap().unwrap(), draft);
     assert_eq!(m.draft_troubles().unwrap()[0].state, "unconfirmed");
     f.wire.done();
+}
+
+#[test]
+fn a_history_gap_rechecks_ids_missing_from_the_new_listing_before_removal() {
+    let mut f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"messages":[{"id":"filing"}]})),
+        get("messages/filing", raw("filing", "Filing renewal")),
+        reply(Method::GET, "history", 404, json!({})),
+        get("profile", json!({"historyId":"41"})),
+        get("messages", json!({})),
+        Exchange {
+            verb: Method::GET,
+            suffix: "messages/filing",
+            reply: Err(Remote::Offline),
+        },
+        get("history", json!({"historyId":"44"})),
+        reply(Method::GET, "messages/filing", 404, json!({})),
+    ]);
+    f.sync(None).unwrap();
+    assert_eq!(f.sync(None).unwrap()["recovering"], true);
+    f.restart();
+    assert_eq!(f.sync(None), Err(Error::Offline));
+    assert_eq!(f.page("filing")["incomplete"], true);
+    assert_eq!(f.page("filing")["rows"][0]["threadId"], "filing");
+    f.restart();
+    assert_eq!(f.sync(None).unwrap()["changed"], 1);
+    assert_eq!(f.page("filing")["rows"], json!([]));
+    assert_eq!(f.page("filing")["incomplete"], false);
+    f.wire.done();
+}
+
+#[test]
+fn an_unavailable_body_retries_without_losing_the_envelope() {
+    let f = Fixture::gmail();
+    let mut stub = raw("filing", "Filing renewal");
+    stub["raw"] = json!(null);
+    let mut envelope = stub.clone();
+    envelope["payload"] = json!({"headers":[{"name":"Subject","value":"Filing renewal"}]});
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"messages":[{"id":"filing"}]})),
+        get("messages/filing", stub),
+        get("messages/filing", envelope),
+        get("messages/filing", raw("filing", "Filing renewal")),
+    ]);
+    f.sync(None).unwrap();
+    assert_eq!(f.page("renew before")["rows"][0]["threadId"], "filing");
+    assert_eq!(f.page("filing")["incomplete"], false);
+    f.wire.done();
+}
+
+#[test]
+fn deleted_provider_draft_preserves_edits_until_explicit_reupload() {
+    let mut f = Fixture::gmail();
+    let mut draft = f.draft();
+    f.wire.expect([
+        reply(
+            Method::POST,
+            "drafts",
+            200,
+            json!({"id":"abc","message":{"id":"msg1"}}),
+        ),
+        get("profile", json!({"historyId":"14"})),
+        get("messages", json!({})),
+        reply(Method::GET, "drafts/abc", 404, json!({})),
+        reply(Method::GET, "drafts/abc", 404, json!({})),
+        get("history", json!({"historyId":"15"})),
+        get("history", json!({"historyId":"16"})),
+        reply(
+            Method::POST,
+            "drafts",
+            200,
+            json!({"id":"xyz","message":{"id":"msg2"}}),
+        ),
+        get("history", json!({"historyId":"17"})),
+    ]);
+    f.sync(None).unwrap();
+    draft.revision += 1;
+    draft.body.push_str(" Change one.");
+    {
+        let s = f.engine.lock().unwrap();
+        s.store
+            .mailbox(&f.account.id)
+            .unwrap()
+            .save(&draft, now() - 10)
+            .unwrap();
+    }
+    f.sync(None).unwrap();
+    f.restart();
+    draft.revision += 1;
+    draft.body.push_str(" Change two.");
+    {
+        let s = f.engine.lock().unwrap();
+        let mailbox = s.store.mailbox(&f.account.id).unwrap();
+        let issues = mailbox.draft_troubles().unwrap();
+        assert_eq!(issues[0].state, "missing");
+        assert_eq!(issues[0].retry_at, 0);
+        mailbox.save(&draft, now() - 7).unwrap();
+    }
+    f.sync(None).unwrap();
+    {
+        let s = f.engine.lock().unwrap();
+        let mailbox = s.store.mailbox(&f.account.id).unwrap();
+        assert_eq!(mailbox.draft(&draft.id).unwrap().unwrap(), draft);
+        assert_eq!(mailbox.draft_troubles().unwrap()[0].state, "missing");
+        mailbox.retry_draft(&draft.id).unwrap();
+    }
+    f.sync(None).unwrap();
+    let s = f.engine.lock().unwrap();
+    let mailbox = s.store.mailbox(&f.account.id).unwrap();
+    assert!(mailbox.draft_troubles().unwrap().is_empty());
+    assert_eq!(mailbox.draft(&draft.id).unwrap().unwrap(), draft);
+    f.wire.done();
+}
+
+#[test]
+fn draft_fingerprint_and_provider_comparison_agree_on_wire_changes() {
+    use spoke_model::Attachment;
+    let f = Fixture::gmail();
+    let mut draft = f.draft();
+    draft.to = "Foo@example.org, other@example.org".into();
+    draft.cc = "edit@example.org".into();
+    draft.body = "First.\nSecond.".into();
+    draft.attachments.push(Attachment {
+        name: "report.txt".into(),
+        mime: "text/plain".into(),
+        data: "YQ==".into(),
+    });
+    draft.revision += 1;
+    let mut s = f.engine.lock().unwrap();
+    let mailbox = s.store.mailbox_mut(&f.account.id).unwrap();
+    mailbox.save(&draft, now() - 6).unwrap();
+    let job = mailbox.claim_draft(now()).unwrap().unwrap();
+    let mut copy = draft.clone();
+    copy.to = "Other@example.org, FOO@example.org".into();
+    copy.body = "First. \r\nSecond.\r\n".into();
+    copy.subject = " Review ".into();
+    copy.attachments[0].mime = "application/octet-stream".into();
+    copy.attachments[0].data = "YQ".into();
+    let compare = |copy: &Draft, expected| {
+        assert_eq!(spoke_sync::same_draft(&draft, copy), expected);
+        assert_eq!(job.wrote_draft(copy), expected);
+    };
+    compare(&copy, true);
+    for edit in 0..6 {
+        let mut changed = copy.clone();
+        match edit {
+            0 => changed.body.push_str("New text"),
+            1 => changed.attachments[0].name = "another.txt".into(),
+            2 => changed.attachments[0].data = "Yg==".into(),
+            3 => changed.cc.clear(),
+            4 => changed.bcc = "extra@example.org".into(),
+            _ => changed.subject.push('?'),
+        }
+        compare(&changed, false);
+    }
 }

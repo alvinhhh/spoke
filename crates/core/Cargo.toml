@@ -5,10 +5,17 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Replaces OpenAI and the OS credential store with what a test supplies. Never enable it in an app.
+synthetic-chatgpt = []
+benchmark = ["dep:spoke-mail-fixture", "dep:libc"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 spoke-model.workspace = true
+spoke-pair.workspace = true
+spoke-mail-fixture = { path = "../mail-fixture", optional = true }
 spoke-store.workspace = true
 spoke-sync.workspace = true
 spoke-ai.workspace = true
@@ -24,6 +31,18 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 spoke-handoff.workspace = true
 spoke-plan.workspace = true
+spoke-plan-vault.workspace = true
+
+[target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+rqrr = { version = "0.11", default-features = false }
+spoke-core = { path = ".", features = ["synthetic-chatgpt"] }
+http = "1"
+rsa = { version = "0.9", features = ["sha2"] }
 tempfile.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dev-dependencies]
+# Keeps the handoff tests off the channel of a running app.
+spoke-handoff = { workspace = true, features = ["test-endpoint"] }

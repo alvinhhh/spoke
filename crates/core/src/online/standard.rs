@@ -1,0 +1,361 @@
+//! Passwords for standard mail accounts live in the OS vault. Rust keeps
+//! only the validated destinations and usernames in the encrypted mailbox.
+use super::*;
+use spoke_sync::standard::{MailProtocol, MailServerSettings};
+
+#[derive(Default, Serialize, Deserialize)]
+struct Checkpoint {
+    anchor: Option<String>,
+    next: Option<String>,
+    #[serde(default)]
+    incomplete: bool,
+    #[serde(default)]
+    failures: u8,
+}
+
+fn stored(m: &Mailbox) -> Result<MailServerSettings> {
+    if m.account.sample || !m.account.provider.is_standard() {
+        return Err(Error::WrongAccount);
+    }
+    let settings: MailServerSettings = m.get("serverSettings")?.ok_or(Error::Unavailable)?;
+    if settings.email != m.account.email
+        || settings.provider != m.account.provider
+        || identity(settings.provider, &settings.subject()?) != m.account.id
+    {
+        return Err(Error::WrongAccount);
+    }
+    Ok(settings)
+}
+
+fn reset_outgoing(m: &Mailbox) -> Result<()> {
+    m.clear("outgoingError")?;
+    m.clear("smtpFailures")?;
+    m.clear("smtpRetryAfter")?;
+    Ok(())
+}
+
+impl Engine {
+    fn submit_standard<T: Transport>(
+        &self,
+        id: &str,
+        client: &Client<T>,
+        cancel: &Cancel,
+    ) -> Result<Option<Error>> {
+        let earlier = {
+            let state = self.lock()?;
+            let m = state.store.mailbox(id)?;
+            let issue = m.get::<String>("outgoingError")?;
+            if issue.as_deref() == Some("smtpLogin")
+                || m.get::<i64>("smtpRetryAfter")?.unwrap_or(0) > now()
+            {
+                return Ok(None);
+            }
+            issue
+        };
+        let result = self.send_next(id, client, cancel);
+        check(cancel)?;
+        let state = self.lock()?;
+        let m = state.store.mailbox(id)?;
+        match result {
+            Ok(()) => {
+                if earlier.is_some() {
+                    reset_outgoing(m)?;
+                }
+                Ok(None)
+            }
+            Err(Error::Unauthorized) => {
+                m.set("outgoingError", &"smtpLogin")?;
+                Ok(Some(Error::SmtpLogin))
+            }
+            Err(Error::Offline | Error::RateLimited | Error::Cancelled) => {
+                let failures = m
+                    .get::<u8>("smtpFailures")?
+                    .unwrap_or(0)
+                    .saturating_add(1)
+                    .min(6);
+                let delay = (60_i64 << (failures - 1)).min(1800);
+                m.set("outgoingError", &"smtpUnavailable")?;
+                m.set("smtpFailures", &failures)?;
+                m.set("smtpRetryAfter", &(now() + delay))?;
+                Ok(Some(Error::SmtpUnavailable))
+            }
+            Err(Error::Uncertain) => Ok(Some(Error::Uncertain)),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn check_move<T: Transport>(
+        &self,
+        id: &str,
+        client: &Client<T>,
+        uid: &str,
+        cancel: &Cancel,
+    ) -> Result<bool> {
+        check(cancel)?;
+        let present = client.imap_present(uid);
+        check(cancel)?;
+        let state = self.lock()?;
+        let m = state.store.mailbox(id)?;
+        match present {
+            Ok(present) => m.verify_move(uid, present)?,
+            Err(e) => {
+                // Keep a refused lookup visible and avoid starving later checks.
+                m.defer_recheck(uid, now() + 60)?;
+                if matches!(
+                    e,
+                    Remote::Offline
+                        | Remote::Unauthorized
+                        | Remote::RateLimited { .. }
+                        | Remote::WindowClosed
+                        | Remote::AccountMismatch
+                        | Remote::Certificate
+                ) {
+                    drop(state);
+                    return Err(self.network_error(id, e));
+                }
+            }
+        }
+        Ok(m.move_to_verify(now())?.is_some()
+            || (m.get::<i64>("writeRetryAfter")?.unwrap_or_default() <= now()
+                && m.ready_edits()? > 0))
+    }
+
+    pub(crate) fn server_settings(&self, id: &str) -> Result<MailServerSettings> {
+        stored(self.lock()?.store.mailbox(id)?)
+    }
+
+    pub(crate) fn connect_servers(
+        &self,
+        server: &impl MailProtocol,
+        expected: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<Value> {
+        check(cancel)?;
+        let settings = server.settings().clone().validated()?;
+        let id = identity(settings.provider, &settings.subject()?);
+        if expected.is_some_and(|old| old != id) || &settings != server.settings() {
+            return Err(Error::WrongAccount);
+        }
+        let registered =
+            {
+                let s = self.lock()?;
+                if expected.is_some() {
+                    stored(s.store.mailbox(&id)?)?;
+                }
+                if s.store.accounts().iter().any(|a| {
+                    !a.sample && a.email.eq_ignore_ascii_case(&settings.email) && a.id != id
+                }) {
+                    return Err(Error::WrongAccount);
+                }
+                if !self
+                    .busy
+                    .lock()
+                    .map_err(|_| Error::Internal)?
+                    .insert(id.clone())
+                {
+                    return Err(Error::Conflict);
+                }
+                s.store.mailbox(&id).ok().map(|m| m.generation.clone())
+            };
+        let _lease = Lease(&self.busy, id.clone());
+        check(cancel)?;
+        let result = server.probe();
+        check(cancel)?;
+        match result {
+            Err(Remote::WindowClosed) => return Err(Error::Offline),
+            other => other?,
+        };
+        let mut s = self.lock()?;
+        check(cancel)?;
+        if s.store.mailbox(&id).ok().map(|m| &m.generation) != registered.as_ref()
+            || s.store
+                .accounts()
+                .iter()
+                .any(|a| !a.sample && a.email.eq_ignore_ascii_case(&settings.email) && a.id != id)
+        {
+            return Err(Error::WrongAccount);
+        }
+        s.store.register(Account {
+            id: id.clone(),
+            provider: settings.provider,
+            email: settings.email.clone(),
+            name: settings.email.clone(),
+            aliases: vec![],
+            signature: String::new(),
+            sample: false,
+        })?;
+        let result = (|| {
+            let m = s.store.mailbox(&id)?;
+            m.set("serverSettings", &settings)?;
+            m.set("offline", &false)?;
+            m.clear("retryAfter")?;
+            m.clear("loginRequired")?;
+            reset_outgoing(m)?;
+            value(&m.account)
+        })();
+        if result.is_err() && registered.is_none() {
+            s.store.remove(&id, false)?;
+        }
+        s.changed(vec![]);
+        result
+    }
+
+    pub(crate) fn refresh_servers<P: MailProtocol + 'static>(
+        &self,
+        id: &str,
+        background: bool,
+        cancel: &Cancel,
+        connect: impl FnOnce(MailServerSettings, Instant) -> spoke_sync::Result<P>,
+    ) -> Result<Value> {
+        check(cancel)?;
+        let (account, generation, settings) = {
+            let s = self.lock()?;
+            let m = s.store.mailbox(id)?;
+            let settings = stored(m)?;
+            if m.get("loginRequired")?.unwrap_or(false) {
+                return Err(Error::Unauthorized);
+            }
+            if m.get::<i64>("retryAfter")?.unwrap_or(0) > now() {
+                return Err(Error::RateLimited);
+            }
+            if !self
+                .busy
+                .lock()
+                .map_err(|_| Error::Internal)?
+                .insert(id.to_owned())
+            {
+                return Err(Error::Conflict);
+            }
+            (m.account.clone(), m.generation.clone(), settings)
+        };
+        let _lease = Lease(&self.busy, id.to_owned());
+        let mut outgoing_error = None;
+        let result = (|| {
+            check(cancel)?;
+            let deadline = Instant::now() + Duration::from_secs(if background { 20 } else { 90 });
+            let subject = settings.subject()?;
+            let server = connect(settings, deadline)?;
+            let imap = account.provider == Provider::Imap;
+            let mut client = Client::direct(account, server, &subject)?;
+            // SMTP cannot look up ambiguous sends. Incoming Sent copies
+            // reconcile them when they arrive. An SMTP failure cannot veto
+            // incoming sync or pending IMAP edits.
+            outgoing_error = self.submit_standard(id, &client, cancel)?;
+            self.push_changes(id, &client, cancel)?;
+            let mut changed = 0;
+            let mut more = true;
+            let mut incomplete = true;
+            for _ in 0..if background { 8 } else { 1 } {
+                check(cancel)?;
+                if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(500) {
+                    break;
+                }
+                let mut saved: Checkpoint = self
+                    .lock()?
+                    .store
+                    .mailbox(id)?
+                    .get("sync")?
+                    .unwrap_or_default();
+                let position = saved.next.as_deref().or(saved.anchor.as_deref());
+                client.set_content_retry(saved.failures >= 2);
+                let got = client.receive(position, if position.is_none() { 16 } else { 100 });
+                check(cancel)?;
+                let (page, coverage) = match got {
+                    Err(Remote::Expired) if position.is_some() => {
+                        let s = self.lock()?;
+                        let m = s.store.mailbox(id)?;
+                        // IMAP UID validity can change across a reconnect. Keep
+                        // the cache until each old location is accounted for.
+                        if m.account.provider == Provider::Imap {
+                            m.mark_gap(None)?;
+                        }
+                        m.set("incomplete", &true)?;
+                        m.clear("sync")?;
+                        return Ok(
+                            json!({"more":true,"changed":changed,"incomplete":true,"recovering":true}),
+                        );
+                    }
+                    Err(Remote::WindowClosed) if background => break,
+                    Err(Remote::WindowClosed) => return Err(Error::Offline),
+                    Err(e) => {
+                        if matches!(
+                            e,
+                            Remote::Protocol | Remote::Offline | Remote::TooLarge | Remote::Server
+                        ) {
+                            saved.failures = saved.failures.saturating_add(1);
+                            self.lock()?.store.mailbox(id)?.set("sync", &saved)?;
+                        }
+                        return Err(self.network_error(id, e));
+                    }
+                    Ok(value) => value,
+                };
+                if page.next.is_some() && (page.next == saved.next || page.next == saved.anchor) {
+                    return Err(Error::Unavailable);
+                }
+                saved.failures = 0;
+                // A limited page only applies to the current pass. Individual
+                // missing bodies and stale UIDs have durable repair records.
+                saved.incomplete = coverage.limited || (saved.next.is_some() && saved.incomplete);
+                saved.next.clone_from(&page.next);
+                if saved.next.is_none() {
+                    saved.anchor = Some(
+                        page.cursor
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .ok_or(Error::Unavailable)?,
+                    );
+                }
+                incomplete = saved.incomplete || saved.next.is_some();
+                let mut state = self.lock()?;
+                check(cancel)?;
+                let (n, pending) = commit_page(
+                    &mut state,
+                    id,
+                    &page,
+                    &serde_json::to_string(&saved)?,
+                    incomplete,
+                )?;
+                changed += n;
+                more = saved.next.is_some() || pending > 0;
+                if saved.next.is_none() {
+                    break;
+                }
+            }
+            if imap
+                && deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(500)
+            {
+                // A flag-only check is independent of backfill and inaccessible
+                // folders. Repair a missing body only when the pass finished.
+                let uid = self.lock()?.store.mailbox(id)?.move_to_verify(now())?;
+                if let Some(uid) = uid {
+                    more |= self.check_move(id, &client, &uid, cancel)?;
+                } else if !incomplete {
+                    let (repaired, again) = self.recover_one(id, &client, cancel)?;
+                    changed += repaired;
+                    more |= again;
+                }
+            }
+            incomplete |= self.lock()?.store.mailbox(id)?.status()?.0;
+            Ok(json!({"more":more,"changed":changed,"incomplete":incomplete}))
+        })();
+        let s = self.lock()?;
+        record_result(&s, id, &generation, &result)?;
+        record_refresh(s.store.mailbox(id)?, &result)?;
+        // One refused login is enough. Automatic refresh stays paused even
+        // after restart, until an explicit reconnect proves a new credential.
+        if result == Err(Error::Unauthorized) {
+            s.store.mailbox(id)?.set("loginRequired", &true)?;
+        }
+        let mut page = result?;
+        if outgoing_error == Some(Error::Uncertain) {
+            return Err(Error::Uncertain);
+        }
+        // Surface persistent SMTP trouble without slowing or suppressing
+        // the normal schedule for incoming folders.
+        page["outgoingError"] = value(&s.store.mailbox(id)?.get::<String>("outgoingError")?)?;
+        Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod tests;

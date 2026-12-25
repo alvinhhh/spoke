@@ -105,6 +105,7 @@ impl Fixture {
 fn client(provider: Provider, steps: Vec<Result<Response>>) -> (Client<Fixture>, Fixture) {
     let f = Fixture::default();
     f.replies.lock().unwrap().push_back(ok(match provider {
+        Provider::Imap | Provider::Pop3 => unreachable!("HTTP provider fixture"),
         Gmail => json!({"emailAddress":"me@example.test","historyId":"100"}),
         Graph => json!({"id":"subject","mail":"ME@example.test","displayName":"User"}),
     }));
@@ -735,4 +736,60 @@ fn malicious_etags_never_reach_a_mutating_request() {
         assert_eq!(c.delete_draft(&prev), Err(Error::Protocol));
         assert!(f.done().iter().all(|r| r.method() == Method::GET));
     }
+}
+
+#[test]
+fn typed_graph_search_filters_attributes_without_query_interpolation() {
+    use spoke_sync::MessageFilter;
+    let link = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$skip=20";
+    let (c, f) = client(
+        Graph,
+        vec![
+            ok(json!({"value":[],"@odata.nextLink":link})),
+            ok(json!({"value":[]})),
+        ],
+    );
+    let filter = MessageFilter {
+        after: Some(1704067200),
+        before: Some(1704153600),
+        unread: true,
+        starred: true,
+        files: true,
+        folder: Some("inbox".into()),
+    };
+    assert_eq!(
+        c.filtered(&MessageFilter::default(), None, 20),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        c.filtered(
+            &MessageFilter {
+                folder: Some("folder/../me".into()),
+                ..Default::default()
+            },
+            None,
+            20
+        ),
+        Err(Error::Invalid)
+    );
+    let (page, scope) = c.filtered(&filter, None, 20).unwrap();
+    assert!(scope.is_complete());
+    assert!(
+        c.filtered(&filter, page.next.as_deref(), 20)
+            .unwrap()
+            .0
+            .next
+            .is_none()
+    );
+    let requests = f.done();
+    assert_eq!(
+        requests[1].url().path(),
+        "/v1.0/me/mailFolders/inbox/messages"
+    );
+    assert_eq!(
+        get_query(&requests[1], "$filter"),
+        "receivedDateTime ge 2024-01-01T00:00:00Z and receivedDateTime lt 2024-01-02T00:00:00Z and hasAttachments eq true and isRead eq false and flag/flagStatus eq 'flagged'"
+    );
+    assert!(!requests[1].url().query_pairs().any(|(k, _)| k == "$search"));
+    assert_eq!(requests[2].url().as_str(), link);
 }

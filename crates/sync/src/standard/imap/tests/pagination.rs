@@ -1,0 +1,177 @@
+//! A broken folder must neither drain the cache nor stall the rest of the account.
+use super::*;
+
+fn seed(server: &Shared, name: &str, count: u32) {
+    for n in 1..=count {
+        server.borrow_mut().deliver(name, &format!("{name} {n}"));
+    }
+}
+
+#[test]
+fn renumbering_waits_for_a_complete_search_even_across_missing_folders() {
+    for name in ["INBOX", "Sent"] {
+        for reply in ["NO [SERVERBUG] failed", "OK empty", "* SEARCH 1"] {
+            let server = shared(MODERN);
+            let mut store = Store::default();
+            seed(&server, name, 4);
+            store.sync(&server, 100);
+            let previous = store.mail.clone();
+            server.borrow_mut().renumber(name);
+            server.borrow_mut().folder(name).search = Some(reply);
+            for _ in 0..2 {
+                let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+                assert!(store.done && coverage.limited, "{name}, {reply}");
+                for key in previous.keys() {
+                    assert!(store.mail.contains_key(key), "{key}, {reply}");
+                }
+            }
+            if name != "INBOX" {
+                server.borrow_mut().folder(name).listed = false;
+                let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+                assert!(store.done && coverage.limited);
+                assert!(previous.keys().all(|key| store.mail.contains_key(key)));
+                server.borrow_mut().folder(name).listed = true;
+            }
+            server.borrow_mut().folder(name).search = None;
+            store.sync(&server, 2);
+            assert_same(&store, &server);
+        }
+    }
+}
+
+#[test]
+fn a_restored_validity_keeps_every_reappearing_id_until_it_is_fetched() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "Sent", 5);
+    store.sync(&server, 100);
+    server.borrow_mut().renumber("Sent");
+    server.borrow_mut().folder("Sent").search = Some("OK empty");
+    store.call(Connection::new(&server), 100, false).unwrap();
+    server.borrow_mut().folder("Sent").validity = 12;
+    server.borrow_mut().folder("Sent").search = None;
+    server.borrow_mut().expunge("Sent", 2);
+    for _ in 0..4 {
+        store.call(Connection::new(&server), 1, false).unwrap();
+        for uid in [1, 3, 4, 5] {
+            assert!(store.mail.contains_key(&id("Sent", 12, uid)));
+        }
+    }
+    assert!(store.done);
+    assert_same(&store, &server);
+}
+
+#[test]
+fn a_temporary_list_omission_limits_coverage_until_it_returns() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "Archive", 1);
+    store.sync(&server, 100);
+    server.borrow_mut().folder("Archive").listed = false;
+    let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+    assert!(coverage.limited && store.done);
+    assert_same(&store, &server);
+    server.borrow_mut().folder("Archive").listed = true;
+    let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+    assert!(coverage.is_complete() && store.done);
+}
+
+#[test]
+fn a_folder_that_breaks_the_connection_yields_to_other_folders_and_older_mail() {
+    for (reply, error) in [
+        (None, Error::Offline),
+        (Some("* BYE unavailable"), Error::Server),
+        (Some("wrong-tag OK unexpected"), Error::Protocol),
+    ] {
+        let server = shared(MODERN);
+        let mut store = Store::default();
+        seed(&server, "INBOX", 25);
+        seed(&server, "Sent", 1);
+        seed(&server, "Archive", 2);
+        store.call(Connection::new(&server), 16, false).unwrap();
+        let broken = || {
+            let mut io = Connection::new(&server);
+            io.cut_after = Some("EXAMINE \"Sent\"");
+            io.cut_reply = reply;
+            io
+        };
+        let (ids, coverage) = store.call(broken(), 100, false).unwrap();
+        assert!(ids.is_empty() && coverage.limited && !store.done);
+        let newest = server.borrow_mut().deliver("INBOX", "Newest");
+        let (ids, coverage) = store.call(broken(), 100, false).unwrap();
+        assert_eq!(ids.first(), Some(&id("INBOX", 11, newest)));
+        assert!(coverage.limited && !store.done);
+        assert_eq!(store.mail.len(), 28);
+        assert!(store.mail.contains_key(&id("Archive", 13, 2)));
+        assert!(store.mail.contains_key(&id("INBOX", 11, 1)));
+        // A permanent interruption cannot keep advancing the same empty page.
+        assert_eq!(store.call(broken(), 100, false).unwrap_err(), error);
+        store.sync(&server, 100);
+        assert_same(&store, &server);
+        assert_harmless(&server);
+    }
+}
+
+#[test]
+fn a_broken_status_is_isolated_and_retried_on_the_next_round() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "INBOX", 1);
+    seed(&server, "Sent", 1);
+    seed(&server, "Archive", 1);
+    for _ in 0..3 {
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("STATUS \"Sent\"");
+        let (_, coverage) = store.call(io, 100, false).unwrap();
+        assert!(coverage.limited);
+    }
+    assert!(store.done);
+    assert_eq!(store.subjects(), ["Archive 1", "INBOX 1"]);
+    store.sync(&server, 100);
+    assert_same(&store, &server);
+}
+
+#[test]
+fn one_refused_message_does_not_block_the_rest_of_the_page() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "INBOX", 30);
+    seed(&server, "Sent", 2);
+    server.borrow_mut().mail("INBOX", 30).trouble = Trouble::Everything;
+    store.call(Connection::new(&server), 100, false).unwrap();
+    assert_eq!(store.mail.len(), 31);
+    assert!(!store.done);
+    assert_eq!(
+        store
+            .call(Connection::new(&server), 100, false)
+            .unwrap_err(),
+        Error::Server
+    );
+    let (ids, coverage) = store.call(Connection::new(&server), 100, true).unwrap();
+    assert_eq!(ids, [id("INBOX", 11, 30)]);
+    assert!(store.done && coverage.unavailable == 1);
+}
+
+#[test]
+fn an_interrupted_folder_gets_another_turn_during_a_long_backfill() {
+    let server = shared(MODERN);
+    seed(&server, "INBOX", 40);
+    seed(&server, "Sent", 1);
+    let mut store = Store {
+        cursor: Some(r#"{"v":1,"i":true,"f":[{"n":"INBOX"},{"n":"Sent"}]}"#.into()),
+        ..Store::default()
+    };
+    store.call(Connection::new(&server), 16, false).unwrap();
+    let mut io = Connection::new(&server);
+    io.cut_after = Some("EXAMINE \"Sent\"");
+    store.call(io, 1, false).unwrap();
+    for _ in 0..3 {
+        let (ids, _) = store.call(Connection::new(&server), 1, false).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(store.mail[&ids[0]].folder, "inbox");
+    }
+    let (ids, _) = store.call(Connection::new(&server), 1, false).unwrap();
+    assert_eq!(ids, [id("Sent", 12, 1)]);
+    store.sync(&server, 100);
+    assert_same(&store, &server);
+}

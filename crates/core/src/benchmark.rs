@@ -1,0 +1,203 @@
+//! Test-only commands for native release measurements. No attached mailbox
+//! can be used for seeding. The normal library omits these commands and data.
+use super::*;
+use spoke_mail_fixture::{ACCOUNT_MESSAGES, ANCHOR, accounts, fixture_page};
+
+use std::time::Instant;
+
+const PAGE: usize = 12;
+
+// Match DispatchTime on Apple and System.nanoTime on Android.
+// This module is absent from ordinary builds.
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+fn uptime_ns() -> u64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    #[cfg(target_vendor = "apple")]
+    let clock = libc::CLOCK_UPTIME_RAW;
+    #[cfg(target_os = "android")]
+    let clock = libc::CLOCK_MONOTONIC;
+    // SAFETY: a valid, writable timespec lives until clock_gettime returns.
+    let code = unsafe { libc::clock_gettime(clock, &mut time) };
+    if code == 0 {
+        (time.tv_sec as u64) * 1_000_000_000 + time.tv_nsec as u64
+    } else {
+        0
+    }
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+fn uptime_ns() -> u64 {
+    0
+}
+
+fn cursor(end: usize) -> String {
+    json!({
+        "streams":[{"folder":"all","cursor":null,"next":end.to_string(),"rounds":0}],
+        "turn":0, "discovered":0, "benchmarkIndex":end.max(ACCOUNT_MESSAGES),
+    })
+    .to_string()
+}
+
+fn next(mailbox: &Mailbox) -> Result<usize> {
+    if !mailbox.account.sample || mailbox.get::<bool>("benchmark")? != Some(true) {
+        return Err(Error::WrongAccount);
+    }
+    mailbox
+        .get::<Value>("sync")?
+        .and_then(|cursor| cursor["benchmarkIndex"].as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n >= ACCOUNT_MESSAGES && *n <= ACCOUNT_MESSAGES * 4)
+        .ok_or(Error::Invalid)
+}
+
+impl Engine {
+    pub(super) fn seed_benchmark(
+        &self,
+        per_account: Option<usize>,
+        cancel: &Cancel,
+    ) -> Result<Value> {
+        let count = per_account.unwrap_or(ACCOUNT_MESSAGES);
+        if !(1..=ACCOUNT_MESSAGES).contains(&count) {
+            return Err(Error::Invalid);
+        }
+        let accounts = accounts();
+        let mut state = self.lock()?;
+        if !state.store.accounts().is_empty() {
+            return Err(Error::Conflict);
+        }
+        for account in &accounts {
+            state.store.register(account.clone())?;
+        }
+        // Only run on a fresh, disposable store, before the first measured
+        // launch. A cancelled or interrupted import cannot pass the count gate.
+        for start in (0..count).step_by(PAGE) {
+            let end = (start + PAGE).min(count);
+            for account in &accounts {
+                check(cancel)?;
+                let page = fixture_page(account, start, end - start, ANCHOR);
+                online::commit_page(&mut state, &account.id, &page, &cursor(end), end < count)?;
+            }
+        }
+        for account in accounts {
+            let mailbox = state.store.mailbox(&account.id)?;
+            if mailbox.count()? != count as i64 {
+                return Err(Error::Internal);
+            }
+            mailbox.set("seeded", &true)?;
+            mailbox.set("benchmark", &true)?;
+        }
+        state.changed(vec![]);
+        Ok(
+            json!({"messages":count * 2,"pageSize":PAGE,"anchor":ANCHOR,"debugAssertions":cfg!(debug_assertions)}),
+        )
+    }
+
+    pub(super) fn backfill_benchmark(&self, id: &str, cancel: &Cancel) -> Result<Value> {
+        let timer = Instant::now();
+        let state = self.lock()?;
+        let mut wait = timer.elapsed();
+        let timer = Instant::now();
+        let mailbox = state.store.mailbox(id)?;
+        let start = next(mailbox)?;
+        let account = mailbox.account.clone();
+        let generation = mailbox.generation.clone();
+        drop(state);
+        let mut hold = timer.elapsed();
+        let page = fixture_page(&account, start, PAGE, ANCHOR);
+        let timer = Instant::now();
+        let mut state = self.lock()?;
+        wait += timer.elapsed();
+        let timer = Instant::now();
+        check(cancel)?;
+        let mailbox = state.store.mailbox(id)?;
+        if mailbox.generation != generation || next(mailbox)? != start {
+            return Err(Error::Conflict);
+        }
+        let count = mailbox.count()?;
+        let cursor = cursor(start + PAGE);
+        let commit_start = uptime_ns();
+        online::commit_page(&mut state, id, &page, &cursor, true)?;
+        let commit_end = uptime_ns();
+        let inserted = state.store.mailbox(id)?.count()? - count;
+        if inserted != PAGE as i64 {
+            return Err(Error::Internal);
+        }
+        drop(state);
+        hold += timer.elapsed();
+        let timer = Instant::now();
+        let state = self.lock()?;
+        wait += timer.elapsed();
+        let timer = Instant::now();
+        online::record_result(&state, id, &generation, &Ok(Value::Null))?;
+        drop(state);
+        hold += timer.elapsed();
+        Ok(json!({"accountId":id,"next":start+PAGE,"messages":inserted,
+                  "debugAssertions":cfg!(debug_assertions),"commitStartNs":commit_start,"commitEndNs":commit_end,
+                  "waitNs":wait.as_nanos() as u64, "holdNs":hold.as_nanos() as u64}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_seeds_or_backfills_the_user_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), &[9; 32]).unwrap();
+        engine.execute(Request::Sample).unwrap();
+        assert_eq!(
+            engine.execute(Request::BenchmarkSeed { per_account: None }),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            engine.backfill_benchmark("work", &Cancel::default()),
+            Err(Error::WrongAccount)
+        );
+    }
+
+    #[test]
+    fn native_import_has_two_accounts_and_checks_the_resume_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = &[1; 32];
+        let engine = Engine::open(dir.path(), key).unwrap();
+        assert_eq!(
+            engine.seed_benchmark(Some(0), &Cancel::default()),
+            Err(Error::Invalid)
+        );
+        let request = serde_json::from_str(r#"{"op":"benchmarkSeed","perAccount":17}"#).unwrap();
+        assert_eq!(engine.execute(request).unwrap()["messages"], 34);
+        drop(engine);
+        let engine = Engine::open(dir.path(), key).unwrap();
+        for account in accounts() {
+            {
+                let state = engine.lock().unwrap();
+                let mailbox = state.store.mailbox(&account.id).unwrap();
+                assert_eq!(mailbox.count().unwrap(), 17);
+                assert!(!mailbox.status().unwrap().0);
+                assert_eq!(next(mailbox), Ok(ACCOUNT_MESSAGES));
+            }
+            let receipt = engine
+                .backfill_benchmark(&account.id, &Cancel::default())
+                .unwrap();
+            assert_eq!(receipt["next"], ACCOUNT_MESSAGES + PAGE);
+            assert_eq!(receipt["messages"], PAGE);
+            assert_eq!(receipt["debugAssertions"], cfg!(debug_assertions));
+            #[cfg(target_vendor = "apple")]
+            {
+                assert!(receipt["commitStartNs"].as_u64().unwrap() > 0);
+                assert!(receipt["commitEndNs"].as_u64() > receipt["commitStartNs"].as_u64());
+            }
+            assert!(receipt["holdNs"].as_u64().unwrap() > 0);
+            assert!(receipt["waitNs"].as_u64().is_some());
+            let state = engine.lock().unwrap();
+            let mailbox = state.store.mailbox(&account.id).unwrap();
+            assert_eq!(mailbox.count().unwrap(), 17 + PAGE as i64);
+            assert!(mailbox.status().unwrap().0);
+            assert_eq!(next(mailbox).unwrap(), ACCOUNT_MESSAGES + PAGE);
+        }
+    }
+}

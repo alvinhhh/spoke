@@ -7,11 +7,14 @@ mod address;
 mod drafts;
 mod evidence;
 mod fingerprint;
+pub(crate) mod local_sent;
+mod parents;
 mod recover;
 #[cfg(test)]
 mod tests;
 
 use super::*;
+use drafts::DraftCopy;
 pub use drafts::{DraftOutcome, DraftSync, DraftTrouble};
 use serde::{Deserialize, Serialize};
 use spoke_model::{Draft, Message};
@@ -33,9 +36,17 @@ pub struct Delivery {
     pub draft: Draft,
     pub internet_id: String,
     pub sender: String,
+    /// The ID of the message that it answers, unless that is known to be gone. `Mailbox::parent` has
+    /// what the reply says about it.
     pub parent: Option<String>,
-    generation: String,
-    claim: String,
+    headers: Option<parents::Headers>,
+    /// The provider's copy of the draft, which any other client can send or change. Look at it right
+    /// before the message is submitted, and report `Missing` or `Conflict` instead if that happened.
+    pub copy: Option<DraftCopy>,
+    pub(crate) generation: String,
+    pub(crate) claim: String,
+    /// The pickup before this one.
+    previous: Option<i64>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendOutcome {
@@ -47,6 +58,12 @@ pub enum SendOutcome {
     Retry { at: i64 },
     /// Refused. Held for the user to change or withdraw.
     Failed,
+    /// Not submitted, because the copy of its draft is gone. Another client may have sent it. Held
+    /// until that is found or a person decides.
+    Missing,
+    /// Not submitted, because another client changed the copy of its draft. Held until the user has
+    /// taken it back and chosen a version.
+    Conflict,
 }
 /// A send that may or may not have been accepted.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -59,6 +76,10 @@ pub struct UncertainSend {
     pub attempted_at: i64,
     /// Someone it was addressed to has answered it.
     pub replied: bool,
+    /// False if it never left this device, and only waits because the copy of its draft may have been
+    /// sent. A lookup of `internet_id` finds nothing then.
+    #[serde(skip)]
+    pub submitted: bool,
 }
 /// A version of a draft that went out although it had been taken back for editing.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -83,15 +104,20 @@ pub struct Reminder {
 /// mailbox alone, so every claim found here belongs to a process that is gone.
 pub(super) fn migrate_and_recover(db: &Connection, sample: bool) -> Result<()> {
     let tx = db.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS draft_references ON drafts(remote,id) WHERE remote IS NOT NULL",
+    )?;
     recover::adopt(&tx)?;
     // Nothing leaves a sample mailbox, so an interrupted send can simply go again.
     tx.execute_batch(if sample {
         "UPDATE outbox SET state='queued' WHERE state IN ('sending','uncertain')"
     } else {
-        "UPDATE outbox SET state='uncertain' WHERE state='sending'"
+        "UPDATE outbox SET state='uncertain' WHERE state='sending';
+        UPDATE outbox SET state='failed' WHERE state='queued' AND id IN (SELECT id FROM drafts WHERE conflict=4)"
     })?;
     tx.execute("UPDATE attempts SET claim=NULL WHERE claim IS NOT NULL", [])?;
     drafts::interrupted(&tx, i64::MAX)?;
+    parents::recover(&tx)?;
     Ok(tx.commit()?)
 }
 pub(super) fn observe(db: &Connection, account: &Account, m: &Message) -> Result<()> {
@@ -167,7 +193,7 @@ fn store(db: &Connection, account: &Account, d: &Draft, now: i64) -> Result<()> 
             params![d.revision, d.id, revision],
         )?;
     }
-    Ok(())
+    parents::capture(db, &d.id)
 }
 /// Equal for the recipient. Schedule and reminder may differ.
 fn same_message(a: &Draft, b: &Draft) -> bool {
@@ -203,11 +229,13 @@ impl Mailbox {
         if retired(&self.db, &d.id)? {
             return Err(Error::Conflict);
         }
-        self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO origins(id,tid,sender,parent,created) VALUES(?1,?2,?3,?4,?5)",
             params![d.id, d.thread_id, sender, parent, now],
         )?;
-        Ok(())
+        parents::capture(&tx, &d.id)?;
+        Ok(tx.commit()?)
     }
     pub fn sender(&self, d: &Draft) -> Result<String> {
         if d.account_id != self.account.id {
@@ -219,6 +247,22 @@ impl Mailbox {
         let tx = self.db.unchecked_transaction()?;
         store(&tx, &self.account, d, now)?;
         Ok(tx.commit()?)
+    }
+    /// Check only the editable text from this conversation. Preparing one
+    /// reply should not decode unrelated drafts or their attachments.
+    pub fn has_written_reply(&self, tid: &str, written: impl Fn(&str) -> bool) -> Result<bool> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT json_extract(d.payload,'$.body') FROM origins o JOIN drafts d ON d.id=o.id
+             WHERE o.tid=?1 AND d.conflict<>3 AND NOT EXISTS(SELECT 1 FROM outbox q WHERE q.id=d.id)"
+        )?;
+        let mut rows = statement.query([tid])?;
+        while let Some(row) = rows.next()? {
+            let text: String = row.get(0)?;
+            if written(&text) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub fn drafts(&self) -> Result<Vec<Draft>> {
         let mut stmt=self.db.prepare("SELECT payload FROM drafts WHERE conflict<>3 AND id NOT IN (SELECT id FROM outbox) ORDER BY updated DESC,id")?;
@@ -287,13 +331,19 @@ impl Mailbox {
         }
         let known: Option<String> = tx
             .query_row(
-                "SELECT internet_id FROM attempts WHERE draft=?1 AND revision=?2",
+                "SELECT internet_id FROM attempts WHERE draft=?1 AND revision=?2 ORDER BY sent_at IS NULL LIMIT 1",
                 params![d.id, d.revision],
                 |r| r.get(0),
             )
             .optional()?;
         let internet_id = known.unwrap_or_else(evidence::message_id);
         evidence::prepare(&tx, &internet_id, d, &address::all_own(&self.account))?;
+        tracking::capture(&tx, &d.id, &internet_id)?;
+        // Another client may have sent the same content too. There is one reminder for both.
+        tx.execute(
+            "UPDATE attempts SET remind_at=?1 WHERE draft=?2 AND revision=?3",
+            params![d.remind_at, d.id, d.revision],
+        )?;
         tx.execute(
             "INSERT INTO outbox(id,tid,subject,due,state,internet_id,payload,created,owner) VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8)",
             params![
@@ -391,7 +441,7 @@ impl Mailbox {
         )?;
         let row = tx
             .query_row(
-                "SELECT o.payload,o.internet_id,s.sender,s.parent FROM outbox o JOIN origins s ON s.id=o.id
+                "SELECT o.payload,o.internet_id,s.sender,s.parent,a.started FROM outbox o JOIN origins s ON s.id=o.id
                 LEFT JOIN attempts a ON a.internet_id=o.internet_id
                 WHERE o.state='queued' AND o.due<=?1 AND o.owner=?2 AND coalesce(a.retry_at,0)<=?1
                 ORDER BY coalesce(a.retry_at,0),o.due,o.id LIMIT 1",
@@ -402,11 +452,12 @@ impl Mailbox {
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((payload, internet_id, sender, parent)) = row else {
+        let Some((payload, internet_id, sender, parent, previous)) = row else {
             tx.commit()?;
             return Ok(None);
         };
@@ -423,36 +474,85 @@ impl Mailbox {
             "UPDATE attempts SET claim=?1,started=?2 WHERE internet_id=?3",
             params![claim, now, internet_id],
         )?;
+        let copy = drafts::copy(&tx, &self.account, &draft.id)?;
+        let (parent, headers) = parents::find(&tx, &draft.id, parent)?;
         tx.commit()?;
         Ok(Some(Delivery {
             draft,
             internet_id,
             sender,
             parent,
+            headers,
+            copy,
             generation: self.generation.clone(),
             claim,
+            previous,
         }))
     }
     /// Reports what became of a claimed send. `Conflict` means the claim no longer counts, because
     /// the app was restarted, or the message was taken back or picked up again. After that only
     /// proof or a person decides about the message: see `confirm_sent` and `abandon`.
     pub fn settle(&mut self, job: &Delivery, outcome: SendOutcome) -> Result<()> {
+        self.settle_delivery(job, outcome, false)
+    }
+
+    /// A reserved image is active only when a submitted MIME body actually
+    /// included it. Finding an earlier copy during preflight is no such proof.
+    pub fn settle_delivery(
+        &mut self,
+        job: &Delivery,
+        outcome: SendOutcome,
+        included_image: bool,
+    ) -> Result<()> {
         if job.generation != self.generation {
             return Err(Error::WrongAccount);
         }
         let tx = self.db.transaction()?;
         let attempt = evidence::attempt(&tx, &job.internet_id)?.ok_or(Error::Conflict)?;
+        let draft = &job.draft.id;
+        let outcome = match outcome {
+            // The version that it saw was found in Sent while the request was open.
+            SendOutcome::Conflict if drafts::missing(&tx, draft)? => SendOutcome::Missing,
+            outcome => outcome,
+        };
+        if included_image
+            && matches!(outcome, SendOutcome::Submitted | SendOutcome::Unknown)
+            && attempt.claim.as_ref() == Some(&job.claim)
+            && attempt.draft == job.draft.id
+        {
+            tx.execute(
+                "UPDATE image_events SET state='active' WHERE internet_id=?1 AND state='reserved'",
+                [&job.internet_id],
+            )?;
+        }
         let (state, retry_at) = match outcome {
             // Proof counts whoever holds the claim by now.
             SendOutcome::Submitted => {
+                // A provider copy may already have settled the same lease. Its
+                // time and thread are authoritative, even after a late response.
+                if attempt.sent_at.is_some() {
+                    return Ok(());
+                }
+                if attempt.draft != job.draft.id {
+                    return Err(Error::WrongAccount);
+                }
+                if self.account.provider.is_standard() && !self.account.sample {
+                    local_sent::save(
+                        &tx,
+                        &self.account,
+                        job,
+                        attempt.started.ok_or(Error::Conflict)?,
+                    )?;
+                    parents::cite(&tx, job)?;
+                }
                 evidence::deliver(&tx, &attempt, None)?;
                 return Ok(tx.commit()?);
             }
             // The Sent copy arrived while the request was still open.
             _ if attempt.sent_at.is_some() => return Ok(()),
-            SendOutcome::Unknown => ("uncertain", 0),
+            SendOutcome::Unknown | SendOutcome::Missing => ("uncertain", 0),
             SendOutcome::Retry { at } => ("queued", at),
-            SendOutcome::Failed => ("failed", 0),
+            SendOutcome::Failed | SendOutcome::Conflict => ("failed", 0),
         };
         // A claim that ran out is `uncertain` by now. Nobody has sent the message since, so its owner
         // still knows what became of it.
@@ -468,6 +568,18 @@ impl Mailbox {
             "UPDATE attempts SET claim=NULL,retry_at=?1 WHERE internet_id=?2",
             params![retry_at, job.internet_id],
         )?;
+        match outcome {
+            SendOutcome::Missing => drafts::lose(&tx, draft, attempt.started.unwrap_or(0))?,
+            SendOutcome::Conflict => drafts::dispute(&tx, draft)?,
+            // Something may have been found out about the copy while the request was open.
+            _ => drafts::hold(&tx, draft, job.copy.is_some())?,
+        }
+        if matches!(outcome, SendOutcome::Missing | SendOutcome::Conflict) {
+            tx.execute(
+                "UPDATE attempts SET started=?1 WHERE internet_id=?2",
+                params![job.previous, job.internet_id],
+            )?;
+        }
         Ok(tx.commit()?)
     }
     /// Records that a lookup, or a person, found a message at the provider. False if it was never
@@ -496,7 +608,7 @@ impl Mailbox {
         Ok(self
             .db
             .prepare(
-                "SELECT o.id,o.internet_id,o.subject,coalesce(a.started,o.due),coalesce(a.replied,0)
+                "SELECT o.id,o.internet_id,o.subject,coalesce(a.started,o.due),coalesce(a.replied,0),a.started IS NOT NULL
                 FROM outbox o LEFT JOIN attempts a ON a.internet_id=o.internet_id
                 WHERE o.state='uncertain' ORDER BY 4,o.id",
             )?
@@ -508,6 +620,7 @@ impl Mailbox {
                     subject: r.get(2)?,
                     attempted_at: r.get(3)?,
                     replied: r.get(4)?,
+                    submitted: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)

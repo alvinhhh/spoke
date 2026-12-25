@@ -20,3 +20,7 @@ email_address = "0.2"
 httpdate = "1"
 time.workspace = true
 percent-encoding = "2"
+sha2.workspace = true
+rand.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"

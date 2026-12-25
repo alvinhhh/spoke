@@ -763,6 +763,7 @@ fn a_page_with_too_much_content_keeps_every_message() {
 fn placeholders_can_be_completed_later() {
     for provider in BOTH {
         let replies = match provider {
+            Provider::Imap | Provider::Pop3 => unreachable!("HTTP provider fixture"),
             Provider::Gmail => vec![Err(Error::TooLarge), gmail_metadata("m"), gmail("m", GOOD)],
             Provider::Graph => vec![
                 ok(item("m", "In")),

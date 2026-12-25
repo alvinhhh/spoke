@@ -42,6 +42,7 @@ impl Coverage {
 /// Drops all content, so that a partial body never passes for the whole message.
 pub(crate) fn placeholder(mut message: Message) -> Message {
     message.body = String::new();
+    message.body_runs = Vec::new();
     message.attachments = Vec::new();
     if !body_unavailable(&message) {
         message.labels.push(BODY_UNAVAILABLE.into());
@@ -87,6 +88,7 @@ fn size(m: &Message) -> usize {
     let lists = [&m.to, &m.cc, &m.bcc, &m.references, &m.labels];
     let files = m.attachments.iter();
     m.body.len()
+        + std::mem::size_of_val(m.body_runs.as_slice())
         + m.subject.len()
         + lists.into_iter().flatten().map(String::len).sum::<usize>()
         + files.map(|a| a.name.len() + a.data.len()).sum::<usize>()
@@ -167,7 +169,19 @@ mod tests {
 
     #[test]
     fn placeholders_release_their_content_and_carry_one_label() {
-        let twice = placeholder(placeholder(mail("m", 4096, 4096)));
+        let mut message = mail("m", 4096, 4096);
+        let unstyled = size(&message);
+        message.body_runs.push(spoke_model::BodyRun {
+            start: 0,
+            length: 5,
+            style: 1,
+        });
+        assert_eq!(size(&message), unstyled + size_of::<spoke_model::BodyRun>());
+        let admitted = Budget(unstyled).admit(message);
+        assert!(body_unavailable(&admitted));
+        assert_eq!(admitted.body_runs.capacity(), 0);
+        let twice = placeholder(admitted);
+        assert_eq!(twice.body_runs.capacity(), 0);
         assert_eq!(twice.labels, [BODY_UNAVAILABLE]);
         assert_eq!(
             (twice.body.capacity(), twice.attachments.capacity()),

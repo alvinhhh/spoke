@@ -12,7 +12,8 @@ use std::{
 use url::Url;
 use zeroize::Zeroizing;
 
-const SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
+const MAIL_SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
+const SCOPE: &str = "openid email https://www.googleapis.com/auth/gmail.modify";
 const TTL: Duration = Duration::from_secs(180);
 #[derive(Default)]
 pub(super) struct Sessions(Mutex<BTreeMap<String, Attempt>>);
@@ -47,8 +48,15 @@ fn check_client(id: &str) -> Result<()> {
     Ok(())
 }
 impl Sessions {
-    pub fn start(&self, client: &str) -> Result<Value> {
+    pub fn start(&self, client: &str, hint: Option<&str>) -> Result<Value> {
         check_client(client)?;
+        if hint.is_some_and(|v| {
+            v.len() > 320
+                || !v.contains('@')
+                || v.chars().any(|c| c.is_whitespace() || c.is_control())
+        }) {
+            return Err(Error::Invalid);
+        }
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| Error::Unavailable)?;
         listener
             .set_nonblocking(true)
@@ -69,11 +77,21 @@ impl Sessions {
             ("redirect_uri", &redirect),
             ("scope", SCOPE),
             ("access_type", "offline"),
-            ("prompt", "select_account consent"),
+            (
+                "prompt",
+                if hint.is_some() {
+                    "consent"
+                } else {
+                    "select_account consent"
+                },
+            ),
             ("state", &state),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
         ]);
+        if let Some(email) = hint {
+            url.query_pairs_mut().append_pair("login_hint", email);
+        }
         let mut pending = self.0.lock().map_err(|_| Error::Internal)?;
         pending.retain(|_, p| p.started.elapsed() < TTL);
         if pending.len() >= 4 {
@@ -92,6 +110,11 @@ impl Sessions {
         );
         Ok(json!({"url":url.as_str(),"session":session}))
     }
+    pub fn cancel(&self, id: &str) -> Result<Value> {
+        self.0.lock().map_err(|_| Error::Internal)?.remove(id);
+        Ok(Value::Null)
+    }
+
     pub fn finish(&self, id: &str, cancel: &Cancel) -> Result<Value> {
         let p = self
             .0
@@ -99,6 +122,21 @@ impl Sessions {
             .map_err(|_| Error::Internal)?
             .remove(id)
             .ok_or(Error::Invalid)?;
+        let code = Zeroizing::new(Self::listen(&p, cancel)?);
+        check(cancel)?;
+        exchange(
+            &[
+                ("client_id", &p.client),
+                ("code", &code),
+                ("redirect_uri", &p.redirect),
+                ("code_verifier", &p.verifier),
+                ("grant_type", "authorization_code"),
+            ],
+            None,
+        )
+    }
+
+    fn listen(p: &Attempt, cancel: &Cancel) -> Result<String> {
         loop {
             check(cancel)?;
             if p.started.elapsed() >= TTL {
@@ -115,19 +153,28 @@ impl Sessions {
             if !addr.ip().is_loopback() {
                 continue;
             }
+            // Accepted sockets inherit O_NONBLOCK on Darwin. A browser
+            // may connect before the first byte of a callback is ready.
+            conn.set_nonblocking(false)
+                .map_err(|_| Error::Unavailable)?;
             conn.set_read_timeout(Some(Duration::from_millis(500)))
                 .map_err(|_| Error::Unavailable)?;
             conn.set_write_timeout(Some(Duration::from_millis(500)))
                 .map_err(|_| Error::Unavailable)?;
-            let mut bytes = Zeroizing::new([0u8; 12288]);
+            let mut bytes = Zeroizing::new(vec![0u8; 65_536]);
             let mut n = 0;
             let start = Instant::now();
             while n < bytes.len() && start.elapsed() < Duration::from_secs(2) {
+                check(cancel)?;
+                let previous = n;
                 match conn.read(&mut bytes[n..]) {
                     Ok(0) | Err(_) => break,
                     Ok(size) => n += size,
                 }
-                if bytes[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                if bytes[previous.saturating_sub(3)..n]
+                    .windows(4)
+                    .any(|w| w == b"\r\n\r\n")
+                {
                     break;
                 }
             }
@@ -139,22 +186,11 @@ impl Sessions {
             } else {
                 "400 Bad Request\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nSign-in was not completed."
             };
-            let _ = write!(conn, "HTTP/1.1 {response}");
+            let _ = write!(conn, "HTTP/1.1 {}", response.replace("Cache-Control:", "Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nCache-Control:"));
             if code == Err(Error::Invalid) {
                 continue;
             }
-            let code = Zeroizing::new(code?);
-            check(cancel)?;
-            return exchange(
-                &[
-                    ("client_id", &p.client),
-                    ("code", &code),
-                    ("redirect_uri", &p.redirect),
-                    ("code_verifier", &p.verifier),
-                    ("grant_type", "authorization_code"),
-                ],
-                None,
-            );
+            return code;
         }
     }
 }
@@ -193,6 +229,9 @@ fn callback(raw: &str, redirect: &str, state: &str) -> Result<String> {
     {
         return Err(Error::Invalid);
     }
+    if fields.contains_key("error") && fields.contains_key("code") {
+        return Err(Error::Invalid);
+    }
     if fields.contains_key("error") {
         return Err(Error::Denied);
     }
@@ -222,6 +261,7 @@ fn exchange(fields: &[(&str, &str)], previous: Option<&str>) -> Result<Value> {
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(25))
         .build()
         .map_err(|_| Error::Unavailable)?;
@@ -230,9 +270,7 @@ fn exchange(fields: &[(&str, &str)], previous: Option<&str>) -> Result<Value> {
         .form(fields)
         .send()
         .map_err(|_| Error::Offline)?;
-    if !response.status().is_success() {
-        return Err(Error::Unauthorized);
-    }
+    let status = response.status().as_u16();
     let mut data = Zeroizing::new(Vec::new());
     response
         .take(65537)
@@ -241,13 +279,31 @@ fn exchange(fields: &[(&str, &str)], previous: Option<&str>) -> Result<Value> {
     if data.len() > 65536 {
         return Err(Error::Invalid);
     }
-    let v: Value = serde_json::from_slice(&data)?;
+    parse_token(status, &data, previous)
+}
+
+fn parse_token(status: u16, data: &[u8], previous: Option<&str>) -> Result<Value> {
+    match status {
+        429 => return Err(Error::RateLimited),
+        408 | 500..=599 => return Err(Error::Offline),
+        200 => {}
+        _ => {
+            let problem = serde_json::from_slice::<Value>(data).unwrap_or(Value::Null);
+            return Err(match problem["error"].as_str() {
+                Some("invalid_grant") => Error::Unauthorized,
+                Some("access_denied" | "insufficient_scope") => Error::Denied,
+                Some("temporarily_unavailable" | "server_error") => Error::Offline,
+                _ => Error::Unavailable,
+            });
+        }
+    }
+    let v: Value = serde_json::from_slice(data)?;
     if !v["token_type"]
         .as_str()
         .is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
         || !v["scope"]
             .as_str()
-            .is_some_and(|s| s.split_whitespace().any(|v| v == SCOPE))
+            .is_some_and(|s| s.split_whitespace().any(|v| v == MAIL_SCOPE))
     {
         return Err(Error::Denied);
     }
@@ -295,14 +351,117 @@ mod tests {
     #[test]
     fn pkce_and_cancellation_are_per_attempt() {
         let s = Sessions::default();
-        let a = s.start("123-test.apps.googleusercontent.com").unwrap();
+        let a = s
+            .start("123-test.apps.googleusercontent.com", None)
+            .unwrap();
         let url = Url::parse(a["url"].as_str().unwrap()).unwrap();
         let fields = url.query_pairs().collect::<BTreeMap<_, _>>();
         assert_eq!(fields["code_challenge_method"], "S256");
         assert_eq!(fields["scope"], SCOPE);
+        let scope: Vec<&str> = fields["scope"].split_ascii_whitespace().collect();
+        assert_eq!(scope, ["openid", "email", MAIL_SCOPE]);
         assert!(!fields.contains_key("code_verifier"));
         let id = a["session"].as_str().unwrap();
         assert_eq!(s.finish(id, &Arc::new(true.into())), Err(Error::Cancelled));
         assert_eq!(s.finish(id, &Arc::new(false.into())), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn a_cancelled_browser_drops_the_port_and_only_its_own_hint() {
+        let sessions = Sessions::default();
+        let client = "123-test.apps.googleusercontent.com";
+        let a = sessions.start(client, Some("a+b@example.test")).unwrap();
+        let url = Url::parse(a["url"].as_str().unwrap()).unwrap();
+        let parts = url.query_pairs().collect::<BTreeMap<_, _>>();
+        assert_eq!(parts["login_hint"], "a+b@example.test");
+        assert_eq!(parts["prompt"], "consent");
+        let b = sessions.start(client, None).unwrap();
+        assert!(!b["url"].as_str().unwrap().contains("login_hint"));
+        let port = parts["redirect_uri"]
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let id = a["session"].as_str().unwrap();
+        assert!(TcpListener::bind(port).is_err());
+        sessions.cancel(id).unwrap();
+        sessions.cancel(id).unwrap();
+        assert!(TcpListener::bind(port).is_ok());
+        assert_eq!(sessions.0.lock().unwrap().len(), 1);
+        assert_eq!(
+            sessions.start(client, Some("a@b.test\n")),
+            Err(Error::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_delayed_loopback_request_can_follow_an_abandoned_connection() {
+        let sessions = Sessions::default();
+        let a = sessions
+            .start("123-test.apps.googleusercontent.com", None)
+            .unwrap();
+        let attempt = sessions
+            .0
+            .lock()
+            .unwrap()
+            .remove(a["session"].as_str().unwrap())
+            .unwrap();
+        let port = attempt.listener.local_addr().unwrap();
+        let state = attempt.state.clone();
+        let caller = std::thread::spawn(move || {
+            let idle = std::net::TcpStream::connect(port).unwrap();
+            let mut browser = std::net::TcpStream::connect(port).unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            drop(idle);
+            std::thread::sleep(Duration::from_millis(150));
+            write!(browser, "GET /?code=synthetic&state={state} HTTP/1.1\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            write!(browser, "Host: {port}\r\n\r\n").unwrap();
+            let mut reply = String::new();
+            browser.read_to_string(&mut reply).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200"));
+            assert!(!reply.contains(&state) && !reply.contains("synthetic"));
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let expected = cancel.clone();
+        let (stop, end) = std::sync::mpsc::channel();
+        let deadline = std::thread::spawn(move || {
+            if end.recv_timeout(Duration::from_secs(8)).is_err() {
+                expected.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        let result = Sessions::listen(&attempt, &cancel);
+        let _ = stop.send(());
+        deadline.join().unwrap();
+        caller.join().unwrap();
+        assert_eq!(result.unwrap().as_str(), "synthetic");
+    }
+
+    #[test]
+    fn refreshing_distinguishes_a_revoked_grant_from_a_temporary_failure() {
+        for (status, text, error) in [
+            (400, "invalid_grant", Error::Unauthorized),
+            (400, "invalid_client", Error::Unavailable),
+            (503, "invalid_grant", Error::Offline),
+            (429, "rate_limit", Error::RateLimited),
+            (403, "access_denied", Error::Denied),
+        ] {
+            let data = serde_json::to_vec(&json!({"error":text})).unwrap();
+            assert_eq!(parse_token(status, &data, Some("previous")), Err(error));
+        }
+        let response = |scopes| {
+            serde_json::to_vec(&json!({"token_type":"Bearer","scope":scopes,
+            "access_token":"synthetic","expires_in":3600}))
+            .unwrap()
+        };
+        assert_eq!(
+            parse_token(200, &response("openid"), None),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            parse_token(200, &response(SCOPE), Some("previous")).unwrap()["refreshToken"],
+            "previous"
+        );
     }
 }

@@ -1,7 +1,9 @@
 //! Splits a message into headers, body text and files.
 //! Every part stays a slice of the message, so files keep their exact bytes and
 //! nesting never repeats work over the rest of the message.
-use super::{MAX_ATTACHMENTS, filename, html, media_type, newlines};
+use super::{
+    MAX_ATTACHMENTS, MAX_HEADER, RECEIPT, filename, html, media_type, newlines, recipients,
+};
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mail_parser::{
@@ -34,6 +36,7 @@ const RECIPIENTS: [&str; 3] = ["To", "Cc", "Bcc"];
 
 pub(super) struct Entity<'a> {
     pub headers: Headers<'static>,
+    pub receipt_requested: bool,
     body: &'a [u8],
 }
 
@@ -48,20 +51,25 @@ impl<'a> Entity<'a> {
 
     fn read(raw: &'a [u8], single: &[&[(&str, usize)]], lists: &[&str]) -> Result<Self> {
         let (head, body) = split(raw);
+        let (block, receipt_requested) = relevant(head, single, lists);
         let headers = MessageParser::new()
-            .parse_headers(&relevant(head, single, lists))
+            .parse_headers(&block)
             .ok_or(Error::Protocol)?
             .into_owned();
-        Ok(Self { headers, body })
+        Ok(Self {
+            headers,
+            body,
+            receipt_requested,
+        })
     }
 
     /// Returns the text to show and every file, including files inside versions
     /// of the text that are not shown.
-    pub fn content(&self) -> Result<(String, Vec<Attachment>)> {
+    pub fn content(&self, images: &mut html::Images) -> Result<(html::Body, Vec<Attachment>)> {
         let root = Node::new(self, Place::First, false, 0, &mut { MAX_PARTS })?;
         let mut files = Vec::new();
         root.files(&mut files)?;
-        Ok((root.text()?, files))
+        Ok((root.text(images, true)?, files))
     }
 }
 
@@ -108,7 +116,7 @@ fn split(raw: &[u8]) -> (&[u8], &[u8]) {
 
 /// Copies the wanted fields. Encoded words are costly to retry when malformed,
 /// so single fields are capped and recipients are read one at a time.
-fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> Vec<u8> {
+fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> (Vec<u8>, bool) {
     // The header reader returns nothing for an empty block.
     let mut block = b"MIME-Version: 1.0\r\n".to_vec();
     let mut add = |name: &str, value: &[u8], limit: usize| {
@@ -118,6 +126,7 @@ fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> Vec<u8>
         block.extend_from_slice(b"\r\n");
     };
     let mut found: Vec<(&str, usize, &[u8])> = Vec::new();
+    let mut receipt: Option<&[u8]> = None;
     let mut room = MAX_RECIPIENTS;
     let mut rest = head;
     while !rest.is_empty() {
@@ -131,7 +140,12 @@ fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> Vec<u8>
             continue;
         };
         let known = |wanted: &str| name.eq_ignore_ascii_case(wanted.as_bytes());
-        if let Some(&(wanted, limit)) = single.iter().copied().flatten().find(|f| known(f.0)) {
+        if !lists.is_empty() && known(RECEIPT) {
+            // RFC 8098 allows one request in the message header. Never retain
+            // a return address or treat the request as permission to reply.
+            receipt = Some(if receipt.is_none() { value } else { b"" });
+        } else if let Some(&(wanted, limit)) = single.iter().copied().flatten().find(|f| known(f.0))
+        {
             found.retain(|f| f.0 != wanted);
             found.push((wanted, limit, value));
         } else if let Some(wanted) = lists.iter().find(|f| known(f)) {
@@ -147,7 +161,22 @@ fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> Vec<u8>
     for (name, limit, value) in found {
         add(name, value, limit);
     }
-    block
+    (block, receipt.is_some_and(valid_request))
+}
+
+fn valid_request(value: &[u8]) -> bool {
+    if value.len() > MAX_HEADER {
+        return false;
+    }
+    let Ok(value) = std::str::from_utf8(value) else {
+        return false;
+    };
+    let unfolded = value
+        .lines()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('\t', " ");
+    !unfolded.contains(';') && recipients(&unfolded).is_ok_and(|addresses| !addresses.is_empty())
 }
 
 /// Splits a recipient list at commas outside quotes and comments.
@@ -324,33 +353,36 @@ impl<'a> Node<'a> {
         }
     }
 
-    fn text(&self) -> Result<String> {
+    fn text(&self, images: &mut html::Images, show: bool) -> Result<html::Body> {
         match self {
-            Self::Leaf(leaf) => leaf.text(),
+            Self::Leaf(leaf) => leaf.text(images, show),
             Self::Group {
                 versions: false,
                 nodes,
             } => {
-                let mut texts = Vec::new();
+                let mut body = html::Body::default();
                 for node in nodes {
-                    let text = node.text()?;
-                    if !text.trim().is_empty() {
-                        texts.push(text);
+                    let part = node.text(images, show)?;
+                    if !part.text.trim().is_empty() {
+                        body.append(part);
                     }
                 }
-                Ok(texts.join("\n"))
+                Ok(body)
             }
             Self::Group { nodes, .. } => {
                 // Prefer the sender's plain text, then the last and fullest version.
                 let html = |n: &&Node| n.shows(|role| role == Role::Html);
                 let plain = nodes.iter().filter(|n| !html(n));
+                let mut selected = html::Body::default();
                 for node in plain.chain(nodes.iter().rev().filter(html)) {
-                    let text = node.text()?;
-                    if !text.trim().is_empty() {
-                        return Ok(text);
+                    // Every HTML version may contain remote images, even when
+                    // a plain version has already supplied the displayed text.
+                    let part = node.text(images, show && selected.text.is_empty())?;
+                    if !part.text.trim().is_empty() {
+                        selected = part;
                     }
                 }
-                Ok(String::new())
+                Ok(selected)
             }
         }
     }
@@ -375,9 +407,9 @@ impl<'a> Node<'a> {
 }
 
 impl Leaf<'_> {
-    fn text(&self) -> Result<String> {
-        if self.role == Role::File {
-            return Ok(String::new());
+    fn text(&self, images: &mut html::Images, show: bool) -> Result<html::Body> {
+        if self.role == Role::File || (!show && self.role == Role::Plain) {
+            return Ok(html::Body::default());
         }
         let bytes = self.transfer.decode(self.data);
         let text = match self.charset.as_deref() {
@@ -390,8 +422,8 @@ impl Leaf<'_> {
         };
         let text = text.trim_start_matches('\u{feff}');
         match self.role {
-            Role::Html => html::to_text(text),
-            _ => Ok(newlines(text)),
+            Role::Html => html::to_text(text, images, show),
+            _ => Ok(html::Body::plain(newlines(text))),
         }
     }
 }

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+benchmark = ["spoke-core/benchmark"]
+
 [dependencies]
 serde_json.workspace = true
 spoke-core.workspace = true

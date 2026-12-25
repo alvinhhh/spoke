@@ -77,3 +77,41 @@ CREATE TABLE IF NOT EXISTS recheck (
     retry_after INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS recheck_due ON recheck(retry_after, uid);
+CREATE INDEX IF NOT EXISTS reply_origins ON origins(tid,id);
+
+-- Draft preferences and submission choices have different lifetimes.
+CREATE TABLE IF NOT EXISTS tracking_choices (
+    draft TEXT PRIMARY KEY REFERENCES origins(id) ON DELETE CASCADE,
+    origin TEXT, receipt INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivery_choices (
+    internet_id TEXT PRIMARY KEY REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    origin TEXT, receipt INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS image_events (
+    event TEXT PRIMARY KEY, internet_id TEXT NOT NULL UNIQUE, origin TEXT NOT NULL,
+    capability TEXT, created INTEGER NOT NULL, expires INTEGER NOT NULL,
+    first_load INTEGER, state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS image_events_expiry ON image_events(expires);
+
+-- Snapshot before another device can move the source. An existing copy
+-- cannot prove that a later, unacknowledged move succeeded.
+CREATE TABLE IF NOT EXISTS imap_intents (
+    seq INTEGER PRIMARY KEY REFERENCES changes(seq) ON DELETE CASCADE,
+    prior_copy INTEGER NOT NULL
+);
+-- An acknowledged MOVE with no mapped UID, or a MOVE interrupted in flight.
+-- Keep later edits attached to the old row until a complete pass can resolve it.
+CREATE TABLE IF NOT EXISTS imap_moves (
+    uid TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE REFERENCES changes(seq) ON DELETE CASCADE,
+    destination TEXT NOT NULL, absent INTEGER NOT NULL, prior_copy INTEGER NOT NULL,
+    passes INTEGER NOT NULL DEFAULT 0
+);
+
+-- What a reply has to say about the message it answers. That one can move or
+-- disappear before the reply is sent, and its UID can then name another message.
+CREATE TABLE IF NOT EXISTS reply_parents (
+    draft TEXT PRIMARY KEY REFERENCES origins(id) ON DELETE CASCADE,
+    internet_id TEXT NOT NULL, in_reply_to TEXT NOT NULL, ancestors TEXT NOT NULL
+);

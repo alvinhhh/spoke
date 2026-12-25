@@ -814,6 +814,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -2315,15 +2316,23 @@ name = "spoke-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "http",
+ "libc",
  "rand 0.9.5",
  "reqwest",
+ "rqrr",
+ "rsa",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "spoke-ai",
+ "spoke-core",
  "spoke-handoff",
+ "spoke-mail-fixture",
  "spoke-model",
+ "spoke-pair",
  "spoke-plan",
+ "spoke-plan-vault",
  "spoke-store",
  "spoke-sync",
  "tempfile",
@@ -2348,10 +2357,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "spoke-mail-fixture"
+version = "0.1.0"
+dependencies = [
+ "spoke-model",
+]
+
+[[package]]
 name = "spoke-model"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "spoke-open-service"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2413,6 +2444,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "spoke-model",
+ "spoke-pair",
  "tempfile",
  "thiserror 2.0.24",
  "time",
@@ -2429,13 +2461,17 @@ dependencies = [
  "mail-builder",
  "mail-parser",
  "percent-encoding",
+ "rand 0.9.5",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "spoke-model",
  "thiserror 2.0.24",
  "time",
  "url",
+ "webpki-roots",
  "zeroize",
 ]
 

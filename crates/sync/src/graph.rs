@@ -10,6 +10,42 @@ use std::collections::{HashSet, VecDeque};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
+/// Typed Graph predicates. The caller never supplies an OData expression.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct MessageFilter {
+    pub after: Option<i64>,
+    pub before: Option<i64>,
+    pub files: bool,
+    pub unread: bool,
+    pub starred: bool,
+    pub folder: Option<String>,
+}
+
+impl MessageFilter {
+    fn predicates(&self) -> Result<String> {
+        let mut terms = Vec::new();
+        for (field, time) in [("ge", self.after), ("lt", self.before)] {
+            if let Some(seconds) = time {
+                let stamp = OffsetDateTime::from_unix_timestamp(seconds)
+                    .map_err(|_| Error::Invalid)?
+                    .format(&Rfc3339)
+                    .map_err(|_| Error::Invalid)?;
+                terms.push(format!("receivedDateTime {field} {stamp}"));
+            }
+        }
+        if self.files {
+            terms.push("hasAttachments eq true".to_owned());
+        }
+        if self.unread {
+            terms.push("isRead eq false".to_owned());
+        }
+        if self.starred {
+            terms.push("flag/flagStatus eq 'flagged'".to_owned());
+        }
+        Ok(terms.join(" and "))
+    }
+}
+
 const WELL_KNOWN: [(&str, &str); 6] = [
     ("inbox", "inbox"),
     ("archive", "archive"),
@@ -499,6 +535,42 @@ impl<T: Transport> Client<T> {
             .query("$select", FIELDS)
             .query("$orderby", "receivedDateTime desc");
         Ok(self.graph_page(req, next, true, limit)?.0)
+    }
+
+    /// A message collection can be filtered without forwarding raw query
+    /// text. In this mode the provider returns an ordinary continuation URL.
+    pub fn filtered(
+        &self,
+        filter: &MessageFilter,
+        next: Option<&str>,
+        limit: u16,
+    ) -> Result<(Page, Coverage)> {
+        if self.account.provider != Provider::Graph {
+            return Err(Error::Unsupported);
+        }
+        let predicates = filter.predicates()?;
+        let limit = limit.clamp(1, 100);
+        let mut req = if let Some(folder) = &filter.folder {
+            let (_, key) = WELL_KNOWN
+                .iter()
+                .find(|(name, _)| name == folder)
+                .ok_or(Error::Invalid)?;
+            self.request(Method::GET, &["mailFolders", key, "messages"])?
+        } else {
+            if predicates.is_empty() {
+                return Err(Error::Invalid);
+            }
+            self.request(Method::GET, &["messages"])?
+        };
+        if !predicates.is_empty() {
+            req = req.query("$filter", &predicates);
+        }
+        let req = req
+            .query("$select", FIELDS)
+            .query("$top", &limit.to_string());
+        let (page, _) = self.graph_page(req, next, false, limit)?;
+        let coverage = Coverage::of(&page);
+        Ok((page, coverage))
     }
 
     /// Also reports whether the search ended at the provider's limit. The count of

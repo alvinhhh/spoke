@@ -4,12 +4,16 @@ mod coverage;
 mod drafts;
 mod gmail;
 mod graph;
+pub mod inference;
 mod mime;
+pub mod opens;
+pub mod standard;
 mod transport;
 
 pub use coverage::{BODY_UNAVAILABLE, Coverage, body_unavailable};
 pub use drafts::same_draft;
-pub use mime::{html_to_text, outgoing, parse_mime};
+pub use graph::MessageFilter;
+pub use mime::{DeliveryOptions, html_to_text, outgoing, outgoing_with_options, parse_mime};
 pub use transport::{Http, Method, Request, Response, Transport};
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +30,8 @@ pub enum Error {
     Unauthorized,
     #[error("Mail access denied")]
     Forbidden,
+    #[error("Server certificate could not be verified")]
+    Certificate,
     #[error("Mail provider unreachable")]
     Offline,
     /// A local background window closed before a request was dispatched.
@@ -133,6 +139,7 @@ fn undecided(e: Error) -> Error {
 
 fn profile_with(t: &impl Transport, p: Provider, bind_subject: bool) -> Result<Profile> {
     let request = match p {
+        Provider::Imap | Provider::Pop3 => return Err(Error::Unsupported),
         Provider::Gmail => Request::endpoint(p, Method::GET, &["profile"])?,
         Provider::Graph => Request::endpoint(p, Method::GET, &[])?
             .query("$select", "id,displayName,mail,userPrincipalName"),
@@ -140,6 +147,7 @@ fn profile_with(t: &impl Transport, p: Provider, bind_subject: bool) -> Result<P
     let v: Value = serde_json::from_slice(&transport::checked(t.execute(request)?)?)
         .map_err(|_| Error::Protocol)?;
     let profile = match p {
+        Provider::Imap | Provider::Pop3 => return Err(Error::Unsupported),
         Provider::Gmail => {
             let email = required(&v, "emailAddress")?.to_owned();
             // Workspace addresses can be reassigned. Get the immutable
@@ -301,6 +309,7 @@ impl<T: Transport> Client<T> {
 
     pub fn folders(&self) -> Result<Vec<Folder>> {
         match self.account.provider {
+            Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
             Provider::Gmail => self.gmail_folders(),
             Provider::Graph => self.graph_folders(),
         }
@@ -308,6 +317,7 @@ impl<T: Transport> Client<T> {
 
     pub fn backfill(&self, folder: &str, next: Option<&str>, limit: u16) -> Result<Page> {
         match self.account.provider {
+            Provider::Imap | Provider::Pop3 => self.receive(next, limit).map(|pair| pair.0),
             Provider::Gmail => self.gmail_list(None, next, limit.clamp(1, 100)),
             Provider::Graph => self.graph_delta(folder, next, limit.clamp(1, 100)),
         }
@@ -321,6 +331,9 @@ impl<T: Transport> Client<T> {
         limit: u16,
     ) -> Result<Page> {
         match self.account.provider {
+            Provider::Imap | Provider::Pop3 => {
+                self.receive(next.or(cursor), limit).map(|pair| pair.0)
+            }
             Provider::Gmail => {
                 self.gmail_history(cursor.ok_or(Error::Expired)?, next, limit.clamp(1, 100))
             }
@@ -345,6 +358,7 @@ impl<T: Transport> Client<T> {
         }
         let limit = limit.clamp(1, 100);
         let (page, limited) = match self.account.provider {
+            Provider::Imap | Provider::Pop3 => return Err(Error::Unsupported),
             Provider::Gmail => (self.gmail_list(Some(query), next, limit)?, false),
             Provider::Graph => self.graph_search(query, next, limit)?,
         };
@@ -357,17 +371,28 @@ impl<T: Transport> Client<T> {
 
     /// Loads one message. A placeholder means that its content is still unavailable.
     pub fn message(&self, id: &str) -> Result<Message> {
-        let message = match self.account.provider {
+        let mut message = match self.account.provider {
+            Provider::Imap | Provider::Pop3 => self.protocol()?.find(&self.account.id, id),
             Provider::Gmail => self.gmail_message(id),
             Provider::Graph => self.graph_message(id),
         }?;
+        if self.account.provider.is_standard() {
+            // Match the normal page path. A provider-local UID is not a thread.
+            message.thread_id.clear();
+        }
         Ok(coverage::Budget::default().admit(message))
     }
 
     pub fn mutate(&self, id: &str, op: &Mutation) -> Result<()> {
+        self.mutate_with_id(id, op).map(drop)
+    }
+
+    /// Moving a message between IMAP folders changes the server's UID.
+    pub fn mutate_with_id(&self, id: &str, op: &Mutation) -> Result<Option<String>> {
         match self.account.provider {
-            Provider::Gmail => self.gmail_mutate(id, op),
-            Provider::Graph => self.graph_mutate(id, op),
+            Provider::Imap | Provider::Pop3 => self.protocol()?.change(id, op),
+            Provider::Gmail => self.gmail_mutate(id, op).map(|()| None),
+            Provider::Graph => self.graph_mutate(id, op).map(|()| None),
         }
     }
 
@@ -382,6 +407,7 @@ impl<T: Transport> Client<T> {
     ) -> Result<RemoteDraft> {
         let raw = outgoing(&self.account, draft, parent, internet_id)?;
         match self.account.provider {
+            Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
             Provider::Gmail => self.gmail_save(draft, parent, raw, previous),
             Provider::Graph => self.graph_save(draft, internet_id, raw, previous),
         }
@@ -402,6 +428,7 @@ impl<T: Transport> Client<T> {
     pub fn find_drafts(&self, internet_id: &str) -> Result<Vec<RemoteDraft>> {
         let id = mime::message_id(internet_id)?;
         match self.account.provider {
+            Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
             Provider::Gmail => self.gmail_find(id),
             Provider::Graph => self.graph_find(id),
         }
@@ -411,6 +438,7 @@ impl<T: Transport> Client<T> {
     /// `None` means that it was sent, moved to trash or deleted.
     pub fn refresh_draft(&self, reference: &RemoteDraft) -> Result<Option<RemoteDraft>> {
         match self.account.provider {
+            Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
             Provider::Gmail => self.gmail_refresh(&reference.id),
             Provider::Graph => self.graph_refresh(&reference.id),
         }
@@ -422,6 +450,7 @@ impl<T: Transport> Client<T> {
     /// HTML becomes text, so saving the result removes its formatting.
     pub fn get_draft(&self, reference: &RemoteDraft) -> Result<Draft> {
         let draft = match self.account.provider {
+            Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
             Provider::Gmail => self.gmail_get(reference),
             Provider::Graph => self.graph_get(reference),
         }?;
@@ -432,6 +461,7 @@ impl<T: Transport> Client<T> {
     /// because a changed draft is kept and a missing one counts as deleted.
     pub fn delete_draft(&self, previous: &RemoteDraft) -> Result<()> {
         let result = match self.account.provider {
+            Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
             Provider::Gmail => self.gmail_delete(previous),
             Provider::Graph => self.graph_delete(previous),
         };
@@ -443,14 +473,35 @@ impl<T: Transport> Client<T> {
 
     /// Submits once. After `Ambiguous` the message may be on its way.
     pub fn send(&self, draft: &Draft, parent: Option<&Message>, internet_id: &str) -> Result<()> {
+        self.send_with_options(draft, parent, internet_id, &DeliveryOptions::default())
+    }
+
+    pub fn send_with_options(
+        &self,
+        draft: &Draft,
+        parent: Option<&Message>,
+        internet_id: &str,
+        options: &DeliveryOptions,
+    ) -> Result<()> {
         if [&draft.to, &draft.cc, &draft.bcc]
             .iter()
             .all(|s| s.trim().is_empty())
         {
             return Err(Error::Invalid);
         }
-        let raw = outgoing(&self.account, draft, parent, internet_id)?;
+        if self.account.provider.is_standard() {
+            if draft.account_id != self.account.id
+                || parent.is_some_and(|p| p.account_id != self.account.id)
+            {
+                return Err(Error::AccountMismatch);
+            }
+            return self
+                .protocol()?
+                .submit(&self.account, draft, parent, internet_id, options);
+        }
+        let raw = outgoing_with_options(&self.account, draft, parent, internet_id, options)?;
         let req = match self.account.provider {
+            Provider::Imap | Provider::Pop3 => return Err(Error::Unsupported),
             Provider::Gmail => self.gmail_send_request(draft, parent, raw)?,
             Provider::Graph => self.graph_send_request(raw)?,
         };
@@ -461,6 +512,7 @@ impl<T: Transport> Client<T> {
     pub fn reconcile(&self, internet_id: &str) -> Result<Option<String>> {
         let id = mime::message_id(internet_id)?;
         match self.account.provider {
+            Provider::Imap | Provider::Pop3 => Ok(None),
             Provider::Gmail => self.gmail_reconcile(id),
             Provider::Graph => self.graph_reconcile(id),
         }

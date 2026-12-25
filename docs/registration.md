@@ -167,7 +167,7 @@ All clients describe mail access and the local copy before sign-in. Verify the d
 
 ## Building with client IDs
 
-Keep the IDs in a private build environment. Google's [API terms](https://developers.google.com/terms) do not allow them in open source projects. Build the engine first with `scripts/build-rust.sh`. The commands below have not been run with real IDs.
+Keep the IDs in a private build environment. Google's [API terms](https://developers.google.com/terms) do not allow them in open source projects. Build the engine first with `scripts/build-rust.sh` for Apple and Android, or `native/windows/build-engine.ps1` on Windows. The commands below have not been run with real IDs.
 
 **macOS and iPhone** need different Google IDs. Use the pinned packages in `native/apple/Package.resolved` and the checked build script. From the repository root, export the Microsoft application ID and the ten-character development team ID. Supply the corresponding Google client ID for each target.
 
@@ -190,9 +190,10 @@ cd native/android
   -Pspoke.microsoftSignature="<Base64 SHA-1>"
 ```
 
-**Windows** produces an unsigned ZIP.
+**Windows** produces an unsigned ZIP. First build on Windows x64 as described in [Windows installation](windows-installation.md).
 
 ```sh
+pwsh -NoProfile -File native/windows/build-engine.ps1
 pwsh -NoProfile -File native/windows/build.ps1 -Distribution -GoogleClientId "<Windows client ID>" -MicrosoftClientId "<Microsoft client ID>"
 ```
 

@@ -1,0 +1,314 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+
+namespace Spoke.Desktop;
+
+// Read receipts and tracked images in mail that goes out. Remote images in received mail stay blocked whatever is chosen here.
+internal sealed partial class Workspace
+{
+    private const string LoadLimits = "A load doesn’t show who opened the message or whether it was read. " +
+        "Blocked or cached images, scanners and mail privacy proxies change the result.";
+    private readonly QuerySlot images = new();
+
+    private static string OnOff(bool on) => on ? "on" : "off";
+
+    private async Task<Grid> TrackingSetting(Account account)
+    {
+        string summary;
+        try
+        {
+            var now = await mail.Tracking(account).Status();
+            summary = $"Receipt requests {OnOff(now.Receipt)} · " + (now.Origin == null ? "No image service" : $"Tracked images {OnOff(now.Pixel)}\n{now.Origin}");
+        }
+        catch (MailException) { summary = "Unavailable"; }
+        return Setting("Image loads and read receipts", summary, Action("Manage", "Manage image loads and read receipts for " + account.Email, async () =>
+        {
+            await OpenTool(ShowTracking, account);
+            if (!closing && !MailShown && accounts.Contains(account)) await ShowSettings();
+        }));
+    }
+
+    private async Task ShowTracking(MailboxTool tool)
+    {
+        var client = tool.Store.Tracking(tool.Account);
+        var saved = await client.Status();
+        bool history = saved.Origin != null || (await client.Events()).Items.Length > 0;
+        if (!tool.Current()) return;
+
+        var receipt = new CheckBox { Content = "Ask for a read receipt", IsChecked = saved.Receipt };
+        var address = Input("Image service address (optional)");
+        (address.Text, address.PlaceholderText, address.IsSpellCheckEnabled) = (saved.Origin ?? "", "https://", false);
+        var image = new CheckBox { Content = "Add a tracked image", IsChecked = saved.SuggestsPixel };
+        var limits = Theme.Text(LoadLimits, Theme.Secondary);
+        void Fold() => image.Visibility = limits.Visibility = Shown(!string.IsNullOrWhiteSpace(address.Text));
+        address.TextChanged += (_, _) => Fold();
+        Fold();
+        var note = DialogNote();
+        var form = new ContentDialog
+        {
+            Title = "Image loads and read receipts", PrimaryButtonText = "Save", SecondaryButtonText = history ? "Tracked images…" : "", CloseButtonText = "Cancel",
+            Content = Column(8, ModelPage(Column(10, Theme.Text(tool.Email, Theme.Strong),
+                Theme.Text("For mail you send. A draft follows this until you choose differently in it. Remote images in mail you receive stay blocked."),
+                receipt, Theme.Text("Recipients or their mail app can decline. This needs no service.", Theme.Secondary),
+                address, Theme.Text("Spoke includes no image service. Enter one that you run or trust, or clear the address to remove it.", Theme.Secondary),
+                image, limits)), note)
+        };
+        var next = saved;
+        Accept(form, async () =>
+        {
+            next = saved.Change(address.Text, image.IsChecked == true, receipt.IsChecked == true);
+            // Another service, or none, has a confirmation of its own.
+            if (next.Origin == saved.Origin) await client.Configure(next, confirmed: true);
+        }, problem =>
+        {
+            Say(note, Explain(problem), InfoBarSeverity.Error);
+            if (problem is MailException { Code: "trackingAddress" }) address.Focus(FocusState.Programmatic);
+        });
+        while (tool.Current())
+        {
+            var result = await Show(form);
+            if (result == ContentDialogResult.None || !tool.Current()) return;
+            if (result == ContentDialogResult.Secondary) { await ShowImages(tool); continue; }
+            if (next.Origin != saved.Origin && !await ConfirmService(tool, client, saved, next)) continue;
+            // A draft that is open meanwhile shows its problems itself.
+            if (composer is Editing open && open.Account.Id == tool.Id)
+                try { await open.Session.Tracking.Reload(); }
+                catch (MailException) { }
+            Notify("Receipt and image settings saved.");
+            return;
+        }
+    }
+
+    // The only place that accepts a service. It shows the address as it will be stored, and Enter does not agree to it.
+    private async Task<bool> ConfirmService(MailboxTool tool, Mail.MailboxTracking client, TrackingSettings saved, TrackingSettings next)
+    {
+        var named = ModelText(next.Origin ?? saved.Origin!);
+        named.Style = Theme.Get<Style>(Theme.Strong);
+        var body = Column(10, Theme.Text(tool.Email), named);
+        void Add(string text) => body.Children.Add(Theme.Text(text));
+        if (next.Origin != null)
+        {
+            Add("Spoke registers an image there each time you send a message with one. The service sees when it is contacted and from which network address, " +
+                "by this PC and by anyone who loads the image. Spoke sends it no account, message text or recipient address.");
+            Add(LoadLimits);
+            Add($"Tracked images start {OnOff(next.Pixel)} and receipt requests {OnOff(next.Receipt)}. You can change both in every draft.");
+        }
+        if (saved.Origin != null)
+        {
+            Add(next.Origin == null ? "From now on mail goes out without a tracked image, including what waits in the Outbox."
+                : "Mail in the Outbox and drafts with a choice of their own go out without an image.");
+            Add($"Images already sent stay active at {saved.Origin} until you revoke them under Tracked images or they expire, after 14 days at most.");
+        }
+        if (next.Origin == null) Add($"Receipt requests stay {OnOff(next.Receipt)}.");
+        if (next.Sample) Add("Sample mail saves this setting and never contacts the service.");
+        var note = DialogNote();
+        var form = new ContentDialog
+        {
+            Title = next.Origin != null ? "Use this image service?" : "Remove this image service?", Content = Column(8, ModelPage(body), note),
+            PrimaryButtonText = next.Origin != null ? "Use service" : "Remove service", CloseButtonText = "Back", DefaultButton = ContentDialogButton.Close
+        };
+        Accept(form, () => client.Configure(next, confirmed: true), problem => Say(note, Explain(problem), InfoBarSeverity.Error));
+        return await Show(form) == ContentDialogResult.Primary;
+    }
+
+    // Results as this device knows them. Only Check now and Revoke ask the service, once each.
+    private async Task ShowImages(MailboxTool tool)
+    {
+        var history = new ImageHistory(tool.Store.Tracking(tool.Account));
+        await history.Load();
+        string? current = null;
+        string feedback = "";
+        while (tool.Current())
+        {
+            ImageEvent? doomed = null;
+            bool busy = false;
+            var rows = ToolList("Tracked images");
+            var note = DialogNote();
+            var window = new ContentDialog { Title = "Tracked images", CloseButtonText = "Done" };
+            Button check = null!, revoke = null!, more = null!;
+            ImageEvent? Chosen() => history.Items.ElementAtOrDefault(rows.SelectedIndex);
+
+            void Select()
+            {
+                var item = Chosen();
+                current = item?.EventId ?? current;
+                (check.IsEnabled, revoke.IsEnabled) = (item?.Checkable(Now) == true, item?.Revocable == true);
+            }
+
+            void Fill(bool enter = false)
+            {
+                var keep = current;
+                bool inside = HasFocus(rows);
+                rows.Items.Clear();
+                foreach (var (item, index) in history.Items.Select((e, i) => (e, i)))
+                    rows.Items.Add(ToolRow(Named(item.Subject), string.Join(" · ", new[]
+                    {
+                        When(item.CreatedAt), item.Result(When), item.Live(Now) ? "expires " + When(item.ExpiresAt) : null,
+                        history.Old(item) ? "last request failed, so this result is old" : null
+                    }.OfType<string>()), index));
+                rows.SelectedIndex = history.Items.Length == 0 ? -1 : Math.Max(0, Array.FindIndex(history.Items, e => e.EventId == keep));
+                Select();
+                if ((inside || enter) && rows.SelectedItem is Control row)
+                {
+                    rows.ScrollIntoView(row);
+                    rows.UpdateLayout();
+                    row.Focus(FocusState.Programmatic);
+                }
+                more.Visibility = Shown(history.More);
+            }
+
+            async Task Check(ImageEvent? seen)
+            {
+                if (busy || seen == null) return;
+                busy = true;
+                var source = images.Start();
+                Say(note, $"Asking {seen.Origin} once…");
+                try
+                {
+                    var latest = await history.Check(seen, source.Token);
+                    if (!images.Active(source)) return;
+                    Fill();
+                    Say(note, $"{Named(latest.Subject)}: {latest.Result(When)}.");
+                }
+                catch (MailException e) when (images.Active(source))
+                {
+                    Fill();
+                    Say(note, e.Message, InfoBarSeverity.Error, e.Code == "imageGone" ? null : Action("Try again", () => Check(seen), quiet: true));
+                }
+                // The dialog closed. The list shows what was stored the next time it opens.
+                catch (Exception) when (!images.Active(source)) { }
+                finally
+                {
+                    images.Finish(source);
+                    busy = false;
+                }
+            }
+
+            // Continues at the first of the rows that were added.
+            async Task More()
+            {
+                int before = history.Items.Length;
+                try
+                {
+                    await history.LoadMore();
+                    current = history.Items.ElementAtOrDefault(before)?.EventId ?? current;
+                    Fill(enter: true);
+                    if (!busy) Say(note, "");
+                }
+                catch (MailException e) { Say(note, e.Message, InfoBarSeverity.Error, Action("Try again", More, quiet: true)); }
+            }
+
+            check = Action("Check now", () => Check(Chosen()));
+            revoke = Action("Revoke…", Do(() => { doomed = Chosen(); window.Hide(); }));
+            more = Action("Load more", More, quiet: true);
+            rows.SelectionChanged += (_, _) => Select();
+            var intro = Column(6, Theme.Text(tool.Email, Theme.Strong),
+                Theme.Text("Images of the last 14 days, newest first, with the time of their first load. " + LoadLimits, Theme.Secondary));
+            var footer = Column(8, note);
+            if (history.Items.Length > 0) footer.Children.Insert(0, Line(check, revoke, more));
+            else intro.Children.Add(Theme.Text(tool.Account.Sample ? "No tracked images. Sample mail never contacts an image service." : "No tracked images."));
+            window.Content = ToolContent(intro, rows, footer);
+            Fill();
+            if (feedback.Length > 0) Say(note, feedback);
+            window.Opened += (_, _) => { if (rows.SelectedItem != null) rows.ScrollIntoView(rows.SelectedItem); };
+
+            await Show(window);
+            images.Cancel();
+            if (doomed == null || !tool.Current()) return;
+            feedback = await RevokeImage(history, doomed) ? $"{Named(doomed.Subject)}: the service confirmed the deletion." : "";
+        }
+    }
+
+    private async Task<bool> RevokeImage(ImageHistory history, ImageEvent item)
+    {
+        var note = DialogNote();
+        var form = new ContentDialog
+        {
+            Title = "Revoke this tracked image?", PrimaryButtonText = "Revoke", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
+            Content = Column(10, Theme.Text(Named(item.Subject), Theme.Strong),
+                Theme.Text($"Spoke asks {item.Origin} to delete its record of this image, including the time of the first load. Later loads aren’t recorded. " +
+                    (item.State is "reserved" or "unavailable" ? "If the message is sent again, it goes out without an image. " : "") +
+                    "This doesn’t recall the message and can’t be undone."), note)
+        };
+        Accept(form, () => history.Revoke(item), problem => Say(note, Explain(problem), InfoBarSeverity.Error));
+        return await Show(form) == ContentDialogResult.Primary;
+    }
+
+    // Null if that cannot be read.
+    private async Task<int?> LiveImages(Account account)
+    {
+        try { return (await mail.Tracking(account).Events(int.MaxValue)).Items.Count(e => e.Live(Now)); }
+        catch (MailException) { return null; }
+    }
+
+    // The choices of one draft, below its text. They stay out of the way until the mailbox has a service, the draft asks for a receipt
+    // or the menu opens them.
+    private (StackPanel Row, Action Open) DraftChoices(DraftTracking tracking)
+    {
+        CheckBox receipt = new() { Content = "Ask for a read receipt" }, image = new() { Content = "Add a tracked image" };
+        var note = Theme.Text("", Theme.Secondary);
+        AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
+        bool opened = false;
+
+        // The row itself says what went wrong.
+        async Task Try(Func<Task> work)
+        {
+            try { await work(); }
+            catch (MailException) { }
+        }
+        var again = Action("Try again", () => Try(tracking.Unsaved ? tracking.Flush : tracking.Load), quiet: true);
+        var row = Column(4, Line(receipt, image), note, again);
+
+        void Render()
+        {
+            var now = tracking.Current;
+            bool stuck = tracking.Problem != null && (tracking.Unsaved || now == null);
+            row.Visibility = Shown(opened || tracking.Problem != null || now is { Origin: not null } or { Receipt: true });
+            receipt.IsEnabled = image.IsEnabled = now != null;
+            (receipt.IsChecked, image.IsChecked) = (now?.Receipt == true, now?.Pixel == true);
+            image.Visibility = Shown(now?.Origin != null);
+            again.Visibility = Shown(stuck);
+            var text = string.Join(' ', new[]
+            {
+                tracking.Problem?.Message,
+                tracking.Unsaved && stuck ? "The message can’t be sent before that." : null,
+                now is { Receipt: true } ? "Recipients can decline the receipt." : null,
+                now is { Pixel: true } ? $"The image comes from {now.Origin}. {LoadLimits}" : null,
+                opened && now is { Origin: null } ? "Tracked images need an image service. You can add one for this mailbox in Settings." : null
+            }.OfType<string>());
+            if (note.Text != text || text.Length == 0) SetNote(note, text);
+        }
+
+        // Each box answers only for itself and only to a difference, so showing the stored choices never counts as making one.
+        void Connect(CheckBox box, Func<TrackingSettings, bool> get, Func<bool, Task> choose)
+        {
+            async void Toggled(object sender, RoutedEventArgs e)
+            {
+                bool on = box.IsChecked == true;
+                if (tracking.Current is TrackingSettings now && get(now) != on) await Run(() => Try(() => choose(on)));
+            }
+            box.Checked += Toggled;
+            box.Unchecked += Toggled;
+        }
+        Connect(receipt, s => s.Receipt, on => tracking.Choose(receipt: on));
+        Connect(image, s => s.Pixel, on => tracking.Choose(pixel: on));
+        tracking.Changed += Render;
+        Render();
+        return (row, () =>
+        {
+            opened = true;
+            Render();
+            Enter(receipt.IsEnabled ? receipt : again);
+        });
+    }
+
+    // What the confirmation says besides the recipients and files.
+    private static IEnumerable<string> Requests(TrackingSettings? asks)
+    {
+        if (asks == null) yield return new MailException("trackingUnknown").Message;
+        if (asks?.Receipt == true) yield return "Asks for a read receipt";
+        if (asks?.Pixel == true) yield return "Adds a tracked image from " + asks.Origin;
+    }
+}

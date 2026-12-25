@@ -1,0 +1,322 @@
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using Windows.Storage;
+using Windows.Storage.Pickers;
+using Path = System.IO.Path;
+using TextRun = Microsoft.UI.Xaml.Documents.Run;
+
+namespace Spoke.Desktop;
+
+// The message: a centered page in place of the list, or the pane beside it.
+internal sealed partial class Workspace
+{
+    private readonly CommandBar commands = Toolbar();
+    private readonly StackPanel reader = new() { Spacing = 20 };
+    private readonly ScrollViewer reading = new() { Padding = new(16, 12, 16, 32), IsTabStop = true };
+    private readonly Rectangle edge = new() { Style = Theme.Get<Style>("LineStyle"), VerticalAlignment = VerticalAlignment.Top };
+    private readonly RowDefinition composeRow = new() { Height = new(0) }, readingRow = new();
+    private readonly QuerySlot threads = new();
+    private Button back = null!;
+    private AppBarButton star = null!, unread = null!, dismiss = null!, undo = null!;
+    private AppBarButton[] conversation = [], single = [];
+    private Entry? shown;
+
+    private void BuildReader()
+    {
+        AutomationProperties.SetName(readerPane, "Message");
+        AutomationProperties.SetLandmarkType(readerPane, AutomationLandmarkType.Main);
+        var reply = Command("Reply", "\uE8CA", "R", () => Compose(ComposeMode.Reply));
+        var replyAll = Command("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
+        var forward = Command("Forward", "\uE89C", "F", () => Compose(ComposeMode.Forward));
+        var archive = Command("Archive", "\uE7B8", "E", Archive);
+        var trash = Command("Move to trash", "\uE74D", "Delete", Trash);
+        dismiss = Command("Dismiss reminder", "\uE711", "", DismissReminder);
+        star = Command("Star", "\uE734", "S", ToggleStar);
+        unread = Command("Mark as read", "\uE8C3", "U", ToggleRead);
+        var snooze = Choices("Snooze", "\uE708", SnoozeChoices());
+        var category = Choices("Category", "\uE8FD", CategoryChoices());
+        var label = Choices("Label", "\uE8EC", LabelChoices());
+        var cleanup = Command("Sender cleanup…", "\uE8C6", "", CleanupSender);
+        var inbox = Command("Move to inbox", "\uE715", "", ToInbox);
+        var summarize = Command("Summarize", "\uE8D2", "", Summarize);
+        undo = Command("Undo", "\uE7A7", "Z", Undo);
+        Fill(commands, [reply, replyAll, forward, archive, trash, dismiss], [star, unread, snooze, category, label, cleanup, inbox, summarize, undo]);
+        conversation = [reply, replyAll, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
+        single = [reply, replyAll, forward, cleanup, summarize];
+        back = IconButton("\uE72B", "Back to the list", "Esc");
+        back.Click += (_, _) => Return();
+        commands.Content = back;
+
+        reading.Content = reader;
+        readerPane.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        readerPane.RowDefinitions.Add(composeRow);
+        readerPane.RowDefinitions.Add(readingRow);
+        Place(readerPane, commands, 0);
+        Place(readerPane, reading, 2);
+        Place(readerPane, edge, 2);
+        UpdateCommands();
+    }
+
+    private static AppBarButton Choices(string label, string glyph, MenuFlyoutItem[] items)
+    {
+        var flyout = new MenuFlyout();
+        foreach (var item in items) flyout.Items.Add(item);
+        return new() { Label = label, Icon = Theme.Icon(glyph), Flyout = flyout };
+    }
+
+    private void UpdateCommands()
+    {
+        var rows = Targets.Where(r => r.Thread != null).ToArray();
+        foreach (var button in conversation) button.Visibility = Shown(rows.Length > 0);
+        foreach (var button in single) button.IsEnabled = rows.Length == 1;
+        dismiss.Visibility = Shown(rows is [{ Source: Reminder }]);
+        undo.IsEnabled = last != null;
+        Relabel(star, StarLabel(rows));
+        Relabel(unread, ReadLabel(rows));
+    }
+
+    // The row becomes the selection, its message opens, and the focus moves there.
+    private async Task OpenEntry(Entry row)
+    {
+        bool open = composer is Editing editing ? row.Source is DraftRow && editing.Session.Current.Id == row.Key.Id : panes && shown?.Key == row.Key;
+        if (!open)
+        {
+            Quietly(() => Choose(row));
+            if (!await Read(row)) return;
+        }
+        ShowDetail(true);
+        if (composer != null) Enter(composer.Body);
+        else
+        {
+            if (!open && row.Thread != null) ShowNewest();
+            Enter(reading);
+        }
+    }
+
+    // False means that an unsaved draft stays open instead, or that a later row took over.
+    private async Task<bool> Read(Entry? entry)
+    {
+        if (!await Leave())
+        {
+            if (panes) Quietly(() => list.SelectedItem = Rows.FirstOrDefault(r => r.Key == shown?.Key));
+            return false;
+        }
+        var source = threads.Start();
+        try
+        {
+            bool same = entry != null && entry.Key == shown?.Key;
+            shown = entry;
+            if (!same) reader.Children.Clear();
+            UpdateCommands();
+            int selected = list.SelectedItems.Count;
+            if (entry == null || (panes && selected > 1))
+            {
+                reader.Children.Clear();
+                reader.Children.Add(Theme.Text(selected > 1 ? $"{selected} selected" : "Nothing selected", Theme.Secondary));
+            }
+            else if (entry.Source is DraftRow row) await Edit(await mail.OpenDraft(row.AccountId, row.Id, source.Token), source: source);
+            else if (entry.Source is Outgoing item) ShowOutgoing(item);
+            else if (entry.Thread is ThreadKey key)
+            {
+                var messages = await Messages(key, source.Token);
+                if (!threads.Active(source)) return false;
+                shown = entry with { Unread = messages.Any(m => m.Unread), Starred = messages.Any(m => m.Starred) };
+                UpdateCommands();
+                ShowThread(messages, Note(entry));
+                if (panes && !same) ShowNewest();
+            }
+            return threads.Active(source);
+        }
+        catch (Exception) when (!threads.Active(source)) { return false; }
+        finally { threads.Finish(source); }
+    }
+
+    private async Task<Message[]> Messages(ThreadKey key, CancellationToken ct = default)
+    {
+        try { return await mail.Thread(key, ct); }
+        // The engine answers this way for a conversation it no longer has.
+        catch (MailException e) when (e.Code == "unavailable") { return []; }
+    }
+
+    // Why a conversation is listed here, where the view alone does not say it.
+    private string Note(Entry entry) => entry.Source switch
+    {
+        Reminder reminder => "Reminder for " + When(reminder.Due),
+        Row row when Categories.Contains(place) && Query == "" => row.Reason,
+        _ => ""
+    };
+
+    private void ShowThread(Message[] messages, string note = "", bool below = false)
+    {
+        bool inside = HasFocus(reader);
+        reader.Children.Clear();
+        if (messages.Length == 0) reader.Children.Add(Theme.Text("This conversation is no longer on this device.", Theme.Secondary));
+        else
+        {
+            AutomationProperties.SetName(reading, Named(messages[^1].Subject));
+            // Below a reply, the subject is already in the reply.
+            if (!below) reader.Children.Add(Header(messages[^1].Subject, Owner(messages[^1].AccountId), note));
+            foreach (var message in messages)
+            {
+                if (reader.Children.Count > (below ? 0 : 1)) reader.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle") });
+                reader.Children.Add(MessagePanel(message));
+            }
+        }
+        if (inside) Enter(reading);
+    }
+
+    // A long conversation opens at its newest message. The older ones are above it.
+    private void ShowNewest()
+    {
+        reading.UpdateLayout();
+        double top = reader.Children.Count > 2 ? reader.Children[^1].TransformToVisual(reader).TransformPoint(default).Y : 0;
+        reading.ChangeView(null, top, null, true);
+    }
+
+    private StackPanel Header(string subject, Account owner, string note = "")
+    {
+        var name = Theme.Text(Named(subject), Theme.Heading);
+        name.IsTextSelectionEnabled = true;
+        var header = Column(4, name);
+        if (accounts.Length > 1) header.Children.Add(Theme.Text(owner.Email, Theme.MailboxStyle(owner)));
+        if (note.Length > 0) header.Children.Add(Theme.Text(note, Theme.Secondary));
+        return header;
+    }
+
+    private StackPanel MessagePanel(Message message)
+    {
+        var from = Theme.Text(message.SenderName.Length > 0 && message.SenderName != message.From
+            ? $"{message.SenderName} <{message.From}>" : message.From, Theme.Strong);
+        var head = new Grid { ColumnSpacing = 12 };
+        head.ColumnDefinitions.Add(new());
+        head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        Place(head, from, 0);
+        Place(head, Theme.Text(When(message.At), Theme.Secondary), 0, 1);
+        var panel = Column(4, head, Theme.Text("To " + string.Join(", ", message.To), Theme.Secondary));
+        if (message.Cc.Length > 0) panel.Children.Add(Theme.Text("Cc " + string.Join(", ", message.Cc), Theme.Secondary));
+        if (message.Bcc is { Length: > 0 } hidden) panel.Children.Add(Theme.Text("Bcc " + string.Join(", ", hidden), Theme.Secondary));
+        var notice = message.PrivacyNotice();
+        if (notice.Length > 0)
+        {
+            var privacy = Theme.Text(notice, Theme.Secondary);
+            privacy.TextWrapping = TextWrapping.Wrap;
+            panel.Children.Add(privacy);
+        }
+        panel.Children.Add(BodyText(message));
+        foreach (var (file, index) in message.Attachments.Select((a, i) => (a, i)))
+        {
+            var save = Action("Save " + file.Name, () => Download(message, index), quiet: true);
+            // The label lines up with the text above it.
+            save.Margin = new(-12, 0, 0, 0);
+            panel.Children.Add(save);
+        }
+        return panel;
+    }
+
+    // A single selection across the whole message. Even addresses and markup are just text.
+    private static TextBlock BodyText(Message message)
+    {
+        var body = Theme.Text("");
+        body.IsTextSelectionEnabled = true;
+        body.TextWrapping = TextWrapping.Wrap;
+        body.Margin = new(0, 10, 0, 4);
+        FontFamily? code = null, quote = null;
+        foreach (var (text, style) in message.BodyParts())
+        {
+            var run = new TextRun { Text = text };
+            if ((style & BodyRun.Heading) != 0)
+            {
+                run.FontSize = body.FontSize * 1.25;
+                run.FontWeight = FontWeights.SemiBold;
+            }
+            if ((style & BodyRun.Bold) != 0) run.FontWeight = FontWeights.Bold;
+            if ((style & BodyRun.Italic) != 0) run.FontStyle = Windows.UI.Text.FontStyle.Italic;
+            if ((style & BodyRun.Monospace) != 0) run.FontFamily = code ??= new FontFamily("Consolas");
+            else if ((style & BodyRun.Quote) != 0) run.FontFamily = quote ??= new FontFamily("Georgia");
+            body.Inlines.Add(run);
+        }
+        return body;
+    }
+
+    private void ShowOutgoing(Outgoing item)
+    {
+        Button edit = Action("Edit message", () => Reopen(item)), sent = Action("Open Sent", () => Go(View.Sent)),
+            again = Action("Edit again…", () => Abandon(item)),
+            retry = Action("Try again", async () => { await mail.Retry(item.AccountId); pump.Request(); await Sync(); await Load(reread: true); });
+        var (text, actions) = item.State switch
+        {
+            "queued" => ($"Waiting on this device. It leaves {(item.Due <= Now ? "as soon as Spoke is online" : When(item.Due))}.", new[] { edit }),
+            "sending" => ("Spoke is handing this message to the mail provider. It can no longer be changed.", []),
+            "uncertain" => ("The provider didn’t confirm delivery. Check Sent first. Spoke won’t send it a second time on its own.", [sent, again]),
+            "failed" => ("The provider didn’t accept this message. Nothing was sent.", [edit, retry]),
+            "submitted" => ("The mail provider accepted this message.", [sent]),
+            _ => (item.State, Array.Empty<Button>())
+        };
+        bool inside = HasFocus(reader);
+        reader.Children.Clear();
+        AutomationProperties.SetName(reading, Named(item.Subject));
+        reader.Children.Add(Header(item.Subject, Owner(item.AccountId)));
+        reader.Children.Add(Theme.Text(text));
+        if (actions.Length > 0) reader.Children.Add(Line(actions));
+        if (inside) Enter(reading);
+    }
+
+    private async Task Reopen(Outgoing item)
+    {
+        var draft = await mail.CancelSend(item.AccountId, item.DraftId);
+        if (draft.AccountId != item.AccountId || draft.Id != item.DraftId) throw new MailException("wrongAccount");
+        last = null;
+        await Rewrite(draft);
+    }
+
+    // The provider may have the message already, so nothing here happens without a warning.
+    private async Task Abandon(Outgoing item)
+    {
+        var issues = await mail.DeliveryIssues(item.AccountId);
+        if (issues.Uncertain.FirstOrDefault(s => s.DraftId == item.DraftId) is not UncertainSend send)
+        {
+            await Load(reread: true);
+            Notify("The delivery state of this message just changed.");
+            return;
+        }
+        if (!await Ask("Edit this message again?", "The provider may already have delivered it. Check Sent first. Sending it again can deliver a second copy.",
+            "Edit again", safe: false)) return;
+        await mail.Abandon(item.AccountId, item.DraftId, send.InternetId);
+        await Rewrite(await mail.OpenDraft(item.AccountId, item.DraftId));
+    }
+
+    private async Task Rewrite(Draft draft)
+    {
+        var origin = Under;
+        await CountOutbox();
+        await Load();
+        await Edit(draft, origin);
+    }
+
+    // Known document types keep their extension and Windows is told where they came from. Anything else is saved as plain data.
+    private static readonly HashSet<string> Documents = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".pdf", ".txt", ".csv", ".ics", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".zip"
+    };
+
+    private async Task Download(Message message, int index)
+    {
+        var name = string.Concat(message.Attachments[index].Name.Split(Path.GetInvalidFileNameChars()));
+        var extension = Path.GetExtension(name);
+        var type = Documents.Contains(extension) ? extension : ".bin";
+        var picker = new FileSavePicker { SuggestedFileName = Path.GetFileNameWithoutExtension(name) is { Length: > 0 } stem ? stem : "Attachment" };
+        picker.FileTypeChoices.Add(type == ".bin" ? "Binary file" : type[1..].ToUpperInvariant() + " file", new List<string> { type });
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+        if (await picker.PickSaveFileAsync() is not StorageFile file) return;
+        var attachment = await mail.Attachment(message.AccountId, message.Id, index);
+        await FileIO.WriteBytesAsync(file, await Task.Run(() => Convert.FromBase64String(attachment.Data)));
+        try { await File.WriteAllTextAsync(file.Path + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n"); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { }
+        Notify("Attachment saved.");
+    }
+}

@@ -24,10 +24,18 @@ internal sealed partial class App : Application, IXamlMetadataProvider
     [STAThread]
     private static void Main()
     {
+#if SPOKE_BENCHMARK
+        BenchmarkRun.Entered = BenchmarkClock.Now;
+        using var mutex = new Mutex(true, @"Local\SpokeMail.Benchmark", out bool first);
+#else
         using var mutex = new Mutex(true, @"Local\SpokeMail.Desktop", out bool first);
+#endif
         if (!first) return;
         NativeLibrary.SetDllImportResolver(typeof(Mail).Assembly, (name, _, _) =>
             name == "spoke" ? NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "spoke.dll")) : 0);
+#if SPOKE_BENCHMARK
+        if (!BenchmarkRun.Read(Environment.GetCommandLineArgs()[1..])) return;
+#endif
         WinRT.ComWrappersSupport.InitializeComWrappers();
         Start(context =>
         {
@@ -40,10 +48,21 @@ internal sealed partial class App : Application, IXamlMetadataProvider
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         Theme.Apply(Resources);
+#if SPOKE_BENCHMARK
+        var root = BenchmarkRun.Current.Root;
+#else
         var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SpokeMail");
+#endif
         window = new Workspace(new Vault(root,
             (data, purpose) => ProtectedData.Protect(data, purpose, DataProtectionScope.CurrentUser),
-            (data, purpose) => ProtectedData.Unprotect(data, purpose, DataProtectionScope.CurrentUser)));
+            (data, purpose) => ProtectedData.Unprotect(data, purpose, DataProtectionScope.CurrentUser)),
+#if SPOKE_BENCHMARK
+            null);
+#else
+            new WindowsAlerts(root));
+#endif
+        var icon = Path.Combine(AppContext.BaseDirectory, "Spoke.ico");
+        if (File.Exists(icon)) window.AppWindow.SetIcon(icon);
         if (AppWindowTitleBar.IsCustomizationSupported())
             window.AppWindow.TitleBar.PreferredTheme = TitleBarTheme.UseDefaultAppMode;
         window.Activate();

@@ -21,6 +21,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
     public Draft Current { get; private set; } = draft;
     public long Saved { get; private set; } = draft.Revision;
     public bool Dirty => Saved < Current.Revision;
+    public DraftTracking Tracking { get; } = new(mail, draft.AccountId, draft.Id);
 
     // Raised for every edit, however it was noticed. Autosave starts here.
     public event Action? Changed;
@@ -43,7 +44,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
     }
 
     // WinUI text boxes keep line breaks as \r. A single-line box drops everything after one.
-    private static string Plain(string text, bool lines)
+    internal static string Plain(string text, bool lines = true)
     {
         text = text.Replace("\r\n", "\n").Replace('\r', '\n');
         return lines ? text : text.Replace('\n', ' ');
@@ -72,6 +73,14 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
         if (locked) return;
         Change(change(Current));
         Refresh();
+    }
+
+    // Puts a snippet where the cursor is. The control inserts it, so its own undo takes it back.
+    public void Insert(Snippet snippet, Action<string> put)
+    {
+        if (snippet.AccountId != Current.AccountId) throw new MailException("wrongAccount");
+        put(snippet.Text.Replace('\n', '\r'));
+        Capture();
     }
 
     private void Refresh()
@@ -142,6 +151,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
         var fresh = await Blank(mail, mine, sender);
         Current = Current with { Id = fresh.Id, Revision = fresh.Revision + 1 };
         Saved = fresh.Revision;
+        Tracking.Move(fresh.Id);
         Copied?.Invoke();
     }
 
@@ -159,8 +169,8 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
             ? fresh : throw new MailException("wrongAccount");
     }
 
-    // The confirmation named this exact draft. Send nothing else.
-    public Task<Outgoing> Queue(Draft confirmed) => Finish(async () =>
+    // The confirmation named this exact draft, and what it asks for if that was known. Send nothing else.
+    public Task<Outgoing> Queue(Draft confirmed, TrackingSettings? asks = null) => Finish(async () =>
     {
         if (Current != confirmed) throw new MailException("changed");
         Attachments.Check(Current);
@@ -168,7 +178,10 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
         var id = Current.Id;
         await Write();
         if (Current.Id != id) throw new MailException("changed");
-        return await mail.Queue(Current);
+        // The engine takes the choices it has stored, so an unsaved one stops here.
+        await Tracking.Flush();
+        if (asks != null && Tracking.Current != asks) throw new MailException("changed");
+        return await mail.Queue(Current, Sender);
     });
 
     public Task Discard() => Finish(async () =>
@@ -182,9 +195,9 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
     {
         Capture();
         await writes.WaitAsync();
-        locked = true;
+        locked = Tracking.Locked = true;
         try { return await work(); }
-        catch { locked = false; throw; }
+        catch { locked = Tracking.Locked = false; throw; }
         finally { writes.Release(); }
     }
 
@@ -223,7 +236,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
             {
                 Draft applied;
                 try { applied = await mail.ApplySuggestion(original, id, editedBody); }
-                catch (MailException e) when (e.Code is "conflict" or "invalid" or "denied" or "unavailable") { return false; }
+                catch (MailException e) when (e.Code is "conflict" or "invalid" or "suggestionsOff" or "unavailable") { return false; }
                 if (applied.Id != original.Id || applied.AccountId != original.AccountId) throw new MailException("wrongAccount");
                 Capture();
                 if (Current != original)
@@ -233,10 +246,10 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
                     await Write();
                     return false;
                 }
-                body = applied.Body;
-                Current = original with { Body = body, Revision = Math.Max(applied.Revision, original.Revision + 1) };
+                Current = original with { Body = applied.Body, Revision = Math.Max(applied.Revision, original.Revision + 1) };
             }
-            else Change(Current with { Body = body });
+            // The text that was reviewed is the text that gets stored, however the engine combined it.
+            Change(Current with { Body = body });
             Refresh();
             await Write();
             return true;
@@ -249,5 +262,29 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
         if (proposal.Result.ProposalId is not string id) return;
         try { await mail.CancelSuggestion(proposal.Original.AccountId, id); }
         catch (MailException) { }
+    }
+
+    // A model check consumes the proposal but does not save it. Keep normal editing and autosave
+    // live while it runs, then compare the controls again before replacing just the reviewed body.
+    public async Task<bool> ApplyModel(Mail.Endpoints endpoints, Draft original, ModelProposal proposal,
+        string? message, CancellationToken ct)
+    {
+        await writes.WaitAsync(ct);
+        try
+        {
+            Capture();
+            if (locked || Current != original) return false;
+            if (!proposal.Text.StartsWith(proposal.Message, StringComparison.Ordinal)) return false;
+            var expected = message == null ? proposal.Text : message + proposal.Text[proposal.Message.Length..];
+            var result = await endpoints.Check(Current, proposal, message, ct);
+            Capture();
+            if (ct.IsCancellationRequested || Current != original || result.Body != expected ||
+                result.Revision != checked(original.Revision + 1) || result with { Body = original.Body,
+                    Revision = original.Revision, Attachments = original.Attachments } != original ||
+                !result.Attachments.SequenceEqual(original.Attachments)) return false;
+            Edit(d => d with { Body = result.Body });
+            return true;
+        }
+        finally { writes.Release(); }
     }
 }

@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text.Json;
 
 namespace Spoke;
 
@@ -7,10 +8,14 @@ internal static class Native
 {
     const string Lib = "spoke";
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nint spoke_build();
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern ulong spoke_open([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string key);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern nint spoke_call(ulong handle, ulong id, [MarshalAs(UnmanagedType.LPUTF8Str)] string json);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, EntryPoint = "spoke_call")]
+    internal static extern nint CallBytes(ulong handle, ulong id, [In] byte[] json);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void spoke_cancel(ulong handle, ulong id);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
@@ -23,15 +28,17 @@ internal static class Native
 internal interface IEngine
 {
     string Call(ulong id, string json);
+    string CallBytes(ulong id, byte[] json);
     void Cancel(ulong id);
     void Close();
 }
 
 internal sealed class NativeEngine(ulong handle) : IEngine
 {
-    public string Call(ulong id, string json)
+    public string Call(ulong id, string json) => Result(Native.spoke_call(handle, id, json));
+    public string CallBytes(ulong id, byte[] json) => Result(Native.CallBytes(handle, id, json));
+    private static string Result(nint ptr)
     {
-        nint ptr = Native.spoke_call(handle, id, json);
         if (ptr == 0) throw new MailException("internal");
         try { return Marshal.PtrToStringUTF8(ptr) ?? throw new MailException("internal"); }
         finally { Native.spoke_free(ptr); }
@@ -40,7 +47,7 @@ internal sealed class NativeEngine(ulong handle) : IEngine
     public void Close() => Native.spoke_close(handle);
 }
 
-public sealed class Mail : IAsyncDisposable
+public sealed partial class Mail : IAsyncDisposable
 {
     private readonly IEngine engine;
     private readonly Lock gate = new();
@@ -62,6 +69,12 @@ public sealed class Mail : IAsyncDisposable
         {
             try
             {
+#if SPOKE_BENCHMARK
+                const string expected = "spoke.v1.benchmark";
+#else
+                const string expected = "spoke.v1.mail";
+#endif
+                if (Marshal.PtrToStringUTF8(Native.spoke_build()) != expected) throw new MailException("native");
                 var h = Native.spoke_open(path, Convert.ToBase64String(copy));
                 return h == 0 ? throw new MailException("storage") : new Mail(new NativeEngine(h));
             }
@@ -70,9 +83,13 @@ public sealed class Mail : IAsyncDisposable
     }
 
     // Stale results are dropped, except when the engine has already stored something the caller must know about.
-    private async Task<T> Call<T>(object request, CancellationToken token = default, SemaphoreSlim? lane = null, bool stored = false)
+    private async Task<T> Call<T>(object request, CancellationToken token = default, SemaphoreSlim? lane = null, bool stored = false,
+        bool sensitive = false)
     {
         ulong id;
+#if SPOKE_BENCHMARK
+        var timing = new BenchmarkCall();
+#endif
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(closing != null, this);
@@ -92,12 +109,31 @@ public sealed class Mail : IAsyncDisposable
                 {
                     data = await Task.Run(() =>
                     {
-                        string json = Wire.Encode(request);
+#if SPOKE_BENCHMARK
+                        timing.Start();
+#endif
                         using var cancel = ct.Register(() => cancellation = Task.Run(() => engine.Cancel(id)));
                         ct.ThrowIfCancellationRequested();
-                        string result = engine.Call(id, json);
+                        string result;
+                        if (sensitive) result = Wire.CallBytes(engine, id, request, ct);
+                        else
+                        {
+                            string json = Wire.Encode(request);
+#if SPOKE_BENCHMARK
+                            timing.Encode(json);
+#endif
+                            ct.ThrowIfCancellationRequested();
+                            result = engine.Call(id, json);
+                        }
+#if SPOKE_BENCHMARK
+                        timing.Return();
+#endif
                         if (!stored) ct.ThrowIfCancellationRequested();
+#if SPOKE_BENCHMARK
+                        return timing.Finish(Wire.Decode<T>(result), result);
+#else
                         return Wire.Decode<T>(result);
+#endif
                     }, ct).ConfigureAwait(false);
                 }
                 finally { await cancellation.ConfigureAwait(false); }
@@ -111,6 +147,13 @@ public sealed class Mail : IAsyncDisposable
             lock (gate)
                 if (--pending == 0 && closing != null) drained.TrySetResult();
         }
+    }
+
+    // The engine says "denied" both here and when a provider refuses access to mail. Only here do suggestions have to be turned on.
+    private async Task<T> Assist<T>(object request, CancellationToken token = default, SemaphoreSlim? lane = null)
+    {
+        try { return await Call<T>(request, token, lane).ConfigureAwait(false); }
+        catch (MailException e) when (e.Code == "denied") { throw new MailException("suggestionsOff"); }
     }
 
     public ValueTask DisposeAsync()
@@ -132,6 +175,8 @@ public sealed class Mail : IAsyncDisposable
     }
 
     public Task<Account[]> Accounts() => Call<Account[]>(new { op = "accounts" });
+    // Used for new drafts. Existing drafts keep the signature they have.
+    public Task<Account> SetSignature(string accountId, string text) => Call<Account>(new { op = "signature", accountId, text }, lane: edits);
     public Task<Account[]> Sample() => Call<Account[]>(new { op = "sample" }, lane: edits);
     public Task<MailPage> List(string? accountId = null, View view = View.Inbox, string? query = null,
         int limit = 50, int offset = 0, CancellationToken ct = default) =>
@@ -149,33 +194,84 @@ public sealed class Mail : IAsyncDisposable
         Call<Draft>(new { op = "compose", accountId, mode, threadId, sender }, lane: edits);
     public Task<string> Identity(Draft draft) => Call<string>(new { op = "identity", draft.AccountId, draft });
     public Task<Draft> Save(Draft draft) => Call<Draft>(new { op = "save", draft }, lane: edits);
-    public Task<Draft[]> Drafts(string? accountId = null) => Call<Draft[]>(new { op = "drafts", accountId });
+    public Task<DraftPage> Drafts(string? accountId = null, int limit = 50, int offset = 0, CancellationToken ct = default) =>
+        Call<DraftPage>(new { op = "draftRows", accountId, limit, offset }, ct);
+    public Task<Draft> OpenDraft(string accountId, string draftId, CancellationToken ct = default) =>
+        Call<Draft>(new { op = "openDraft", accountId, draftId }, ct);
+    public Task<DeliveryIssues> DeliveryIssues(string accountId, CancellationToken ct = default) =>
+        Call<DeliveryIssues>(new { op = "deliveryIssues", accountId }, ct);
+    // The upload itself happens in the next sync.
+    public Task RetryDraft(string accountId, string draftId) => Call<Unit>(new { op = "retryDraft", accountId, draftId }, lane: edits);
+    // For a draft that was also changed at the provider. The other version stays, and this one continues as a draft of its own.
+    public Task<Draft> KeepLocal(string accountId, string draftId) => Call<Draft>(new { op = "keepLocal", accountId, draftId }, lane: edits);
+    // Returns an unconfirmed message to editing. It may already have arrived, so the user must confirm this first.
+    public Task Abandon(string accountId, string draftId, string internetId) =>
+        Call<JsonElement>(new { op = "abandon", accountId, draftId, internetId, confirmed = true }, lane: edits);
     public Task Discard(string accountId, string draftId) => Call<Unit>(new { op = "discard", accountId, draftId }, lane: edits);
-    public Task<Outgoing> Queue(Draft draft) => Call<Outgoing>(new { op = "queue", draft }, lane: edits);
+    public Task<Outgoing> Queue(Draft draft, string? sender = null) => Call<Outgoing>(new { op = "queue", draft, sender }, lane: edits);
     public Task<Outgoing[]> Outbox(string? accountId = null) => Call<Outgoing[]>(new { op = "outbox", accountId });
     public Task<Draft> CancelSend(string accountId, string draftId) =>
         Call<Draft>(new { op = "cancelSend", accountId, draftId }, lane: edits);
     public Task Tick() => Call<Unit>(new { op = "tick" }, lane: edits);
     public Task<Changes> Changes(long since) => Call<Changes>(new { op = "changes", since });
-    public Task Remove(string accountId, bool discardUnsent = false) =>
-        Call<Unit>(new { op = "remove", accountId, discardUnsent }, lane: edits);
+    // Removing can also withdraw a sign-in at its provider, which takes as long as the network does. It shares the lane of
+    // sync, so edits go on meanwhile. The caller still has to delete the stored credential, even if the window is closing.
+    public async Task Remove(string accountId, bool discardUnsent = false)
+    {
+        await endpointChanges.WaitAsync().ConfigureAwait(false);
+        try { await Call<Unit>(new { op = "remove", accountId, discardUnsent }, lane: refresh, stored: true).ConfigureAwait(false); }
+        finally { endpointChanges.Release(); }
+    }
     public Task<Account> Connect(Provider provider, string token, string? expectedId, CancellationToken ct = default) =>
         Call<Account>(new { op = "connect", provider, token, expectedId }, ct, refresh, stored: true);
     public Task<SyncPage> Sync(string accountId, string token, CancellationToken ct = default) =>
         Call<SyncPage>(new { op = "sync", accountId, token }, ct, refresh);
+    // What the engine knows about the provider of an address. Nothing connects yet.
+    public Task<MailSettings> MailSettings(string email) => Call<MailSettings>(new { op = "mailSettings", email });
+    // For IMAP and POP3. The engine signs in at both servers before it stores anything.
+    public Task<Account> ConnectStandard(MailServerSettings settings, string appPassword, string? expectedId, CancellationToken ct = default) =>
+        Call<Account>(new { op = "connectStandard", settings, appPassword, expectedId }, ct, refresh, stored: true);
+    public Task<MailServerSettings> ServerSettings(string accountId) => Call<MailServerSettings>(new { op = "serverSettings", accountId });
+    public Task<SyncPage> SyncStandard(string accountId, string appPassword, bool background = false, CancellationToken ct = default) =>
+        Call<SyncPage>(new { op = "syncStandard", accountId, appPassword, background }, ct, refresh);
     public Task<SyncPage> RemoteSearch(string accountId, string token, string query, CancellationToken ct) =>
         Call<SyncPage>(new { op = "remoteSearch", accountId, token, query }, ct, refresh);
     public Task SetLocalAI(string accountId, bool enabled) =>
         Call<Unit>(new { op = "setLocalAI", accountId, enabled }, lane: edits);
+    internal Task<EndpointStatus> EndpointStatus(string accountId, CancellationToken ct) =>
+        Call<EndpointStatus>(new { op = "endpoint", accountId, action = "status" }, ct);
+    // Without a draft ID this is what the drafts of the mailbox follow. The rest is in Tracking.cs.
+    internal async Task<TrackingSettings> TrackingStatus(string accountId, string? draftId, CancellationToken ct = default)
+    {
+        var settings = await Call<TrackingSettings>(new { op = "tracking", accountId, action = "status", draftId }, ct).ConfigureAwait(false);
+        return settings.AccountId == accountId ? settings : throw new MailException("wrongAccount");
+    }
     public Task<Suggestion> Suggest(Draft draft, string instruction, CancellationToken ct = default) =>
-        Call<Suggestion>(new { op = "suggest", draft.AccountId, draft.ThreadId, instruction, draft }, ct);
+        Assist<Suggestion>(new { op = "suggest", draft.AccountId, draft.ThreadId, instruction, draft }, ct);
     public Task<Draft> ApplySuggestion(Draft draft, string proposalId, string? editedBody) =>
-        Call<Draft>(new { op = "applySuggestion", draft.AccountId, proposalId, draft, editedBody }, lane: edits);
+        Assist<Draft>(new { op = "applySuggestion", draft.AccountId, proposalId, draft, editedBody }, lane: edits);
     public Task CancelSuggestion(string accountId, string proposalId) =>
         Call<Unit>(new { op = "cancelSuggestion", accountId, proposalId });
     public Task<Suggestion> Summary(ThreadKey key, CancellationToken ct) =>
-        Call<Suggestion>(new { op = "summary", key.AccountId, key.ThreadId }, ct);
+        Assist<Suggestion>(new { op = "summary", key.AccountId, key.ThreadId }, ct);
     public Task<MailStatus> Status(string accountId) => Call<MailStatus>(new { op = "status", accountId });
+    // Only after the user has seen both addresses. It takes its turn with sign-in, removal and sync, which use the same address.
+    public async Task<Account> ConfirmAddress(Account account, AddressChange change, TimeProvider? time = null)
+    {
+        await accountChanges.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!change.Fits(account, (time ?? TimeProvider.System).GetUtcNow().ToUnixTimeSeconds())) throw new MailException("addressStale");
+            var updated = await Call<Account>(new { op = "confirmAddress", change.AccountId, change.PreviousAddress, change.NewAddress, change.Challenge },
+                lane: refresh, stored: true).ConfigureAwait(false);
+            return !updated.Sample && updated.Id == account.Id && updated.Kind == account.Kind && updated.Email == change.NewAddress
+                ? updated : throw new MailException("wrongAccount");
+        }
+        // The usual words for these codes are about drafts and messages.
+        catch (MailException e) when (e.Code is "changed" or "conflict" or "invalid" or "unavailable") { throw new MailException("addressStale"); }
+        finally { accountChanges.Release(); }
+    }
+    public Task DismissLostEdits(string accountId) => Call<Unit>(new { op = "dismissLostEdits", accountId }, lane: edits);
     public Task Retry(string accountId) => Call<Unit>(new { op = "retry", accountId }, lane: edits);
     public Task<Reminder[]> Reminders(string accountId) => Call<Reminder[]>(new { op = "reminders", accountId });
     public Task Dismiss(string accountId, string draftId) => Call<Unit>(new { op = "dismiss", accountId, draftId }, lane: edits);
@@ -187,9 +283,51 @@ public sealed class Mail : IAsyncDisposable
     public Task SaveSearch(string accountId, string name, string? query) =>
         Call<Unit>(new { op = "saveSearch", accountId, name, query }, lane: edits);
     public Task<ParsedSearch> DescribeSearch(string accountId, string text, CancellationToken ct = default) =>
-        Call<ParsedSearch>(new { op = "searchFilters", accountId, text }, ct);
-    public Task<BrowserSession> GoogleStart(string clientId, CancellationToken ct) =>
-        Call<BrowserSession>(new { op = "googleStart", clientId }, ct);
+        Assist<ParsedSearch>(new { op = "searchFilters", accountId, text }, ct);
+    public Task<RuleList> Rules(string accountId, CancellationToken ct = default) =>
+        Call<RuleList>(new { op = "rules", accountId, action = "list" }, ct);
+    public async Task<LabelRule> SaveRule(string accountId, LabelRule rule) =>
+        (await Call<SavedRule>(new { op = "rules", accountId, action = "save", rule }, lane: edits).ConfigureAwait(false)).Rule;
+    public Task DeleteRule(string accountId, string id) =>
+        Call<JsonElement>(new { op = "rules", accountId, action = "delete", id }, lane: edits);
+    public async Task<RulePreview> PreviewRule(string accountId, LabelRule rule, CancellationToken ct = default) =>
+        new(this, accountId, rule, null, await Call<MatchPage>(new { op = "rules", accountId, action = "preview", rule }, ct).ConfigureAwait(false));
+    public Task<AppliedLabels> ApplyRule(RulePreview page, int[] selected) =>
+        Call<AppliedLabels>(new { op = "rules", page.AccountId, action = "apply", page.Rule, messageIds = page.Selection(this, selected, false) }, lane: edits);
+    public async Task<int> UndoLabels(string accountId, string receipt) =>
+        (await Call<LabelCount>(new { op = "rules", accountId, action = "undo", receipt }, lane: edits).ConfigureAwait(false)).Count;
+    public async Task<MessageLabels[]> Labels(ThreadKey key, CancellationToken ct = default) =>
+        (await Call<ThreadLabels>(new { op = "rules", key.AccountId, action = "labels", key.ThreadId }, ct).ConfigureAwait(false)).Messages;
+    public async Task<bool> CorrectLabel(string accountId, string messageId, string label, bool restore) =>
+        (await Call<LabelChange>(new { op = "rules", accountId, action = restore ? "restore" : "remove", messageId, label },
+            lane: edits).ConfigureAwait(false)).Changed;
+    public async Task<RulePreview> PreviewCleanup(string accountId, string sender, CancellationToken ct = default) =>
+        new(this, accountId, null, sender, await Call<MatchPage>(new { op = "rules", accountId, action = "cleanup", sender }, ct).ConfigureAwait(false));
+    public Task<Receipt> ArchiveCleanup(RulePreview page, int[] selected) =>
+        Call<Receipt>(new { op = "cleanupArchive", page.AccountId, page.Sender, threadIds = page.Selection(this, selected, true) }, lane: edits);
+    // Even status can record an empty day, so keep it in order with disable and reset.
+    public Task<InboxAchievements> Achievements(string accountId, AchievementAction action, DateTimeOffset localTime) =>
+        Call<InboxAchievements>(new { op = "achievements", accountId, action, offsetMinutes = (int)localTime.Offset.TotalMinutes }, lane: edits);
+
+    // Every snippet call returns the mailbox's whole list. The first one of a new mailbox also stores its starters, so all of them
+    // take their turn with the edits.
+    public Task<Snippet[]> Snippets(string accountId) => Snippets(new { op = "snippets", accountId, action = "list" }, accountId);
+    public Task<Snippet[]> AddSnippet(string accountId, string name, string text) =>
+        Snippets(new { op = "snippets", accountId, action = "save", name, text }, accountId);
+    // The mailbox, ID and revision come from the snippet as it was read, so a change reaches that snippet or nothing.
+    public Task<Snippet[]> SaveSnippet(Snippet seen, string name, string text) =>
+        Snippets(new { op = "snippets", seen.AccountId, action = "save", seen.Id, seen.Revision, name, text }, seen.AccountId);
+    public Task<Snippet[]> DeleteSnippet(Snippet seen) =>
+        Snippets(new { op = "snippets", seen.AccountId, action = "delete", seen.Id, seen.Revision }, seen.AccountId);
+    private async Task<Snippet[]> Snippets(object request, string accountId)
+    {
+        var all = await Call<Snippet[]>(request, lane: edits).ConfigureAwait(false);
+        return all.All(s => s.AccountId == accountId) ? all : throw new MailException("wrongAccount");
+    }
+    // The caller gets the session even if sign-in was canceled meanwhile, because it has to be ended.
+    public Task<BrowserSession> GoogleStart(string clientId, string? loginHint, CancellationToken ct) =>
+        Call<BrowserSession>(new { op = "googleStart", clientId, loginHint }, ct, stored: true);
+    public Task GoogleCancel(string session) => Call<JsonElement>(new { op = "googleCancel", session });
     public Task<GoogleTokens> GoogleFinish(string session, CancellationToken ct) =>
         Call<GoogleTokens>(new { op = "googleFinish", session }, ct);
     public Task<GoogleTokens> GoogleRefresh(string clientId, string refreshToken, CancellationToken ct) =>

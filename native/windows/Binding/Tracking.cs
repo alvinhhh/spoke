@@ -1,0 +1,342 @@
+using System.Text.Json.Serialization;
+
+namespace Spoke;
+
+// What outgoing mail of one mailbox, or one of its drafts, asks for. Without an origin there is no image service. Spoke brings none.
+public sealed record TrackingSettings(string AccountId, bool Sample, string? Origin, bool Pixel, bool Receipt)
+{
+    // Where the image choice starts in the form. The first service begins with images on. Receipts stay off until somebody asks for them.
+    [JsonIgnore] public bool SuggestsPixel => Origin == null || Pixel;
+
+    // The settings as entered. Without a service there is no image, and the receipt does not depend on either.
+    public TrackingSettings Change(string address, bool pixel, bool receipt)
+    {
+        var origin = string.IsNullOrWhiteSpace(address) ? null : Service(address);
+        return this with { Origin = origin, Pixel = pixel && origin != null, Receipt = receipt };
+    }
+
+    // The address in the form the engine stores. Only this form is shown for approval. The engine checks the name once more.
+    public static string Service(string text)
+    {
+        var typed = text.Trim().ToLowerInvariant();
+        if (!typed.Contains("://")) typed = "https://" + typed;
+        if (typed.EndsWith('/')) typed = typed[..^1];
+        if (typed.EndsWith(":443")) typed = typed[..^4];
+        return typed.All(char.IsAscii) && Uri.TryCreate(typed, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps &&
+            uri.HostNameType == UriHostNameType.Dns && uri.Host.Contains('.') &&
+            uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped) == typed
+            ? typed : throw new MailException("trackingAddress");
+    }
+}
+
+// One tracked image. A load is a request for it, by a person, a scanner or a mail privacy proxy. No result shows that a message was
+// delivered or read, so no text here says that.
+public sealed record ImageEvent(string EventId, string Subject, string Origin, long CreatedAt, long ExpiresAt, long? FirstLoadAt, string State)
+{
+    public override string ToString() => nameof(ImageEvent);
+    // The service may still have it and record a load.
+    public bool Live(long now) => State is "active" or "reserved" or "removing" && ExpiresAt > now;
+    public bool Checkable(long now) => State is "active" or "missing" && ExpiresAt > now;
+    // Even an image that was left out or not found may exist at the service. Only a confirmed deletion ends this.
+    [JsonIgnore] public bool Revocable => State != "revoked";
+
+    // A load that was recorded once stays part of the result until the service has deleted the image.
+    public string Result(Func<long, string> time)
+    {
+        var load = FirstLoadAt is long at ? "Images loaded " + time(at) : State == "active" ? "No image load recorded" : null;
+        var state = State switch
+        {
+            "reserved" => "Image registered, but not confirmed as sent",
+            "unavailable" => "Image left out, because the service didn’t confirm it",
+            "missing" => "The service can’t find this image",
+            "removing" => "Deletion not confirmed. Try Revoke again",
+            "revoked" => "Deleted at the service",
+            _ => null
+        };
+        return string.Join(". ", new[] { load, state }.OfType<string>()) is { Length: > 0 } text ? text : "No result";
+    }
+}
+
+public sealed partial class Mail
+{
+    public MailboxTracking Tracking(Account account) => new(this, account);
+
+    // The origin is always part of a change. Null says that there is no service. The engine refuses a change that doesn't say.
+    private sealed record TrackingChange(string Op, string AccountId, string Action, string? DraftId,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Origin, bool Pixel, bool Receipt, bool? Confirmed);
+
+    // Not in the lane of the edits, so a slow answer never holds up saving the text.
+    internal async Task<TrackingSettings> ChooseTracking(string draftId, TrackingSettings chosen)
+    {
+        var saved = await Call<TrackingSettings>(new TrackingChange("tracking", chosen.AccountId, "choose", draftId, chosen.Origin,
+            chosen.Pixel, chosen.Receipt, null)).ConfigureAwait(false);
+        return saved == chosen ? saved : throw new MailException(saved.AccountId == chosen.AccountId ? "internal" : "wrongAccount");
+    }
+
+    // The settings and images of one mailbox. Only Check and Revoke contact a service.
+    public sealed class MailboxTracking
+    {
+        // As many images as the engine returns at a time.
+        private const int Page = 100;
+        private readonly Mail mail;
+        private readonly Account account;
+        internal MailboxTracking(Mail mail, Account account) => (this.mail, this.account) = (mail, account);
+
+        // How long a request waits while mail syncs.
+        internal TimeSpan Patience { get; init; } = TimeSpan.FromSeconds(15);
+
+        private TrackingSettings Own(TrackingSettings settings) =>
+            settings.AccountId == account.Id && settings.Sample == account.Sample ? settings : throw new MailException("wrongAccount");
+
+        public async Task<TrackingSettings> Status(CancellationToken ct = default) =>
+            Own(await mail.TrackingStatus(account.Id, null, ct).ConfigureAwait(false));
+
+        // Confirmed means that a person agreed to these settings with the full address of the service in view.
+        public async Task<TrackingSettings> Configure(TrackingSettings next, bool confirmed, CancellationToken ct = default)
+        {
+            if (!confirmed) throw new MailException("denied");
+            Own(next);
+            TrackingSettings saved;
+            try
+            {
+                saved = await Alone<TrackingSettings>(new TrackingChange("tracking", account.Id, "configure", null, next.Origin, next.Pixel,
+                    next.Receipt, confirmed), ct).ConfigureAwait(false);
+            }
+            catch (MailException e) when (e.Code == "invalid") { throw new MailException("trackingAddress"); }
+            return Own(saved) == next ? saved : throw new MailException("internal");
+        }
+
+        // What this device knows, newest first, in whole pages until there are as many as wanted. It always reads from the start, because
+        // images are added and expire between two calls. More means that there may be earlier ones.
+        public async Task<(ImageEvent[] Items, bool More)> Events(int wanted = 1, CancellationToken ct = default)
+        {
+            ImageEvent[] all = [];
+            int offset = 0;
+            bool more;
+            do
+            {
+                var page = await mail.Call<ImageEvent[]>(new
+                {
+                    op = "tracking", accountId = account.Id, action = "events", offset = offset == 0 ? (int?)null : offset
+                }, ct).ConfigureAwait(false);
+                int known = all.Length;
+                all = [.. all.Concat(page).DistinctBy(e => e.EventId)];
+                offset += page.Length;
+                more = page.Length >= Page && all.Length > known;
+            }
+            while (more && all.Length < wanted);
+            return (all, more);
+        }
+
+        public Task<ImageEvent> Check(ImageEvent seen, CancellationToken ct = default) => Ask(seen, "refresh", "imageService", ct);
+        public Task<ImageEvent> Revoke(ImageEvent seen, CancellationToken ct = default) => Ask(seen, "revoke", "imageKept", ct);
+
+        // One request to the service that made this image, whichever one the mailbox uses now.
+        private async Task<ImageEvent> Ask(ImageEvent seen, string action, string failure, CancellationToken ct)
+        {
+            if (account.Sample) throw new MailException("imageSample");
+            ImageEvent latest;
+            try
+            {
+                latest = await Alone<ImageEvent>(new { op = "tracking", accountId = account.Id, action, seen.EventId, seen.Origin }, ct)
+                    .ConfigureAwait(false);
+            }
+            // The usual words for these codes are about the mailbox.
+            catch (MailException e)
+            {
+                throw new MailException(e.Code switch { "offline" or "invalid" => failure, "unavailable" => "imageGone", _ => e.Code });
+            }
+            if (latest.EventId != seen.EventId || latest.Origin != seen.Origin) throw new MailException("internal");
+            return action != "revoke" || latest.State == "revoked" ? latest : throw new MailException("imageKept");
+        }
+
+        // The engine does one of these or a sync at a time for a mailbox, so they share a lane. What it has stored is reported even if
+        // the caller gave up meanwhile.
+        private async Task<T> Alone<T>(object request, CancellationToken ct)
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(Patience);
+            try { return await mail.Call<T>(request, limit.Token, mail.refresh, stored: true).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (limit.IsCancellationRequested && !ct.IsCancellationRequested) { throw new MailException("trackingBusy"); }
+            catch (MailException e) when (e.Code == "conflict") { throw new MailException("trackingBusy"); }
+        }
+    }
+}
+
+// The tracked images of one mailbox as this device last knew them. After a failed request the earlier result stays and counts as old.
+// Access from the window dispatcher only.
+public sealed class ImageHistory(Mail.MailboxTracking client)
+{
+    private readonly HashSet<string> old = [];
+    private int changes;
+
+    public ImageEvent[] Items { get; private set; } = [];
+    public bool More { get; private set; }
+    // An unconfirmed deletion says so itself.
+    public bool Old(ImageEvent item) => item.State != "removing" && old.Contains(item.EventId);
+
+    // At least as many as before. If that fails, everything stays as it is.
+    public Task Load(CancellationToken ct = default) => Read(Items.Length, ct);
+    public Task LoadMore(CancellationToken ct = default) => Read(Items.Length + 1, ct);
+
+    private async Task Read(int wanted, CancellationToken ct)
+    {
+        while (true)
+        {
+            int before = changes;
+            var (items, more) = await client.Events(Math.Max(wanted, Items.Length), ct);
+            // These may be older than what arrived meanwhile.
+            if (before != changes) continue;
+            (Items, More) = (items, more);
+            changes++;
+            return;
+        }
+    }
+
+    public Task<ImageEvent> Check(ImageEvent seen, CancellationToken ct = default) => Update(seen, () => client.Check(seen, ct));
+    public Task<ImageEvent> Revoke(ImageEvent seen, CancellationToken ct = default) => Update(seen, () => client.Revoke(seen, ct));
+
+    private async Task<ImageEvent> Update(ImageEvent seen, Func<Task<ImageEvent>> ask)
+    {
+        try
+        {
+            var latest = await ask();
+            changes++;
+            Items = [.. Items.Select(e => e.EventId == latest.EventId ? latest : e)];
+            old.Remove(latest.EventId);
+            return latest;
+        }
+        catch (MailException)
+        {
+            changes++;
+            old.Add(seen.EventId);
+            // The engine may have dropped an expired image, or noted a deletion that the service did not confirm.
+            try { await Load(); }
+            catch (MailException) { }
+            throw;
+        }
+    }
+}
+
+// The read receipt and tracked image that one open draft asks for. What was chosen last counts, and until the engine has stored that,
+// the draft is neither sent nor closed. The text is saved on its own and never waits for this.
+// Access from the window dispatcher only.
+public sealed class DraftTracking(Mail mail, string accountId, string draftId)
+{
+    private string id = draftId;
+    private TrackingSettings? stored, chosen;
+    private Task work = Task.CompletedTask;
+
+    // Late control events must not change a draft that has been queued or discarded.
+    internal bool Locked { get; set; }
+    // As chosen, also while that is being stored. Null until the engine has answered once.
+    public TrackingSettings? Current => chosen ?? stored;
+    public bool Unsaved => chosen != null;
+    // Why the last attempt to read or store it failed.
+    public MailException? Problem { get; private set; }
+    public event Action? Changed;
+
+    public Task Load() => Start();
+
+    // After the settings of the mailbox changed. A draft without a choice of its own follows them.
+    public async Task Reload()
+    {
+        try { await work; }
+        catch (MailException) { }
+        stored = null;
+        await Start();
+    }
+
+    // Changes only what is given.
+    public Task Choose(bool? pixel = null, bool? receipt = null)
+    {
+        if (Locked) return Task.CompletedTask;
+        if (Current is not TrackingSettings now) throw new MailException("trackingUnknown");
+        var next = now with { Pixel = pixel ?? now.Pixel, Receipt = receipt ?? now.Receipt };
+        if (next.Pixel && next.Origin == null) throw new MailException("invalid");
+        chosen = next;
+        Changed?.Invoke();
+        return Flush();
+    }
+
+    // The text goes on as another draft, which would start with the mailbox's settings. It keeps what this one asked for.
+    internal async void Move(string next)
+    {
+        id = next;
+        chosen ??= stored;
+        // A failure stays in Problem, and sending or closing tries again.
+        try { await Flush(); }
+        catch (Exception e) when (e is MailException or ObjectDisposedException or OperationCanceledException) { }
+    }
+
+    // Returns once no choice is left to store. Fails if one cannot be.
+    public async Task Flush()
+    {
+        while (chosen != null) await Start();
+    }
+
+    // For the confirmation before sending. Null means that the settings cannot be read, which holds nothing back but has to be said.
+    public async Task<TrackingSettings?> Settle()
+    {
+        try { if (stored == null || !work.IsCompleted) await Start(); }
+        catch (MailException) when (stored == null) { }
+        await Flush();
+        return stored;
+    }
+
+    private Task Start() => work.IsCompleted ? work = Run() : work;
+
+    private async Task Run()
+    {
+        Problem = null;
+        try
+        {
+            if (stored == null) await Read();
+            bool replaced = false;
+            while (chosen is TrackingSettings next)
+            {
+                var draft = id;
+                try { stored = await mail.ChooseTracking(draft, next); }
+                catch (MailException e) when (e.Code == "conflict")
+                {
+                    var latest = await mail.TrackingStatus(accountId, draft);
+                    if (latest.Origin == next.Origin) throw;
+                    // Nobody chose the other service for this draft, so it adds no image until somebody does.
+                    (stored, chosen, replaced) = (latest, latest with { Pixel = false, Receipt = next.Receipt }, true);
+                    continue;
+                }
+                if (draft == id && chosen == next) chosen = null;
+            }
+            if (replaced) throw new MailException("trackingChanged");
+        }
+        catch (MailException e)
+        {
+            Problem = e.Code is "storage" or "trackingChanged" ? e : new(stored == null ? "trackingUnknown" : "trackingUnsaved");
+            throw Problem;
+        }
+        finally { Changed?.Invoke(); }
+    }
+
+    private async Task Read()
+    {
+        var draft = id;
+        stored = await mail.TrackingStatus(accountId, draft);
+        if (draft != id) chosen ??= stored;
+    }
+
+    // Around a discard that can be undone. The draft comes back as a new one.
+    public static async Task<TrackingSettings?> Read(Mail mail, Draft draft)
+    {
+        try { return await mail.TrackingStatus(draft.AccountId, draft.Id); }
+        catch (MailException) { return null; }
+    }
+
+    // False if the draft may ask for something else now. An image comes back only from the service it was chosen for.
+    public static async Task<bool> Restore(Mail mail, Draft draft, TrackingSettings? before)
+    {
+        if (before == null || await Read(mail, draft) is not TrackingSettings now) return false;
+        try { await mail.ChooseTracking(draft.Id, now with { Pixel = before.Pixel && before.Origin == now.Origin, Receipt = before.Receipt }); }
+        catch (MailException) { return false; }
+        return true;
+    }
+}

@@ -14,16 +14,28 @@ internal sealed class Accounts(Mail mail, Vault vault)
     private static readonly string Google = ClientId("GoogleClientId"), MicrosoftId = ClientId("MicrosoftClientId");
     private static readonly TimeSpan BrowserTime = TimeSpan.FromMinutes(5);
 
-    public static bool Configured(Provider provider) => provider == Provider.Gmail
-        ? Google.EndsWith(".apps.googleusercontent.com", StringComparison.Ordinal) && Google.Contains('-')
-        : Guid.TryParse(MicrosoftId, out var id) && id != Guid.Empty;
+    // Whether this build can sign in at the provider through the browser.
+    public static bool Configured(Provider provider) => provider switch
+    {
+        Provider.Gmail => Google.EndsWith(".apps.googleusercontent.com", StringComparison.Ordinal) && Google.Contains('-'),
+        Provider.Graph => Guid.TryParse(MicrosoftId, out var id) && id != Guid.Empty,
+        _ => false
+    };
 
     private static IPublicClientApplication Microsoft() => PublicClientApplicationBuilder.Create(MicrosoftId)
         .WithAuthority(AzureCloudInstance.AzurePublic, AadAuthorityAudience.AzureAdAndPersonalMicrosoftAccount)
         .WithRedirectUri("http://localhost").Build();
 
+    // IMAP and POP3 mailboxes sign in at their own servers, without a browser.
+    public Task<Account> Connect(MailServerSettings settings, string appPassword, Account? expected, CancellationToken ct) =>
+        Connection.SignIn(mail, vault, settings, appPassword, expected?.Id, ct);
+
+    // What a sync needs: the app password of an IMAP or POP3 mailbox, otherwise an access token. Neither ever stands in for the other.
+    public Task<string> Secret(Account account, CancellationToken ct) =>
+        account.Standard ? Connection.AppPassword(vault, account, ct) : Token(account, ct);
+
     // The time limit covers only the browser. Connecting afterwards ends on its own.
-    public async Task<Account> SignIn(Provider provider, Account? expected, CancellationToken ct)
+    public async Task<Account> SignIn(Provider provider, Account? expected, string? email, CancellationToken ct)
     {
         if (!Configured(provider)) throw new MailException("unavailable");
         string token;
@@ -32,7 +44,7 @@ internal sealed class Accounts(Mail mail, Vault vault)
         {
             browser.CancelAfter(BrowserTime);
             (token, credential) = await (provider == Provider.Gmail
-                ? GoogleBrowser(browser.Token) : Mapped(() => MicrosoftBrowser(expected?.Email, browser.Token)));
+                ? GoogleBrowser(email, browser.Token) : Mapped(() => MicrosoftBrowser(email, browser.Token)));
         }
         try
         {
@@ -41,14 +53,10 @@ internal sealed class Accounts(Mail mail, Vault vault)
         finally { CryptographicOperations.ZeroMemory(credential); }
     }
 
-    private async Task<(string Token, byte[] Credential)> GoogleBrowser(CancellationToken ct)
+    private async Task<(string Token, byte[] Credential)> GoogleBrowser(string? email, CancellationToken ct)
     {
-        var flow = await mail.GoogleStart(Google, ct);
-        var url = new Uri(flow.Url);
-        if (url.Scheme != Uri.UriSchemeHttps || url.Host != "accounts.google.com" || !url.IsDefaultPort) throw new MailException("unauthorized");
-        Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true });
-        var tokens = await mail.GoogleFinish(flow.Session, ct);
-        if (string.IsNullOrEmpty(tokens.RefreshToken)) throw new MailException("unauthorized");
+        var tokens = await Connection.Google(mail, Google, email,
+            page => Process.Start(new ProcessStartInfo(page.AbsoluteUri) { UseShellExecute = true }), ct);
         return (tokens.AccessToken, Encoding.UTF8.GetBytes(tokens.RefreshToken));
     }
 
@@ -60,17 +68,20 @@ internal sealed class Accounts(Mail mail, Vault vault)
         app.UserTokenCache.SetAfterAccess(args => cache = args.TokenCache.SerializeMsalV3());
         var request = app.AcquireTokenInteractive(Connection.GraphScopes).WithUseEmbeddedWebView(false);
         request = email == null ? request.WithPrompt(Prompt.SelectAccount) : request.WithLoginHint(email);
-        var result = await request.ExecuteAsync(ct);
+        AuthenticationResult result;
+        try { result = await request.ExecuteAsync(ct); }
+        // Access was declined on Microsoft's page. Its answer has one of these two forms.
+        catch (MsalException e) when (!ct.IsCancellationRequested && e.ErrorCode is MsalError.AccessDenied or MsalError.AuthenticationCanceledError)
+        {
+            throw new MailException("denied");
+        }
         return (result.AccessToken, cache ?? throw new MailException("unauthorized"));
     }
 
     // The sync pump and searches call this. Problems come back as the engine's own error codes.
     public async Task<string> Token(Account account, CancellationToken ct)
     {
-        var provider = (account.Sample, account.Provider) switch
-        {
-            (false, "gmail") => Provider.Gmail, (false, "graph") => Provider.Graph, _ => throw new MailException("wrongAccount")
-        };
+        if (account.Sample || account.Kind is not Provider provider) throw new MailException("wrongAccount");
         if (!Configured(provider)) throw new MailException("unavailable");
         var credential = await Task.Run(() => vault.Load(account.Id), ct);
         try

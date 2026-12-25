@@ -3,13 +3,26 @@ using System.Text.Json.Serialization;
 
 namespace Spoke;
 
-public sealed record Account(string Id, string Provider, string Email, string Name, string[] Aliases, string Signature, bool Sample);
+public sealed record Account(string Id, string Provider, string Email, string Name, string[] Aliases, string Signature, bool Sample)
+{
+    // Null for a provider this version does not know. Nothing takes it for another one, because a sign-in belongs to its provider.
+    [JsonIgnore] public Provider? Kind => Provider switch
+    {
+        "gmail" => Spoke.Provider.Gmail, "graph" => Spoke.Provider.Graph, "imap" => Spoke.Provider.Imap, "pop3" => Spoke.Provider.Pop3, _ => null
+    };
+    // Signs in at its own two servers with an app password.
+    [JsonIgnore] public bool Standard => Kind is Spoke.Provider.Imap or Spoke.Provider.Pop3;
+    // Any other mailbox is searched on this device only.
+    [JsonIgnore] public bool SearchesOnline => !Sample && Kind is Spoke.Provider.Gmail or Spoke.Provider.Graph;
+}
 public sealed record ThreadKey(string AccountId, string ThreadId);
 public sealed record Attachment(string Name, string Mime, string Data);
 public sealed record Message(string AccountId, string Id, string ThreadId, string InternetId, string InReplyTo,
     string[] References, string From, string SenderName, string[] To, string[] Cc, string ReplyTo,
     string Subject, string Body, long At, bool Unread, bool Starred, string Folder,
-    string[] Labels, Attachment[] Attachments, string Revision, string[]? Bcc = null);
+    string[] Labels, Attachment[] Attachments, string Revision, string[]? Bcc = null,
+    [property: JsonConverter(typeof(BodyRunsConverter))] BodyRun[]? BodyRuns = null,
+    int RemoteImages = 0, int SuspectedTrackers = 0, bool ReceiptRequested = false);
 public sealed record Draft(string Id, string AccountId, string? ThreadId, string To, string Cc, string Bcc,
     string Subject, string Body, Attachment[] Attachments, long? SendAt, long? RemindAt, long Revision);
 public sealed record Row(string AccountId, string ThreadId, string Sender, string Subject, string Preview,
@@ -20,10 +33,23 @@ public sealed record Row(string AccountId, string ThreadId, string Sender, strin
 public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version);
 public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed);
 public sealed record Outgoing(string AccountId, string DraftId, string Subject, long Due, string State);
+// Without text and files, which load when a draft opens.
+public sealed record DraftRow(string AccountId, string Id, long Revision, string Subject, string To, long Updated, bool HasAttachments);
+public sealed record DraftPage(DraftRow[] Rows, bool More);
+// The state is conflict, missing, rejected, unconfirmed or retrying. The last two settle without the user.
+public sealed record DraftTrouble(string DraftId, string State);
+public sealed record UncertainSend(string DraftId, string InternetId);
+public sealed record EarlierSend(string DraftId, long? SentAt = null);
+public sealed record DeliveryIssues(DraftTrouble[] Drafts, UncertainSend[] Uncertain, EarlierSend[] Earlier)
+{
+    public string? Draft(string id) => Drafts.FirstOrDefault(d => d.DraftId == id)?.State;
+}
 public sealed record Suggestion(string Text, string[] SourceIds, long Revision, string? ProposalId = null, long? ExpiresAt = null);
+// A text to insert into messages of one mailbox. Its ID and revision go back as they came.
+public sealed record Snippet(string Id, string AccountId, long Revision, string Name, string Text);
 public sealed record Reminder(string DraftId, string ThreadId, long Due, string State);
 public sealed record ParsedSearch(string? From, string? To, string? Subject, string? Text, bool HasAttachment, bool Unread, bool Starred);
-public sealed record SyncPage(bool More, int Changed);
+public sealed record SyncPage(bool More, int Changed, string? OutgoingError = null);
 public sealed record Changes(long Version, ThreadKey[] Keys, bool Reset);
 public sealed record BrowserSession(string Url, string Session);
 public sealed class GoogleTokens
@@ -32,24 +58,21 @@ public sealed class GoogleTokens
     public required string RefreshToken { get; init; }
     public required long ExpiresAt { get; init; }
 }
-public sealed record MailStatus(JsonElement[]? Conflicts, int Failed, bool Incomplete, bool LocalAI, bool Offline, int Pending, long? RetryAfter)
+public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool Offline, int Pending, long? RetryAfter, int LostEdits = 0, string? OutgoingError = null,
+    AddressChange? AddressChange = null);
+// A verified sign-in found another primary address for the same account. It waits here until the user confirms it or it expires.
+// Everything goes back as it came. The challenge is never shown.
+public sealed record AddressChange(string AccountId, string PreviousAddress, string NewAddress, string Challenge, long ExpiresAt)
 {
-    // Each conflict carries one or more complete drafts. Find them at any depth so a wrapper record cannot hide a version.
-    [JsonIgnore] public Draft[] ConflictingDrafts => (Conflicts ?? []).SelectMany(Versions).ToArray();
-
-    private static IEnumerable<Draft> Versions(JsonElement value) => value.ValueKind switch
-    {
-        JsonValueKind.Array => value.EnumerateArray().SelectMany(Versions),
-        JsonValueKind.Object when value.TryGetProperty("revision", out var revision) && revision.ValueKind == JsonValueKind.Number &&
-            value.TryGetProperty("body", out _) && value.TryGetProperty("accountId", out _) &&
-            value.TryGetProperty("attachments", out _) => [Wire.Read<Draft>(value)],
-        JsonValueKind.Object => value.EnumerateObject().SelectMany(p => Versions(p.Value)),
-        _ => []
-    };
+    // Only for the mailbox as it is listed now. An offer for another mailbox or an earlier address counts as none.
+    public bool Fits(Account account, long now) =>
+        account is { Sample: false, Kind: Provider.Gmail or Provider.Graph } && !string.IsNullOrWhiteSpace(account.Id) &&
+        AccountId == account.Id && PreviousAddress == account.Email && !string.IsNullOrWhiteSpace(NewAddress) &&
+        NewAddress != PreviousAddress && !string.IsNullOrEmpty(Challenge) && ExpiresAt > now;
 }
 public enum View { Inbox, All, Starred, Sent, Trash, Snoozed, Important, NeedsReply, Waiting, Newsletters, Reminders }
 public enum ComposeMode { New, Reply, ReplyAll, Forward }
-public enum Provider { Gmail, Graph }
+public enum Provider { Gmail, Graph, Imap, Pop3 }
 public sealed record Mutation
 {
     private Mutation(string kind) => Kind = kind;
@@ -70,16 +93,55 @@ public sealed class MailException(string code) : Exception(code switch
     "offline" => "Offline. Showing mail stored on this device.",
     "conflict" => "Mail changed. Refresh and check the latest version.",
     "uncertain" => "Delivery is uncertain. Check Sent before trying again.",
+    "smtpLogin" => "Sending paused. Sign in again to the outgoing server.",
+    "smtpUnavailable" => "Outgoing server unavailable. Queued messages will retry.",
     "unauthorized" => "Reconnect this account to refresh mail.",
+    "syncBusy" => "Sync is in progress. Try again when it finishes.",
+    "addressChanged" => "The provider reports a new address for this mailbox. Sign in again in Settings.",
+    "addressStale" => "This address change is no longer available. Sign in again in Settings to check the address.",
     "wrongAccount" => "The account doesn’t match. Choose the original account.",
     "unsent" => "This account has unsent mail.",
+    "native" => "This version of Spoke needs a matching mail engine. Reinstall the app.",
     "storage" => "Cannot open or save local mail. Check the Windows profile and available disk space.",
     "invalid" => "Check the address, date and attachment size.",
-    "denied" => "This mailbox hasn’t allowed that. Turn on local suggestions in Settings or reconnect the account.",
+    "denied" => "Mail access wasn’t allowed. Sign in again and allow it, or ask your administrator.",
+    "suggestionsOff" => "Local suggestions are off for this mailbox. You can turn them on in Settings.",
     "rateLimited" => "The mail provider asked Spoke to slow down. It tries again automatically.",
     "chooseSender" => "Choose which address to send from.",
     "tooLarge" => "Attachments can total 18 MB per message. Remove a file first.",
     "changed" => "The draft changed. Review it again.",
+    "snippetName" => "Enter a name of up to 80 characters.",
+    "snippetText" => "Enter a text of up to 10,000 characters.",
+    "snippetHidden" => "There are hidden characters in this snippet, which can come along with pasted text. Remove them to save it.",
+    "snippetLimit" => "This mailbox already has 100 snippets. Delete one to make room.",
+    "snippetTaken" => "Another snippet has this name. Choose a different one.",
+    "snippetChanged" => "This snippet changed in the meantime. Choose another name to keep your text as well.",
+    "snippetGone" => "This snippet was deleted in the meantime. Save again to keep your text.",
+    "address" => "Enter a complete email address.",
+    "unregistered" => "This address signs in with Google or Microsoft, which this build isn’t registered for yet.",
+    "providerBridge" => "This provider needs its own bridge app, so Spoke can’t connect to it directly.",
+    "providerClosed" => "This provider doesn’t let other mail apps connect.",
+    "providerSignIn" => "This provider only allows a sign-in that Spoke doesn’t support yet.",
+    "addressInUse" => "This address is already connected. To use other servers, remove that mailbox first.",
+    "certificate" => "A mail server’s certificate isn’t valid, so Spoke didn’t sign in there. Check the server names or ask your provider.",
+    "serverNames" => "Enter the names of both servers, such as mail.example.org, without https:// or a port.",
+    "serverUsers" => "Enter the user name for both servers. It is usually the email address.",
+    "serverPassword" => "Enter the app password.",
+    "serverOffline" => "Couldn’t connect to both servers. Check their names and your internet connection.",
+    "serverRefused" => "A server didn’t accept the user name or the app password.",
+    "serverDenied" => "A server doesn’t allow this access. Check your provider’s settings for other mail apps.",
+    "serverInvalid" => "Check the server names and user names.",
+    "serverUnsupported" => "Spoke can’t use one of these servers. Ask your provider for its IMAP, POP3 and SMTP settings.",
+    "trackingAddress" => "Enter a public address such as https://images.example.org, without a path or sign-in name.",
+    "trackingBusy" => "This mailbox is syncing. Try again in a moment.",
+    "trackingUnknown" => "Couldn’t check whether this draft asks for a read receipt or adds a tracked image.",
+    "trackingUnsaved" => "The receipt and image choices for this draft aren’t saved. Try again.",
+    "trackingChanged" => "The image service for this mailbox changed, so this draft adds no tracked image. You can choose it again.",
+    "trackingLost" => "The text is back, but a receipt or image choice couldn’t be restored. Check it before you send.",
+    "imageService" => "The image service gave no usable answer. The result shown is from before.",
+    "imageKept" => "The image service didn’t confirm the deletion. The image can stay active until you try again or it expires.",
+    "imageGone" => "This image expired or was already deleted.",
+    "imageSample" => "Sample mail never contacts an image service.",
     "unavailable" => "This operation is unavailable. Check the connection or account settings.",
     _ => "Couldn’t complete the mail operation."
 })
@@ -97,6 +159,27 @@ internal static class Wire
     };
 
     internal static string Encode(object request) => JsonSerializer.Serialize(request, Options);
+
+    // Pass a null-terminated buffer to the native API without turning a key or the complete request
+    // into an immutable .NET string. Clear both arrays, including on cancellation and failure.
+    internal static string CallBytes(IEngine engine, ulong id, object request, CancellationToken ct)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(request, Options);
+        byte[]? terminated = null;
+        try
+        {
+            terminated = new byte[json.Length + 1];
+            json.CopyTo(terminated, 0);
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(json);
+            ct.ThrowIfCancellationRequested();
+            return engine.CallBytes(id, terminated);
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(json);
+            if (terminated != null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(terminated);
+        }
+    }
 
     internal static T Decode<T>(string json)
     {

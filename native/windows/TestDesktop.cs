@@ -1,0 +1,237 @@
+// Used only by test-desktop.ps1, which compiles it in Windows PowerShell 5.1. Keep to C# 5 and ASCII.
+// Finds and operates controls inside one window. It never searches the desktop.
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public sealed class SpokeTestWindow
+{
+    // UI Automation control types.
+    public const int Button = 50000, ListItem = 50007, List = 50008, Text = 50020;
+
+    private const int BoundingRectangle = 30001, ControlType = 30003, Name = 30005, IsEnabled = 30010, IsOffscreen = 30022;
+    private const int InvokePattern = 10000, Descendants = 4;
+
+    private readonly IntPtr window;
+    private readonly IUIAutomation automation;
+
+    // Why the last call found or did nothing, when there is more to say than that the control is missing. No screen text.
+    public string Problem { get; private set; }
+
+    public SpokeTestWindow(IntPtr window, int processId)
+    {
+        int owner;
+        GetWindowThreadProcessId(window, out owner);
+        if (owner != processId || !IsAppWindow(window)) throw new ArgumentException("This is not a window of the started app.");
+        this.window = window;
+        // Without this, Windows scales coordinates for a display that is not at 100%.
+        SetThreadDpiAwarenessContext(new IntPtr(-4));
+        automation = (IUIAutomation)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e"), true));
+    }
+
+    public static bool IsAppWindow(IntPtr window)
+    {
+        var name = new StringBuilder(256);
+        return window != IntPtr.Zero && GetClassName(window, name, name.Capacity) > 0 && name.ToString() == "WinUIDesktopWin32WindowClass";
+    }
+
+    // On screen, with exactly this name.
+    public bool Shows(int type, string name)
+    {
+        return Try(delegate { return Find(type, n => n == name, true) != null; });
+    }
+
+    // On screen, with a name that contains every part.
+    public bool ShowsParts(int type, params string[] parts)
+    {
+        return Try(delegate { return Find(type, n => ContainsAll(n, parts), true) != null; });
+    }
+
+    // Present, even if it has to be scrolled into view.
+    public bool Exists(int type, string name)
+    {
+        return Try(delegate { return Find(type, n => n == name, false) != null; });
+    }
+
+    // False also when the window could not be read, so a failed search never counts as absence.
+    public bool Absent(int type, string name)
+    {
+        return Try(delegate { return Find(type, n => n == name, false) == null; });
+    }
+
+    public bool Press(string button)
+    {
+        return Try(delegate
+        {
+            var element = Find(Button, n => n == button, true);
+            if (element == null || !(bool)element.GetCurrentPropertyValue(IsEnabled)) return false;
+            if (Invoke(element)) return true;
+            Problem = "The button cannot be pressed through UI Automation.";
+            return false;
+        });
+    }
+
+    // Opens a list row. WinUI rows may not offer the invoke pattern, so then this clicks once on the sender's name.
+    public bool OpenRow(params string[] parts)
+    {
+        return Try(delegate
+        {
+            var row = Find(ListItem, n => ContainsAll(n, parts), true);
+            return row != null && (Invoke(row) || Click(row));
+        });
+    }
+
+    // Draws this window alone, also when another one covers it.
+    public void Save(string path)
+    {
+        Bounds bounds;
+        if (!GetWindowRect(window, out bounds) || bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top)
+            throw new InvalidOperationException("The window has no size.");
+        using (var image = new Bitmap(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top))
+        {
+            using (var graphics = Graphics.FromImage(image))
+            {
+                var target = graphics.GetHdc();
+                try
+                {
+                    // 2 includes content that the graphics card composes, which is all of WinUI.
+                    if (!PrintWindow(window, target, 2)) throw new InvalidOperationException("Windows could not draw the window.");
+                }
+                finally { graphics.ReleaseHdc(target); }
+            }
+            image.Save(path, ImageFormat.Png);
+        }
+    }
+
+    private bool Try(Func<bool> action)
+    {
+        Problem = null;
+        try { return action(); }
+        // Controls come and go while the app loads. The caller asks again until its own time limit.
+        catch (COMException e) { Problem = "UI Automation error 0x" + e.ErrorCode.ToString("X8") + "."; }
+        catch (TimeoutException) { Problem = "The app did not answer UI Automation in time."; }
+        catch (InvalidOperationException) { Problem = "UI Automation refused the operation."; }
+        return false;
+    }
+
+    private static bool ContainsAll(string name, string[] parts)
+    {
+        foreach (var part in parts)
+            if (name.IndexOf(part, StringComparison.Ordinal) < 0) return false;
+        return parts.Length > 0;
+    }
+
+    private IUIAutomationElement Find(int type, Predicate<string> match, bool visible)
+    {
+        var found = automation.ElementFromHandle(window).FindAll(Descendants, automation.CreatePropertyCondition(ControlType, type));
+        for (int i = 0, count = found == null ? 0 : found.GetLength(); i < count; i++)
+        {
+            var element = found.GetElement(i);
+            var name = element.GetCurrentPropertyValue(Name) as string;
+            if (name != null && match(name) && (!visible || Visible(element))) return element;
+        }
+        return null;
+    }
+
+    private static bool Visible(IUIAutomationElement element)
+    {
+        var place = element.GetCurrentPropertyValue(BoundingRectangle) as double[];
+        return place != null && place.Length == 4 && place[2] > 0 && place[3] > 0 && !(bool)element.GetCurrentPropertyValue(IsOffscreen);
+    }
+
+    private static bool Invoke(IUIAutomationElement element)
+    {
+        var pattern = element.GetCurrentPattern(InvokePattern) as IUIAutomationInvokePattern;
+        if (pattern == null) return false;
+        pattern.Invoke();
+        return true;
+    }
+
+    private bool Click(IUIAutomationElement row)
+    {
+        var place = (double[])row.GetCurrentPropertyValue(BoundingRectangle);
+        // Hovering shows archive and trash buttons at the right end of a row. Stay far from them.
+        if (place[2] < 400)
+        {
+            Problem = "The row is too narrow to click safely.";
+            return false;
+        }
+        var point = new Spot { X = (int)place[0] + 60, Y = (int)(place[1] + place[3] / 2) };
+        if (!Covers(point)) return false;
+        if (!SetCursorPos(point.X, point.Y))
+        {
+            Problem = "Windows did not allow moving the pointer. The test needs an interactive desktop.";
+            return false;
+        }
+        Thread.Sleep(200);
+        // Checked again right before the click, so that it can't reach another app.
+        if (!Covers(point)) return false;
+        mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+        try { Thread.Sleep(50); }
+        finally { mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+        return true;
+    }
+
+    private bool Covers(Spot point)
+    {
+        if (GetAncestor(WindowFromPoint(point), 2) == window) return true;
+        SetForegroundWindow(window);
+        Problem = "Another window covers the row, or the row is outside the screen.";
+        return false;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Spot { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Bounds { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+    [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetWindowRect(IntPtr window, out Bounds bounds);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool PrintWindow(IntPtr window, IntPtr target, uint flags);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Spot point);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint kind);
+    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+
+    // The order of the methods is the binary interface in UIAutomationClient.h. Those named Skip are never called.
+    [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomation
+    {
+        void Skip1(); void Skip2(); void Skip3();
+        IUIAutomationElement ElementFromHandle(IntPtr window);
+        void Skip5(); void Skip6(); void Skip7(); void Skip8(); void Skip9(); void Skip10(); void Skip11(); void Skip12();
+        void Skip13(); void Skip14(); void Skip15(); void Skip16(); void Skip17(); void Skip18(); void Skip19(); void Skip20();
+        IUIAutomationCondition CreatePropertyCondition(int property, [MarshalAs(UnmanagedType.Struct)] object value);
+    }
+
+    [ComImport, Guid("352ffba8-0973-437c-a34f-f64cafd81df9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationCondition { }
+
+    [ComImport, Guid("14314595-b4bc-4055-95f2-58f2e42c9855"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationElementArray
+    {
+        int GetLength();
+        IUIAutomationElement GetElement(int index);
+    }
+
+    [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationElement
+    {
+        void Skip1(); void Skip2(); void Skip3();
+        IUIAutomationElementArray FindAll(int scope, IUIAutomationCondition condition);
+        void Skip5(); void Skip6(); void Skip7();
+        [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int property);
+        void Skip9(); void Skip10(); void Skip11(); void Skip12(); void Skip13();
+        [return: MarshalAs(UnmanagedType.IUnknown)] object GetCurrentPattern(int pattern);
+    }
+
+    [ComImport, Guid("fb377fbe-8ea6-46d5-9c73-6499642d3059"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationInvokePattern { void Invoke(); }
+}

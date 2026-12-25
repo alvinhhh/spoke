@@ -1,0 +1,179 @@
+#Requires -Version 5.1
+#Requires -PSEdition Desktop
+# Starts the packaged app on a fresh GitHub-hosted Windows x64 runner, opens the sample inbox and reads one conversation.
+# The app has one fixed storage folder per Windows user, so this never runs where that folder exists. Keep this file ASCII.
+[CmdletBinding()]
+param(
+    [string] $Archive = (Join-Path $PSScriptRoot 'Desktop/bin/package/Spoke-win-x64-development.zip'),
+    # A folder to create for pictures of the Spoke window. Without it none are taken.
+    [string] $ScreenshotFolder,
+    # For each start of the app. The first one on a new runner is slow.
+    [ValidateRange(10, 300)] [int] $StartSeconds = 90,
+    # For each later step.
+    [ValidateRange(5, 120)] [int] $StepSeconds = 30
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+# ---- Refuse anything but a disposable runner
+
+if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+    throw 'This test needs 64-bit Windows PowerShell 5.1 on Windows x64.'
+}
+if ($env:SPOKE_DESKTOP_TEST -ne '1' -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'This test runs only on a GitHub-hosted runner with SPOKE_DESKTOP_TEST=1. It opens the app with the storage of the current Windows user.'
+}
+if (-not $env:RUNNER_TEMP -or -not (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container)) { throw 'RUNNER_TEMP is not a folder.' }
+if (-not [Environment]::UserInteractive) { throw 'This test needs an interactive desktop.' }
+if (Get-Process -Name SpokeMail, SpokeBenchmark, spoke-handoff -ErrorAction SilentlyContinue) { throw 'Spoke is already running.' }
+$storage = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'SpokeMail'
+if (Test-Path -LiteralPath $storage) { throw 'Spoke already has storage for this Windows user. Use a fresh runner.' }
+if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) { throw 'The app package is missing. Run build.ps1 first.' }
+$Archive = (Resolve-Path -LiteralPath $Archive).ProviderPath
+if ($ScreenshotFolder) {
+    $ScreenshotFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ScreenshotFolder)
+    if (Test-Path -LiteralPath $ScreenshotFolder) { throw 'The screenshot folder already exists.' }
+}
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -LiteralPath (Join-Path $PSScriptRoot 'TestDesktop.cs') -ReferencedAssemblies System.Drawing
+
+# ---- Steps
+
+$button = [SpokeTestWindow]::Button
+$text = [SpokeTestWindow]::Text
+$row = [SpokeTestWindow]::ListItem
+$list = [SpokeTestWindow]::List
+$subject = 'Revised quote for the print run'
+# The list adds the number of messages. The mailbox tells the work account from the personal one.
+$quote = [string[]] ("$subject (2)", 'Mailbox alex@northwind.example')
+$script:app = $null
+$script:ui = $null
+
+function Wait-Until([string] $What, [int] $Seconds, [scriptblock] $Test) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($script:app.HasExited) { throw "Spoke exited with code $($script:app.ExitCode) while the test waited for $What." }
+        if (& $Test) { return }
+        Start-Sleep -Milliseconds 250
+    } while ($clock.Elapsed.TotalSeconds -lt $Seconds)
+    $reason = ''
+    if ($script:ui) {
+        if ($script:ui.Problem) { $reason = ' ' + $script:ui.Problem }
+        if ($script:ui.Exists($text, "Couldn$([char]0x2019)t open mail on this device")) { $reason = ' Spoke could not open its local mail store.' }
+    }
+    throw "Timed out after $Seconds seconds waiting for $What.$reason"
+}
+
+function Save-Screenshot([string] $Name) {
+    if (-not $ScreenshotFolder -or -not $script:ui) { return }
+    try {
+        [void][IO.Directory]::CreateDirectory($ScreenshotFolder)
+        $script:ui.Save((Join-Path $ScreenshotFolder "$Name.png"))
+    } catch { Write-Warning "No screenshot of $Name. $($_.Exception.Message)" }
+}
+
+function Start-Spoke([string] $Folder) {
+    $start = New-Object Diagnostics.ProcessStartInfo (Join-Path $Folder 'SpokeMail.exe')
+    $start.WorkingDirectory = $Folder
+    $start.UseShellExecute = $false
+    $script:ui = $null
+    $script:app = [Diagnostics.Process]::Start($start)
+    Wait-Until 'the Spoke window' $StartSeconds {
+        $script:app.Refresh()
+        [SpokeTestWindow]::IsAppWindow($script:app.MainWindowHandle)
+    }
+    $script:ui = New-Object SpokeTestWindow $script:app.MainWindowHandle, $script:app.Id
+}
+
+function Stop-Spoke {
+    $script:app.Refresh()
+    if (-not $script:app.CloseMainWindow()) { throw 'Spoke has no window to close.' }
+    if (-not $script:app.WaitForExit($StepSeconds * 1000)) { throw "Spoke did not close within $StepSeconds seconds." }
+    if ($script:app.ExitCode -ne 0) { throw "Spoke closed with exit code $($script:app.ExitCode)." }
+    $script:ui = $null
+}
+
+function Assert-SampleInbox([int] $Seconds) {
+    Wait-Until 'the work quote in the sample inbox' $Seconds { $script:ui.ShowsParts($row, $quote) }
+    Wait-Until 'the personal sample message' $StepSeconds {
+        $script:ui.ShowsParts($row, [string[]] ('Saturday at the ceramics studio', 'Mailbox alex@harbor.example'))
+    }
+    Wait-Until 'the first-connect page to leave' $StepSeconds { $script:ui.Absent($text, 'Connect a mailbox') }
+}
+
+function Open-Quote {
+    $try = @{ Count = 0; Clock = $null }
+    Wait-Until 'the work quote to open' $StepSeconds {
+        if ($script:ui.Shows($button, 'Back to the list')) { return $true }
+        # A click can get lost while the window comes to the front. Leave time for the message to open before another one.
+        if (($null -eq $try.Clock -or $try.Clock.Elapsed.TotalSeconds -ge 10) -and $script:ui.OpenRow($quote)) {
+            $try.Count++
+            $try.Clock = [Diagnostics.Stopwatch]::StartNew()
+        }
+        return $false
+    }
+    if ($try.Count -gt 1) { Write-Warning "The quote opened after $($try.Count) attempts." }
+
+    # The rows also contain subjects and previews. Once the list is gone, only the reader can show these.
+    Wait-Until 'the list to give way to the reader' $StepSeconds { $script:ui.Absent($list, 'Conversations') }
+    Wait-Until 'the subject in the reader' $StepSeconds { $script:ui.Exists($text, $subject) }
+    Wait-Until 'the sender in the reader' $StepSeconds { $script:ui.Shows($text, 'Maya Patel <maya@paper.example>') }
+    Wait-Until 'the corrected price in the reader' $StepSeconds {
+        $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The new quote is USD 650 for all 400 copies, including delivery.'))
+    }
+    Wait-Until 'the attachment in the reader' $StepSeconds { $script:ui.Exists($button, 'Save print-quote.txt') }
+}
+
+# ---- Run
+
+$work = Join-Path $env:RUNNER_TEMP ('spoke-ui-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
+try {
+    [IO.Compression.ZipFile]::ExtractToDirectory($Archive, $work)
+
+    Start-Spoke $work
+    Wait-Until 'the first-connect page' $StartSeconds {
+        $script:ui.Shows($text, 'Connect a mailbox') -and $script:ui.Shows($button, 'Connect another provider') -and
+            $script:ui.Shows($button, 'Try sample inbox')
+    }
+    Save-Screenshot 'first-connect'
+    Write-Output 'Passed: the first-connect page is on screen.'
+
+    Wait-Until 'the sample inbox button' $StepSeconds { $script:ui.Press('Try sample inbox') }
+    Assert-SampleInbox $StepSeconds
+    Save-Screenshot 'inbox'
+    Write-Output 'Passed: the sample inbox lists work and personal mail.'
+
+    Open-Quote
+    Save-Screenshot 'quote'
+    Write-Output 'Passed: the work quote opens in the reader.'
+
+    Stop-Spoke
+    Write-Output 'Passed: Spoke closes by itself with exit code 0.'
+
+    Start-Spoke $work
+    Assert-SampleInbox $StartSeconds
+    Open-Quote
+    Save-Screenshot 'reopened'
+    Stop-Spoke
+    Write-Output 'Passed: after a restart, Spoke returns to the sample inbox and opens the quote again.'
+} catch {
+    if ($script:app -and -not $script:app.HasExited) { Save-Screenshot 'failure' }
+    throw
+} finally {
+    # Only the process started here. Problems in this part must not hide the result above.
+    try {
+        if ($script:app -and -not $script:app.HasExited) {
+            $script:app.Kill()
+            [void]$script:app.WaitForExit(10000)
+        }
+    } catch { Write-Warning "Could not end the Spoke process of this test. $($_.Exception.Message)" }
+    for ($i = 1; $i -le 10 -and (Test-Path -LiteralPath $work); $i++) {
+        try { Remove-Item -LiteralPath $work -Recurse -Force }
+        catch {
+            if ($i -eq 10) { Write-Warning 'Could not remove the extracted app.' }
+            else { Start-Sleep -Milliseconds 500 }
+        }
+    }
+}
+Write-Output 'Spoke desktop test passed. The sample store stays in the local app data of this runner.'

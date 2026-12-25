@@ -23,10 +23,13 @@ internal sealed partial class Workspace
     }
     private bool HasFocus(DependencyObject pane) => Within(e => e == pane);
     private bool Typing() => Within(e => e is TextBox or PasswordBox or RichEditBox or AutoSuggestBox or ComboBox);
+    private bool MailShown => split.Visibility == Visibility.Visible;
+    // The editor covers the page, or it has the focus beside the list. Letters are text there, never commands.
+    private bool Writing => composer is Editing open && (!panes || HasFocus(open.Pane));
 
     private async void Key(object sender, KeyRoutedEventArgs e)
     {
-        if (dialog != null || closing || e.Handled || e.KeyStatus.WasKeyDown || !stage.Children.Contains(nav)) return;
+        if (dialog != null || closing || e.Handled || e.KeyStatus.WasKeyDown || !stage.Children.Contains(desk)) return;
         bool ctrl = Down(VirtualKey.Control), shift = Down(VirtualKey.Shift), alt = Down(VirtualKey.Menu);
         if (Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows)) return;
         if (Shortcut(e.Key, ctrl, shift, alt) is not Func<Task> run) return;
@@ -34,86 +37,136 @@ internal sealed partial class Workspace
         await Run(run);
     }
 
+    private async void MouseBack(object sender, PointerRoutedEventArgs e)
+    {
+        if (dialog != null || closing || !stage.Children.Contains(desk) || !e.GetCurrentPoint(root).Properties.IsXButton1Pressed) return;
+        if (StepBack() is not Func<Task> run) return;
+        e.Handled = true;
+        await Run(run);
+    }
+
+    // Esc, Alt+Left and the mouse's back button all go one step back from whatever is open.
+    private Func<Task>? StepBack()
+    {
+        if (Writing) return SaveAndClose;
+        if (!MailShown) return CloseSettings;
+        if (detail && !panes) return Do(Return);
+        return searching ? CloseSearch : null;
+    }
+
     private Func<Task>? Shortcut(VirtualKey key, bool ctrl, bool shift, bool alt)
     {
-        bool mailShown = split.Visibility == Visibility.Visible;
-        if (alt) return key == VirtualKey.Left && narrow && detail && composer == null ? Do(Return) : null;
+        if (alt) return key == VirtualKey.Left ? StepBack() : null;
         if (ctrl) return (key, shift) switch
         {
             (VirtualKey.K, false) => Palette,
-            (VirtualKey.F, false) when mailShown => Do(() => search.Focus(FocusState.Keyboard)),
+            (VirtualKey.K, true) when composer != null => InsertSnippet,
+            (VirtualKey.M, true) when composer?.Account.Sample == true => AskModel,
+            (VirtualKey.F, false) when !Writing => OpenSearch,
             (VirtualKey.Enter, false) when composer != null => Send,
             (VirtualKey.Z, false) when !Typing() => Undo,
             _ => null
         };
         if (key == VirtualKey.F5) return Refresh;
-        if (key == VirtualKey.F6 && mailShown) return Do(() => NextPane(shift));
-        if (key == VirtualKey.Escape)
-        {
-            if (composer != null && HasFocus(composer.Pane)) return SaveAndClose;
-            if (Typing() && mailShown) return Query == "" ? Do(FocusList) : () => Find("");
-            return narrow && detail && composer == null ? Do(Return) : null;
-        }
-        if (Typing() || !mailShown) return null;
-        if (key == VirtualKey.Enter) return HasFocus(list) && Selected is Entry entry ? () => OpenEntry(entry) : null;
-        if (key == VirtualKey.Delete) return HasFocus(list) || HasFocus(reading) ? Trash : null;
-        if ((int)key == 191) return shift ? Palette : Do(() => search.Focus(FocusState.Keyboard));
-        return shift ? null : key switch
+        if (key == VirtualKey.F6 && MailShown) return Do(() => NextPane(shift));
+        // An open list of suggestions closes first, by itself.
+        if (key == VirtualKey.Escape) return search.IsSuggestionListOpen ? null : StepBack();
+        if (Typing() || Writing || !MailShown) return null;
+        if (key == VirtualKey.Enter) return FocusedRow is Entry row ? () => OpenEntry(row) : null;
+        if (key == VirtualKey.Down && !shift) return Selected == null && FocusedRow != null ? () => Navigate(1) : null;
+        if (key == VirtualKey.Delete) return HasFocus(list) || HasFocus(readerPane) ? Trash : null;
+        if ((int)key == 191) return shift ? Palette : OpenSearch;
+        if (shift) return null;
+        return key switch
         {
             VirtualKey.C => () => Compose(ComposeMode.New),
             VirtualKey.R => () => Compose(ComposeMode.Reply),
             VirtualKey.A => () => Compose(ComposeMode.ReplyAll),
             VirtualKey.F => () => Compose(ComposeMode.Forward),
-            VirtualKey.J => Do(() => Navigate(1)),
-            VirtualKey.K => Do(() => Navigate(-1)),
+            VirtualKey.J => () => Navigate(1),
+            VirtualKey.K => () => Navigate(-1),
             VirtualKey.E => Archive,
             VirtualKey.S => ToggleStar,
             VirtualKey.U => ToggleRead,
             VirtualKey.Z => Undo,
+            VirtualKey.G => Do(ShowFolders),
+            VirtualKey.P => TogglePane,
             _ => null
         };
     }
 
     private static Func<Task> Do(Action action) => () => { action(); return Task.CompletedTask; };
 
+    private void ShowFolders() => folders.ShowAt(detail && !panes ? back : menu);
+
     private void NextPane(bool backward)
     {
-        var panes = new List<(DependencyObject Pane, Action Enter)> { (nav, () => (nav.SelectedItem as Control)?.Focus(FocusState.Keyboard)) };
-        if (listPane.Visibility == Visibility.Visible) panes.Add((listPane, FocusList));
-        if (composer != null) panes.Add((composer.Pane, () => composer?.Body.Focus(FocusState.Keyboard)));
-        else if (readerPane.Visibility == Visibility.Visible) panes.Add((readerPane, () => reading.Focus(FocusState.Keyboard)));
-        // The innermost pane that holds the focus, because the sidebar control contains the others.
-        int current = Math.Max(0, panes.FindLastIndex(p => HasFocus(p.Pane)));
-        panes[(current + (backward ? panes.Count - 1 : 1)) % panes.Count].Enter();
+        var stops = new List<(DependencyObject Area, Action Enter)>();
+        if (listPane.Visibility == Visibility.Visible)
+        {
+            stops.Add((toolbar, () => menu.Focus(FocusState.Keyboard)));
+            stops.Add((list, () => FocusList()));
+        }
+        if (composer is Editing open) stops.Add((open.Pane, () => open.Body.Focus(FocusState.Keyboard)));
+        else if (readerPane.Visibility == Visibility.Visible)
+        {
+            var first = panes ? commands.PrimaryCommands.OfType<AppBarButton>().FirstOrDefault(b => b.Visibility == Visibility.Visible && b.IsEnabled) : (Control)back;
+            if (first != null) stops.Add((commands, () => first.Focus(FocusState.Keyboard)));
+        }
+        if (readerPane.Visibility == Visibility.Visible && reading.Visibility == Visibility.Visible)
+            stops.Add((reading, () => reading.Focus(FocusState.Keyboard)));
+        if (notice is { IsOpen: true, ActionButton: Button button }) stops.Add((notice, () => button.Focus(FocusState.Keyboard)));
+        int current = stops.FindIndex(s => HasFocus(s.Area));
+        stops[current < 0 ? 0 : (current + (backward ? stops.Count - 1 : 1)) % stops.Count].Enter();
     }
 
-    private void Navigate(int by)
+    // On the page this opens the next message in place. In the list it moves the selection.
+    private async Task Navigate(int by)
     {
-        if (list.Items.Count == 0) return;
-        int next = Math.Clamp(list.SelectedIndex + by, 0, list.Items.Count - 1);
-        if (next != list.SelectedIndex || list.SelectedItems.Count > 1) list.SelectedIndex = next;
-        list.ScrollIntoView(list.SelectedItem);
-        list.UpdateLayout();
+        var rows = Rows.ToArray();
+        if (rows.Length == 0) return;
+        bool page = detail && !panes;
+        int at = Array.FindIndex(rows, r => r.Key == (page ? shown : Selected)?.Key);
+        // The open message left the list, and the selected row took its place. Forward goes to that one.
+        if (page && at < 0) at = by > 0 ? list.SelectedIndex - 1 : list.SelectedIndex;
+        int next = Math.Clamp(at + by, 0, rows.Length - 1);
+        if (page)
+        {
+            if (rows[next].Key != shown?.Key) await OpenEntry(rows[next]);
+            return;
+        }
+        Choose(rows[next]);
         FocusList();
     }
 
     private async Task Palette()
     {
+        var rows = Targets;
         var commands = new List<(string Name, string Keys, Func<Task> Run)>
         {
             ("New message", "C", () => Compose(ComposeMode.New)), ("New message from another address", "", () => Compose(ComposeMode.New, true)),
             ("Reply", "R", () => Compose(ComposeMode.Reply)), ("Reply all", "A", () => Compose(ComposeMode.ReplyAll)),
-            ("Forward", "F", () => Compose(ComposeMode.Forward)), ("Send this draft", "Ctrl+Enter", Send),
-            ("Archive", "E", Archive), ("Move to trash", "Delete", Trash), ("Undo", "Z", Undo),
-            (star.Label, "S", ToggleStar), (unread.Label, "U", ToggleRead),
-            ("Snooze…", "", async () => { if (await ChooseTime("Snooze until") is long at) await Snooze(at); }),
-            ("Add a label…", "", () => Label(true)), ("Remove a label…", "", () => Label(false)), ("Summarize", "", Summarize),
-            ("Next conversation", "J", Do(() => Navigate(1))), ("Previous conversation", "K", Do(() => Navigate(-1))),
-            ("Next pane", "F6", Do(() => NextPane(false))),
-            ("Search", "/", Do(() => search.Focus(FocusState.Keyboard))), ("Set search filters…", "", ChooseFilters), ("Save this search…", "", SaveSearch),
-            ("Refresh", "F5", Refresh), ("Settings", "", Do(() => nav.SelectedItem = nav.SettingsItem))
+            ("Forward", "F", () => Compose(ComposeMode.Forward)),
+            ("Archive", "E", Archive), ("Move to trash", "Delete", Trash), (StarLabel(rows), "S", ToggleStar), (ReadLabel(rows), "U", ToggleRead),
+            ("Undo", "Z", Undo), ("Snooze…", "", SnoozeUntil), ("Add a label…", "", () => Label(true)), ("Remove a label…", "", () => Label(false)),
+            ("Auto-label rules…", "", () => OpenTool(ShowRules)), ("Local labels and exceptions…", "", LocalLabels),
+            ("Sender cleanup…", "", CleanupSender), ("Inbox achievements…", "", () => OpenTool(ShowAchievements)),
+            ("Image loads and read receipts…", "", () => OpenTool(ShowTracking)), ("Tracked images…", "", () => OpenTool(ShowImages)),
+            ("Writing style…", "", () => OpenTool(ShowStyle)), ("Prepared replies…", "", () => OpenTool(ShowPreparedReplies)),
+            ("Next message", "J", () => Navigate(1)), ("Previous message", "K", () => Navigate(-1)),
+            ("Back", "Esc", () => StepBack()?.Invoke() ?? Task.CompletedTask), ("Next area of the window", "F6", Do(() => NextPane(false))),
+            ("Search", "/", OpenSearch), ("Search filters…", "", ChooseFilters), ("Save this search…", "", SaveSearch),
+            ("Folders", "G", Do(ShowFolders)), (look.ReadingPane ? "Hide reading pane" : "Show reading pane", "P", TogglePane),
+            ("Refresh", "F5", Refresh), ("Summarize", "", Summarize), ("Settings", "", ShowSettings)
         };
-        commands.AddRange(Places.OfType<Location>().Select(p => ("Go to " + p.Name, "", (Func<Task>)(() => Go(p)))));
+        if (composer != null)
+        {
+            commands.Insert(0, ("Send this draft", "Ctrl+Enter", Send));
+            commands.Insert(1, ("Insert a snippet…", "Ctrl+Shift+K", InsertSnippet));
+            if (composer.Account.Sample) commands.Insert(2, ("Ask a model…", "Ctrl+Shift+M", AskModel));
+            commands.Insert(2, ("Read receipt and tracked image", "", Do(composer.ShowChoices)));
+        }
+        commands.AddRange(Places.Select(p => ("Go to " + p.Name, "", (Func<Task>)(() => Go(p)))));
         var filter = Input("Find a command");
         var choices = new ListView { MaxHeight = 360 };
         AutomationProperties.SetName(choices, "Commands");
@@ -126,14 +179,17 @@ internal sealed partial class Workspace
         }
         filter.TextChanged += (_, _) => Filter();
         Filter();
-        filter.PreviewKeyDown += (_, e) =>
-        {
-            if (e.Key is not (VirtualKey.Up or VirtualKey.Down) || matches.Count == 0) return;
-            choices.SelectedIndex = Math.Clamp(choices.SelectedIndex + (e.Key == VirtualKey.Up ? -1 : 1), 0, matches.Count - 1);
-            choices.ScrollIntoView(choices.SelectedItem);
-            e.Handled = true;
-        };
+        Steer(filter, choices);
         if (await Ask("Commands", Column(8, filter, choices), "Run", "Close") && choices.SelectedIndex >= 0 && choices.SelectedIndex < matches.Count)
             await matches[choices.SelectedIndex].Run();
     }
+
+    // The arrow keys move the selection of a list while the focus stays in the field that filters it.
+    private static void Steer(TextBox field, ListView choices) => field.PreviewKeyDown += (_, e) =>
+    {
+        if (e.Key is not (VirtualKey.Up or VirtualKey.Down) || choices.Items.Count == 0) return;
+        choices.SelectedIndex = Math.Clamp(choices.SelectedIndex + (e.Key == VirtualKey.Up ? -1 : 1), 0, choices.Items.Count - 1);
+        choices.ScrollIntoView(choices.SelectedItem);
+        e.Handled = true;
+    };
 }

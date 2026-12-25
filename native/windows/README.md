@@ -1,45 +1,112 @@
 # Spoke for Windows
 
-The unpackaged x64 WinUI 3 app uses .NET 11. Its interface is C# with native Windows controls. The shared library owns mail state and provider operations.
+An unpackaged x64 WinUI 3 app on .NET 11. The interface is C# with native Windows controls. The shared Rust library owns mail state and provider operations.
 
-## Build and run
+The ZIP was built and inspected on macOS. The checks there cover the C# client rules and binding with a Mac library. Windows launch, notification delivery, DPAPI and accessibility still need a Windows desktop.
 
-From the repository root on Windows x64, install PowerShell 7, the .NET 11 SDK, Windows SDK and the Visual C++ x64 runtime. Build the matching Rust engine for Windows first. With its DLL in the standard release directory, run
+## Build the package
 
-```powershell
-pwsh -NoProfile -File native/windows/build.ps1 -Library target/release/spoke.dll
-Expand-Archive native/windows/Desktop/bin/package/Spoke-win-x64.zip -DestinationPath .\Spoke-win-x64
-.\Spoke-win-x64\SpokeMail.exe
+The build is written for any system with PowerShell 7.4 or later and the .NET 11 SDK. Build the Rust engine first, from the same source, for Windows x64 and for the computer you build on. Then run from the repository root
+
+```sh
+# Windows x64, with Visual Studio C++ build tools and Rust MSVC
+pwsh -NoProfile -File native/windows/build-engine.ps1
+pwsh -NoProfile -File native/windows/build.ps1
 ```
 
-The script runs the sample against the supplied library, publishes a self-contained folder with the .NET and Windows App SDK runtimes, checks the DLL digest and creates an unsigned ZIP. Keep the extracted files together. This is a development build. There is no installer or Store identity.
+| Parameter | Default |
+|---|---|
+| `-Library` | `target/x86_64-pc-windows-msvc/release/spoke.dll` on Windows, elsewhere `target/x86_64-pc-windows-gnu/release/spoke.dll` |
+| `-HostLibrary` | On Windows the library above. Elsewhere `target/debug/libspoke.dylib` or `.so`, because only Windows can load the DLL |
+| `-GoogleClientId`, `-MicrosoftClientId` | None. See Registration |
 
-On any .NET 11 development host, check the managed sources and run the contract tests with
+The script
+
+1. stops if the Windows engine lacks a call that this client makes,
+2. runs the tests against the engine for this computer,
+3. publishes a self-contained folder with the .NET and Windows App SDK runtimes,
+4. checks the ZIP contents and runs `check-package.ps1` on the extracted files before saving `native/windows/Desktop/bin/package/Spoke-win-x64-development.zip`.
+
+`check-package.ps1` checks that the engine is the file named by `-Library` and that its exports and imports are complete. It also checks the files .NET expects, the WinUI classes registered in the program's manifest, the WinUI styles the app uses, and that the app's own files don't contain the user folder of the computer that built them. An embedded home path fails the check. Outside Windows, `merge-manifest.ps1` does the job of `mt.exe`.
+
+The ZIP is an unsigned development build for Windows 10 version 2004 or later. Keep the unpacked files together and start `SpokeMail.exe`. No runtime has to be installed first. See [Windows installation](../../docs/windows-installation.md) for MSIX packaging, registration and signing checks.
+
+## Check the sources
 
 ```sh
 pwsh -NoProfile -File native/windows/build.ps1 -CompileOnly
-```
-
-The compile target skips Windows-only manifest and resource generation. Run the full binding tests directly with a matching host library, for example on macOS
-
-```sh
 dotnet run --project native/windows/Smoke -c Release -- "$PWD/target/debug/libspoke.dylib"
 ```
 
-These tests use a temporary directory and a random key. They exercise the native interface, paging, archive and undo, search, identity, suggestion review, restart recovery and canceling a scheduled sample send.
+The first command runs the tests that need no engine and compiles the app. The second runs every test against a library for this computer. They use temporary folders, random keys and sample mail, and take about 15 seconds because two of them wait for real send times.
 
-## Desktop checks
+The Windows CI job builds the package after the compile-only check. Publishing uses its own intermediate files so the earlier build cannot change the embedded WinUI manifest. On a fresh GitHub-hosted desktop, `test-desktop.ps1` runs the extracted app in Windows PowerShell 5.1. It looks for the first launch screen, opens the sample inbox and corrected quote, closes the app and verifies sample selection on restart. It refuses machines with existing Spoke data.
 
-1. Choose **Try sample inbox**. Inspect the corrected quote in the work mailbox. Search for `renewal` from all accounts, switch mailboxes while typing, and check that old results disappear.
-2. Press Esc to return from search. Navigate with J and K. Use E to archive and Z to undo. Use Ctrl or Shift to select multiple rows. Ctrl+K or ? opens commands. Drag the divider or use the width commands.
-3. Press R. Confirm the receiving address, type in the message and check that E and Z enter text. Add a synthetic file, set a local schedule and close after **Draft saved**. Restart and open **Drafts**. Confirm the attachment, sender and time. Queue a simulated send and cancel it in **Outbox** before pickup.
-4. In a reply, enable local suggestions and inspect the sources. Reject the replacement and verify the original body. Edit while a suggestion runs and verify the result cannot overwrite the edit. Use **Turn off local suggestions** in Commands to revoke access.
-5. Use **Accounts** to leave the sample. Sample mail stays separate from connected mail. Verify high contrast, keyboard focus, Narrator, offline state and cancellation on Windows.
+## The window
+
+The inbox is one list under date headings. A click or Enter opens a conversation in its place. Esc, Alt+Left or the back button of the mouse returns. In a window that is wide enough, P shows the message beside the list instead.
+
+| Keys | Action |
+|---|---|
+| J, K | Next, previous |
+| E, Delete | Archive, trash |
+| S, U | Star, read or unread |
+| R, A, F, C | Reply, reply all, forward, new message |
+| Z | Undo |
+| G | Folders and mailboxes |
+| / | Search |
+| Ctrl+Enter | Send |
+| Ctrl+Shift+K | Insert a snippet |
+| Ctrl+Shift+M | Ask a model in a sample draft |
+| F5, F6 | Refresh, next area of the window |
+| Ctrl+K or ? | All commands with their keys |
+
+Opening a message does not mark it as read.
+
+## Rules worth knowing
+
+- **Search.** Typing searches the mail on this device. Enter also asks Google or Microsoft. IMAP and POP3 mailboxes are searched on this device only. `after:` and `before:` take UTC days, such as `after:2026-12-24`.
+- **Drafts.** Every edit is saved, encrypted. If a draft changed or disappeared elsewhere in the meantime, the edits continue as a separate draft. A draft that is missing at the provider is uploaded again only on request.
+- **Auto-label rules.** In Settings, choose **Manage** for a mailbox. Start from a suggestion or a new rule. Preview works before you save. Only selected messages receive the local label. To label newly synced mail, check **Label newly synced mail** and save. **Undo applied labels** lists earlier batches. In a conversation, **Label** → **Local labels and exceptions** removes or restores a label on one message.
+- **Sender cleanup.** Open it in Settings or from a conversation. Check the exact sender, preview eligible conversations, select rows and choose **Review archive**. Only **Archive** in the confirmation changes mail. Use Undo or Z to restore it.
+- **Inbox achievements.** Open the mailbox’s entry in Settings to turn tracking on or off or erase progress. Sample mail starts with tracking on. The engine counts the entire mailbox, regardless of search filters. Windows remembers which connected mailboxes opted in with a DPAPI-protected flag.
+- **Snippets.** Each mailbox has its own list, which the engine keeps encrypted with its mail. The editor and Settings open the same dialog. Inserting puts plain text at the cursor, and Ctrl+Z takes it back. Deleting can be undone in the dialog and for a moment after it is closed.
+- **IMAP and POP3.** **Connect another provider** looks up the address in the engine's own list. Google and Microsoft addresses continue in the browser, other known providers have their servers filled in, and for the rest the user enters them. Before anything connects, a dialog names both servers with port and encryption, and only its **Connect** button sends the app password. Other servers make another mailbox, so changing them means removing the mailbox first. Drafts stay on this device. With POP3 every other change does too.
+- **Attachments.** Files can total 18 MB per message. Known document types keep their extension when saved, anything else is saved as `.bin`. Windows is told that the file came from the internet.
+- **Follow-up alerts.** Turn them on per mailbox in Settings. A local alert says “Follow-up due” without mail content. When Windows blocks notifications, check the notice in the window. Spoke cannot check new reminders while closed.
+- **Sending.** The Outbox exists on this device only. Messages leave while Spoke is open and online, and closing with a message about to leave asks first. A message can be taken back until it is handed to the provider. If delivery is not confirmed, Spoke never sends it again on its own.
+- **Suggestions.** They are off until turned on for a mailbox. A suggestion shows the messages it is based on, changes nothing before it is accepted, and is refused if the draft or conversation changed meanwhile.
+- **Writing style and prepared replies.** Both need local suggestions, and turning those off erases the style. A style is learned only from the sent messages chosen for it and keeps their greeting and spacing, not their text. A reply is prepared when you start to answer a message that asks for something. It waits above the fields, counts once toward the daily limit, and is neither saved nor sent without your review. Excluding a domain also excludes its subdomains.
+- **Read receipts and tracked images.** In Settings, choose **Manage** for a mailbox. A receipt request needs no service, and recipients can decline it. Tracked images need an image service. Spoke includes none. It accepts one only after a dialog has shown the full address and **Use service** was chosen. New settings then start with images on and receipts off. A draft follows its mailbox until you choose differently in it. Sending or closing the draft waits until that choice is saved, and stops if it can't be. Saving the text never waits for it. **Tracked images** shows what this device knows. Only **Check now** and **Revoke** ask the service, once each. After an error the earlier result stays. A deletion that the service did not confirm is listed as such and can be tried again. Loads never show that a message was read. Remote images in received mail stay blocked.
+- **Model endpoints.** Only sample mailboxes offer this in Settings. Use fictional text in drafts, instructions and edits. Pick a provider and enter a model ID or request a model list. Setup, listing and each generation require separate approval for cloud processing and charges. A server on this PC can forward text elsewhere. Listing uses no mail and does not save a new key. In a draft, **Ask a model** shows both inputs before submission. Review the proposal, warnings and retained text before replacing the message. Editing during generation cancels it. Cancellation cannot undo transmission or charges.
+
+## Check on Windows
+
+1. Choose **Try sample inbox**. Go through the list with J, K, Enter and Esc. Hover over a row, right-click it, and select several rows with Ctrl or Shift. Archive and press Z.
+2. Resize from full screen to the narrowest width, with Windows text size at 100% and 200%. Turn on the reading pane, drag its edge and move the edge with the arrow keys.
+3. Compare light, dark and a contrast theme. Use Narrator on the list, a message, the editor and the notices.
+4. Press R. Check that letters type text. Attach a file, schedule the message, press Esc and restart the app. The draft keeps its file and time. Send it and take it back in the Outbox.
+5. Search for `renewal`, then use the filters and a saved search. Old results must not come back while typing.
+6. Turn on local suggestions in Settings. Ask for one in a reply, open its sources, keep your message, then replace it and undo.
+7. Press Ctrl+Shift+K in a message with some text selected. Insert a snippet with the keyboard alone and press Ctrl+Z. The selected text comes back. Add, edit and delete a snippet, undo that, and try to close the window with an unsaved one.
+8. Choose **Connect another provider** and enter an address at a domain of your own. Check with Narrator that both servers are read before **Connect**. Use a test mailbox with an app password. Try a wrong password, cancel while it signs in, connect, and use **Sign in again** in Settings.
+9. With registered client IDs, sign in to a test account at each provider. Cancel once while the browser is open, decline access once, and use **Sign in again** in Settings once. Send and receive with the window in the foreground the whole time. Unplug the network, reconnect, and remove the mailbox.
+10. In sample mail, use Ctrl+K to open **Auto-label rules**. With Narrator, change a suggestion, preview before saving, select one row with Space, then apply. Check the other rows are unchanged. Remove the label in the conversation and restore it. Check that undoing the batch preserves the manual correction.
+11. Open **Sender cleanup** on a conversation. Check the address, select eligible rows, cancel the final confirmation and confirm that nothing moved. With eligible sample data, repeat and confirm, then press Z in the inbox.
+12. Check **Inbox achievements** separately for each sample mailbox. Search for something absent, then verify a nonempty inbox still counts as nonempty. Turn tracking off, restart and verify the setting. Turn it on, reset and verify the progress is cleared and tracking is off.
+13. In a sample mailbox, choose **Model endpoint** → **Manage**, select Ollama and enter a fictional model ID. Check both setup confirmations. Setup needs no running server. Press Ctrl+Shift+M in a sample reply and check that the review shows the canonical address, both text inputs and fresh confirmations. Cancel before sending. Disconnect in Settings and check the other sample mailbox is unchanged. Connected mailboxes should have no model action.
+14. In a sample mailbox, choose **Image loads and read receipts** → **Manage**. Enter `https://images.example.org/v1` and check that it is refused and the focus returns to the field. Remove the path and save. Check with Narrator that the confirmation reads the address, and that Enter doesn't accept it. In a draft, turn the image off and the receipt on, restart the app and check both there and in the confirmation before sending. Remove the service and check that receipt requests stay as they were.
+15. With a test mailbox and an image service of your own, send a message to yourself with a tracked image. Load it elsewhere and choose **Check now**. Unplug the network, then try **Check now** and **Revoke…**. The earlier result stays, and the deletion is listed as not confirmed. Reconnect and revoke it again. With more than 100 images, check that **Load more** moves the focus to the first added row.
+16. In a sample mailbox, open **Writing style** in Settings, select two sent messages with Space and learn a style. Edit the greeting, then clear the style. Turn on **Prepared replies** and answer an unread question. Check with Narrator that the reply above the fields is read while the focus stays in the message, and that typing closes it. Then try **Review**, **Dismiss** and **Pause**.
 
 ## Registration and local data
 
-Sign-in stays unavailable unless the build receives public client IDs. For a development fork, pass `-GoogleClientId` for a Google Desktop app with Gmail modify access, and `-MicrosoftClientId` for an Entra public desktop app with the localhost redirect, personal and organizational accounts, and delegated Mail.ReadWrite and Mail.Send. IDs become assembly metadata. Never supply a client secret. MSAL uses the system browser and manages offline access. Google uses the shared engine’s session and temporary loopback listener.
+Google and Microsoft sign-in stays unavailable unless the build receives public client IDs. IMAP and POP3 need no registration. Pass `-GoogleClientId` for a Google desktop app with Gmail modify access. Pass `-MicrosoftClientId` for an Entra public client with the redirect `http://localhost`, personal and organizational accounts, and the delegated permissions User.Read, Mail.ReadWrite and Mail.Send. The IDs become assembly metadata. Never supply a client secret. Both providers sign in through the system browser. The package carries `ThirdPartyNotices.txt`, described in [notices.md](../../docs/notices.md).
 
-Storage is under `%LOCALAPPDATA%\SpokeMail`. Windows DPAPI protects the per-store key and per-account snippets, searches, Google refresh token or MSAL cache for the current Windows user. Access tokens are passed to the engine in memory. Removing a connected account clears its credential after Rust accepts the removal. Losing the protected key prevents opening the existing store. The app does not generate a replacement over existing data.
+Files are in `%LOCALAPPDATA%\SpokeMail`. Windows DPAPI protects store keys, Google refresh tokens, MSAL caches, app passwords, model API keys and window appearance for the current Windows user. Model keys belong to the mailbox generation, provider and API base. Changing only the model can retain the key. Changing destination, disconnecting or removing the mailbox clears its previous key. Access tokens stay in memory. Without its key an existing store cannot be opened, and the app does not replace the key. Sample mail has a store of its own.
 
-Mail is displayed as selectable plain text. Attachments are fetched on request and saved through a picker with a binary extension. Remote search is explicit in Commands. Local scheduling and sync run while the app is open. The client does not run a background service or claim delivery from a queued state. Provider registration, tenant consent, live sync and delivery, Windows resource packaging and interactive behavior require separate validation.
+Removing a mailbox deletes its mail and saved sign-in from this device, and asks again if it has unsent mail. Mail is shown as plain text. The app does nothing in the background once it is closed.
+
+## Measuring the inbox
+
+Use the [Windows benchmark](../../docs/windows-benchmark.md) to build an isolated client and measure search, reading, archive and undo against 50,000 synthetic messages. The package check rejects that engine for distribution.

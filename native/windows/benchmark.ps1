@@ -1,0 +1,626 @@
+# Measures the real Windows app on 50,000 synthetic messages. docs/windows-benchmark.md says what the numbers mean.
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    # run builds, measures and reports. build and compile stop earlier. report reads old receipts, check tests this script.
+    # prepare-cold and cold measure the first start after Windows was restarted.
+    [Parameter(Position = 0)] [ValidateSet('run', 'build', 'compile', 'report', 'check', 'prepare-cold', 'cold')] [string] $Command = 'run',
+    # For report: receipts, or folders with receipts.
+    [Parameter(ValueFromRemainingArguments)] [string[]] $Receipts = @(),
+    # 800 messages and five rounds. Shows whether the steps work and measures nothing useful.
+    [switch] $Smoke,
+    # Launches of each kind, idle and during a sync. A result needs five.
+    [ValidateRange(1, 50)] [int] $Launches = 5,
+    # The app from an earlier build, also from another computer. Without it the app is built first.
+    [string] $App,
+    # Fail unless every target is met.
+    [switch] $RequireTargets,
+    # A new file with every single attempt.
+    [string] $Csv
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+$work = Join-Path $source 'target/windows-benchmark'
+$coldPlan = Join-Path $work 'cold.json'
+# The app builds the same path from a name and accepts nothing else, so it never opens a store with real mail.
+$stores = Join-Path ([IO.Path]::GetTempPath()) 'SpokeBenchmark'
+$size = $Smoke ? 'smoke' : 'full'
+
+$threads = 'typical', 'single', 'medium', 'long', 'longest'
+$searches = 'rare', 'common', 'subject', 'filter', 'unique', 'topic'
+$phases = 'received', 'before', 'queue', 'encode', 'engine', 'bridge', 'decode', 'between', 'apply', 'screen'
+
+# ---- Build
+
+function Invoke-Tool([string] $Name, [string[]] $Arguments) {
+    & $Name @Arguments | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "$Name failed with exit code $LASTEXITCODE." }
+}
+
+function Get-Digest([string] $Text) {
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))).ToLowerInvariant()
+}
+
+# The same digest as in the Apple app. It covers the code that generates and stores the mail.
+function Get-Fixture {
+    Get-Digest (-join $('mail-fixture/src/lib.rs', 'core/src/benchmark.rs', 'store/src/schema.sql', 'store/src/mail.rs' | ForEach-Object {
+        "$(Get-Digest ([IO.File]::ReadAllText((Join-Path $source "crates/$_")).Replace("`r`n", "`n")))  crates/$_`n"
+    }))
+}
+
+function Get-Build([string] $Folder) {
+    $files = [string[]] @(Get-ChildItem -LiteralPath $Folder -Recurse -File |
+        ForEach-Object { [IO.Path]::GetRelativePath($Folder, $_.FullName).Replace('\', '/') })
+    [Array]::Sort($files, [StringComparer]::Ordinal)
+    Get-Digest (-join $($files | ForEach-Object { "$((Get-FileHash -LiteralPath (Join-Path $Folder $_)).Hash)  $_`n" }))
+}
+
+function Build-Engine {
+    # Apart from the engine of the ordinary app, which must not know the commands of the benchmark.
+    $target = Join-Path $source 'target/benchmark-rust'
+    Push-Location $source
+    try {
+        if ($IsWindows) {
+            Invoke-Tool cargo @('build', '--release', '--locked', '-p', 'spoke-bridge', '--features', 'spoke-bridge/benchmark',
+                '--target-dir', $target)
+        }
+        else { Invoke-Tool env @('SPOKE_BENCHMARK=1', "CARGO_TARGET_DIR=$target", 'bash', 'scripts/build-rust.sh', 'windows') }
+    }
+    finally { Pop-Location }
+    $library = Join-Path $target ($IsWindows ? 'release/spoke.dll' : 'x86_64-pc-windows-gnu/release/spoke.dll')
+    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($library))
+    if (-not $text.Contains('benchmarkSeed') -or -not $text.Contains('spoke.v1.benchmark')) { throw "$library is not a benchmark engine." }
+    $library
+}
+
+# A folder of its own for everything, and no client IDs, so this app cannot sign in anywhere.
+function Invoke-Project([string] $Step, [string[]] $More) {
+    Invoke-Tool dotnet (@($Step, (Join-Path $PSScriptRoot 'Desktop/Spoke.Desktop.csproj'), '-c', 'Release',
+        '--artifacts-path', (Join-Path $work ($Step -eq 'publish' ? 'published' : 'artifacts')), '-p:SpokeBenchmark=true', "-p:SpokeFixture=$(Get-Fixture)",
+        '-p:GoogleClientId=', '-p:MicrosoftClientId=') + $More)
+}
+
+function Build-App {
+    $library = Build-Engine
+    $folder = Join-Path $work 'app'
+    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+    Invoke-Project publish @('-r', 'win-x64', '--self-contained', 'true', '-o', $folder, "-p:SpokeLibrary=$library")
+    $folder
+}
+
+# ---- Launches
+
+function Get-App {
+    if (-not $IsWindows) { throw 'Only Windows can start the app. The commands build, compile, report and check work anywhere.' }
+    if (-not $App) { return Build-App }
+    if (-not (Test-Path -LiteralPath (Join-Path $App 'SpokeBenchmark.exe'))) { throw "$App has no SpokeBenchmark.exe." }
+    (Resolve-Path -LiteralPath $App).Path
+}
+
+function Invoke-App([string] $Folder, [string[]] $Arguments, [switch] $Timed) {
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $Folder 'SpokeBenchmark.exe'))
+    $start.UseShellExecute = $false
+    # Runtime switches and profilers from this session would change what is measured.
+    foreach ($name in @($start.Environment.Keys) -match '^(DOTNET|COMPlus|CORECLR)_') { [void] $start.Environment.Remove($name) }
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    if ($Timed) { $start.ArgumentList.Add([Diagnostics.Stopwatch]::GetTimestamp().ToString()) }
+    $process = [Diagnostics.Process]::Start($start)
+    if (-not $process.WaitForExit([timespan]::FromHours(1))) {
+        $process.Kill()
+        throw 'The app did not finish within an hour.'
+    }
+    $process.ExitCode
+}
+
+function Initialize-Store([string] $Folder, [string] $Name, [string] $Size) {
+    Write-Host 'Preparing the synthetic mailbox.'
+    $code = Invoke-App $Folder @('seed', $Name, $Size)
+    if ($code -eq 0) { return }
+    $reason = Join-Path $stores "$Name/failure.txt"
+    throw "The mailbox was not prepared (exit code $code). $((Test-Path -LiteralPath $reason) ? (Get-Content -Raw -LiteralPath $reason) : '')"
+}
+
+# Keeps the receipt and the pictures, also of a launch that failed.
+function Measure-Launch([string] $Folder, [string] $Name, [string] $Scenario, [string] $Size, [string] $Build, [string] $Receipt) {
+    $code = Invoke-App $Folder @('run', $Name, $Scenario, $Size, $Build) -Timed
+    $store = Join-Path $stores $Name
+    if (Test-Path -LiteralPath "$store/receipt.json") { Copy-Item -LiteralPath "$store/receipt.json" -Destination $Receipt }
+    if (Test-Path -LiteralPath "$store/pictures") {
+        [IO.Compression.ZipFile]::CreateFromDirectory("$store/pictures", [IO.Path]::ChangeExtension($Receipt, 'zip'))
+    }
+    if ($code -eq 0) { return }
+    $reason = (Test-Path -LiteralPath $Receipt) ? (Get-Content -Raw -LiteralPath $Receipt | ConvertFrom-Json).failure : 'It left no receipt.'
+    throw "The launch failed (exit code $code). $reason"
+}
+
+function New-Output { (New-Item -ItemType Directory -Path (Join-Path $work "receipts/$(Get-Date -Format 'yyyyMMdd-HHmmss')")).FullName }
+
+# ---- Receipts
+
+function Assert-That([bool] $Holds, [string] $Reason) { if (-not $Holds) { throw $Reason } }
+
+# What one launch does, in order. The same as in the Apple app.
+function Get-Schedule([string] $Scenario, [bool] $Small) {
+    '-100 start'
+    if ($Scenario -ceq 'start') { return }
+    $warm, $rounds = if ($Small) { 2, 3 } else { 10, 120 }
+    for ($trial = -$warm; $trial -lt $rounds; $trial++) {
+        $i = $trial -lt 0 ? $trial + $warm : $trial
+        "$trial thread.$($threads[($i + 1) % 5])"
+        "$trial search.$($searches[$i % ($Small ? 2 : 6)])"
+        "$trial list.inbox"
+        "$trial typed.update"
+        if (-not $Small) { "$trial archive.paged"; "$trial undo.paged" }
+        "$trial archive"
+        "$trial undo"
+    }
+}
+
+# The engine calls that a result cannot do without, in order.
+function Get-Needed([string] $Name) {
+    switch ($Name.Split('.')[0]) { 'thread' { 'thread' } 'archive' { 'mutate' } 'undo' { 'undo', 'list' } default { 'list' } }
+}
+
+# Times and sizes are whole numbers, and none is negative.
+function Assert-Numbers([string] $Json) {
+    $wrong = [regex]::Match($Json, '"(\w+(?:Ns|Bytes))"\s*:(?>\s*)(?!\d+\s*[,}])')
+    if ($wrong.Success) { throw "$($wrong.Groups[1].Value) is not a time or a size." }
+}
+
+function Get-HostKey($At) {
+    $At | Select-Object -Property * -ExcludeProperty uptimeSeconds, battery, saver, remote, debugger | ConvertTo-Json -Compress
+}
+
+# When the engine wrote each page of older mail. Empty if its clock was not the one of the app.
+function Get-Commits($Run) {
+    $pages = @($Run.backfill)
+    if ($Run.scenario -cne 'sync') {
+        Assert-That ($pages.Count -eq 0) 'Older mail arrived in a launch without a sync.'
+        return
+    }
+    Assert-That ($pages.Count -ge $Run.rounds) 'The sync brought too few pages.'
+    $previous = $Run.openedNs
+    $clocks = @($pages | Where-Object { $_.commitStartNs -gt 0 }).Count
+    Assert-That ($clocks -in 0, $pages.Count) 'Only some pages say when they were written.'
+    for ($i = 0; $i -lt $pages.Count; $i++) {
+        $page = $pages[$i]
+        if ($page.accountId -cne ('work', 'personal')[$i % 2] -or $page.messages -ne 12 -or $page.next -ne 25000 + 12 * (1 + ($i -shr 1)) -or
+            $page.debugAssertions -ne $false) { throw "Page $($i + 1) of the sync is not the expected one." }
+        if ($previous -gt $page.startNs -or $page.startNs -ge $page.endNs -or $page.waitNs + $page.holdNs -gt $page.endNs - $page.startNs) {
+            throw "The times of page $($i + 1) contradict each other."
+        }
+        $previous = $page.endNs
+        if ($clocks -eq 0) { continue }
+        if ($page.startNs -gt $page.commitStartNs -or $page.commitStartNs -ge $page.commitEndNs -or $page.commitEndNs -gt $page.endNs) {
+            throw "Page $($i + 1) was written outside its call."
+        }
+        , ($page.commitStartNs, $page.commitEndNs)
+    }
+}
+
+# Checks one attempt and splits its time. Each part ends where the next one starts, so together they are the time until it was visible.
+function Split-Sample($Sample) {
+    $name, $start, $received, $drawn = $Sample.name, $Sample.startNs, $Sample.receivedNs, $Sample.drawnNs
+    if ($start -le 0 -or $start -gt $received -or $received -gt $drawn -or $drawn -gt $Sample.hiddenNs -or
+        $Sample.hiddenNs -ge $Sample.visibleNs -or $Sample.visibleNs -gt $Sample.settledNs) { throw "The times of $name contradict each other." }
+    if ($Sample.copies -lt 2 -or $Sample.ink -lt 64 -or $Sample.alike -lt 0 -or $Sample.alike -gt 0.5) { throw "There is no picture of $name." }
+    $calls = @($Sample.calls)
+    $made = foreach ($call in $calls) { $call.op }
+    if ("$made" -cne "$(Get-Needed $name)") { throw "$name lacks the engine calls it needs." }
+
+    # The parts in order, each with the moment it ends.
+    $ends = [Collections.Generic.List[object]]::new()
+    $ends.AddRange([object[]] ('received', $received))
+    foreach ($call in $calls) {
+        $issued, $encoded, $returned, $decoded = $call.issuedNs, $call.encodedNs, $call.returnedNs, $call.decodedNs
+        if ($issued -gt $call.startedNs -or $call.startedNs -gt $encoded -or $encoded -gt $returned -or $returned -gt $decoded -or
+            $call.engineNs -le 0 -or $call.engineNs -gt $returned - $encoded) { throw "The times of a call in $name contradict each other." }
+        if ($call.op -ceq 'list') {
+            if ($call.limit -ne ($name.EndsWith('.paged') ? 200 : 50)) { throw "$name loaded a page of another size." }
+            # A reload that the sync asked for can already be waiting and bring a row back. It then counts from the input on.
+            if ($decoded -lt $start) { throw "A call in $name is older than its input." }
+        }
+        elseif ($issued -lt $start) { throw "A call in $name is older than its input." }
+        # An archived row goes before the engine answers.
+        if ($call.op -ceq 'mutate') { continue }
+        if ($decoded -gt $drawn) { throw "$name was drawn before its data arrived." }
+        $ends.AddRange([object[]] (($ends.Count -eq 2 ? 'before' : 'between'), $issued, 'queue', $call.startedNs, 'encode', $encoded,
+            'engine', ($encoded + $call.engineNs), 'bridge', $returned, 'decode', $decoded))
+    }
+    $ends.AddRange([object[]] ('apply', $drawn, 'screen', $Sample.visibleNs))
+    $parts = @{}
+    foreach ($phase in $phases) { $parts[$phase] = 0L }
+    $cursor = $start
+    for ($i = 0; $i -lt $ends.Count; $i += 2) {
+        $end = $ends[$i + 1]
+        if ($end -le $cursor) { continue }
+        $parts[$ends[$i]] += $end - $cursor
+        $cursor = $end
+    }
+    if ($cursor -ne $Sample.visibleNs) { throw "The parts of $name do not add up." }
+    $parts
+}
+
+# Refuses a receipt that is incomplete, contradicts itself or comes from another kind of build. Returns its attempts.
+function Test-Receipt($Run, [bool] $Small, [string] $Launch = '') {
+    Assert-That ($Run.schema -eq 1 -and $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
+    Assert-That ($null -eq $Run.failure) "The launch failed. $($Run.failure)"
+    Assert-That ($Run.scenario -cin 'idle', 'sync', 'start') 'The scenario is unknown.'
+    Assert-That ($Run.smoke -eq $Small) ($Small ? 'It is not a smoke run.' : 'It is a smoke run. Read it with -Smoke.')
+    $warm, $rounds, $messages = if ($Small) { 2, 3, 800 } else { 10, 120, 50000 }
+    Assert-That ($Run.warmups -eq $warm -and $Run.rounds -eq $rounds -and $Run.messages -eq $messages) 'The workload is another one.'
+    Assert-That ($Run.managedDebug -eq $false) 'The app was built for debugging.'
+    foreach ($digest in $Run.build, $Run.fixture) { Assert-That ($digest -cmatch '\A[0-9a-f]{64}\z') 'It does not say what was measured.' }
+    $at = $Run.startHost
+    Assert-That ((Get-HostKey $at) -ceq (Get-HostKey $Run.endHost)) 'The computer or the window changed during the launch.'
+    Assert-That ([Math]::Abs($at.width - 1100) -le 1 -and $at.singleLine -and -not $at.readingPane) 'The window did not have the standard layout.'
+    $moments = $Run.scenario -ceq 'start' ? 'start end' : 'start warm end'
+    Assert-That (($Run.memory.ForEach({ $_.at }) -join ' ') -ceq $moments) 'Memory was not recorded.'
+
+    $schedule = @(Get-Schedule $Run.scenario $Small)
+    Assert-That (@($Run.samples).Count -eq $schedule.Count) "It has $(@($Run.samples).Count) of $($schedule.Count) attempts."
+    $first = $Run.samples[0]
+    Assert-That ($first.startNs -eq $Run.requestedNs -and $first.receivedNs -eq $Run.enteredNs -and $Run.enteredNs -le $Run.windowNs -and
+        $Run.windowNs -le $Run.loadedNs -and $Run.loadedNs -le $Run.openedNs -and
+        $Run.openedNs -le $first.drawnNs) 'The times of the start contradict each other.'
+    $commits = @(Get-Commits $Run)
+    $clock = $commits.Count -gt 0
+    $previous = $next = 0
+    for ($n = 0; $n -lt $schedule.Count; $n++) {
+        $sample = $Run.samples[$n]
+        if ($sample.serial -ne $n + 1 -or "$($sample.trial) $($sample.name)" -cne $schedule[$n]) { throw "Attempt $($n + 1) is not the expected one." }
+        if ($sample.startNs -lt $previous) { throw "Attempt $($n + 1) began before the one before it was over." }
+        $previous = $sample.settledNs
+        $parts = Split-Sample $sample
+        $changes = $sample.name -cmatch '^(archive|undo)'
+        $stored = $changes ? $sample.calls[0].decodedNs - $sample.startNs : $null
+        # How long the engine was writing a page while the app waited for it.
+        $end = $sample.name -clike 'archive*' ? $sample.calls[0].decodedNs : $sample.drawnNs
+        $met = 0L
+        while ($next -lt $commits.Count -and $commits[$next][1] -le $sample.startNs) { $next++ }
+        for ($c = $next; $c -lt $commits.Count -and $commits[$c][0] -lt $end; $c++) {
+            $met += [Math]::Min($end, $commits[$c][1]) - [Math]::Max($sample.startNs, $commits[$c][0])
+        }
+        $row = [ordered]@{
+            launch = $Launch; load = $Run.scenario; serial = $sample.serial; trial = $sample.trial; name = $sample.name; target = $sample.target
+            visible = $sample.visibleNs - $sample.startNs; hidden = $sample.hiddenNs - $sample.startNs; settled = $sample.settledNs - $sample.startNs
+            stored = $stored; returned = $sample.returned; writing = $clock ? $met : $null
+        }
+        foreach ($phase in $phases) { $row[$phase] = $parts[$phase] }
+        [pscustomobject] $row
+    }
+    if ($Run.scenario -ceq 'sync') {
+        $last = $Run.samples | Where-Object trial -EQ ($rounds - 1) | Select-Object -First 1
+        Assert-That ($Run.backfill[0].startNs -le $Run.samples[1].settledNs -and
+            $Run.backfill[-1].endNs -ge $last.startNs) 'The sync did not last for the whole launch.'
+    }
+}
+
+# Conditions under which the times say little about the app.
+function Get-Flags($Run) {
+    foreach ($at in $Run.startHost, $Run.endHost) {
+        if ($at.battery) { 'on battery' }
+        if ($at.saver) { 'saving power' }
+        if ($at.remote) { 'used from another computer' }
+        if ($at.debugger) { 'under a debugger' }
+        if ($at.emulated) { 'on an emulated processor' }
+        if (-not $at.animations) { 'without animations' }
+        if ($at.machine -match 'virtual|vmware|qemu|kvm|xen|parallels|bochs') { 'in a virtual machine' }
+    }
+    if ($Run.otherWork -gt 0.2) { 'beside busy programs' }
+}
+
+# ---- Report
+
+# The value at rank 95 of 100, without interpolation.
+function Get-P95([long[]] $Values) {
+    $sorted = [long[]] $Values.Clone()
+    [Array]::Sort($sorted)
+    $sorted[[int] [Math]::Floor((95 * $sorted.Count - 1) / 100)]
+}
+
+function Format-Time($Ns) { $null -eq $Ns ? '' : ($Ns / 1e6).ToString('0.0', [cultureinfo]::InvariantCulture) }
+
+function Get-Limit([string] $Name) { if ($Name -cmatch '^(thread|archive|undo)') { 100 } elseif ($Name -cmatch '^(search|typed)') { 250 } }
+
+# One line per action, idle and during a sync. "writing" are the attempts that met a page being written, if the engine says when it wrote.
+function Get-Summary($Rows) {
+    foreach ($group in $Rows | Where-Object trial -GE 0 | Group-Object load, name | Sort-Object Name) {
+        $load, $name = $group.Values
+        $sets = [ordered]@{ all = $group.Group }
+        if ($null -ne $group.Group[0].writing) { $sets.writing = $group.Group.Where({ $_.writing -gt 0 }) }
+        foreach ($set in $sets.Keys) {
+            $members = $sets[$set]
+            $line = [ordered]@{ load = $load; action = $name; attempts = $set; n = $members.Count; limit = Get-Limit $name }
+            foreach ($column in @('visible', 'stored') + $phases) {
+                $values = @(foreach ($member in $members) { if ($null -ne $member.$column) { $member.$column } })
+                $line[$column] = $values.Count -gt 0 ? (Get-P95 $values) : $null
+            }
+            [pscustomobject] $line
+        }
+    }
+}
+
+# Everything that is missing before the targets count as met.
+function Get-Shortfalls($Summary, $Runs, [string[]] $Flags) {
+    if ($Runs | Where-Object smoke) { 'A smoke run measures nothing useful.' }
+    foreach ($load in 'idle', 'sync') {
+        $count = @($Runs | Where-Object scenario -CEQ $load).Count
+        if ($count -lt 5) { "$count of at least 5 launches ($load)." }
+    }
+    if ($Flags.Count -gt 0) { "The computer ran $($Flags -join ', ')." }
+    $known = [bool] ($Summary | Where-Object attempts -CEQ 'writing')
+    if (-not $known) { 'Nobody knows which attempts met a page of the sync being written.' }
+    foreach ($entry in (Get-Schedule 'idle' $false).ForEach({ $_.Split(' ')[1] }) | Select-Object -Unique) {
+        if ($null -eq ($limit = Get-Limit $entry)) { continue }
+        foreach ($pair in ('idle', 'all'), ('sync', 'all'), ('sync', 'writing')) {
+            $load, $set = $pair
+            if ($set -ceq 'writing' -and -not $known) { continue }
+            $line = $Summary | Where-Object { $_.load -ceq $load -and $_.action -ceq $entry -and $_.attempts -ceq $set }
+            $label = "$entry, $load, ${set}:"
+            if ($null -eq $line -or $line.n -lt 100) { "$label $($null -eq $line ? 0 : $line.n) of at least 100 attempts."; continue }
+            if ($line.visible -ge $limit * 1e6) { "$label visible after $(Format-Time $line.visible) ms, not below $limit." }
+            if ($entry -cmatch '^(archive|undo)' -and $line.stored -ge $limit * 1e6) {
+                "$label stored after $(Format-Time $line.stored) ms, not below $limit."
+            }
+        }
+    }
+}
+
+function Read-Receipts([string[]] $Paths) {
+    $files = @(foreach ($path in $Paths) { Get-ChildItem -Path $path -File | Where-Object Extension -EQ '.json' })
+    if ($files.Count -eq 0) { throw 'There are no receipts.' }
+    foreach ($file in $files) {
+        $json = Get-Content -Raw -LiteralPath $file.FullName
+        @{ Name = $file.BaseName; Json = $json; Run = $json | ConvertFrom-Json }
+    }
+}
+
+function Write-Report([object[]] $Items) {
+    $rows = @(foreach ($item in $Items) {
+        try {
+            Assert-Numbers $item.Json
+            Test-Receipt $item.Run $Smoke $item.Name
+        }
+        catch { throw "$($item.Name) does not count. $($_.Exception.Message)" }
+    })
+    $runs = @($Items.ForEach({ $_.Run }))
+    foreach ($run in $runs) {
+        Assert-That ($run.build -ceq $runs[0].build -and $run.fixture -ceq $runs[0].fixture -and
+            (Get-HostKey $run.startHost) -ceq (Get-HostKey $runs[0].startHost)) 'The receipts are from different builds, computers or settings.'
+    }
+    Assert-That (@($runs.enteredNs | Select-Object -Unique).Count -eq $runs.Count) 'A launch appears twice.'
+    $flags = [string[]] @($runs | ForEach-Object { Get-Flags $_ } | Select-Object -Unique)
+    $at = $runs[0].startHost
+    $Smoke ? 'Smoke run. It measures nothing useful.' : '50,000 synthetic messages.'
+    "Build $($runs[0].build), fixture $($runs[0].fixture)"
+    "Windows $($at.system) on $($at.machine)"
+    "$($at.processor), $($at.cores) logical processors, $([Math]::Round($at.memoryBytes / 1GB)) GB, $($at.graphics -join ' and ')"
+    "Window of $($at.width) by $($at.height) at $($at.scale * 100)%, display at $($at.refresh) Hz"
+    if ($flags.Count -gt 0) { "Not a benchmark: the computer ran $($flags -join ', ')." }
+
+    'The start in ms after the request, and the memory of the process in MB.'
+    $Items | ForEach-Object {
+        $run = $_.Run
+        $line = [ordered]@{ launch = $_.Name; 'Windows up' = "$($run.startHost.uptimeSeconds) s" }
+        foreach ($step in 'entered', 'window', 'loaded', 'opened') { $line[$step] = Format-Time ($run."${step}Ns" - $run.requestedNs) }
+        $line.visible = Format-Time ($run.samples[0].visibleNs - $run.requestedNs)
+        foreach ($moment in $run.memory) { $line["MB at $($moment.at)"] = [int] ($moment.workingSetBytes / 1MB) }
+        $last = $run.memory[-1]
+        $line['MB at most'] = [int] ($last.peakWorkingSetBytes / 1MB)
+        $line['MB private'] = [int] ($last.privateBytes / 1MB)
+        $line['MB managed'] = [int] ($last.managedBytes / 1MB)
+        $line['MB to measure'] = [int] ($last.instrumentBytes / 1MB)
+        $line['pages of sync'] = $run.backfill.Count
+        [pscustomobject] $line
+    } | Format-Table -Property * -AutoSize | Out-String -Width 220
+
+    $summary = @(Get-Summary $rows)
+    if ($summary.Count -gt 0) {
+        'The p95 of each action in ms, from the input to a copy of the screen that shows the result.'
+        'Every column has its own p95, so the parts do not add up.'
+        $summary | ForEach-Object {
+            $line = [ordered]@{}
+            foreach ($field in $_.PSObject.Properties) {
+                $line[$field.Name] = $field.Name -cin 'load', 'action', 'attempts', 'n', 'limit' ? $field.Value : (Format-Time $field.Value)
+            }
+            [pscustomobject] $line
+        } | Format-Table -Property * -AutoSize | Out-String -Width 220
+        $back = @($rows | Where-Object { $_.name -clike 'archive*' -and $_.returned }).Count
+        if ($back -gt 0) { "An archived conversation was in the list again for a moment in $back attempts." }
+        if ($rows | Where-Object { $_.load -ceq 'sync' -and $null -eq $_.writing } | Select-Object -First 1) {
+            'This engine does not say when it wrote a page of the sync, so nobody knows which attempts met one.'
+        }
+    }
+    if ($Csv) { $rows | Export-Csv -LiteralPath $Csv -NoClobber }
+    if ($RequireTargets) {
+        $missing = @(Get-Shortfalls $summary $runs $flags)
+        $missing
+        Assert-That ($missing.Count -eq 0) 'The targets are not met.'
+        'Every target is met.'
+    }
+}
+
+# ---- Self-test
+
+# A small receipt that holds together, as if read from a file. The times are made up.
+function New-Receipt([string] $Scenario) {
+    $ms = 1000000L
+    $script:made += 1000000 * $ms
+    $origin = $script:made
+    $time = $origin
+    $samples = @(foreach ($entry in Get-Schedule $Scenario $true) {
+        $trial, $name = $entry.Split(' ')
+        $start = $time
+        $done = $start + ($name -ceq 'start' ? 400 : 2) * $ms
+        $calls = @(foreach ($op in Get-Needed $name) {
+            $issued = $done + $ms
+            $done = $issued + 10 * $ms
+            @{ op = $op; limit = $op -ceq 'list' ? 50 : $null; engineNs = 5 * $ms; issuedNs = $issued; startedNs = $issued + $ms
+                encodedNs = $issued + 2 * $ms; returnedNs = $issued + 9 * $ms; decodedNs = $done }
+        })
+        $drawn = $name -clike 'archive*' ? $start + 3 * $ms : $done + 4 * $ms
+        $time = $drawn + 300 * $ms
+        @{ name = $name; serial = 0; trial = [int] $trial; target = ''; copies = 12; ink = 900; alike = 0.1; returned = $false; calls = $calls
+            startNs = $start; receivedNs = $start + $ms; drawnNs = $drawn; hiddenNs = $drawn + $ms; visibleNs = $drawn + 9 * $ms
+            settledNs = $drawn + 20 * $ms }
+    })
+    for ($n = 0; $n -lt $samples.Count; $n++) { $samples[$n].serial = $n + 1 }
+    $pages = @(if ($Scenario -ceq 'sync') {
+        for ($n = 1; $n -lt $samples.Count; $n++) {
+            $start = $samples[$n].startNs
+            @{ accountId = ('work', 'personal')[($n - 1) % 2]; next = 25000 + 12 * (1 + (($n - 1) -shr 1)); messages = 12
+                debugAssertions = $false; waitNs = $ms; holdNs = 4 * $ms; startNs = $start; commitStartNs = $start + 2 * $ms
+                commitEndNs = $start + 5 * $ms; endNs = $start + 8 * $ms }
+        }
+    })
+    $at = @{ machine = 'Test'; processor = 'Test'; graphics = @('Test'); cores = 8; memoryBytes = 16GB; system = '10.0.1.1'; refresh = 60
+        uptimeSeconds = 60; emulated = $false; battery = $false; saver = $false; remote = $false; debugger = $false; animations = $true
+        textScale = 1; dark = $false; width = 1100; height = 640; scale = 1; readingPane = $false; singleLine = $true }
+    @{
+        schema = 1; platform = 'Windows'; endpoint = 'screenCopy'; scenario = $Scenario; smoke = $true; messages = 800; warmups = 2; rounds = 3
+        build = 'a' * 64; fixture = 'b' * 64; managedDebug = $false; requestedNs = $origin; enteredNs = $origin + $ms; windowNs = $origin + 200 * $ms
+        loadedNs = $origin + 300 * $ms; openedNs = $samples[0].calls[0].issuedNs; startHost = $at; endHost = $at
+        otherWork = $Scenario -ceq 'start' ? $null : 0.01; samples = $samples; backfill = $pages; failure = $null
+        memory = @(foreach ($moment in $Scenario -ceq 'start' ? @('start', 'end') : @('start', 'warm', 'end')) {
+            @{ at = $moment; workingSetBytes = 200MB; peakWorkingSetBytes = 210MB; privateBytes = 150MB; managedBytes = 20MB; instrumentBytes = 5MB }
+        })
+    } | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+}
+
+function Test-Script {
+    $script:made = 0L
+    $idle = @(Test-Receipt (New-Receipt idle) $true)
+    $sync = @(Test-Receipt (New-Receipt sync) $true)
+    [void] @(Test-Receipt (New-Receipt start) $true)
+    $undo = $idle | Where-Object name -CEQ 'undo' | Select-Object -First 1
+    $expected = [ordered]@{ received = 1; before = 2; queue = 2; encode = 2; engine = 10; bridge = 4; decode = 2; between = 1; apply = 4; screen = 9 }
+    foreach ($phase in $phases) { Assert-That ($undo.$phase -eq $expected[$phase] * 1000000) "Self-test: $phase is $($undo.$phase)." }
+    Assert-That ($undo.visible -eq 37000000 -and $undo.stored -eq 13000000) 'Self-test: undo.'
+    $archive = $sync | Where-Object name -CEQ 'archive' | Select-Object -First 1
+    Assert-That ($archive.visible -eq 12000000 -and $archive.stored -eq 13000000 -and $archive.engine -eq 0) 'Self-test: archive.'
+    Assert-That ($archive.writing -eq 3000000 -and $null -eq $idle[1].writing) 'Self-test: writing.'
+    Assert-That ((Get-P95 (1..100)) -eq 95 -and (Get-P95 (1..20)) -eq 19 -and (Get-P95 7) -eq 7) 'Self-test: p95.'
+
+    # Each of these spoils a good receipt in one place. The reader has to notice, and for the right reason.
+    $spoiled = @(
+        ('no receipt of this benchmark', 'idle', { $args[0].endpoint = 'displayLinkTarget' }),
+        ('launch failed', 'idle', { $args[0].failure = 'x' }),
+        ('not a smoke run', 'idle', { $args[0].smoke = $false }),
+        ('workload', 'idle', { $args[0].rounds = 2 }),
+        ('for debugging', 'idle', { $args[0].managedDebug = $true }),
+        ('what was measured', 'idle', { $args[0].build = '' }),
+        ('window changed', 'idle', { $args[0].endHost.scale = 2 }),
+        ('standard layout', 'idle', { $args[0].startHost.width = $args[0].endHost.width = 900 }),
+        ('Memory', 'idle', { $args[0].memory = $args[0].memory[0..1] }),
+        ('of 31 attempts', 'idle', { $args[0].samples = $args[0].samples[0..9] }),
+        ('not the expected one', 'idle', { $args[0].samples[4].name = 'list.inbox' }),
+        ('before the one before', 'idle', { $args[0].samples[3].settledNs = $args[0].samples[4].startNs + 1 }),
+        ('thread.medium contradict', 'idle', { $args[0].samples[7].visibleNs = $args[0].samples[7].hiddenNs }),
+        ('no picture', 'idle', { $args[0].samples[1].ink = 10 }),
+        ('no picture', 'idle', { $args[0].samples[1].alike = 0.9 }),
+        ('engine calls', 'idle', { $args[0].samples[6].calls = @($args[0].samples[6].calls[0]) }),
+        ('a call in', 'idle', { $args[0].samples[1].calls[0].engineNs = 9000000L }),
+        ('older than its input', 'idle', { $args[0].samples[5].calls[0].issuedNs = 1L }),
+        ('another size', 'idle', { $args[0].samples[2].calls[0].limit = 60 }),
+        ('before its data', 'idle', { $args[0].samples[1].drawnNs = $args[0].samples[1].receivedNs }),
+        ('without a sync', 'idle', { $args[0].backfill = (New-Receipt sync).backfill }),
+        ('too few pages', 'sync', { $args[0].backfill = @() }),
+        ('Page 3', 'sync', { $args[0].backfill[2].next = 25000 }),
+        ('Only some pages', 'sync', { $args[0].backfill[4].commitStartNs = 0L }),
+        ('outside its call', 'sync', { $args[0].backfill[4].commitEndNs = $args[0].backfill[4].endNs + 1 }),
+        ('whole launch', 'sync', { $args[0].backfill = $args[0].backfill[0..5] }),
+        ('start contradict', 'start', { $args[0].requestedNs-- })
+    )
+    foreach ($case in $spoiled) {
+        $run = New-Receipt $case[1]
+        & $case[2] $run
+        $reason = try { [void] @(Test-Receipt $run $true); 'none' } catch { $_.Exception.Message }
+        Assert-That ($reason.Contains($case[0])) "Self-test: expected '$($case[0])', got '$reason'."
+    }
+
+    foreach ($wrong in '1.5', '-1', '"1"', 'null') {
+        $reason = try { Assert-Numbers "{`"at`":1,`"endNs`":7,`"startNs`": $wrong}"; 'none' } catch { $_.Exception.Message }
+        Assert-That ($reason -ceq 'startNs is not a time or a size.') "Self-test: $wrong passed as a time."
+    }
+    Assert-Numbers (New-Receipt sync | ConvertTo-Json -Depth 6)
+
+    # An engine without the right clock: the attempts count, but nothing says which of them met a page.
+    $run = New-Receipt sync
+    foreach ($page in $run.backfill) { $page.commitStartNs = $page.commitEndNs = 0L }
+    Assert-That (-not (@(Test-Receipt $run $true) | Where-Object { $null -ne $_.writing })) 'Self-test: clock.'
+
+    # The targets, on made-up summaries: exactly at the limit is not below it.
+    $names = @((Get-Schedule 'idle' $false).ForEach({ $_.Split(' ')[1] }) | Select-Object -Unique)
+    $lines = { foreach ($set in ('idle', 'all'), ('sync', 'all'), ('sync', 'writing')) { foreach ($name in $names) {
+        [pscustomobject]@{ load = $set[0]; action = $name; attempts = $set[1]; n = 100; visible = 99999999L; stored = 99999999L }
+    } } }
+    $runs = 1..5 | ForEach-Object { @{ scenario = 'idle'; smoke = $false }; @{ scenario = 'sync'; smoke = $false } }
+    Assert-That (@(Get-Shortfalls (& $lines) $runs @()).Count -eq 0) 'Self-test: met targets.'
+    Assert-That (@(Get-Shortfalls (& $lines) $runs[0..8] @('on battery')).Count -eq 2) 'Self-test: launches and flags.'
+    foreach ($change in { $args[0].n = 99 }, { $args[0].visible = 250000000L }, { $args[0].stored = 100000000L }) {
+        $summary = @(& $lines)
+        & $change ($summary | Where-Object { $_.action -ceq 'undo' -and $_.attempts -ceq 'writing' })
+        Assert-That (@(Get-Shortfalls $summary $runs @()).Count -eq 1) "Self-test: missed target $change."
+    }
+    Assert-That (@(Get-Shortfalls @() $runs @()).Count -eq 1 + 2 * ($names.Count - 2)) 'Self-test: no attempts.'
+    "The reader accepts a good receipt and refuses $($spoiled.Count) spoiled ones."
+}
+
+# ---- Commands
+
+switch ($Command) {
+    'check' { Test-Script }
+    'report' { Write-Report (Read-Receipts $Receipts) }
+    'build' { Build-App }
+    'compile' {
+        Invoke-Project build @('-p:WindowsAppSDKSelfContained=false', '-t:Compile')
+        # How the app compares pictures, lists and clocks needs no Windows. A process of its own lets go of the library again.
+        if ([Environment]::Version.Major -lt 11) { throw 'It compiles. Testing it as well needs a PowerShell on .NET 11 or later.' }
+        $binding = (Join-Path $work 'artifacts/bin/Spoke.Binding/release/Spoke.Binding.dll').Replace("'", "''")
+        Invoke-Tool pwsh @('-NoProfile', '-Command', "Add-Type -LiteralPath '$binding' -ErrorAction Stop; [Spoke.BenchmarkChecks]::Run()")
+        'It compiles, and the portable part of the measurement passes its checks.'
+    }
+    'run' {
+        $folder = Get-App
+        $build = Get-Build $folder
+        $output = New-Output
+        # The folders of this run in the temporary folder all start with a name that nobody else uses.
+        $id = [guid]::NewGuid().ToString('N')
+        try {
+            Initialize-Store $folder "$id-new" $size
+            foreach ($launch in 1..$Launches) {
+                foreach ($scenario in 'idle', 'sync') {
+                    Write-Host "Launch $launch of ${Launches}, $scenario. Leave the computer alone."
+                    $name = "$id-$scenario-$launch"
+                    Copy-Item -LiteralPath "$stores/$id-new" -Destination "$stores/$name" -Recurse
+                    Measure-Launch $folder $name $scenario $size $build (Join-Path $output "$scenario-$launch.json")
+                    Remove-Item -LiteralPath "$stores/$name" -Recurse -Force
+                }
+            }
+        }
+        finally { if (Test-Path -LiteralPath $stores) { Get-ChildItem -LiteralPath $stores -Directory -Filter "$id-*" | Remove-Item -Recurse -Force } }
+        Write-Report (Read-Receipts $output) | Tee-Object -FilePath (Join-Path $output 'report.txt')
+        $output
+    }
+    'prepare-cold' {
+        $folder = Get-App
+        $name = [guid]::NewGuid().ToString('N')
+        Initialize-Store $folder $name $size
+        [void] (New-Item -ItemType Directory -Force -Path $work)
+        @{ app = $folder; build = Get-Build $folder; store = $name; size = $size; prepared = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } |
+            ConvertTo-Json | Set-Content -LiteralPath $coldPlan
+        'Restart Windows, sign in, wait until the computer is at rest and run this script again with cold.'
+    }
+    'cold' {
+        $plan = Get-Content -Raw -LiteralPath $coldPlan | ConvertFrom-Json
+        # Shutting down is not enough, because Windows keeps parts of itself for the next start. Its clock then goes on as well.
+        if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [Environment]::TickCount64 / 1000 -le $plan.prepared) { throw 'Restart Windows first.' }
+        $output = New-Output
+        try { Measure-Launch $plan.app $plan.store start $plan.size $plan.build (Join-Path $output 'cold.json') }
+        finally { Remove-Item -LiteralPath $coldPlan, "$stores/$($plan.store)" -Recurse -Force }
+        $Smoke = $plan.size -ceq 'smoke'
+        Write-Report (Read-Receipts $output) | Tee-Object -FilePath (Join-Path $output 'report.txt')
+        $output
+    }
+}

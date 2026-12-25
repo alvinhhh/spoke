@@ -3,6 +3,11 @@
     <TargetFramework>net11.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Debug information names the folder it was compiled in. It is set here and not for the package alone, because a changed
+         setting does not make MSBuild compile again. -->
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <!-- Only benchmark.ps1 sets this. See docs/windows-benchmark.md. -->
+    <DefineConstants Condition="'$(SpokeBenchmark)' == 'true'">$(DefineConstants);SPOKE_BENCHMARK</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Spoke.Smoke" />

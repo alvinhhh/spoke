@@ -42,29 +42,27 @@ internal sealed partial class Workspace
             Notify("Writing a suggestion on this device…", action: "Cancel", run: () => { suggestions.Cancel(); notice.IsOpen = false; return Task.CompletedTask; });
             var proposal = await open.Session.Suggest(wish.Text.Trim(), source.Token);
             notice.IsOpen = false;
-            if (composer != open || !await open.Session.IsCurrent(proposal, source.Token)) { Stale(); return; }
-
-            var text = new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Text = proposal.Result.Text, MinHeight = 120 };
-            AutomationProperties.SetName(text, "Suggested message");
-            await Dispatched();
-            var offered = text.Text;
-            var before = Theme.Text(proposal.Original.Body.Length > 0 ? proposal.Original.Body : "(Empty)");
-            bool replace = await Ask("Review the suggestion", ReviewContent(Review.Sources(proposal.Result, proposal.Thread),
-                Theme.Text("Suggested message", Theme.Strong), text, Theme.Text("Your current message", Theme.Strong), before),
-                "Replace my message", "Keep my message", safe: false);
-            if (!replace || composer != open) { await open.Session.Reject(proposal); return; }
-            var edited = text.Text == offered ? null : text.Text.ReplaceLineEndings("\n");
-            if (!await open.Session.Apply(proposal, edited, source.Token)) { Stale(); return; }
-            Offer("Message replaced.", async () =>
+            switch (await ReviewText(open, proposal, source.Token))
             {
-                if (composer != open) await Edit(await DraftSession.Recreate(mail, proposal.Original, open.Session.Sender));
-                else open.Session.Edit(d => d with { Body = proposal.Original.Body });
-            });
-            open.Body.Focus(FocusState.Programmatic);
+                case Reviewed.Stale: Stale(); break;
+                case Reviewed.Kept: await open.Session.Reject(proposal); break;
+            }
         }
         catch (Exception) when (!suggestions.Active(source)) { notice.IsOpen = false; }
         finally { suggestions.Finish(source); }
     }
+
+    // Undo swaps the two texts, so what was written after the replacement can be brought back the same way.
+    private void OfferText(Editing open, string before) => Offer("Message replaced.", async () =>
+    {
+        var id = open.Session.Current.Id;
+        if (composer != open) await Edit(await mail.OpenDraft(open.Account.Id, id), open.Origin);
+        if (composer is not Editing now || now.Session.Current.Id != id) return;
+        now.Session.Capture();
+        var replaced = now.Session.Current.Body;
+        now.Session.Edit(d => d with { Body = before });
+        OfferText(now, replaced);
+    });
 
     private void Stale() => Notify("The draft or conversation changed, so the suggestion was not used. Ask for a new one.", InfoBarSeverity.Warning);
 

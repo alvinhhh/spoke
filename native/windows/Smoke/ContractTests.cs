@@ -1,3 +1,7 @@
+using System.Collections.Concurrent;
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.Globalization;
 using System.Text.Json;
 using static Spoke.Smoke.Expect;
 
@@ -9,11 +13,17 @@ internal static class ContractTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
-        ("draft conflicts in status", ConflictShapes), ("search filters", Filters), ("attachment total", AttachmentTotal),
+        ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes), ("attachment total", AttachmentTotal),
+        ("date headings", DateHeadings), ("list updates in place", InPlace), ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
         ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
+        ("Google sign-in ends its session", GoogleSession),
+        ("edits during a slow removal", SlowRemoval),
+        ("interrupted mailbox removal", InterruptedRemoval), ("removal and sign-in", RemoveAndSignIn),
         ("compose sender and thread", ComposeRules), ("proposal applied once", ProposalApplied),
-        ("stale proposal", ProposalStale), ("edits during a proposal", ProposalRace), ("suggestion sources and access", SuggestionAccess)
+        ("stale proposal", ProposalStale), ("edits during a proposal", ProposalRace), ("suggestion sources and access", SuggestionAccess),
+        ("snippet requests stay in one mailbox", SnippetRequests), ("snippet text survives problems", SnippetProblems),
+        ("snippet deletion and undo", SnippetUndo), ("snippet inserted as one edit", SnippetInserted)
     ];
 
     private static readonly Account Work = new("w", "graph", "sam@work.example", "Sam", ["studio@work.example"], "", false);
@@ -60,10 +70,55 @@ internal static class ContractTests
         return Task.CompletedTask;
     }
 
+    private static async Task SearchScopes()
+    {
+        await using var store = new Mail(new Script());
+        await using var replacement = new Mail(new Script());
+        var search = new SearchSession();
+        Account[] accounts = [Work, Home];
+        That(search.Select(store, accounts, Work.Id, "quote"), "First page");
+        var saved = search.Saved.Start();
+        var server = search.Provider.Start();
+        var first = search.Pages.Start();
+        That(!search.Select(store, accounts, Work.Id, "quote"), "Polling the same search preserves paging");
+        var refresh = search.Pages.Start();
+        That(first.IsCancellationRequested && search.Provider.Active(server), "A page refresh keeps the server request");
+        search.Pages.Finish(first);
+
+        search.Select(store, accounts, Work.Id, "quotes");
+        search.Select(store, accounts, Work.Id, "quote");
+        That(refresh.IsCancellationRequested && server.IsCancellationRequested && search.Saved.Active(saved),
+            "Typing and undoing an edit invalidate both responses but keep saved searches");
+        search.Pages.Finish(refresh);
+        search.Provider.Finish(server);
+
+        var submitted = search.Provider.Start();
+        var local = search.Pages.Start();
+        That(!search.Matches(store, accounts, Home.Id, "quote"), "The same words in a different mailbox");
+        search.Select(store, accounts, Home.Id, "quote");
+        That(local.IsCancellationRequested && submitted.IsCancellationRequested && saved.IsCancellationRequested,
+            "A mailbox switch during the local lookup cancels Enter and the old suggestions");
+        search.Pages.Finish(local);
+        search.Provider.Finish(submitted);
+        search.Saved.Finish(saved);
+
+        var repeat = search.Provider.Start();
+        That(search.Select(store, accounts, Home.Id, "quote", reset: true) && repeat.IsCancellationRequested,
+            "Even an identical reset supersedes server results");
+        search.Provider.Finish(repeat);
+        search.Select(store, accounts, null, "quote");
+        That(!search.Matches(store, [Work], null, "quote") && !search.Matches(replacement, accounts, null, "quote"),
+            "All mailboxes, a single mailbox and a replacement store can all have null account IDs");
+    }
+
     private static async Task ErrorMessages()
     {
         string[] codes = ["invalid", "unavailable", "conflict", "uncertain", "wrongAccount", "offline", "unauthorized", "unsent",
-            "storage", "internal", "denied", "rateLimited", "chooseSender", "tooLarge", "changed"];
+            "storage", "internal", "denied", "rateLimited", "chooseSender", "tooLarge", "changed", "suggestionsOff", "snippetName", "snippetText",
+            "snippetHidden", "snippetLimit", "snippetTaken", "snippetChanged", "snippetGone", "address", "unregistered", "providerBridge",
+            "providerClosed", "providerSignIn", "addressInUse", "certificate", "serverNames", "serverUsers", "serverPassword", "serverOffline",
+            "serverRefused", "serverDenied", "serverInvalid", "serverUnsupported", "trackingAddress", "trackingBusy", "trackingUnknown", "trackingUnsaved",
+            "trackingChanged", "trackingLost", "imageService", "imageKept", "imageGone", "imageSample"];
         foreach (var code in codes)
         {
             var engine = new Script().On("tick", _ => throw new MailException(code));
@@ -75,20 +130,106 @@ internal static class ContractTests
         That(Connection.GraphScopes.SequenceEqual(["User.Read", "Mail.ReadWrite", "Mail.Send"]), "Graph profile and mail permissions");
     }
 
-    private static Task ConflictShapes()
+    private static async Task DraftRecovery()
     {
-        var draft = Wire.Encode(NewDraft(revision: 3));
-        var other = Wire.Encode(NewDraft(revision: 4) with { Body = "Other" });
-        MailStatus Read(string conflicts) => Wire.Decode<MailStatus>($$$"""
-            {"ok":true,"data":{"conflicts":{{{conflicts}}},"failed":1,"incomplete":false,"localAI":true,"offline":false,"pending":2,"retryAfter":null}}
+        var asked = new ConcurrentDictionary<string, JsonElement>();
+        object? Answer(JsonElement request, object? data)
+        {
+            asked[Field<string>(request, "op")] = request.Clone();
+            return data;
+        }
+        await using var mail = new Mail(new Script()
+            .On("deliveryIssues", r => Answer(r, new
+            {
+                drafts = new object[]
+                {
+                    new { draftId = "d1", state = "missing", retryAt = (long?)null }, new { draftId = "d2", state = "rejected", retryAt = (long?)Start },
+                    new { draftId = "d3", state = "conflict", retryAt = (long?)null }
+                },
+                uncertain = new[] { new { draftId = "d4", internetId = "<m4@work.example>", subject = "Quote", attemptedAt = Start, replied = false } },
+                earlier = new[] { new { draftId = "d1", subject = "Quote", sentAt = Start, unchanged = false } }
+            }))
+            .On("retryDraft", r => Answer(r, null))
+            .On("keepLocal", r => Answer(r, NewDraft(revision: 4) with { Id = "d9" }))
+            .On("abandon", r => Answer(r, null)));
+        var issues = await mail.DeliveryIssues("w");
+        That(issues.Draft("d1") == "missing" && issues.Draft("d2") == "rejected" && issues.Draft("d3") == "conflict" && issues.Draft("d4") == null,
+            "Each draft has its own state");
+        That(issues.Uncertain is [{ DraftId: "d4", InternetId: "<m4@work.example>" }] && issues.Earlier is [{ DraftId: "d1", SentAt: Start }],
+            "Unconfirmed and earlier sends");
+        await mail.RetryDraft("w", "d1");
+        That(Field<string>(asked["retryDraft"], "accountId") == "w" && Field<string>(asked["retryDraft"], "draftId") == "d1", "Upload again names one draft");
+        That((await mail.KeepLocal("w", "d3")).Id == "d9" && Field<string>(asked["keepLocal"], "draftId") == "d3", "Keep both");
+        await mail.Abandon("w", "d4", issues.Uncertain[0].InternetId);
+        That(Field<string>(asked["abandon"], "internetId") == "<m4@work.example>" && Field<bool>(asked["abandon"], "confirmed"),
+            "Edit an unconfirmed message again, bound to that delivery");
+        var status = Wire.Decode<MailStatus>("""
+            {"ok":true,"data":{"conflicts":[{"draftId":"d3"}],"failed":1,"incomplete":false,"localAI":true,"offline":false,"pending":2,"retryAfter":null}}
             """);
-        That(Read("[]").ConflictingDrafts.Length == 0, "No conflicts");
-        That(Read($"[{draft}]").ConflictingDrafts is [{ Revision: 3 }], "Plain drafts");
-        That(Read("[{\"at\":1,\"draft\":" + draft + ",\"stored\":" + other + "}]").ConflictingDrafts is [{ Body: "Hello" }, { Body: "Other" }],
-            "Both versions in a wrapper");
-        That(Read("""["d1",{"draftId":"d1"}]""").ConflictingDrafts.Length == 0, "IDs alone hold no text");
-        var status = Read("[]");
         That(status is { Failed: 1, Pending: 2, LocalAI: true, RetryAfter: null }, "Counts");
+    }
+
+    private static Task DateHeadings()
+    {
+        var english = CultureInfo.GetCultureInfo("en-US");
+        var german = CultureInfo.GetCultureInfo("de-DE");
+        var today = new DateTime(2026, 12, 24, 15, 0, 0);
+        string Heading(DateTime at, CultureInfo? culture = null) => Timeline.Heading(at, today, culture ?? english);
+        That(Heading(today) == "Today" && Heading(today.Date) == "Today" && Heading(today.AddHours(9.5)) == "Today", "Today, also for a clock that runs ahead");
+        That(Heading(today.Date.AddMinutes(-1)) == "Yesterday", "The heading follows the calendar day and not 24 hours");
+        That(Heading(today.AddDays(-2)) == "Tuesday" && Heading(today.AddDays(-6)) == "Friday", "The past week by name");
+        That(Heading(today.AddDays(-7)) == "Earlier this month" && Heading(new(2026, 12, 1)) == "Earlier this month", "This month");
+        That(Heading(new(2026, 11, 30)) == "November" && Heading(new(2025, 12, 24)) == "December 2025", "Earlier months, with the year when it differs");
+        That(Heading(today.AddDays(-2), german) == "Dienstag" && Heading(new(2025, 3, 1), german) == "März 2025", "Regional names");
+        var newYear = new DateTime(2027, 1, 2, 9, 0, 0);
+        That(Timeline.Heading(new(2026, 12, 31), newYear, english) == "Thursday" && Timeline.Heading(new(2026, 12, 20), newYear, english) == "December 2026",
+            "Across a new year");
+
+        string Time(DateTime at, CultureInfo culture) => Timeline.Time(at, today, culture);
+        That(Time(today.AddDays(-3), german) == "15:00" && Time(today.AddDays(-3), english).StartsWith("3:00"), "A time under a day heading");
+        That(Time(new(2026, 11, 5), english) == "Nov 5" && Time(new(2026, 11, 5), german).StartsWith("5. Nov"), "A date under a month heading");
+        That(Time(new(2025, 11, 5), english) == "11/5/2025" && Time(new(2025, 11, 5), german) == "05.11.2025", "The full date for another year");
+        return Task.CompletedTask;
+    }
+
+    // The list keeps focus and scroll position only on rows that are not replaced.
+    private static Task InPlace()
+    {
+        var shown = new ObservableCollection<(string Id, int Version)> { ("a", 1), ("b", 1), ("c", 1), ("d", 1) };
+        var changes = new List<NotifyCollectionChangedAction>();
+        shown.CollectionChanged += (_, e) => changes.Add(e.Action);
+        void Update(params (string Id, int Version)[] next)
+        {
+            changes.Clear();
+            Listing.Update(shown, next, r => r.Id, (a, b) => a == b);
+            That(shown.SequenceEqual(next), "The list ends as " + string.Join(' ', next));
+        }
+        Update(("a", 1), ("b", 1), ("c", 1), ("d", 1));
+        That(changes.Count == 0, "Nothing changed, nothing happens");
+        Update(("a", 1), ("b", 2), ("c", 1), ("d", 1));
+        That(changes is [NotifyCollectionChangedAction.Replace], "One row changed");
+        Update(("a", 1), ("c", 1), ("d", 1));
+        That(changes is [NotifyCollectionChangedAction.Remove], "One row left");
+        Update(("new", 1), ("a", 1), ("c", 1), ("d", 1));
+        That(changes is [NotifyCollectionChangedAction.Add], "One row arrived");
+        Update(("d", 2), ("new", 1), ("a", 1), ("c", 1));
+        That(!changes.Contains(NotifyCollectionChangedAction.Reset) && changes.Count <= 3, "A new reply moves its conversation to the top");
+        Update(("x", 1), ("c", 1), ("y", 1));
+        Update();
+        return Task.CompletedTask;
+    }
+
+    private static Task Labels()
+    {
+        Account At(string id, string email) => Work with { Id = id, Email = email };
+        That(Mailboxes.Labels([Work, Home]) is var plain && plain["w"] == "work" && plain["h"] == "home", "The shortest part that differs");
+        var same = Mailboxes.Labels([At("a", "alex@gmail.com"), At("b", "studio@gmail.com")]);
+        That(same["a"] == "alex" && same["b"] == "studio", "Two mailboxes at one provider");
+        var mixed = Mailboxes.Labels([At("a", "alex@gmail.com"), At("b", "alex@gmail.example"), At("c", "alex@work.example")]);
+        That(mixed["a"] == "gmail.com" && mixed["b"] == "gmail.example", "Domains that start the same");
+        var hard = Mailboxes.Labels([At("a", "alex@gmail.com"), At("b", "studio@gmail.com"), At("c", "alex@work.example")]);
+        That(hard["a"] == "alex@gmail.com" && hard.Values.Distinct().Count() == 3, "The whole address when no part is enough");
+        That(Mailboxes.Labels([]).Count == 0, "No mailboxes");
         return Task.CompletedTask;
     }
 
@@ -173,11 +314,22 @@ internal static class ContractTests
     private static async Task SyncProgress()
     {
         var provider = new Provider();
+        That(!provider.Pump.ReplySnapshot()("w"), "Wait for the initial inbox check");
         That(await provider.Tick(0) == "w h", "Connected accounts sync, sample mail never does");
+        That(provider.Pump.ReplySnapshot()("w"), "A completed inbox check is recent");
+        var background = new Provider();
+        background.Pump.Interval = TimeSpan.FromMinutes(5);
+        await background.Tick(0);
+        That(await background.Tick(61) == "" && !background.Pump.ReplySnapshot()("w"), "Wait for the next background refresh");
+        background.Sync = _ => throw new MailException("unavailable");
+        await background.Tick(240);
+        That(background.Pump.ReplySnapshot()("w"), "A failed attempt still allows local offline reminders");
         That(await provider.Tick(5) == "", "Quiet until the next interval");
         provider.Outbox.Add(new("h", "d1", "Quote", Start + 15, "queued"));
         That(await provider.Tick(5) == "", "Not due yet");
+        var prior = provider.Pump.ReplySnapshot();
         That(await provider.Tick(5) == "h" && provider.Outbox.Count == 0, "Due mail leaves on the next tick");
+        That(!prior("h") && prior("w") && provider.Pump.ReplySnapshot()("h"), "A new check invalidates only that mailbox");
         That(await provider.Tick(30) == "", "Still inside the interval");
         That(await provider.Tick(20) == "w", "The other mailbox keeps its own schedule");
         That(await provider.Tick(20) == "h", "Each mailbox refreshes every minute");
@@ -309,6 +461,218 @@ internal static class ContractTests
         That(stored.Count == 0, "A canceled sign-in never connects");
     }
 
+    private static async Task GoogleSession()
+    {
+        var calls = new ConcurrentQueue<string>();
+        var opened = new List<Uri>();
+        string url = "https://accounts.google.com/auth?state=1", refreshToken = "refresh";
+        bool wait = false, declined = false;
+        Action duringStart = () => { };
+        using var waiting = new SemaphoreSlim(0);
+        using var ended = new ManualResetEventSlim();
+        var script = new Script()
+            .On("googleStart", r =>
+            {
+                calls.Enqueue("start " + (r.TryGetProperty("loginHint", out var hint) ? hint.GetString() : "any"));
+                duringStart();
+                return new { url, session = "s" };
+            })
+            .On("googleFinish", _ =>
+            {
+                calls.Enqueue("finish");
+                if (declined) throw new MailException("denied");
+                if (!wait) return new { accessToken = "access", refreshToken, expiresAt = Start };
+                waiting.Release();
+                ended.Wait();
+                throw new OperationCanceledException();
+            })
+            .On("googleCancel", r => { calls.Enqueue("cancel " + Field<string>(r, "session")); return null; });
+        script.Canceled = _ => ended.Set();
+        await using var mail = new Mail(script);
+        Task<GoogleTokens> SignIn(string? email, CancellationToken ct = default) => Connection.Google(mail, "id", email, opened.Add, ct);
+        string Calls()
+        {
+            var all = string.Join(", ", calls);
+            calls.Clear();
+            return all;
+        }
+
+        That((await SignIn("sam@home.example")).RefreshToken == "refresh" && opened.Count == 1 &&
+            Calls() == "start sam@home.example, finish", "Signing in again names the account");
+        await SignIn(null);
+        That(Calls() == "start any, finish", "A new account is chosen in the browser");
+        refreshToken = "";
+        await Fails("unauthorized", () => SignIn(null));
+        That(Calls() == "start any, finish, cancel s", "Without a lasting sign-in nothing is connected");
+        declined = true;
+        await Fails("denied", () => SignIn(null));
+        That(Calls() == "start any, finish, cancel s", "Declining on Google's page ends the session");
+        That(new MailException("denied").Message is var said && said.Contains("Sign in again") && !said.Contains("suggestion", StringComparison.OrdinalIgnoreCase),
+            "Declined mail access has nothing to do with local suggestions");
+        declined = false;
+
+        opened.Clear();
+        url = "https://accounts.google.com.example/auth";
+        await Fails("unauthorized", () => SignIn(null));
+        That(opened.Count == 0 && Calls() == "start any, cancel s", "Only Google's own page opens");
+        url = "https://accounts.google.com/auth";
+        using var early = new CancellationTokenSource();
+        duringStart = early.Cancel;
+        await Canceled(SignIn(null, early.Token));
+        That(opened.Count == 0 && Calls() == "start any, cancel s", "Cancel before the browser opens");
+
+        duringStart = () => { };
+        wait = true;
+        ended.Reset();
+        using var late = new CancellationTokenSource();
+        var attempt = SignIn(null, late.Token);
+        await waiting.WaitAsync();
+        late.Cancel();
+        await Canceled(attempt);
+        That(opened.Count == 1 && Calls() == "start any, finish, cancel s", "Cancel while the browser is open");
+    }
+
+    // Removing a mailbox may first withdraw a sign-in at the provider. Local edits must not wait for that.
+    private static async Task SlowRemoval()
+    {
+        using var entered = new SemaphoreSlim(0);
+        using var release = new ManualResetEventSlim();
+        var finished = new ConcurrentQueue<string>();
+        var mail = new Mail(new Script()
+            .On("remove", _ =>
+            {
+                entered.Release();
+                release.Wait();
+                finished.Enqueue("remove");
+                return null;
+            })
+            .On("save", r => { finished.Enqueue("save"); return Field<Draft>(r, "draft"); })
+            .On("mutate", _ => { finished.Enqueue("mutate"); return new { receipt = "r", changed = 1 }; })
+            .On("sync", _ => { finished.Enqueue("sync"); return new SyncPage(false, 0); }));
+        try
+        {
+            var limit = TimeSpan.FromSeconds(10);
+            var removal = mail.Remove("w");
+            await entered.WaitAsync();
+            var sync = mail.Sync("h", "token");
+            await mail.Save(NewDraft(revision: 1)).WaitAsync(limit);
+            await mail.Mutate([new("h", "t")], Mutation.Archive).WaitAsync(limit);
+            That(!removal.IsCompleted && !sync.IsCompleted, "Edits pass the removal, and sync waits for it");
+            release.Set();
+            await Task.WhenAll(removal, sync).WaitAsync(limit);
+            That(finished.SequenceEqual(["save", "mutate", "remove", "sync"]), "One provider call at a time");
+
+            release.Reset();
+            var last = mail.Remove("h");
+            await entered.WaitAsync();
+            var closing = mail.DisposeAsync().AsTask();
+            release.Set();
+            // The caller deletes the stored sign-in next, so it must learn that the mailbox is gone.
+            await last.WaitAsync(limit);
+            await closing;
+        }
+        finally
+        {
+            release.Set();
+            await mail.DisposeAsync();
+        }
+    }
+
+    private static Task InterruptedRemoval() => StandIn.WithVault(async (root, vault) =>
+    {
+        vault.Save(Work.Id, [1], default);
+        vault.Save(Home.Id, [2], default);
+        var trackingOnly = Work with { Id = "tracking-only" };
+        foreach (var account in new[] { Work, Home, trackingOnly }) vault.RememberTracking(account, true);
+        vault.SaveAppearance(new(Compact: true));
+        vault.StoreEndpoint(Work.Id, "model", [3]);
+        vault.BeginEndpointChange(Work.Id);
+        string[] keep = ["sample.dpapi", "mail.dpapi", new string('Z', 64) + ".dpapi",
+            new string('A', 64) + ".dpapi.backup", new string('B', 63) + ".dpapi.inbox"];
+        foreach (var name in keep) File.WriteAllBytes(Path.Combine(root, name), [9]);
+
+        var script = new Script().On("sample", _ => new[] { Sample })
+            .On("accounts", _ => throw new MailException("storage"));
+        await using (var sample = (await Session.Open(vault, true, new Mail(script))).Mail)
+            That(vault.UsingSample && vault.Load(Work.Id) is [1], "Sample mode leaves connected credentials alone");
+        await Fails("storage", () => Session.Open(vault, false, new Mail(script)));
+        foreach (var bad in new[] { new[] { Sample }, new[] { Home with { Id = "" } }, new[] { Home, Home } })
+        {
+            script.On("accounts", _ => bad);
+            await Fails("wrongAccount", () => Session.Open(vault, false, new Mail(script)));
+        }
+        That(vault.UsingSample && vault.Load(Work.Id) is [1] && vault.TracksInbox(Work), "No cleanup without a trusted list");
+
+        script.On("accounts", _ => new[] { Home });
+        await using (var connected = (await Session.Open(vault, false, new Mail(script))).Mail)
+        {
+            await Fails("unauthorized", () => Task.FromResult(vault.Load(Work.Id)));
+            That(!vault.TracksInbox(Work) && !vault.TracksInbox(trackingOnly), "Also recover after only the token was deleted");
+            That(vault.Load(Home.Id) is [2] && vault.TracksInbox(Home), "Keep the other mailbox");
+            That(vault.EndpointChangePending(Work.Id), "Keep the pending model change");
+            vault.EndEndpointChange(Work.Id);
+            That(vault.EndpointKey(Work.Id, "model") is [3] && vault.LoadAppearance().Compact &&
+                keep.All(name => File.ReadAllBytes(Path.Combine(root, name)) is [9]), "Only exact mailbox credential names");
+        }
+        script.On("accounts", _ => Array.Empty<Account>());
+        await using var empty = (await Session.Open(vault, false, new Mail(script))).Mail;
+        await Fails("unauthorized", () => Task.FromResult(vault.Load(Home.Id)));
+        That(!vault.TracksInbox(Home), "Recover after removing the last mailbox");
+    });
+
+    private static Task RemoveAndSignIn() => StandIn.WithVault(async (_, vault) =>
+    {
+        vault.Save(Work.Id, [1], default);
+        vault.Save(Home.Id, [2], default);
+        vault.RememberTracking(Work, true);
+        vault.RememberTracking(Home, true);
+        vault.StoreEndpoint(Work.Id, "sample", [3]);
+        int stopped = 0, reloaded = 0;
+        var script = new Script().On("remove", _ => throw new MailException("unsent"));
+        await using var mail = new Mail(script);
+        Task Remove(bool discard = false) => mail.RemoveConnected(Work, vault, () => stopped++, () =>
+        {
+            reloaded++;
+            return Task.FromException(new MailException("offline"));
+        }, discard);
+        await Fails("unsent", () => Remove());
+        script.On("remove", _ => throw new MailException("storage"))
+            .On("accounts", _ => throw new MailException("offline"));
+        await Fails("storage", () => Remove());
+        script.On("accounts", _ => new[] { Home, Work });
+        await Fails("storage", () => Remove());
+        script.On("accounts", _ => new[] { Sample });
+        await Fails("storage", () => Remove());
+        That(stopped == 0 && reloaded == 0 && vault.Load(Work.Id) is [1] && vault.TracksInbox(Work),
+            "A refusal, failed list or still-connected mailbox keeps its sign-in");
+        script.On("remove", r => throw new MailException(Field<bool>(r, "discardUnsent") ? "storage" : "unsent"))
+            .On("accounts", _ => new[] { Home });
+        await Fails("storage", () => Remove(true));
+        await Fails("unauthorized", () => Task.FromResult(vault.Load(Work.Id)));
+        That(stopped == 1 && reloaded == 1 && !vault.TracksInbox(Work) && vault.EndpointKey(Work.Id, "sample") is [3] &&
+            vault.Load(Home.Id) is [2] && vault.TracksInbox(Home), "Reload after committed removal and report the original failure");
+
+        vault.Save(Work.Id, [4], default);
+        script.On("remove", _ => null).On("connect", _ => Work);
+        Task<Account>? signIn = null;
+        await mail.RemoveConnected(Work, vault, () =>
+        {
+            signIn = Connection.Commit(mail, Spoke.Provider.Graph, "token", null, id => vault.Save(id, [5], default), default);
+        }, async () =>
+        {
+            That(signIn is { IsCompleted: false }, "Re-enrollment waits for credential deletion");
+            await Fails("unauthorized", () => Task.FromResult(vault.Load(Work.Id)));
+        });
+        await signIn!.WaitAsync(TimeSpan.FromSeconds(10));
+        That(vault.Load(Work.Id) is [5], "The new sign-in survives cleanup of the old mailbox");
+
+        // Shutdown can release the store to a second process before the continuation runs.
+        Task? closed = null;
+        await mail.RemoveConnected(Work, vault, () => closed = mail.DisposeAsync().AsTask(), () => Task.CompletedTask);
+        await closed!.WaitAsync(TimeSpan.FromSeconds(10));
+        That(vault.Load(Work.Id) is [5], "A closing store defers cleanup to the next exclusive open");
+    });
+
     private static async Task ComposeRules()
     {
         var senders = new List<string?>();
@@ -349,6 +713,7 @@ internal static class ContractTests
         public bool Stores = true;
         public long Step = 1;
         public string? Refusal;
+        public Func<string, string> Combine = text => text;
         public Action DuringApply = () => { };
         public readonly List<JsonElement> Applied = [];
         public readonly List<string> Canceled = [];
@@ -372,7 +737,7 @@ internal static class ContractTests
                     Applied.Add(r.Clone());
                     if (Refusal != null) throw new MailException(Refusal);
                     var draft = Field<Draft>(r, "draft");
-                    var body = r.TryGetProperty("editedBody", out var edited) ? edited.GetString()! : "Confirmed.";
+                    var body = Combine(r.TryGetProperty("editedBody", out var edited) ? edited.GetString()! : "Confirmed.");
                     var next = draft with { Body = body, Revision = draft.Revision + Step };
                     if (Stores) Stored = next;
                     DuringApply();
@@ -402,6 +767,11 @@ internal static class ContractTests
                 Field<Draft>(request, "draft").Revision == 1 && !request.TryGetProperty("editedBody", out _), "Bound to the reviewed draft");
             That(!await form.Session.Apply(proposal, null, default) && assistant.Applied.Count == 1, "A proposal applies once");
         }
+        // The engine may put a signature or quote around an edited message. What was reviewed is what counts.
+        var combined = new Assistant { Combine = text => text + "\n\n-- \nSam" };
+        That(await combined.Form.Session.Apply(await combined.Form.Session.Suggest("", default), "As reviewed", default) &&
+            combined.Text == "As reviewed" && combined.Stored.Body == "As reviewed" && combined.Stored.Revision == 3 && !combined.Form.Session.Dirty,
+            "The reviewed text wins over another combination");
         var edited = new Assistant();
         That(await edited.Form.Session.Apply(await edited.Form.Session.Suggest("", default), "Confirmed for Friday.", default) &&
             edited.Text == "Confirmed for Friday." && Field<string>(edited.Applied.Single(), "editedBody") == "Confirmed for Friday.",
@@ -463,7 +833,155 @@ internal static class ContractTests
         var older = new Assistant { ProposalId = null };
         await older.Form.Session.Reject(await older.Form.Session.Suggest("", default));
         That(older.Canceled.Count == 0, "Nothing to withdraw without an ID");
-        await using var refused = new Mail(new Script().On("suggest", _ => throw new MailException("denied")).On("thread", _ => Array.Empty<Message>()));
-        await Fails("denied", () => new DraftSession(refused, NewDraft(null), "sam@work.example").Suggest("", default));
+        var off = new Script().On("thread", _ => Array.Empty<Message>());
+        foreach (var op in new[] { "suggest", "applySuggestion", "summary", "searchFilters", "sync" }) off.On(op, _ => throw new MailException("denied"));
+        await using var refused = new Mail(off);
+        await Fails("suggestionsOff", () => new DraftSession(refused, NewDraft(null), "sam@work.example").Suggest("", default));
+        await Fails("suggestionsOff", () => refused.ApplySuggestion(NewDraft(), "p1", null));
+        await Fails("suggestionsOff", () => refused.Summary(new("w", "t"), default));
+        await Fails("suggestionsOff", () => refused.DescribeSearch("w", "unread"));
+        await Fails("denied", () => refused.Sync("w", "token"));
+    }
+
+    private static readonly Snippet Price = new("s1", "w", 3, "Price", "650, valid until Friday"), Thanks = new("s2", "w", 1, "Thanks", "Thank you,\nSam");
+
+    private static async Task SnippetRequests()
+    {
+        var asked = new List<string>();
+        Snippet[] answer = [Price, Thanks];
+        await using var mail = new Mail(new Script().On("snippets", r => { asked.Add(r.GetRawText()); return answer; }));
+        var list = new SnippetList(mail, "w");
+        await list.Load();
+        await mail.AddSnippet("w", "Office", "Floor 2");
+        await mail.SaveSnippet(Price, "Quote", "640");
+        await mail.DeleteSnippet(Price);
+        That(asked.SequenceEqual([
+            """{"op":"snippets","accountId":"w","action":"list"}""",
+            """{"op":"snippets","accountId":"w","action":"save","name":"Office","text":"Floor 2"}""",
+            """{"op":"snippets","accountId":"w","action":"save","id":"s1","revision":3,"name":"Quote","text":"640"}""",
+            """{"op":"snippets","accountId":"w","action":"delete","id":"s1","revision":3}"""]), "Requests as documented");
+        That(list.Find("") is [{ Id: "s1" }, { Id: "s2" }] && list.Find("FRIDAY") is [{ Id: "s1" }] && list.Find("nothing").Length == 0, "Find in name and text");
+        answer = [Price with { Text = "Thanks for asking" }, Thanks];
+        await list.Load();
+        That(list.Find("thanks") is [{ Id: "s2" }, { Id: "s1" }], "A match in the name comes first");
+
+        asked.Clear();
+        var foreign = Price with { AccountId = "h" };
+        await Fails("wrongAccount", () => list.Delete(foreign));
+        await Fails("wrongAccount", () => list.Save(new(foreign) { Text = "Mine" }));
+        That(asked.Count == 0, "A snippet of another mailbox is refused before the engine is asked");
+        answer = [Price, foreign];
+        await Fails("wrongAccount", list.Load);
+        await Fails("wrongAccount", () => list.Save(new() { Name = "Office", Text = "Floor 2" }));
+        That(list.Items is [{ Id: "s1", AccountId: "w" }, { Id: "s2" }] && list.Deleted == 0, "An answer about another mailbox changes nothing");
+    }
+
+    // Whatever goes wrong, the text stays with the person who wrote it, and the next save cannot replace what nobody has seen.
+    private static async Task SnippetProblems()
+    {
+        string? refusal = null;
+        Snippet[] stored = [];
+        await using var mail = new Mail(new Script().On("snippets", r =>
+            refusal != null && Field<string>(r, "action") != "list" ? throw new MailException(refusal) : stored));
+        async Task Refused(string engine, string shown, SnippetEdit edit, Snippet[]? meanwhile = null, int known = 2)
+        {
+            stored = [Price, Thanks, .. Enumerable.Range(3, known - 2).Select(i => Thanks with { Id = "s" + i, Name = "Thanks " + i })];
+            var list = new SnippetList(mail, "w");
+            await list.Load();
+            (refusal, stored) = (engine, meanwhile ?? stored);
+            var (name, text, original) = (edit.Name, edit.Text, edit.Original);
+            await Fails(shown, () => list.Save(edit));
+            refusal = null;
+            That(edit.Name == name && edit.Text == text && edit.Changed, shown + " keeps the text");
+            That(edit.Original == (shown is "snippetChanged" or "snippetGone" ? null : original), shown + " replaces only what was seen");
+        }
+        SnippetEdit New(string name, string text = "Text") => new() { Name = name, Text = text };
+
+        await Refused("conflict", "snippetTaken", New("price"));
+        await Refused("conflict", "snippetTaken", new(Price) { Name = "thanks" });
+        await Refused("conflict", "snippetChanged", new(Price) { Text = "Mine" }, [Price with { Revision = 4, Text = "Newer" }, Thanks]);
+        await Refused("unavailable", "snippetGone", new(Price) { Text = "Mine" }, [Thanks]);
+        await Refused("storage", "storage", New("Office"));
+        await Refused("internal", "internal", new(Price) { Text = "Mine" });
+
+        // Lengths count characters as the engine does. An emoji is one, although Windows stores it as two.
+        string emoji = string.Concat(Enumerable.Repeat("🙂", 80)), hidden = "\u202A";
+        await Refused("invalid", "snippetName", New(" \n "));
+        await Refused("invalid", "snippetName", New(emoji + "!"));
+        await Refused("invalid", "snippetText", New("Office", " \r\n\t"));
+        await Refused("invalid", "snippetText", New("Office", new string('x', 10_001)));
+        await Refused("invalid", "snippetHidden", New(emoji, "Call +49 30 1234" + hidden));
+        await Refused("invalid", "snippetHidden", New(hidden + "Office", new string('x', 9_999) + "\r\n"));
+        await Refused("invalid", "snippetHidden", new(Price) { Text = hidden }, known: 100);
+        await Refused("invalid", "snippetLimit", New("Office"), known: 100);
+
+        var pasted = New("\u202AOffice\u202C 🙂", "\u2066+49 30\u2069\r\n\tFloor 2\u0007\r👍\U000E0067\U000E007F café");
+        pasted.RemoveHidden();
+        That(pasted is { Name: "Office 🙂", Text: "+49 30\n\tFloor 2\n👍 café" }, "Only what the engine refuses is taken out");
+        That(!new SnippetEdit(Thanks) { Text = "Thank you,\rSam" }.Changed && new SnippetEdit(Thanks) { Text = "Thank you, Sam" }.Changed &&
+            !new SnippetEdit().Changed, "The line breaks of a text box are not a change");
+    }
+
+    private static async Task SnippetUndo()
+    {
+        var stored = new List<Snippet> { Price, Thanks };
+        string? refusal = null;
+        int added = 0;
+        await using var mail = new Mail(new Script().On("snippets", r =>
+        {
+            var action = Field<string>(r, "action");
+            if (action == "delete")
+            {
+                if (stored.RemoveAll(s => s.Id == Field<string>(r, "id") && s.Revision == Field<long>(r, "revision")) == 0)
+                    throw new MailException(stored.Any(s => s.Id == Field<string>(r, "id")) ? "conflict" : "unavailable");
+            }
+            else if (action == "save")
+            {
+                if (refusal != null) throw new MailException(refusal);
+                stored.Add(new("new" + ++added, "w", 1, Field<string>(r, "name"), Field<string>(r, "text")));
+            }
+            return stored.OrderBy(s => s.Name).ToArray();
+        }));
+        var list = new SnippetList(mail, "w");
+        await list.Load();
+        await list.Delete(Price);
+        await list.Delete(Thanks);
+        That(list.Items.Length == 0 && list.Deleted == 2, "Both are gone");
+        refusal = "storage";
+        await Fails("storage", list.Undo);
+        That(list.Deleted == 2, "A failed undo can be repeated");
+        refusal = null;
+        var back = await list.Undo();
+        That(back.Id == "new1" && back with { Id = "s2" } == Thanks && list.Deleted == 1, "The latest one comes back first");
+        await list.Undo();
+        That(list.Items.Select(s => (s.Name, s.Text)).SequenceEqual([(Price.Name, Price.Text), (Thanks.Name, Thanks.Text)]) && list.Deleted == 0, "Then the other one");
+
+        var seen = list.Items[0];
+        stored[stored.IndexOf(seen)] = seen with { Revision = 2, Text = "Newer" };
+        await Fails("conflict", () => list.Delete(seen));
+        That(list.Items[0].Text == "Newer" && list.Deleted == 0, "A newer version is shown and not deleted");
+        stored.RemoveAll(s => s.Id == seen.Id);
+        await list.Delete(list.Items[0]);
+        That(list.Items is [{ Name: "Thanks" }] && (await list.Undo()).Text == "Newer", "One that was deleted elsewhere can come back as well");
+    }
+
+    private static async Task SnippetInserted()
+    {
+        var saves = new List<Draft>();
+        await using var mail = new Mail(new Script().On("save", r => { saves.Add(Field<Draft>(r, "draft")); return saves[^1]; }));
+        var draft = NewDraft(revision: 1) with { Body = "Hello Kim,\n\nBest" };
+        var form = new Form(new DraftSession(mail, draft, "studio@work.example"));
+        await Dispatcher.Settle();
+        form.Body.Select(11, 0);
+        await form.Insert(Thanks);
+        That(form.Body.Text == "Hello Kim,\rThank you,\rSam\rBest" && form.Body.SelectionStart == 25 && form.Body.SelectionLength == 0, "At the cursor, which moves behind it");
+        That(saves is [var once] && once with { Attachments = draft.Attachments } == draft with { Body = "Hello Kim,\nThank you,\nSam\nBest", Revision = 2 } &&
+            !form.Session.Dirty, "One edit of the message text and nothing else");
+        form.Body.Select(0, 10);
+        await form.Insert(Price with { Text = "<b>{name}</b>" });
+        That(saves.Count == 2 && saves[^1].Body == "<b>{name}</b>\nThank you,\nSam\nBest", "Over the selection, as plain text");
+
+        await Fails("wrongAccount", () => form.Insert(Thanks with { AccountId = "h" }));
+        That(saves.Count == 2 && form.Body.Text.StartsWith("<b>") && form.Session.Current.Revision == 3, "A snippet of another mailbox never gets into the message");
     }
 }

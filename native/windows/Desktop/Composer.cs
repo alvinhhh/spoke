@@ -1,17 +1,22 @@
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Windows.Storage.Pickers;
 
 namespace Spoke.Desktop;
 
 internal sealed partial class Workspace
 {
-    private sealed record Editing(DraftSession Session, Account Account, ScrollViewer Pane, TextBox Body, DispatcherTimer Autosave,
-        Action ShowDetails);
+    private sealed record Editing(DraftSession Session, Account Account, Entry? Origin, ScrollViewer Pane, Grid Layout, TextBox Body,
+        StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices);
     private Editing? composer;
     private bool preparing, finishing;
+
+    // The conversation whose page a new message was started from. Finishing the message returns there.
+    private Entry? Under => composer != null ? composer.Origin : detail && !panes && shown?.Thread != null ? shown : null;
 
     private Task Compose(ComposeMode mode) => Compose(mode, false);
     private async Task Compose(ComposeMode mode, bool chooseSender)
@@ -20,9 +25,10 @@ internal sealed partial class Workspace
         preparing = true;
         try
         {
-            var key = mode == ComposeMode.New || list.SelectedItems.Count != 1 ? null : Selected?.Thread;
-            if (mode != ComposeMode.New && key == null) return;
-            if (settings.Visibility == Visibility.Visible) await Go(place);
+            var key = mode == ComposeMode.New ? null : Conversation;
+            if (mode != ComposeMode.New && key == null) { Notify("Select one message first."); return; }
+            if (!MailShown) await CloseSettings();
+            var origin = Under;
             var account = key != null ? Owner(key.AccountId) : Scope.Count() == 1 ? Scope.Single() : null;
             string? sender = null;
             if (account == null || chooseSender)
@@ -33,9 +39,9 @@ internal sealed partial class Workspace
                 sender = address == owner.Email ? null : address;
             }
             var draft = await Composition.Start(mail, account, mode, key?.ThreadId, sender, ChooseSender);
-            // The selection may have moved while the draft was prepared.
-            if (draft == null || (key != null && Selected?.Thread != key)) return;
-            await Edit(draft);
+            // The person may have moved on while the draft was prepared.
+            if (draft == null || (key != null && Conversation != key)) return;
+            await Edit(draft, origin);
         }
         finally { preparing = false; }
     }
@@ -43,24 +49,26 @@ internal sealed partial class Workspace
     private Task<string?> ChooseSender(string[] addresses) =>
         Pick("This conversation uses more than one of your addresses. Send from", addresses, a => a, "Continue");
 
-    // Opened from the list, the composer leaves the focus there. Otherwise writing starts at once.
-    private async Task Edit(Draft draft, CancellationTokenSource? source = null)
+    // Opened by a row (source), the editor leaves the focus to it. Otherwise writing starts at once.
+    private async Task Edit(Draft draft, Entry? origin = null, CancellationTokenSource? source = null)
     {
-        var open = mail;
+        var store = mail;
         var session = await DraftSession.Open(mail, draft);
-        if (open != mail || (source != null && !threads.Active(source)) || !await Leave()) return;
+        // The store can also change while the open draft is being saved. A draft must not open over a store that is gone.
+        if (store != mail || (source != null && !threads.Active(source)) || !await Leave() || store != mail) return;
         var account = Owner(draft.AccountId);
-        bool wasShown = draft.ThreadId != null && shown?.Thread == new ThreadKey(draft.AccountId, draft.ThreadId);
 
-        var form = new Grid { RowSpacing = 8, ColumnSpacing = 12, Padding = new(20, 4, 20, 12) };
+        var form = new Grid { RowSpacing = 4, ColumnSpacing = 12, Padding = new(16, 4, 16, 16) };
         form.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         form.ColumnDefinitions.Add(new());
-        for (int i = 0; i < 9; i++) form.RowDefinitions.Add(new() { Height = i == 5 ? new(1, GridUnitType.Star) : GridLength.Auto });
-        var state = Theme.Text(draft.Revision == 0 ? "" : "Saved", Theme.Secondary);
-        state.VerticalAlignment = VerticalAlignment.Center;
-        AutomationProperties.SetLiveSetting(state, AutomationLiveSetting.Polite);
+        for (int i = 0; i < 10; i++) form.RowDefinitions.Add(new() { Height = i == 6 ? new(1, GridUnitType.Star) : GridLength.Auto });
+        // Fields stay flat under the pointer and while typing. The line below a field shows the focus.
+        var clear = new SolidColorBrush(Colors.Transparent);
+        form.Resources["TextControlBackgroundPointerOver"] = clear;
+        form.Resources["TextControlBackgroundFocused"] = clear;
+        form.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0, 0, 0, 2);
 
-        TextBlock Name(string text, int row)
+        TextBlock Caption(string text, int row)
         {
             var label = Theme.Text(text, Theme.Secondary);
             label.VerticalAlignment = VerticalAlignment.Center;
@@ -69,44 +77,58 @@ internal sealed partial class Workspace
         }
         TextBox Field(string name, int row, Func<Draft, string> get, Func<Draft, string, Draft> set, bool lines = false)
         {
-            var box = new TextBox { AcceptsReturn = lines, TextWrapping = lines ? TextWrapping.Wrap : TextWrapping.NoWrap };
+            var box = new TextBox
+            {
+                Style = Theme.Get<Style>("FieldStyle"), AcceptsReturn = lines, TextWrapping = lines ? TextWrapping.Wrap : TextWrapping.NoWrap
+            };
             AutomationProperties.SetName(box, name);
             session.Bind(() => box.Text, value => box.Text = value, get, set, lines);
             box.TextChanged += (_, _) => session.Capture();
             Place(form, box, row, lines ? 0 : 1, lines ? 2 : 1);
             return box;
         }
-        Name("From", 0);
-        Place(form, Theme.Text(session.Sender, Theme.MailboxStyle(account)), 0, 1);
-        Name("To", 1);
-        var to = Field("To", 1, d => d.To, (d, v) => d with { To = v });
-        TextBlock ccName = Name("Cc", 2), bccName = Name("Bcc", 3);
-        var cc = Field("Cc", 2, d => d.Cc, (d, v) => d with { Cc = v });
-        var bcc = Field("Bcc", 3, d => d.Bcc, (d, v) => d with { Bcc = v });
-        Name("Subject", 4);
-        Field("Subject", 4, d => d.Subject, (d, v) => d with { Subject = v });
-        var body = Field("Message", 5, d => d.Body, (d, v) => d with { Body = v }, lines: true);
-        body.MinHeight = 160;
+        var trouble = new StackPanel { Spacing = 4, Margin = new(0, 4, 0, 8), Visibility = Visibility.Collapsed };
+        Place(form, trouble, 0, 0, 2);
+        Caption("From", 1);
+        var from = Theme.Text(session.Sender);
+        from.Margin = new(0, 8, 0, 8);
+        Place(form, from, 1, 1);
+        Caption("To", 2);
+        var to = Field("To", 2, d => d.To, (d, v) => d with { To = v });
+        TextBlock ccName = Caption("Cc", 3), bccName = Caption("Bcc", 4);
+        var cc = Field("Cc", 3, d => d.Cc, (d, v) => d with { Cc = v });
+        var bcc = Field("Bcc", 4, d => d.Bcc, (d, v) => d with { Bcc = v });
+        Caption("Subject", 5);
+        Field("Subject", 5, d => d.Subject, (d, v) => d with { Subject = v });
+        var body = Field("Message", 6, d => d.Body, (d, v) => d with { Body = v }, lines: true);
+        (body.MinHeight, body.BorderThickness) = (160, new(0));
+        body.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
         foreach (var box in new[] { to, cc, bcc }) box.IsSpellCheckEnabled = false;
         void Copies(bool show) { foreach (var item in new FrameworkElement[] { ccName, cc, bccName, bcc }) item.Visibility = Shown(show); }
         Copies(draft.Cc.Length + draft.Bcc.Length > 0);
 
         var files = Column(4);
         var timing = Theme.Text("", Theme.Secondary);
-        Place(form, files, 6, 0, 2);
-        Place(form, timing, 7, 0, 2);
+        Place(form, files, 7, 0, 2);
+        Place(form, timing, 8, 0, 2);
+        var (choices, showChoices) = DraftChoices(session.Tracking);
+        Place(form, choices, 9, 0, 2);
+        AppBarButton untimed = null!;
         void ShowDetails()
         {
             ShowFiles(session, files);
             var now = session.Current;
+            untimed.Visibility = Shown(now.SendAt != null || now.RemindAt != null);
             SetNote(timing, string.Join(' ', new[]
             {
-                now.SendAt is long send ? $"Sends {When(send)}." : null, now.RemindAt is long remind ? $"Reminds you {When(remind)} if nobody replies." : null,
+                now.SendAt is long leaves ? $"Sends {When(leaves)}." : null, now.RemindAt is long due ? $"Reminds you {When(due)} if nobody replies." : null,
                 now.SendAt != null || now.RemindAt != null ? "Spoke must be open and online." : null
             }.OfType<string>()));
         }
-        ShowDetails();
 
+        var state = Theme.Text(draft.Revision == 0 ? "" : "Saved", Theme.Secondary);
+        state.VerticalAlignment = VerticalAlignment.Center;
+        AutomationProperties.SetLiveSetting(state, AutomationLiveSetting.Polite);
         var autosave = new DispatcherTimer();
         async Task Keep()
         {
@@ -120,10 +142,11 @@ internal sealed partial class Workspace
             {
                 state.Text = "Not saved. Trying again…";
                 autosave.Interval = TimeSpan.FromSeconds(5);
-                autosave.Start();
+                // Not for an editor that closed meanwhile, such as one whose mailbox was removed.
+                if (composer?.Autosave == autosave) autosave.Start();
             }
         }
-        autosave.Tick += async (_, _) => await Keep();
+        autosave.Tick += async (_, _) => await Run(Keep);
         session.Changed += () =>
         {
             state.Text = "Saving…";
@@ -134,63 +157,140 @@ internal sealed partial class Workspace
         };
         session.Copied += () => Notify("This draft was changed or removed somewhere else. Your text continues here as a separate draft.", InfoBarSeverity.Warning);
 
-        var bar = new CommandBar { DefaultLabelPosition = CommandBarDefaultLabelPosition.Right };
-        var send = Action(account.Sample ? "Simulate sending" : "Send", Send, true);
-        ToolTipService.SetToolTip(send, "Send (Ctrl+Enter)");
-        var status = Line(send, state);
-        status.Margin = new(20, 8, 0, 8);
-        bar.Content = status;
-        bar.PrimaryCommands.Add(Command("Attach files", "\uE723", "", Attach));
-        bar.PrimaryCommands.Add(Command("Suggest text", "\uEA80", "", Suggest));
-        bar.PrimaryCommands.Add(Command("Save and close", "\uE711", "Esc", SaveAndClose));
-        bar.SecondaryCommands.Add(Command("Add Cc and Bcc", "\uE8FA", "", () => { Copies(true); cc.Focus(FocusState.Programmatic); return Task.CompletedTask; }));
-        bar.SecondaryCommands.Add(Command("Schedule sending…", "\uE787", "", () => Schedule("Send at", (d, at) => d with { SendAt = at })));
-        bar.SecondaryCommands.Add(Command("Remind me if nobody replies…", "\uEA8F", "", () => Schedule("Remind me at", (d, at) => d with { RemindAt = at })));
-        bar.SecondaryCommands.Add(Command("Clear times", "\uE894", "", () =>
+        var bar = Toolbar();
+        var close = IconButton("\uE72B", "Save and close", "Esc");
+        close.Click += async (_, _) => await Run(SaveAndClose);
+        bar.Content = Line(close, state);
+        untimed = Command("Clear times", "\uE894", "", Do(() =>
         {
             session.Edit(d => d with { SendAt = null, RemindAt = null });
             ShowDetails();
-            return Task.CompletedTask;
         }));
-        bar.SecondaryCommands.Add(Command("Insert a snippet…", "\uE70B", "", InsertSnippet));
-        bar.SecondaryCommands.Add(new AppBarSeparator());
-        bar.SecondaryCommands.Add(Command("Discard draft", "\uE74D", "", Discard));
+        Fill(bar, [Command("Attach files", "\uE723", "", Attach)],
+        [
+            Command("Add Cc and Bcc", "\uE8FA", "", Do(() => { Copies(true); cc.Focus(FocusState.Programmatic); })),
+            Command("Schedule sending…", "\uE787", "", () => Schedule("Send at", (d, at) => d with { SendAt = at })),
+            Command("Remind me if nobody replies…", "\uEA8F", "", () => Schedule("Remind me at", (d, at) => d with { RemindAt = at })), untimed,
+            Command("Read receipt and tracked image", "\uE9D5", "", Do(showChoices)),
+            Command("Insert a snippet…", "\uE70B", "Ctrl+Shift+K", InsertSnippet), Command("Suggest text…", "\uE8D2", "", Suggest),
+            Command("Discard draft", "\uE74D", "", Discard)
+        ]);
+        if (account.Sample) bar.SecondaryCommands.Add(Command("Ask a model…", "\uE8BD", "Ctrl+Shift+M", AskModel));
+        if (account.Sample && draft.ThreadId != null) bar.SecondaryCommands.Add(Command("Hand off reply…", "\uE756", "", HandOff));
+        var send = Command("Send", "\uE724", "Ctrl+Enter", Send);
+        ToolTipService.SetToolTip(send, Hint("Send", "Ctrl+Enter"));
+        bar.PrimaryCommands.Add(send);
+        ShowDetails();
 
         // The message box takes the free height and scrolls itself. The pane scrolls only when the window is too small for the form.
         var layout = new Grid();
         layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new());
         Place(layout, bar, 0);
-        Place(layout, form, 1);
+        var progress = DialogNote();
+        Place(layout, progress, 1);
+        Place(layout, form, 2);
         var pane = new ScrollViewer { Content = layout };
         pane.SizeChanged += (_, e) => (layout.MinHeight, body.MaxHeight) = (e.NewSize.Height, Math.Max(160, e.NewSize.Height));
         AutomationProperties.SetName(pane, "Message editor");
-        composer = new(session, account, pane, body, autosave, ShowDetails);
+        var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices);
         Place(readerPane, pane, 1);
-        if (source == null) ShowDetail(true);
+        // Writing doesn't wait for this. The row reports a failure, and sending asks again.
+        _ = Run(async () => { try { await session.Tracking.Load(); } catch (MailException) { } });
+        _ = Run(() => OfferPrepared(editing));
+        if (source == null)
+        {
+            ShowDetail(true);
+            Enter(draft.To.Length == 0 ? to : body);
+        }
         else ArrangeComposer();
-        if (source == null) (draft.To.Length == 0 ? to : body).Focus(FocusState.Programmatic);
-        if (draft.ThreadId is string thread && !wasShown) await ShowBehind(new(draft.AccountId, thread));
+        if (draft.ThreadId is string thread) await ShowBehind(editing, new(draft.AccountId, thread));
+        await ShowTrouble(editing);
     }
 
     // The conversation being answered stays readable below the reply.
-    private async Task ShowBehind(ThreadKey key)
+    private async Task ShowBehind(Editing open, ThreadKey key)
     {
-        var current = composer;
-        try
+        reader.Children.Clear();
+        var messages = await Messages(key);
+        if (composer != open) return;
+        ShowThread(messages, below: true);
+        ShowNewest();
+    }
+
+    // What the provider did with this draft, and what can be done about it. Writing, sending and discarding go on as usual.
+    private async Task ShowTrouble(Editing open)
+    {
+        if (open.Session.Saved == 0) return;
+        var issues = await mail.DeliveryIssues(open.Account.Id);
+        if (composer != open) return;
+        var id = open.Session.Current.Id;
+        string text;
+        Button[] actions = [];
+        switch (issues.Draft(id))
         {
-            var messages = await mail.Thread(key);
-            if (composer == current) ShowThread(key, messages, "");
+            case "missing":
+                text = "The provider’s draft is missing. This copy is saved on this device. The other one may have been sent or deleted somewhere else.";
+                actions = [Action("Upload again", () => Upload(open)), Action("Check Sent", () => Go(View.Sent))];
+                break;
+            case "rejected":
+                text = "The provider didn’t accept this draft. It’s saved on this device, and another edit may fix it.";
+                break;
+            case "conflict":
+                text = "This draft was also changed somewhere else. Keep both versions, or discard this one.";
+                actions = [Action("Keep both", () => KeepBoth(open))];
+                break;
+            default:
+                text = AlreadySent(issues, id);
+                break;
         }
-        catch (MailException) { reader.Children.Clear(); }
+        // Rewriting the same words would make a screen reader repeat them.
+        if (open.Trouble.Children is [TextBlock before, ..] && before.Text == text) return;
+        bool inside = HasFocus(open.Trouble);
+        open.Trouble.Children.Clear();
+        open.Trouble.Visibility = Shown(text.Length > 0);
+        if (text.Length > 0)
+        {
+            var line = Theme.Text(text);
+            AutomationProperties.SetLiveSetting(line, AutomationLiveSetting.Polite);
+            open.Trouble.Children.Add(line);
+        }
+        if (actions.Length > 0) open.Trouble.Children.Add(Line(actions));
+        if (inside) Enter(open.Body);
+    }
+
+    // Sent once, returned to editing, and then found at the provider after all.
+    private static string AlreadySent(DeliveryIssues issues, string draftId) =>
+        issues.Earlier.FirstOrDefault(s => s.DraftId == draftId) is not EarlierSend sent ? ""
+            : $"An earlier version of this message was sent{(sent.SentAt is long at ? " " + When(at) : "")}. Sending it again delivers a second copy.";
+
+    private async Task Upload(Editing open)
+    {
+        await open.Session.Flush();
+        await mail.RetryDraft(open.Account.Id, open.Session.Current.Id);
+        pump.Request();
+        await Sync();
+        if (composer == open) await ShowTrouble(open);
+    }
+
+    private async Task KeepBoth(Editing open)
+    {
+        await open.Session.Flush();
+        var kept = await mail.KeepLocal(open.Account.Id, open.Session.Current.Id);
+        if (composer == open) await Edit(kept, open.Origin);
+        Notify("Both versions are kept as separate drafts.");
     }
 
     private void ArrangeComposer()
     {
+        double scale = display.TextScaleFactor;
         bool open = composer != null;
-        bool thread = open && composer!.Session.Current.ThreadId != null && !narrow && root.ActualHeight >= 720 * display.TextScaleFactor;
+        bool thread = composer?.Session.Current.ThreadId != null && root.ActualWidth >= 641 * scale && root.ActualHeight >= 720 * scale;
+        if (composer != null) composer.Layout.MaxWidth = PageWidth * scale + 32;
         commands.Visibility = Shown(!open);
         reading.Visibility = Shown(!open || thread);
+        edge.Visibility = Shown(thread);
         composeRow.Height = open ? new(3, GridUnitType.Star) : new(0);
         readingRow.Height = !open || thread ? new(open ? 2 : 1, GridUnitType.Star) : new(0);
     }
@@ -200,7 +300,11 @@ internal sealed partial class Workspace
     {
         if (composer is not Editing open) return true;
         if (finishing) return false;
-        try { await open.Session.Flush(); }
+        try
+        {
+            await open.Session.Flush();
+            await open.Session.Tracking.Flush();
+        }
         catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
         {
             Notify("This draft couldn’t be saved, so it stays open. " + Explain(e), InfoBarSeverity.Error);
@@ -212,7 +316,9 @@ internal sealed partial class Workspace
 
     private void CloseComposer()
     {
+        modelWork.Cancel();
         suggestions.Cancel();
+        handoffs.Cancel();
         composer!.Autosave.Stop();
         readerPane.Children.Remove(composer.Pane);
         composer = null;
@@ -221,26 +327,50 @@ internal sealed partial class Workspace
         ArrangeComposer();
     }
 
-    private async Task Finish(string? message = null)
+    // Back to where the message was started: the conversation it answers, or the list.
+    private async Task Finish(Entry? origin, string? message = null)
     {
-        // Selecting nothing keeps the draft that was just closed from opening again.
-        if (place.Kind == Kind.Drafts) list.SelectedItem = null;
-        ShowDetail(false);
-        FocusList();
-        await Load(reread: true);
+        if (!panes && origin != null)
+        {
+            if (await Read(origin))
+            {
+                ShowNewest();
+                Enter(reading);
+            }
+            await Load();
+        }
+        else
+        {
+            // Selecting nothing keeps the draft that was just closed from opening again.
+            if (panes && place.Kind == Kind.Drafts) Quietly(() => list.SelectedItem = null);
+            ShowDetail(false);
+            await Load(reread: true);
+            FocusList();
+        }
         await CountOutbox();
         if (message != null) Notify(message);
     }
 
     private async Task SaveAndClose()
     {
-        bool kept = composer is { Session: var session } && (session.Dirty || session.Saved > 0);
-        if (await Leave()) await Finish(kept ? "Draft saved." : null);
+        if (composer is not Editing open) return;
+        bool kept = open.Session.Dirty || open.Session.Saved > 0;
+        if (await Leave()) await Finish(open.Origin, kept && place.Kind != Kind.Drafts ? "Draft saved." : null);
     }
 
     private async Task Send()
     {
         if (finishing || composer is not Editing open) return;
+        var issues = await mail.DeliveryIssues(open.Account.Id);
+        if (finishing || composer != open) return;
+        TrackingSettings? asks;
+        try { asks = await open.Session.Tracking.Settle(); }
+        catch (MailException e)
+        {
+            if (composer == open) Notify("Not sent. " + e.Message, InfoBarSeverity.Error);
+            return;
+        }
+        if (finishing || composer != open) return;
         open.Session.Capture();
         var draft = open.Session.Current;
         Attachments.Check(draft);
@@ -249,13 +379,15 @@ internal sealed partial class Workspace
         if (draft.Bcc.Length > 0) summary.Children.Add(Theme.Text("Bcc " + draft.Bcc));
         summary.Children.Add(Theme.Text("Subject " + Named(draft.Subject)));
         foreach (var file in draft.Attachments) summary.Children.Add(Theme.Text("Attached " + file.Name));
+        foreach (var request in Requests(asks)) summary.Children.Add(Theme.Text(request));
         summary.Children.Add(Theme.Text(draft.SendAt is long at ? $"Sends {When(at)}." : "You can undo this for a few seconds.", Theme.Secondary));
-        if (!await Ask(open.Account.Sample ? "Simulate sending this message?" : "Send this message?", summary, open.Account.Sample ? "Simulate" : "Send")) return;
-        if (composer != open) return;
+        if (open.Account.Sample) summary.Children.Add(Theme.Text("Sample mail won’t be delivered to recipients.", Theme.Secondary));
+        if (AlreadySent(issues, draft.Id) is { Length: > 0 } earlier) summary.Children.Insert(0, Theme.Text(earlier));
+        if (!await Ask("Send this message?", summary, "Send") || composer != open) return;
         finishing = true;
         open.Pane.IsEnabled = false;
         Outgoing item;
-        try { item = await open.Session.Queue(draft); }
+        try { item = await open.Session.Queue(draft, asks); }
         catch
         {
             open.Pane.IsEnabled = true;
@@ -264,22 +396,27 @@ internal sealed partial class Workspace
         }
         finally { finishing = false; }
         CloseComposer();
-        await Finish();
-        Offer($"{(open.Account.Sample ? "Simulated message" : "Message")} waiting in Outbox. It leaves {(draft.SendAt != null ? When(item.Due)
-            : DateTimeOffset.FromUnixTimeSeconds(item.Due).ToLocalTime().ToString("T"))}.", () => Reopen(item), item.Due);
+        await Finish(open.Origin);
+        Offer(draft.SendAt != null ? $"Sends {When(item.Due)}." : "Sending in a few seconds.", () => Reopen(item), item.Due);
     }
 
     private async Task Discard()
     {
         if (finishing || composer is not Editing open) return;
         open.Session.Capture();
-        var (lost, sender) = (open.Session.Current, open.Session.Sender);
+        var (lost, sender, asks) = (open.Session.Current, open.Session.Sender, open.Session.Tracking.Current);
         finishing = true;
         try { await open.Session.Discard(); }
         finally { finishing = false; }
         CloseComposer();
-        await Finish();
-        Offer("Draft discarded.", async () => await Edit(await DraftSession.Recreate(mail, lost, sender)));
+        await Finish(open.Origin);
+        Offer("Draft discarded.", async () =>
+        {
+            var back = await DraftSession.Recreate(mail, lost, sender);
+            bool kept = await DraftTracking.Restore(mail, back, asks);
+            await Edit(back, Under);
+            if (!kept) throw new MailException("trackingLost");
+        });
     }
 
     private void ShowFiles(DraftSession session, StackPanel files)
@@ -348,16 +485,5 @@ internal sealed partial class Workspace
         if (composer is not Editing open || await ChooseTime(title) is not long at) return;
         open.Session.Edit(d => set(d, at));
         open.ShowDetails();
-    }
-
-    private async Task InsertSnippet()
-    {
-        if (composer is not Editing open) return;
-        var (id, useSample) = (open.Account.Id, sample);
-        var snippets = await Task.Run(() => vault.Snippets(id, useSample));
-        if (snippets.Length == 0) { Notify("No snippets for this mailbox. Add one in Settings."); return; }
-        if (await Pick("Insert a snippet", snippets, s => s.ReplaceLineEndings(" "), "Insert") is not string snippet || composer != open) return;
-        open.Body.SelectedText = snippet;
-        open.Body.Focus(FocusState.Programmatic);
     }
 }

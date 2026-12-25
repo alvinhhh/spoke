@@ -1,0 +1,482 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using Microsoft.UI.Input;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Data;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using Windows.System;
+using TextRun = Microsoft.UI.Xaml.Documents.Run;
+
+namespace Spoke.Desktop;
+
+// The rows: one line each, under a heading for the day.
+internal sealed partial class Workspace
+{
+    private sealed record Entry(object Source, (string Account, string Id) Key, ThreadKey? Thread, string Heading, string From, string Subject,
+        string Preview, string Time, bool Unread = false, bool Starred = false, bool Files = false);
+
+    private const string Attention = "Needs attention";
+
+    private sealed partial class Day(string name, IEnumerable<Entry> rows) : ObservableCollection<Entry>(rows)
+    {
+        public string Name => name;
+        public override string ToString() => name;
+    }
+
+    private readonly ListView list = new()
+    {
+        SelectionMode = ListViewSelectionMode.Extended, IsItemClickEnabled = true, IsMultiSelectCheckBoxEnabled = false,
+        // Otherwise a grouped source selects its first row by itself.
+        IsSynchronizedWithCurrentItem = false
+    };
+    private readonly StackPanel notes = new() { Spacing = 4 }, strip = new() { Orientation = Orientation.Horizontal };
+    private readonly TextBlock coverage = Theme.Text("", Theme.Secondary), syncNote = Theme.Text("", Theme.Secondary);
+    private readonly TextBlock providerNote = Theme.Text("", Theme.Secondary);
+    private readonly SearchSession results = new();
+    private QuerySlot pages => results.Pages;
+    private CollectionViewSource grouped = null!;
+    private ObservableCollection<Day> days = [];
+    private Dictionary<string, string> labels = [];
+    private Button more = null!, quickStar = null!, quickRead = null!;
+    private (ListViewItem Item, Grid Slot, UIElement End, Entry Row)? hover;
+    private DateTime today = DateTime.Today;
+    private bool rebuilding, lines;
+    private int nextOffset;
+
+    private IEnumerable<Entry> Rows => days.SelectMany(d => d);
+    private Entry? Selected => list.SelectedItem as Entry;
+    // Ctrl and the arrow keys can move the keyboard focus away from the selection.
+    private Entry? FocusedRow => root.XamlRoot != null && FocusManager.GetFocusedElement(root.XamlRoot) is ListViewItem item
+        ? list.ItemFromContainer(item) as Entry : null;
+    // What a command acts on: the open message, or the rows selected in the list.
+    private Entry[] Targets
+    {
+        get
+        {
+            if (panes || !detail) return list.SelectedItems.OfType<Entry>().ToArray();
+            return shown is Entry open ? [open] : [];
+        }
+    }
+    private ThreadKey? Conversation => Targets is [{ Thread: ThreadKey key }] ? key : null;
+
+    private void BuildList()
+    {
+        listPane.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        listPane.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        listPane.RowDefinitions.Add(new());
+        listPane.SizeChanged += (_, _) => ArrangeList();
+        AutomationProperties.SetName(listPane, "Conversations");
+        foreach (var note in new[] { coverage, providerNote, syncNote })
+        {
+            SetNote(note, "");
+            AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
+            notes.Children.Add(note);
+        }
+
+        AutomationProperties.SetName(list, "Conversations");
+        list.Resources = Theme.Rows();
+        T Get<T>(string key) => (T)list.Resources[key];
+        list.ItemContainerStyle = Get<Style>("RowStyle");
+        list.ItemsPanel = Get<ItemsPanelTemplate>("RowsPanel");
+        list.GroupStyle.Add(new() { HeaderTemplate = Get<DataTemplate>("DayTemplate"), HeaderContainerStyle = Get<Style>("DayStyle") });
+        more = Action("Older mail", () => Load(append: true), quiet: true);
+        // Its text lines up with the senders above it.
+        more.Margin = new(20, 8, 0, 0);
+        list.Footer = more;
+        UseLines(true);
+        Clear();
+
+        quickStar = Quick("\uE734", "Star", "S", ToggleStar);
+        quickRead = Quick("\uE8C3", "Mark as read", "U", ToggleRead);
+        foreach (var button in new[] { Quick("\uE7B8", "Archive", "E", Archive), quickStar, quickRead, Quick("\uE74D", "Move to trash", "Delete", Trash) })
+            strip.Children.Add(button);
+
+        list.ContainerContentChanging += (_, e) =>
+        {
+            if (e.InRecycleQueue)
+            {
+                if (Equals(hover?.Item, e.ItemContainer)) Reveal(null);
+                return;
+            }
+            if (e.Item is not Entry entry || e.ItemContainer is not ListViewItem item) return;
+            if (item.Tag == null)
+            {
+                item.Tag = "ready";
+                item.PointerEntered += Hover;
+                item.PointerMoved += Hover;
+                item.PointerExited += Unhover;
+            }
+            e.Handled = true;
+            Fill(item, entry);
+        };
+        list.SelectionChanged += async (_, _) =>
+        {
+            if (rebuilding) return;
+            UpdateCommands();
+            if (panes) await Run(() => Read(Selected));
+        };
+        list.ItemClick += async (_, e) =>
+        {
+            // With Ctrl or Shift a click only selects. Beside a reading pane any click selects, and a draft also opens for writing.
+            if (e.ClickedItem is Entry row && (!panes || row.Source is DraftRow) && !Down(VirtualKey.Control) && !Down(VirtualKey.Shift))
+                await Run(() => OpenEntry(row));
+        };
+        list.ContextRequested += ShowRowMenu;
+
+        Place(listPane, toolbar, 0);
+        Place(listPane, notes, 1);
+        Place(listPane, list, 2);
+    }
+
+    private void UseLines(bool on)
+    {
+        if (on == lines && list.ItemTemplate != null) return;
+        lines = on;
+        Reveal(null);
+        list.ItemTemplate = (DataTemplate)list.Resources[on ? "LineTemplate" : "StackTemplate"];
+    }
+
+    // Selection changes made here are not the person's, so they open nothing.
+    private void Quietly(Action change)
+    {
+        bool before = rebuilding;
+        rebuilding = true;
+        try { change(); }
+        finally { rebuilding = before; }
+    }
+
+    private void Clear() => Quietly(() =>
+    {
+        Reveal(null);
+        days = [];
+        grouped = new() { IsSourceGrouped = true, Source = days };
+        list.ItemsSource = grouped.View;
+    });
+
+    // Makes one row the selection. The list finds rows by identity, so pass one that it shows.
+    private void Choose(Entry row)
+    {
+        if (list.SelectedItems.Count > 1) Quietly(list.SelectedItems.Clear);
+        list.SelectedItem = row;
+    }
+
+    // Invalidate immediately, including the interval before AutoSuggestBox delivers TextChanged.
+    private void PrepareResults(bool reset = false)
+    {
+        bool mailboxChanged = !results.InMailbox(mail, accounts, AccountId);
+        if (!results.Select(mail, accounts, AccountId, Query, reset)) return;
+        if (mailboxChanged) SetSearches([]);
+        if (days.Count > 0) Clear();
+        nextOffset = 0;
+        more.Visibility = Visibility.Collapsed;
+        SetNote(coverage, "");
+        SetNote(providerNote, "");
+        // Reload can add a mailbox while a message from another account is open.
+        bool keepOpen = !reset && mailboxChanged && detail && !panes && shown is Entry entry && Scope.Any(a => a.Id == entry.Key.Account);
+        if (!keepOpen) threads.Cancel();
+        if (!keepOpen && composer == null)
+        {
+            shown = null;
+            reader.Children.Clear();
+        }
+        UpdateCommands();
+    }
+
+    private async Task Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null)
+    {
+        if (closing || mail == null) return;
+        PrepareResults(reset);
+        if (reset) _ = Run(LoadSearches);
+        var source = pages.Start();
+        var query = Query;
+        bool Current() => pages.Active(source) && results.Matches(mail, accounts, AccountId, Query);
+        try
+        {
+            var current = query == "" ? place : new("Search", View.All);
+            heading.Text = current.Name;
+            mailboxNote.Text = AccountId is string id ? Owner(id).Email : "";
+            if (MailShown) Title = current.Name + " - Spoke";
+            today = DateTime.Today;
+            int offset = append ? nextOffset : 0, count = append ? 50 : Math.Max(50, nextOffset);
+            var (entries, older, page) = await Fetch(current, query, count, offset, source.Token);
+            if (!Current()) return;
+            nextOffset = offset + entries.Count;
+            if (page != null) version = page.Version;
+            int known = Rows.Count();
+            Merge(append ? [.. Rows, .. entries] : entries, restore);
+#if SPOKE_BENCHMARK
+            benchmark.Filled(query, page);
+#endif
+            more.Visibility = Shown(older);
+            SetNote(coverage, Coverage(current.Kind, page));
+            if (!append && query == "" && current == Inbox) _ = RecordInbox(mail, Scope.ToArray());
+            if (append) FocusList(Rows.ElementAtOrDefault(known));
+            if (restore != null && Selected is Entry restored) list.ScrollIntoView(restored);
+            // An open message stays open when its row leaves the list. A delivery state moves on by itself.
+            if (shown is Entry before && Rows.FirstOrDefault(r => r.Key == before.Key) is Entry now)
+            {
+                reread |= now.Source is Outgoing && now != before;
+                shown = now;
+            }
+            UpdateCommands();
+            if (composer != null) return;
+            if (panes ? reread || Selected?.Key != shown?.Key || list.SelectedItems.Count > 1 : detail && reread && shown != null)
+                await Read(panes ? Selected : shown);
+        }
+        catch (Exception) when (!Current()) { }
+        // A filter that is still being typed is not a failure.
+        catch (MailException e) when (e.Code == "invalid" && Query != "")
+        {
+            online.Cancel();
+            SetNote(coverage, "Finish the filter. Dates look like after:2026-12-24.");
+        }
+        catch
+        {
+            SetNote(coverage, "Couldn’t load mail. Press F5 to try again.");
+            throw;
+        }
+        finally { pages.Finish(source); }
+    }
+
+    private async Task<(List<Entry> Entries, bool Older, MailPage? Page)> Fetch(Location current, string query, int count, int offset, CancellationToken ct)
+    {
+        var entries = new List<Entry>();
+        var culture = CultureInfo.CurrentCulture;
+        switch (current.Kind)
+        {
+            case Kind.Drafts:
+                var states = new Dictionary<(string, string), string>();
+                foreach (var account in Scope.ToArray())
+                    foreach (var draft in (await mail.DeliveryIssues(account.Id, ct)).Drafts) states[(account.Id, draft.DraftId)] = draft.State;
+                DraftPage drafts;
+                do
+                {
+                    drafts = await mail.Drafts(AccountId, Math.Min(count - entries.Count, 200), offset + entries.Count, ct);
+                    foreach (var draft in drafts.Rows)
+                    {
+                        var note = states.GetValueOrDefault((draft.AccountId, draft.Id)) switch
+                        {
+                            "missing" => "Missing at the provider", "rejected" => "Not accepted by the provider", "conflict" => "Changed in two places", _ => ""
+                        };
+                        var at = Local(draft.Updated);
+                        entries.Add(new(draft, (draft.AccountId, draft.Id), null, note != "" ? Attention : Timeline.Heading(at, today, culture),
+                            draft.To != "" ? Flat(draft.To) : "No recipient", Named(draft.Subject), note,
+                            note != "" ? Soon(draft.Updated) : Timeline.Time(at, today, culture), Files: draft.HasAttachments));
+                    }
+                } while (drafts.More && drafts.Rows.Length > 0 && entries.Count < count);
+                return ([.. entries.OrderBy(e => e.Heading != Attention)], drafts.More, null);
+            case Kind.Outbox:
+                string[] order = [Attention, "Waiting", "Sent"];
+                foreach (var item in (await mail.Outbox(AccountId)).OrderBy(o => o.Due))
+                    entries.Add(new(item, (item.AccountId, item.DraftId), null, item.State switch
+                    {
+                        "uncertain" or "failed" => order[0], "submitted" => order[2], _ => order[1]
+                    }, State(item), Named(item.Subject), "", Soon(item.Due)));
+                return ([.. entries.OrderBy(e => Array.IndexOf(order, e.Heading))], false, null);
+            case Kind.Reminders:
+                foreach (var account in Scope.ToArray())
+                    foreach (var reminder in (await mail.Reminders(account.Id)).Where(r => r.State == "active"))
+                    {
+                        var key = new ThreadKey(account.Id, reminder.ThreadId);
+                        var newest = (await mail.Thread(key, ct)).LastOrDefault();
+                        bool due = reminder.Due <= Now;
+                        entries.Add(new(reminder, (account.Id, reminder.DraftId), key, due ? "Due" : "Upcoming", newest?.To.FirstOrDefault() ?? "",
+                            Named(newest?.Subject ?? ""), Flat(newest?.Body is { Length: > 200 } text ? text[..200] : newest?.Body ?? ""),
+                            Soon(reminder.Due), Unread: due));
+                    }
+                return ([.. entries.OrderBy(e => ((Reminder)e.Source).Due)], false, null);
+        }
+        MailPage page;
+        do
+        {
+            page = await mail.List(AccountId, current.View, query, Math.Min(count - entries.Count, 200), offset + entries.Count, ct);
+            foreach (var row in page.Rows)
+            {
+                var at = Local(row.At);
+                entries.Add(new(row, (row.AccountId, row.ThreadId), row.Key, Timeline.Heading(at, today, culture), Flat(row.Sender),
+                    Named(row.Subject) + (row.Count > 1 ? $" ({row.Count})" : ""), Flat(row.Preview), Timeline.Time(at, today, culture),
+                    row.Unread, row.Starred, row.HasAttachments));
+            }
+        } while (page.More && page.Rows.Length > 0 && entries.Count < count);
+        return (entries, page.More, page);
+    }
+
+    // A line break inside a row would break its single line.
+    private static string Flat(string text) => text.ReplaceLineEndings(" ").Trim();
+    private static string Named(string subject) => Flat(subject) is { Length: > 0 } text ? text : "(No subject)";
+    private static string State(Outgoing item) => item.State switch
+    {
+        "queued" => "Waiting to send", "sending" => "Sending", "uncertain" => "Not confirmed",
+        "failed" => "Not sent", "submitted" => "Sent to provider", _ => item.State
+    };
+    private static DateTime Local(long at) => DateTimeOffset.FromUnixTimeSeconds(at).LocalDateTime;
+    private static string Soon(long at) => Local(at).ToString(Local(at).Date == DateTime.Today ? "t" : "g");
+
+    private string Coverage(Kind kind, MailPage? page)
+    {
+        var parts = new List<string>();
+        if (page?.Offline == true) parts.Add("Offline.");
+        if (page?.Incomplete == true) parts.Add(Query == "" ? "Older mail is still loading." : "Search results may be incomplete.");
+        if (!Rows.Any()) parts.Add(kind switch
+        {
+            Kind.Drafts => "No drafts.", Kind.Outbox => "Nothing is waiting to send.", Kind.Reminders => "No reminders.",
+            _ => Query == "" ? "Nothing here." : "No matches on this device." + (Scope.Any(a => a.SearchesOnline) ? " Press Enter to search the server." : "")
+        });
+        else if (kind == Kind.Outbox) parts.Add("Kept on this device only. Messages leave while Spoke is open and online.");
+        return string.Join(' ', parts);
+    }
+
+    // Changes only the rows that differ, so the selection, scroll position and focus stay put.
+    private void Merge(IEnumerable<Entry> entries, ThreadKey[]? restore = null)
+    {
+        var next = entries.DistinctBy(e => e.Key).GroupBy(e => e.Heading).Select(g => new Day(g.Key, g)).ToArray();
+        var keep = list.SelectedItems.OfType<Entry>().Select(e => e.Key).ToHashSet();
+        var focus = FocusedRow;
+        int position = list.SelectedIndex;
+        Quietly(() =>
+        {
+            Listing.Update(days, next, d => d.Name, (_, _) => true);
+            foreach (var (day, rows) in days.Zip(next)) Listing.Update(day, rows, e => e.Key, (a, b) => a == b);
+            var all = Rows.ToArray();
+            var wanted = all.Where(e => restore != null ? e.Thread is ThreadKey key && restore.Contains(key) : keep.Contains(e.Key)).ToArray();
+            // The next row takes the place of a selected one that left. A reading pane also starts with the first row. It opens what is
+            // selected, so there a draft or queued message waits to be chosen.
+            if (wanted.Length == 0 && all.Length > 0 && (keep.Count > 0 || (panes && composer == null)) && (!panes || all[0].Thread != null))
+                wanted = [all[Math.Clamp(position, 0, all.Length - 1)]];
+            if (wanted.ToHashSet().SetEquals(list.SelectedItems.OfType<Entry>())) return;
+            list.SelectedItems.Clear();
+            foreach (var entry in wanted) list.SelectedItems.Add(entry);
+        });
+        if (focus != null && FocusedRow?.Key != focus.Key) FocusList(Rows.FirstOrDefault(r => r.Key == focus.Key));
+    }
+
+    private void Fill(ListViewItem item, Entry entry)
+    {
+        // A mailbox that was just removed can still have rows on screen for a moment.
+        var owner = accounts.FirstOrDefault(a => a.Id == entry.Key.Account);
+        AutomationProperties.SetName(item, string.Join(", ", new[]
+        {
+            entry.Unread ? "Unread" : "", entry.From, entry.Subject, $"{entry.Heading} {entry.Time}", entry.Starred ? "Starred" : "",
+            entry.Files ? "Has attachments" : "", accounts.Length > 1 && owner != null ? "Mailbox " + owner.Email : "", entry.Preview
+        }.Where(s => s.Length > 0)));
+        item.MinHeight = look.Compact ? 32 : 40;
+        if (item.ContentTemplateRoot is not Grid cell) return;
+
+        TextBlock Text(string name) => (TextBlock)cell.FindName(name);
+        double scale = display.TextScaleFactor;
+        TextBlock from = Text("From"), subject = Text("Subject"), mailbox = Text("Mailbox"), time = Text("Time");
+        ((Ellipse)cell.FindName("Unread")).Visibility = Shown(entry.Unread);
+        from.FontWeight = subject.FontWeight = entry.Unread ? FontWeights.SemiBold : FontWeights.Normal;
+        from.Text = entry.From;
+        Text("Marks").Text = (entry.Files ? "\uE723" : "") + (entry.Starred ? "\uE735" : "");
+        mailbox.Text = owner == null ? "" : labels.GetValueOrDefault(owner.Id, owner.Email);
+        if (owner != null) mailbox.Style = (Style)list.Resources[Theme.RowMailboxStyle(owner)];
+        mailbox.Visibility = Shown(accounts.Length > 1 && AccountId == null);
+        (time.Text, time.MinWidth) = (entry.Time, 72 * scale);
+        if (cell.FindName("Preview") is TextBlock preview)
+        {
+            double space = look.Compact ? 6 : 10;
+            cell.Padding = new(0, space, 0, space);
+            subject.Text = entry.Subject;
+            preview.Text = entry.Preview;
+            preview.Visibility = Shown(!look.Compact && entry.Preview.Length > 0);
+            time.MinWidth = 0;
+            return;
+        }
+        cell.ColumnDefinitions[1].Width = new(165 * scale);
+        ((TextRun)subject.Inlines[0]).Text = entry.Subject;
+        ((TextRun)subject.Inlines[1]).Text = entry.Preview.Length > 0 ? "  " + entry.Preview : "";
+    }
+
+    private void Redraw()
+    {
+        foreach (var row in Rows)
+            if (list.ContainerFromItem(row) is ListViewItem item) Fill(item, row);
+    }
+
+    private Button Quick(string glyph, string name, string keys, Func<Entry[], Task> run)
+    {
+        var button = IconButton(glyph, name, keys);
+        // The row keeps the keyboard focus. Its own keys and menu do the same, so Tab need not stop at buttons that come and go.
+        (button.Width, button.Height, button.IsTabStop, button.AllowFocusOnInteraction) = (36, 28, false, false);
+        button.Click += async (_, _) =>
+        {
+            if (hover?.Row is not Entry row) return;
+            // A row inside a larger selection stands for all of it.
+            var rows = list.SelectedItems.Contains(row) ? list.SelectedItems.OfType<Entry>().ToArray() : [row];
+            await Run(() => run(rows));
+        };
+        return button;
+    }
+
+    // Touch has no hover. A long press opens the same actions as a menu.
+    private void Hover(object sender, PointerRoutedEventArgs e)
+    {
+        if (e.Pointer.PointerDeviceType != PointerDeviceType.Touch && !Equals(hover?.Item, sender)) Reveal(sender as ListViewItem);
+    }
+
+    private void Unhover(object sender, PointerRoutedEventArgs e)
+    {
+        if (Equals(hover?.Item, sender)) Reveal(null);
+    }
+
+    // One strip of buttons moves to the row under the pointer and covers its time and mailbox.
+    private void Reveal(ListViewItem? item)
+    {
+        if (hover is (_, var slot, var end, _))
+        {
+            slot.Children.Clear();
+            end.Opacity = 1;
+            hover = null;
+        }
+        if (item?.ContentTemplateRoot is not Grid cell || list.ItemFromContainer(item) is not Entry { Source: Row } row) return;
+        Name(quickStar, row.Starred ? "Remove star" : "Star", "S");
+        ((FontIcon)quickStar.Content).Glyph = row.Starred ? "\uE735" : "\uE734";
+        Name(quickRead, row.Unread ? "Mark as read" : "Mark as unread", "U");
+        var next = (Item: item, Slot: (Grid)cell.FindName("Slot"), End: (UIElement)cell.FindName("End"), Row: row);
+        next.Slot.Children.Add(strip);
+        next.End.Opacity = 0;
+        hover = next;
+    }
+
+    private void ShowRowMenu(UIElement sender, ContextRequestedEventArgs e)
+    {
+        var element = e.OriginalSource as DependencyObject;
+        while (element is not (null or ListViewItem)) element = VisualTreeHelper.GetParent(element);
+        if (element is not ListViewItem item || list.ItemFromContainer(item) is not Entry row) return;
+        e.Handled = true;
+        // The menu acts on the selection, so what it changes is what is highlighted.
+        if (!list.SelectedItems.Contains(row)) Choose(row);
+        var flyout = RowMenu(row);
+        if (e.TryGetPosition(item, out var point)) flyout.ShowAt(item, point);
+        else flyout.ShowAt(item);
+    }
+
+    private MenuFlyout RowMenu(Entry row)
+    {
+        var flyout = new MenuFlyout();
+        void Add(params MenuFlyoutItemBase[] items)
+        {
+            if (flyout.Items.Count > 0) flyout.Items.Add(new MenuFlyoutSeparator());
+            foreach (var item in items) flyout.Items.Add(item);
+        }
+        var rows = Targets;
+        if (rows.Length == 1) Add(Choice("Open", () => OpenEntry(row), "Enter"));
+        if (rows.All(r => r.Source is DraftRow)) Add(Choice(rows.Length == 1 ? "Discard draft" : "Discard drafts", Trash, "Delete"));
+        if (rows is [{ Source: Reminder }]) Add(Choice("Dismiss reminder", DismissReminder));
+        if (rows.All(r => r.Thread == null)) return flyout;
+        if (rows.Length == 1) Add(Choice("Reply", () => Compose(ComposeMode.Reply), "R"), Choice("Reply all", () => Compose(ComposeMode.ReplyAll), "A"),
+            Choice("Forward", () => Compose(ComposeMode.Forward), "F"));
+        Add(Choice("Archive", Archive, "E"), Choice(StarLabel(rows), ToggleStar, "S"), Choice(ReadLabel(rows), ToggleRead, "U"),
+            Submenu("Snooze", SnoozeChoices()), Submenu("Category", CategoryChoices()), Submenu("Label", LabelChoices()));
+        if (rows.Length == 1) Add(Choice("Sender cleanup…", CleanupSender));
+        Add(Choice("Move to inbox", ToInbox), Choice("Move to trash", Trash, "Delete"));
+        return flyout;
+    }
+}

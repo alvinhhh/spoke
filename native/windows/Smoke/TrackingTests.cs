@@ -1,0 +1,631 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using static Spoke.Smoke.Expect;
+
+namespace Spoke.Smoke;
+
+// Read receipts and tracked images of outgoing mail. Every address is reserved for examples and nothing here contacts one.
+internal static class TrackingTests
+{
+    public static readonly (string Name, Func<Task> Run)[] All =
+    [
+        ("tracking requests of one mailbox", Requests), ("image service confirmed by its exact address", Approval),
+        ("slow tracking choice", Slow), ("tracking choice that cannot be saved", Refused), ("tracking settings that cannot be read", Unreadable),
+        ("tracking choice under another draft ID", Moved), ("replaced image service", Replaced),
+        ("image results", Results), ("image history in pages", Pages), ("image requests take turns with sync", Turns)
+    ];
+
+    private const string Service = "https://images.example.org", Other = "https://other.example.org";
+    private static readonly Account Work = new("w", "graph", "sam@work.example", "Sam", [], "", false);
+    private static readonly Draft Letter = new("d1", "w", null, "kim@client.example", "", "", "Quote", "Hello", [], null, null, 1);
+    private static readonly TrackingSettings Nothing = new("w", false, null, false, false), On = Nothing with { Origin = Service, Pixel = true };
+    private static readonly ImageEvent Sent = new("e1", "Aubergine", Service, 1_000, 9_000_000_000, null, "active");
+    private static T Field<T>(JsonElement request, string name) => Wire.Read<T>(request.GetProperty(name));
+    private static string? Text(JsonElement request, string name) => request.TryGetProperty(name, out var value) ? value.GetString() : null;
+
+    // One mailbox with the engine's rules for a choice. A draft without its own follows the mailbox.
+    private sealed class Mailbox
+    {
+        private int drafts = 1;
+        private readonly ConcurrentQueue<string> log = [];
+        public TrackingSettings Defaults = On;
+        public readonly ConcurrentDictionary<string, TrackingSettings> Choices = [];
+        public readonly ConcurrentDictionary<string, Draft> Drafts = new() { ["d1"] = Letter };
+        public readonly ConcurrentQueue<TrackingSettings> Queued = [];
+        public Func<string, string?> Refusal = _ => null;
+        public Action<string>? Before;
+        public readonly Mail Mail;
+        public string[] Log => [.. log];
+
+        // The service is always the mailbox's. An image chosen for another one is off.
+        public TrackingSettings Asks(string draft) => Choices.TryGetValue(draft, out var own)
+            ? Defaults with { Pixel = own.Pixel && own.Origin == Defaults.Origin, Receipt = own.Receipt } : Defaults;
+
+        public Mailbox() => Mail = new(new Script().On("tracking", Track).On("identity", _ => "sam@work.example").On("discard", _ => null)
+            .On("compose", _ => Letter with { Id = "d" + Interlocked.Increment(ref drafts), To = "", Subject = "", Body = "", Revision = 0 })
+            .On("save", r =>
+            {
+                var draft = Field<Draft>(r, "draft");
+                if (Drafts.TryGetValue(draft.Id, out var stored) && stored.Revision >= draft.Revision && stored.Body != draft.Body) throw new MailException("conflict");
+                return Drafts[draft.Id] = draft;
+            })
+            .On("queue", r =>
+            {
+                var draft = Field<Draft>(r, "draft");
+                log.Enqueue("queue");
+                Queued.Enqueue(Asks(draft.Id));
+                return new Outgoing("w", draft.Id, draft.Subject, 1, "queued");
+            }));
+
+        private object Track(JsonElement r)
+        {
+            var action = Text(r, "action")!;
+            log.Enqueue(action);
+            Before?.Invoke(action);
+            if (Refusal(action) is string code) throw new MailException(code);
+            var draft = Text(r, "draftId");
+            if (action == "status") return draft == null ? Defaults : Asks(draft);
+            That(action == "choose" && Text(r, "accountId") == "w" && r.TryGetProperty("origin", out _), "Only choices for this mailbox that name a service or none");
+            if (Text(r, "origin") != Defaults.Origin) throw new MailException("conflict");
+            return Choices[draft!] = Defaults with { Pixel = Field<bool>(r, "pixel"), Receipt = Field<bool>(r, "receipt") };
+        }
+    }
+
+    private static async Task Requests()
+    {
+        var asked = new ConcurrentQueue<string>();
+        object answer = Nothing;
+        await using var mail = new Mail(new Script().On("tracking", r => { asked.Enqueue(r.GetRawText()); return answer; }));
+        var client = mail.Tracking(Work);
+        That(await client.Status() == Nothing, "No service to begin with");
+        await mail.TrackingStatus("w", "d1");
+        answer = On;
+        await client.Configure(On, confirmed: true);
+        await mail.ChooseTracking("d1", On);
+        answer = Nothing with { Receipt = true };
+        await client.Configure(Nothing with { Receipt = true }, confirmed: true);
+        await mail.ChooseTracking("d1", Nothing with { Receipt = true });
+        answer = new[] { Sent };
+        That(await client.Events() is ([var only], false) && only == Sent, "Local events");
+        answer = Sent with { FirstLoadAt = 2_000 };
+        await client.Check(Sent);
+        answer = Sent with { State = "revoked" };
+        await client.Revoke(Sent);
+        That(asked.SequenceEqual([
+            """{"op":"tracking","accountId":"w","action":"status"}""",
+            """{"op":"tracking","accountId":"w","action":"status","draftId":"d1"}""",
+            """{"op":"tracking","accountId":"w","action":"configure","origin":"https://images.example.org","pixel":true,"receipt":false,"confirmed":true}""",
+            """{"op":"tracking","accountId":"w","action":"choose","draftId":"d1","origin":"https://images.example.org","pixel":true,"receipt":false}""",
+            """{"op":"tracking","accountId":"w","action":"configure","origin":null,"pixel":false,"receipt":true,"confirmed":true}""",
+            """{"op":"tracking","accountId":"w","action":"choose","draftId":"d1","origin":null,"pixel":false,"receipt":true}""",
+            """{"op":"tracking","accountId":"w","action":"events"}""",
+            """{"op":"tracking","accountId":"w","action":"refresh","eventId":"e1","origin":"https://images.example.org"}""",
+            """{"op":"tracking","accountId":"w","action":"revoke","eventId":"e1","origin":"https://images.example.org"}"""]), "Requests as documented");
+
+        // Whatever comes back has to be about this mailbox and this image.
+        foreach (var foreign in new[] { On with { AccountId = "h" }, On with { Sample = true } })
+        {
+            answer = foreign;
+            await Fails("wrongAccount", () => client.Status());
+            await Fails("wrongAccount", () => client.Configure(On, confirmed: true));
+            await Fails("wrongAccount", () => client.Configure(foreign, confirmed: true));
+        }
+        answer = On with { AccountId = "h" };
+        await Fails("wrongAccount", () => mail.TrackingStatus("w", "d1"));
+        await Fails("wrongAccount", () => mail.ChooseTracking("d1", On));
+        foreach (var strange in new[] { Sent with { EventId = "e2" }, Sent with { Origin = Other } })
+        {
+            answer = strange;
+            await Fails("internal", () => client.Check(Sent));
+            answer = strange with { State = "revoked" };
+            await Fails("internal", () => client.Revoke(Sent));
+        }
+        foreach (var state in new[] { "active", "missing", "removing" })
+        {
+            answer = Sent with { State = state };
+            await Fails("imageKept", () => client.Revoke(Sent));
+        }
+    }
+
+    private static async Task Approval()
+    {
+        That(Nothing is { SuggestsPixel: true, Receipt: false } && Nothing.Change("images.example.org", Nothing.SuggestsPixel, Nothing.Receipt) == On,
+            "A first service starts with images on and receipts off");
+        That(!(On with { Pixel = false }).SuggestsPixel, "Later the form shows what was chosen");
+        That(On.Change(" ", true, true) == Nothing with { Receipt = true }, "No address, no image, and the receipt stays as chosen");
+        foreach (var typed in new[] { Service, " HTTPS://Images.Example.ORG:443/ ", "images.example.org", "https://images.example.org/" })
+            That(TrackingSettings.Service(typed) == Service, typed);
+        That(TrackingSettings.Service("https://images.example.org:8443/") == Service + ":8443", "Another port stays visible");
+        foreach (var typed in Unusable) await Fails("trackingAddress", () => Task.FromResult(On.Change(typed, true, false)));
+
+        int calls = 0;
+        object? answer = On;
+        await using var mail = new Mail(new Script().On("tracking", _ => { calls++; return answer is string code ? throw new MailException(code) : answer; }));
+        var client = mail.Tracking(Work);
+        await Fails("denied", () => client.Configure(On, confirmed: false));
+        That(calls == 0, "Nothing is asked without a confirmation");
+        That(await client.Configure(On, confirmed: true) == On, "Confirmed");
+        foreach (var other in new[] { On with { Origin = Other }, On with { Receipt = true }, On with { Pixel = false } })
+        {
+            answer = other;
+            await Fails("internal", () => client.Configure(On, confirmed: true));
+        }
+        foreach (var (engine, shown) in new[] { ("invalid", "trackingAddress"), ("conflict", "trackingBusy"), ("storage", "storage") })
+        {
+            answer = engine;
+            await Fails(shown, () => client.Configure(On, confirmed: true));
+        }
+    }
+
+    private static readonly string[] Unusable =
+    [
+        "http://images.example.org", "https://images.example.org/v1", "https://images.example.org//", "https://images.example.org?a=b", "https://images.example.org#a",
+        "https://sam@images.example.org", "https://sam:pw@images.example.org", "https://@images.example.org", "https://images", "https://127.0.0.1", "https://[::1]",
+        "https:\\\\images.example.org", "https://images.example.org:99999", "https://bücher.example.org", "https://images.example.org, https://other.example.org", "ftp://images.example.org"
+    ];
+
+    private static async Task Slow()
+    {
+        var box = new Mailbox();
+        await using var mail = box.Mail;
+        var form = await Form.Open(mail, Letter);
+        var tracking = form.Session.Tracking;
+        await tracking.Load();
+        That(tracking.Current == On, "A draft follows its mailbox");
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        box.Before = action =>
+        {
+            if (action != "choose") return;
+            entered.Set();
+            That(release.Wait(TimeSpan.FromSeconds(20)), "Released");
+        };
+        var first = tracking.Choose(pixel: false);
+        That(tracking is { Unsaved: true, Current.Pixel: false }, "A choice shows at once");
+        That(await Task.Run(() => entered.Wait(TimeSpan.FromSeconds(10))), "Choice on its way");
+        await form.Type(form.Body, "Typed meanwhile");
+        That(!form.Session.Dirty && box.Drafts["d1"].Body == "Typed meanwhile", "The text is saved without waiting");
+        var second = tracking.Choose(receipt: true);
+        var asks = tracking.Settle();
+        var sending = form.Session.Queue(form.Session.Current);
+        var late = tracking.Choose(pixel: true);
+        await Task.Delay(100);
+        await Dispatcher.Settle();
+        That(late.IsCompletedSuccessfully && !asks.IsCompleted && !sending.IsCompleted && box.Queued.IsEmpty, "Sending waits for the choice");
+        release.Set();
+        await Task.WhenAll(first, second, sending);
+        var wanted = On with { Pixel = false, Receipt = true };
+        That(await asks == wanted && tracking.Current == wanted && !tracking.Unsaved, "The last choice counts");
+        That(box.Queued.Single() == wanted && box.Log.SequenceEqual(["status", "choose", "choose", "queue"]), "Queued with it, and only after it was stored");
+    }
+
+    private static async Task Refused()
+    {
+        var box = new Mailbox();
+        await using var mail = box.Mail;
+        var form = await Form.Open(mail, Letter);
+        var tracking = form.Session.Tracking;
+        int shown = 0;
+        tracking.Changed += () => shown++;
+        await tracking.Load();
+        // The engine fails, or answers with something that was not chosen.
+        foreach (var (code, told) in new[] { ("internal", "trackingUnsaved"), ("unavailable", "trackingUnsaved"), ("conflict", "trackingUnsaved"), ("storage", "storage") })
+        {
+            box.Refusal = action => action == "choose" ? code : null;
+            shown = 0;
+            await Fails(told, () => tracking.Choose(pixel: false));
+            That(tracking is { Unsaved: true, Current.Pixel: false } && tracking.Problem?.Code == told && shown >= 2, code + " leaves the choice open and shows it");
+            await Fails(told, () => tracking.Settle());
+            await Fails(told, () => form.Session.Queue(form.Session.Current));
+        }
+        box.Refusal = _ => null;
+        box.Before = action => { if (action == "choose") box.Defaults = On with { Receipt = !box.Defaults.Receipt, AccountId = "h" }; };
+        await Fails("trackingUnsaved", () => tracking.Choose(pixel: false));
+        (box.Before, box.Defaults) = (null, On);
+        That(box.Queued.IsEmpty, "Nothing is sent");
+        await form.Type(form.Body, "Still editable");
+        That(!form.Session.Dirty && box.Drafts["d1"].Body == "Still editable", "Writing goes on");
+
+        var asks = await tracking.Settle();
+        That(asks == On with { Pixel = false } && tracking is { Unsaved: false, Problem: null }, "The next attempt stores it");
+        await tracking.Choose(receipt: true);
+        await Fails("changed", () => form.Session.Queue(form.Session.Current, asks));
+        That(box.Queued.IsEmpty, "Only what the confirmation named is sent");
+        await form.Session.Queue(form.Session.Current, await tracking.Settle());
+        That(box.Queued.Single() == On with { Pixel = false, Receipt = true }, "Sent as chosen");
+    }
+
+    private static async Task Unreadable()
+    {
+        var box = new Mailbox { Refusal = action => action == "status" ? "invalid" : null };
+        await using var mail = box.Mail;
+        var form = await Form.Open(mail, Letter);
+        var tracking = form.Session.Tracking;
+        await Fails("trackingUnknown", tracking.Load);
+        That(tracking is { Current: null, Unsaved: false, Problem.Code: "trackingUnknown" }, "Unknown is not the same as off");
+        await Fails("trackingUnknown", () => tracking.Choose(pixel: false));
+        That(await tracking.Settle() == null, "The confirmation can say so");
+        await form.Type(form.Body, "Saved all the same");
+        await form.Session.Queue(form.Session.Current, null);
+        That(box.Queued.Count == 1 && box.Drafts["d1"].Body == "Saved all the same" && !box.Log.Contains("choose"), "A message without a choice still goes out");
+
+        box = new Mailbox { Refusal = action => action == "status" ? "invalid" : null };
+        await using var second = box.Mail;
+        form = await Form.Open(second, Letter);
+        await Fails("trackingUnknown", form.Session.Tracking.Load);
+        box.Refusal = _ => null;
+        That(await form.Session.Tracking.Settle() == On && form.Session.Tracking.Problem == null, "Sending asks once more");
+    }
+
+    private static async Task Moved()
+    {
+        // The stored draft changed somewhere else, so the text goes on in a new draft. A choice of the old one must not be lost there.
+        foreach (bool early in new[] { false, true })
+        {
+            var box = new Mailbox { Choices = { ["d1"] = On with { Pixel = false, Receipt = true } } };
+            await using var mail = box.Mail;
+            var form = await Form.Open(mail, Letter);
+            var tracking = form.Session.Tracking;
+            using var release = new ManualResetEventSlim(!early);
+            box.Before = action => { if (action == "status") That(release.Wait(TimeSpan.FromSeconds(20)), "Released"); };
+            var loading = tracking.Load();
+            if (!early) await loading;
+            box.Refusal = action => action == "choose" ? "internal" : null;
+            box.Drafts["d1"] = Letter with { Revision = 2, Body = "Theirs" };
+            await form.Type(form.Body, "Mine");
+            var copy = form.Session.Current.Id;
+            That(form.Copies == 1 && copy != "d1" && box.Drafts[copy].Body == "Mine" && !form.Session.Dirty, "The text is safe first");
+            release.Set();
+            if (early) await Fails("trackingUnsaved", () => loading);
+            await Dispatcher.Settle();
+            await Fails("trackingUnsaved", () => form.Session.Queue(form.Session.Current));
+            That(box.Queued.IsEmpty && box.Asks(copy) == On, "The copy is not sent with the mailbox's settings instead");
+            box.Refusal = _ => null;
+            That(await tracking.Settle() == On with { Pixel = false, Receipt = true } && box.Asks(copy) == tracking.Current, "It keeps the choice");
+            await form.Session.Queue(form.Session.Current, tracking.Current);
+            That(box.Queued.Single() == tracking.Current, "And is sent with it");
+        }
+
+        var again = new Mailbox { Choices = { ["d1"] = On with { Pixel = false } } };
+        await using var store = again.Mail;
+        var before = await DraftTracking.Read(store, Letter);
+        var back = await DraftSession.Recreate(store, Letter, "sam@work.example");
+        That(await DraftTracking.Restore(store, back, before) && again.Asks(back.Id) == before && back.Id != "d1", "Undoing a discard restores the choice");
+        again.Defaults = On with { Origin = Other };
+        That(await DraftTracking.Restore(store, back, On with { Receipt = true }) && again.Asks(back.Id) is { Origin: Other, Pixel: false, Receipt: true },
+            "But never moves an image to another service");
+        again.Refusal = action => action == "choose" ? "internal" : null;
+        That(!await DraftTracking.Restore(store, back, before) && !await DraftTracking.Restore(store, back, null), "What wasn't restored is reported");
+        again.Refusal = _ => "internal";
+        That(await DraftTracking.Read(store, Letter) == null, "An unreadable choice doesn't stop a discard");
+    }
+
+    private static async Task Replaced()
+    {
+        foreach (var origin in new[] { Other, null })
+        {
+            var box = new Mailbox();
+            await using var mail = box.Mail;
+            var form = await Form.Open(mail, Letter);
+            var tracking = form.Session.Tracking;
+            await tracking.Load();
+            box.Defaults = Nothing with { Origin = origin, Pixel = origin != null };
+            await Fails("trackingChanged", () => tracking.Choose(receipt: true));
+            var kept = box.Defaults with { Pixel = false, Receipt = true };
+            That(tracking.Current == kept && !tracking.Unsaved && box.Asks("d1") == kept, "The receipt is stored and the other service is not used");
+            That(await tracking.Settle() == kept && tracking.Problem?.Code == "trackingChanged", "The next confirmation shows that, and the draft still says why");
+            await tracking.Choose(receipt: false);
+            That(tracking is { Problem: null, Unsaved: false } && box.Asks("d1") == kept with { Receipt = false }, "Until somebody chooses again");
+        }
+        var follow = new Mailbox();
+        await using var store = follow.Mail;
+        var draft = new DraftTracking(store, "w", "d1");
+        await draft.Load();
+        follow.Defaults = Nothing with { Receipt = true };
+        await draft.Reload();
+        That(draft.Current == follow.Defaults, "A draft without its own choice follows new settings");
+        try { await draft.Choose(pixel: true); throw new InvalidOperationException("Image without a service"); }
+        catch (MailException e) when (e.Code == "invalid") { }
+        That(!draft.Unsaved, "No image without a service");
+    }
+
+    private static async Task Results()
+    {
+        string[] states = ["active", "reserved", "unavailable", "missing", "removing", "revoked", "new"];
+        string Of(string state, long? load = null) => (Sent with { State = state, FirstLoadAt = load }).Result(at => "at " + at);
+        That(Of("active") == "No image load recorded" && Of("active", 2_000) == "Images loaded at 2000" && Of("new") == "No result", "What was recorded");
+        That(states.Select(s => Of(s)).Distinct().Count() == states.Length, "One text for each state");
+        That(states.All(s => Of(s, 2_000).StartsWith("Images loaded at 2000")), "An earlier load stays in view");
+        That(states.SelectMany(s => new[] { Of(s), Of(s, 2_000) }).All(t => !Regex.IsMatch(t, @"\b(read|seen|opened|delivered|received)\b", RegexOptions.IgnoreCase)),
+            "None claims more than a load");
+        string When(Func<ImageEvent, bool> rule) => string.Join(' ', states.Where(s => rule(Sent with { State = s })));
+        That(When(e => e.Checkable(8_999_999_999)) == "active missing" && When(e => e.Checkable(9_000_000_000)) == "", "Can be checked until it expires");
+        That(When(e => e.Live(8_999_999_999)) == "active reserved removing" && When(e => e.Live(9_000_000_000)) == "", "May record a load until then");
+        That(When(e => e.Revocable) == "active reserved unavailable missing removing new", "Can be deleted until the service has confirmed that");
+        That(!Sent.ToString().Contains("Aubergine"), "A subject doesn't get into logs");
+
+        ImageEvent[] stored = [Sent with { EventId = "e2" }, Sent];
+        object? answer = null;
+        bool noted = false, unreadable = false;
+        var asked = new ConcurrentQueue<string>();
+        await using var mail = new Mail(new Script().On("tracking", r =>
+        {
+            var action = Text(r, "action")!;
+            asked.Enqueue(action);
+            // The engine notes a deletion before it asks the service.
+            if (action == "revoke" && noted) stored = [stored[0], stored[1] with { State = "removing" }];
+            if (action == "events") return unreadable ? throw new MailException("storage") : stored;
+            return answer is string code ? throw new MailException(code) : answer;
+        }));
+        var history = new ImageHistory(mail.Tracking(Work));
+        await history.Load();
+        That(asked.SequenceEqual(["events"]) && history.Items.SequenceEqual(stored), "Opening the list asks no service");
+        foreach (var (engine, shown) in new[] { ("offline", "imageService"), ("invalid", "imageService"), ("conflict", "trackingBusy"), ("storage", "storage") })
+        {
+            answer = engine;
+            await Fails(shown, () => history.Check(Sent));
+            That(history.Items.SequenceEqual(stored) && history.Old(Sent) && !history.Old(stored[0]), "A failed check keeps the earlier result and marks it");
+        }
+        answer = Sent with { EventId = "e2" };
+        await Fails("internal", () => history.Check(Sent));
+        That(history.Items.SequenceEqual(stored), "An answer about another image changes nothing");
+        var loaded = Sent with { FirstLoadAt = 2_000 };
+        answer = loaded;
+        That(await history.Check(Sent) == loaded && history.Items.SequenceEqual([stored[0], loaded]) && !history.Old(loaded), "Another attempt updates that image");
+        answer = loaded with { State = "missing" };
+        That(await history.Check(loaded) is { FirstLoadAt: 2_000 } gone && history.Items[1] == gone && !history.Old(gone), "Not found is an answer and keeps the earlier load");
+
+        stored = [stored[0], loaded];
+        answer = "offline";
+        unreadable = true;
+        await Fails("imageKept", () => history.Revoke(loaded));
+        That(history.Items[1].State == "missing" && history.Old(history.Items[1]), "Without the list the earlier result stays and counts as old");
+        (unreadable, noted) = (false, true);
+        await Fails("imageKept", () => history.Revoke(loaded));
+        var pending = history.Items[1];
+        That(pending is { State: "removing", FirstLoadAt: 2_000, Revocable: true } && !pending.Checkable(1_000) && !history.Old(pending), "An unconfirmed deletion is listed as that");
+        answer = "conflict";
+        await Fails("trackingBusy", () => history.Revoke(pending));
+        That(history.Items[1] == pending, "And stays until another attempt succeeds");
+        answer = loaded with { FirstLoadAt = null, State = "revoked" };
+        await history.Revoke(pending);
+        That(history.Items[1] is { State: "revoked", FirstLoadAt: null } && !history.Old(loaded), "A confirmed one also deletes the earlier result");
+        (answer, stored) = ("unavailable", [Sent]);
+        await Fails("imageGone", () => history.Check(history.Items[0]));
+        That(history.Items.SequenceEqual([Sent]), "An expired image leaves the list");
+
+        asked.Clear();
+        var sample = mail.Tracking(Work with { Sample = true });
+        await Fails("imageSample", () => sample.Check(Sent));
+        await Fails("imageSample", () => sample.Revoke(Sent));
+        That(asked.IsEmpty, "Sample mail doesn't even ask the engine");
+    }
+
+    private static async Task Pages()
+    {
+        List<ImageEvent> Images(int count) => [.. Enumerable.Range(0, count).Select(i => Sent with { EventId = "e" + i })];
+        var stored = Images(250);
+        var asked = new ConcurrentQueue<string>();
+        bool paged = true;
+        string? refusal = null;
+        Action? read = null;
+        await using var mail = new Mail(new Script().On("tracking", r =>
+        {
+            if (Text(r, "eventId") is string id)
+            {
+                int at = stored.FindIndex(e => e.EventId == id);
+                stored[at] = Text(r, "action") == "revoke" ? stored[at] with { State = "removing" } : stored[at] with { FirstLoadAt = 2_000 };
+                return stored[at].State == "removing" ? throw new MailException("offline") : stored[at];
+            }
+            asked.Enqueue(r.GetRawText());
+            int offset = paged && r.TryGetProperty("offset", out var start) ? start.GetInt32() : 0;
+            if (offset > 0 && refusal != null) throw new MailException(refusal);
+            var page = stored.Skip(offset).Take(100).ToArray();
+            read?.Invoke();
+            return page;
+        }));
+        var client = mail.Tracking(Work);
+        var history = new ImageHistory(client);
+        await history.Load();
+        That(history.Items.SequenceEqual(stored.Take(100)) && history.More, "The newest page, and there are more");
+        refusal = "storage";
+        await Fails("storage", () => history.LoadMore());
+        That(history.Items.SequenceEqual(stored.Take(100)) && history.More, "A page that fails changes nothing");
+        refusal = null;
+        asked.Clear();
+
+        // A message sent after the first page was read moves the others down by one.
+        read = () => { read = null; stored.Insert(0, Sent with { EventId = "new" }); };
+        await history.LoadMore();
+        That(asked.SequenceEqual(["""{"op":"tracking","accountId":"w","action":"events"}""",
+            """{"op":"tracking","accountId":"w","action":"events","offset":100}"""]), "Pages as documented");
+        That(history.Items.SequenceEqual(stored.Skip(1).Take(199)) && history.More, "None twice and none left out");
+        while (history.More) await history.LoadMore();
+        That(history.Items.SequenceEqual(stored) && (await client.Events(int.MaxValue)).Items.SequenceEqual(stored), "All of them");
+
+        // The list is read while a check answers. What was read before that is out of date.
+        using var entered = new SemaphoreSlim(0);
+        using var release = new ManualResetEventSlim();
+        read = () =>
+        {
+            read = null;
+            entered.Release();
+            That(release.Wait(TimeSpan.FromSeconds(20)), "Released");
+        };
+        var loading = history.Load();
+        await entered.WaitAsync();
+        await history.Check(history.Items[0]);
+        release.Set();
+        await loading;
+        That(history.Items[0].FirstLoadAt == 2_000, "The answer isn't overwritten");
+        await Fails("imageKept", () => history.Revoke(history.Items[240]));
+        That(history.Items.Length == 251 && history.Items[240].State == "removing", "The list keeps its length and shows the unconfirmed deletion");
+
+        stored = Images(200);
+        history = new(client);
+        await history.Load();
+        await history.LoadMore();
+        That(history.Items.Length == 200 && history.More, "A full page may be the last one");
+        await history.LoadMore();
+        That(history.Items.Length == 200 && !history.More, "Then the next one is empty");
+        paged = false;
+        history = new(client);
+        await history.Load();
+        await history.LoadMore();
+        That(history.Items.Length == 100 && !history.More, "An engine without pages ends it as well");
+    }
+
+    private static async Task Turns()
+    {
+        int running = 0;
+        bool overlapped = false;
+        var order = new ConcurrentQueue<string>();
+        using var entered = new SemaphoreSlim(0);
+        using var release = new SemaphoreSlim(0);
+        object? Hold(string name, object? answer)
+        {
+            overlapped |= Interlocked.Increment(ref running) > 1;
+            order.Enqueue(name);
+            entered.Release();
+            That(release.Wait(TimeSpan.FromSeconds(20)), "Released");
+            Interlocked.Decrement(ref running);
+            return answer;
+        }
+        await using var mail = new Mail(new Script().On("sync", _ => Hold("sync", new SyncPage(false, 0))).On("save", r => Field<Draft>(r, "draft"))
+            .On("tracking", r => Text(r, "action") == "configure" ? Hold("configure", On) : Hold("check", Sent with { FirstLoadAt = 2_000 })));
+        var client = mail.Tracking(Work);
+        var hasty = new Mail.MailboxTracking(mail, Work) { Patience = TimeSpan.FromMilliseconds(100) };
+
+        var sync = mail.Sync("w", "token");
+        await entered.WaitAsync();
+        await Fails("trackingBusy", () => hasty.Check(Sent));
+        await Fails("trackingBusy", () => hasty.Configure(On, confirmed: true));
+        using var closed = new CancellationTokenSource();
+        var given = client.Check(Sent, closed.Token);
+        closed.Cancel();
+        await Canceled(given);
+        That(order.SequenceEqual(["sync"]), "Giving up while mail syncs asks nobody");
+        var check = client.Check(Sent);
+        await mail.Save(Letter).WaitAsync(TimeSpan.FromSeconds(5));
+        release.Release();
+        await sync;
+        await entered.WaitAsync();
+        var next = mail.Sync("w", "token");
+        await mail.Save(Letter).WaitAsync(TimeSpan.FromSeconds(5));
+        release.Release();
+        That((await check).FirstLoadAt == 2_000, "The check follows the sync");
+        await entered.WaitAsync();
+        release.Release();
+        await next;
+        That(!overlapped && order.SequenceEqual(["sync", "check", "sync"]), "One at a time, while text is saved as usual");
+
+        // The engine has asked the service already. What it stored is reported although the dialog has closed.
+        using var late = new CancellationTokenSource();
+        check = client.Check(Sent, late.Token);
+        await entered.WaitAsync();
+        late.Cancel();
+        release.Release();
+        That((await check).FirstLoadAt == 2_000, "A stored result isn't lost");
+    }
+
+    private static Task<Draft> Reply(Mail mail) => mail.Compose("work", ComposeMode.Reply, "quote");
+
+    // The real engine with sample mail.
+    public static async Task Native()
+    {
+        await using var store = await Store.Sample();
+        var client = store.Mail.Tracking(store.Work);
+        var nothing = new TrackingSettings("work", true, null, false, false);
+        That(await client.Status() == nothing && (await client.Events()).Items.Length == 0, "No service, no receipts and no images to begin with");
+        That(Wire.Decode<ImageEvent[]>(store.Engine.Call(1UL << 40, Wire.Encode(new { op = "tracking", accountId = "work", action = "events", offset = 100 }))).Length == 0,
+            "The engine takes an offset");
+        await Fails("denied", () => client.Configure(nothing.Change(Service, true, false), confirmed: false));
+        // The client accepts nothing that the engine would store differently.
+        foreach (var typed in new[] { Service, "HTTPS://Images.Example.ORG:443/", "images.example.org", Service + ":8443/" })
+        {
+            var next = nothing.Change(typed, true, true);
+            That(await client.Configure(next, confirmed: true) == next, typed);
+        }
+        TrackingSettings Raw(string origin) => Wire.Decode<TrackingSettings>(store.Engine.Call(1UL << 40,
+            Wire.Encode(new { op = "tracking", accountId = "work", action = "configure", origin, pixel = true, receipt = false, confirmed = true })));
+        foreach (var typed in Unusable) await Fails("invalid", () => Task.Run(() => Raw(typed)));
+        foreach (var typed in new[] { "https://images.local", "https://mail.test", "https://-a.example.org", "https://a..example.org" })
+            await Fails("trackingAddress", () => client.Configure(nothing.Change(typed, true, false), confirmed: true));
+        That((await client.Status()).Origin == Service + ":8443", "A refused address changes nothing");
+
+        var on = await client.Configure(nothing.Change(Service, nothing.SuggestsPixel, nothing.Receipt), confirmed: true);
+        That(on == nothing with { Origin = Service, Pixel = true }, "Images on, receipts off");
+        That(await store.Mail.Tracking(store.Accounts.Single(a => a.Id == "personal")).Status() is { Origin: null, Pixel: false }, "The other mailbox has none");
+
+        var form = await Form.Open(store.Mail, await Reply(store.Mail));
+        await form.Session.Tracking.Load();
+        That(form.Session.Tracking.Current == on, "An unsaved draft follows the mailbox");
+        var quiet = on with { Pixel = false, Receipt = true };
+        await form.Session.Tracking.Choose(pixel: false, receipt: true);
+        await form.Type(form.Body, "Hello");
+        var draft = form.Session.Current;
+        await store.Restart();
+        (client, form) = (store.Mail.Tracking(store.Work), await Form.Open(store.Mail, await store.Mail.OpenDraft("work", draft.Id)));
+        var tracking = form.Session.Tracking;
+        That(await tracking.Settle() == quiet && await client.Status() == on, "The choice survives a restart and stays with its draft");
+
+        await form.Session.Queue(form.Session.Current, quiet);
+        var queued = new DraftTracking(store.Mail, "work", draft.Id);
+        await queued.Load();
+        await Fails("trackingUnsaved", () => queued.Choose(pixel: true));
+        form = await Form.Open(store.Mail, await store.Mail.CancelSend("work", draft.Id));
+        tracking = form.Session.Tracking;
+        That(await tracking.Settle() == quiet, "A queued message can't change. Taken back, it keeps its choice");
+
+        // Edited somewhere else at the same time.
+        await store.Mail.Save(form.Session.Current with { Revision = form.Session.Current.Revision + 1, Body = "Theirs" });
+        await form.Type(form.Body, "Mine");
+        That(form.Copies == 1 && form.Session.Current.Id != draft.Id && await tracking.Settle() == quiet &&
+            await store.Mail.TrackingStatus("work", form.Session.Current.Id) == quiet, "A copy keeps the choice");
+        var (lost, asks) = (form.Session.Current, tracking.Current);
+        await form.Session.Discard();
+        var back = await DraftSession.Recreate(store.Mail, lost, form.Session.Sender);
+        That(await DraftTracking.Read(store.Mail, back) == on && await DraftTracking.Restore(store.Mail, back, asks) &&
+            await DraftTracking.Read(store.Mail, back) == quiet, "So does one that comes back from a discard");
+
+        // Another service gets no draft that had chosen the first one.
+        var own = new DraftTracking(store.Mail, "work", back.Id);
+        await own.Load();
+        await own.Choose(pixel: true, receipt: false);
+        var other = await client.Configure(on with { Origin = Other }, confirmed: true);
+        await Fails("trackingChanged", () => own.Choose(receipt: true));
+        That(own.Current == other with { Pixel = false, Receipt = true }, "The image stays off until somebody chooses it again");
+        await own.Choose(pixel: true);
+        That(await store.Mail.TrackingStatus("work", back.Id) == other with { Receipt = true }, "Chosen for the new service");
+        var none = await client.Configure(other.Change("", true, true), confirmed: true);
+        That(none == nothing with { Receipt = true } && await store.Mail.TrackingStatus("work", back.Id) == none, "Removing the service leaves the receipt");
+
+        int calls = store.Engine.Count("tracking");
+        await Fails("imageSample", () => client.Check(Sent));
+        await Fails("imageSample", () => client.Revoke(Sent));
+        That(store.Engine.Count("tracking") == calls, "Sample mail asks no service");
+    }
+
+    // Goes through the whole sending path of sample mail with both options on.
+    public static async Task NativeSend()
+    {
+        await using var store = await Store.Sample();
+        var client = store.Mail.Tracking(store.Work);
+        await client.Configure((await client.Status()).Change(Service, true, true), confirmed: true);
+        var form = await Form.Open(store.Mail, await Reply(store.Mail));
+        await form.Type(form.Body, "Sent with both: tangerine");
+        var asks = await form.Session.Tracking.Settle();
+        That(asks is { Pixel: true, Receipt: true, Sample: true }, "Both are on");
+        var sent = await form.Session.Queue(form.Session.Current, asks);
+        for (int i = 0; i < 300 && (await store.Mail.Outbox()).Any(o => o.DraftId == sent.DraftId); i++)
+        {
+            await store.Mail.Tick();
+            await Task.Delay(100);
+        }
+        That((await store.Mail.Outbox()).Length == 0, "It left");
+        var copies = (await store.Mail.Thread(new("work", "quote"))).Where(m => m.Body.Contains("tangerine")).ToArray();
+        That(copies is [var copy] && !copy.Body.Contains("images.example.org"), "Without an image address in the text");
+        That((await client.Events()).Items.Length == 0, "And no image was registered");
+    }
+}

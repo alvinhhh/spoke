@@ -76,7 +76,22 @@ internal sealed class TextBox(bool lines)
             if (!lines && next.IndexOf('\r') is >= 0 and var end) next = next[..end];
             if (next == text) return;
             text = next;
+            Select(0, 0);
             SynchronizationContext.Current!.Post(_ => TextChanged?.Invoke(), null);
+        }
+    }
+
+    public int SelectionStart { get; private set; }
+    public int SelectionLength { get; private set; }
+    public void Select(int start, int length) => (SelectionStart, SelectionLength) = (start, length);
+    // Replaces the selection, or inserts at the cursor. The new text stays selected.
+    public string SelectedText
+    {
+        set
+        {
+            int start = SelectionStart;
+            Text = text[..start] + value + text[(start + SelectionLength)..];
+            Select(start, value.Length);
         }
     }
 }
@@ -109,6 +124,41 @@ internal sealed class Form
         await Dispatcher.Settle();
         await Autosave;
     }
+
+    public async Task Insert(Snippet snippet)
+    {
+        Session.Insert(snippet, text =>
+        {
+            int at = Body.SelectionStart;
+            Body.SelectedText = text;
+            Body.Select(at + text.Length, 0);
+        });
+        await Dispatcher.Settle();
+        await Autosave;
+    }
+}
+
+// The stand-in cipher only separates purposes. Windows DPAPI is not available to these tests.
+internal static class StandIn
+{
+    public static byte[] Mask(byte[] data, byte[] purpose)
+    {
+        var tag = SHA256.HashData(purpose);
+        return [.. tag, .. data.Select((b, i) => (byte)(b ^ tag[i % 32]))];
+    }
+    private static byte[] Unmask(byte[] data, byte[] purpose)
+    {
+        var tag = SHA256.HashData(purpose);
+        if (data.Length < 32 || !data.AsSpan(0, 32).SequenceEqual(tag)) throw new CryptographicException("Not protected for this purpose");
+        return data[32..].Select((b, i) => (byte)(b ^ tag[i % 32])).ToArray();
+    }
+
+    public static async Task WithVault(Func<string, Vault, Task> test)
+    {
+        var root = Directory.CreateTempSubdirectory("spoke-vault-").FullName;
+        try { await test(root, new Vault(root, Mask, Unmask)); }
+        finally { Directory.Delete(root, true); }
+    }
 }
 
 internal sealed class Clock(long start) : TimeProvider
@@ -126,6 +176,8 @@ internal class Recorder(IEngine inner) : IEngine
     public (string Op, JsonElement Request)[] Calls => [.. calls];
     public int Count(string op) => calls.Count(c => c.Op == op);
     public void Clear() => calls.Clear();
+    // Never retain a model request in the recorder.
+    public string CallBytes(ulong id, byte[] json) => inner.CallBytes(id, json);
 
     public string Call(ulong id, string json)
     {
@@ -150,6 +202,17 @@ internal sealed class Script : IEngine
     public string Call(ulong id, string json)
     {
         using var document = JsonDocument.Parse(json);
+        return Reply(document);
+    }
+
+    public string CallBytes(ulong id, byte[] json)
+    {
+        using var document = JsonDocument.Parse(json.AsMemory(0, Array.IndexOf(json, (byte)0)));
+        return Reply(document);
+    }
+
+    private string Reply(JsonDocument document)
+    {
         var op = document.RootElement.GetProperty("op").GetString()!;
         try
         {

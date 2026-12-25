@@ -1,0 +1,497 @@
+#if SPOKE_BENCHMARK
+using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.Win32;
+using Windows.Foundation;
+using Windows.Graphics;
+using Windows.System;
+using TextRun = Microsoft.UI.Xaml.Documents.Run;
+
+namespace Spoke.Desktop;
+
+// What benchmark.ps1 asked for. Only a name comes in, so this build cannot be pointed at a folder with real mail.
+internal sealed record BenchmarkRun(string Root, string Scenario, bool Smoke, string Build, long Requested)
+{
+    public const string Marker = "synthetic.json";
+    public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    // Main began.
+    public static long Entered { get; set; }
+    public static BenchmarkRun Current { get; private set; } = null!;
+    public static string Fixture => typeof(BenchmarkRun).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+        .FirstOrDefault(a => a.Key == "SpokeFixture")?.Value ?? "";
+
+    private static string Folder(string name) => name.Length is > 0 and <= 60 && name.All(c => char.IsAsciiLetterOrDigit(c) || c == '-')
+        ? Path.Combine(Path.GetTempPath(), "SpokeBenchmark", name) : throw new BenchmarkStop("Invalid name.");
+
+    // True if the window should open. Without the arguments of the script nothing happens at all.
+    public static bool Read(string[] args)
+    {
+        Environment.ExitCode = 2;
+        if (args is ["seed", var mailbox, "full" or "smoke"])
+        {
+            var root = Folder(mailbox);
+            if (Directory.Exists(root)) return false;
+            Directory.CreateDirectory(root);
+            try { Task.Run(() => Seed(root, args[2] == "smoke")).GetAwaiter().GetResult(); }
+            catch (Exception e)
+            {
+                File.WriteAllText(Path.Combine(root, "failure.txt"), Describe(e));
+                return false;
+            }
+            Environment.ExitCode = 0;
+            return false;
+        }
+        if (args is not ["run", var name, "idle" or "sync" or "start", "full" or "smoke", var build, var requested]) return false;
+        Current = new(Folder(name), args[2], args[3] == "smoke", build, BenchmarkClock.At(long.Parse(requested)));
+        return File.Exists(Path.Combine(Current.Root, Marker));
+    }
+
+    private static async Task Seed(string root, bool smoke)
+    {
+        BenchmarkChecks.Run();
+        var vault = new Vault(root, (data, purpose) => ProtectedData.Protect(data, purpose, DataProtectionScope.CurrentUser),
+            (data, purpose) => ProtectedData.Unprotect(data, purpose, DataProtectionScope.CurrentUser));
+        int perAccount = smoke ? BenchmarkFixture.SmokePerAccount : BenchmarkFixture.PerAccount;
+        await using (var mail = await vault.Open(true))
+        {
+            var seed = await mail.Seed(perAccount);
+            if (seed.DebugAssertions || seed.Messages != 2 * perAccount)
+                throw new BenchmarkStop("Build the engine in release mode, from the same source.");
+        }
+        vault.UseSample(true);
+        // Written last. A mailbox without it is incomplete and never measured.
+        File.WriteAllText(Path.Combine(root, Marker), JsonSerializer.Serialize(new { messages = 2 * perAccount, fixture = Fixture }, Json));
+    }
+
+    // Messages of other exceptions can name folders, so only their type and place go into a receipt.
+    public static string Describe(Exception e) => e switch
+    {
+        BenchmarkStop => e.Message,
+        MailException mail => $"{e.GetType().Name} {mail.Code} {e.StackTrace}",
+        _ => $"{e.GetType().Name} {e.StackTrace}"
+    };
+}
+
+internal sealed partial class Workspace
+{
+    private readonly Benchmark benchmark;
+
+    // Drives the ordinary window from outside: keys, and the screen. The code of the window only tells it which page fills the list.
+    private sealed class Benchmark
+    {
+        // Times are absolute, on the performance counter. EngineNs is a duration.
+        private sealed record Step(string Op, int? Limit, long IssuedNs, long StartedNs, long EncodedNs, long ReturnedNs, long DecodedNs,
+            long EngineNs);
+        private sealed record Sample(string Name, int Serial, int Trial, string Target, long StartNs, long ReceivedNs, long DrawnNs, long HiddenNs,
+            long VisibleNs, long SettledNs, int Copies, int Ink, double Alike, bool Returned, Step[] Calls);
+
+        private const double Width = 1100, Height = 640, Column = 360, Slide = 12;
+        private const int Warm = 10, Rounds = 120, SmokeWarm = 2, SmokeRounds = 3, Start = -100;
+        private readonly Workspace app;
+        private readonly BenchmarkRun run = BenchmarkRun.Current;
+        private readonly BenchmarkScreen screen;
+        private readonly Microsoft.UI.Dispatching.DispatcherQueue queue;
+        // Fixed seeds repeat the pauses.
+        private readonly Random pauses = new(1_458_988), gaps = new(360_494);
+        private readonly List<Sample> samples = [];
+        private readonly List<BenchmarkFill> fills = [];
+        private readonly List<object> memory = [];
+        private readonly HashSet<string> pictured = [];
+        private readonly long made = BenchmarkClock.Now;
+        private long loaded, opened;
+        private BenchmarkTrial? trial;
+        private (string Query, MailPage Page)? filled;
+        // An archived conversation, which must stay away until Undo.
+        private (string Account, string Id)? gone;
+        private int round = Start;
+        private bool drawn, returned, filling, ended;
+        private string? failed;
+
+        public Benchmark(Workspace app)
+        {
+            this.app = app;
+            queue = app.DispatcherQueue;
+            screen = new(WinRT.Interop.WindowNative.GetWindowHandle(app));
+            var area = DisplayArea.Primary.WorkArea;
+            app.AppWindow.Move(new PointInt32(area.X, area.Y));
+            double scale = screen.Scale;
+            app.AppWindow.ResizeClient(new SizeInt32((int)(Width * scale), (int)(Height * scale)));
+            if (area.Width < (Width + 40) * scale || area.Height < Height * scale)
+                failed = $"The screen has no room for a window of {Width} by {Height}.";
+            BenchmarkScreen.MovePointer(area.X + area.Width - 1, area.Y + area.Height - 1);
+            app.root.Loaded += (_, _) => loaded = BenchmarkClock.Now;
+            app.root.PreviewKeyDown += (_, e) =>
+            {
+                if (trial is { Start: > 0, Received: 0 } current && e.Key == current.Key) current.Received = BenchmarkClock.Now;
+            };
+            // Raised on this thread right after a frame has gone to the compositor. What the controls hold then is what that frame shows.
+            CompositionTarget.Rendered += (_, _) => Drawn();
+            trial = new("start", () => Listed(BenchmarkFixture.Inbox)) { Start = run.Requested, Received = BenchmarkRun.Entered };
+            _ = Go();
+        }
+
+        // From Run: something the person would see as an error.
+        public void Failed(Exception e) => failed ??= "The app reported an error. " + BenchmarkRun.Describe(e);
+
+        // From Load: this page now fills the list.
+        public void Filled(string query, MailPage? page)
+        {
+            filled = page == null ? null : (query, page);
+            if (drawn && gone != null && app.Rows.Any(r => r.Key == gone)) returned = true;
+        }
+
+        private void Drawn()
+        {
+            if (trial is not { Drawn: 0 } current) return;
+            long now = BenchmarkClock.Now;
+            try { if (!current.Goal()) return; }
+            catch (Exception e) { Failed(e); return; }
+            current.Page = filled?.Page;
+            current.Place ??= Beside(app.list, 200);
+            (current.Drawn, drawn) = (now, true);
+            current.Ready.Set();
+        }
+
+        private async Task Go()
+        {
+            string? failure = null;
+            object? before = null, after = null;
+            var self = Process.GetCurrentProcess();
+            (long All, long Used) work = default;
+            var busy = TimeSpan.Zero;
+            try
+            {
+                var calls = await Observe(null, "inbox");
+                opened = calls.Min(c => c.Issued);
+                if (app.accounts.Length != 2 || !app.accounts.All(a => a.Sample && a.Id is "work" or "personal"))
+                    throw new BenchmarkStop("This is not the synthetic mailbox.");
+                Remember("start");
+                before = Host();
+                (work, busy) = (BenchmarkScreen.Processors(), self.TotalProcessorTime);
+                if (run.Scenario != "start") await Exercise();
+                Remember("end");
+                after = Host();
+            }
+            catch (Exception e)
+            {
+                failure = app.opening.IsFaulted ? "The mailbox did not open. " + BenchmarkRun.Describe(app.opening.Exception!.InnerException!)
+                    : failed ?? BenchmarkRun.Describe(e);
+            }
+            ended = true;
+            trial = null;
+            try
+            {
+                self.Refresh();
+                var end = BenchmarkScreen.Processors();
+                double all = end.All - work.All, others = end.Used - work.Used - (self.TotalProcessorTime - busy).Ticks;
+                var receipt = new
+                {
+                    schema = 1, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
+                    messages = 2 * (run.Smoke ? BenchmarkFixture.SmokePerAccount : BenchmarkFixture.PerAccount),
+                    warmups = run.Smoke ? SmokeWarm : Warm, rounds = run.Smoke ? SmokeRounds : Rounds,
+                    build = run.Build, fixture = BenchmarkRun.Fixture, managedDebug = ManagedDebug,
+                    requestedNs = run.Requested, enteredNs = BenchmarkRun.Entered, windowNs = made, loadedNs = loaded, openedNs = opened,
+                    startHost = before, endHost = after,
+                    otherWork = samples.Count > 1 && all > 0 ? Math.Round(Math.Max(0, others / all), 4) : (double?)null,
+                    memory, samples, backfill = fills, failure
+                };
+                await File.WriteAllTextAsync(Path.Combine(run.Root, "receipt.json"), JsonSerializer.Serialize(receipt, BenchmarkRun.Json));
+                Environment.ExitCode = failure == null ? 0 : 1;
+            }
+            finally { await app.Shut(); }
+        }
+
+        private static bool ManagedDebug =>
+#if DEBUG
+            true;
+#else
+            false;
+#endif
+
+        private async Task Exercise()
+        {
+            if (run.Scenario == "sync") _ = Fill();
+            var searches = BenchmarkFixture.Searches(run.Smoke);
+            int warm = run.Smoke ? SmokeWarm : Warm, rounds = run.Smoke ? SmokeRounds : Rounds;
+            await Settle();
+            for (round = -warm; round < rounds; round++)
+            {
+                if (round == 0) Remember("warm");
+                int i = round < 0 ? round + warm : round;
+                await Open(i % 2 == 0 ? "work" : "personal", (i + 1) % BenchmarkFixture.Lengths.Length);
+                await Search(searches[i % searches.Length]);
+                await TypeSearch();
+                if (!run.Smoke)
+                {
+                    while (app.Rows.Count() < BenchmarkFixture.LongInbox.Rows)
+                    {
+                        int count = app.Rows.Count();
+                        await Do(() => app.Load(append: true));
+                        if (app.Rows.Count() == count) throw new BenchmarkStop("The list did not get longer.");
+                    }
+                    Expect(BenchmarkFixture.LongInbox);
+                    await Act(".paged");
+                }
+                await Do(() => app.ShowMailbox("personal"));
+                Expect(BenchmarkFixture.PersonalInbox);
+                await Act("");
+                await Do(() => app.ShowMailbox(null));
+                Expect(BenchmarkFixture.Inbox);
+            }
+        }
+
+        private async Task Open(string account, int ordinal)
+        {
+            var key = (account, BenchmarkFixture.Thread(account, ordinal));
+            app.notice.IsOpen = false;
+            app.FocusList(app.Rows.FirstOrDefault(r => r.Key == key) ?? throw new BenchmarkStop("The conversation is not in the inbox."));
+            await Settle();
+            if (app.FocusedRow?.Key != key) throw new BenchmarkStop("The row did not take the focus.");
+            var calls = await Measure("thread." + BenchmarkFixture.Conversations[ordinal], key.Item2,
+                () => Reading(key, BenchmarkFixture.Lengths[ordinal]), Beside(app.list, app.list.ActualHeight), t => screen.Press(t, VirtualKey.Enter));
+            if (calls[0].Data is not Message[] mail || !BenchmarkFixture.Holds(mail, account, ordinal) || Body() != Plain(mail[^1].Body))
+                throw new BenchmarkStop("The window shows other messages.");
+            app.Return();
+            await Settle();
+        }
+
+        private async Task Search(BenchmarkPage page)
+        {
+            await Top();
+            // What a saved search or the filter dialog does. A whole query cannot be typed at once.
+            await Measure("search." + page.Name, page.Query, () => Listed(page), Beside(app.list, 200), t =>
+            {
+                t.Start = BenchmarkClock.Now;
+                queue.TryEnqueue(() =>
+                {
+                    t.Received = BenchmarkClock.Now;
+                    _ = app.Run(() => app.Find(page.Query));
+                });
+            });
+            await Measure("list.inbox", "inbox", () => Listed(BenchmarkFixture.Inbox), Beside(app.list, 200),
+                t => screen.Press(t, VirtualKey.Escape));
+        }
+
+        private async Task TypeSearch()
+        {
+            await Top();
+            await Do(app.OpenSearch);
+            if (!app.Typing()) throw new BenchmarkStop("The search field did not take the focus.");
+            var page = BenchmarkFixture.Common;
+            await Measure("typed.update", page.Query, () => Listed(page), Beside(app.list, 200), t => screen.Type(t, page.Query));
+            await Do(app.CloseSearch);
+            Expect(BenchmarkFixture.Inbox);
+        }
+
+        // Archives a conversation and takes that back. The caller has checked the list.
+        private async Task Act(string suffix)
+        {
+            var key = ("personal", BenchmarkFixture.Thread("personal", BenchmarkFixture.Archived));
+            var rows = app.Rows.ToArray();
+            var all = rows.Select(r => r.Key).ToArray();
+            int at = Array.IndexOf(all, key);
+            if (at < 2) throw new BenchmarkStop("The conversation to archive is not in its place.");
+            app.Choose(rows[at]);
+            // Two rows stay above it, so the list has no reason to scroll when it leaves and returns.
+            app.list.ScrollIntoView(rows[at - 2], ScrollIntoViewAlignment.Leading);
+            app.list.UpdateLayout();
+            app.FocusList(rows[at]);
+            await Settle();
+            if (app.FocusedRow is not Entry focus || focus.Key != key || app.list.ContainerFromItem(focus) is not ListViewItem row)
+                throw new BenchmarkStop("The row did not take the focus.");
+            var place = Beside(row, 4 * row.ActualHeight);
+            gone = key;
+            var archive = await Measure("archive" + suffix, key.Item2,
+                () => app.Rows.ToArray() is var left && left.All(r => r.Key != key) && InPlace(left, at, 2), place, t => screen.Press(t, VirtualKey.E));
+            gone = null;
+            if (archive[0].Data is not Receipt { Changed: 1 } || app.last == null || app.Rows.Any(r => r.Key == key))
+                throw new BenchmarkStop("The conversation was not archived.");
+            await Measure("undo" + suffix, key.Item2,
+                () => app.Rows.ToArray() is var back && back.Select(r => r.Key).SequenceEqual(all) && InPlace(back, at, 2),
+                place, t => screen.Press(t, VirtualKey.Z));
+            if (app.last != null || !app.Rows.Select(r => r.Key).SequenceEqual(all)) throw new BenchmarkStop("The conversation did not come back.");
+        }
+
+        private async Task<BenchmarkCall[]> Measure(string name, string target, Func<bool> goal, RectInt32 place, Action<BenchmarkTrial> input)
+        {
+            if (goal()) throw new BenchmarkStop($"{name}: the result was there before the input.");
+            BenchmarkCall.Clear();
+            (filled, drawn, returned) = (null, false, false);
+            trial = new(name, goal) { Place = place };
+            return await Observe(input, target);
+        }
+
+        // Runs the trial that is set, waits for everything it started and keeps the times of the calls that the result needed.
+        private async Task<BenchmarkCall[]> Observe(Action<BenchmarkTrial>? input, string target)
+        {
+            var current = trial!;
+            bool keep = round is Start or >= 0 && pictured.Add(current.Name);
+            long pause = (long)(-Math.Log(1 - pauses.NextDouble()) * 30_000_000);
+            var view = await screen.Observe(current, pause, input, (int)(Slide * screen.Scale), keep);
+            trial = null;
+            await Settle();
+            var calls = BenchmarkCall.All();
+            BenchmarkCall Found(BenchmarkCall? call, string what) => call ?? throw new BenchmarkStop($"{current.Name}: there is no time for {what}.");
+            BenchmarkCall Last(string op) => Found(calls.LastOrDefault(c => c.Op == op), op);
+            BenchmarkCall Rows() => Found(calls.FirstOrDefault(c => ReferenceEquals(c.Data, current.Page)), "its rows");
+            BenchmarkCall[] needed = current.Name.Split('.')[0] switch
+            {
+                "thread" => [Last("thread")], "archive" => [Last("mutate")], "undo" => [Last("undo"), Rows()], _ => [Rows()]
+            };
+            samples.Add(new(current.Name, samples.Count + 1, round, target, current.Start, current.Received, current.Drawn,
+                view.Hidden, view.Visible, view.Settled, view.Copies, view.Ink, Math.Round(view.Alike, 3), returned,
+                [.. needed.Select(c => new Step(c.Op, c.Limit, c.Issued, c.Started, c.Encoded, c.Returned, c.Decoded, c.Engine))]));
+            if (view.Picture != null)
+            {
+                var folder = Directory.CreateDirectory(Path.Combine(run.Root, "pictures")).FullName;
+                await File.WriteAllBytesAsync(Path.Combine(folder, current.Name + ".bmp"), view.Picture);
+            }
+            // The first page needs every call since the start, to tell when the store was open.
+            return input == null ? calls : needed;
+        }
+
+        // Older mail arrives while a trial runs, page by page as from a sync, but with no network to wait for.
+        private async Task Fill()
+        {
+            try
+            {
+                while (!ended)
+                {
+                    if (trial == null) { await Task.Delay(5); continue; }
+                    filling = true;
+                    var account = fills.Count % 2 == 0 ? "work" : "personal";
+                    long start = BenchmarkClock.Now;
+                    var page = await app.mail.Backfill(account);
+                    fills.Add(page with { StartNs = start, EndNs = BenchmarkClock.Now });
+                    if (page.AccountId != account || page.Messages != BenchmarkFixture.Fill || page.DebugAssertions)
+                        throw new BenchmarkStop("The engine added other mail.");
+                    // What the window does after each page of a real sync.
+                    await app.Run(() => app.Load());
+                    filling = false;
+                    await Task.Delay(50 + gaps.Next(101));
+                }
+            }
+            catch (Exception e) { Failed(e); }
+            finally { filling = false; }
+        }
+
+        private async Task Do(Func<Task> prepare)
+        {
+            await app.Run(prepare);
+            await Settle();
+        }
+
+        // A notice that is still open would close by itself and move what is above it, so it goes before the next trial.
+        private async Task Top()
+        {
+            app.notice.IsOpen = false;
+            var first = app.Rows.First();
+            app.Choose(first);
+            app.list.ScrollIntoView(first, ScrollIntoViewAlignment.Leading);
+            app.FocusList(first);
+            await Settle();
+        }
+
+        // Follow-ups begin a moment after the call before them ended, so the app has to be quiet three times in a row.
+        private async Task Settle()
+        {
+            long limit = BenchmarkClock.Now + 20_000_000_000;
+            for (int quiet = 0; quiet < 3;)
+            {
+                await Task.Delay(5);
+                if (failed != null) throw new BenchmarkStop(failed);
+                if (BenchmarkClock.Now > limit) throw new BenchmarkStop("The app did not come to rest.");
+                quiet = app.acting || app.polling || filling || !app.mail.Idle ? 0 : quiet + 1;
+            }
+        }
+
+        private void Expect(BenchmarkPage page)
+        {
+            if (!Listed(page, look: false)) throw new BenchmarkStop($"The {page.Name} list differs from the fixture.");
+        }
+
+        // The rows are those of the fixture, in order, and the ones on top have their text in place.
+        private bool Listed(BenchmarkPage page, bool look = true)
+        {
+            if (filled is not (var query, var reply) || query != page.Query) return false;
+            var rows = app.Rows.ToArray();
+            return page.Fits(rows.Select(r => r.Key.Id).ToArray(), reply.More) && (!look || InPlace(rows, 0, 4));
+        }
+
+        private bool InPlace(Entry[] rows, int first, int count) => rows.Length > first && rows.Skip(first).Take(count).All(row =>
+        {
+            if (app.list.ContainerFromItem(row) is not ListViewItem { ContentTemplateRoot: Grid cell } item) return false;
+            if (cell.FindName("From") is not TextBlock sender || sender.Text != row.From) return false;
+            if (cell.FindName("Subject") is not TextBlock subject) return false;
+            if ((app.lines ? (subject.Inlines[0] as TextRun)?.Text : subject.Text) != row.Subject) return false;
+            var place = item.TransformToVisual(app.list).TransformBounds(new Rect(0, 0, item.ActualWidth, item.ActualHeight));
+            return place.Height > 0 && place.Top >= -1 && place.Bottom <= app.list.ActualHeight + 1;
+        });
+
+        // The whole conversation is in the reader: a header, then its messages with a line between two. The newest one is in view.
+        private bool Reading((string Account, string Id) key, int count)
+        {
+            if (!app.detail || app.shown?.Key != key || app.reader.Children.Count != 2 * count) return false;
+            double top = app.reader.Children[^1].TransformToVisual(app.reading).TransformPoint(default).Y;
+            return top > -2 && top < app.reading.ActualHeight - 60;
+        }
+
+        // The text of the newest message as the reader holds it. Only the body can be selected.
+        private string Body() => app.reader.Children[^1] is StackPanel panel
+            && panel.Children.OfType<TextBlock>().FirstOrDefault(t => t.IsTextSelectionEnabled) is TextBlock text
+            ? Plain(string.Concat(text.Inlines.OfType<TextRun>().Select(r => r.Text))) : "";
+        // The control may keep line breaks in another form.
+        private static string Plain(string text) => text.ReplaceLineEndings("\n");
+
+        // A strip in the middle of the window from the top of an element down. Subjects and message text cross it.
+        private RectInt32 Beside(FrameworkElement element, double height)
+        {
+            double top = element.TransformToVisual(null).TransformPoint(default).Y;
+            double end = app.list.TransformToVisual(null).TransformPoint(default).Y + app.list.ActualHeight;
+            return screen.OnScreen(app.root.ActualWidth / 2 - Column, top, Column, Math.Min(height, end - top));
+        }
+
+        private void Remember(string at)
+        {
+            using var self = Process.GetCurrentProcess();
+            memory.Add(new
+            {
+                at, workingSetBytes = self.WorkingSet64, peakWorkingSetBytes = self.PeakWorkingSet64, privateBytes = self.PrivateMemorySize64,
+                managedBytes = GC.GetTotalMemory(false), instrumentBytes = screen.Bytes
+            });
+        }
+
+        // The computer and the window, without the name of either the computer or the person.
+        private object Host()
+        {
+            var conditions = BenchmarkScreen.Conditions();
+            string Known(string key, string name) => Registry.LocalMachine.OpenSubKey(key)?.GetValue(name)?.ToString()?.Trim() ?? "unknown";
+            const string bios = @"HARDWARE\DESCRIPTION\System\BIOS", windows = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                displays = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+            using var adapters = Registry.LocalMachine.OpenSubKey(displays);
+            return new
+            {
+                machine = Known(bios, "SystemManufacturer") + " " + Known(bios, "SystemProductName"),
+                processor = Known(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString"),
+                graphics = (adapters?.GetSubKeyNames() ?? []).Where(n => n.All(char.IsAsciiDigit))
+                    .Select(n => Known(displays + "\\" + n, "DriverDesc")).Distinct().ToArray(),
+                cores = Environment.ProcessorCount, memoryBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,
+                system = $"{Environment.OSVersion.Version.ToString(3)}.{Known(windows, "UBR")}",
+                emulated = RuntimeInformation.OSArchitecture != RuntimeInformation.ProcessArchitecture, uptimeSeconds = Environment.TickCount64 / 1000,
+                battery = conditions.Battery, saver = conditions.Saver, remote = conditions.Remote, refresh = conditions.Refresh,
+                debugger = Debugger.IsAttached,
+                animations = app.display.AnimationsEnabled, textScale = app.display.TextScaleFactor, dark = app.root.ActualTheme == ElementTheme.Dark,
+                width = Math.Round(app.root.ActualWidth), height = Math.Round(app.root.ActualHeight), scale = screen.Scale,
+                readingPane = app.panes, singleLine = app.lines
+            };
+        }
+    }
+}
+#endif

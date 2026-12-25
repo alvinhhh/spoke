@@ -9,9 +9,8 @@ public sealed class Vault(string root, Func<byte[], byte[], byte[]> protect, Fun
 {
     private readonly Lock credentials = new();
     private string Marker => Path.Combine(root, "sample-mode");
-    private string Credential(string id) => Path.Combine(root,
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id))) + ".dpapi");
-    private string Settings(string id, bool sample) => Credential(id) + (sample ? ".sample" : ".mail");
+    private static string AccountHash(string id) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id)));
+    private string Credential(string id) => Path.Combine(root, AccountHash(id) + ".dpapi");
     private static byte[] Purpose(string path) => Encoding.UTF8.GetBytes(Path.GetFileName(path));
 
     private void Write(string path, byte[] bytes, bool replace)
@@ -78,28 +77,166 @@ public sealed class Vault(string root, Func<byte[], byte[], byte[]> protect, Fun
     {
         lock (credentials)
         {
-            File.Delete(Credential(id));
-            File.Delete(Settings(id, false));
+            ForgetEndpoint(id);
+            EndEndpointChange(id);
+            ForgetSignIn(id);
         }
     }
 
-    public string[] Snippets(string id, bool sample) => File.Exists(Settings(id, sample))
-        ? JsonSerializer.Deserialize<Preferences>(Read(Settings(id, sample)))?.Snippets ?? [] : [];
-    public void SaveSnippets(string id, bool sample, string[] snippets) =>
-        Write(Settings(id, sample), JsonSerializer.SerializeToUtf8Bytes(new Preferences(snippets)), true);
-    private sealed record Preferences(string[] Snippets);
+    internal void ForgetSignIn(string id)
+    {
+        lock (credentials)
+        {
+            try { File.Delete(Credential(id)); }
+            finally { File.Delete(TrackingFile(id)); }
+        }
+    }
+
+    // Only connected mail owns these two names. Sample model keys and rotation markers
+    // share the directory and can have the same prefix.
+    internal void ForgetOrphans(Account[] accounts)
+    {
+        var live = accounts.Select(a => AccountHash(a.Id)).ToHashSet(StringComparer.Ordinal);
+        lock (credentials)
+        {
+            foreach (var file in Directory.EnumerateFiles(root))
+            {
+                var name = Path.GetFileName(file);
+                if (name.Length <= 64 || name[64..] is not (".dpapi" or ".dpapi.inbox") ||
+                    name.AsSpan(0, 64).IndexOfAnyExcept("0123456789ABCDEF") >= 0 || live.Contains(name[..64])) continue;
+                try { File.Delete(file); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } // Retry on next open.
+            }
+        }
+    }
+
+    // Keep the opaque generation and destination in the DPAPI purpose as well as in the lookup.
+    private string EndpointFile(string id, string endpointId) => Credential(id) + ".model." +
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpointId)));
+
+    // The endpoint ID does not change when a key is rotated. Keep a durable marker across the
+    // engine save and vault write so an interrupted rotation cannot revive the previous key.
+    private string EndpointChange(string id) => Credential(id) + ".model-changing";
+
+    internal void BeginEndpointChange(string id)
+    {
+        lock (credentials)
+        {
+            Directory.CreateDirectory(root);
+            using var marker = new FileStream(EndpointChange(id), FileMode.CreateNew, FileAccess.Write);
+            marker.WriteByte(1);
+            marker.Flush(flushToDisk: true);
+        }
+    }
+
+    internal void EndEndpointChange(string id)
+    {
+        lock (credentials) File.Delete(EndpointChange(id));
+    }
+
+    internal bool EndpointChangePending(string id)
+    {
+        // File.Exists would treat a permission error as absence.
+        try { _ = File.GetAttributes(EndpointChange(id)); return true; }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    internal byte[]? EndpointKey(string id, string endpointId)
+    {
+        lock (credentials)
+        {
+            if (EndpointChangePending(id)) throw new MailException("storage");
+            var path = EndpointFile(id, endpointId);
+            return File.Exists(path) ? Read(path) : null;
+        }
+    }
+
+    internal void StoreEndpoint(string id, string endpointId, byte[] key)
+    {
+        lock (credentials) Write(EndpointFile(id, endpointId), key, true);
+    }
+
+    // Also clear any orphaned entry after a previous interrupted change or mailbox removal.
+    internal void ForgetEndpoint(string id, string? keep = null)
+    {
+        lock (credentials)
+        {
+            if (!Directory.Exists(root)) return;
+            string? retain = keep == null ? null : EndpointFile(id, keep);
+            foreach (var file in Directory.EnumerateFiles(root, Path.GetFileName(Credential(id)) + ".model.*"))
+                if (file != retain) File.Delete(file);
+        }
+    }
+
+    // A protected opt-in lets the next session skip status requests for other connected mailboxes.
+    // Progress and the actual enabled setting belong to the mailbox.
+    private string TrackingFile(string id) => Credential(id) + ".inbox";
+    public bool TracksInbox(Account account)
+    {
+        if (account.Sample) return true;
+        var path = TrackingFile(account.Id);
+        try { return File.Exists(path) && Read(path) is [1]; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException) { return false; }
+    }
+
+    public void RememberTracking(Account account, bool enabled)
+    {
+        if (account.Sample) return;
+        lock (credentials)
+        {
+            if (enabled)
+            {
+                if (!TracksInbox(account)) Write(TrackingFile(account.Id), [1], true);
+            }
+            else File.Delete(TrackingFile(account.Id));
+        }
+    }
+
+    private string AppearanceFile => Path.Combine(root, "appearance.dpapi");
+    public void SaveAppearance(Appearance look) => Write(AppearanceFile, JsonSerializer.SerializeToUtf8Bytes(look), true);
+    // Only how the window looks. An unreadable file means the default look and must not keep mail from opening.
+    public Appearance LoadAppearance()
+    {
+        try { return File.Exists(AppearanceFile) ? JsonSerializer.Deserialize<Appearance>(Read(AppearanceFile)) ?? new() : new(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException or JsonException) { return new(); }
+    }
 }
+
+// One list is the default. The reading pane beside it is a choice.
+public sealed record Appearance(bool ReadingPane = false, double ListShare = 0.36, bool Compact = false);
 
 public sealed record Session(Mail Mail, Account[] Accounts, bool Sample)
 {
     // Finishes opening the next store before the caller gives up the current one, so a failed switch changes nothing.
-    public static async Task<Session> Open(Vault vault, bool sample)
+    public static async Task<Session> Open(Vault vault, bool sample) =>
+        await Open(vault, sample, await Task.Run(() => vault.Open(sample)));
+
+    internal static bool Valid(Account[] accounts, bool sample) =>
+        accounts.All(a => a != null && a.Sample == sample && !string.IsNullOrWhiteSpace(a.Id)) &&
+        accounts.DistinctBy(a => a.Id).Count() == accounts.Length;
+
+    internal static async Task<Session> Open(Vault vault, bool sample, Mail mail)
     {
-        var mail = await Task.Run(() => vault.Open(sample));
         try
         {
             var accounts = sample ? await mail.Sample() : await mail.Accounts();
-            if (accounts.Any(a => a.Sample != sample)) throw new MailException("wrongAccount");
+            if (!Valid(accounts, sample)) throw new MailException("wrongAccount");
+            if (sample)
+                foreach (var account in accounts)
+                {
+                    // An inaccessible model key must not prevent reading mail. A pending rotation
+                    // still blocks key reads, and cleanup will run again on the next open.
+                    try { await mail.Models(account, vault).Reconcile(); }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or MailException) { }
+                }
+            else
+            {
+                // Rust owns mail.lock exclusively. Finish before publishing the handle to
+                // sign-in, while no other process or window can register a mailbox.
+                try { await Task.Run(() => vault.ForgetOrphans(accounts)); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
             await Task.Run(() => vault.UseSample(sample));
             return new(mail, accounts, sample);
         }
@@ -111,21 +248,144 @@ public sealed record Session(Mail Mail, Account[] Accounts, bool Sample)
     }
 }
 
+public sealed partial class Mail
+{
+    // A new sign-in can reuse a removed ID. Keep its registration and credential
+    // write together, outside the interval between removal and vault cleanup.
+    internal readonly SemaphoreSlim accountChanges = new(1);
+
+    public async Task RemoveConnected(Account account, Vault vault, Action stopRefresh, Func<Task> reload, bool discardUnsent = false)
+    {
+        if (account.Sample || string.IsNullOrWhiteSpace(account.Id)) throw new MailException("wrongAccount");
+        await accountChanges.WaitAsync();
+        try
+        {
+            try { await Remove(account.Id, discardUnsent); }
+            catch (MailException e) when (e.Code == "storage")
+            {
+                // Removing the database files can fail after the catalogue commit.
+                // A failed or untrusted list proves nothing. Keep the original error.
+                try
+                {
+                    var accounts = await Accounts();
+                    if (Session.Valid(accounts, false) && accounts.All(a => a.Id != account.Id)) await Finish();
+                }
+                catch (Exception) { }
+                throw;
+            }
+            await Finish();
+        }
+        finally { accountChanges.Release(); }
+
+        async Task Finish()
+        {
+            stopRefresh();
+            try
+            {
+                await Task.Run(() =>
+                {
+                    // Once mail.lock can pass to another process, only the next
+                    // connected open can safely decide which credentials to delete.
+                    lock (gate)
+                        if (closing == null) vault.ForgetSignIn(account.Id);
+                });
+            }
+            finally { await reload(); }
+        }
+    }
+}
+
 public static class Connection
 {
     // The engine verifies the mailbox from the Graph profile, which the mail permissions alone do not cover.
     // MSAL adds offline access.
     public static readonly string[] GraphScopes = ["User.Read", "Mail.ReadWrite", "Mail.Send"];
 
+    // The engine waits for the browser on a local port. A sign-in that stops early ends that session.
+    public static async Task<GoogleTokens> Google(Mail mail, string clientId, string? email, Action<Uri> browse, CancellationToken ct)
+    {
+        var flow = await mail.GoogleStart(clientId, email, ct);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            var page = new Uri(flow.Url);
+            if (page.Scheme != Uri.UriSchemeHttps || page.Host != "accounts.google.com" || !page.IsDefaultPort) throw new MailException("unauthorized");
+            browse(page);
+            var tokens = await mail.GoogleFinish(flow.Session, ct);
+            return string.IsNullOrEmpty(tokens.RefreshToken) ? throw new MailException("unauthorized") : tokens;
+        }
+        catch
+        {
+            try { await mail.GoogleCancel(flow.Session); }
+            catch (Exception e) when (e is MailException or ObjectDisposedException or OperationCanceledException) { }
+            throw;
+        }
+    }
+
+    public static Task<Account> Commit(Mail mail, Provider provider, string token, string? expectedId,
+        Action<string> saveCredential, CancellationToken ct) =>
+        provider is Provider.Gmail or Provider.Graph
+            ? Commit(mail, provider, () => mail.Connect(provider, token, expectedId, ct), expectedId, saveCredential, ct)
+            : throw new MailException("unavailable");
+
+    // Signs in at the two servers the user has confirmed. The app password goes to them and, under the ID of its account, into the vault.
+    public static async Task<Account> SignIn(Mail mail, Vault vault, MailServerSettings settings, string appPassword, string? expectedId,
+        CancellationToken ct)
+    {
+        if (settings.Provider is not (Provider.Imap or Provider.Pop3)) throw new MailException("unavailable");
+        if (settings.Problem is string problem) throw new MailException(problem);
+        if (string.IsNullOrWhiteSpace(appPassword)) throw new MailException("serverPassword");
+        async Task<Account> Connect()
+        {
+            try { return await mail.ConnectStandard(settings, appPassword, expectedId, ct); }
+            // The usual words for these codes are about a mailbox that is already connected.
+            catch (MailException e)
+            {
+                throw new MailException(e.Code switch
+                {
+                    "offline" => "serverOffline", "unauthorized" => "serverRefused", "denied" => "serverDenied", "invalid" => "serverInvalid",
+                    "unavailable" => "serverUnsupported", "wrongAccount" when expectedId == null => "addressInUse", _ => e.Code
+                });
+            }
+        }
+        return await Commit(mail, settings.Provider, Connect, expectedId, id => vault.Save(id, Encoding.UTF8.GetBytes(appPassword), ct), ct);
+    }
+
+    // The servers of a connected mailbox, for signing in there again. They stay as they are, because other servers make another mailbox.
+    public static async Task<MailServerSettings> Servers(Mail mail, Account account)
+    {
+        if (!account.Standard) throw new MailException("unavailable");
+        var settings = await mail.ServerSettings(account.Id);
+        return settings.Provider == account.Kind && settings.Email.Equals(account.Email, StringComparison.OrdinalIgnoreCase)
+            ? settings : throw new MailException("wrongAccount");
+    }
+
+    // The app password of an IMAP or POP3 mailbox. What is stored for a Google or Microsoft account never leaves through here.
+    public static async Task<string> AppPassword(Vault vault, Account account, CancellationToken ct)
+    {
+        if (account.Sample || !account.Standard) throw new MailException("wrongAccount");
+        var secret = await Task.Run(() => vault.Load(account.Id), ct);
+        try { return Encoding.UTF8.GetString(secret); }
+        finally { CryptographicOperations.ZeroMemory(secret); }
+    }
+
     // Once the engine has stored an account, sign-in either finishes with its credential or takes a new account out again.
-    public static async Task<Account> Commit(Mail mail, Provider provider, string token, string? expectedId,
+    private static async Task<Account> Commit(Mail mail, Provider provider, Func<Task<Account>> connect, string? expectedId,
+        Action<string> saveCredential, CancellationToken ct)
+    {
+        await mail.accountChanges.WaitAsync(ct);
+        try { return await Register(mail, provider, connect, expectedId, saveCredential, ct); }
+        finally { mail.accountChanges.Release(); }
+    }
+
+    private static async Task<Account> Register(Mail mail, Provider provider, Func<Task<Account>> connect, string? expectedId,
         Action<string> saveCredential, CancellationToken ct)
     {
         var known = (await mail.Accounts()).Select(a => a.Id).ToHashSet();
-        var account = await mail.Connect(provider, token, expectedId, ct);
+        var account = await connect();
         try
         {
-            if (account.Sample || (expectedId != null && account.Id != expectedId)) throw new MailException("wrongAccount");
+            if (account.Sample || account.Kind != provider || (expectedId != null && account.Id != expectedId)) throw new MailException("wrongAccount");
             ct.ThrowIfCancellationRequested();
             saveCredential(account.Id);
             return account;

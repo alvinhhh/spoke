@@ -1,8 +1,13 @@
+#Requires -Version 7.4
 [CmdletBinding()]
 param(
-    [string] $Library = (Join-Path $PSScriptRoot '../../target/release/spoke.dll'),
+    # The Windows engine that goes into the package.
+    [string] $Library,
+    # The same engine for this computer, used by the tests. On Windows that is the one above. Other systems cannot load it.
+    [string] $HostLibrary,
     [string] $GoogleClientId,
     [string] $MicrosoftClientId,
+    [switch] $Distribution,
     [switch] $CompileOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -15,32 +20,64 @@ function Invoke-DotNet {
     if ($LASTEXITCODE -ne 0) { throw "dotnet failed with exit code $LASTEXITCODE" }
 }
 
+. (Join-Path $PSScriptRoot 'package-checks.ps1')
+. (Join-Path $PSScriptRoot 'installer/package.ps1')
+$output = Join-Path $PSScriptRoot 'Desktop/bin/package'
+$name = Get-SpokeArchiveName $Distribution.IsPresent
+$archive = Join-Path $output "$name.zip"
+# Never leave an older ZIP at the requested output path when this build fails.
+if (-not $CompileOnly -and (Test-Path -LiteralPath $archive -PathType Leaf)) {
+    Remove-Item -LiteralPath $archive -Force
+}
+if ($Distribution) {
+    if ($CompileOnly -or $env:SPOKE_BENCHMARK -eq '1') { throw 'Distribution requires a full build without benchmarks.' }
+}
+Assert-SpokeRegistration $GoogleClientId $MicrosoftClientId $Distribution.IsPresent
+
 if ($CompileOnly) {
-    Invoke-DotNet run --project $smoke -c Release -- --contract-only
+    Invoke-DotNet run --project $smoke -c Release '--' --contract-only
     Invoke-DotNet build $desktop -c Release '-p:WindowsAppSDKSelfContained=false' '-t:Compile'
     return
 }
-if (-not $IsWindows) { throw 'Packaging requires Windows x64 and PowerShell 7. Use -CompileOnly for source checks.' }
-$libraryPath = (Resolve-Path -LiteralPath $Library).Path
-Invoke-DotNet run --project $smoke -c Release -- $libraryPath
 
-$properties = @("-p:SpokeLibrary=$libraryPath")
+$built = Join-Path $PSScriptRoot '../../target'
+if (-not $Library) { $Library = Join-Path $built ($IsWindows ? 'x86_64-pc-windows-msvc/release/spoke.dll' : 'x86_64-pc-windows-gnu/release/spoke.dll') }
+if (-not $HostLibrary) { $HostLibrary = $IsWindows ? $Library : (Join-Path $built ($IsMacOS ? 'debug/libspoke.dylib' : 'debug/libspoke.so')) }
+$Library = (Resolve-Path -LiteralPath $Library).Path
+$connector = Join-Path (Split-Path -Parent $Library) 'spoke-handoff.exe'
+if (-not (Test-Path -LiteralPath $connector -PathType Leaf)) { throw 'Build spoke-handoff for Windows beside spoke.dll.' }
+$HostLibrary = (Resolve-Path -LiteralPath $HostLibrary).Path
+
+# An engine built before the client refuses the calls that were added since. "tracking" also occurs in engines without that call.
+$text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($Library))
+Assert-SpokeEngine $text
+
+$properties = @("-p:SpokeLibrary=$Library")
 if ($GoogleClientId) {
-    if ($GoogleClientId -notmatch '^[0-9]+-[a-zA-Z0-9_-]+\.apps\.googleusercontent\.com$') { throw 'Invalid Google public client ID.' }
     $properties += "-p:GoogleClientId=$GoogleClientId"
 }
-if ($MicrosoftClientId) {
-    $properties += "-p:MicrosoftClientId=$([guid]::Parse($MicrosoftClientId))"
+if ($MicrosoftClientId) { $properties += "-p:MicrosoftClientId=$([guid]::Parse($MicrosoftClientId))" }
+
+Invoke-DotNet run --project $smoke -c Release '--' $HostLibrary
+
+[void][IO.Directory]::CreateDirectory($output)
+$workspace = Join-Path $output ([guid]::NewGuid().ToString('N'))
+$folder = Join-Path $workspace 'app'
+$copy = Join-Path $workspace 'unpacked'
+$staged = Join-Path $workspace "$name.partial"
+try {
+    # CompileOnly embeds a shared-runtime manifest. Reusing that assembly can
+    # leave a self-contained executable without WinUI class registrations.
+    $artifacts = Join-Path $workspace 'artifacts'
+    Invoke-DotNet publish $desktop -c Release -r win-x64 --self-contained true --artifacts-path $artifacts -o $folder @properties
+    Copy-Item -LiteralPath $connector -Destination (Join-Path $folder 'spoke-handoff.exe')
+    [IO.Compression.ZipFile]::CreateFromDirectory($folder, $staged)
+    Expand-SpokeArchive $staged $copy
+    & (Join-Path $PSScriptRoot 'check-package.ps1') -Folder $copy -Library $Library -Distribution:$Distribution `
+        -GoogleClientId $GoogleClientId -MicrosoftClientId $MicrosoftClientId
+    [IO.File]::Move($staged, $archive)
+} finally {
+    if (Test-Path -LiteralPath $workspace) { Remove-Item -LiteralPath $workspace -Recurse -Force }
 }
-$output = Join-Path $PSScriptRoot 'Desktop/bin/package'
-$folder = Join-Path $output ([guid]::NewGuid().ToString('N'))
-$archive = Join-Path $output 'Spoke-win-x64.zip'
-Invoke-DotNet publish $desktop -c Release -r win-x64 --self-contained true -o $folder @properties
-foreach ($name in @('SpokeMail.exe', 'spoke.dll', 'Microsoft.UI.Xaml.dll')) {
-    if (-not (Test-Path (Join-Path $folder $name) -PathType Leaf)) { throw "Missing $name" }
-}
-if ((Get-FileHash $libraryPath).Hash -ne (Get-FileHash (Join-Path $folder 'spoke.dll')).Hash) {
-    throw 'The packaged native library differs from the tested build.'
-}
-Compress-Archive -Path (Join-Path $folder '*') -DestinationPath $archive -Force
+if (-not $IsWindows) { Write-Output 'The app was put together on another system and has not been started.' }
 Write-Output $archive

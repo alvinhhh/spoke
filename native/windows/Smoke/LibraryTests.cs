@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using static Spoke.Smoke.Expect;
+using static Spoke.Smoke.StandIn;
 
 namespace Spoke.Smoke;
 
@@ -11,9 +12,23 @@ internal static class LibraryTests
     [
         ("inbox, search and undo", Inbox), ("draft recovery", Recovery), ("forward", Forward),
         ("opening is not editing", OpeningIsNotEditing), ("draft conflict keeps both versions", Conflict),
+        ("draft rows and discard undo", DraftRows),
         ("queue and discard races", Races), ("store switching", Switching), ("vault key safety", VaultKeys),
         ("outbox across restarts", OutboxRestart), ("reminders", Reminders), ("searches and filters", Searches),
-        ("suggestion review", Suggestions), ("attachments", Files), ("mailbox state", State)
+        ("suggestion review", Suggestions), ("attachments", Files), ("mailbox state", State),
+        ("snippets of one mailbox", Snippets), ("snippet limits", SnippetLimits)
+    ];
+    // Need an engine that already has the call.
+    public static readonly (string Name, string Op, Func<Task> Run)[] Newer =
+    [
+        ("model setup and preview in sample mail", "inferenceEndpoint", EndpointTests.Native),
+        ("mail providers by address", "mailSettings", Providers),
+        ("local rules in a sample mailbox", "cleanupArchive", LocalRules),
+        ("sample inbox achievements", "achievements", InboxDays),
+        ("tracking choices in sample mail", "tracking_choices", TrackingTests.Native),
+        ("sample mail sent without an image", "tracking_choices", TrackingTests.NativeSend),
+        ("writing style in sample mail", "editStyle", WritingTests.Native),
+        ("prepared replies in sample mail", "checkSuggestion", WritingTests.NativeReplies)
     ];
 
     private static readonly ThreadKey Quote = new("work", "quote");
@@ -22,6 +37,10 @@ internal static class LibraryTests
     private static async Task<Draft> Reply(Store store, string thread = "quote") =>
         await Composition.Start(store.Mail, store.Work, ComposeMode.Reply, thread, null, _ => Task.FromResult<string?>(null))
             ?? throw new InvalidOperationException("No draft");
+
+    // The list has only rows. Each draft opens on its own, as in the app.
+    private static async Task<Draft[]> Drafts(Mail mail) =>
+        await Task.WhenAll((await mail.Drafts()).Rows.Select(r => mail.OpenDraft(r.AccountId, r.Id)));
 
     private static async Task<ThreadKey[]> Find(Mail mail, string? account = null, View view = View.Inbox, string? query = null) =>
         (await mail.List(account, view, query, 200)).Rows.Select(r => r.Key).ToArray();
@@ -54,6 +73,47 @@ internal static class LibraryTests
         That((await Find(mail)).Contains(Quote), "Undo snooze");
     }
 
+    private static async Task LocalRules()
+    {
+        await using var store = await Store.Sample();
+        var mail = store.Mail;
+        var message = (await mail.Thread(Quote)).Last();
+        var saved = await mail.SaveRule(Quote.AccountId, new("Test label", Sender: message.From));
+        That(!saved.Enabled && saved.Id != null, "Rule starts off");
+        var rules = await mail.Rules(Quote.AccountId);
+        That(rules.Suggestions.Length > 0 && rules.Rules.Contains(saved), "Rule and suggestions listed");
+        var page = await mail.PreviewRule(Quote.AccountId, saved);
+        int index = page.Matches.ToList().FindIndex(m => m.MessageId == message.Id);
+        That(index >= 0, "Disabled rule can preview");
+        var applied = await mail.ApplyRule(page, [index]);
+        That(applied.Count == 1 && (await mail.Rules(Quote.AccountId)).Undo.Any(item => item.Receipt == applied.Receipt), "Undo history");
+        async Task<MessageLabels> Current() => (await mail.Labels(Quote)).Single(m => m.MessageId == message.Id);
+        That((await Current()).Labels.Contains(saved.Label), "Only selected message labeled");
+        That(await mail.CorrectLabel(Quote.AccountId, message.Id, saved.Label, false) && (await Current()).Exceptions.Contains(saved.Label),
+            "Removal creates an exception");
+        That(await mail.CorrectLabel(Quote.AccountId, message.Id, saved.Label, true), "Restore a local label");
+        That(await mail.UndoLabels(Quote.AccountId, applied.Receipt) == 0 && (await Current()).Labels.Contains(saved.Label),
+            "Manual restoration survives bulk undo");
+        await mail.DeleteRule(Quote.AccountId, saved.Id!);
+        That((await Current()).Labels.Contains(saved.Label), "Deleting a rule keeps earlier labels");
+        var cleanup = await mail.PreviewCleanup(Quote.AccountId, message.From);
+        That(cleanup.Matches.Count <= 100, "Bounded sender preview");
+    }
+
+    private static async Task InboxDays()
+    {
+        await using var store = await Store.Sample();
+        Task<InboxAchievements> Check(AchievementAction action) => store.Mail.Achievements("work", action, DateTimeOffset.Now);
+        var first = await Check(AchievementAction.Status);
+        That(first.Enabled && first.InboxCount > 0, "Sample begins enabled");
+        await store.Mail.List("work", query: "unmatchedsearchstring1234");
+        That((await Check(AchievementAction.Status)).InboxCount == first.InboxCount, "A search cannot empty the inbox");
+        That(!(await Check(AchievementAction.Disable)).Enabled, "Turn off tracking");
+        That((await Check(AchievementAction.Enable)).Enabled, "Turn tracking back on");
+        That(await Check(AchievementAction.Reset) is { Enabled: false, Streak: 0, Best: 0, Days: 0, Today: false }, "Reset clears and disables");
+        That(!(await Check(AchievementAction.Status)).Enabled, "Sample stays off after reset");
+    }
+
     private static async Task Recovery()
     {
         const string body = "Check the updated price — café ✓\nThanks";
@@ -62,7 +122,7 @@ internal static class LibraryTests
         await form.Type(form.Body, body);
         That(!form.Session.Dirty && form.Session.Saved == 1, "Typing is saved");
         await store.Restart();
-        var restored = (await store.Mail.Drafts()).Single();
+        var restored = (await Drafts(store.Mail)).Single();
         That(restored.Body == body && restored.AccountId == "work" && restored.ThreadId == "quote", "Draft survives a restart");
         try { Review.CheckIdentity(restored, store.Accounts.Single(a => a.Id == "personal"), "quote"); throw new Exception("Wrong account accepted"); }
         catch (MailException e) when (e.Code == "wrongAccount") { }
@@ -80,7 +140,7 @@ internal static class LibraryTests
         var form = await Form.Open(mail, draft!);
         await form.Type(form.To, "kim@client.example");
         var sent = await form.Session.Queue(form.Session.Current);
-        That(sent.State == "queued" && (await mail.Drafts()).Length == 0, "A forward can be sent");
+        That(sent.State == "queued" && (await Drafts(mail)).Length == 0, "A forward can be sent");
     }
 
     private static async Task OpeningIsNotEditing()
@@ -96,9 +156,9 @@ internal static class LibraryTests
         var untouched = await Form.Open(store.Mail, await Reply(store, "launch"));
         await Dispatcher.Settle();
         await untouched.Session.Flush();
-        That(store.Engine.Count("save") == 0 && (await store.Mail.Drafts()).Length == 1, "An untouched reply is not stored");
+        That(store.Engine.Count("save") == 0 && (await Drafts(store.Mail)).Length == 1, "An untouched reply is not stored");
         await form.Type(form.Body, form.Body.Text + "Third line");
-        That(store.Engine.Count("save") == 1 && (await store.Mail.Drafts()).Single() is
+        That(store.Engine.Count("save") == 1 && (await Drafts(store.Mail)).Single() is
             { Body: "First line\nSecond line\nThird line", Revision: 2 }, "One edit, one save, with the original line breaks");
         form.Session.Edit(d => d with { Body = "Inserted" });
         await Dispatcher.Settle();
@@ -106,7 +166,23 @@ internal static class LibraryTests
         That(form.Body.Text == "Inserted" && store.Engine.Count("save") == 2 && form.Session.Current.Revision == 3,
             "A command counts as one edit");
         await untouched.Session.Save();
-        That((await store.Mail.Drafts()).Length == 2, "Save stores an untouched draft on request");
+        That((await Drafts(store.Mail)).Length == 2, "Save stores an untouched draft on request");
+    }
+
+    // Nothing in the folder of the store shows these words.
+    private static async Task Unreadable(Store store, params string[] words)
+    {
+        var files = Directory.GetFiles(store.Folder, "*", SearchOption.AllDirectories);
+        // The engine keeps the empty mail.lock locked, so that one cannot be opened.
+        var filled = files.Where(f => new FileInfo(f).Length > 0).ToArray();
+        That(filled.Length > 0, "The store is on disk");
+        foreach (var path in filled)
+        {
+            var bytes = await File.ReadAllBytesAsync(path);
+            foreach (var word in words)
+                That(bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(word)) < 0 && bytes.AsSpan().IndexOf(Encoding.Unicode.GetBytes(word)) < 0,
+                    $"{word} is encrypted in {Path.GetFileName(path)}");
+        }
     }
 
     private static async Task Conflict()
@@ -123,24 +199,48 @@ internal static class LibraryTests
         await form.Type(form.Body, mine + "!");
         That(form.Copies == 1, "One copy for one conflict");
         await store.Restart();
-        var drafts = await store.Mail.Drafts();
+        var drafts = await Drafts(store.Mail);
         That(drafts.Length == 2 && drafts.Single(d => d.Id == stored.Id).Body == theirs, "The other version is unchanged");
         That(drafts.Single(d => d.Id != stored.Id) is { ThreadId: "quote", AccountId: "work", Attachments: [{ Name: "terms.txt" }] } copy &&
             copy.Body == mine + "!" && copy.Attachments[0].Data == file.Data, "The copy keeps its thread, account and file");
-        foreach (var path in Directory.EnumerateFiles(store.Folder, "*", SearchOption.AllDirectories))
-        {
-            var bytes = await File.ReadAllBytesAsync(path);
-            foreach (var word in new[] { "aubergine", "periwinkle", "terms.txt" })
-                That(bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(word)) < 0 && bytes.AsSpan().IndexOf(Encoding.Unicode.GetBytes(word)) < 0,
-                    "Both versions are encrypted on disk");
-        }
+        await Unreadable(store, "aubergine", "periwinkle", "terms.txt");
 
         var alias = await store.Mail.Compose("work", ComposeMode.New, sender: "studio@northwind.example");
         var removed = await Form.Open(store.Mail, await store.Mail.Save(alias with { Revision = 1, Subject = "Studio" }));
         await store.Mail.Discard("work", alias.Id);
         await removed.Type(removed.Subject, "Studio visit");
-        That(removed.Copies == 1 && (await store.Mail.Drafts()).Any(d => d.Subject == "Studio visit") &&
+        That(removed.Copies == 1 && (await Drafts(store.Mail)).Any(d => d.Subject == "Studio visit") &&
             await store.Mail.Identity(removed.Session.Current) == "studio@northwind.example", "A draft removed elsewhere keeps its new edits and sender");
+    }
+
+    private static async Task DraftRows()
+    {
+        await using var store = await Store.Sample();
+        var mail = store.Mail;
+        var file = new Attachment("terms.txt", "text/plain", Convert.ToBase64String("Terms"u8));
+        var alias = await mail.Compose("work", ComposeMode.New, sender: "studio@northwind.example");
+        var studio = await mail.Save(alias with { Revision = 1, To = "kim@client.example", Subject = "Studio", Body = "Text", Attachments = [file] });
+        await mail.Save((await Reply(store)) with { Revision = 1, Body = "Reply" });
+        var page = await mail.Drafts(limit: 1);
+        That(page is { More: true, Rows.Length: 1 } && (await mail.Drafts(limit: 1, offset: 1)) is { More: false, Rows.Length: 1 }, "Paging");
+        var row = (await mail.Drafts("work")).Rows.Single(r => r.Id == studio.Id);
+        That(row is { To: "kim@client.example", Subject: "Studio", HasAttachments: true, Revision: 1 } && Math.Abs(row.Updated - Now) < 60, "Row");
+        That((await mail.Drafts("personal")).Rows.Length == 0, "Rows belong to their account");
+        That(await mail.OpenDraft("work", studio.Id) is { Body: "Text", Attachments: [{ Name: "terms.txt" }] } full && full.Attachments[0].Data == file.Data,
+            "Opening loads text and files");
+        await Fails("unavailable", () => mail.OpenDraft("work", "nope"));
+
+        var issues = await mail.DeliveryIssues("work");
+        That(issues is { Drafts.Length: 0, Uncertain.Length: 0, Earlier.Length: 0 } && issues.Draft(studio.Id) == null, "Nothing to resolve");
+        await mail.RetryDraft("work", studio.Id);
+        That((await mail.KeepLocal("work", studio.Id)).Body == "Text", "Keeping a draft returns it");
+        await Fails("conflict", () => mail.Abandon("work", studio.Id, "<nothing@northwind.example>"));
+
+        await mail.Discard("work", studio.Id);
+        var again = await DraftSession.Recreate(mail, studio, "studio@northwind.example");
+        That(again.Id != studio.Id && again with { Id = studio.Id, Revision = 1, Attachments = studio.Attachments } == studio &&
+            again.Attachments.SequenceEqual(studio.Attachments) && await mail.Identity(again) == "studio@northwind.example" &&
+            (await mail.Drafts()).Rows.Length == 2, "Undoing a discard restores text, files and sender");
     }
 
     private static async Task Races()
@@ -168,7 +268,7 @@ internal static class LibraryTests
         await Task.WhenAll(discarding, late);
         await Dispatcher.Settle();
         await form.Session.Flush();
-        That((await mail.Drafts()).Length == 0 && form.Copies == 0, "Discard wins over a save in progress");
+        That((await Drafts(mail)).Length == 0 && form.Copies == 0, "Discard wins over a save in progress");
 
         form = await Form.Open(mail, await Reply(store));
         await form.Type(form.To, "kim@client.example");
@@ -180,16 +280,16 @@ internal static class LibraryTests
         var sent = await queueing;
         await Dispatcher.Settle();
         await form.Session.Flush();
-        That((await mail.Drafts()).Length == 0 && (await mail.Outbox()).Single().DraftId == sent.DraftId, "Queue waits for the save");
+        That((await Drafts(mail)).Length == 0 && (await mail.Outbox()).Single().DraftId == sent.DraftId, "Queue waits for the save");
         That((await mail.CancelSend("work", sent.DraftId)).Body == "The final text", "Queue sends the confirmed text");
 
-        form = await Form.Open(mail, (await mail.Drafts()).Single());
+        form = await Form.Open(mail, (await Drafts(mail)).Single());
         var confirmed = form.Session.Current;
         form.Body.Text = "Changed after confirming";
         await Fails("changed", () => form.Session.Queue(confirmed));
         That((await mail.Outbox()).Length == 0, "Unconfirmed text is never queued");
         await form.Type(form.Body, "Still editable");
-        That((await mail.Drafts()).Single().Body == "Still editable", "A refused send leaves the composer working");
+        That((await Drafts(mail)).Single().Body == "Still editable", "A refused send leaves the composer working");
         await Fails("invalid", async () =>
         {
             await form.Type(form.To, "not an address");
@@ -198,26 +298,6 @@ internal static class LibraryTests
         await form.Type(form.To, "kim@client.example");
         That((await form.Session.Queue(form.Session.Current)).State == "queued", "Send again after correcting the address");
         await Fails("conflict", () => mail.Discard("work", form.Session.Current.Id));
-    }
-
-    private static byte[] Mask(byte[] data, byte[] purpose)
-    {
-        var tag = SHA256.HashData(purpose);
-        return [.. tag, .. data.Select((b, i) => (byte)(b ^ tag[i % 32]))];
-    }
-    private static byte[] Unmask(byte[] data, byte[] purpose)
-    {
-        var tag = SHA256.HashData(purpose);
-        if (data.Length < 32 || !data.AsSpan(0, 32).SequenceEqual(tag)) throw new CryptographicException("Not protected for this purpose");
-        return data[32..].Select((b, i) => (byte)(b ^ tag[i % 32])).ToArray();
-    }
-
-    // The stand-in cipher only separates purposes. Windows DPAPI is not available to these tests.
-    private static async Task WithVault(Func<string, Vault, Task> test)
-    {
-        var root = Directory.CreateTempSubdirectory("spoke-vault-").FullName;
-        try { await test(root, new Vault(root, Mask, Unmask)); }
-        finally { Directory.Delete(root, true); }
     }
 
     private static Task Switching() => WithVault(async (root, vault) =>
@@ -262,13 +342,13 @@ internal static class LibraryTests
             await mail.Sample();
             await mail.Save((await mail.Compose("work")) with { Revision = 1, Body = "Kept" });
         }
-        await using (var mail = await vault.Open(true)) That((await mail.Drafts()).Single().Body == "Kept", "The same key opens the store again");
+        await using (var mail = await vault.Open(true)) That((await Drafts(mail)).Single().Body == "Kept", "The same key opens the store again");
         var keyFile = Path.Combine(root, "sample.dpapi");
         var key = File.ReadAllBytes(keyFile);
         File.WriteAllBytes(keyFile, Mask(RandomNumberGenerator.GetBytes(32), Encoding.UTF8.GetBytes("sample.dpapi")));
         await Fails("storage", () => vault.Open(true));
         File.WriteAllBytes(keyFile, key);
-        await using (var mail = await vault.Open(true)) That((await mail.Drafts()).Length == 1, "A wrong key damages nothing");
+        await using (var mail = await vault.Open(true)) That((await Drafts(mail)).Length == 1, "A wrong key damages nothing");
 
         vault.Save("../a", [1, 2], default);
         That(vault.Load("../a") is [1, 2] && Directory.GetFiles(root, "*", SearchOption.AllDirectories).All(f => f.StartsWith(root)) &&
@@ -279,9 +359,12 @@ internal static class LibraryTests
         try { vault.Save("../a", [3], canceled.Token); throw new InvalidOperationException("Saved after removal"); }
         catch (OperationCanceledException) { }
         await Fails("unauthorized", () => { vault.Load("../a"); return Task.CompletedTask; });
-        vault.SaveSnippets("work", true, ["Best,\nAlex"]);
-        That(vault.Snippets("work", true) is ["Best,\nAlex"] && vault.Snippets("work", false).Length == 0, "Sample snippets stay separate");
-        That(!Directory.EnumerateFiles(root).Any(f => Path.GetFileName(f).Count(c => c == '.') > 2), "No temporary files are left");
+        That(vault.LoadAppearance() == new Appearance(), "One list is the default");
+        vault.SaveAppearance(new(ReadingPane: true, ListShare: 0.4, Compact: true));
+        That(vault.LoadAppearance() == new Appearance(true, 0.4, true), "The chosen look is kept");
+        That(!Directory.EnumerateFiles(root).Any(f => Path.GetFileName(f).Count(c => c == '.') > 1), "No temporary files are left");
+        File.WriteAllBytes(Path.Combine(root, "appearance.dpapi"), new byte[64]);
+        That(vault.LoadAppearance() == new Appearance(), "A damaged look file does not keep mail from opening");
     });
 
     private static async Task Wait(long until)
@@ -317,7 +400,7 @@ internal static class LibraryTests
             copies += (await store.Mail.Thread(key)).Count(m => m.Body.Contains("tangerine"));
         That(copies == 1, "Delivered once across three starts");
         var restored = await store.Mail.CancelSend("work", later.DraftId);
-        That(restored.Id == later.DraftId && (await store.Mail.Outbox()).Length == 0 && (await store.Mail.Drafts()).Length == 1,
+        That(restored.Id == later.DraftId && (await store.Mail.Outbox()).Length == 0 && (await Drafts(store.Mail)).Length == 1,
             "A scheduled message becomes a draft again");
     }
 
@@ -373,7 +456,7 @@ internal static class LibraryTests
         await store.Mail.SaveSearch("work", "Files", null);
         That((await store.Mail.Searches("work")).Keys.Single() == "Unread", "Remove a saved search");
 
-        await Fails("denied", () => store.Mail.DescribeSearch("work", "unread mail"));
+        await Fails("suggestionsOff", () => store.Mail.DescribeSearch("work", "unread mail"));
         await store.Mail.SetLocalAI("work", true);
         That((await store.Mail.DescribeSearch("work", "unread mail with attachments")) is { Unread: true, HasAttachment: true },
             "Describe a search on this device");
@@ -385,38 +468,38 @@ internal static class LibraryTests
         var mail = store.Mail;
         var form = await Form.Open(mail, await Reply(store));
         await form.Type(form.Body, "My own start");
-        await Fails("denied", () => form.Session.Suggest("Short reply", default));
+        await Fails("suggestionsOff", () => form.Session.Suggest("Short reply", default));
         await mail.SetLocalAI("work", true);
         That((await mail.Status("work")).LocalAI && !(await mail.Status("personal")).LocalAI, "Permission belongs to one mailbox");
 
         var proposal = await form.Session.Suggest("Short reply", default);
         That(proposal.Result.Text.Length > 0 && Review.Sources(proposal.Result, proposal.Thread).Length > 0, "Sources are in the thread");
-        That(form.Body.Text == "My own start" && (await mail.Drafts()).Single().Body == "My own start", "Nothing is applied before review");
+        That(form.Body.Text == "My own start" && (await Drafts(mail)).Single().Body == "My own start", "Nothing is applied before review");
         await form.Type(form.Body, "I kept writing");
         That(!await form.Session.Apply(proposal, null, default) && form.Body.Text == "I kept writing" &&
-            (await mail.Drafts()).Single().Body == "I kept writing", "A stale suggestion cannot replace newer text");
+            (await Drafts(mail)).Single().Body == "I kept writing", "A stale suggestion cannot replace newer text");
         await form.Session.Reject(proposal);
 
         proposal = await form.Session.Suggest("Short reply", default);
         That(await form.Session.Apply(proposal, null, default), "Apply after review");
         await Dispatcher.Settle();
         await form.Autosave;
-        var draft = (await mail.Drafts()).Single();
+        var draft = (await Drafts(mail)).Single();
         That(draft.Body == form.Session.Current.Body && draft.Body == proposal.Result.Text.Replace("\r\n", "\n") && form.Copies == 0,
             "The reviewed text is stored");
         That(!await form.Session.Apply(proposal, null, default), "It applies once");
 
         proposal = await form.Session.Suggest("Short reply", default);
         That(await form.Session.Apply(proposal, "Reworded in the review", default) &&
-            (await mail.Drafts()).Single().Body == "Reworded in the review", "Edits made in the review are kept");
+            (await Drafts(mail)).Single().Body == "Reworded in the review", "Edits made in the review are kept");
         var summary = await mail.Summary(Quote, default);
         That(Review.Sources(summary, await mail.Thread(Quote)).Length > 0, "Summary sources are in the thread");
 
         proposal = await form.Session.Suggest("Short reply", default);
         await mail.SetLocalAI("work", false);
-        await Fails("denied", () => form.Session.Suggest("Short reply", default));
+        await Fails("suggestionsOff", () => form.Session.Suggest("Short reply", default));
         if (proposal.Result.ProposalId != null)
-            That(!await form.Session.Apply(proposal, null, default) && (await mail.Drafts()).Single().Body == "Reworded in the review",
+            That(!await form.Session.Apply(proposal, null, default) && (await Drafts(mail)).Single().Body == "Reworded in the review",
                 "Turning suggestions off withdraws open proposals");
     }
 
@@ -429,7 +512,7 @@ internal static class LibraryTests
         form.Session.Attach(new("photo ✓.bin", "application/octet-stream", Convert.ToBase64String(bytes)));
         await form.Session.Flush();
         await store.Restart();
-        var draft = (await store.Mail.Drafts()).Single();
+        var draft = (await Drafts(store.Mail)).Single();
         That(draft.Attachments is [{ Name: "photo ✓.bin" } file] && Convert.FromBase64String(file.Data).SequenceEqual(bytes) &&
             Attachments.Size(draft) == bytes.Length, "File contents survive a restart");
         var row = (await store.Mail.List(view: View.All, query: "has:attachment")).Rows[0];
@@ -443,7 +526,10 @@ internal static class LibraryTests
     {
         await using var store = await Store.Sample();
         var mail = store.Mail;
-        That(await mail.Status("work") is { Failed: 0, Pending: 0, RetryAfter: null, ConflictingDrafts.Length: 0 }, "Clean state");
+        That(await mail.Status("work") is { Failed: 0, Pending: 0, RetryAfter: null }, "Clean state");
+        That((await mail.SetSignature("work", "Regards,\nAlex")).Signature == "Regards,\nAlex" &&
+            (await mail.Compose("work")).Body.Contains("Regards,\nAlex") && !(await mail.Compose("personal")).Body.Contains("Regards,\nAlex"),
+            "A signature belongs to one mailbox");
         await mail.Retry("work");
         await mail.Classify(Quote, "waiting");
         That((await Find(mail, "work", View.Waiting)).Contains(Quote), "Set a category");
@@ -458,5 +544,136 @@ internal static class LibraryTests
         try { await mail.Accounts(); throw new InvalidOperationException("Used after closing"); }
         catch (ObjectDisposedException) { }
         That(store.Engine.Closed, "Closed once");
+    }
+
+    private static IEnumerable<string> Names(SnippetList list) => list.Items.Select(s => s.Name);
+
+    private static async Task Snippets()
+    {
+        await using var store = await Store.Sample();
+        var (work, personal) = (new SnippetList(store.Mail, "work"), new SnippetList(store.Mail, "personal"));
+        await work.Load();
+        await personal.Load();
+        That(Names(work).SequenceEqual(["Find a time", "Follow up", "Thank you"]) && Names(personal).SequenceEqual(Names(work)) &&
+            !work.Items.Select(s => s.Id).Intersect(personal.Items.Select(s => s.Id)).Any(), "Each mailbox starts with snippets of its own");
+        That(!(await store.Mail.Status("work")).LocalAI, "Snippets need no suggestions");
+        var untouched = personal.Items;
+
+        var edit = new SnippetEdit { Name = "  the\toffice\r\naddress ", Text = "Marzipan Street 5\r\n\tFloor 2 \r" };
+        await work.Save(edit);
+        That(edit is { Name: "the office address", Text: "Marzipan Street 5\n\tFloor 2 \n", Changed: false, Original: { Revision: 1, AccountId: "work" } } &&
+            Names(work).SequenceEqual(["Find a time", "Follow up", "Thank you", "the office address"]), "Added, tidied and sorted ignoring case");
+        var first = edit.Original!;
+        edit.Name = "Directions";
+        await work.Save(edit);
+        var latest = edit.Original!;
+        That(latest == first with { Name = "Directions", Revision = 2 } && Names(work).First() == "Directions", "Renamed in place");
+        await Fails("snippetTaken", () => work.Save(new() { Name = "THANK YOU", Text = "Mine" }));
+
+        // Someone still has the first version open.
+        var late = new SnippetList(store.Mail, "work");
+        await late.Load();
+        var stale = new SnippetEdit(first) { Text = "My version" };
+        await Fails("snippetChanged", () => late.Save(stale));
+        That(late.Items.Single(s => s.Id == first.Id) == latest && stale is { Text: "My version", Original: null }, "The newer version stays, and so does the text");
+        stale.Name = "My directions";
+        await late.Save(stale);
+        That(late.Items.Length == 5 && late.Items.Contains(latest) && stale.Original!.Id != first.Id, "Saving again adds it beside the newer one");
+        await Fails("conflict", () => late.Delete(first));
+        await late.Delete(stale.Original!);
+        await Fails("snippetGone", () => late.Save(new(stale.Original) { Text = "Too late" }));
+
+        // An ID from one mailbox reaches nothing in another.
+        var forged = latest with { AccountId = "personal" };
+        await Fails("unavailable", () => store.Mail.SaveSnippet(forged, "Directions", "Changed"));
+        await Fails("unavailable", () => store.Mail.DeleteSnippet(forged));
+        That((await store.Mail.Snippets("personal")).SequenceEqual(untouched) && (await store.Mail.Snippets("work")).Contains(latest), "Neither mailbox changed");
+
+        var alias = await store.Mail.Compose("work", ComposeMode.New, sender: "studio@northwind.example");
+        var form = await Form.Open(store.Mail, alias);
+        await Dispatcher.Settle();
+        await form.Insert(latest);
+        await Fails("wrongAccount", () => form.Insert(untouched[0]));
+        await store.Restart();
+        var draft = (await Drafts(store.Mail)).Single();
+        That(draft.Id == alias.Id && draft.AccountId == "work" && draft.Body == latest.Text + alias.Body && draft is { To: "", Subject: "", ThreadId: null } &&
+            await store.Mail.Identity(draft) == "studio@northwind.example", "The message keeps its mailbox and sender");
+
+        work = new(store.Mail, "work");
+        await work.Load();
+        That(work.Items.Contains(latest) && work.Items.Length == 4, "Snippets survive a restart");
+        await Unreadable(store, "Marzipan", "Directions");
+        await store.Mail.Remove("work", discardUnsent: true);
+        await Fails("wrongAccount", work.Load);
+        await Fails("wrongAccount", () => work.Save(new() { Name = "Lost", Text = "Text" }));
+        That((await store.Mail.Snippets("personal")).SequenceEqual(untouched), "Removing a mailbox takes only its own snippets");
+    }
+
+    private static async Task SnippetLimits()
+    {
+        await using var store = await Store.Sample();
+        var list = new SnippetList(store.Mail, "work");
+        await list.Load();
+        var starters = list.Items;
+        foreach (var snippet in starters) await list.Delete(snippet);
+        That(list is { Items.Length: 0, Deleted: 3 }, "All of them can go");
+        await store.Restart();
+        That((await store.Mail.Snippets("work")).Length == 0, "An empty list stays empty");
+
+        list = new(store.Mail, "work");
+        await list.Load();
+        string emoji = string.Concat(Enumerable.Repeat("🙂", 80)), full = new('x', 10_000);
+        await list.Save(new() { Name = emoji, Text = full });
+        That(list.Items is [{ Text.Length: 10_000 } most] && most.Name == emoji, "The longest name and text");
+        async Task Refused(string code, string name, string text)
+        {
+            var edit = new SnippetEdit { Name = name, Text = text };
+            await Fails(code, () => list.Save(edit));
+            That(edit.Name == name && edit.Text == text && list.Items.Length == 1, "Refused text is kept");
+        }
+        await Refused("snippetName", "\u00A0\n", "Text");
+        await Refused("snippetName", emoji + "!", "Text");
+        await Refused("snippetText", "Office", "\r\n\t");
+        await Refused("snippetText", "Office", full + "x");
+        // The reasons given and the characters taken out have to match what the engine refuses.
+        foreach (var hidden in new[] { "\0", "\u0007", "\u007F", "\u009F", "\u202A", "\u202E", "\u2066", "\u2069", "\U000E0000", "\U000E007F" })
+        {
+            await Refused("snippetHidden", "Office" + hidden, "Text");
+            await Refused("snippetHidden", "Office", "Text" + hidden);
+        }
+        foreach (var visible in new[] { "\u200D", "\u202F", "\u2065", "\uFE0F", "\U000E0080" })
+        {
+            await list.Save(new() { Name = "Kept", Text = visible + "x" });
+            var kept = list.Items.Single(s => s.Name == "Kept");
+            var same = new SnippetEdit { Name = kept.Name, Text = kept.Text };
+            same.RemoveHidden();
+            That(kept.Text == visible + "x" && same.Text == kept.Text, "Other characters stay");
+            await list.Delete(kept);
+        }
+        var pasted = new SnippetEdit { Name = "\u202AOffice\u202C", Text = "\u2066+49 30\u2069\u0007" };
+        await Fails("snippetHidden", () => list.Save(pasted));
+        pasted.RemoveHidden();
+        await list.Save(pasted);
+        That(pasted.Original is { Name: "Office", Text: "+49 30" }, "Saved after taking them out");
+
+        for (int i = list.Items.Length; i < 100; i++) await list.Save(new() { Name = $"Number {i}", Text = "Text" });
+        await Fails("snippetLimit", () => list.Save(new() { Name = "One too many", Text = "Text" }));
+        await list.Save(new(pasted.Original) { Text = "Floor 2" });
+        That(list.Items.Length == 100 && list.Items.Any(s => s is { Name: "Office", Text: "Floor 2" }), "A full list can still be edited");
+        await Fails("snippetLimit", list.Undo);
+        await list.Delete(list.Items.Single(s => s.Name == "Number 50"));
+        That((await list.Undo()).Name == "Number 50" && list.Items.Length == 100, "Undo needs room");
+    }
+
+    // Looks up addresses in the engine's own list. Nothing connects.
+    private static async Task Providers()
+    {
+        await using var store = await Store.Sample();
+        That(await MailSettings.Find(store.Mail, "sam@gmail.com") is { Browser: true, Provider: Provider.Gmail }, "Google signs in in the browser");
+        That(await MailSettings.Find(store.Mail, "sam@outlook.com") is { Browser: true, Provider: Provider.Graph }, "So does Microsoft");
+        var unknown = await MailSettings.Find(store.Mail, "sam@mail.example");
+        var servers = unknown.Settings ?? MailServerSettings.Blank("sam@mail.example");
+        That(!unknown.Browser && servers is { Email: "sam@mail.example", IncomingHost: "", SmtpHost: "", Problem: "serverNames" },
+            "Nobody guesses the servers of an unknown provider");
     }
 }

@@ -14,15 +14,49 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>SpokeMail</AssemblyName>
+    <!-- As in the binding, so the package does not tell where it was built. -->
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Spoke.ico</ApplicationIcon>
+    <!-- The app has no resources of its own to index. See AddRuntimeResources. -->
+    <AppxGeneratePriEnabled>false</AppxGeneratePriEnabled>
+    <ManifestTool Condition="!$([MSBuild]::IsOSPlatform('Windows'))">$(MSBuildThisFileDirectory)../merge-manifest.ps1</ManifestTool>
+  </PropertyGroup>
+  <!-- Only benchmark.ps1 sets this. The other name keeps the result out of a package. See docs/windows-benchmark.md. -->
+  <PropertyGroup Condition="'$(SpokeBenchmark)' == 'true'">
+    <DefineConstants>$(DefineConstants);SPOKE_BENCHMARK</DefineConstants>
+    <AssemblyName>SpokeBenchmark</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
     <AssemblyMetadata Include="GoogleClientId" Value="$(GoogleClientId)" />
     <AssemblyMetadata Include="MicrosoftClientId" Value="$(MicrosoftClientId)" />
+    <AssemblyMetadata Include="SpokeFixture" Value="$(SpokeFixture)" Condition="'$(SpokeBenchmark)' == 'true'" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
     <PackageReference Include="Microsoft.Identity.Client" Version="4.94.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="11.0.1" />
     <ProjectReference Include="../Binding/Spoke.Binding.csproj" />
+    <Content Include="Spoke.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- The licenses of everything in the package. scripts/notices.py writes the file and compares it. See docs/notices.md. -->
+    <Content Include="../../../notices/windows/ThirdPartyNotices.txt" Link="ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(SpokeLibrary)" Condition="Exists('$(SpokeLibrary)')" Link="spoke.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <!-- A benchmark must not leave its files where the ordinary build looks for its own. -->
+  <Target Name="KeepBenchmarkApart" BeforeTargets="PrepareForBuild;CoreCompile" Condition="'$(SpokeBenchmark)' == 'true' and '$(UseArtifactsOutput)' != 'true'">
+    <Error Text="Build the benchmark with benchmark.ps1." />
+  </Target>
+
+  <!-- WinUI finds its control styles through resources.pri beside the program. An app that uses the shared runtime gets that
+       index from the runtime's package. A self-contained one must carry it, and the same package holds the complete file. -->
+  <Target Name="AddRuntimeResources" BeforeTargets="AssignTargetPaths" Condition="'$(WindowsAppSDKSelfContained)' == 'true'">
+    <PropertyGroup>
+      <RuntimePackage>$(NuGetPackageRoot)microsoft.windowsappsdk.runtime/2.7.2/tools/MSIX/win10-x64/Microsoft.WindowsAppRuntime.2.msix</RuntimePackage>
+      <RuntimeResources>$(IntermediateOutputPath)runtime/</RuntimeResources>
+    </PropertyGroup>
+    <Unzip SourceFiles="$(RuntimePackage)" DestinationFolder="$(RuntimeResources)" Include="resources.pri" SkipUnchangedFiles="true" />
+    <Error Condition="!Exists('$(RuntimeResources)resources.pri')" Text="The Windows App Runtime package has no resources.pri." />
+    <ItemGroup>
+      <Content Include="$(RuntimeResources)resources.pri" Link="resources.pri" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
 </Project>

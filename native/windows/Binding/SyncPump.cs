@@ -3,11 +3,14 @@ namespace Spoke;
 // Connected mailboxes send, apply changes and receive only while Sync runs. Tick covers local and sample work alone.
 // The window calls Run from its timer, so progress never waits for a focus change or depends on the selected mailbox.
 // Access from the window dispatcher only.
-public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<string>> token, TimeProvider? time = null)
+// The secret is an access token, or the app password of an IMAP or POP3 mailbox. Each goes only to the call made for it.
+public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<string>> secret, TimeProvider? time = null)
 {
     private sealed class Lane
     {
-        public DateTimeOffset Next, Retry, Blocked;
+        public DateTimeOffset Next, Retry, Blocked, LastAttempt;
+        public bool Pulling;
+        public long Completed;
         public int Failures;
         public string? Problem;
     }
@@ -17,11 +20,33 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private readonly TimeProvider clock = time ?? TimeProvider.System;
     private readonly Dictionary<string, Lane> lanes = [];
 
+    private long revision;
+
     public TimeSpan Interval { get; set; } = TimeSpan.FromMinutes(1);
     public bool Running { get; private set; }
     public string? Problem(string accountId) => lanes.GetValueOrDefault(accountId)?.Problem;
     public DateTimeOffset? PausedUntil(string accountId) =>
         lanes.TryGetValue(accountId, out var lane) && lane.Blocked > clock.GetUtcNow() ? lane.Blocked : null;
+
+    // Avoid posting a new follow-up while the mailbox is due to refresh. This never
+    // starts a sync or changes the provider's backoff. A failed attempt still counts
+    // so offline reminders work when a provider cannot be reached.
+    public Func<string, bool> ReplySnapshot()
+    {
+        // A refresh that completes during the database read or OS permission check
+        // can invalidate a due reminder, even if the clock never advanced.
+        var before = revision;
+        return accountId => CheckedForReplies(accountId, before);
+    }
+
+    private bool CheckedForReplies(string accountId, long before)
+    {
+        if (!lanes.TryGetValue(accountId, out var lane) || lane.Pulling ||
+            lane.Completed == 0 || lane.Completed > before) return false;
+        var now = clock.GetUtcNow();
+        return now < lane.Blocked || (now < lane.Next &&
+            (lane.Failures > 0 || now - lane.LastAttempt < TimeSpan.FromMinutes(1)));
+    }
 
     // Refresh, a returning network or a reconnect. A pause the provider asked for still holds.
     public void Request()
@@ -42,7 +67,15 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 var now = clock.GetUtcNow();
                 if (now < lane.Blocked) continue;
                 if (now < lane.Next && (now < lane.Retry || !await MailDue(account.Id, now))) continue;
-                await Pull(account, lane, changed, ct);
+                lane.Pulling = true;
+                lane.Completed = 0;
+                try
+                {
+                    await Pull(account, lane, changed, ct);
+                    lane.LastAttempt = clock.GetUtcNow();
+                    lane.Completed = ++revision;
+                }
+                finally { lane.Pulling = false; }
             }
         }
         finally { Running = false; }
@@ -54,14 +87,16 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private async Task Pull(Account account, Lane lane, Func<Task> changed, CancellationToken ct)
     {
         string? problem = null;
+        string? outgoing = null;
         bool more = true;
         try
         {
-            var access = await token(account, ct);
+            var access = await secret(account, ct);
             for (int page = 0; more && page < Pages; page++)
             {
-                var result = await mail.Sync(account.Id, access, ct);
+                var result = await (account.Standard ? mail.SyncStandard(account.Id, access, ct: ct) : mail.Sync(account.Id, access, ct));
                 more = result.More;
+                outgoing = result.OutgoingError;
                 if (result.Changed > 0) await changed();
             }
         }
@@ -70,7 +105,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             problem = (e as MailException)?.Code ?? "unavailable";
         }
         var now = clock.GetUtcNow();
-        lane.Problem = problem;
+        lane.Problem = problem ?? outgoing;
         lane.Failures = problem == null ? 0 : Math.Min(lane.Failures + 1, 6);
         // Due mail is worth another attempt every minute. Everything else backs off to a quarter of an hour.
         var wait = TimeSpan.FromSeconds(15 << lane.Failures);

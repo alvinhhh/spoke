@@ -1,0 +1,31 @@
+namespace Spoke;
+
+// All three operations belong to the UI thread. A refresh of the same list can
+// replace a page without interrupting an explicit server search.
+public sealed class SearchSession
+{
+    public QuerySlot Pages { get; } = new();
+    public QuerySlot Provider { get; } = new();
+    public QuerySlot Saved { get; } = new();
+
+    // AccountId alone is null for both a single mailbox and all mailboxes.
+    private (Mail? Store, Account[]? Accounts, string? AccountId) mailbox;
+    private string text = "";
+
+    public bool InMailbox(Mail store, Account[] accounts, string? accountId) =>
+        mailbox == (store, accounts, accountId);
+
+    public bool Matches(Mail store, Account[] accounts, string? accountId, string query) =>
+        InMailbox(store, accounts, accountId) && text == query;
+
+    public bool Select(Mail store, Account[] accounts, string? accountId, string query, bool reset = false)
+    {
+        if (!reset && Matches(store, accounts, accountId, query)) return false;
+        if (!InMailbox(store, accounts, accountId)) Saved.Cancel();
+        mailbox = (store, accounts, accountId);
+        text = query;
+        Pages.Cancel();
+        Provider.Cancel();
+        return true;
+    }
+}

@@ -93,11 +93,17 @@ def intervals(run):
     return commits
 
 
-def phases(sample):
+def phases(sample, simulator=False):
     name, start = sample["name"], sample["startNs"]
     dispatch, draw, callback, visible, refresh = (
         number(sample, key) for key in ("dispatchNs", "drawNs", "callbackNs", "visibleNs", "refreshNs"))
-    check(dispatch <= draw <= callback < visible and 0 < refresh < 10**9, "invalid frame")
+    check(dispatch <= draw <= callback <= visible and 0 < refresh < 10**9, "invalid frame")
+    if simulator:
+        predicted = number(sample, "predictedNs", 1)
+        check(visible + start == max(predicted, start + callback), "invalid simulator observation")
+    else:
+        check(callback < visible and ("predictedNs" not in sample or
+              number(sample, "predictedNs", 1) == start + visible), "invalid frame")
     kind = name.split(".")[0]
     required = {"thread": ["thread"], "archive": ["mutate", "list"],
                 "undo": ["undo", "list"]}.get(kind, ["list"])
@@ -137,7 +143,8 @@ def phases(sample):
 
 
 def validate(run, smoke=False):
-    check(run.get("failure") is None and run["schema"] == 2 and run["endpoint"] == "displayLinkTarget",
+    simulator = run["endpoint"] == "simulatorPresentation" and run["startHost"]["platform"] == "iOS Simulator"
+    check(run.get("failure") is None and run["schema"] == 2 and (run["endpoint"] == "displayLinkTarget" or simulator),
           "failed run or incompatible receipt")
     check(run["swiftDebug"] is False and run["rustDebug"] is False, "debug build")
     check(run["scenario"] in ("sync", "idle"), "scenario")
@@ -161,7 +168,7 @@ def validate(run, smoke=False):
               and sample["name"] == name, f"unexpected sample {serial}")
         start = number(sample, "startNs", 1)
         check(start >= previous and (serial > 1 or start == first), "overlapping samples or wrong start")
-        parts = phases(sample)
+        parts = phases(sample, simulator)
         previous = start + parts["visibleNs"]
         draw = start + sample["drawNs"]
         overlapping = []
@@ -172,7 +179,7 @@ def validate(run, smoke=False):
             overlapping.append((left, right))
         rows.append(dict(scenario=run["scenario"], appStartNs=run["appStartNs"], serial=serial,
                          trial=trial, name=name, startNs=start, drawNs=sample["drawNs"],
-                         callbackNs=sample["callbackNs"], **parts,
+                         callbackNs=sample["callbackNs"], predictedNs=sample.get("predictedNs"), **parts,
                          busyAtInput=any(left <= start for left, _ in overlapping),
                          busyBeforeDraw=any(left < draw for left, _ in overlapping),
                          commitOverlapNs=sum(min(previous, right) - max(start, left)
@@ -195,7 +202,7 @@ def report(runs, smoke, require_targets):
     all_rows = []
     for run in runs:
         rows = validate(run, smoke)
-        key = (run["build"], run["fixture"], run["os"], host_key(run["startHost"]))
+        key = (run["build"], run["fixture"], run["os"], host_key(run["startHost"]), run["endpoint"])
         check(reference is None or key == reference, "mixed builds, fixtures, systems or window settings")
         reference = key
         check(run["appStartNs"] not in seen, "duplicate launch")
@@ -217,7 +224,11 @@ def report(runs, smoke, require_targets):
                 groups[mode, row["name"]].append(row)
 
     print("SMOKE ONLY" if smoke else "50,000 synthetic messages")
-    print("Estimated display target, nearest-rank p95 in ms. No network or scan-out measurement.")
+    endpoint = "Estimated display target"
+    if reference[4] == "simulatorPresentation":
+        observed = sum(row["visibleNs"] == row["callbackNs"] for row in all_rows)
+        endpoint = f"Simulator presentation estimate ({observed}/{len(all_rows)} targets at or before callback)"
+    print(endpoint + ", nearest-rank p95 in ms. No network or scan-out measurement.")
     print("Build", reference[0], "fixture", reference[1])
     print(reference[2], *reference[3])
     for run in runs:

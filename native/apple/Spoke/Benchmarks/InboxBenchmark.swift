@@ -27,6 +27,7 @@ final class InboxBenchmark {
         let name: String
         let serial, trial: Int
         let startNs, dispatchNs, drawNs, callbackNs, visibleNs, refreshNs: UInt64
+        let predictedNs: UInt64
         let calls: [BenchmarkTiming.Call]
     }
     private struct Load: Codable {
@@ -112,7 +113,11 @@ final class InboxBenchmark {
 
     private struct Run: Encodable {
         let schema = 2
+        #if targetEnvironment(simulator)
+        let endpoint = "simulatorPresentation"
+        #else
         let endpoint = "displayLinkTarget"
+        #endif
         let build, fixture: String
         let swiftDebug, rustDebug: Bool
         let appStartNs, storeOpenNs: UInt64
@@ -228,11 +233,11 @@ final class InboxBenchmark {
             cursor = call.endNs
         }
         guard start <= dispatched, dispatched <= frame.draw, frame.draw <= frame.callback,
-              frame.callback < frame.target, frame.refresh > 0 else { throw Issue.missingTiming }
+              frame.callback <= frame.target, frame.refresh > 0 else { throw Issue.missingTiming }
         samples.append(Sample(name: name, serial: id, trial: trial, startNs: start,
                               dispatchNs: dispatched - start, drawNs: frame.draw - start,
                               callbackNs: frame.callback - start, visibleNs: frame.target - start,
-                              refreshNs: frame.refresh, calls: calls))
+                              refreshNs: frame.refresh, predictedNs: frame.predicted, calls: calls))
     }
 
     private func settled(_ model: Workspace, _ condition: () -> Bool) async throws {

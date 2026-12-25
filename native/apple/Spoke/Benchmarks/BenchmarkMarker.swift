@@ -71,12 +71,8 @@ private final class PaintMonitor: PlatformView {
         guard window?.isVisible == true, !visibleRect.isEmpty, !isHiddenOrHasHiddenAncestor, alphaValue > 0 else { return }
         let display = displayLink(target: self, selector: #selector(displayed))
         #else
-        guard let window, !window.isHidden, convert(bounds, to: window).intersects(window.bounds) else { return }
-        var ancestor: UIView? = self
-        while let view = ancestor {
-            guard !view.isHidden, view.alpha > 0 else { return }
-            ancestor = view.superview
-        }
+        // UIKit often pre-renders a row before attaching it or while its
+        // ancestors are still fading in. A visible cell need not draw again.
         let display = CADisplayLink(target: self, selector: #selector(displayed))
         #endif
         drawn = DispatchTime.now().uptimeNanoseconds
@@ -85,17 +81,58 @@ private final class PaintMonitor: PlatformView {
         display.add(to: .main, forMode: .common)
     }
 
+    #if os(iOS)
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            stop()
+        } else if serial >= 0, link == nil {
+            setNeedsDisplay()
+        }
+    }
+
+    private func visibleInWindow() -> Bool {
+        guard let window, window.isKeyWindow, !window.isHidden,
+              let paint = layer.presentation(), let screen = window.layer.presentation() else { return false }
+        let area = paint.convert(paint.bounds, to: screen)
+        guard !area.isEmpty, screen.bounds.intersects(area) else { return false }
+        var opacity: Float = 1
+        var region = screen.bounds.intersection(area)
+        var ancestor: CALayer? = paint
+        while let current = ancestor {
+            opacity *= current.opacity
+            if current.isHidden || opacity <= 0.01 { return false }
+            if current.masksToBounds {
+                region = region.intersection(current.convert(current.bounds, to: screen))
+                if region.isEmpty { return false }
+            }
+            if current === screen { return true }
+            ancestor = current.superlayer
+        }
+        return false
+    }
+    #endif
+
     @objc private func displayed(_ display: CADisplayLink) {
         guard display === link, window != nil else { return }
+        #if os(iOS)
+        guard visibleInWindow() else { return }
+        #endif
         let callback = BenchmarkTiming.now
         let target = display.targetTimestamp
         let period = target - display.timestamp
-        // A late callback cannot establish that the pending frame made that deadline.
-        guard target.isFinite, period > 0, period < 1,
-              target * 1e9 > Double(callback) else { return }
-        let frame = BenchmarkFrame(draw: drawn, callback: callback,
-                                   target: UInt64((target * 1e9).rounded(.up)),
-                                   refresh: UInt64((period * 1e9).rounded()))
+        guard target.isFinite, target > 0, period > 0, period < 1 else { return }
+        let predicted = UInt64((target * 1e9).rounded(.up))
+        #if targetEnvironment(simulator)
+        // The simulated display can deliver every callback just after its
+        // deadline. Use the later observation, never a time in the past.
+        let visible = max(callback, predicted)
+        #else
+        guard predicted > callback else { return }
+        let visible = predicted
+        #endif
+        let frame = BenchmarkFrame(draw: drawn, callback: callback, target: visible,
+                                   refresh: UInt64((period * 1e9).rounded()), predicted: predicted)
         BenchmarkTiming.signpost("Display callback", serial)
         stop()
         InboxBenchmark.shared.displayed(serial, frame: frame)
@@ -108,7 +145,7 @@ private final class PaintMonitor: PlatformView {
 }
 
 struct BenchmarkFrame {
-    let draw, callback, target, refresh: UInt64
+    let draw, callback, target, refresh, predicted: UInt64
 }
 
 enum BenchmarkTiming {

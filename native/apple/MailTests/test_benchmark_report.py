@@ -57,6 +57,31 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report.p95(range(1, 21)), 19)
         self.assertEqual(report.p95(range(1, 22)), 20)
 
+    def test_simulator_never_uses_a_past_deadline(self):
+        run = receipt()
+        run["endpoint"] = "simulatorPresentation"
+        for host in ("startHost", "endHost"):
+            run[host]["platform"] = "iOS Simulator"
+        for row in run["raw"]:
+            row["predictedNs"] = row["startNs"] + row["visibleNs"]
+        sample = run["raw"][1]
+        sample.update(predictedNs=sample["startNs"] + 310, visibleNs=320)
+        rows = report.validate(run, True)
+        self.assertEqual(rows[1]["visibleNs"], 320)
+        self.assertEqual(rows[2]["visibleNs"], 400)
+        for wrong in (310, 321):
+            sample["visibleNs"] = wrong
+            with self.assertRaises(ValueError):
+                report.validate(run, True)
+        sample["visibleNs"] = 320
+        for host in ("startHost", "endHost"):
+            run[host]["platform"] = "iOS"
+        with self.assertRaises(ValueError):
+            report.validate(run, True)
+        run["endpoint"] = "displayLinkTarget"
+        with self.assertRaises(ValueError):
+            report.validate(run, True)
+
     def test_half_open_intervals(self):
         run = receipt(sync=True)
         pages = run["backfill"]

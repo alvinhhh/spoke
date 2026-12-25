@@ -14,6 +14,8 @@ public sealed record Account(string Id, string Provider, string Email, string Na
     [JsonIgnore] public bool Standard => Kind is Spoke.Provider.Imap or Spoke.Provider.Pop3;
     // Any other mailbox is searched on this device only.
     [JsonIgnore] public bool SearchesOnline => !Sample && Kind is Spoke.Provider.Gmail or Spoke.Provider.Graph;
+    // Gmail can let a mailbox send from addresses it doesn't own. The engine knows which of them are verified.
+    [JsonIgnore] public bool LooksUpSenders => !Sample && Kind == Spoke.Provider.Gmail;
 }
 public sealed record ThreadKey(string AccountId, string ThreadId);
 public sealed record Attachment(string Name, string Mime, string Data)
@@ -165,6 +167,7 @@ public sealed class MailException(string code) : Exception(code switch
     "suggestionsOff" => "Local suggestions are off for this mailbox. You can turn them on in Settings.",
     "rateLimited" => "The mail provider asked Spoke to slow down. It tries again automatically.",
     "chooseSender" => "Choose which address to send from.",
+    "senderUnavailable" => "This mailbox can no longer send from the draft’s address. It can be copied to a draft with the primary address.",
     "tooLarge" => "Attachments can total 18 MB per message. Remove a file first.",
     "changed" => "The draft changed. Review it again.",
     "originalGone" => "The original message for this reply couldn’t be identified on this device.",

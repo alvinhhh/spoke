@@ -32,7 +32,7 @@ public static class Composition
     public static async Task<Draft?> Start(Mail mail, Account account, ComposeMode mode, string? threadId,
         string? sender, Func<string[], Task<string?>> choose)
     {
-        var draft = await From(account, sender, choose, from => mail.Compose(account.Id, mode, threadId, from));
+        var draft = await From(mail, account, sender, choose, from => mail.Compose(account.Id, mode, threadId, from));
         if (draft != null)
         {
             Review.CheckIdentity(draft, account, mode is ComposeMode.Reply or ComposeMode.ReplyAll ? threadId : null);
@@ -51,7 +51,7 @@ public static class Composition
         async Task<string?> Remember(string[] addresses) => sender = await choose(addresses);
         async Task<ReplyStart?> New() =>
             await Start(mail, account, mode, threadId, sender, choose) is Draft fresh ? new(fresh, false, false) : null;
-        var start = await From(account, sender, Remember, from => mail.BeginReply(account.Id, mode, threadId, from));
+        var start = await From(mail, account, sender, Remember, from => mail.BeginReply(account.Id, mode, threadId, from));
         if (start == null) return null;
         Review.CheckIdentity(start.Draft, account, threadId);
         if (!start.Resumed && start.Draft.Revision != 0) throw new MailException("conflict");
@@ -82,7 +82,7 @@ public static class Composition
     }
 
     // Null means that no address was chosen.
-    private static async Task<T?> From<T>(Account account, string? sender, Func<string[], Task<string?>> choose,
+    private static async Task<T?> From<T>(Mail mail, Account account, string? sender, Func<string[], Task<string?>> choose,
         Func<string?, Task<T>> call) where T : class
     {
         while (true)
@@ -90,7 +90,7 @@ public static class Composition
             try { return await call(sender); }
             catch (MailException e) when (e.Code == "chooseSender" && sender == null)
             {
-                sender = await choose([account.Email, .. account.Aliases]);
+                sender = await choose((await mail.SenderOptions(account)).Addresses);
                 if (sender == null) return null;
             }
         }

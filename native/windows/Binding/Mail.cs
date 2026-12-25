@@ -244,6 +244,26 @@ public sealed partial class Mail : IAsyncDisposable
     // The engine orders IDs by their UTF-8 bytes.
     private static bool Follows(Message message, Message newer) => message.At < newer.At || message.At == newer.At &&
         Encoding.UTF8.GetBytes(message.Id).AsSpan().SequenceCompareTo(Encoding.UTF8.GetBytes(newer.Id)) < 0;
+    // Where a mailbox may send from, its primary address first. Never use this to decide who wrote a message.
+    public async Task<SenderOptions> SenderOptions(Account account, string? draftId = null, CancellationToken ct = default)
+    {
+        if (!account.LooksUpSenders) return new(account.Id, account.Email, account.Sample ? [account.Email, .. account.Aliases] : [account.Email]);
+        var options = await Call<SenderOptions>(new { op = "senderOptions", accountId = account.Id, draftId }, ct).ConfigureAwait(false);
+        options.Check(account, draftId);
+        return options;
+    }
+    // For a saved draft whose address can no longer send. The sender is that address. The engine answers with a new draft, without times or
+    // tracking, that sends from the primary address. The original stays as it is.
+    public async Task<Draft> CopyFromPrimary(Account account, Draft draft, string sender, long expectedRevision)
+    {
+        if (draft.AccountId != account.Id) throw new MailException("wrongAccount");
+        var copy = await Call<Draft>(new { op = "copyFromPrimary", draft.AccountId, draftId = draft.Id, sender, expectedRevision }, lane: edits)
+            .ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(copy.Id) || copy.Id == draft.Id || copy.AccountId != draft.AccountId || copy.ThreadId != draft.ThreadId)
+            throw new MailException("wrongAccount");
+        if (!copy.Matches(draft with { Id = copy.Id, Revision = 1, SendAt = null, RemindAt = null })) throw new MailException("conflict");
+        return copy;
+    }
     public Task<string> Identity(Draft draft) => Call<string>(new { op = "identity", draft.AccountId, draft });
     // Writes to a draft name the stored revision they follow, or NotStored. If another one is stored, the engine answers conflict and changes
     // nothing. Saving the same revision with the same content again is allowed. Null leaves the check out.

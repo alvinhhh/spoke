@@ -7,7 +7,7 @@ using Spoke.Smoke;
 var tests = ContractTests.All.Concat(ServerTests.All).Concat(RuleTests.All).Concat(EndpointTests.All).Concat(TrackingTests.All)
     .Concat(WritingTests.All).Concat(BodyTests.All).Concat(AddressTests.All).Concat(HandoffTests.All)
     .Concat(ChatGptTests.All).Concat(DeviceModelTests.All).Concat(ReminderAlertTests.All).Concat(ChangeTests.All)
-    .Concat(PairingTests.All).Concat(PairingSessionTests.All).ToList();
+    .Concat(PairingTests.All).Concat(PairingSessionTests.All).Concat(SenderTests.All).ToList();
 tests.Add(("conversation pages of a reply", ReplyConversationTests.Pages));
 tests.Add(("refused conversation pages", ReplyConversationTests.Refused));
 tests.Add(("canceled conversation page", ReplyConversationTests.Stopped));

@@ -34,6 +34,7 @@ internal sealed partial class Workspace
         var reply = Command("Reply", "\uE8CA", "R", () => Compose(ComposeMode.Reply));
         var replyAll = Command("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
         var forward = Command("Forward", "\uE89C", "F", () => Compose(ComposeMode.Forward));
+        var replyFrom = Command("Reply from another address…", "\uE8CA", "", () => Compose(ComposeMode.Reply, true));
         var archive = Command("Archive", "\uE7B8", "E", Archive);
         var trash = Command("Move to trash", "\uE74D", "Delete", Trash);
         dismiss = Command("Dismiss reminder", "\uE711", "", DismissReminder);
@@ -46,11 +47,11 @@ internal sealed partial class Workspace
         var inbox = Command("Move to inbox", "\uE715", "", ToInbox);
         var summarize = Command("Summarize", "\uE8D2", "", Summarize);
         undo = Command("Undo", "\uE7A7", "Z", Undo);
-        Fill(commands, [archive, trash, dismiss], [replyAll, forward, star, unread, snooze, category, label, cleanup, inbox, summarize, undo]);
+        Fill(commands, [archive, trash, dismiss], [replyAll, replyFrom, forward, star, unread, snooze, category, label, cleanup, inbox, summarize, undo]);
         ToolTipService.SetToolTip(reply, Hint("Reply", "R"));
         commands.PrimaryCommands.Insert(0, reply);
-        conversation = [reply, replyAll, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
-        single = [reply, replyAll, forward, cleanup, summarize];
+        conversation = [reply, replyAll, replyFrom, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
+        single = [reply, replyAll, replyFrom, forward, cleanup, summarize];
         back = IconButton("\uE72B", "Back to the list", "Esc");
         back.Click += (_, _) => Return();
         commands.Content = back;

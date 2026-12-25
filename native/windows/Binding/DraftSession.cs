@@ -33,8 +33,48 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     // The stored draft changed elsewhere and these edits continue as a separate draft.
     public event Action? Copied;
 
-    public static async Task<DraftSession> Open(Mail mail, Draft draft, bool stored = false) =>
-        new(mail, draft, await mail.Identity(draft), stored);
+    // With an address that was chosen for the draft (chosen), a draft that would send from another one doesn't open.
+    public static async Task<DraftSession> Open(Mail mail, Draft draft, bool stored = false, string? chosen = null)
+    {
+        var sender = await mail.Identity(draft);
+        var session = new DraftSession(mail, draft, sender, stored);
+        session.VerifyChosen(chosen);
+        return session;
+    }
+
+    public void VerifyChosen(string? chosen)
+    {
+        if (chosen != null && !sender.Equals(chosen, StringComparison.OrdinalIgnoreCase)) throw new MailException("wrongAccount");
+    }
+
+    public string FromLine(Account account)
+    {
+        if (account.Id != Current.AccountId) throw new MailException("wrongAccount");
+        return sender.Equals(account.Email, StringComparison.OrdinalIgnoreCase) || account.Sample
+            ? sender : $"{sender} · through {account.Email}";
+    }
+
+    // Whether the mailbox may no longer send from this draft's address. The draft keeps that address all the same.
+    public async Task<bool> SenderGone(Account account)
+    {
+        if (!Stored) return false;
+        if ((await mail.SenderOptions(account, Current.Id)).PreviousSender is not string previous) return false;
+        return previous.Equals(sender, StringComparison.OrdinalIgnoreCase) ? true : throw new MailException("wrongAccount");
+    }
+
+    // Saves this draft, then copies exactly that version to a draft that sends from the primary address. This one stays.
+    public async Task<Draft> CopyFromPrimary(Account account)
+    {
+        Draft? copy = null;
+        var id = Current.Id;
+        await Exclusive(async () =>
+        {
+            await Write();
+            if (!Stored || Current.Id != id) throw new MailException("changed");
+            copy = await mail.CopyFromPrimary(account, Current, sender, Saved);
+        });
+        return copy ?? throw new MailException("changed");
+    }
 
     public void Bind(Func<string> read, Action<string> write, Func<Draft, string> get, Func<Draft, string, Draft> set, bool lines = false)
     {

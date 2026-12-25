@@ -12,7 +12,7 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     private sealed record Editing(DraftSession Session, Account Account, Entry? Origin, ScrollViewer Pane, Grid Layout, TextBox Body,
-        StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices);
+        StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote);
     private Editing? composer;
     private bool preparing, finishing;
     // The last revision of each draft that was closed here. Its row in the list can still be from before.
@@ -34,22 +34,29 @@ internal sealed partial class Workspace
             if (mode != ComposeMode.New && key == null) { Notify("Select one message first."); return; }
             if (!MailShown) await CloseSettings();
             var origin = Under;
+            var scope = AccountId;
+            bool SameScope() => !closing && store == mail && AccountId == scope && (key == null || Conversation == key);
             var account = key != null ? Owner(key.AccountId) : Scope.Count() == 1 ? Scope.Single() : null;
             string? sender = null;
-            if (account == null || chooseSender)
+            if (account == null || chooseSender || (mode == ComposeMode.New && account.LooksUpSenders))
             {
-                var addresses = Scope.SelectMany(a => a.Aliases.Prepend(a.Email).Select(e => new Tuple<Account, string>(a, e))).ToArray();
-                if (await Pick("Send from", addresses, a => a.Item2, "Continue") is not (var owner, var address)) return;
-                account = owner;
-                sender = address == owner.Email ? null : address;
+                // A reply or forward stays in the mailbox that has the message, whatever address it is sent from.
+                var choices = await SenderChoice.For(store, key != null && account != null ? [account] : Scope);
+                if (!SameScope() || choices.Length == 0) return;
+                var choice = choices.Length == 1 && !chooseSender ? choices[0]
+                    : await Pick("Send from", choices, c => c.Label(choices), "Continue");
+                if (choice == null || !SameScope()) return;
+                // The primary address is a choice as well. Without it the engine would pick the address that received the message.
+                (account, sender) = (choice.Account, choice.Address);
             }
             // The person may move on, or the mailbox or store may go, while the draft is prepared or a question is open.
-            bool Here() => !closing && store == mail && accounts.Any(a => a.Id == account.Id) && (key == null || Conversation == key);
+            bool Here() => SameScope() && accounts.Any(a => a.Id == account.Id &&
+                a.Email.Equals(account.Email, StringComparison.OrdinalIgnoreCase));
             async Task<string?> Choose(string[] addresses)
             {
                 if (!Here()) return null;
                 var result = await ChooseSender(addresses);
-                return Here() ? result : null;
+                return Here() ? sender = result : null;
             }
             if (!Here()) return;
             Draft? draft;
@@ -89,10 +96,11 @@ internal sealed partial class Workspace
             if (composer is Editing open && (open.Account.Id, open.Session.Current.Id) == (draft.AccountId, draft.Id) &&
                 open.Session.Current.Revision >= draft.Revision)
             {
+                open.Session.VerifyChosen(sender);
                 ShowDetail(true);
                 Enter(open.Body);
             }
-            else await Edit(draft, origin, here: Here, stored: stored);
+            else await Edit(draft, origin, here: Here, stored: stored, sender: sender);
         }
         finally { preparing = false; }
     }
@@ -118,14 +126,15 @@ internal sealed partial class Workspace
     });
 
     // Opened by a row (source), the editor leaves the focus to it. Otherwise writing starts at once.
-    // Only a draft that was just composed is not stored yet.
-    private async Task Edit(Draft draft, Entry? origin = null, CancellationTokenSource? source = null, Func<bool>? here = null, bool stored = true)
+    // Only a draft that was just composed is not stored yet. A chosen address (sender) has to be the one the draft sends from.
+    private async Task Edit(Draft draft, Entry? origin = null, CancellationTokenSource? source = null, Func<bool>? here = null, bool stored = true,
+        string? sender = null, Editing? copying = null)
     {
         var store = mail;
-        var session = await DraftSession.Open(mail, draft, stored);
+        var session = await DraftSession.Open(mail, draft, stored, sender);
         // The store can also change while the open draft is being saved. A draft must not open over a store that is gone.
         bool Current() => store == mail && (source == null || threads.Active(source)) && here?.Invoke() != false;
-        if (!Current() || !await Leave(Current) || store != mail) return;
+        if (!Current() || !await Leave(Current, copying) || store != mail) return;
         var account = Owner(draft.AccountId);
 
         var form = new Grid { RowSpacing = 4, ColumnSpacing = 12, Padding = new(16, 4, 16, 16) };
@@ -159,9 +168,10 @@ internal sealed partial class Workspace
             return box;
         }
         var trouble = new StackPanel { Spacing = 4, Margin = new(0, 4, 0, 8), Visibility = Visibility.Collapsed };
-        Place(form, trouble, 0, 0, 3);
+        var senderNote = DialogNote();
+        Place(form, Column(0, senderNote, trouble), 0, 0, 3);
         Caption("From", 1);
-        var from = Theme.Text(session.Sender);
+        var from = Theme.Text(session.FromLine(account));
         from.Margin = new(0, 8, 0, 8);
         from.TextWrapping = TextWrapping.Wrap;
         var original = Action("Show original", ShowOriginal, quiet: true);
@@ -312,7 +322,7 @@ internal sealed partial class Workspace
         var pane = new ScrollViewer { Content = layout };
         pane.SizeChanged += (_, e) => (layout.MinHeight, body.MaxHeight) = (e.NewSize.Height, Math.Max(160, e.NewSize.Height));
         AutomationProperties.SetName(pane, "Message editor");
-        var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices);
+        var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote);
         Place(readerPane, pane, 1);
         // Writing doesn't wait for this. The row reports a failure, and sending asks again.
         _ = Run(async () => { try { await session.Tracking.Load(); } catch (MailException) { } });
@@ -341,9 +351,11 @@ internal sealed partial class Workspace
     private async Task ShowTrouble(Editing open)
     {
         if (!open.Session.Stored) return;
-        var issues = await mail.DeliveryIssues(open.Account.Id);
-        if (composer != open) return;
         var id = open.Session.Current.Id;
+        // A settings error must not hide a missing or already sent draft.
+        _ = Run(() => ShowSender(open));
+        var issues = await mail.DeliveryIssues(open.Account.Id);
+        if (composer != open || id != open.Session.Current.Id) return;
         string text;
         Button[] actions = [];
         switch (issues.Draft(id))
@@ -376,6 +388,53 @@ internal sealed partial class Workspace
         }
         if (actions.Length > 0) open.Trouble.Children.Add(Line(actions));
         if (inside) Enter(open.Body);
+    }
+
+    // A draft keeps its address when the mailbox may no longer send from it. Only a click here makes a copy with the primary address.
+    private async Task ShowSender(Editing open)
+    {
+        var id = open.Session.Current.Id;
+        bool gone = await open.Session.SenderGone(open.Account);
+        // Showing the same words again would make a screen reader repeat them.
+        if (composer != open || id != open.Session.Current.Id || gone == open.SenderNote.IsOpen) return;
+        bool inside = HasFocus(open.SenderNote);
+        Say(open.SenderNote, gone ? $"This mailbox can no longer send from {open.Session.Sender}." : "", InfoBarSeverity.Warning,
+            gone ? Action("Copy to " + open.Account.Email, "Keep the original and copy without a schedule, reminder or tracking to " + open.Account.Email, () => CopyFromPrimary(open)) : null);
+        if (inside && !gone) Enter(open.Body);
+    }
+
+    // Opens the copy for another look. Nothing is sent, and the original stays in Drafts with its address.
+    private async Task CopyFromPrimary(Editing open)
+    {
+        if (finishing || composer != open) return;
+        finishing = true;
+        open.Pane.IsEnabled = false;
+        var store = mail;
+        var id = open.Session.Current.Id;
+        bool Here() => !closing && store == mail && composer == open && open.Session.Current.Id == id;
+        Draft? copy = null;
+        try
+        {
+            copy = await open.Session.CopyFromPrimary(open.Account);
+            if (!Here()) return;
+            await Edit(copy, open.Origin, here: Here, sender: open.Account.Email, copying: open);
+            if (composer?.Session.Current.Id == copy.Id)
+                Notify($"This copy sends from {open.Account.Email}. It has no send time, reminder or tracking. The original is still in Drafts.");
+            else if (Here()) Notify("The copy is in Drafts.");
+        }
+        catch (Exception ex) when (copy != null && Here() && ex is not (OperationCanceledException or ObjectDisposedException))
+        {
+            Notify("The copy is in Drafts, but couldn’t open. " + Explain(ex), InfoBarSeverity.Warning);
+        }
+        finally
+        {
+            finishing = false;
+            if (composer == open)
+            {
+                open.Pane.IsEnabled = true;
+                if (!closing) open.Body.Focus(FocusState.Programmatic);
+            }
+        }
     }
 
     // Sent once, returned to editing, and then found at the provider after all.
@@ -414,10 +473,10 @@ internal sealed partial class Workspace
     }
 
     // Text is saved while it is typed, so leaving a draft keeps it. False means it could not be saved and stays open.
-    private async Task<bool> Leave(Func<bool>? current = null)
+    private async Task<bool> Leave(Func<bool>? current = null, Editing? copying = null)
     {
         if (composer is not Editing open) return true;
-        if (finishing) return false;
+        if (finishing && open != copying) return false;
         try
         {
             await open.Session.Flush();
@@ -496,7 +555,7 @@ internal sealed partial class Workspace
         open.Session.Capture();
         var draft = open.Session.Current;
         Attachments.Check(draft);
-        var summary = Column(4, Theme.Text("From " + open.Session.Sender), Theme.Text("To " + draft.To));
+        var summary = Column(4, Theme.Text("From " + open.Session.FromLine(open.Account)), Theme.Text("To " + draft.To));
         if (draft.Cc.Length > 0) summary.Children.Add(Theme.Text("Cc " + draft.Cc));
         if (draft.Bcc.Length > 0) summary.Children.Add(Theme.Text("Bcc " + draft.Bcc));
         summary.Children.Add(Theme.Text("Subject " + Named(draft.Subject)));
@@ -511,10 +570,11 @@ internal sealed partial class Workspace
         open.Pane.IsEnabled = false;
         Outgoing item;
         try { item = await open.Session.Queue(draft, asks); }
-        catch
+        catch (Exception e)
         {
             open.Pane.IsEnabled = true;
             open.Body.Focus(FocusState.Programmatic);
+            if (e is MailException { Code: "senderUnavailable" }) _ = Run(() => ShowSender(open));
             throw;
         }
         finally { finishing = false; }

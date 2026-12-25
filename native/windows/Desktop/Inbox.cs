@@ -159,6 +159,7 @@ internal sealed partial class Workspace
         pane = Command("Show reading pane", "\uE90D", "P", TogglePane);
         Fill(tools, [find, Command("New message", "\uE70F", "C", () => Compose(ComposeMode.New)), pane],
         [
+            Command("New message from another address…", "\uE70F", "", () => Compose(ComposeMode.New, true)),
             Command("Refresh", "\uE72C", "F5", Refresh), Command("Search filters…", "\uE71C", "", ChooseFilters),
             Command("Commands and shortcuts", "\uE765", "Ctrl+K", Palette), Command("Settings", "\uE713", "", ShowSettings)
         ]);

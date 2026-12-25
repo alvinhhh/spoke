@@ -36,6 +36,8 @@ internal static class ContractTests
     private static readonly Account Work = new("w", "graph", "sam@work.example", "Sam", ["studio@work.example"], "", false);
     private static readonly Account Home = new("h", "gmail", "sam@home.example", "Sam", [], "", false);
     private static readonly Account Sample = new("s", "gmail", "sam@sample.example", "Sam", [], "", true);
+    // The same mailbox as sample mail, which may use all of its own addresses.
+    private static readonly Account Aliased = Work with { Sample = true };
     private const long Start = 2_000_000_000;
 
     private static Draft NewDraft(string? thread = "t", long revision = 0) =>
@@ -214,7 +216,7 @@ internal static class ContractTests
     {
         string[] codes = ["invalid", "unavailable", "conflict", "uncertain", "wrongAccount", "offline", "unauthorized", "unsent",
             "storage", "internal", "denied", "rateLimited", "chooseSender", "tooLarge", "changed", "suggestionsOff", "snippetName", "snippetText",
-            "originalGone", "originalChanged",
+            "senderUnavailable", "originalGone", "originalChanged",
             "snippetHidden", "snippetLimit", "snippetTaken", "snippetChanged", "snippetGone", "address", "unregistered", "providerBridge",
             "providerClosed", "providerSignIn", "addressInUse", "certificate", "serverNames", "serverUsers", "serverPassword", "serverOffline",
             "serverRefused", "serverDenied", "serverInvalid", "serverUnsupported", "trackingAddress", "trackingBusy", "trackingUnknown", "trackingUnsaved",
@@ -845,7 +847,7 @@ internal static class ContractTests
             return NewDraft(Field<ComposeMode>(r, "mode") is ComposeMode.Reply or ComposeMode.ReplyAll ? "t" : null);
         }));
         string[]? offered = null;
-        var reply = await Composition.Start(mail, Work, ComposeMode.Reply, "t", null, choices =>
+        var reply = await Composition.Start(mail, Aliased, ComposeMode.Reply, "t", null, choices =>
         {
             offered = choices;
             return Task.FromResult<string?>(choices[1]);
@@ -932,11 +934,11 @@ internal static class ContractTests
         int choices = 0;
         Task<string?> Studio(string[] offered) { choices++; return Task.FromResult<string?>(offered[1]); }
         const string studio = "studio@work.example";
-        var fresh = await Composition.Reply(mail, Work, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.New), NoWarning);
+        var fresh = await Composition.Reply(mail, Aliased, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.New), NoWarning);
         That(fresh?.Draft.Id == "d2" && choices == 1 && senders is [null, studio, studio], "A new reply keeps the chosen address");
         choices = 0;
         senders.Clear();
-        var kept = await Composition.Reply(mail, Work, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.Continue), NoWarning);
+        var kept = await Composition.Reply(mail, Aliased, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.Continue), NoWarning);
         That(kept?.Draft.Id == "d1" && choices == 1 && senders is [null, studio, studio], "The second check uses it too");
         senders.Clear();
         fresh = await Composition.Reply(mail, Work, ComposeMode.Reply, "t", studio, NoSender, () => Task.FromResult(SavedReply.New), NoWarning);
@@ -1005,7 +1007,7 @@ internal static class ContractTests
         {
             (choices, shown) = (0, null);
             calls.Clear();
-            return (await Composition.Reply(mail, Work, ComposeMode.ReplyAll, "t", null, offered =>
+            return (await Composition.Reply(mail, Aliased, ComposeMode.ReplyAll, "t", null, offered =>
             {
                 choices++;
                 return Task.FromResult<string?>(offered[1]);

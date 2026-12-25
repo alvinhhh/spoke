@@ -25,7 +25,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo test --locked -p spoke-plan -p spoke-bridge --features spoke-bridge/callback-probe -- probe
-      - run: python3 -B scripts/test_registration.py
+      - run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
       - run: python3 -B native/apple/MailTests/test_benchmark_report.py
 
   apple:
@@ -79,11 +79,19 @@ jobs:
       - run: ./native/windows/build-engine.ps1
       - run: ./native/windows/build.ps1 -CompileOnly
       - run: ./native/windows/build.ps1
+      - name: Verify Windows dependencies against the published files
+        run: |
+          dotnet restore native/windows/Desktop/Spoke.Desktop.csproj -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/windows_package_files.py native/windows/Desktop/bin/package/Spoke-win-x64-development.zip
       - name: Windows desktop smoke test
         shell: powershell
         env:
           SPOKE_DESKTOP_TEST: '1'
         run: ./native/windows/test-desktop.ps1
+      - run: ./native/windows/benchmark.ps1 check
       - run: ./native/windows/benchmark.ps1 compile
       - run: ./native/windows/installer/test.ps1
       - run: ./native/windows/installer/test-registration.ps1 -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll
+      - name: Check keyboard and screen timing on a small synthetic mailbox
+        run: ./native/windows/benchmark.ps1 run -Smoke -Launches 1

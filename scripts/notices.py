@@ -511,7 +511,7 @@ def add_swift(audit):
             continue
         audit.add("swift", item["name"], item["version"], item["license"],
                   [upstream(file) for file in item.get("texts", ())], source=item["source"],
-                  pinned=identity in declared or identity in resolved)
+                  note=item.get("note", ""), pinned=identity in declared or identity in resolved)
 
 
 # Android

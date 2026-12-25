@@ -19,7 +19,10 @@
       "https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/aa95fe1ff49f4c186926c7633e731dc8806f80fa/LICENSE",
       "https://github.com/AzureAD/azure-activedirectory-identitymodel-extensions-for-dotnet/blob/c8f7d87bcda35557a68f6cb9c55856a2ee733856/LICENSE.txt"
     ],
-    "msal-common-android.txt": ["https://github.com/AzureAD/microsoft-authentication-library-common-for-android/blob/v25.1.1/LICENSE"],
+    "msal-common.txt": [
+      "https://github.com/AzureAD/microsoft-authentication-library-common-for-android/blob/v25.1.1/LICENSE",
+      "https://github.com/AzureAD/microsoft-authentication-library-common-for-objc/blob/6690a6aa4210ed84dbaebabdbc84c182ca47b9bc/LICENSE"
+    ],
     "protobuf.txt": ["https://github.com/protocolbuffers/protobuf/blob/v3.10.0/LICENSE"],
     "rust-compiler-builtins.txt": ["https://github.com/rust-lang/rust/blob/1.100.0/library/compiler-builtins/LICENSE.txt"],
     "rust-libm.txt": ["https://github.com/rust-lang/rust/blob/1.100.0/library/compiler-builtins/libm/LICENSE.txt"],
@@ -117,7 +120,8 @@
   "swift": [
     {
       "identity": "microsoft-authentication-library-for-objc", "name": "MSAL", "version": "2.19.2", "apps": ["macos", "ios"],
-      "license": "MIT", "texts": ["microsoft-mit.txt"],
+      "license": "MIT", "texts": ["microsoft-mit.txt", "msal-common.txt"],
+      "note": "Includes IdentityCore at 6690a6aa4210ed84dbaebabdbc84c182ca47b9bc.",
       "source": "https://github.com/AzureAD/microsoft-authentication-library-for-objc"
     },
     {
@@ -197,8 +201,8 @@
       "note": "Contains interfaces from Chromium."
     },
     "maven:com.microsoft.identity.client:msal": {"texts": ["microsoft-mit.txt"]},
-    "maven:com.microsoft.identity:common": {"texts": ["msal-common-android.txt"]},
-    "maven:com.microsoft.identity:common4j": {"texts": ["msal-common-android.txt"]},
+    "maven:com.microsoft.identity:common": {"texts": ["msal-common.txt"]},
+    "maven:com.microsoft.identity:common4j": {"texts": ["msal-common.txt"]},
     "maven:org.jetbrains.kotlin:kotlin-stdlib": {
       "contains": ["BSD-3-Clause", "BSL-1.0"], "texts": ["kotlin-threetenbp.txt", "kotlin-boost.txt"],
       "note": "Parts of kotlin.time derive from ThreeTen and parts of kotlin.math from Boost."
@@ -236,18 +240,6 @@
         "https://learn.microsoft.com/en-us/legal/windows-sdk/license",
         "https://github.com/dotnet/core/blob/main/license-information-windows.md"
       ]
-    },
-    {
-      "id": "windows-published-files",
-      "apps": ["windows"],
-      "what": "The list comes from NuGet's restore result. A local build output matched it file by file, but lacked the Windows App SDK runtime files. No finished package has been compared.",
-      "links": []
-    },
-    {
-      "id": "msal-framework",
-      "apps": ["macos", "ios"],
-      "what": "MSAL is a prebuilt framework. Its contents have not been compared with its license file.",
-      "links": ["https://github.com/AzureAD/microsoft-authentication-library-for-objc/blob/2.19.2/Package.swift"]
     }
   ]
 }

@@ -17,7 +17,7 @@ Install Rust with rustup, Xcode with command line tools, and XcodeGen. The initi
 ```sh
 scripts/build-rust.sh macos
 SPOKE_SAMPLE=1 scripts/build-apple.sh macos Release
-open target/apple-Release/Build/Products/Release/Spoke.app
+open target/apple-sample-Release/Build/Products/Release/Spoke.app
 ```
 
 This sample uses a temporary mailbox and skips Keychain. Quitting resets the sample, including its drafts. When you launch the ordinary Mac development build, choose **Try sample inbox** for the same temporary store or **Open saved mail** to use the login Keychain and keep drafts between launches. Rebuilding an ad hoc signed copy can cause macOS to ask for access again.

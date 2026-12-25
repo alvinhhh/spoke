@@ -9,7 +9,7 @@ Each app has to carry the license texts of the software inside it. `scripts/noti
 | `notices/reviewed.json` | Facts that no package states, kept by hand with their sources. |
 | `notices/upstream/` | License texts that packages leave out, copied from the projects' own sources. |
 
-Generated on 24 December 2026 with Rust 1.100.0 and .NET 11.0.0, for arm64 on macOS, iOS and Android and x64 on Windows. This is an engineering check, not legal advice.
+Generated on 25 December 2026 with Rust 1.100.0 and .NET 11.0.1, for arm64 on macOS, iOS and Android and x64 on Windows. This is an engineering check, not legal advice.
 
 ## Commands
 
@@ -59,13 +59,19 @@ Eight Google libraries and the Microsoft runtimes are not open source. They are 
 
 The Android build excludes the optional Surface Duo display-mask library because its package contains no license. Check that it stays out of the release dependency report. The Apple build uses the checked-in Swift lockfile. Regenerate it and update the corresponding entries when changing SDK versions.
 
+## Checks against packaged software
+
+For Apple builds that include provider SDKs, `scripts/build-apple.sh` runs [check_msal.py](../scripts/check_msal.py). It compares the [MSAL release](https://github.com/AzureAD/microsoft-authentication-library-for-objc/releases/tag/2.19.2), pinned IdentityCore revision, both licenses and the original framework binary hashes. It checks exported arm64 class names against source declarations, verifies linked library names and compares the embedded framework UUIDs with the selected slices. This does not establish source equivalence for private code in the binary.
+
+For Windows, follow the [ZIP verification steps](../native/windows/README.md#build-the-package). The checker compares packaged dependencies with the restored NuGet archives and the Windows App Runtime MSIX inside its package. It checks the committed notice digest and requires all declared dependencies. `--json` shows file hashes and matching origins. The eight project outputs, including the modified .NET launcher and native mail engine, have separate build and runtime checks.
+
+Run the offline regression tests from the project root with `python3 -B -m unittest discover -s scripts -p 'test_*.py'`.
+
 ## Open items
 
 `open` in `notices/reviewed.json` holds what still needs an answer. Remove an entry once it is settled.
 
 - **Windows, terms for users.** The [Windows App SDK](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License), the [Windows SDK](https://learn.microsoft.com/en-us/legal/windows-sdk/license) and [.NET's `coreclr.dll`](https://github.com/dotnet/core/blob/main/license-information-windows.md) may be passed on only if distributors and users accept terms that protect them at least as much as Microsoft's own. All three licenses also ask the distributor to indemnify Microsoft. The project has no such terms.
-- **Windows, finished package.** Its files have not been compared with the list.
-- **macOS and iOS, MSAL.** It is a prebuilt framework whose contents have not been compared with its license.
 
 Not covered at all: a Windows library built with the GNU toolchain, which contains mingw-w64 and GCC code, and the startup code that Microsoft's linker adds.
 

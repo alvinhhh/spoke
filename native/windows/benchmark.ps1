@@ -253,7 +253,8 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '') {
     foreach ($digest in $Run.build, $Run.fixture) { Assert-That ($digest -cmatch '\A[0-9a-f]{64}\z') 'It does not say what was measured.' }
     $at = $Run.startHost
     Assert-That ((Get-HostKey $at) -ceq (Get-HostKey $Run.endHost)) 'The computer or the window changed during the launch.'
-    Assert-That ([Math]::Abs($at.width - 1100) -le 1 -and $at.singleLine -and -not $at.readingPane) 'The window did not have the standard layout.'
+    $standard = [Math]::Abs($at.width - 1100) -le 1 -or ($Small -and [Math]::Abs($at.width - 960) -le 1)
+    Assert-That ($standard -and $at.singleLine -and -not $at.readingPane) 'The window did not have the standard layout.'
     $moments = $Run.scenario -ceq 'start' ? 'start end' : 'start warm end'
     Assert-That (($Run.memory.ForEach({ $_.at }) -join ' ') -ceq $moments) 'Memory was not recorded.'
 
@@ -493,6 +494,15 @@ function Test-Script {
     $idle = @(Test-Receipt (New-Receipt idle) $true)
     $sync = @(Test-Receipt (New-Receipt sync) $true)
     [void] @(Test-Receipt (New-Receipt start) $true)
+    $smallScreen = New-Receipt start
+    $smallScreen.startHost.width = $smallScreen.endHost.width = 960
+    [void] @(Test-Receipt $smallScreen $true)
+    $smallScreen.smoke = $false
+    $smallScreen.messages = 50000
+    $smallScreen.warmups = 10
+    $smallScreen.rounds = 120
+    $reason = try { [void] @(Test-Receipt $smallScreen $false); 'none' } catch { $_.Exception.Message }
+    Assert-That ($reason.Contains('standard layout')) 'A full run accepted a small test window.'
     $undo = $idle | Where-Object name -CEQ 'undo' | Select-Object -First 1
     $expected = [ordered]@{ received = 1; before = 2; queue = 2; encode = 2; engine = 10; bridge = 4; decode = 2; between = 1; apply = 4; screen = 9 }
     foreach ($phase in $phases) { Assert-That ($undo.$phase -eq $expected[$phase] * 1000000) "Self-test: $phase is $($undo.$phase)." }

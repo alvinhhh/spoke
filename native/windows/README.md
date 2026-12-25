@@ -2,7 +2,7 @@
 
 An unpackaged x64 WinUI 3 app on .NET 11. The interface is C# with native Windows controls. The shared Rust library owns mail state and provider operations.
 
-A [Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/51748954530/job/159977139928) built the MSVC engine and ZIP, passed the native checks, launched the extracted app and reopened sample mail after a restart. That run later failed in the benchmark test host. Notification delivery, saved-account credentials, accessibility and installation still need an interactive Windows PC.
+A [Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/51755360207/job/159997865171) built the MSVC engine and ZIP, passed 126 contract and 154 native checks, opened the corrected quote and restored sample selection after a restart. The portable benchmark checks and unsigned MSIX packaging test passed. Notification delivery, saved-account credentials, accessibility and installation still need an interactive Windows PC.
 
 ## Build the package
 
@@ -12,6 +12,13 @@ The build is written for any system with PowerShell 7.4 or later and the .NET 11
 # Windows x64, with Visual Studio C++ build tools and Rust MSVC
 pwsh -NoProfile -File native/windows/build-engine.ps1
 pwsh -NoProfile -File native/windows/build.ps1
+```
+
+To compare the finished ZIP with the restored NuGet packages and the committed notices, run these additional checks with Python 3.9 or newer.
+
+```sh
+dotnet restore native/windows/Desktop/Spoke.Desktop.csproj -r win-x64
+python -B scripts/windows_package_files.py native/windows/Desktop/bin/package/Spoke-win-x64-development.zip
 ```
 
 | Parameter | Default |

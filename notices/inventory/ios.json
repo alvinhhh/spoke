@@ -2,16 +2,8 @@
   "app": "ios",
   "target": "aarch64-apple-ios",
   "license": "Apache-2.0",
-  "bundle_sha256": "8f9d0bd11b9003d312c73150e4935120cc61a8db93ff8dc12636b459cf30a240",
-  "open": [
-    {
-      "id": "msal-framework",
-      "what": "MSAL is a prebuilt framework. Its contents have not been compared with its license file.",
-      "links": [
-        "https://github.com/AzureAD/microsoft-authentication-library-for-objc/blob/2.19.2/Package.swift"
-      ]
-    }
-  ],
+  "bundle_sha256": "4c9cea52427ab4073bab31a24adac25decc69da9e8fbdc7964a4c188e131c441",
+  "open": [],
   "parts": [
     {"kind": "native", "name": "SQLCipher", "version": "4.14.0", "license": "BSD-3-Clause", "used": "BSD-3-Clause", "note": "Copyright (c) 2008-2026, ZETETIC, LLC", "source": "https://www.zetetic.net/sqlcipher/license/", "texts": ["69ae5d997c788cd0", "a99e30ce1e4a77e2", "1f047ef96b4cb5a2"]},
     {"kind": "native", "name": "SQLite", "version": "3.51.3", "license": "blessing", "used": "blessing", "note": "Part of SQLCipher.", "source": "https://www.sqlite.org/"},
@@ -146,7 +138,7 @@
     {"kind": "swift", "name": "GoogleUtilities", "version": "8.1.6", "license": "Apache-2.0 AND MIT", "used": "Apache-2.0 AND MIT", "source": "https://github.com/google/GoogleUtilities", "texts": ["0ffddef9e48f8a09", "9aa4903cf7835a02"]},
     {"kind": "swift", "name": "GTMAppAuth", "version": "6.1.0", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/GTMAppAuth", "texts": ["0ffddef9e48f8a09"]},
     {"kind": "swift", "name": "GTMSessionFetcher", "version": "5.3.1", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/gtm-session-fetcher", "texts": ["0ffddef9e48f8a09"]},
-    {"kind": "swift", "name": "MSAL", "version": "2.19.2", "license": "MIT", "used": "MIT", "source": "https://github.com/AzureAD/microsoft-authentication-library-for-objc", "texts": ["50da1661589023a2"]},
+    {"kind": "swift", "name": "MSAL", "version": "2.19.2", "license": "MIT", "used": "MIT", "note": "Includes IdentityCore at 6690a6aa4210ed84dbaebabdbc84c182ca47b9bc.", "source": "https://github.com/AzureAD/microsoft-authentication-library-for-objc", "texts": ["50da1661589023a2", "4ba5a40d46aac411"]},
     {"kind": "swift", "name": "RecaptchaInterop", "version": "101.0.0", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/interop-ios-for-google-sdks", "texts": ["0ffddef9e48f8a09"]}
   ]
 }

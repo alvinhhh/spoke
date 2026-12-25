@@ -22,6 +22,8 @@ def check(platform, configuration, env, app=None):
     reverse = env.get("SPOKE_GOOGLE_REVERSE_ID", "")
     team = env.get("DEVELOPMENT_TEAM", "")
     require(distribution in ("0", "1"), "SPOKE_DISTRIBUTION must be 0 or 1.")
+    for flag in ("SPOKE_SAMPLE", "SPOKE_BENCHMARK"):
+        require(env.get(flag, "0") in ("0", "1"), f"{flag} must be 0 or 1.")
     probe = env.get("SPOKE_CALLBACK_PROBE", "0")
     require(probe in ("0", "1"), "SPOKE_CALLBACK_PROBE must be 0 or 1.")
     if probe == "1":
@@ -39,7 +41,15 @@ def check(platform, configuration, env, app=None):
         require(google and microsoft, "Both public OAuth client IDs are required for distribution.")
         require(team, "Provide the signing team's public DEVELOPMENT_TEAM identifier.")
     if env.get("SPOKE_SAMPLE", "0") == "1":
-        require(not registered, "The standalone sample cannot use sign-in SDKs.")
+        require(platform == "macos" and env.get("SPOKE_APPLE_SPEC", "project.yml") == "project.yml"
+                and env.get("SPOKE_BENCHMARK", "0") == "0",
+                "The standalone sample requires the macOS development project without benchmarks.")
+        if app is not None:
+            bundle = Path(app) / "Contents"
+            info = plistlib.loads((bundle / "Info.plist").read_bytes())
+            require(info.get("CFBundleIdentifier") == "org.spoke.mail.sample"
+                    and info.get("CFBundleExecutable") == "Spoke" and (bundle / "MacOS/Spoke").is_file(),
+                    "Expected the standalone Spoke sample.")
     if not registered:
         require(not (google or microsoft or reverse), "OAuth settings require SPOKE_APPLE_SPEC=registered.yml.")
         return

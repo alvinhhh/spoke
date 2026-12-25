@@ -41,6 +41,29 @@ class RegistrationTests(unittest.TestCase):
                 check(platform, "Debug", env)
         check("macos", "Debug", {"SPOKE_SAMPLE": "1"})
 
+    def test_sample_requires_its_own_mac_build(self):
+        sample = {"SPOKE_SAMPLE": "1"}
+        for platform, overrides in [
+            ("ios", {}), ("test", {}), ("macos", {"SPOKE_BENCHMARK": "1"}),
+            ("macos", {"SPOKE_APPLE_SPEC": "custom.yml"}), ("macos", {"SPOKE_SAMPLE": "true"}),
+            ("macos", {"SPOKE_SAMPLE": ""}), ("macos", {"SPOKE_BENCHMARK": "yes"}),
+        ]:
+            with self.subTest(platform=platform, overrides=overrides), self.assertRaises(ValueError):
+                check(platform, "Release", {**sample, **overrides})
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / "Contents"
+            (bundle / "MacOS").mkdir(parents=True)
+            (bundle / "MacOS/Spoke").touch()
+            for identifier in ("org.spoke.mail", "org.spoke.mail.sample"):
+                (bundle / "Info.plist").write_bytes(plistlib.dumps({
+                    "CFBundleIdentifier": identifier, "CFBundleExecutable": "Spoke",
+                }))
+                if identifier.endswith(".sample"):
+                    check("macos", "Release", sample, directory)
+                else:
+                    with self.assertRaises(ValueError):
+                        check("macos", "Release", sample, directory)
+
     def test_distribution_excludes_test_modes(self):
         for platform, config in (("simulator", "Release"), ("macos", "Debug"), ("test", "Release")):
             with self.subTest(platform=platform), self.assertRaises(ValueError):

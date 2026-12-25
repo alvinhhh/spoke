@@ -9790,7 +9790,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-Text 76: msal-common-android license
+Text 76: msal-common license
 ------------------------------------------------------------------------
 
     MIT License

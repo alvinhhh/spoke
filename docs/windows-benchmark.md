@@ -2,7 +2,7 @@
 
 How to measure Spoke for Windows on 50,000 synthetic messages, and what the numbers mean. The mailbox, the names and the sync are those of the [core benchmark](benchmark.md).
 
-**Status, 24 December 2026:** this benchmark has never run on Windows, and this page has no results. It was written on a Mac. There, only the self-test of the script ran, and its launches were tried with a stand-in program. That says nothing about the app or its speed.
+The [Windows Server 2025 checks](https://github.com/alvinhhh/spoke/actions/runs/51755360207/job/159997865171) built the benchmark and passed its portable picture and list tests. An interactive timing run on a Windows PC is still required.
 
 ## What is timed
 
@@ -46,7 +46,7 @@ The targets are about `visible`. For an archive and its undo, `stored` must meet
 
 An archived row leaves before the engine answers. An archive therefore has only `received`, `apply` and `screen`.
 
-**Typed search cannot meet its target yet.** WinUI's search field reports a change 150 ms after the last letter, according to its published source, and the app waits 170 ms more. The engine is asked after 320 ms at the earliest. The benchmark measures this and does not go around it.
+WinUI's AutoSuggestBox coalesces edits before raising TextChanged. The app submits that event to the engine immediately. The typed search measurement includes the control’s own wait.
 
 ## Workload
 
@@ -60,7 +60,7 @@ Before an input the app is at rest, and a random pause with a mean of 30 ms pass
 
 ## Run
 
-The PC needs an x64 processor, PowerShell 7, the .NET 11 SDK, Rust and a screen with room for a window of 1140 by 640 at its scaling. Connect the power supply, choose an English keyboard layout, turn on Do not disturb and close other programs. Then leave the computer alone. A window in front, a pointer over the app or a missed key ends the launch.
+The PC needs an x64 processor, PowerShell 7, the .NET 11 SDK, Rust and a screen with room for a window of 1140 by 640 at its scaling. The 800-message smoke test can also use a 960-wide window on smaller screens. Connect the power supply, choose an English keyboard layout, turn on Do not disturb and close other programs. Then leave the computer alone. A window in front, a pointer over the app or a missed key ends the launch.
 
 ```powershell
 pwsh native/windows/benchmark.ps1 run -Smoke -Launches 1   # do the steps work?
@@ -92,7 +92,7 @@ The reader refuses a receipt with a missing attempt, a wrong order, a contradict
 - Every p95 is below its limit in each of these groups.
 - The computer was not on battery, saving power, used remotely, under a debugger, emulating x64 or a virtual machine. Animations were on, and other programs used at most 20% of the processor.
 
-Whether an attempt met a page comes from `commitStartNs` and `commitEndNs` of the engine. They must be on the clock of the app, which is `QueryPerformanceCounter`. An engine that reports 0 leaves this unknown, and `-RequireTargets` fails. `uptime_ns` in [`benchmark.rs`](../crates/core/src/benchmark.rs) still does so on Windows.
+Whether an attempt met a page comes from `commitStartNs` and `commitEndNs` of the engine. They must be on the clock of the app, which is `QueryPerformanceCounter`. An engine that reports 0 leaves this unknown, and `-RequireTargets` fails. The [Rust timer](../crates/core/src/benchmark.rs) converts the same Windows performance counter to nanoseconds.
 
 A percentile is the value at rank ⌈95 × n / 100⌉, without interpolation. Warm-ups are only in the CSV file.
 

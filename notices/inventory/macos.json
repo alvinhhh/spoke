@@ -2,16 +2,8 @@
   "app": "macos",
   "target": "aarch64-apple-darwin",
   "license": "Apache-2.0",
-  "bundle_sha256": "cc7a376f749bc22318059787874cbbc5d33ac4a8f52f37419a4f3a44632c415f",
-  "open": [
-    {
-      "id": "msal-framework",
-      "what": "MSAL is a prebuilt framework. Its contents have not been compared with its license file.",
-      "links": [
-        "https://github.com/AzureAD/microsoft-authentication-library-for-objc/blob/2.19.2/Package.swift"
-      ]
-    }
-  ],
+  "bundle_sha256": "80fdee12dfa50e2c67bd96656e8d27579067bd4057de661d73eb42c21b4b7a65",
+  "open": [],
   "parts": [
     {"kind": "native", "name": "SQLCipher", "version": "4.14.0", "license": "BSD-3-Clause", "used": "BSD-3-Clause", "note": "Copyright (c) 2008-2026, ZETETIC, LLC", "source": "https://www.zetetic.net/sqlcipher/license/", "texts": ["69ae5d997c788cd0", "a99e30ce1e4a77e2", "1f047ef96b4cb5a2"]},
     {"kind": "native", "name": "SQLite", "version": "3.51.3", "license": "blessing", "used": "blessing", "note": "Part of SQLCipher.", "source": "https://www.sqlite.org/"},
@@ -208,6 +200,6 @@
     {"kind": "std", "name": "object", "version": "0.39.1", "license": "Apache-2.0 OR MIT", "used": "Apache-2.0", "source": "https://github.com/gimli-rs/object", "texts": ["0ffddef9e48f8a09"], "pinned": false},
     {"kind": "std", "name": "rustc-demangle", "version": "0.1.28", "license": "MIT/Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/rust-lang/rustc-demangle", "texts": ["0ffddef9e48f8a09"], "pinned": false},
     {"kind": "std", "name": "std", "version": "1.100.0", "license": "MIT OR Apache-2.0", "used": "Apache-2.0 AND MIT AND Apache-2.0 WITH LLVM-exception AND Unicode-3.0", "note": "Includes compiler-builtins, libm and Unicode character tables, which carry their own licenses.", "source": "https://github.com/rust-lang/rust/tree/1.100.0/library", "texts": ["0ffddef9e48f8a09", "202b023c381ca3ea", "d6ef68a38b1b79c8", "49ecbe41bbc86dc1"], "pinned": false},
-    {"kind": "swift", "name": "MSAL", "version": "2.19.2", "license": "MIT", "used": "MIT", "source": "https://github.com/AzureAD/microsoft-authentication-library-for-objc", "texts": ["50da1661589023a2"]}
+    {"kind": "swift", "name": "MSAL", "version": "2.19.2", "license": "MIT", "used": "MIT", "note": "Includes IdentityCore at 6690a6aa4210ed84dbaebabdbc84c182ca47b9bc.", "source": "https://github.com/AzureAD/microsoft-authentication-library-for-objc", "texts": ["50da1661589023a2", "4ba5a40d46aac411"]}
   ]
 }

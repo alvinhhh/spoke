@@ -2,7 +2,7 @@
   "app": "android",
   "target": "aarch64-linux-android",
   "license": "Apache-2.0",
-  "bundle_sha256": "8fd81031d7259b9bd1c48673742289d10175ec60602a0dd525b4c495ba1a8d6b",
+  "bundle_sha256": "c57d2eec0e1d3ed9e53a9014956fa6a57ee1f6758e96c2a7b469d7aecfbb5ec7",
   "open": [],
   "parts": [
     {"kind": "source", "name": "Material Icons", "license": "Apache-2.0", "used": "Apache-2.0", "note": "Icon outlines in Symbols.kt.", "source": "https://github.com/google/material-design-icons", "texts": ["0ffddef9e48f8a09"]},

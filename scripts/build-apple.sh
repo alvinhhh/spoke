@@ -7,6 +7,9 @@ spec="${SPOKE_APPLE_SPEC:-project.yml}"
 python3 ../../scripts/apple_registration.py "$platform" "$config"
 xcodegen generate --spec "$spec"
 derived="../../target/apple-$config"
+if [ "${SPOKE_SAMPLE:-0}" = 1 ]; then
+  derived="../../target/apple-sample-$config"
+fi
 if [ "${SPOKE_BENCHMARK:-0}" = 1 ]; then
   derived="../../target/apple-benchmark-$config"
 fi
@@ -59,11 +62,15 @@ case "$platform" in
   *) echo "Expected macos, simulator, ios or test" >&2; exit 2 ;;
 esac
 
-if [ "$spec" = registered.yml ] && [ "$platform" != test ]; then
+if [ "${SPOKE_SAMPLE:-0}" = 1 ]; then
+  python3 ../../scripts/apple_registration.py "$platform" "$config" "$derived/Build/Products/$config/Spoke.app"
+elif [ "$spec" = registered.yml ] && [ "$platform" != test ]; then
   case "$platform" in
     macos) suffix= ;;
     simulator) suffix=-iphonesimulator ;;
     ios) suffix=-iphoneos ;;
   esac
-  python3 ../../scripts/apple_registration.py "$platform" "$config" "$derived/Build/Products/$config$suffix/Spoke.app"
+  app="$derived/Build/Products/$config$suffix/Spoke.app"
+  python3 ../../scripts/apple_registration.py "$platform" "$config" "$app"
+  python3 ../../scripts/check_msal.py "$derived/SourcePackages" --platform "$platform" --app "$app"
 fi

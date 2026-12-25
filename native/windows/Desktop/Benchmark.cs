@@ -92,7 +92,7 @@ internal sealed partial class Workspace
         private sealed record Sample(string Name, int Serial, int Trial, string Target, long StartNs, long ReceivedNs, long DrawnNs, long HiddenNs,
             long VisibleNs, long SettledNs, int Copies, int Ink, double Alike, bool Returned, Step[] Calls);
 
-        private const double Width = 1100, Height = 640, Column = 360, Slide = 12;
+        private const double Width = 1100, SmokeWidth = 960, Height = 640, Column = 360, Slide = 12;
         private const int Warm = 10, Rounds = 120, SmokeWarm = 2, SmokeRounds = 3, Start = -100;
         private readonly Workspace app;
         private readonly BenchmarkRun run = BenchmarkRun.Current;
@@ -122,9 +122,11 @@ internal sealed partial class Workspace
             var area = DisplayArea.Primary.WorkArea;
             app.AppWindow.Move(new PointInt32(area.X, area.Y));
             double scale = screen.Scale;
-            app.AppWindow.ResizeClient(new SizeInt32((int)(Width * scale), (int)(Height * scale)));
-            if (area.Width < (Width + 40) * scale || area.Height < Height * scale)
-                failed = $"The screen has no room for a window of {Width} by {Height}.";
+            // The small workflow check also runs on virtual desktops with a 1024 px screen.
+            double width = run.Smoke && area.Width < (Width + 40) * scale ? SmokeWidth : Width;
+            app.AppWindow.ResizeClient(new SizeInt32((int)(width * scale), (int)(Height * scale)));
+            if (area.Width < (width + 40) * scale || area.Height < Height * scale)
+                failed = $"The screen has no room for a window of {width} by {Height}.";
             BenchmarkScreen.MovePointer(area.X + area.Width - 1, area.Y + area.Height - 1);
             app.root.Loaded += (_, _) => loaded = BenchmarkClock.Now;
             app.root.PreviewKeyDown += (_, e) =>

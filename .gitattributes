@@ -1,0 +1,2 @@
+# Package verification compares these bytes on all build hosts.
+notices/*/ThirdPartyNotices.txt text eol=lf

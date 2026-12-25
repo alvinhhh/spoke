@@ -156,6 +156,16 @@ impl Context {
         Ok(())
     }
 
+    /// Use the reduced text already selected for this request. Refetching
+    /// the message later could disclose withheld lines or a newer revision.
+    pub(crate) fn excerpts(&self) -> Vec<serde_json::Value> {
+        self.sources
+            .iter()
+            .zip(&self.mail)
+            .map(|(id, quote)| serde_json::json!({"id": id, "own": quote.own, "text": quote.text}))
+            .collect()
+    }
+
     pub fn prompt(&self, order: &Order) -> String {
         let mut out = String::from(match order.task {
             Task::Write => match self.mail.last().map(|last| last.own) {

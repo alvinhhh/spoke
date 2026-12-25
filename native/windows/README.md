@@ -58,6 +58,7 @@ The inbox is one list under date headings. A click or Enter opens a conversation
 | Ctrl+Enter | Send |
 | Ctrl+Shift+K | Insert a snippet |
 | Ctrl+Shift+M | Ask a model in a sample draft |
+| Ctrl+Shift+L | Write on this PC in a [packaged install](../../docs/device-model.md) |
 | F5, F6 | Refresh, next area of the window |
 | Ctrl+K or ? | All commands with their keys |
 

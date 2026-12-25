@@ -178,7 +178,12 @@ internal static class LibraryTests
         That(filled.Length > 0, "The store is on disk");
         foreach (var path in filled)
         {
-            var bytes = await File.ReadAllBytesAsync(path);
+            // Keep the engine open so the live WAL and shared memory are checked too.
+            // File.ReadAllBytesAsync denies the write access SQLite already holds on Windows.
+            await using var file = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var bytes = new byte[checked((int)file.Length)];
+            await file.ReadExactlyAsync(bytes);
             foreach (var word in words)
                 That(bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(word)) < 0 && bytes.AsSpan().IndexOf(Encoding.Unicode.GetBytes(word)) < 0,
                     $"{word} is encrypted in {Path.GetFileName(path)}");

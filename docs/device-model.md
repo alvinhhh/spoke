@@ -1,6 +1,14 @@
 # Writing with the model on this device
 
-Lets the user draft, shorten, expand, translate or change the tone of a message with a model that runs on their own device. Spoke uses Apple Intelligence for this on macOS and iOS. The engine decides what the model may read and checks what comes back. The app runs the model. There is no online fallback, and nothing is saved or sent without the user.
+Spoke can draft, shorten, expand, translate and change the tone of a message with a model on the device. The Rust engine selects the input and checks the answer. The operating system runs the model. A suggestion can only replace the message body after review. Editing or canceling preserves the current draft. No online model is used as a fallback.
+
+On supported Macs and iPhones, the app uses Apple Intelligence through Foundation Models. It needs the on-device model to be available for the current device, region and language.
+
+On Windows, install the MSIX on an [eligible Windows 11 PC](https://learn.microsoft.com/en-us/windows/ai/apis/phi-silica). The ZIP has no package identity, so it omits this command. The package declares [systemAIModels](https://learn.microsoft.com/en-us/windows/ai/apis/get-started). Open the composer and choose **Write on this PC** (Ctrl+Shift+L). If the model is missing, Spoke asks before requesting the installation from Windows. This step requires a download and does not read a draft. Mailbox consent is a separate choice in Settings or on first use.
+
+Before generation, check the exact instructions and prompt. Spoke creates a new Phi Silica context for each request. It uses the default system filters, waits for a complete response and discards partial results. Editing cancels generation. Check the editable answer, warnings, original message and source excerpts before choosing **Replace message**. When the system supplies a [Windows AI text watermark](https://learn.microsoft.com/en-us/windows/ai/apis/text-watermarking), the engine checks the visible answer for changes to amounts and other details, then keeps one marker at its end. A marker cannot be used as proof of authorship.
+
+Android currently offers local rules, selected writing examples and templates. The [ML Kit GenAI terms](https://developers.google.com/ml-kit/genai-terms) limit use in apps likely to be accessed by people under 18 and require disclosures about metrics. Spoke is a general mail client, so these builds omit that SDK.
 
 Every request is `{"op":"deviceModel","action":…}` and follows [bindings.md](bindings.md). The commands work on every system. Whether there is a model is for the app to find out.
 
@@ -22,7 +30,7 @@ Every request is `{"op":"deviceModel","action":…}` and follows [bindings.md](b
 | changeTone | The user's text | The tone. Required. |
 | translate | The user's text | The language. Required. |
 
-A Request is {requestId:String,instructions:String,prompt:String,sourceIds:String[],omitted:Int,withheld:Int,shortened:Bool,expiresAt:Long}. Give `instructions` and `prompt` to the model unchanged. `sourceIds` names the messages it can read, oldest first. `omitted` counts the other messages in the conversation. `withheld` counts lines left out because they look like credentials. `shortened` means that the newest message was too long to use in full.
+A request contains `requestId`, `accountId`, `draftId`, nullable `threadId`, `instructions`, `prompt`, `sourceIds`, `sources`, `omitted`, `withheld`, `shortened` and `expiresAt` (Unix seconds). Each source has an `id`, an `own` flag and the exact reduced `text` used in this request. Show these excerpts in review. Never replace them with another message lookup. Give `instructions` and `prompt` to the model unchanged. `sourceIds` names the messages it can read, oldest first. `omitted` counts the other messages in the conversation. `withheld` counts lines left out because they look like credentials. `shortened` means that the newest message was too long to use in full.
 
 A Proposal is {proposalId:String,text:String,message:String,sourceIds:String[],revision:Long,expiresAt:Long,warnings:Warning[]}, the shape of other suggestions plus `warnings`. `message` is what the model wrote. `text` is the whole body, with the draft's signature and quoted mail kept.
 
@@ -41,7 +49,7 @@ Warnings find only what they know to look for. Show them as things to check, and
 
 ## Flow
 
-1. In settings, the user turns it on for an account with `consent`. This is the only consent it needs. Say that the model runs on the device and which text it reads.
+1. Explain which text the model reads and where it runs. The user enables it for one mailbox with `consent`.
 2. The user picks a task in the composer. Call `begin` with the draft on screen, saved or not.
 3. Give the request to the model. If it fails or the user stops it, call `cancel`. Text that is still arriving is not checked yet, so don't offer to use it.
 4. When the model is done, call `finish` with its whole answer and the draft on screen. Show `message` beside the user's draft, with the warnings and the messages it is based on. The user may edit it.

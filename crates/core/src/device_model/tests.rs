@@ -374,6 +374,47 @@ fn a_follow_up_is_not_an_answer() {
 }
 
 #[test]
+fn review_contains_only_the_reduced_text_used_to_write_this_draft() {
+    let app = App::new();
+    app.deliver(vec![
+        mail(
+            "first",
+            0,
+            "Please review USD 800.\nYour password is hidden-for-review",
+        ),
+        mail(
+            "last",
+            1,
+            "Correction: USD 650.\nSee https://paper.example/private-page",
+        ),
+    ]);
+    let draft = app.reply("plans");
+    let request = app.begin(&draft);
+    assert_eq!(request["accountId"], draft.account_id);
+    assert_eq!(request["draftId"], draft.id);
+    assert_eq!(request["threadId"], "plans");
+    assert_eq!(request["sourceIds"], json!(["first", "last"]));
+    let excerpts = request["sources"].as_array().unwrap();
+    assert_eq!(excerpts.len(), 2);
+    for (index, excerpt) in excerpts.iter().enumerate() {
+        assert_eq!(excerpt["id"], request["sourceIds"][index]);
+        assert_eq!(excerpt["own"], false);
+        let text = excerpt["text"].as_str().unwrap();
+        assert!(text.contains(["USD 800", "USD 650"][index]));
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            assert!(
+                request["prompt"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("> {line}"))
+            );
+        }
+    }
+    assert!(!request.to_string().contains("hidden-for-review"));
+    assert!(!request.to_string().contains("private-page"));
+}
+
+#[test]
 fn long_conversations_and_messages_stay_within_the_limit() {
     let app = App::new();
     let size = |request: &Value| request["prompt"].as_str().unwrap().chars().count();
@@ -482,6 +523,36 @@ fn quoted_mail_goes_and_answers_between_the_lines_stay() {
         prompt.contains("\n> Yes, that works.\n\nQuoted lines"),
         "{prompt}"
     );
+}
+
+#[test]
+fn windows_text_marks_do_not_split_prices_or_carry_other_hidden_text() {
+    let app = App::new();
+    app.deliver(vec![mail("only", 0, "The total is $650.")]);
+    let draft = app.reply("plans");
+    let mark = "\u{200b}\u{034f}\u{2060}\u{200b}";
+    let answer = format!("The{mark} total is $8{mark}00.\u{202e}");
+    let proposal = app.finish(&app.begin(&draft), &draft, &answer).unwrap();
+    assert_eq!(proposal["message"], format!("The total is $800.{mark}"));
+    assert_eq!(
+        proposal["warnings"],
+        json!([{"kind":"amount","text":"$800"}])
+    );
+    let saved = app.check(&proposal, &draft).unwrap();
+    assert!(
+        saved["body"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("The total is $800.{mark}"))
+    );
+    let plain = app
+        .finish(&app.begin(&draft), &draft, "Thanks.\u{2060}")
+        .unwrap();
+    assert_eq!(plain["message"], "Thanks.");
+    assert!(matches!(
+        app.finish(&app.begin(&draft), &draft, mark),
+        Err(Error::Invalid)
+    ));
 }
 
 #[test]

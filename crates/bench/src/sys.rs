@@ -139,7 +139,7 @@ pub fn evict(path: &Path) -> Option<f64> {
     // SAFETY: the same address and length as the mapping.
     unsafe { libc::munmap(map, length) };
     let held = pages.iter().filter(|page| **page & 1 != 0).count();
-    (dropped && counted).then(|| held as f64 / pages.len() as f64)
+    (dropped && counted).then_some(held as f64 / pages.len() as f64)
 }
 #[cfg(not(unix))]
 pub fn evict(_: &Path) -> Option<f64> {

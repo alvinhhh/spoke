@@ -16,6 +16,7 @@ final class EditorSession: Identifiable {
     var status = ComposerStatus()
     var busy = false
     var source: MailMessage?
+    var deviceSource: SuggestionSource?
     var failure: String?
     var submitted = false
     var inOutbox: Bool { !status.outbox.allowsEditing }
@@ -155,6 +156,8 @@ final class EditorSession: Identifiable {
     }
 
     func cancelSuggestion() {
+        deviceSource = nil
+        source = nil
         deviceWriter.cancel()
         requestID = nil
         if let proposalId {
@@ -236,7 +239,8 @@ final class EditorSession: Identifiable {
     }
 
     func showSource(_ link: SuggestionSource) {
-        source = (proposalSources + deviceWriter.sources).first { $0.id == link.messageId && $0.accountId == account.id && $0.threadId == draft.threadId }
+        source = proposalSources.first { $0.id == link.messageId && $0.accountId == account.id && $0.threadId == draft.threadId }
+        deviceSource = source == nil ? deviceWriter.source(link, for: draft) : nil
     }
 }
 
@@ -358,6 +362,17 @@ struct ComposeHost: View {
         .sheet(item: $session.source) { record in
             SheetFrame("Source", done: { session.source = nil }) {
                 ScrollView { MessageCard(record: record) }.padding()
+            }
+        }
+        .sheet(item: $session.deviceSource) { link in
+            SheetFrame("Source excerpt", done: { session.deviceSource = nil }) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(verbatim: link.label).font(.headline)
+                        Text(verbatim: link.excerpt).textSelection(.enabled)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }.padding()
             }
         }
         .alert("Draft", isPresented: Binding(get: { session.failure != nil }, set: { if !$0 { session.failure = nil } })) {

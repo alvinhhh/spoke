@@ -8,23 +8,23 @@ internal sealed partial class Workspace
 {
     private readonly QuerySlot modelWork = new();
 
-    private static string SourceLimits(ModelPreview preview) =>
-        $"{preview.SourceIds.Length} source messages · {preview.Omitted} omitted · {preview.Withheld} lines withheld" +
-        (preview.Shortened ? " · Latest excerpt shortened" : "");
+    private static string SourceLimits(int count, int omitted, int withheld, bool shortened) =>
+        $"{count} source messages · {omitted} omitted · {withheld} lines withheld" +
+        (shortened ? " · Latest excerpt shortened" : "");
 
     // Only the excerpts approved with this request. Nothing is read from the mailbox here.
-    private static StackPanel SourceReview(ModelPreview preview)
+    private static StackPanel SourceReview(ModelSource[] sources, int omitted, int withheld, bool shortened)
     {
         var list = Column(8, Theme.Text("Source excerpts", Theme.Strong));
-        if (preview.Sources.Length == 0) list.Children.Add(Theme.Text("No conversation messages were included."));
+        if (sources.Length == 0) list.Children.Add(Theme.Text("No conversation messages were included."));
         else list.Children.Add(Theme.Text("Exact excerpts in the request, oldest first."));
-        list.Children.Add(Theme.Text(SourceLimits(preview)));
-        if (preview.Omitted > 0 || preview.Withheld > 0 || preview.Shortened)
+        list.Children.Add(Theme.Text(SourceLimits(sources.Length, omitted, withheld, shortened)));
+        if (omitted > 0 || withheld > 0 || shortened)
             list.Children.Add(Theme.Text("Text left out can include corrections. Check the conversation too."));
-        for (int i = 0; i < preview.Sources.Length; i++)
+        for (int i = 0; i < sources.Length; i++)
         {
-            var source = preview.Sources[i];
-            bool last = i == preview.Sources.Length - 1;
+            var source = sources[i];
+            bool last = i == sources.Length - 1;
             var title = $"Message {i + 1} · {(source.Own ? "You" : "Correspondent")}{(last ? " · Latest included" : "")}";
             var item = new Expander
             {
@@ -35,6 +35,59 @@ internal sealed partial class Workspace
             list.Children.Add(item);
         }
         return list;
+    }
+
+    private async Task<(ModelTask Task, string Instruction)?> ChooseWritingTask(string title, string destination, string detail)
+    {
+        var task = new ComboBox
+        {
+            Header = "Task", ItemsSource = new[] { "Write", "Shorten", "Expand", "Change tone", "Translate" },
+            SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        var instruction = Input("Instructions (optional)", lines: true);
+        task.SelectionChanged += (_, _) => instruction.Header = (ModelTask)task.SelectedIndex switch
+        {
+            ModelTask.ChangeTone => "Tone", ModelTask.Translate => "Language", _ => "Instructions (optional)"
+        };
+        if (!await Ask(title, ModelPage(Column(12, Theme.Text(destination, Theme.Strong),
+            Theme.Text(detail), task, instruction)), "Preview")) return null;
+        var chosen = (ModelTask)task.SelectedIndex;
+        if (chosen is ModelTask.ChangeTone or ModelTask.Translate && string.IsNullOrWhiteSpace(instruction.Text))
+        {
+            Notify("Enter a tone or language for this task.", InfoBarSeverity.Warning);
+            return null;
+        }
+        return (chosen, instruction.Text.ReplaceLineEndings("\n"));
+    }
+
+    private async Task<(bool Apply, string? Edit)> ReviewWriting(Draft original, string suggested, string text,
+        ModelWarning[] warnings, StackPanel excerpts, string title)
+    {
+        if (!text.StartsWith(suggested, StringComparison.Ordinal)) throw new MailException("invalid");
+        var edited = Input("Proposed message", lines: true);
+        edited.Text = suggested;
+        var review = Column(10, Theme.Text("Check facts and commitments. Warnings can miss errors."));
+        foreach (var warning in warnings)
+        {
+            var kind = warning.Kind switch
+            {
+                "amount" => "amount", "attachment" => "attachment", "commitment" => "commitment",
+                "link" => "link or address", "placeholder" => "placeholder", _ => "detail"
+            };
+            review.Children.Add(ModelText($"Check {kind} · {warning.Text}"));
+        }
+        review.Children.Add(edited);
+        review.Children.Add(excerpts);
+        if (text.Length > suggested.Length)
+        {
+            review.Children.Add(Theme.Text("Retained text", Theme.Strong));
+            review.Children.Add(ModelText(text[suggested.Length..]));
+        }
+        review.Children.Add(Theme.Text("Current message", Theme.Strong));
+        review.Children.Add(ModelText(original.Body.Length == 0 ? "(Empty)" : original.Body));
+        if (!await Ask(title, ModelPage(review), "Replace message", "Keep current", safe: false)) return (false, null);
+        var message = edited.Text.ReplaceLineEndings("\n").TrimEnd();
+        return (true, message == suggested ? null : message);
     }
 
     private async Task AskModel()
@@ -52,25 +105,9 @@ internal sealed partial class Workspace
                 Notify("Set up a model endpoint for this sample mailbox in Settings first.");
                 return;
             }
-            var task = new ComboBox
-            {
-                Header = "Task", ItemsSource = new[] { "Write", "Shorten", "Expand", "Change tone", "Translate" },
-                SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
-            };
-            var instruction = Input("Instructions (optional)", lines: true);
-            task.SelectionChanged += (_, _) => instruction.Header = (ModelTask)task.SelectedIndex switch
-            {
-                ModelTask.ChangeTone => "Tone", ModelTask.Translate => "Language", _ => "Instructions (optional)"
-            };
-            if (!await Ask("Ask a model", ModelPage(Column(12, Theme.Text($"{ProviderName(saved.Endpoint)} · {saved.Endpoint.Model}"),
-                Theme.Text("Use fictional text only. Write can include the subject and conversation excerpts. Other tasks use the message alone."),
-                task, instruction)), "Preview") || !modelWork.Active(source)) return;
-            var chosen = (ModelTask)task.SelectedIndex;
-            if (chosen is ModelTask.ChangeTone or ModelTask.Translate && string.IsNullOrWhiteSpace(instruction.Text))
-            {
-                Notify("Enter a tone or language for this task.", InfoBarSeverity.Warning);
-                return;
-            }
+            var choice = await ChooseWritingTask("Ask a model", $"{ProviderName(saved.Endpoint)} · {saved.Endpoint.Model}",
+                "Use fictional text only. Write can include the subject and conversation excerpts. Other tasks use the message alone.");
+            if (choice is not (var chosen, var instruction) || !modelWork.Active(source) || composer != open) return;
 
             await session.Flush();
             source.Token.ThrowIfCancellationRequested();
@@ -81,11 +118,11 @@ internal sealed partial class Workspace
                 return !closing && composer == open && modelWork.Active(source) && session.Current == original;
             }
 
-            preview = await client.Preview(original, saved, chosen, instruction.Text.ReplaceLineEndings("\n"), source.Token);
+            preview = await client.Preview(original, saved, chosen, instruction, source.Token);
             if (!Current()) { Stale(); return; }
             var content = Destination(open.Account, preview.Endpoint, preview.Loopback);
             content.Children.Add(Theme.Text($"From {session.Sender} · Approval expires {When(preview.ExpiresAt)}"));
-            content.Children.Add(Theme.Text(SourceLimits(preview)));
+            content.Children.Add(Theme.Text(SourceLimits(preview.Sources.Length, preview.Omitted, preview.Withheld, preview.Shortened)));
             content.Children.Add(Theme.Text("Instructions", Theme.Strong));
             content.Children.Add(ModelText(preview.Instructions));
             content.Children.Add(Theme.Text("Prompt", Theme.Strong));
@@ -127,32 +164,10 @@ internal sealed partial class Workspace
             }
             source.Token.ThrowIfCancellationRequested();
             if (!Current()) { Stale(); return; }
-            if (!proposal.Text.StartsWith(proposal.Message, StringComparison.Ordinal)) throw new MailException("invalid");
-            var edited = Input("Proposed message", lines: true);
-            edited.Text = proposal.Message;
-            var review = Column(10, Theme.Text("Check facts and commitments. Warnings can miss errors."));
-            foreach (var warning in proposal.Warnings)
-            {
-                var kind = warning.Kind switch
-                {
-                    "amount" => "amount", "attachment" => "attachment", "commitment" => "commitment",
-                    "link" => "link or address", "placeholder" => "placeholder", _ => "detail"
-                };
-                review.Children.Add(ModelText($"Check {kind} · {warning.Text}"));
-            }
-            review.Children.Add(edited);
-            review.Children.Add(SourceReview(preview));
-            if (proposal.Text.Length > proposal.Message.Length)
-            {
-                review.Children.Add(Theme.Text("Retained text", Theme.Strong));
-                review.Children.Add(ModelText(proposal.Text[proposal.Message.Length..]));
-            }
-            review.Children.Add(Theme.Text("Current message", Theme.Strong));
-            review.Children.Add(ModelText(original.Body.Length == 0 ? "(Empty)" : original.Body));
-            if (!await Ask("Review proposal", ModelPage(review), "Replace message", "Keep current", safe: false)) return;
-            var message = edited.Text.ReplaceLineEndings("\n").TrimEnd();
-            if (!Current() || !await session.ApplyModel(client, original, proposal,
-                message == proposal.Message ? null : message, source.Token)) { Stale(); return; }
+            var review = await ReviewWriting(original, proposal.Message, proposal.Text, proposal.Warnings,
+                SourceReview(preview.Sources, preview.Omitted, preview.Withheld, preview.Shortened), "Review proposal");
+            if (!review.Apply) return;
+            if (!Current() || !await session.ApplyModel(client, original, proposal, review.Edit, source.Token)) { Stale(); return; }
             OfferText(open, original.Body);
             open.Body.Focus(FocusState.Programmatic);
         }

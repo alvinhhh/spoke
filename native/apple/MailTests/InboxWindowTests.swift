@@ -280,15 +280,19 @@ final class InboxWindowTests: XCTestCase {
         let request = SuggestionRequest(draft: original, threadVersion: nil, action: .write, instruction: "Ask about shipping")
         let stream = try writer.propose(request) { session.draft }
         var reviewed = ""
-        var sources = [String]()
+        var sources = [SuggestionSource]()
         for try await event in stream {
             if case let .reviewText(text) = event { reviewed = text }
-            if case let .source(source) = event { sources.append(source.messageId) }
+            if case let .source(source) = event { sources.append(source) }
         }
-        XCTAssertTrue(sources.contains("q2"))
+        let correction = try XCTUnwrap(sources.first { $0.messageId == request.id.uuidString + "/q2" })
+        let shown = try XCTUnwrap(writer.source(correction, for: original))
+        XCTAssertTrue(shown.excerpt.contains("650"))
+        XCTAssertFalse(shown.excerpt.contains("alex@harbor.example"))
         XCTAssertTrue(reviewed.contains("650"))
         XCTAssertEqual(original, session.draft)
         try await writer.check(request.id, snapshot: original, reviewed: MessageBody(original.body).replacingMessage(with: reviewed))
+        XCTAssertNil(writer.source(correction, for: original))
         XCTAssertEqual(original, session.draft)
         XCTAssertTrue(mail.outbox.isEmpty)
         try await mail.allowDevice(false, for: "work")

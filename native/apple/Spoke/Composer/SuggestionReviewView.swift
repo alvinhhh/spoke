@@ -168,7 +168,7 @@ struct SuggestionReviewView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityElement(children: .combine)
-                    .accessibilityHint("Opens the message")
+                    .accessibilityHint("Opens the source")
                 }
             }
         }

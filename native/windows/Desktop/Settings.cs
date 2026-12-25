@@ -182,6 +182,7 @@ internal sealed partial class Workspace
             Action("View", "View inbox achievements for " + account.Email, () => OpenTool(ShowAchievements, account))));
 
         section.Children.Add(await WritingSettings(account, state.LocalAI));
+        if (WindowsWriter.Packaged) section.Children.Add(await OnDeviceSetting(account));
         if (account.Sample) section.Children.Add(await EndpointSetting(account));
         if (account.Sample) section.Children.Add(ChatGptSetting(account));
         return section;

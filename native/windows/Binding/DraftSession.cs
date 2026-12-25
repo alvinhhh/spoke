@@ -266,17 +266,25 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender)
 
     // A model check consumes the proposal but does not save it. Keep normal editing and autosave
     // live while it runs, then compare the controls again before replacing just the reviewed body.
-    public async Task<bool> ApplyModel(Mail.Endpoints endpoints, Draft original, ModelProposal proposal,
-        string? message, CancellationToken ct)
+    public Task<bool> ApplyModel(Mail.Endpoints endpoints, Draft original, ModelProposal proposal,
+        string? message, CancellationToken ct) =>
+        ApplyReview(original, proposal.Text, proposal.Message, message, ct, () => endpoints.Check(original, proposal, message, ct));
+
+    public Task<bool> ApplyDeviceModel(Mail.DeviceModelClient client, Draft original, DeviceModelProposal proposal,
+        string? message, CancellationToken ct) =>
+        ApplyReview(original, proposal.Text, proposal.Message, message, ct, () => client.Check(original, proposal, message, ct));
+
+    private async Task<bool> ApplyReview(Draft original, string text, string suggested, string? message,
+        CancellationToken ct, Func<Task<Draft>> check)
     {
         await writes.WaitAsync(ct);
         try
         {
             Capture();
             if (locked || Current != original) return false;
-            if (!proposal.Text.StartsWith(proposal.Message, StringComparison.Ordinal)) return false;
-            var expected = message == null ? proposal.Text : message + proposal.Text[proposal.Message.Length..];
-            var result = await endpoints.Check(Current, proposal, message, ct);
+            if (!text.StartsWith(suggested, StringComparison.Ordinal)) return false;
+            var expected = message == null ? text : message + text[suggested.Length..];
+            var result = await check();
             Capture();
             if (ct.IsCancellationRequested || Current != original || result.Body != expected ||
                 result.Revision != checked(original.Revision + 1) || result with { Body = original.Body,

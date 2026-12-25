@@ -27,7 +27,11 @@ if ($manifest.Package.Identity.Name -cne $identity.IdentityName -or
     $manifest.Package.Identity.Version -cne $identity.Version -or
     $manifest.Package.Identity.ProcessorArchitecture -cne 'x64' -or
     $app.Executable -cne 'SpokeMail.exe' -or $app.RuntimeBehavior -cne 'packagedClassicApp' -or
-    $app.TrustLevel -cne 'mediumIL' -or $manifest.Package.Capabilities.Capability.Name -cne 'runFullTrust') {
+    $app.TrustLevel -cne 'mediumIL' -or
+    $manifest.Package.Capabilities.ChildNodes.Count -ne 2 -or
+    $manifest.Package.Capabilities.FirstChild.Name -cne 'runFullTrust' -or
+    $manifest.Package.Capabilities.LastChild.Name -cne 'systemAIModels' -or
+    $manifest.Package.Capabilities.LastChild.NamespaceURI -cne 'http://schemas.microsoft.com/appx/manifest/systemai/windows10') {
     throw 'Incorrect desktop application manifest.'
 }
 foreach ($name in 'ab', 'CON', 'Invalid.', 'Bad_Name', 'A/Name', ('a' * 51)) {

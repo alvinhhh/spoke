@@ -61,6 +61,7 @@ internal sealed partial class Workspace
         {
             (VirtualKey.K, false) => Palette,
             (VirtualKey.K, true) when composer != null => InsertSnippet,
+            (VirtualKey.L, true) when composer != null && WindowsWriter.Packaged => WriteOnDevice,
             (VirtualKey.M, true) when composer?.Account.Sample == true => AskModel,
             (VirtualKey.F, false) when !Writing => OpenSearch,
             (VirtualKey.Enter, false) when composer != null => Send,
@@ -163,6 +164,7 @@ internal sealed partial class Workspace
         {
             commands.Insert(0, ("Send this draft", "Ctrl+Enter", Send));
             commands.Insert(1, ("Insert a snippet…", "Ctrl+Shift+K", InsertSnippet));
+            if (WindowsWriter.Packaged) commands.Insert(2, ("Write on this PC…", "Ctrl+Shift+L", WriteOnDevice));
             if (composer.Account.Sample) commands.Insert(2, ("Ask a model…", "Ctrl+Shift+M", AskModel));
             commands.Insert(2, ("Read receipt and tracked image", "", Do(composer.ShowChoices)));
         }

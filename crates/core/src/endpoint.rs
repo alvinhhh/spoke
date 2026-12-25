@@ -191,17 +191,9 @@ impl Service {
                 let context = Context::gather(&live, &order)?;
                 let prompt = context.prompt(&order);
                 let ticket = Ticket::preview(&draft, snapshot, order, &prompt);
-                // Keep the review attached to the exact reduced quotes. Looking
-                // the IDs up again could expose newer or withheld text.
-                let sources: Vec<_> = context
-                    .sources
-                    .iter()
-                    .zip(&context.mail)
-                    .map(|(id, quote)| json!({"id": id, "own": quote.own, "text": quote.text}))
-                    .collect();
                 let reply = json!({
                     "accountId": draft.account_id, "threadId": draft.thread_id,
-                    "draftId": draft.id, "sources": sources,
+                    "draftId": draft.id, "sources": context.excerpts(),
                     "requestId": ticket.id, "expiresAt": ticket.expires,
                     "endpoint": route.endpoint, "endpointId": endpoint_id,
                     "loopback": route.endpoint.local(),

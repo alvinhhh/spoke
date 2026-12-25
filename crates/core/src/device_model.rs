@@ -324,6 +324,8 @@ impl Service {
         let request = Open::new(&live, None, Stage::Writing(order));
         let reply = json!({
             "requestId": request.id,
+            "accountId": draft.account_id, "threadId": draft.thread_id,
+            "draftId": draft.id, "sources": context.excerpts(),
             "instructions": prompt::INSTRUCTIONS,
             "prompt": prompt,
             "sourceIds": context.sources,
@@ -362,9 +364,16 @@ impl Service {
         let Stage::Writing(order) = request.stage else {
             return Err(Error::Unavailable);
         };
-        let message = review::clean(text, &m.account, &order.marker).ok_or(Error::Invalid)?;
+        let mut message = review::clean(text, &m.account, &order.marker).ok_or(Error::Invalid)?;
         // The same mail as in the request, because nothing has changed since.
         let context = Context::gather(&live, &order)?;
+        // Windows AI can mark generated text anywhere, even in the middle of a price.
+        // Review the visible words, then keep one mark without carrying arbitrary hidden text.
+        const WINDOWS_AI_MARK: &str = "\u{200b}\u{034f}\u{2060}\u{200b}";
+        let warnings = review::warnings(&message, &context, &order, !draft.attachments.is_empty());
+        if text.contains(WINDOWS_AI_MARK) {
+            message.push_str(WINDOWS_AI_MARK);
+        }
         let proposal = Open::new(&live, Some(request.id), Stage::Review(message.clone()));
         let reply = json!({
             "proposalId": proposal.id,
@@ -373,7 +382,7 @@ impl Service {
             "sourceIds": context.sources,
             "revision": draft.revision,
             "expiresAt": proposal.expires_at,
-            "warnings": review::warnings(&message, &context, &order, !draft.attachments.is_empty()),
+            "warnings": warnings,
         });
         check(cancel)?;
         self.add(proposal);

@@ -6,7 +6,7 @@ using Spoke.Smoke;
 
 var tests = ContractTests.All.Concat(ServerTests.All).Concat(RuleTests.All).Concat(EndpointTests.All).Concat(TrackingTests.All)
     .Concat(WritingTests.All).Concat(BodyTests.All).Concat(AddressTests.All).Concat(HandoffTests.All)
-    .Concat(ChatGptTests.All).Concat(ReminderAlertTests.All).ToList();
+    .Concat(ChatGptTests.All).Concat(DeviceModelTests.All).Concat(ReminderAlertTests.All).ToList();
 int skipped = 0;
 if (args is [var path] && path != "--contract-only")
 {
@@ -14,7 +14,7 @@ if (args is [var path] && path != "--contract-only")
     NativeLibrary.SetDllImportResolver(typeof(Mail).Assembly, (name, _, _) => name == "spoke" ? NativeLibrary.Load(library) : 0);
     tests.AddRange(LibraryTests.All);
     var engine = File.ReadAllBytes(library);
-    foreach (var (name, op, run) in LibraryTests.Newer.Append(HandoffTests.Newer).Append(ReminderAlertTests.Newer))
+    foreach (var (name, op, run) in LibraryTests.Newer.Append(HandoffTests.Newer).Append(DeviceModelTests.Newer).Append(ReminderAlertTests.Newer))
         if (engine.AsSpan().IndexOf(Encoding.ASCII.GetBytes(op)) >= 0) tests.Add((name, run));
         else
         {

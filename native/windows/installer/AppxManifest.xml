@@ -4,8 +4,9 @@
          xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
          xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
          xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+         xmlns:systemai="http://schemas.microsoft.com/appx/manifest/systemai/windows10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-         IgnorableNamespaces="uap uap10 desktop com rescap">
+         IgnorableNamespaces="uap uap10 desktop com rescap systemai">
   <Identity Name="" Publisher="" Version="" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>Spoke</DisplayName>
@@ -20,6 +21,7 @@
   </Dependencies>
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
+    <systemai:Capability Name="systemAIModels" />
   </Capabilities>
   <Applications>
     <Application Id="Spoke" Executable="SpokeMail.exe"

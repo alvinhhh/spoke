@@ -42,6 +42,8 @@ pwsh -NoProfile -File native/windows/installer/pack.ps1 -Library ./target/x86_64
     -IdentityName Example.Spoke -Publisher 'CN=Example' -PublisherDisplayName Example -Version 1.0.0.0
 ```
 
+The manifest requests full trust for the desktop app and access to the Windows AI models for [optional local writing](device-model.md). Check that the supported Windows SDK accepts the capability and that the app still starts when Windows AI is unavailable. On an eligible PC, test installation, consent, cancellation, editing and refusal with sample mail.
+
 The unsigned result is for signing or submission. Before release, test the signed package on a clean Windows desktop without development tools or a separately installed Windows App Runtime. Check Start activation, WinUI styles, account sign-in, mail sync, handoff, restart, update with account retention and uninstall. Use test accounts and verify where the packaged app stores data. Packaging checks alone cannot establish these behaviors.
 
 ## Direct distribution

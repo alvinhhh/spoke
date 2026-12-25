@@ -134,6 +134,154 @@ final class DeviceWritingTests: XCTestCase {
     }
 }
 
+/// The review is built entirely from the request and its response.
+@MainActor
+final class DeviceSourceTests: XCTestCase {
+    private typealias JSON = [String: Any]
+
+    @MainActor
+    private final class Engine: AccountEngine {
+        var begin: JSON = [
+            "accountId": "work", "draftId": "d", "threadId": "quote", "requestId": "r",
+            "instructions": "Write.", "prompt": "Reply.", "sourceIds": ["z", "a"],
+            "omitted": 0, "withheld": 0, "shortened": false,
+            "sources": [
+                ["id": "z", "own": true, "text": "First question."],
+                ["id": "a", "own": false, "text": "Answer.\n[left out]", "body": "Excluded line.",
+                 "attachments": ["private.pdf"]]
+            ] as [JSON]
+        ]
+        var finish: JSON = [
+            "proposalId": "p", "message": "Thanks.", "text": "Thanks.",
+            "sourceIds": ["z", "a"], "warnings": [String]()
+        ]
+        var calls = [String]()
+        var duringFinish: (() -> Void)?
+
+        func extensionCall<Q: Encodable & Sendable, T: Decodable & Sendable>(_ command: Q, lane: MailEngine.Lane) async throws -> T {
+            let fields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as? JSON
+            let action = try XCTUnwrap(fields?["action"] as? String)
+            calls.append(action)
+            if action == "finish" { duringFinish?() }
+            let answer = action == "begin" ? begin : finish
+            return try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: answer))
+        }
+
+        func extensionPerform<Q: Encodable & Sendable>(_ command: Q, lane: MailEngine.Lane) async throws {}
+    }
+
+    private let engine = Engine()
+    private var draft = ComposeDraft(id: "d", accountId: "work", threadId: "quote", body: "Mine.")
+    private lazy var writer = DeviceWriting(engine: engine, account: "work", model: DeviceModel(check: { nil }) { _, onText in
+        try onText("Thanks.")
+    })
+
+    private func review() async throws -> [SuggestionSource] {
+        let request = SuggestionRequest(draft: draft, threadVersion: nil, action: .write, instruction: "Reply")
+        let stream = try writer.propose(request) { [self] in draft }
+        var links = [SuggestionSource]()
+        for try await event in stream {
+            if case .source(let link) = event { links.append(link) }
+        }
+        return links
+    }
+
+    private func expectConflict(file: StaticString = #filePath, line: UInt = #line) async {
+        do {
+            _ = try await review()
+            XCTFail("Unexpected review", file: file, line: line)
+        } catch { XCTAssertEqual((error as? MailFailure)?.code, "conflict", file: file, line: line) }
+    }
+
+    func testReviewCallsOutAnyGapInTheSourceText() async throws {
+        for key in ["", "omitted", "withheld", "shortened"] {
+            engine.begin["omitted"] = key == "omitted" ? 1 : 0
+            engine.begin["withheld"] = key == "withheld" ? 1 : 0
+            engine.begin["shortened"] = key == "shortened"
+            let request = SuggestionRequest(draft: draft, threadVersion: nil, action: .write, instruction: "Reply")
+            let stream = try writer.propose(request) { [self] in draft }
+            var warnings = [String]()
+            for try await event in stream {
+                if case .question(let warning) = event { warnings.append(warning) }
+            }
+            XCTAssertEqual(warnings.count, key.isEmpty ? 0 : 1)
+            writer.cancel()
+        }
+    }
+
+    func testOnlyTheOrderedExcerptsOpenAndOnlyForThisReview() async throws {
+        let long = String(repeating: "Line.\r\n", count: 100) + "[left out]"
+        var sources = try XCTUnwrap(engine.begin["sources"] as? [JSON])
+        sources[1]["text"] = long
+        engine.begin["sources"] = sources
+        let links = try await review()
+        XCTAssertEqual(engine.calls, ["begin", "finish"])
+        XCTAssertEqual(links.map(\.excerpt), ["First question.", long])
+        XCTAssertEqual(links.map(\.label), ["You · Message 1", "Correspondent · Message 2"])
+        let link = try XCTUnwrap(links.last)
+        XCTAssertEqual(writer.source(link, for: draft)?.excerpt, long)
+        var altered = link
+        altered.excerpt = "Excluded line."
+        XCTAssertNil(writer.source(altered, for: draft))
+        for other in [ComposeDraft(id: "d", accountId: "personal", threadId: "quote", body: draft.body),
+                      ComposeDraft(id: "other", accountId: "work", threadId: "quote", body: draft.body),
+                      ComposeDraft(id: "d", accountId: "work", threadId: "other", body: draft.body),
+                      ComposeDraft(id: "d", accountId: "work", threadId: "quote", body: draft.body, revision: 1),
+                      ComposeDraft(id: "d", accountId: "work", threadId: "quote", body: "Changed.")] {
+            XCTAssertNil(writer.source(link, for: other))
+        }
+        let next = try await review()
+        XCTAssertNil(writer.source(link, for: draft))
+        writer.cancel()
+        let expired = try XCTUnwrap(next.last)
+        XCTAssertNil(writer.source(expired, for: draft))
+    }
+
+    func testMismatchedOrIncompleteExcerptsNeverReachTheModel() async throws {
+        let begin = engine.begin
+        let sources = try XCTUnwrap(begin["sources"] as? [JSON])
+        let bad: [JSON] = [
+            ["accountId": "personal"], ["draftId": "other"], ["threadId": "other"],
+            ["omitted": -1], ["withheld": -1], ["instructions": ""], ["prompt": ""],
+            ["sources": Array(sources.reversed())], ["sources": [sources[0]]],
+            ["sources": [sources[0], sources[0]], "sourceIds": ["z", "z"]],
+            ["sources": [sources[0], ["id": "a", "own": false, "text": " \n"] as JSON]]
+        ]
+        writer = DeviceWriting(engine: engine, account: "work", model: DeviceModel(check: { nil }) { _, _ in
+            XCTFail("Invalid source metadata reached the model")
+        })
+        for replacement in bad {
+            engine.begin = begin.merging(replacement) { _, new in new }
+            await expectConflict()
+        }
+        draft.threadId = nil
+        engine.begin = begin
+        engine.begin["threadId"] = nil
+        await expectConflict()
+        XCTAssertEqual(engine.calls, Array(repeating: "begin", count: bad.count + 1))
+    }
+
+    func testWritingWithoutAThreadNeedsNoSource() async throws {
+        draft.threadId = nil
+        engine.begin["threadId"] = nil
+        engine.begin["sources"] = [JSON]()
+        engine.begin["sourceIds"] = [String]()
+        engine.finish["sourceIds"] = [String]()
+        let links = try await review()
+        XCTAssertTrue(links.isEmpty)
+    }
+
+    func testFinishMustMatchTheRequestAndCurrentDraft() async {
+        for ids in [["a", "z"], ["z"], ["z", "a", "b"], ["z", "z"]] {
+            engine.finish["sourceIds"] = ids
+            await expectConflict()
+        }
+        engine.finish["sourceIds"] = ["z", "a"]
+        engine.duringFinish = { [unowned self] in draft.revision += 1 }
+        await expectConflict()
+    }
+}
+
 /// The same for local templates, with the library's own rules in place of a model.
 @MainActor
 final class TemplateWritingTests: XCTestCase {

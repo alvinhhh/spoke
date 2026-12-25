@@ -62,6 +62,20 @@ extension Workspace {
 final class DeviceWriting {
     private struct Prompt: Decodable, Sendable {
         let requestId, instructions, prompt: String
+        let accountId, draftId: String
+        let threadId: String?
+        let sourceIds: [String]
+        let sources: [Endpoint.Source]
+        let omitted, withheld: Int
+        let shortened: Bool
+
+        func fits(_ draft: ComposeDraft) -> Bool {
+            guard !requestId.isEmpty, !instructions.isEmpty, !prompt.isEmpty, omitted >= 0, withheld >= 0,
+                  accountId == draft.accountId, draftId == draft.id,
+                  threadId == draft.threadId, threadId != nil || sources.isEmpty,
+                  sources.map(\.id) == sourceIds, Set(sourceIds).count == sourceIds.count else { return false }
+            return sources.allSatisfy { !$0.id.isEmpty && !$0.text.allSatisfy(\.isWhitespace) }
+        }
     }
     private struct Response: Decodable, Sendable {
         let proposalId, message: String
@@ -70,7 +84,7 @@ final class DeviceWriting {
         let sourceIds: [String]
         let warnings: [WritingWarning]
     }
-    private let engine: MailEngine
+    private let engine: any AccountEngine
     private let account: String
     private let model: DeviceModel
     private var active: UUID?
@@ -78,9 +92,9 @@ final class DeviceWriting {
     private var proposal: String?
     private var split: DraftSplit?
     private var writer: Task<Void, Never>?
-    private(set) var sources = [MailMessage]()
+    private var review: (draftId: String, threadId: String?, revision: Int64, links: [SuggestionSource])?
 
-    init(engine: MailEngine, account: String, model: DeviceModel = DeviceModel()) {
+    init(engine: any AccountEngine, account: String, model: DeviceModel = DeviceModel()) {
         self.engine = engine
         self.account = account
         self.model = model
@@ -94,12 +108,19 @@ final class DeviceWriting {
         ticket = nil
         proposal = nil
         split = nil
-        sources = []
+        review = nil
+    }
+
+    func source(_ link: SuggestionSource, for draft: ComposeDraft) -> SuggestionSource? {
+        guard let review, proposal != nil, split?.fits(draft.body) == true,
+              draft.accountId == account, draft.id == review.draftId,
+              draft.threadId == review.threadId, draft.revision == review.revision else { return nil }
+        return review.links.first { $0 == link }
     }
 
     private func release(_ id: String) {
         Task { [engine, account] in
-            try? await engine.extensionPerform(DeviceCommand(action: .cancel, accountId: account, id: id))
+            try? await engine.extensionPerform(DeviceCommand(action: .cancel, accountId: account, id: id), lane: .write)
         }
     }
 
@@ -123,12 +144,12 @@ final class DeviceWriting {
                 let input: Prompt = try await engine.extensionCall(command, lane: .write)
                 guard active == request.id else { release(input.requestId); throw CancellationError() }
                 ticket = input.requestId
+                guard input.fits(original), draft() == original else { throw MailFailure(code: "conflict") }
                 let text = try await model.write(.init(instructions: input.instructions, prompt: input.prompt)) { delta in
                     sink.yield(.text(delta))
                 }
                 try Task.checkCancellation()
-                guard active == request.id, let latest = draft(), latest.id == original.id,
-                      latest.accountId == account, latest.threadId == original.threadId else {
+                guard active == request.id, let latest = draft(), latest == original else {
                     throw MailFailure(code: "conflict")
                 }
                 let finish = DeviceCommand(action: .finish, accountId: account, draft: latest.withoutFileBytes,
@@ -137,26 +158,28 @@ final class DeviceWriting {
                 guard active == request.id else { release(result.proposalId); throw CancellationError() }
                 ticket = nil
                 proposal = result.proposalId
-                guard let split = DraftSplit(of: latest.body, message: result.message, text: result.text) else {
+                try Task.checkCancellation()
+                guard draft() == latest, result.sourceIds == input.sourceIds,
+                      let split = DraftSplit(of: latest.body, message: result.message, text: result.text) else {
                     throw MailFailure(code: "conflict")
                 }
-                var records = [MailMessage]()
-                if let thread = latest.threadId, !result.sourceIds.isEmpty {
-                    records = try await engine.call(.init(op: "thread", accountId: account, threadId: thread))
+                // A review link can only open this request's excerpt, even when another
+                // suggestion cites the same message. Never look it up in the mailbox.
+                let links = input.sources.enumerated().map { index, source in
+                    SuggestionSource(messageId: request.id.uuidString + "/" + source.id,
+                                     label: (source.own ? "You" : "Correspondent") + " · Message \(index + 1)",
+                                     excerpt: source.text)
                 }
-                try Task.checkCancellation()
-                guard active == request.id else { throw CancellationError() }
-                let references = records.filter {
-                    $0.accountId == self.account && $0.threadId == latest.threadId && result.sourceIds.contains($0.id)
-                }
-                guard Set(references.map(\.id)) == Set(result.sourceIds) else { throw MailFailure(code: "conflict") }
-                sources = references
+                review = (latest.id, latest.threadId, latest.revision, links)
                 self.split = split
                 // The provisional stream can include quotes and a signature.
                 // Use exactly the engine's message and boundaries before enabling acceptance.
                 sink.yield(.reviewText(result.message))
                 sink.yield(.split(split))
-                for ref in references { sink.yield(.source(ref.suggestionSource)) }
+                for link in links { sink.yield(.source(link)) }
+                if input.omitted > 0 || input.withheld > 0 || input.shortened {
+                    sink.yield(.question("Some text was left out. Check the conversation for later corrections."))
+                }
                 for warning in result.warnings { sink.yield(.question(warning.description)) }
                 sink.finish()
             } catch {

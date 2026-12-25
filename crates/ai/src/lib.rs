@@ -322,13 +322,20 @@ fn reply(
 ) -> Result<(String, Source)> {
     use local::Topic;
     let ordered = conversation(account, messages)?;
-    let latest = *ordered.last().ok_or(Error::Empty)?;
+    let (&latest, earlier) = ordered.split_last().ok_or(Error::Empty)?;
     let readings = local::read(account, &ordered);
     let person = recipient(account, draft);
     if let Some((price, source)) =
         person.and_then(|p| local::standing(account, &ordered, &readings, p))
     {
-        let topic = Topic::Offer(&price.amount);
+        // A later acknowledgement may leave the price standing, but it can
+        // change whether the sender still needs a decision.
+        let decision_by = if earlier.iter().all(|m| m.at < source.at) {
+            local::decision_day(source, &account.signature, &price.amount)
+        } else {
+            None
+        };
+        let topic = Topic::Offer(&price.amount, decision_by);
         return Ok((local::answer(&topic, another), source.into()));
     }
     let people: Vec<&str> = [&draft.to, &draft.cc, &draft.bcc]
@@ -394,7 +401,29 @@ pub fn suggest(
         }
         Command::Shorten => local::shorten(current),
         Command::Expand => local::expand(current),
-        Command::Formal => local::formal(current, &account.signature),
+        Command::Formal => {
+            let ordered = conversation(account, messages).unwrap_or_default();
+            let person = recipient(account, draft);
+            // A name can only be reformatted if it already opens the user's text.
+            let name = person.and_then(|recipient| {
+                ordered
+                    .iter()
+                    .rev()
+                    .find(|m| {
+                        mailbox(&m.from).is_some_and(|from| from.eq_ignore_ascii_case(recipient))
+                    })
+                    .and_then(|m| m.sender_name.split_whitespace().next())
+            });
+            if let Some(person) = person {
+                let readings = local::read(account, &ordered);
+                if let Some((price, source)) = local::standing(account, &ordered, &readings, person)
+                    && price.matches_draft(current)
+                {
+                    sources.push(source.into());
+                }
+            }
+            local::formal(current, &account.signature, name)
+        }
         Command::Hold { corrected, .. } => {
             let ordered = conversation(account, messages).unwrap_or_default();
             let readings = local::read(account, &ordered);

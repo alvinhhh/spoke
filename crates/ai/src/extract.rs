@@ -130,6 +130,14 @@ fn kind(line: &str) -> Option<Kind> {
     }
 }
 
+/// Fresh text that can support details in a suggestion. Quoted history and
+/// signatures are not evidence that a price or deadline still applies.
+pub fn source_text(account: &Account, message: &Message) -> String {
+    local::written(&message.body, &account.signature, own(account, message))
+        .lines
+        .join("\n")
+}
+
 fn own(account: &Account, m: &Message) -> bool {
     mailbox(&m.from).is_some_and(|from| own_address(account, from))
 }

@@ -271,6 +271,8 @@ pub enum Request {
         thread_id: Option<String>,
         instruction: String,
         draft: Draft,
+        #[serde(default)]
+        has_attachments: bool,
     },
     Summary {
         account_id: String,
@@ -329,6 +331,14 @@ pub enum Request {
         account_id: String,
         proposal_id: String,
         draft: Draft,
+    },
+    SuggestionWarnings {
+        account_id: String,
+        proposal_id: String,
+        draft: Draft,
+        edited_body: String,
+        #[serde(default)]
+        has_attachments: bool,
     },
     ApplySuggestion {
         account_id: String,

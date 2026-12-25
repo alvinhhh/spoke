@@ -220,6 +220,7 @@ impl Mailbox {
     /// since advanced. Never substitute the latest message for a missing one.
     pub fn reply_source(&self, tid: &str, draft: &str) -> Result<(Message, u32)> {
         self.resolve_reply(tid, draft, Ok)
+            .map(|(message, newer, _)| (message, newer))
     }
 
     /// Give an inline reader the same versioned file references as the thread.
@@ -228,7 +229,7 @@ impl Mailbox {
         &self,
         tid: &str,
         draft: &str,
-    ) -> Result<(crate::ReaderMessage, u32)> {
+    ) -> Result<(crate::ReaderMessage, u32, u32)> {
         self.resolve_reply(tid, draft, |message| self.reader_message(message))
     }
 
@@ -237,7 +238,7 @@ impl Mailbox {
         tid: &str,
         draft: &str,
         view: impl FnOnce(Message) -> Result<T>,
-    ) -> Result<(T, u32)> {
+    ) -> Result<(T, u32, u32)> {
         let tx = self.db.unchecked_transaction()?;
         let (parent, internet_id, stamp, original_at) = tx
             .prepare_cached(
@@ -278,14 +279,14 @@ impl Mailbox {
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )?;
         let mut source: Option<Message> = None;
-        let mut copies = 0u32;
+        let mut copies = (0u32, 0u32);
         let mut missing = Error::Unavailable;
         for (index, row) in rows.enumerate() {
             let (uid, at) = row?;
-            // Only a copy at the same timestamp, ordered after the original,
-            // could inflate the number of newer messages.
+            // Provider moves may leave a second UID on either side
+            // of the original within the same timestamp.
             if let Some(original) = &source
-                && (at != original.at || uid <= original.id)
+                && at != original.at
             {
                 break;
             }
@@ -300,20 +301,25 @@ impl Mailbox {
                 missing = Error::Conflict;
                 continue;
             }
-            if source.is_some() {
-                copies += 1;
+            if let Some(original) = &source {
+                if uid > original.id {
+                    copies.0 += 1;
+                } else {
+                    copies.1 += 1;
+                }
             } else {
                 source = Some(message);
             }
         }
         let message = source.ok_or(missing)?;
-        let newer = tx.query_row(
-            "SELECT count(*) - ?4 FROM messages WHERE tid=?1 AND folder<>'drafts'
-             AND (sent_at,uid)>(?2,?3)",
-            params![tid, message.at, message.id, copies],
-            |r| r.get::<_, u32>(0),
+        let (newer, earlier) = tx.query_row(
+            "SELECT count(*) FILTER (WHERE (sent_at,uid)>(?2,?3)) - ?4,
+                    count(*) FILTER (WHERE (sent_at,uid)<(?2,?3)) - ?5
+             FROM messages WHERE tid=?1 AND folder<>'drafts'",
+            params![tid, message.at, message.id, copies.0, copies.1],
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
         )?;
-        Ok((view(for_review(message))?, newer))
+        Ok((view(for_review(message))?, newer, earlier))
     }
 
     /// An older draft can identify its conversation without identifying the

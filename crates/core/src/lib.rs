@@ -577,9 +577,10 @@ impl Engine {
             } => {
                 let reader = self.readers.threads()?;
                 check(&cancel)?;
-                let (message, newer) = reader.reply_source(&account_id, &thread_id, &draft_id)?;
+                let (message, newer, earlier) =
+                    reader.reply_source(&account_id, &thread_id, &draft_id)?;
                 check(&cancel)?;
-                return Ok(json!({"message":message,"newer":newer}));
+                return Ok(json!({"message":message,"newer":newer,"earlier":earlier}));
             }
             ReplyConversation {
                 account_id,

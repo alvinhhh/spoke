@@ -37,12 +37,63 @@ struct Proposal {
 }
 
 impl Proposal {
-    fn view(&self, account: &Account, draft: &Draft) -> Value {
+    fn warnings(
+        &self,
+        account: &Account,
+        draft: &Draft,
+        messages: &[Message],
+        body: &str,
+        has_files: bool,
+    ) -> Vec<device_model::review::Warning> {
+        use device_model::{prompt, review};
+        // Limit the review to text that contributed to this suggestion.
+        // A prior estimate elsewhere in the thread cannot justify an edit.
+        let mut context = prompt::Context {
+            draft: spoke_ai::message_text(account, &draft.body)
+                .chars()
+                .take(16_384)
+                .collect(),
+            subject: draft.subject.chars().take(512).collect(),
+            ..Default::default()
+        };
+        for message in messages {
+            if message.account_id == account.id
+                && draft.thread_id.as_ref() == Some(&message.thread_id)
+                && self
+                    .suggestion
+                    .sources
+                    .contains(&spoke_ai::Source::from(message))
+            {
+                context.mail.push(prompt::Quote {
+                    own: false,
+                    text: spoke_ai::source_text(account, message)
+                        .chars()
+                        .take(16_384)
+                        .collect(),
+                });
+            }
+        }
+        review::warnings(
+            body,
+            &context,
+            &prompt::Order::new(prompt::Task::Write, ""),
+            has_files,
+        )
+    }
+
+    fn view(
+        &self,
+        account: &Account,
+        draft: &Draft,
+        messages: &[Message],
+        has_files: bool,
+    ) -> Value {
         let sources = self.suggestion.sources.iter();
         json!({
             "proposalId": self.id,
             "text": self.suggestion.text(account, draft),
             "message": self.suggestion.body,
+            "warnings": self.warnings(account, draft, messages, &self.suggestion.body, has_files || !draft.attachments.is_empty()),
             "sourceIds": sources.map(|s| &s.message_id).collect::<Vec<_>>(),
             "revision": draft.revision,
             "expiresAt": self.suggestion.expires_at,
@@ -118,7 +169,7 @@ fn review(
     suggestion: &Suggestion,
     draft: &Draft,
     clock: i64,
-) -> Result<Draft> {
+) -> Result<(Draft, Vec<Message>)> {
     if draft.account_id != m.account.id {
         return Err(Error::WrongAccount);
     }
@@ -135,7 +186,10 @@ fn review(
     }
     // Read the thread again. Mail may have arrived during the review.
     let messages = conversation(m, draft.thread_id.as_deref())?;
-    Ok(suggestion.apply(s, &m.account, &messages, draft, clock)?)
+    Ok((
+        suggestion.apply(s, &m.account, &messages, draft, clock)?,
+        messages,
+    ))
 }
 
 /// Clients leave files out when they ask for a suggestion. Saving such a copy
@@ -191,7 +245,7 @@ fn predraft(m: &Mailbox, thread_id: String, clock: i64) -> Result<Value> {
                 .is_ok()
     });
     if let Some(ready) = ready {
-        return Ok(ready.view(&m.account, &draft));
+        return Ok(ready.view(&m.account, &draft, &messages, false));
     }
     let styles = styles(m)?;
     let style = spoke_ai::profile_for(&styles, &m.account, &draft);
@@ -204,7 +258,7 @@ fn predraft(m: &Mailbox, thread_id: String, clock: i64) -> Result<Value> {
         answers: Some(latest.id.clone()),
         suggestion,
     };
-    let view = proposal.view(&m.account, &draft);
+    let view = proposal.view(&m.account, &draft, &messages, false);
     let replaced = |p: &Proposal| p.answers.is_some() && p.thread_id == proposal.thread_id;
     proposals.open.retain(|p| !replaced(p));
     proposals.add(proposal, clock);
@@ -266,6 +320,7 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
             thread_id,
             instruction,
             draft,
+            has_attachments,
         } => {
             let m = state.store.mailbox(&account_id)?;
             let s = require(m)?;
@@ -290,7 +345,7 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
                 answers: None,
                 suggestion,
             };
-            let view = proposal.view(&m.account, &draft);
+            let view = proposal.view(&m.account, &draft, &messages, has_attachments);
             let mut proposals = Proposals::load(m)?;
             proposals.add(proposal, clock);
             m.set(PROPOSALS, &proposals)?;
@@ -307,6 +362,33 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
             let proposal = proposals.open.iter().find(|p| p.id == proposal_id);
             let suggestion = &proposal.ok_or(Error::Unavailable)?.suggestion;
             review(m, &s, suggestion, &draft, clock)?;
+        }
+        SuggestionWarnings {
+            account_id,
+            proposal_id,
+            draft,
+            edited_body,
+            has_attachments,
+        } => {
+            let m = state.store.mailbox(&account_id)?;
+            let s = require(m)?;
+            if edited_body.chars().nth(16_384).is_some() {
+                return Err(Error::Invalid);
+            }
+            let proposals = Proposals::load(m)?;
+            let proposal = proposals
+                .open
+                .iter()
+                .find(|p| p.id == proposal_id)
+                .ok_or(Error::Unavailable)?;
+            let (_, messages) = review(m, &s, &proposal.suggestion, &draft, clock)?;
+            return value(&proposal.warnings(
+                &m.account,
+                &draft,
+                &messages,
+                &edited_body,
+                has_attachments,
+            ));
         }
         ApplySuggestion {
             account_id,
@@ -325,7 +407,7 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
                 }
                 suggestion.body = body;
             }
-            let updated = review(m, &s, &suggestion, &draft, clock)?;
+            let (updated, _) = review(m, &s, &suggestion, &draft, clock)?;
             if !keeps_files(m, &draft)? {
                 return Err(Error::Conflict);
             }
@@ -612,6 +694,72 @@ mod tests {
     }
 
     #[test]
+    fn a_suggestion_needs_only_file_presence_to_review_an_attachment_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ready(&dir);
+        let mut draft = compose(&state, "work", "quote");
+        draft.body = "Can you review the attached plan?".into();
+        let check = |state: &mut State, has_files| {
+            run(
+                state,
+                json!({
+                    "op":"suggest", "accountId":"work", "threadId":"quote", "instruction":"formal",
+                    "draft":draft, "hasAttachments":has_files
+                }),
+            )
+        };
+        let missing = check(&mut state, false);
+        let attached = check(&mut state, true);
+        assert!(missing["message"].as_str().unwrap().contains("attached"));
+        assert_eq!(missing["message"], attached["message"]);
+        assert_eq!(missing["warnings"][0]["kind"], "attachment");
+        assert_eq!(attached["warnings"], json!([]));
+        assert!(saved(&state).is_empty());
+    }
+
+    #[test]
+    fn edited_suggestion_warnings_use_the_cited_correction_and_do_not_consume_the_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ready(&dir);
+        let draft = compose(&state, "work", "quote");
+        let proposal = suggest(&mut state, &draft, "").unwrap();
+        let id = &proposal["proposalId"];
+        assert_eq!(proposal["warnings"], json!([]));
+        let request = |text: &str| {
+            json!({
+                "op":"suggestionWarnings", "accountId":"work", "proposalId":id,
+                "draft":draft, "editedBody":text
+            })
+        };
+        let bad = run(&mut state, request("Is EUR 650 or USD 800 due on Monday?"));
+        for text in ["EUR 650", "USD 800", "Monday"] {
+            assert!(
+                bad.as_array().unwrap().iter().any(|w| w["text"] == text),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            run(&mut state, request("Is USD 650 due on Friday?")),
+            json!([])
+        );
+        assert!(saved(&state).is_empty());
+        assert_eq!(
+            at(&mut state, NOW, request(&"x".repeat(16_385))),
+            Err(Error::Invalid)
+        );
+        let mut wrong = request("USD 650");
+        wrong["draft"]["accountId"] = json!("personal");
+        assert_eq!(at(&mut state, NOW, wrong), Err(Error::WrongAccount));
+        assert!(at(&mut state, NOW + 901, request("USD 650")).is_err());
+        deliver(&mut state, vendor("q3", "The estimate has changed."));
+        assert_eq!(
+            at(&mut state, NOW + 1, request("USD 650")),
+            Err(Error::Conflict)
+        );
+        assert!(saved(&state).is_empty());
+    }
+
+    #[test]
     fn edited_text_keeps_one_signature() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = ready(&dir);
@@ -841,10 +989,11 @@ mod tests {
                 "{instruction}"
             );
         }
-        let offer = "Thank you for the quote of USD 650. Could you confirm what it includes?";
+        let offer = "Thanks for the USD 650 quote. What time on Friday do you need a decision?";
         for instruction in ["", "Short reply", "Draft a response"] {
             let proposal = suggest(&mut state, &draft, instruction).unwrap();
             assert_eq!(proposal["message"], offer, "{instruction}");
+            assert_eq!(proposal["sourceIds"], json!(["q2"]));
         }
         assert_eq!(
             suggest(&mut state, &draft, "Shorten"),
@@ -878,6 +1027,12 @@ mod tests {
         };
         let get = json!({"op":"getStyle","accountId":"work"});
         assert_eq!(run(&mut state, get.clone()), Value::Null);
+        let draft = compose(&state, "work", "quote");
+        let text = |state: &mut State, d: &Draft| {
+            let found = suggest(state, d, "").unwrap()["message"].clone();
+            found.as_str().unwrap().to_owned()
+        };
+        let unstyled = text(&mut state, &draft);
         let refused = learn(json!(["s1"]), Value::Null, false);
         assert_eq!(at(&mut state, NOW, refused), Err(Error::Denied));
         run(&mut state, learn(json!(["s3"]), Value::Null, true));
@@ -890,11 +1045,6 @@ mod tests {
         assert_eq!(all["profiles"].as_array().unwrap().len(), 2);
 
         // Maya's greeting is for Maya alone. Everyone else gets the general one.
-        let draft = compose(&state, "work", "quote");
-        let text = |state: &mut State, d: &Draft| {
-            let found = suggest(state, d, "").unwrap()["message"].clone();
-            found.as_str().unwrap().to_owned()
-        };
         assert!(text(&mut state, &draft).starts_with("Hey,\n\n"));
         let copied = Draft {
             cc: "june@field.example".into(),
@@ -927,7 +1077,7 @@ mod tests {
         );
         run(&mut state, json!({"op":"clearStyle","accountId":"work"}));
         assert_eq!(run(&mut state, get), Value::Null);
-        assert!(text(&mut state, &draft).starts_with("Thank you"));
+        assert_eq!(text(&mut state, &draft), unstyled);
     }
 
     fn opt_in(state: &mut State, paused: bool, limit: u32, excluded: Value) -> Result<Value> {

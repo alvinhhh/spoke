@@ -617,6 +617,72 @@ fn numbers_match_however_they_are_written() {
 }
 
 #[test]
+fn amounts_keep_the_sign_and_explicit_currency() {
+    let app = App::new();
+    for (source, answer) in [
+        ("$100", "-$100"),
+        ("$100", "$-100"),
+        ("$100", "USD −100"),
+        ("-100 USD", "$100"),
+        ("USD 100", "EUR 100"),
+        ("USD 100", "$100 CAD"),
+        ("USD 100", "CAD $100"),
+        ("USD 100", "NZ$100"),
+        ("USD 100", "USD 100 EUR"),
+        ("EUR 100", "USD €100"),
+        ("JPY 100", "CNY 100"),
+        ("SEK 100", "DKK 100"),
+        ("€1,00", "€100"),
+        ("€100", "€1,00"),
+    ] {
+        assert_eq!(
+            app.warnings(source, answer),
+            [format!("amount: {answer}")],
+            "{source}"
+        );
+    }
+    for (source, answer) in [
+        ("-$100", "USD −100.00"),
+        ("USD -100", "-100 USD"),
+        ("$100 CAD", "C$100"),
+        ("CAD $100", "100 CAD"),
+        ("€1,00", "EUR 1"),
+    ] {
+        assert!(
+            app.warnings(source, answer).is_empty(),
+            "{source} -> {answer}"
+        );
+    }
+    assert_eq!(app.warnings("100 copies", "-100 copies"), ["detail: -100"]);
+}
+
+#[test]
+fn dates_do_not_supply_prices_or_revive_superseded_amounts() {
+    let app = App::new();
+    for source in [
+        "2027-03-05 USD 650",
+        "05.03.2027 USD 650",
+        "5/3/2027 USD 650",
+    ] {
+        assert_eq!(app.warnings(source, "$5"), ["amount: $5"], "{source}");
+        assert!(app.warnings(source, "$650").is_empty(), "{source}");
+    }
+    assert_eq!(app.warnings("USD 05.03.2027", "$2027"), ["amount: $2027"]);
+    app.deliver(vec![
+        mail("old", 1, "USD 800"),
+        mail("new", 2, "Corrected price: USD 650"),
+    ]);
+    let draft = app.reply("plans");
+    let proposal = app
+        .finish(&app.begin(&draft), &draft, "$800 or $650?")
+        .unwrap();
+    assert_eq!(
+        proposal["warnings"],
+        json!([{"kind":"amount","text":"$800"}])
+    );
+}
+
+#[test]
 fn words_are_checked_in_other_languages_too() {
     let app = App::new();
     let none: [&str; 0] = [];

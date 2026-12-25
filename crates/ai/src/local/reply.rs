@@ -1,12 +1,13 @@
-//! Fixed wording. The only parts that vary are an amount that passed every
-//! check and phrases from the instruction tables.
+//! Fixed wording. Only a verified amount and phrases from closed lists can
+//! appear in a new reply.
 use super::instruction::Command;
-use super::text::{plain, signoff};
+use super::text::{plain, signoff, written};
+use crate::Message;
 
 /// What a reply can say without inventing anything.
 pub(crate) enum Topic<'a> {
-    /// The recipient's own current price.
-    Offer(&'a str),
+    /// The recipient's own current price and optional decision deadline.
+    Offer(&'a str, Option<&'static str>),
     /// The recipient named a price, but no single one is certain.
     Price,
     Request,
@@ -15,12 +16,100 @@ pub(crate) enum Topic<'a> {
     FollowUp,
 }
 
+/// Only a complete, direct request at the end of the verified offer counts.
+/// Never join fragments across a quotation or read a footer as a request.
+pub(crate) fn decision_day(
+    source: &Message,
+    signature: &str,
+    amount: &str,
+) -> Option<&'static str> {
+    const DAYS: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    let body = &source.body;
+    let new = written(body, signature, false);
+    let end = new
+        .lines
+        .iter()
+        .position(|line| signoff(line))
+        .unwrap_or(new.lines.len());
+    let lines = &new.lines[..end];
+    if !body
+        .lines()
+        .take(end)
+        .map(str::trim)
+        .eq(lines.iter().copied())
+    {
+        return None;
+    }
+    // A sender may close with just their first name on a separate paragraph.
+    let lines = match lines {
+        [rest @ .., "", name] if source.sender_name.split_whitespace().next() == Some(*name) => {
+            rest
+        }
+        _ => lines,
+    };
+    let text = lines.join("\n").to_ascii_lowercase().replace('’', "'");
+    let text = text.trim_end().strip_suffix(['?', '.'])?;
+    let (lead, request) = text.rsplit_once('.').or_else(|| text.rsplit_once('\n'))?;
+    // A different subject between the offer and the request could change
+    // which decision the sender means. Allow just a note about the breakdown.
+    let (_, scope) = lead.rsplit_once(&amount.to_ascii_lowercase())?;
+    if let Some((_, note)) = scope.split_once('.')
+        && !matches!(
+            note.trim(),
+            "i've attached the updated breakdown"
+                | "i've attached the breakdown"
+                | "the breakdown is attached"
+                | "the updated breakdown is attached"
+        )
+    {
+        return None;
+    }
+    if lead.contains('?')
+        || lead.split(|c: char| !c.is_alphabetic()).any(|word| {
+            DAYS.iter()
+                .any(|day| word.eq_ignore_ascii_case(day) || word.eq_ignore_ascii_case(&day[..3]))
+        })
+    {
+        return None;
+    }
+    let request = request.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (ask, day) = request.rsplit_once(" by ")?;
+    let direct = matches!(
+        ask,
+        "could you confirm whether you want to go ahead"
+            | "can you confirm whether you want to go ahead"
+            | "could you let me know whether you'd like to proceed"
+            | "could you let us know whether you'd like to proceed"
+            | "can you make a decision"
+            | "could you make a decision"
+            | "please confirm your decision"
+            | "please let me know your decision"
+            | "please let us know your decision"
+    );
+    DAYS.into_iter()
+        .find(|name| direct && name.eq_ignore_ascii_case(day))
+}
+
 pub(crate) fn answer(topic: &Topic, another: bool) -> String {
     match (topic, another) {
-        (Topic::Offer(amount), false) => {
+        (Topic::Offer(amount, Some(day)), false) => {
+            format!("Thanks for the {amount} quote. What time on {day} do you need a decision?")
+        }
+        (Topic::Offer(amount, Some(day)), true) => {
+            format!("For the {amount} quote, when on {day} do you need my decision?")
+        }
+        (Topic::Offer(amount, None), false) => {
             format!("Thank you for the quote of {amount}. Could you confirm what it includes?")
         }
-        (Topic::Offer(amount), true) => {
+        (Topic::Offer(amount, None), true) => {
             format!("Could you share a breakdown of the {amount} quote?")
         }
         (Topic::Price, false) => "Could you confirm the current price and what it includes?".into(),
@@ -81,12 +170,49 @@ pub(crate) fn expand(text: &str) -> String {
     format!("{message}\n\n{OFFER}{gap}{end}")
 }
 
+/// Soften a direct request only at a sentence boundary or after a greeting.
+/// Keep the request, including any condition or deadline, in the user's words.
+fn polite_request(text: &str, name: Option<&str>) -> String {
+    let Some(question) = text.strip_suffix('?') else {
+        return text.into();
+    };
+    let greeting = name.filter(|name| !name.is_empty()).and_then(|name| {
+        question
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix(", "))
+            .map(|rest| (name, rest))
+    });
+    let mut result = if let Some((name, rest)) = greeting {
+        format!("Hello {name},\n\n{rest}")
+    } else {
+        question.to_owned()
+    };
+    let start = result.rfind(['.', '!', '?', '\n']).map_or(0, |at| at + 1);
+    let request = result[start..].trim_start();
+    let at = result.len() - request.len();
+    if let Some(rest) = request
+        .strip_prefix("Can you ")
+        .or_else(|| request.strip_prefix("can you "))
+        && !rest.is_empty()
+    {
+        let prefix = if rest.starts_with("please ") {
+            "Could you "
+        } else {
+            "Could you please "
+        };
+        result.replace_range(at..at + "Can you ".len(), prefix);
+    }
+    result.push('?');
+    result
+}
+
 /// Adds a greeting and a closing where the text and signature have none.
-pub(crate) fn formal(text: &str, signature: &str) -> String {
+pub(crate) fn formal(text: &str, signature: &str, name: Option<&str>) -> String {
+    let text = polite_request(text, name);
     let first = plain(text.lines().next().unwrap_or_default());
     let greeted = ["hi", "hello", "hey", "dear", "good", "greetings"]
         .contains(&first.split([' ', ',', '!']).next().unwrap_or_default());
-    let closed = !closing(text).1.is_empty()
+    let closed = !closing(&text).1.is_empty()
         || signature
             .lines()
             .find(|s| !s.trim().is_empty())

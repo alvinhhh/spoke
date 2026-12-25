@@ -39,6 +39,7 @@ fn only_the_bound_draft_can_read_its_original() {
     let draft = fresh(&app, &begin("quote", "reply"));
     let original = run(&app, source(&draft));
     assert_eq!(original["newer"], 0);
+    assert_eq!(original["earlier"], 1);
     let message = &original["message"];
     assert_eq!(message["accountId"], "work");
     assert_eq!(message["threadId"], "quote");
@@ -323,6 +324,8 @@ fn only_a_newer_non_draft_message_changes_the_reply_parent() {
     let original = run(&app, source(&draft));
     assert_eq!(original["message"]["id"], parent["id"]);
     assert_eq!(original["newer"], 1);
+    assert_eq!(original["earlier"], 1);
+    assert_eq!(run(&app, source(&next))["earlier"], 2);
     assert_eq!(run(&app, source(&next))["message"]["id"], "q3");
     assert_eq!(run(&app, json!({"op":"drafts"})), json!([draft]));
     let copy = run(

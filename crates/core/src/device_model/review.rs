@@ -102,8 +102,8 @@ pub fn warnings(message: &str, context: &Context, order: &Order, files: bool) ->
     for number in numbers(message) {
         if !known.covers(&number) {
             let kind = match number.currency {
-                Some(_) => Kind::Amount,
-                None => Kind::Detail,
+                Currency::None => Kind::Detail,
+                _ => Kind::Amount,
             };
             add(kind, number.text);
         }
@@ -168,7 +168,7 @@ impl Known {
     /// `mail` is oldest first. Only the newest prices in it count, because a later message can
     /// correct an earlier one.
     fn new(own: &str, mail: &[&str]) -> Self {
-        let has_price = |text: &&str| numbers(text).iter().any(|n| n.currency.is_some());
+        let has_price = |text: &&str| numbers(text).iter().any(|n| n.currency != Currency::None);
         let newest = mail.iter().rposition(has_price).unwrap_or(0);
         let mut known = Self {
             numbers: HashSet::new(),
@@ -178,12 +178,11 @@ impl Known {
         for (text, replaced) in [(own, false)].into_iter().chain(mail) {
             for number in numbers(text) {
                 match number.currency {
-                    Some(_) if replaced => continue,
-                    Some(currency) => {
-                        let amount = number.values.iter().map(|v| (v.clone(), currency));
-                        known.amounts.extend(amount);
+                    Currency::None => {}
+                    Currency::Code(code) if !replaced => {
+                        known.amounts.insert((number.values[0].clone(), code));
                     }
-                    None => {}
+                    _ => continue,
                 }
                 known.numbers.extend(number.values);
             }
@@ -192,18 +191,29 @@ impl Known {
     }
 
     fn covers(&self, number: &Number<'_>) -> bool {
-        number.values.iter().all(|value| match number.currency {
-            Some(currency) => self.amounts.contains(&(value.clone(), currency)),
-            None => value == "0" || self.numbers.contains(value),
-        })
+        match number.currency {
+            Currency::Code(code) => self.amounts.contains(&(number.values[0].clone(), code)),
+            Currency::Ambiguous => false,
+            Currency::None => number
+                .values
+                .iter()
+                .all(|v| v == "0" || self.numbers.contains(v)),
+        }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Currency {
+    None,
+    Code(&'static str),
+    Ambiguous,
 }
 
 struct Number<'a> {
     /// Without grouping, leading zeros or a script of its own, so that 1,250.00 and 1.250 € are
     /// the same. A date has one value for each part.
     values: Vec<String>,
-    currency: Option<&'static str>,
+    currency: Currency,
     /// As written, with what belongs to it.
     text: &'a str,
 }
@@ -237,8 +247,25 @@ fn numbers(text: &str) -> Vec<Number<'_>> {
             last.push_str(unit);
         }
         let glued = if unit == "%" { 0 } else { unit.len() };
-        let (currency, from, to) = priced(before, &after[glued..]);
-        let text = if currency.is_some() {
+        // A date next to a price ("2027-03-05 USD 650") cannot supply its value.
+        let separator = ['-', '/', ':'];
+        let follows_digit = before
+            .strip_suffix(separator)
+            .is_some_and(|s| s.ends_with(|c| digit(c).is_some()));
+        let precedes_digit = after
+            .strip_prefix(separator)
+            .is_some_and(|s| s.starts_with(|c| digit(c).is_some()));
+        let prefix = if follows_digit { "" } else { before };
+        let (mut currency, from, to, negative) = priced(prefix, &after[glued..]);
+        if negative {
+            values[0].insert(0, '-');
+        }
+        let text = if currency != Currency::None || from != 0 {
+            if currency != Currency::None && (values.len() != 1 || follows_digit || precedes_digit)
+            {
+                // A range, a date or malformed grouping is not a set of prices.
+                currency = Currency::Ambiguous;
+            }
             &text[start - from..at + glued + to]
         } else {
             // With the rest of a date, a time or a name such as Q3.
@@ -299,7 +326,7 @@ fn number_at(text: &str) -> (usize, Vec<String>) {
         part => part.to_owned(),
     };
     let thousands = |parts: &[String], marks: &[char]| {
-        marks.iter().all(|m| *m == marks[0])
+        marks.iter().all(|m| *m == marks[0] && *m != '٫')
             && (marks.is_empty()
                 || (1..=3).contains(&parts[0].len())
                     && parts[0] != "0"
@@ -323,51 +350,102 @@ fn number_at(text: &str) -> (usize, Vec<String>) {
     (length, values)
 }
 
-/// The currency right before or after a number, and how far it reaches in both directions.
-fn priced(before: &str, after: &str) -> (Option<&'static str>, usize, usize) {
-    const CURRENCIES: [&str; 12] = [
-        "$|usd|us$|dollar|dollars",
-        "€|eur|euro|euros",
-        "£|gbp|pound|pounds",
-        "¥|￥|円|元|jpy|cny|rmb|yen|yuan",
-        "₹|inr|rs|rupee|rupees",
-        "₩|원|krw",
-        "chf|franken|francs",
-        "sek|nok|dkk|kr|kronor|kroner",
-        "cad|ca$|c$",
-        "aud|au$|a$",
-        "₺|tl|lira",
-        "r$|brl|reais",
-    ];
-    let named = |word: &str| {
-        let word = word.to_lowercase();
-        let names = |list: &&str| list.split('|').any(|name| name == word);
-        let list = CURRENCIES.iter().find(|list| names(list))?;
-        list.split('|').next()
+/// The currency and sign, including the spans to highlight on either side of the digits.
+fn priced(before: &str, after: &str) -> (Currency, usize, usize, bool) {
+    fn named(word: &str) -> Option<&'static str> {
+        Some(match word.to_ascii_lowercase().as_str() {
+            "$" => "$",
+            "usd" | "us$" | "usd$" | "dollar" | "dollars" => "usd",
+            "cad" | "ca$" | "cad$" | "c$" => "cad",
+            "aud" | "au$" | "aud$" | "a$" => "aud",
+            "nzd" | "nz$" | "nzd$" => "nzd",
+            "hkd" | "hk$" | "hkd$" => "hkd",
+            "sgd" | "s$" | "sgd$" => "sgd",
+            "€" | "eur" | "euro" | "euros" => "eur",
+            "£" | "gbp" | "pound" | "pounds" => "gbp",
+            "¥" | "￥" | "円" | "jpy" | "yen" => "jpy",
+            "元" | "cny" | "rmb" | "yuan" => "cny",
+            "₹" | "inr" | "rs" | "rupee" | "rupees" => "inr",
+            "₩" | "원" | "krw" => "krw",
+            "chf" | "franken" | "francs" => "chf",
+            "sek" | "kronor" => "sek",
+            "nok" => "nok",
+            "dkk" => "dkk",
+            "kr" | "kroner" => "kr",
+            "₺" | "tl" | "lira" => "try",
+            "r$" | "brl" | "reais" => "brl",
+            _ => return None,
+        })
+    }
+    let dollar = |code: &str| matches!(code, "usd" | "cad" | "aud" | "nzd" | "hkd" | "sgd");
+    let symbol = |c: char| "$€£¥￥₹₩₺".contains(c);
+    let word = |c: char| c.is_alphabetic() || symbol(c);
+    let sign = |s: &str| {
+        let s = s.trim_end_matches(SPACES);
+        let (at, c) = s.char_indices().next_back()?;
+        matches!(c, '-' | '−' | '－' | '+' | '＋').then_some((at, !matches!(c, '+' | '＋')))
     };
-    let word = |c: char| c.is_alphabetic() || "$€£¥￥₹₩₺".contains(c);
+    // Both -$5 and $-5 occur. Preserve the sign for plain numbers too.
+    let inner = sign(before);
+    let near = before[..inner.map_or(before.len(), |(i, _)| i)].trim_end_matches(SPACES);
+    let mut start = near.trim_end_matches(word).len();
+    let mut left = named(&near[start..]);
+    if left.is_none()
+        && let Some((i, _)) = near.char_indices().next_back()
+    {
+        // Currency symbols can touch the preceding word.
+        start = i;
+        left = named(&near[i..]);
+    }
+    // A dollar sign may be qualified ("CAD $100"). Conflicting units cannot confirm a price.
+    let mut conflict = false;
+    if near[start..].starts_with(symbol) {
+        let prefix = near[..start].trim_end_matches(SPACES);
+        let i = prefix.trim_end_matches(word).len();
+        if let Some(code) = named(&prefix[i..]) {
+            conflict = left != Some(code) && !(left == Some("$") && dollar(code));
+            left = Some(code);
+            start = i;
+        }
+    }
+    let outer = left.and_then(|_| sign(&near[..start]));
+    let from = match (left, outer.or(inner)) {
+        (Some(_), _) => before.len() - outer.map_or(start, |(i, _)| i),
+        (None, Some((i, _))) => before.len() - i,
+        _ => 0,
+    };
+    let negative = outer.or(inner).is_some_and(|(_, negative)| negative);
 
-    let near = before.trim_end_matches(SPACES);
-    let left = &near[near.trim_end_matches(word).len()..];
-    // A sign can touch the word before it, and letters can touch the number.
-    let sign = left
-        .char_indices()
-        .next_back()
-        .map_or("", |(at, _)| &left[at..]);
-    for text in [left, sign] {
-        if let Some(currency) = named(text) {
-            return (Some(currency), before.len() - near.len() + text.len(), 0);
-        }
-    }
     let near = after.trim_start_matches(SPACES);
-    let right = &near[..near.len() - near.trim_start_matches(word).len()];
-    let sign = right.chars().next().map_or("", |c| &right[..c.len_utf8()]);
-    for text in [right, sign] {
-        if let Some(currency) = named(text) {
-            return (Some(currency), 0, after.len() - near.len() + text.len());
-        }
+    let mut end = near.len() - near.trim_start_matches(word).len();
+    let mut right = named(&near[..end]);
+    if right.is_none()
+        && let Some(c) = near.chars().next()
+    {
+        end = c.len_utf8();
+        right = named(&near[..end]);
     }
-    (None, 0, 0)
+    // A marker introducing the next price is not a suffix of this number.
+    let next = near[end..].trim_start_matches(SPACES);
+    let next = next
+        .strip_prefix(['-', '−', '－', '+', '＋'])
+        .unwrap_or(next);
+    if next
+        .trim_start_matches(SPACES)
+        .starts_with(|c| digit(c).is_some())
+    {
+        right = None;
+    }
+    let to = right.map_or(0, |_| after.len() - near.len() + end);
+    let currency = match (left, right) {
+        (None, None) => Currency::None,
+        _ if conflict || inner.is_some() && outer.is_some() => Currency::Ambiguous,
+        (Some("$"), Some(code)) if dollar(code) => Currency::Code(code),
+        (Some(a), Some(b)) if a != b => Currency::Ambiguous,
+        (Some("$"), _) | (_, Some("$")) => Currency::Code("usd"),
+        (Some(code), _) | (_, Some(code)) => Currency::Code(code),
+    };
+    (currency, from, to, negative)
 }
 
 /// Each word with its place in the text.

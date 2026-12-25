@@ -45,19 +45,16 @@ pub(crate) fn split<'a>(body: &'a str, signature: &str) -> (&'a str, &'a str) {
     body.split_at(end)
 }
 
-/// Whether reviewed text already has its own copy of the kept part. Look for
-/// how a block starts, so a trimmed signature or history is not added twice.
+/// A reviewed full body may include all the retained lines. A matching
+/// separator or greeting alone must not make the rest of a reply disappear.
 fn carries(text: &str, kept: &str) -> bool {
-    fn filled(s: &str) -> Vec<&str> {
-        s.lines().map(str::trim).filter(|s| !s.is_empty()).collect()
-    }
-    let (lines, kept) = (filled(text), filled(kept));
-    let has = |from: usize| {
-        let start = &kept[from..kept.len().min(from + 2)];
-        lines.windows(start.len()).any(|part| part == start)
-    };
-    let below = (1..kept.len()).find(|&i| history(&kept[i..]) || kept[i].starts_with('>'));
-    kept[0] == "--" && lines.contains(&"--") || has(0) || below.is_some_and(has)
+    let mut lines = text.trim_end().lines().rev();
+    let retained = kept.trim();
+    !retained.is_empty()
+        && retained
+            .lines()
+            .rev()
+            .all(|line| lines.next() == Some(line))
 }
 
 /// Puts text above the signature and history of `body`.

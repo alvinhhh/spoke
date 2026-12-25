@@ -87,10 +87,10 @@ impl StandIn {
         let notes = tempfile::tempdir().unwrap();
         let program = notes.path().join(name);
         let this = env::current_exe().unwrap();
-        // A copy is only needed when the two are on different disks.
-        fs::hard_link(&this, &program)
-            .or_else(|_| fs::copy(&this, &program).map(drop))
-            .unwrap();
+        // Each child locates its script with current_exe(). Jobs run concurrently,
+        // and different hard links to one executable can resolve to another job's
+        // directory on macOS. Give every script its own executable identity.
+        fs::copy(this, &program).unwrap();
         fs::write(notes.path().join("script.json"), json!(script).to_string()).unwrap();
         Self { notes, program }
     }

@@ -142,7 +142,7 @@ impl InboxRead<'_> {
         id: &str,
         thread: &str,
         draft: &str,
-    ) -> Result<(ReaderMessage, u32)> {
+    ) -> Result<(ReaderMessage, u32, u32)> {
         self.mailbox(id)?.reader_reply_source(thread, draft)
     }
 

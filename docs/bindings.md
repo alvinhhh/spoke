@@ -38,7 +38,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | undo | receipt:String | null |
 | compose | accountId, threadId?, mode (new, reply, replyAll, forward), sender? | A fresh Draft with a unique ID, revision 0, sending account and signature |
 | beginReply | accountId, threadId, mode (reply or replyAll), sender? | {draft:Draft,resumed:Bool,recipientsChanged:Bool,otherReply?:String}. Run on the edit queue for an interactive reply. |
-| replySource | accountId, threadId, draftId | {message:Message,newer:Int}. Read the original on demand. |
+| replySource | accountId, threadId, draftId | {message:Message,newer:Int,earlier:Int}. Read the original on demand. |
 | replyConversation | accountId, threadId, draftId, messageId? | {messages:Message[],more:Bool}. Read a page of cached messages for a reply. |
 | senderOptions | accountId, draftId? | {accountId:String,email:String,addresses:String[],previousSender?:String}. Primary address first. |
 | copyFromPrimary | accountId, draftId, sender, expectedRevision | A separate saved Draft using the primary address. Requires an explicit choice and a revoked sender. |
@@ -104,7 +104,7 @@ If `otherReply` is present, both flags are false. Pause before opening an editor
 
 If `recipientsChanged` is true, obtain a decision before opening the saved reply. Address comparison ignores order, display names and case within a field. Moving someone between To, Cc and Bcc counts as a change. Continue reissues `beginReply` and verifies the same draft, revision and recipients. New reply calls `compose` once with the selected sender. Cancel leaves both the original draft and the mailbox alone. Ignore late responses after switching mailbox or conversation. Neither operation sends mail or saves a new draft on its own.
 
-`replySource` returns one verified cached message. The `newer` count excludes provider drafts and verified copies of the original and follows the same date and ID ordering as the thread. A missing original or an older draft with no saved link returns `unavailable`. A replacement with different content returns `conflict`. Never substitute the newest mail in either case. Display the sender and plain text separately from the editor. It returns the same versioned file references as the thread reader. To save a file, pass its version and message identity to the attachment command. No file is added to the draft. The original lookup omits Bcc addresses and file contents, makes no remote request and never changes the draft or the original's read state.
+`replySource` returns one verified cached message. The `newer` and `earlier` counts exclude provider drafts and verified copies of the original and follow the same date and ID ordering as the thread. A missing original or an older draft with no saved link returns `unavailable`. A replacement with different content returns `conflict`. Never substitute the newest mail in either case. Display the sender and plain text separately from the editor. It returns the same versioned file references as the thread reader. To save a file, pass its version and message identity to the attachment command. No file is added to the draft. The original lookup omits Bcc addresses and file contents, makes no remote request and never changes the draft or the original's read state.
 
 A Gmail or Microsoft provider profile can return `addressChanged` for the original subject after a rename. Interactive sign-in is required to create the offer. Fetch `status` for that mailbox. If `addressChange` is present, display `previousAddress` and `newAddress` together. Only on explicit confirmation send `confirmAddress` with that same `accountId`, `previousAddress`, `newAddress` and `challenge`. The offer expires at `expiresAt`, 15 minutes after verification. Retry `syncBusy` once sync ends. A conflict needs a fresh sign-in. Reload the accounts and From addresses before reconnecting.
 
@@ -140,7 +140,11 @@ After a successful, validated list, withdraw the store's obsolete notification I
 
 ## Proposal review
 
-A suggestion returns a proposalId, expiresAt, revision, sourceIds, message and text. Show the message on its own if the editor keeps the signature and quote separately. The text field contains a full replacement body. Never append both fields.
+A suggestion returns a proposalId, expiresAt, revision, sourceIds, message, text and warnings. Show the message on its own if the editor keeps the signature and quote separately. The text field contains a full replacement body. Never append both fields.
+
+For `suggest`, pass `hasAttachments` and omit file contents and names from the draft. This lets the local review check references to attached files. For `applySuggestion`, include the complete draft so the save retains all files.
+
+If the user edits a proposed message, call `suggestionWarnings` with accountId, proposalId, draft, editedBody and hasAttachments. Leave file data out. Pass only the editable text in editedBody, up to 16,384 Unicode scalar values. The response contains a list of `{kind, text}` warnings. The engine checks the current account, recipients, draft, thread and expiry, then compares the edit with the draft and cited mail on this device. It does not consume the proposal or contact a model. Ignore a response if the user has since edited or dismissed the suggestion. A clean result is no guarantee that a statement is correct.
 
 Before accepting a suggestion, submit the latest draft with accountId and proposalId to `checkSuggestion`. This checks consent, current recipients, draft and thread state without saving. If the draft changes during the call, discard the result. After applying the reviewed body locally, save with a new revision and call `cancelSuggestion` with accountId and proposalId. On dismissal call the same cancellation operation without changing the draft. Alternatively, `applySuggestion` takes the same `expectedRevision` guard, checks and persists the complete draft with its files, increments its revision and returns it. An optional editedBody replaces the suggested message. No suggestion authorizes sending.
 

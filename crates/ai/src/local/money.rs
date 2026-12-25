@@ -20,6 +20,17 @@ pub(crate) struct Price {
     cents: u64,
 }
 
+impl Price {
+    /// Cite a price when a revision keeps that exact amount, not when the
+    /// digits happen to be a prefix of a different price.
+    pub(crate) fn matches_draft(&self, text: &str) -> bool {
+        let normalized = plain(text);
+        let lexed = tokens(&normalized);
+        matches!(money(&lexed).as_slice(), [m] if m.value == Some(self.cents))
+            && !text.contains(['-', '−', '–'])
+    }
+}
+
 /// What the new text of one message says about prices.
 #[derive(Debug, Default)]
 pub(crate) struct Reading {

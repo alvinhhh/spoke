@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 #Requires -PSEdition Desktop
 # Starts the packaged app on a fresh GitHub-hosted Windows x64 runner, opens the sample inbox, reads one conversation
-# and opens a reply to it without sending anything.
+# and tests reply, archive and undo without sending anything.
 # The app has one fixed storage folder per Windows user, so this never runs where that folder exists. Keep this file ASCII.
 [CmdletBinding()]
 param(
@@ -49,6 +49,7 @@ $list = [SpokeTestWindow]::List
 $subject = 'Revised quote for the print run'
 # The list adds the number of messages. The mailbox tells the work account from the personal one.
 $quote = [string[]] ("$subject (2)", 'Mailbox alex@northwind.example')
+$weekend = [string[]] ('Saturday at the ceramics studio', 'Mailbox alex@harbor.example')
 $script:app = $null
 $script:ui = $null
 
@@ -105,9 +106,7 @@ function Stop-Spoke {
 
 function Assert-SampleInbox([int] $Seconds) {
     Wait-Until 'the work quote in the sample inbox' $Seconds { $script:ui.ShowsParts($row, $quote) }
-    Wait-Until 'the personal sample message' $StepSeconds {
-        $script:ui.ShowsParts($row, [string[]] ('Saturday at the ceramics studio', 'Mailbox alex@harbor.example'))
-    }
+    Wait-Until 'the personal sample message' $StepSeconds { $script:ui.ShowsParts($row, $weekend) }
     Wait-Until 'the first-connect page to leave' $StepSeconds { $script:ui.Absent($text, 'Connect a mailbox') }
 }
 
@@ -185,6 +184,27 @@ function Close-Reply {
     }
 }
 
+function Test-ArchiveAndUndo([switch] $Twice) {
+    Wait-Until 'the button to return to the inbox' $StepSeconds { $script:ui.Press('Back to the list') }
+    Assert-SampleInbox $StepSeconds
+    $keys = if ($Twice) { 'E E Z' } else { 'E Z' }
+    Wait-Until "the selected work quote to receive $keys" $StepSeconds {
+        $script:ui.ArchiveAndUndo([bool]$Twice, $quote)
+    }
+    # Once per launch. The original list could look right even if no key was handled.
+    Wait-Until "confirmation that $keys completed an undo" $StepSeconds { $script:ui.Shows($text, 'Undone.') }
+    if ($Twice) {
+        # Only the second archive is undone. Dropping either E would bring back the work quote.
+        Wait-Until 'the work quote to stay archived and the personal message to return selected' $StepSeconds {
+            $script:ui.RowSelected($weekend) -and $script:ui.RowAbsent($quote)
+        }
+    } else {
+        Wait-Until 'the work quote to return selected beside the personal message' $StepSeconds {
+            $script:ui.RowSelected($quote) -and $script:ui.ShowsParts($row, $weekend)
+        }
+    }
+}
+
 # ---- Run
 
 $work = Join-Path $env:RUNNER_TEMP ('spoke-ui-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
@@ -212,6 +232,8 @@ try {
     Write-Output 'Passed: Reply opens a message from the work address to Maya.'
     Close-Reply
     Write-Output 'Passed: the untouched reply closes and the quote is back.'
+    Test-ArchiveAndUndo
+    Write-Output 'Passed: E Z restores and selects the work quote.'
 
     Stop-Spoke
     Write-Output 'Passed: Spoke closes by itself with exit code 0.'
@@ -224,6 +246,8 @@ try {
     Open-Reply -Keyboard
     Write-Output 'Passed: Tab reaches the first estimate, Space opens and closes it, and R focuses a work reply to Maya.'
     Close-Reply
+    Test-ArchiveAndUndo -Twice
+    Write-Output 'Passed: E E Z restores the personal message and leaves the work quote archived.'
     Stop-Spoke
 } catch {
     if ($script:app -and -not $script:app.HasExited) { Save-Screenshot 'failure' }

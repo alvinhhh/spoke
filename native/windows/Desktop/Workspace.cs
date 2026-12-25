@@ -266,8 +266,9 @@ internal sealed partial class Workspace : Window
     {
         var next = await Session.Open(vault, useSample);
         // A draft can have been opened while that took its time. It is saved to its own store before that one closes, or everything stays.
-        while (composer != null)
+        while (composer != null || changes.Busy)
         {
+            if (changes.Busy) { await changes.WhenIdle; continue; }
             if (await Leave()) continue;
             await next.Mail.DisposeAsync();
             await Task.Run(() => vault.UseSample(sample));
@@ -432,7 +433,11 @@ internal sealed partial class Workspace : Window
         dialog?.Hide();
         while (dialog != null) await Task.Delay(15);
         bool leave;
-        try { leave = await ReadyToClose(); }
+        try
+        {
+            await changes.WhenIdle;
+            leave = await ReadyToClose();
+        }
         catch (Exception e)
         {
             Notify(Explain(e), InfoBarSeverity.Error);

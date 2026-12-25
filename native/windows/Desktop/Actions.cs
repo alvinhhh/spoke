@@ -5,22 +5,28 @@ namespace Spoke.Desktop;
 // What commands do to conversations, and how to take it back.
 internal sealed partial class Workspace
 {
-    private (Func<Task> Run, long? Until, Func<string>? Completion)? last;
-    private bool acting;
+    // Anything but a change to conversations, such as a message that is about to leave.
+    private sealed record Reversal(Func<Task> Run, long? Until, Func<string>? Completion) : IUndoStep;
+
+    private readonly ChangeQueue changes = new();
+    // Work that nothing may join, such as sender cleanup or a reversal. Changes to conversations line up behind each other instead.
+    private bool alone;
+    private IUndoStep? last { get => changes.Last; set => changes.Last = value; }
+    private bool acting { get => alone || changes.Busy; set => alone = value; }
 
     private Task Archive() => Archive(Targets);
-    private Task Archive(Entry[] rows) => Change(rows, "archived", keys => mail.Mutate(keys, Mutation.Archive), leaves: true);
+    private Task Archive(Entry[] rows) => Change(rows, "archived", (store, keys) => store.Mutate(keys, Mutation.Archive), leaves: true);
     private Task Trash() => Trash(Targets);
     private Task Trash(Entry[] rows) => rows.Length > 0 && rows.All(r => r.Source is DraftRow) ? Discard([.. rows.Select(r => (DraftRow)r.Source)])
-        : Change(rows, "moved to trash", keys => mail.Mutate(keys, Mutation.Trash), leaves: true);
-    private Task ToInbox() => Change(Targets, "moved to the inbox", keys => mail.Mutate(keys, Mutation.MoveTo("inbox")));
+        : Change(rows, "moved to trash", (store, keys) => store.Mutate(keys, Mutation.Trash), leaves: true);
+    private Task ToInbox() => Change(Targets, "moved to the inbox", (store, keys) => store.Mutate(keys, Mutation.MoveTo("inbox")));
 
     private static string StarLabel(Entry[] rows) => rows.Length > 0 && rows.All(r => r.Starred) ? "Remove star" : "Star";
     private Task ToggleStar() => ToggleStar(Targets);
     private Task ToggleStar(Entry[] rows)
     {
         bool on = rows.Any(r => !r.Starred);
-        return Change(rows, on ? "starred" : "no longer starred", keys => mail.Mutate(keys, Mutation.Star(on)));
+        return Change(rows, on ? "starred" : "no longer starred", (store, keys) => store.Mutate(keys, Mutation.Star(on)));
     }
 
     private static string ReadLabel(Entry[] rows) => rows.Any(r => r.Unread) ? "Mark as read" : "Mark as unread";
@@ -28,7 +34,7 @@ internal sealed partial class Workspace
     private Task ToggleRead(Entry[] rows)
     {
         bool read = rows.Any(r => r.Unread);
-        return Change(rows, read ? "marked as read" : "marked as unread", keys => mail.Mutate(keys, Mutation.Read(read)));
+        return Change(rows, read ? "marked as read" : "marked as unread", (store, keys) => store.Mutate(keys, Mutation.Read(read)));
     }
 
     // Menus cannot share their items, so each one gets its own.
@@ -58,66 +64,103 @@ internal sealed partial class Workspace
     private Task Snooze(DateTime until)
     {
         long at = new DateTimeOffset(until).ToUnixTimeSeconds();
-        return Change(Targets, "snoozed until " + When(at), keys => mail.Snooze(keys, at), leaves: true);
+        return Change(Targets, "snoozed until " + When(at), (store, keys) => store.Snooze(keys, at), leaves: true);
     }
 
-    // Rows that leave the list go at once. If the change fails, the reload brings them back.
-    private async Task Change(Entry[] rows, string done, Func<ThreadKey[], Task<Receipt>> apply, bool leaves = false)
+    // Rows that leave the list go at once, so the next key already finds the next row. If the change fails, the reload brings them back.
+    private async Task Change(Entry[] rows, string done, Func<Mail, ThreadKey[], Task<Receipt>> write, bool leaves = false)
     {
         var keys = rows.Select(r => r.Thread).OfType<ThreadKey>().Distinct().ToArray();
         if (keys.Length == 0) { Notify("Select a message first."); return; }
+        var store = mail;
         // A draft on the page gives way. One beside the list can stay open.
-        if (acting || (composer != null && !panes && !await Leave())) return;
-        acting = true;
-        CancellationTokenSource? hold = null;
+        if (alone || (composer != null && !panes && !await Leave())) return;
+        // Saving the draft takes time, in which other work can start or the store can change.
+        if (closing || alone || store != mail || changes.Add(store, keys, done, reread: !leaves) is not ConversationChange change) return;
+        await InTurn(change, async () =>
+        {
+            CancellationTokenSource? hold = null;
+            try
+            {
+                if (leaves && place == Inbox && Query == "")
+                {
+                    // Don't let a waiting sync put the row back while the edit is queued.
+                    hold = pages.Start();
+                    var gone = rows.Select(r => r.Key).ToHashSet();
+                    Merge(Rows.Where(r => !gone.Contains(r.Key)));
+                    if (panes && composer == null) _ = Run(() => Read(Selected));
+                }
+                if (leaves && detail && !panes) Return();
+                var writing = change.Write(write);
+                // Undo is there already, and the commands belong to the row that is selected now.
+                UpdateCommands();
+                int count = await writing;
+                if (count > 0) Changed(change, count, done);
+                else if (store == mail && !change.Overshadowed) Notify("Nothing to change.");
+            }
+            finally { if (hold != null) pages.Finish(hold); }
+        });
+    }
+
+    // Runs one write of the queue, and refreshes the list once no other waits.
+    private async Task InTurn(QueuedWrite write, Func<Task> work)
+    {
         try
         {
-            if (leaves && place == Inbox && Query == "")
+            try { await work(); }
+            finally
             {
-                // Don't let a waiting sync put the row back while the edit is queued.
-                hold = pages.Start();
-                var gone = rows.Select(r => r.Key).ToHashSet();
-                Merge(Rows.Where(r => !gone.Contains(r.Key)));
-                if (panes && composer == null) _ = Run(() => Read(Selected));
+                if (write.End() is not ListRefresh next) UpdateCommands();
+                else if (write.Store == mail) await Load(reread: next.Reread, restore: next.Restore);
             }
-            if (leaves && detail && !panes) Return();
-            var result = await apply(keys);
-            if (result.Changed == 0) { Notify("Nothing to change."); return; }
-            OfferChange(result, keys, done);
         }
-        finally
+        catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
         {
-            if (hold != null) pages.Finish(hold);
-            acting = false;
-            await Load(reread: !leaves);
+            changes.Failed();
+            throw;
         }
     }
 
-    private void OfferChange(Receipt result, ThreadKey[] keys, string done)
+    private void OfferChange(Receipt result, ThreadKey[] keys, string done) =>
+        Changed(changes.Offer(mail, keys, result.ReceiptId), result.Changed, done);
+
+    // Silent if Undo has moved on to a later step or already claimed this one, because the button would promise the wrong thing.
+    private void Changed(ConversationChange change, int count, string done)
     {
-        var store = mail;
-        Offer(result.Changed == 1 ? $"Conversation {done}." : $"{result.Changed} conversations {done}.", async () =>
-        {
-            await store.Undo(result.ReceiptId);
-            if (store == mail) await Load(reread: true, restore: keys);
-        });
+        lastLabelUndo = null;
+        if (last != change) return;
+        if (!change.Overshadowed) NotifyUndo(count == 1 ? $"Conversation {done}." : $"{count} conversations {done}.", change);
+        UpdateCommands();
     }
 
     // The notice goes away by itself. Undo stays on its key and in the menus until something replaces it or its time is over.
     private void Offer(string message, Func<Task> run, long? until = null, Func<string>? completion = null)
     {
         lastLabelUndo = null;
-        last = (run, until, completion);
-        Notify(message, action: "Undo", run: Undo, until: Math.Min(until ?? long.MaxValue, Now + 20));
+        var step = new Reversal(run, until, completion);
+        last = step;
+        NotifyUndo(message, step, until);
         UpdateCommands();
     }
 
-    private async Task Undo()
+    // The button takes back what its notice names, even while a later change waits.
+    private void NotifyUndo(string message, IUndoStep step, long? until = null) =>
+        Notify(message, action: "Undo", run: () => Undo(step), until: Math.Min(until ?? long.MaxValue, Now + 20));
+
+    private Task Undo() => Undo(last);
+
+    private async Task Undo(IUndoStep? step)
     {
-        if (acting) return;
-        if (last is not (var run, var until, var completion) || until <= Now)
+        if (closing || alone) return;
+        if (step is ConversationChange change && changes.TakeBack(change) is ConversationUndo undo)
         {
-            last = null;
+            await TakeBack(undo);
+            return;
+        }
+        if (acting) return;
+        if (step is not Reversal(var run, var until, var completion) || step != last || until <= Now)
+        {
+            if (step == last) last = null;
             UpdateCommands();
             Notify("Nothing to undo.");
             return;
@@ -134,6 +177,19 @@ internal sealed partial class Workspace
             acting = false;
             UpdateCommands();
         }
+    }
+
+    // The change can still be on its way. Its undo then waits for the receipt, and does nothing if there is none.
+    private async Task TakeBack(ConversationUndo undo)
+    {
+        bool undone = false;
+        await InTurn(undo, async () =>
+        {
+            var writing = undo.Write();
+            UpdateCommands();
+            undone = await writing;
+        });
+        if (undone && undo.Store == mail && !undo.Overshadowed) Notify("Undone.");
     }
 
     // Drafts deleted from the list. Their text and files are kept until Undo is no longer possible.
@@ -189,7 +245,7 @@ internal sealed partial class Workspace
         var rows = Targets;
         var box = Input("Label");
         if (await Ask(apply ? "Add a label" : "Remove a label", box, apply ? "Add" : "Remove") && box.Text.Trim() is { Length: > 0 } name)
-            await Change(rows, apply ? $"labeled {name}" : $"no longer labeled {name}", keys => mail.Mutate(keys, Mutation.SetLabel(name, apply)));
+            await Change(rows, apply ? $"labeled {name}" : $"no longer labeled {name}", (store, keys) => store.Mutate(keys, Mutation.SetLabel(name, apply)));
     }
 
     private async Task DismissReminder()

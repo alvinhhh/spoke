@@ -32,6 +32,16 @@ internal sealed partial class Workspace
         if (dialog != null || closing || e.Handled || e.KeyStatus.WasKeyDown || !stage.Children.Contains(desk)) return;
         bool ctrl = Down(VirtualKey.Control), shift = Down(VirtualKey.Shift), alt = Down(VirtualKey.Menu);
         if (Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows)) return;
+        // The scroll viewer can hand Tab to the toolbar if its content fits.
+        // Enter the first folded message instead. Leave traversal inside the
+        // conversation, including Shift+Tab, to the controls themselves.
+        if (e.Key == VirtualKey.Tab && !ctrl && !shift && !alt && MailShown && composer == null &&
+            FocusManager.GetFocusedElement(root.XamlRoot) == reading)
+        {
+            var earlier = reader.Children.OfType<History>().FirstOrDefault()?.Toggle ??
+                          reader.Children.OfType<Letter>().FirstOrDefault()?.Fold;
+            if (earlier?.Focus(FocusState.Keyboard) == true) { e.Handled = true; return; }
+        }
         if (Shortcut(e.Key, ctrl, shift, alt) is not Func<Task> run) return;
         e.Handled = true;
         await Run(run);

@@ -13,7 +13,7 @@ public sealed class SpokeTestWindow
     public const int Button = 50000, Edit = 50004, ListItem = 50007, List = 50008, Text = 50020;
 
     private const int BoundingRectangle = 30001, ControlType = 30003, Name = 30005, IsEnabled = 30010, IsOffscreen = 30022;
-    private const int HasKeyboardFocus = 30008, HasValue = 30043, Value = 30045, ExpandCollapseState = 30070;
+    private const int HasKeyboardFocus = 30008, AutomationId = 30011, HasValue = 30043, Value = 30045, ExpandCollapseState = 30070, IsSelected = 30079;
     private const int InvokePattern = 10000, Descendants = 4;
 
     private readonly IntPtr window;
@@ -65,6 +65,20 @@ public sealed class SpokeTestWindow
         return Try(delegate { return Find(type, n => n == name, false) == null; });
     }
 
+    public bool RowAbsent(params string[] parts)
+    {
+        return Try(delegate { return Find(ListItem, n => ContainsAll(n, parts), false) == null; });
+    }
+
+    public bool RowSelected(params string[] parts)
+    {
+        return Try(delegate
+        {
+            var row = Find(ListItem, n => ContainsAll(n, parts), true);
+            return row != null && Equals(row.GetCurrentPropertyValue(IsSelected), true);
+        });
+    }
+
     public bool Press(string button)
     {
         return Try(delegate
@@ -95,7 +109,10 @@ public sealed class SpokeTestWindow
             var focused = Focused();
             if (focused == null) return false;
             if (Disclosure(focused, preview, false)) return true;
-            if (focused.GetCurrentPropertyValue(Name) as string == subject) Key(focused, 0x09);
+            var id = focused.GetCurrentPropertyValue(AutomationId) as string;
+            if (id == "ConversationReader" || focused.GetCurrentPropertyValue(Name) as string == subject)
+                Problem = Key(focused, 0x09) ? "Tab was sent to the reader." : "The reader lost focus before Tab.";
+            else Problem = FocusReport(focused, preview);
             return false;
         });
     }
@@ -107,7 +124,9 @@ public sealed class SpokeTestWindow
         return Try(delegate
         {
             var focused = Focused();
-            return focused != null && Disclosure(focused, namePart, expanded) && Key(focused, key == "Space" ? (ushort)0x20 : (ushort)0x52);
+            if (focused == null) return false;
+            if (!Disclosure(focused, namePart, expanded)) { Problem = FocusReport(focused, namePart); return false; }
+            return Key(focused, key == "Space" ? (ushort)0x20 : (ushort)0x52);
         });
     }
 
@@ -116,6 +135,16 @@ public sealed class SpokeTestWindow
         var name = element.GetCurrentPropertyValue(Name) as string;
         return (int)element.GetCurrentPropertyValue(ControlType) == Button && name != null && name.Contains(part)
             && Equals(element.GetCurrentPropertyValue(ExpandCollapseState), expanded ? 1 : 0) && Visible(element);
+    }
+
+    // Report only control metadata, including whether the expected text matched.
+    private static string FocusReport(IUIAutomationElement element, string expected)
+    {
+        var name = element.GetCurrentPropertyValue(Name) as string;
+        var state = element.GetCurrentPropertyValue(ExpandCollapseState);
+        return "Focused control type " + element.GetCurrentPropertyValue(ControlType)
+            + ", expected label " + (name != null && name.Contains(expected))
+            + ", visible " + Visible(element) + ", expansion " + (state is int ? state.ToString() : "unavailable") + ".";
     }
 
     private IUIAutomationElement Focused()
@@ -127,17 +156,44 @@ public sealed class SpokeTestWindow
             Problem = "The sample window is not in front.";
             return null;
         }
-        return automation.ElementFromHandle(window).FindFirst(Descendants, automation.CreatePropertyCondition(HasKeyboardFocus, true));
+        var item = automation.ElementFromHandle(window).FindFirst(Descendants, automation.CreatePropertyCondition(HasKeyboardFocus, true));
+        if (item == null) Problem = "No descendant of the sample window has keyboard focus.";
+        return item;
     }
 
-    private bool Key(IUIAutomationElement target, ushort key)
+    // Send E Z or E E Z from the selected inbox row, with no wait for the archive to finish.
+    public bool ArchiveAndUndo(bool twice, params string[] parts)
     {
-        // Reject modified shortcuts, then send one down/up pair together. No retry after a partial key press.
+        return Try(delegate
+        {
+            var row = Focused();
+            if (row == null) return false;
+            var name = row.GetCurrentPropertyValue(Name) as string;
+            if (!Equals(row.GetCurrentPropertyValue(ControlType), ListItem) ||
+                !Equals(row.GetCurrentPropertyValue(IsSelected), true) || !Visible(row) ||
+                name == null || !ContainsAll(name, parts))
+            {
+                Problem = FocusReport(row, parts[0]);
+                return false;
+            }
+            return twice ? Key(row, 'E', 'E', 'Z') : Key(row, 'E', 'Z');
+        });
+    }
+
+    private bool Key(IUIAutomationElement target, params ushort[] keys)
+    {
+        // Reject modified shortcuts, then send all down/up pairs together. Never retry a partial sequence.
         foreach (int modifier in new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C })
             if (GetAsyncKeyState(modifier) < 0) return false;
-        var pair = new[] { new Input { Type = 1, Key = key }, new Input { Type = 1, Key = key, Flags = 2 } };
+        var inputs = new Input[2 * keys.Length];
+        for (int i = 0; i < keys.Length; i++)
+        {
+            inputs[2 * i] = new Input { Type = 1, Key = keys[i] };
+            inputs[2 * i + 1] = new Input { Type = 1, Key = keys[i], Flags = 2 };
+        }
         if (!(bool)target.GetCurrentPropertyValue(HasKeyboardFocus) || GetForegroundWindow() != window) return false;
-        if (SendInput(2, pair, Marshal.SizeOf(typeof(Input))) != 2) throw new System.IO.IOException("Windows could not send the reader key.");
+        if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Input))) != inputs.Length)
+            throw new System.IO.IOException("Windows could not send the complete key sequence.");
         return true;
     }
 

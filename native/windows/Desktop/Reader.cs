@@ -55,6 +55,9 @@ internal sealed partial class Workspace
         back.Click += (_, _) => Return();
         commands.Content = back;
 
+        // This is a keyboard stop even when the current message fits without scrolling.
+        AutomationProperties.SetAccessibilityView(reading, AccessibilityView.Control);
+        AutomationProperties.SetAutomationId(reading, "ConversationReader");
         reading.Content = reader;
         readerPane.RowDefinitions.Add(new() { Height = GridLength.Auto });
         readerPane.RowDefinitions.Add(composeRow);

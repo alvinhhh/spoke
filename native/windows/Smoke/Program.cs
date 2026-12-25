@@ -28,10 +28,16 @@ else if (args is not ["--contract-only"])
     return 2;
 }
 
-// Every test has its own thread, dispatcher and temporary folder. Two of them wait for real send times, so none runs alone.
+// Each test has a dedicated dispatcher. Several scripts hold a worker inside the engine until a second
+// worker signals it. Limit simultaneous tests and leave room for those signals even on small runners.
+const int parallelism = 6;
+ThreadPool.GetMinThreads(out int workers, out int ports);
+ThreadPool.SetMinThreads(Math.Max(workers, parallelism * 2), ports);
 int failed = 0;
 var started = Stopwatch.StartNew();
-await Task.WhenAll(tests.Select(test => Task.Factory.StartNew(() =>
+await Parallel.ForEachAsync(tests, new ParallelOptions { MaxDegreeOfParallelism = parallelism },
+    async (test, _) => await Task.Factory.StartNew(() => Run(test), TaskCreationOptions.LongRunning));
+void Run((string Name, Func<Task> Run) test)
 {
     try { Dispatcher.Run(() => test.Run().WaitAsync(TimeSpan.FromSeconds(90))); }
     catch (Exception e)
@@ -41,6 +47,6 @@ await Task.WhenAll(tests.Select(test => Task.Factory.StartNew(() =>
         return;
     }
     Console.WriteLine("Passed  " + test.Name);
-}, TaskCreationOptions.LongRunning)));
+}
 Console.WriteLine($"{tests.Count - failed} of {tests.Count} passed in {started.Elapsed.TotalSeconds:0.0} s." + (skipped > 0 ? $" {skipped} not run." : ""));
 return failed == 0 ? 0 : 1;

@@ -413,8 +413,13 @@ internal static class LibraryTests
     {
         await using var store = await Store.Sample();
         var mail = store.Mail;
-        long due = Now + 13;
-        var sent = await mail.Queue((await Reply(store)) with { Revision = 1, Body = "Any news?", RemindAt = due });
+        var reply = (await Reply(store)) with { Revision = 1, Body = "Any news?" };
+        // A reminder must follow the ten-second undo window. Compose before starting that clock.
+        await Fails("invalid", () => mail.Queue(reply with { RemindAt = Now + 10 }));
+        // Leave a scheduling margin even when the test runner is busy.
+        long due = Now + 25;
+        var sent = await mail.Queue(reply with { RemindAt = due });
+        That(sent.Due < due, "The reminder follows the send");
         await Wait(sent.Due);
         for (int i = 0; i < 50 && (await mail.Outbox()).Length > 0; i++)
         {

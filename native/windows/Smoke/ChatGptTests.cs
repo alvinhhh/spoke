@@ -44,6 +44,8 @@ internal static class ChatGptTests
         public readonly ChatGptPage Page;
         public readonly List<Uri> Opened = [];
         public readonly List<TimeSpan> Pauses = [];
+        public bool StepPolls;
+        public TaskCompletionSource? PendingPoll;
         private readonly List<(long Due, TaskCompletionSource Done)> waits = [];
 
         public string Status = "notConnected", Account = Work.Id;
@@ -79,11 +81,17 @@ internal static class ChatGptTests
 
         public ChatGptPage NewPage() => new(Mail.ChatGpt(Work), page => { Opened.Add(page); return CanOpen; }, Clock, async (wait, ct) =>
         {
-            // Polls go on at once. A longer wait ends when the test moves the clock.
+            // A test can release one poll at a time. Longer waits end when the test moves the clock.
             if (wait <= TimeSpan.FromMilliseconds(500))
             {
                 Pauses.Add(wait);
-                await Task.Delay(1, ct);
+                if (StepPolls)
+                {
+                    That(PendingPoll == null, "Only one poll is waiting");
+                    PendingPoll = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    await PendingPoll.Task.WaitAsync(ct);
+                }
+                else await Task.Delay(1, ct);
                 return;
             }
             var done = new TaskCompletionSource();
@@ -367,7 +375,27 @@ internal static class ChatGptTests
 
     private static async Task SignIn()
     {
-        await using var desk = new Desk();
+        await using var desk = new Desk { StepPolls = true };
+        // Each simulated timer tick must read the status exactly once and notify the page.
+        async Task Poll(int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var tick = desk.PendingPoll ?? throw new InvalidOperationException("No sign-in poll scheduled");
+                desk.PendingPoll = null;
+                int before = desk.Engine.Calls.Length;
+                var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void Updated() => changed.TrySetResult();
+                desk.Page.Changed += Updated;
+                try
+                {
+                    tick.SetResult();
+                    await changed.Task;
+                }
+                finally { desk.Page.Changed -= Updated; }
+                That(desk.Actions.Skip(before).SequenceEqual(["status"]), "One status per poll");
+            }
+        }
         That(desk.Engine.Calls.Length == 0, "A page reads nothing before it opens");
         await desk.Page.Load();
         await Dispatcher.Settle();
@@ -376,14 +404,15 @@ internal static class ChatGptTests
         await desk.Page.Connect();
         That(desk.Opened is [{ AbsoluteUri: Address }] && desk.Page.SigningIn, "One page");
         That(!Wire.Encode(desk.Page.State!).Contains("private-token"), "The address is not kept");
-        await Until(() => desk.Count("status") > 3, "Polling");
-        That(desk.Pauses.All(p => p == TimeSpan.FromMilliseconds(500)), "Pace");
+        await Poll(3).WaitAsync(Patience);
+        That(desk.Count("status") == 4 && desk.Pauses.Count == 4 && desk.Pauses.All(p => p == TimeSpan.FromMilliseconds(500)), "Pace");
         // Only signed in. Using the plan is asked for separately.
         desk.Set(() => (desk.Status, desk.SignIn) = ("planAccessMissing", new Fields(desk.SignIn!) { ["phase"] = "completed" }));
-        await Until(() => !desk.Page.SigningIn, "Signed in");
+        await Poll(1).WaitAsync(Patience);
+        That(!desk.Page.SigningIn && desk.Page.State?.Status == ChatGptStatus.PlanAccessMissing, "Signed in");
         int calls = desk.Engine.Calls.Length;
-        await Task.Delay(20);
-        That(desk.Engine.Calls.Length == calls && desk.Opened.Count == 1, "Polling ends, and nothing follows by itself");
+        await Dispatcher.Settle();
+        That(desk.PendingPoll == null && desk.Engine.Calls.Length == calls && desk.Opened.Count == 1, "Polling ends, and nothing follows by itself");
 
         await desk.Page.Connect();
         That(desk.Engine.Calls.Last(c => c.Request.GetProperty("action").GetString() == "connect").Request.GetProperty("enablePlan").GetBoolean(),
@@ -394,7 +423,8 @@ internal static class ChatGptTests
             desk.Models = null;
             desk.SignIn = new(desk.SignIn!) { ["phase"] = "completed", ["showPlanWelcome"] = true };
         });
-        await Until(() => !desk.Page.SigningIn, "Plan allowed");
+        await Poll(1).WaitAsync(Patience);
+        That(!desk.Page.SigningIn && desk.PendingPoll == null, "Plan allowed");
         That(desk.Page.State is { Status: ChatGptStatus.Ready, SignIn.ShowPlanWelcome: true }, "Welcome");
         That(desk.Actions.Distinct().Order().SequenceEqual(["connect", "status"]), "No model is listed or checked without a click");
         await desk.Page.CancelSignIn();

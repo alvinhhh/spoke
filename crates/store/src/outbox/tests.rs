@@ -11,7 +11,7 @@ const MAYA: &str = "maya@paper.example";
 /// What `Store::open` does to a mailbox.
 fn reopen(m: &Mailbox) {
     crate::apply_schema(&m.db).unwrap();
-    migrate_and_recover(&m.db, m.account.sample).unwrap();
+    migrate_and_recover(&m.db, &m.account).unwrap();
 }
 fn over(db: Connection, sample: bool) -> Mailbox {
     let m = Mailbox {
@@ -80,6 +80,10 @@ fn dump(db: &Connection) -> Vec<String> {
         "outbox_tickets",
         "reminders",
         "attempts",
+        "attempt_content",
+        "sender_copies",
+        "draft_sources",
+        "retired_senders",
         "draft_copies",
         "retired",
     ] {
@@ -843,6 +847,39 @@ mod evidence_of_sending {
         let job = m.claim(now + 10).unwrap().unwrap();
         assert_eq!(&job.draft, d);
         job
+    }
+
+    #[test]
+    fn only_incoming_mail_from_a_shared_address_answers_the_reminder() {
+        for provider in [Provider::Gmail, Provider::Graph] {
+            let mut m = mailbox();
+            m.account.provider = provider;
+            if provider == Provider::Gmail {
+                m.set_gmail_senders(&m.account.email, vec![MAYA.into()], 100)
+                    .unwrap();
+            }
+            let id = "reminder";
+            let draft = reminding(id);
+            m.origin(&draft, ME, None, 1).unwrap();
+            let job = pick_up(&mut m, &draft, 100);
+            let mut shared = message("shared", "thread", MAYA, "inbox", 130);
+            shared.labels = vec!["INBOX".into(), "SENT".into()];
+            shared.in_reply_to = job.internet_id.clone();
+            receive(&mut m, shared.clone());
+            receive(&mut m, copy(&job.internet_id, "thread", 110));
+            reopen(&m);
+            let expected = if provider == Provider::Gmail {
+                "active"
+            } else {
+                "answered"
+            };
+            assert_eq!(state(&m, id).as_deref(), Some(expected));
+            shared.id = "answer".into();
+            shared.internet_id = "answer@example.test".into();
+            shared.labels.clear();
+            receive(&mut m, shared);
+            assert_eq!(state(&m, id).as_deref(), Some("answered"));
+        }
     }
 
     #[test]
@@ -1960,7 +1997,7 @@ mod atomicity {
         once(&mut m, |m| m.queue(&first, 120));
         let lost = once(&mut m, |m| m.claim(130)).unwrap();
         // Recovery itself may be interrupted as well.
-        once(&mut m, |m| migrate_and_recover(&m.db, false));
+        once(&mut m, |m| migrate_and_recover(&m.db, &m.account));
         let mid = lost.internet_id.as_str();
         assert_eq!(m.uncertain_sends().unwrap()[0].internet_id, mid);
         once(&mut m, |m| m.abandon("d", mid, true));

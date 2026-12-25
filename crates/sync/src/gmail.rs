@@ -1,3 +1,4 @@
+mod sendas;
 use super::*;
 use crate::{
     coverage::{Budget, placeholder},
@@ -433,7 +434,7 @@ impl<T: Transport> Client<T> {
     pub(super) fn gmail_get(
         &self,
         reference: &RemoteDraft,
-        purpose: drafts::Purpose,
+        purpose: drafts::Purpose<'_>,
     ) -> Result<Draft> {
         // Revision and content come from the same reply and cannot diverge.
         let req = self
@@ -448,8 +449,8 @@ impl<T: Transport> Client<T> {
             return Err(Error::Conflict);
         }
         let raw = source(message).ok_or(Error::Unsupported)?;
-        if let drafts::Purpose::Compare(stamp) = purpose {
-            drafts::check_source(&raw, &self.account, stamp)?;
+        if let drafts::Purpose::Compare(stamp, sender) = purpose {
+            drafts::check_source(&raw, sender, stamp)?;
         }
         let (mut draft, reply) = drafts::from_mime(&raw)?;
         if reply {
@@ -498,7 +499,7 @@ impl<T: Transport> Client<T> {
             .json(gmail_raw(raw, draft, parent)?))
     }
 
-    pub(super) fn gmail_reconcile(&self, id: &str) -> Result<Option<String>> {
+    pub(super) fn gmail_reconcile(&self, id: &str, sender: &str) -> Result<Option<String>> {
         let mut seen = HashSet::new();
         // Search misses a new message until it is indexed, and one whose Message-ID
         // was replaced. The most recent sent mail is therefore compared as well.
@@ -527,6 +528,11 @@ impl<T: Transport> Client<T> {
                         other => other?,
                     };
                     if labelled(&message, "SENT")? && identified(&message, id)? {
+                        if headers(&message, "From")?.len() != 1
+                            || !envelope(&message)?.from.eq_ignore_ascii_case(sender)
+                        {
+                            return Err(Error::Ambiguous);
+                        }
                         return Ok(Some(key.to_owned()));
                     }
                 }

@@ -206,7 +206,8 @@ pub(super) fn sighted(db: &Connection, m: &Message, sent: bool) -> Result<Option
     // reference is stored behind the text and up to 32 MB of files.
     let found = db
         .prepare_cached(
-            "SELECT d.id,s.internet_id,d.remote,s.written FROM drafts d JOIN draft_copies s ON s.draft=d.id
+            "SELECT d.id,s.internet_id,d.remote,s.written,o.sender FROM drafts d JOIN draft_copies s ON s.draft=d.id
+            JOIN origins o ON o.id=d.id
             WHERE d.id IN (SELECT draft FROM draft_copies WHERE internet_id=?1 UNION ALL
                 SELECT id FROM drafts INDEXED BY draft_references WHERE remote IS NOT NULL AND instr(remote,?2))
             AND d.conflict<>?3",
@@ -217,15 +218,18 @@ pub(super) fn sighted(db: &Connection, m: &Message, sent: bool) -> Result<Option
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, internet_id, remote, written) in found {
+    for (id, internet_id, remote, written, sender) in found {
         let known = remote.and_then(|text| parse::<Reference>(&text).ok());
         if internet_id != m.internet_id && !known.as_ref().is_some_and(|r| r.names(m)) {
             continue;
         }
-        if sent {
+        // A matching identifier on a message written by a different
+        // sender cannot dispose of this draft or resolve its queued send.
+        if sent && address::addresses(&m.from) == [sender.to_ascii_lowercase()] {
             evidence::expect(db, &id, m.at)?;
             if known.is_some_and(|r| r.id != m.id) {
                 // This is another message. The draft may still be there.
@@ -466,6 +470,7 @@ impl Mailbox {
                 parent,
                 headers,
                 copy: None,
+                earlier_submissions: Vec::new(),
                 generation: self.generation.clone(),
                 claim,
                 previous: None,

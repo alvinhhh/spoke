@@ -34,6 +34,8 @@ fn draft_outcome<'a>(
         // editable even if the provider cannot save this revision.
         Err(
             Remote::NotFound
+            | Remote::SenderCheckFailed
+            | Remote::SenderUnavailable
             | Remote::Unsupported
             | Remote::Invalid
             | Remote::TooLarge
@@ -62,6 +64,7 @@ fn inspect<T: Transport>(
     client: &Client<T>,
     remote: Option<&str>,
     internet_id: &str,
+    sender: &str,
     parent: Option<&Message>,
     ours: impl Fn(&Draft) -> bool,
 ) -> spoke_sync::Result<RemoteDraft> {
@@ -77,7 +80,7 @@ fn inspect<T: Transport>(
     // Providers also give an untouched draft a new revision.
     if known.as_ref() != Some(&latest) {
         let copy = client
-            .draft_for_comparison(&latest, parent)
+            .compare_draft_from(&latest, spoke_sync::reply_stamp(parent)?, sender)
             .map_err(compare_error)?;
         if !ours(&copy) {
             return Err(Remote::Conflict);
@@ -86,16 +89,34 @@ fn inspect<T: Transport>(
     Ok(latest)
 }
 
-/// Decides about a claimed message without submitting it. `None` means that it
-/// can go out now.
-fn preflight<T: Transport>(
+#[derive(Debug, PartialEq, Eq)]
+enum Decision<'a> {
+    Send,
+    Stop(SendOutcome),
+    Earlier(&'a str),
+}
+
+fn preflight<'a, T: Transport>(
     client: &Client<T>,
-    job: &Delivery,
+    job: &'a Delivery,
     parent: Option<&Message>,
     cancel: &Cancel,
-) -> spoke_sync::Result<Option<SendOutcome>> {
-    if client.reconcile(&job.internet_id)?.is_some() {
-        return Ok(Some(SendOutcome::Submitted));
+) -> spoke_sync::Result<Decision<'a>> {
+    if client
+        .reconcile_from(&job.internet_id, &job.sender)?
+        .is_some()
+    {
+        return Ok(Decision::Stop(SendOutcome::Submitted));
+    }
+    // A timed-out submission may already be in Sent before any feed
+    // page arrives. The new copy has a different Message-ID and From.
+    for (id, from) in &job.earlier_submissions {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(Decision::Stop(SendOutcome::Retry { at: now() }));
+        }
+        if client.reconcile_from(id, from)?.is_some() {
+            return Ok(Decision::Earlier(id));
+        }
     }
     // Another client can send the copy of the draft at any time, and no
     // provider lets us rule that out while we submit. Look at it last.
@@ -104,6 +125,7 @@ fn preflight<T: Transport>(
             client,
             copy.remote.as_deref(),
             &copy.internet_id,
+            &job.sender,
             parent,
             |d| copy.wrote_draft(d),
         );
@@ -112,14 +134,16 @@ fn preflight<T: Transport>(
             // The outbox includes a copy only after a known or possible upload.
             // A second client may have sent that copy with a new Message-ID.
             // An empty search cannot justify submitting a second message.
-            Err(Remote::NotFound) => return Ok(Some(SendOutcome::Missing)),
-            Err(Remote::Conflict) => return Ok(Some(SendOutcome::Conflict)),
+            Err(Remote::NotFound) => return Ok(Decision::Stop(SendOutcome::Missing)),
+            Err(Remote::Conflict) => return Ok(Decision::Stop(SendOutcome::Conflict)),
             Err(e) => return Err(e),
         }
     }
-    Ok(cancel
-        .load(Ordering::Acquire)
-        .then(|| SendOutcome::Retry { at: now() }))
+    Ok(if cancel.load(Ordering::Acquire) {
+        Decision::Stop(SendOutcome::Retry { at: now() })
+    } else {
+        Decision::Send
+    })
 }
 
 impl Engine {
@@ -161,7 +185,11 @@ impl Engine {
             .take(uncertain.len().min(4))
         {
             check(cancel)?;
-            match client.reconcile(&pending.internet_id) {
+            let proof = match &pending.expected_sender {
+                Some(sender) => client.reconcile_from(&pending.internet_id, sender),
+                None => client.reconcile(&pending.internet_id),
+            };
+            match proof {
                 Ok(Some(_)) => {
                     self.lock()?
                         .store
@@ -205,11 +233,17 @@ impl Engine {
             let Some(job) = m.claim(now())? else {
                 return Ok(());
             };
-            if job.draft.account_id != m.account.id
-                || !job.sender.eq_ignore_ascii_case(&m.account.email)
-            {
+            if job.draft.account_id != m.account.id {
                 m.settle(&job, SendOutcome::Failed)?;
                 return Err(Error::WrongAccount);
+            }
+            // Even after revocation, reconcile earlier submissions and
+            // inspect the provider draft before declaring a definite failure.
+            if m.account.provider != Provider::Gmail
+                && m.sender_options(None)?.find(&job.sender).is_none()
+            {
+                m.settle(&job, SendOutcome::Failed)?;
+                return Ok(());
             }
             let Ok(parent) = compose::parent(m, &job) else {
                 m.settle(&job, SendOutcome::Failed)?;
@@ -229,8 +263,9 @@ impl Engine {
         // original message fits. Check before the final draft comparison.
         if options.pixel_url.is_some()
             && matches!(
-                spoke_sync::outgoing_with_options(
+                spoke_sync::outgoing_from(
                     &account,
+                    &job.sender,
                     &job.draft,
                     parent.as_ref(),
                     &job.internet_id,
@@ -244,12 +279,23 @@ impl Engine {
         let mut included_image = false;
         // Only a failed preflight, local connection failure or definite
         // provider refusal permits retry. A lost response stays ambiguous.
+        let mut earlier = None;
         let result = match preflight(client, &job, parent.as_ref(), cancel) {
-            Ok(Some(outcome)) => Ok(outcome),
-            Ok(None) => {
+            Ok(Decision::Stop(outcome)) => Ok(outcome),
+            Ok(Decision::Earlier(id)) => {
+                earlier = Some(id);
+                Ok(SendOutcome::Failed)
+            }
+            Ok(Decision::Send) => {
                 included_image = options.pixel_url.is_some();
                 client
-                    .send_with_options(&job.draft, parent.as_ref(), &job.internet_id, &options)
+                    .send_from(
+                        &job.sender,
+                        &job.draft,
+                        parent.as_ref(),
+                        &job.internet_id,
+                        &options,
+                    )
                     .map(|()| SendOutcome::Submitted)
             }
             Err(e) => Err(e),
@@ -264,6 +310,12 @@ impl Engine {
             let mut state = self.lock()?;
             let mailbox = state.store.mailbox_mut(id)?;
             settle(mailbox.settle_delivery(&job, outcome, included_image))?;
+            if let Some(id) = earlier {
+                mailbox.confirm_sent(id)?;
+            }
+            if matches!(result, Err(Remote::SenderUnavailable)) {
+                mailbox.revoke_gmail_sender(&job)?;
+            }
             if matches!(outcome, SendOutcome::Submitted) && mailbox.account.provider.is_standard() {
                 let tid = job.draft.thread_id.as_ref().unwrap_or(&job.internet_id);
                 state.changed(vec![ThreadKey {
@@ -397,12 +449,14 @@ impl Engine {
         let Some(job) = job else { return Ok(()) };
         let result = self.upload(id, client, &job, cancel);
         let outcome = draft_outcome(&job, &result);
-        settle(
-            self.lock()?
-                .store
-                .mailbox(id)?
-                .settle_draft(&job, outcome, now()),
-        )?;
+        {
+            let state = self.lock()?;
+            let mailbox = state.store.mailbox(id)?;
+            settle(mailbox.settle_draft(&job, outcome, now()))?;
+            if matches!(result, Err(Remote::SenderUnavailable)) {
+                mailbox.revoke_gmail_sender(&job.delivery)?;
+            }
+        }
         check(cancel)?;
         if let Err(e) = result
             && temporary(e)
@@ -434,6 +488,18 @@ impl Engine {
             if job.discard {
                 (None, m.draft_link(job, None).map_err(|_| Remote::Conflict)?)
             } else {
+                // Gmail checks the live directory immediately before the
+                // write. Its local cache can be empty after a rename.
+                if m.account.provider != Provider::Gmail
+                    && !job.check
+                    && !job.reconcile
+                    && m.sender_options(None)
+                        .map_err(|_| Remote::Conflict)?
+                        .find(&item.sender)
+                        .is_none()
+                {
+                    return Err(Remote::SenderUnavailable);
+                }
                 let parent = compose::parent(m, item).map_err(|_| Remote::Conflict)?;
                 let stamp = spoke_sync::reply_stamp(parent.as_ref())?;
                 if !job.check && item.draft.thread_id.is_some() {
@@ -452,7 +518,7 @@ impl Engine {
                 None => return Err(Remote::Conflict),
             };
             client
-                .compare_draft_copy(reference, stamp)
+                .compare_draft_from(reference, stamp, &item.sender)
                 .map_err(compare_error)
         };
         if job.check {
@@ -460,6 +526,7 @@ impl Engine {
                 client,
                 job.remote.as_deref(),
                 &item.internet_id,
+                &item.sender,
                 parent.as_ref(),
                 |d| job.wrote_draft(d),
             )?;
@@ -499,8 +566,13 @@ impl Engine {
                 }
                 return Ok(None);
             }
-            let r =
-                client.save_draft(&item.draft, parent.as_ref(), &item.internet_id, reference)?;
+            let r = client.save_draft_from(
+                &item.sender,
+                &item.draft,
+                parent.as_ref(),
+                &item.internet_id,
+                reference,
+            )?;
             encode(&r)
         };
         match write(old.as_ref()) {

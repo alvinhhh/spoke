@@ -35,7 +35,106 @@ fn for_review(mut message: Message) -> Message {
     message
 }
 
+fn copy_origin(tx: &Connection, previous: &str, id: &str, sender: &str, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO origins(id,tid,sender,parent,created)
+                 SELECT ?1,tid,?4,parent,?3 FROM origins WHERE id=?2",
+        params![id, previous, now, sender],
+    )?;
+    tx.execute(
+        "INSERT INTO reply_parents(draft,internet_id,in_reply_to,ancestors)
+                 SELECT ?1,internet_id,in_reply_to,ancestors FROM reply_parents WHERE draft=?2",
+        params![id, previous],
+    )?;
+    tx.execute(
+        "INSERT INTO reply_targets(draft,reply_all,context)
+                 SELECT ?1,reply_all,context FROM reply_targets WHERE draft=?2",
+        params![id, previous],
+    )?;
+    Ok(())
+}
+
 impl Mailbox {
+    /// Explicitly copy a saved draft after a send-as grant disappears. The
+    /// original remains available. Approval, schedule and tracking never move.
+    pub fn copy_from_primary(
+        &self,
+        id: &str,
+        sender: &str,
+        expected: i64,
+        now: i64,
+    ) -> Result<Draft> {
+        let tx = self.db.unchecked_transaction()?;
+        let options = self.sender_options(Some(id))?;
+        if options
+            .previous_sender
+            .as_deref()
+            .is_none_or(|old| !old.eq_ignore_ascii_case(sender))
+        {
+            return Err(Error::WrongAccount);
+        }
+        let mut d = self.draft(id)?.ok_or(Error::Unavailable)?;
+        if d.revision != expected
+            || d.id != id
+            || d.account_id != self.account.id
+            || !self.sender(&d)?.eq_ignore_ascii_case(sender)
+            || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(Error::Conflict);
+        }
+        if senders::copy_already_sent(&tx, &d)?
+            || tx.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE draft=?1 AND revision=?2 AND sent_at IS NOT NULL)",
+                params![id,expected],|r|r.get::<_,bool>(0))?
+        {
+            return Err(Error::Uncertain);
+        }
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT copy FROM sender_copies WHERE source=?1 AND revision=?2",
+                params![id, expected],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(copy) = previous {
+            let recovered = self.draft(&copy)?.ok_or(Error::Conflict)?;
+            if recovered.revision != 1
+                || self.sender(&recovered)? != self.account.email
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1)",
+                    [&copy],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(Error::Conflict);
+            }
+            return Ok(recovered);
+        }
+        d.id = random_id();
+        d.revision = 1;
+        d.send_at = None;
+        d.remind_at = None;
+        copy_origin(&tx, id, &d.id, &self.account.email, now)?;
+        self.choose_tracking(
+            &d.id,
+            &tracking::Settings {
+                origin: self.tracking_settings(None)?.origin,
+                ..Default::default()
+            },
+        )?;
+        store(&tx, &self.account, &d, now)?;
+        senders::link_copy(&tx, id, &d.id)?;
+        tx.execute(
+            "INSERT INTO sender_copies(source,revision,copy) VALUES(?1,?2,?3)",
+            params![id, expected, d.id],
+        )?;
+        tx.commit()?;
+        Ok(d)
+    }
+
     /// Keep the editor's version after a conflict. A newer message in the
     /// thread must not become the parent of the copy. A deleted or
     /// submitted draft is detached. A parent can move or disappear from cache.
@@ -43,47 +142,63 @@ impl Mailbox {
         if draft.account_id != self.account.id {
             return Err(Error::WrongAccount);
         }
-        let sender = self.own_address(sender).ok_or(Error::WrongAccount)?;
         let tx = self.db.unchecked_transaction()?;
         let previous = draft.id.clone();
-        let linked = match valid_origin(&tx, &draft) {
+        let gmail = !self.account.sample && self.account.provider == spoke_model::Provider::Gmail;
+        let (bound, linked) = match valid_origin(&tx, &draft) {
             Ok((bound, _)) => {
-                if !bound.eq_ignore_ascii_case(sender) {
-                    return Err(Error::WrongAccount);
-                }
-                !retired(&tx, &previous)?
+                let attached = !retired(&tx, &previous)?
                     && !tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND state='submitted')",
                         [&previous],
                         |r| r.get::<_, bool>(0),
-                    )?
+                    )?;
+                (bound, attached)
             }
-            Err(Error::WrongAccount) if retired(&tx, &previous)? => false,
+            Err(Error::WrongAccount) if retired(&tx, &previous)? => {
+                // A surviving editor can still have unsaved changes. Bind it
+                // to the discarded identity even if other senders are valid.
+                let bound = if gmail {
+                    tx.query_row(
+                        "SELECT sender FROM retired_senders WHERE draft=?1",
+                        [&previous],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    // Before sender choices, Gmail supported only the primary.
+                    .unwrap_or_else(|| self.account.email.clone())
+                } else {
+                    self.canonical_sender(sender)?
+                };
+                (bound, false)
+            }
             Err(error) => return Err(error),
+        };
+        if !bound.eq_ignore_ascii_case(sender) {
+            return Err(Error::WrongAccount);
+        }
+        // Retain edits under a revoked identity, without granting permission
+        // to send or silently switching the draft to another From.
+        let sender = if gmail {
+            bound
+        } else {
+            self.canonical_sender(sender)?
         };
         draft.id = random_id();
         draft.revision = 1;
         draft.send_at = None;
         draft.remind_at = None;
         if linked {
-            tx.execute(
-                "INSERT INTO origins(id,tid,sender,parent,created)
-                 SELECT ?1,tid,sender,parent,?3 FROM origins WHERE id=?2",
-                params![draft.id, previous, now],
-            )?;
-            tx.execute(
-                "INSERT INTO reply_parents(draft,internet_id,in_reply_to,ancestors)
-                 SELECT ?1,internet_id,in_reply_to,ancestors FROM reply_parents WHERE draft=?2",
-                params![draft.id, previous],
-            )?;
-            tx.execute(
-                "INSERT INTO reply_targets(draft,reply_all,context)
-                 SELECT ?1,reply_all,context FROM reply_targets WHERE draft=?2",
-                params![draft.id, previous],
-            )?;
+            copy_origin(&tx, &previous, &draft.id, &sender, now)?;
         } else {
             draft.thread_id = None;
-            self.bind_origin(&tx, &draft, sender, None, now)?;
+            tx.execute(
+                "INSERT INTO origins(id,tid,sender,parent,created) VALUES(?1,NULL,?2,NULL,?3)",
+                params![draft.id, sender, now],
+            )?;
+        }
+        if !self.account.sample {
+            senders::link_copy(&tx, &previous, &draft.id)?;
         }
         // Save these in the same transaction. A crash must not cause a
         // recovered draft to inherit a more permissive mailbox default.
@@ -287,7 +402,7 @@ impl Mailbox {
         {
             return Err(Error::WrongAccount);
         }
-        let sender = self.own_address(sender).ok_or(Error::WrongAccount)?;
+        let sender = self.canonical_sender(sender)?;
         let stamp = context(parent)?;
         let tx = self.db.unchecked_transaction()?;
         if resume {
@@ -297,11 +412,11 @@ impl Mailbox {
                  JOIN drafts d ON d.id=o.id
                  JOIN reply_parents p ON p.draft=o.id
                  WHERE o.tid=?1 AND (o.parent=?2 OR p.internet_id=?6)
-                 AND o.sender=?3 AND t.reply_all=?4 AND t.context=?5
+                 AND o.sender=?3 COLLATE NOCASE AND t.reply_all=?4 AND t.context=?5
                  AND d.conflict=0
                  AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=o.id)
                  AND NOT EXISTS (SELECT 1 FROM retired r WHERE r.draft=o.id)
-                 AND NOT EXISTS (SELECT 1 FROM reply_risks a WHERE a.draft=o.id)
+                 AND NOT EXISTS (SELECT 1 FROM copy_risks a WHERE a.draft=o.id)
                  LIMIT 2",
             )?;
             let ids = query
@@ -322,14 +437,14 @@ impl Mailbox {
                 if saved.id != *id
                     || saved.account_id != fresh.account_id
                     || saved.thread_id != fresh.thread_id
-                    || self.sender(&saved)? != sender
+                    || !self.sender(&saved)?.eq_ignore_ascii_case(&sender)
                 {
                     return Err(Error::WrongAccount);
                 }
                 return Ok(Some(saved));
             }
         }
-        self.bind_origin(&tx, fresh, sender, Some(&parent.id), now)?;
+        self.bind_origin(&tx, fresh, &sender, Some(&parent.id), now)?;
         tx.execute(
             "INSERT INTO reply_targets(draft,reply_all,context) VALUES(?1,?2,?3)",
             params![fresh.id, reply_all, stamp.as_slice()],

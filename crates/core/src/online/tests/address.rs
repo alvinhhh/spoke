@@ -405,7 +405,19 @@ fn former_addresses_are_not_permanent_aliases() {
             None,
         )
         .unwrap();
-        let draft = compose::compose(m, Some(tid.into()), mode, None, clock + 120).unwrap();
+        let start = |sender| compose::compose(m, Some(tid.into()), mode, sender, clock + 120);
+        let draft = if matches!(tid, "successor" | "everyone" | "dated-by-sender") {
+            start(None).unwrap()
+        } else {
+            // Neither a delivery to a former address nor an older
+            // submission grants permission to switch From silently.
+            assert!(matches!(start(None), Err(Error::ChooseSender)), "{tid}");
+            assert!(
+                matches!(start(Some(OLD)), Err(Error::WrongAccount)),
+                "{tid}"
+            );
+            start(Some(NEW)).unwrap()
+        };
         assert_eq!(m.sender(&draft).unwrap(), NEW, "{tid}");
         assert_eq!(draft.to, reply, "{tid}");
         assert_eq!(draft.cc, cc, "{tid}");

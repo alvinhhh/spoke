@@ -32,11 +32,15 @@ pub(super) fn message_id() -> String {
 
 /// Remembers what a Message-ID stands for. Queueing the same content again keeps what is known.
 pub(super) fn prepare(db: &Connection, internet_id: &str, d: &Draft, own: &[String]) -> Result<()> {
+    let sender: Option<String> = db
+        .prepare_cached("SELECT sender FROM origins WHERE id=?1")?
+        .query_row([&d.id], |row| row.get(0))
+        .optional()?;
     // Everyone a reply may come from.
     let people = [&d.to, &d.cc, &d.bcc]
         .into_iter()
         .flat_map(|field| address::addresses(field))
-        .filter(|a| !own.contains(a))
+        .filter(|a| !own.contains(a) && sender.as_ref().is_none_or(|s| !s.eq_ignore_ascii_case(a)))
         .collect::<Vec<_>>();
     db.execute(
         "INSERT INTO attempts(internet_id,draft,revision,tid,participants,remind_at) VALUES(?1,?2,?3,?4,?5,?6)
@@ -51,6 +55,12 @@ pub(super) fn prepare(db: &Connection, internet_id: &str, d: &Draft, own: &[Stri
             d.remind_at
         ],
     )?;
+    if let Some(sender) = sender {
+        db.execute(
+            "INSERT OR IGNORE INTO attempt_content(internet_id,sender,content) VALUES(?1,?2,?3)",
+            params![internet_id, sender, fingerprint::of(d)],
+        )?;
+    }
     Ok(())
 }
 
@@ -103,11 +113,13 @@ pub(super) fn attempt(db: &Connection, internet_id: &str) -> Result<Option<Attem
 }
 
 pub(super) fn observe(db: &Connection, account: &Account, m: &Message) -> Result<()> {
-    let own = address::own(account, &m.from).is_some();
+    let primary = address::own(account, &m.from).is_some();
     let hidden = matches!(m.folder.as_str(), "drafts" | "spam" | "trash");
     // Gmail files mail to oneself in the inbox. Elsewhere the user may call a label anything.
     let labelled = account.provider == Provider::Gmail && m.labels.iter().any(|l| l == "SENT");
-    let sent = own && !hidden && !is_draft(m) && (m.folder == "sent" || labelled);
+    let filed_sent = !hidden && !is_draft(m) && (m.folder == "sent" || labelled);
+    let sent = filed_sent && (primary || account.provider == Provider::Gmail);
+    let own = primary || sent;
     let ours = own || m.folder == "drafts" || m.internet_id.ends_with(DOMAIN);
     let copy = if ours && !drafts::local_only(account) {
         drafts::sighted(db, m, sent)?
@@ -120,23 +132,50 @@ pub(super) fn observe(db: &Connection, account: &Account, m: &Message) -> Result
     if !own {
         return answer(db, m);
     }
-    match attempt(db, copy.as_deref().unwrap_or(&m.internet_id))? {
-        Some(a) if a.revision >= 0 => sent_copy(db, &a, m),
-        // Drafts get moved too. Only Sent tells whether somebody has sent one.
-        Some(a) if sent || a.sent_at.is_some() => copy_sent(db, account, &a, m),
-        _ => Ok(()),
+    let Some(a) = attempt(db, copy.as_deref().unwrap_or(&m.internet_id))? else {
+        return Ok(());
+    };
+    if a.revision >= 0 {
+        return sent_copy(db, account, &a, m);
     }
+    // Draft copies checked the bound sender in sighted. A bare ID
+    // from another Gmail sender never establishes authorship.
+    if (primary || copy.is_some()) && (sent || a.sent_at.is_some()) {
+        copy_sent(db, account, &a, m)?;
+    }
+    Ok(())
 }
 fn is_draft(m: &Message) -> bool {
     m.labels.iter().any(|l| l.eq_ignore_ascii_case("draft"))
 }
 /// Our own message under a Message-ID we sent. Not only in Sent: mail to oneself is filed in the
 /// inbox, and Sent copies get moved.
-pub(super) fn sent_copy(db: &Connection, a: &Attempt, m: &Message) -> Result<()> {
+pub(super) fn sent_copy(
+    db: &Connection,
+    account: &Account,
+    a: &Attempt,
+    m: &Message,
+) -> Result<()> {
     if a.started.is_none() || is_draft(m) {
         return Ok(());
     }
-    deliver(db, a, Some((&m.thread_id, m.at)))
+    let expected: Option<String> = db
+        .prepare_cached("SELECT sender FROM attempt_content WHERE internet_id=?1")?
+        .query_row([&a.internet_id], |r| r.get(0))
+        .optional()?;
+    let own = address::own(account, &m.from).is_some();
+    let bound = match expected {
+        Some(sender) => address::addresses(&m.from) == [sender.to_ascii_lowercase()],
+        None => own,
+    };
+    // A shared address can send mail to this mailbox as well.
+    // Its From and a matching Message-ID alone prove nothing.
+    let filed = m.folder == "sent"
+        || (account.provider == Provider::Gmail && m.labels.iter().any(|l| l == "SENT"));
+    if bound && (own || filed) {
+        deliver(db, account.provider, a, Some((&m.thread_id, m.at)))?;
+    }
+    Ok(())
 }
 /// Another client sent the copy of a draft. It may have changed it first, and there may be a later
 /// edit here. A waiting message is done only if exactly its content went out.
@@ -150,7 +189,7 @@ fn copy_sent(db: &Connection, account: &Account, a: &Attempt, m: &Message) -> Re
         )
         .optional()?;
     let Some((payload, queued)) = local else {
-        return deliver(db, a, copy);
+        return deliver(db, account.provider, a, copy);
     };
     let mut d: Draft = parse(&payload)?;
     if content(db, m)?.is_some_and(|c| fingerprint::known(&[fingerprint::of(&d)], &c)) {
@@ -164,7 +203,7 @@ fn copy_sent(db: &Connection, account: &Account, a: &Attempt, m: &Message) -> Re
             params![a.internet_id, d.id],
         )?;
         return match attempt(db, &a.internet_id)? {
-            Some(a) => deliver(db, &a, copy),
+            Some(a) => deliver(db, account.provider, &a, copy),
             None => Ok(()),
         };
     }
@@ -209,7 +248,12 @@ pub(super) fn content(db: &Connection, m: &Message) -> Result<Option<Draft>> {
 
 /// Records that this exact message went out. `copy` is the thread and time of the provider's copy.
 /// Safe to repeat, and leaves a later edit of the draft alone.
-pub(super) fn deliver(db: &Connection, a: &Attempt, copy: Option<(&str, i64)>) -> Result<()> {
+pub(super) fn deliver(
+    db: &Connection,
+    provider: Provider,
+    a: &Attempt,
+    copy: Option<(&str, i64)>,
+) -> Result<()> {
     let (tid, at) = copy.unwrap_or((
         a.tid.as_deref().unwrap_or(&a.internet_id),
         a.sent_at.or(a.started).unwrap_or(0),
@@ -218,6 +262,17 @@ pub(super) fn deliver(db: &Connection, a: &Attempt, copy: Option<(&str, i64)>) -
         "UPDATE attempts SET tid=?1,sent_at=?2,confirmed=?3,claim=NULL WHERE internet_id=?4",
         params![tid, at, copy.is_some() || a.confirmed, a.internet_id],
     )?;
+    // A late confirmation can overturn what was known when the user
+    // copied the draft. Hold a waiting copy for review, even after restart.
+    if a.sent_at.is_none() {
+        db.execute(
+            "UPDATE outbox SET state='failed' WHERE state='queued'
+             AND id IN (SELECT copy FROM draft_sources WHERE source=?1)
+             AND EXISTS(SELECT 1 FROM attempt_content original JOIN attempt_content pending USING(content)
+                         WHERE original.internet_id=?2 AND pending.internet_id=outbox.internet_id)",
+            params![a.draft,a.internet_id],
+        )?;
+    }
     // No row matches when the user has taken the message back or queued a newer version.
     if db.execute(
         "UPDATE outbox SET state='submitted',payload='' WHERE internet_id=?1 AND state<>'submitted'",
@@ -253,11 +308,11 @@ pub(super) fn deliver(db: &Connection, a: &Attempt, copy: Option<(&str, i64)>) -
             [&a.draft],
         )?;
     }
-    revisit(db, tid)
+    revisit(db, provider, tid)
 }
 
 /// Offers the cached messages of a thread to its reminders again.
-pub(super) fn revisit(db: &Connection, tid: &str) -> Result<()> {
+pub(super) fn revisit(db: &Connection, provider: Provider, tid: &str) -> Result<()> {
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM reminders WHERE tid=?1 AND state='active')",
         [tid],
@@ -270,7 +325,11 @@ pub(super) fn revisit(db: &Connection, tid: &str) -> Result<()> {
     )?;
     let mut rows = stmt.query([tid])?;
     while let Some(row) = rows.next()? {
-        answer(db, &parse(&row.get::<_, String>(0)?)?)?;
+        let mail: Message = parse(&row.get::<_, String>(0)?)?;
+        if provider == Provider::Gmail && mail.labels.iter().any(|label| label == "SENT") {
+            continue;
+        }
+        answer(db, &mail)?;
     }
     Ok(())
 }

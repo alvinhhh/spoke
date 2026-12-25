@@ -117,7 +117,10 @@ impl Mailbox {
     pub fn parent(&self, job: &Delivery) -> Result<Option<Message>> {
         if job.generation != self.generation
             || self.sender(&job.draft)? != job.sender
-            || self.own_address(&job.sender).is_none()
+            // A revoked draft can still be compared or removed. Authorization
+            // to write is checked separately from the reply's stored identity.
+            || (self.canonical_sender(&job.sender).is_err()
+                && self.sender_options(Some(&job.draft.id))?.previous_sender.as_deref() != Some(&job.sender))
         {
             return Err(Error::WrongAccount);
         }
@@ -152,7 +155,7 @@ mod tests {
     /// What `Store::open` does to a mailbox.
     fn reopen(m: &Mailbox) {
         crate::apply_schema(&m.db).unwrap();
-        migrate_and_recover(&m.db, false).unwrap();
+        migrate_and_recover(&m.db, &m.account).unwrap();
     }
     fn mailbox(provider: Provider) -> Mailbox {
         let mut m = Mailbox {

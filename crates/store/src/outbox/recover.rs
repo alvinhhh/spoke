@@ -3,7 +3,7 @@ use super::*;
 
 /// Moves rows of builds that kept everything in `outbox`, `drafts` and `reminders` to the tables
 /// added since. Finds nothing the next time.
-pub(super) fn adopt(db: &Connection) -> Result<()> {
+pub(super) fn adopt(db: &Connection, account: &Account) -> Result<()> {
     // Conflict codes 1 and 2 covered every failed or interrupted sync, and deletes as well. Only a
     // delete was ever claimed for a draft without unsynced edits.
     db.execute_batch(
@@ -66,7 +66,7 @@ pub(super) fn adopt(db: &Connection) -> Result<()> {
             SELECT parent,draft,-1,tid,participants,due,sent_at,sent_at,state='answered' FROM reminders WHERE draft=?1",
             [draft],
         )?;
-        evidence::revisit(db, &tid)?;
+        evidence::revisit(db, account.provider, &tid)?;
     }
     // Sent copies that were cached but not recognised.
     let copies = db
@@ -83,7 +83,7 @@ pub(super) fn adopt(db: &Connection) -> Result<()> {
         if address::addresses(&m.from) == address::addresses(&sender)
             && let Some(a) = evidence::attempt(db, &m.internet_id)?
         {
-            evidence::sent_copy(db, &a, &m)?;
+            evidence::sent_copy(db, account, &a, &m)?;
         }
     }
     Ok(())

@@ -876,8 +876,20 @@ fn sent(labels: Value, headers: Value) -> Result<Response> {
 fn gmail_reconciliation_covers_trash_index_delay_and_replaced_ids() {
     let list = || ok(json!({"messages":[{"id":"m1"}]}));
     let none = || ok(json!({"resultSizeEstimate":0}));
-    let own = json!([{"name":"Message-ID","value":format!("<{ID}>")}]);
-    let replaced = json!([
+    let message_id = json!({"name":"Message-ID","value":format!("<{ID}>")});
+    let from = json!({"name":"From","value":account(Gmail).email});
+    let own = json!([message_id, from]);
+    for incomplete in [
+        json!([message_id]),
+        json!([message_id, from, from]),
+        json!([message_id,{"name":"From","value":"other@example.test"}]),
+    ] {
+        let (client, script) =
+            Script::client(Gmail, vec![list(), sent(json!(["SENT"]), incomplete)]);
+        assert_eq!(client.reconcile(ID), Err(Error::Ambiguous));
+        script.done();
+    }
+    let replaced = json!([from,
         {"name":"Message-ID","value":"<CAF123@mail.gmail.com>"},
         {"name":"X-Google-Original-Message-ID","value":format!("<{ID}>")}]);
     for (labels, headers) in [

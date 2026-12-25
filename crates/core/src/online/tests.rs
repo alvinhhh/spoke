@@ -449,7 +449,7 @@ fn dropped_send_response_survives_restart_and_no_negative_lookup_resends() {
     assert_eq!(sent[0].draft_id, draft.id);
     f.wire.expect([
         get("messages",json!({"messages":[{"id":"sent1"}]})),
-        get("messages/sent1",json!({"id":"sent1","labelIds":["SENT"],"payload":{"headers":[{"name":"Message-ID","value":format!("<{}>",sent[0].internet_id)}]}})),
+        get("messages/sent1",json!({"id":"sent1","labelIds":["SENT"],"payload":{"headers":[{"name":"From","value":f.account.email},{"name":"Message-ID","value":format!("<{}>",sent[0].internet_id)}]}})),
         get("history",json!({"historyId":"23"})),
     ]);
     f.sync(None).unwrap();

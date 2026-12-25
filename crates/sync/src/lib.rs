@@ -13,7 +13,9 @@ mod transport;
 pub use coverage::{BODY_UNAVAILABLE, Coverage, body_unavailable};
 pub use drafts::{reply_stamp, same_draft, same_envelope};
 pub use graph::MessageFilter;
-pub use mime::{DeliveryOptions, html_to_text, outgoing, outgoing_with_options, parse_mime};
+pub use mime::{
+    DeliveryOptions, html_to_text, outgoing, outgoing_from, outgoing_with_options, parse_mime,
+};
 pub use transport::{Http, Method, Request, Response, Transport};
 
 use serde::{Deserialize, Serialize};
@@ -60,6 +62,10 @@ pub enum Error {
     Ambiguous,
     #[error("Mail account mismatch")]
     AccountMismatch,
+    #[error("Sender no longer available")]
+    SenderUnavailable,
+    #[error("Cannot verify sender")]
+    SenderCheckFailed,
     #[error("Mail address changed")]
     AddressChanged,
     #[error("Unsupported mail operation")]
@@ -227,6 +233,14 @@ impl Client<Http> {
         let mut http = Http::new(account.provider, access_token)?;
         http.deadline = Some(deadline);
         Self::with_transport_bound(account, http, expected_profile_id)
+    }
+    /// Bound the optional sender lookup without extending a wake deadline.
+    pub fn discover_gmail_senders(&mut self, until: std::time::Instant) -> Result<Vec<String>> {
+        let original = self.transport.deadline;
+        self.transport.deadline = Some(original.map_or(until, |limit| limit.min(until)));
+        let result = self.verified_gmail_aliases();
+        self.transport.deadline = original;
+        result
     }
     /// Loads the profile for this token and requires the stored profile ID as well as
     /// the account address. An address can be reassigned to another mailbox.
@@ -447,7 +461,26 @@ impl<T: Transport> Client<T> {
         internet_id: &str,
         previous: Option<&RemoteDraft>,
     ) -> Result<RemoteDraft> {
-        let raw = outgoing(&self.account, draft, parent, internet_id)?;
+        self.save_draft_from(&self.account.email, draft, parent, internet_id, previous)
+    }
+
+    pub fn save_draft_from(
+        &self,
+        sender: &str,
+        draft: &Draft,
+        parent: Option<&Message>,
+        internet_id: &str,
+        previous: Option<&RemoteDraft>,
+    ) -> Result<RemoteDraft> {
+        let raw = outgoing_from(
+            &self.account,
+            sender,
+            draft,
+            parent,
+            internet_id,
+            &DeliveryOptions::default(),
+        )?;
+        self.check_sender(sender)?;
         match self.account.provider {
             Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
             Provider::Gmail => self.gmail_save(draft, parent, raw, previous),
@@ -506,10 +539,27 @@ impl<T: Transport> Client<T> {
 
     /// As above, using only a fingerprint once the original reply is gone.
     pub fn compare_draft_copy(&self, reference: &RemoteDraft, stamp: [u8; 32]) -> Result<Draft> {
-        self.read_draft(reference, drafts::Purpose::Compare(stamp))
+        self.compare_draft_from(reference, stamp, &self.account.email)
     }
 
-    fn read_draft(&self, reference: &RemoteDraft, purpose: drafts::Purpose) -> Result<Draft> {
+    /// Compare against the original sender, even after its grant was revoked.
+    /// Reading a revision never gives permission to submit it.
+    pub fn compare_draft_from(
+        &self,
+        reference: &RemoteDraft,
+        stamp: [u8; 32],
+        sender: &str,
+    ) -> Result<Draft> {
+        if self.account.provider != Provider::Gmail
+            && !self.account.email.eq_ignore_ascii_case(sender)
+        {
+            return Err(Error::AccountMismatch);
+        }
+        mime::address(sender)?;
+        self.read_draft(reference, drafts::Purpose::Compare(stamp, sender))
+    }
+
+    fn read_draft(&self, reference: &RemoteDraft, purpose: drafts::Purpose<'_>) -> Result<Draft> {
         let draft = match self.account.provider {
             Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
             Provider::Gmail => self.gmail_get(reference, purpose),
@@ -544,6 +594,17 @@ impl<T: Transport> Client<T> {
         internet_id: &str,
         options: &DeliveryOptions,
     ) -> Result<()> {
+        self.send_from(&self.account.email, draft, parent, internet_id, options)
+    }
+
+    pub fn send_from(
+        &self,
+        sender: &str,
+        draft: &Draft,
+        parent: Option<&Message>,
+        internet_id: &str,
+        options: &DeliveryOptions,
+    ) -> Result<()> {
         if [&draft.to, &draft.cc, &draft.bcc]
             .iter()
             .all(|s| s.trim().is_empty())
@@ -552,6 +613,7 @@ impl<T: Transport> Client<T> {
         }
         if self.account.provider.is_standard() {
             if draft.account_id != self.account.id
+                || !sender.eq_ignore_ascii_case(&self.account.email)
                 || parent.is_some_and(|p| p.account_id != self.account.id)
             {
                 return Err(Error::AccountMismatch);
@@ -560,7 +622,8 @@ impl<T: Transport> Client<T> {
                 .protocol()?
                 .submit(&self.account, draft, parent, internet_id, options);
         }
-        let raw = outgoing_with_options(&self.account, draft, parent, internet_id, options)?;
+        let raw = outgoing_from(&self.account, sender, draft, parent, internet_id, options)?;
+        self.check_sender(sender)?;
         let req = match self.account.provider {
             Provider::Imap | Provider::Pop3 => return Err(Error::Unsupported),
             Provider::Gmail => self.gmail_send_request(draft, parent, raw)?,
@@ -571,10 +634,20 @@ impl<T: Transport> Client<T> {
 
     /// Looks for a sent message. `None` never proves that it was not sent.
     pub fn reconcile(&self, internet_id: &str) -> Result<Option<String>> {
+        self.reconcile_from(internet_id, &self.account.email)
+    }
+
+    /// A matching message sent as another address is a reason to stop.
+    /// It cannot confirm delivery or justify a second submission.
+    pub fn reconcile_from(&self, internet_id: &str, sender: &str) -> Result<Option<String>> {
         let id = mime::message_id(internet_id)?;
+        let alias = (!sender.eq_ignore_ascii_case(&self.account.email)).then_some(sender);
+        if alias.is_some() && self.account.provider != Provider::Gmail {
+            return Err(Error::AccountMismatch);
+        }
         match self.account.provider {
             Provider::Imap | Provider::Pop3 => Ok(None),
-            Provider::Gmail => self.gmail_reconcile(id),
+            Provider::Gmail => self.gmail_reconcile(id, sender),
             Provider::Graph => self.graph_reconcile(id),
         }
     }

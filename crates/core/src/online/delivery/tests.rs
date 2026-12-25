@@ -11,6 +11,8 @@ use spoke_sync::{Method, Request as WireRequest, Response, parse_mime};
 use std::sync::MutexGuard;
 use tempfile::TempDir;
 
+mod senders;
+
 const KEY: [u8; 32] = [71; 32];
 const ME: &str = "dana@northwind.example";
 const SENDS: [&str; 2] = ["POST messages/send", "POST sendMail"];
@@ -112,7 +114,8 @@ impl Item {
             "historyId": self.version.to_string(),
             "internalDate": "1798106400000",
             "labelIds": labels,
-            "payload": {"headers":[{"name":"Message-ID","value":self.internet_id()}]},
+            "payload": {"headers":[{"name":"Message-ID","value":self.internet_id()},
+                {"name":"From","value":parse_mime(self.mime.as_bytes()).unwrap().from}]},
             "raw": if self.unreadable { Value::Null } else { json!(raw) },
         })
     }
@@ -175,6 +178,7 @@ fn selected(request: &WireRequest, mut item: Value) -> Value {
 #[derive(Default)]
 struct Server {
     graph: bool,
+    senders: Option<Value>,
     items: Vec<Item>,
     serial: u32,
     /// Every request, except for what never changes: the profile and the names of the folders.
@@ -252,6 +256,9 @@ impl Server {
         // A message that was sent is no draft any more.
         let draft = |i: &Item| i.draft && path.get(1) == Some(&format!("r{}", i.key).as_str());
         match (request.method().as_str(), path) {
+            ("GET", ["settings", "sendAs"]) => {
+                ok(self.senders.clone().expect("unexpected sender discovery"))
+            }
             ("GET", ["messages"]) => {
                 ok(json!({"messages":list("sent", |i| json!({"id":i.gmail()["id"]}))}))
             }
@@ -497,6 +504,9 @@ impl Fixture {
         })
     }
     fn uploaded_reply(&self) -> Draft {
+        self.uploaded_reply_to(ME)
+    }
+    fn uploaded_reply_to(&self, address: &str) -> Draft {
         let draft = self.mailbox(|m| {
             m.apply(
                 &Page {
@@ -507,7 +517,7 @@ impl Fixture {
                         internet_id: "filing@example.test".into(),
                         subject: "Filing slot".into(),
                         from: "renewals@filings.example".into(),
-                        to: vec![ME.into()],
+                        to: vec![address.into()],
                         folder: "inbox".into(),
                         at: now() - 300,
                         ..Default::default()
@@ -876,7 +886,7 @@ fn a_look_that_fails_or_is_interrupted_leaves_the_message_in_the_queue() {
             f.server().change(Change::Sent);
             let job = f.mailbox(|m| m.claim(now() + 900)).unwrap().unwrap();
             let decision = preflight(&f.client(), &job, None, &Cancel::default());
-            assert_eq!(decision, Ok(Some(SendOutcome::Missing)));
+            assert_eq!(decision, Ok(Decision::Stop(SendOutcome::Missing)));
         });
     }
     each(|f| {
@@ -957,8 +967,9 @@ fn a_look_while_a_message_waits_stops_it_or_goes_on_from_the_new_version() {
             assert_eq!(f.server().items, theirs, "{change:?}");
             let job = f.mailbox(|m| m.claim(now() + 900)).unwrap();
             if change == Change::Touched {
-                let decision = preflight(&f.client(), &job.unwrap(), None, &Cancel::default());
-                assert_eq!(decision, Ok(None));
+                let job = job.unwrap();
+                let decision = preflight(&f.client(), &job, None, &Cancel::default());
+                assert_eq!(decision, Ok(Decision::Send));
             } else {
                 // Accepting the new version here would let the message out without another look.
                 assert!(job.is_none(), "{change:?}");

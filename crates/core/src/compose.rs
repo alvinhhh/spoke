@@ -49,6 +49,36 @@ fn choose(account: &Account, mail: &Message, chosen: Option<&str>) -> Result<Str
         None => Err(Error::ChooseSender),
     }
 }
+/// The provider's Sent copy distinguishes a message from a shared
+/// address from one written by this account as that address.
+fn gmail_sender(m: &Mailbox, mail: &Message, sent: bool, chosen: Option<&str>) -> Result<String> {
+    let options = m.sender_options(None)?;
+    if let Some(explicit) = chosen {
+        return options
+            .find(explicit)
+            .map(str::to_owned)
+            .ok_or(Error::WrongAccount);
+    }
+    if sent {
+        return options
+            .find(&mail.from)
+            .map(str::to_owned)
+            .ok_or(Error::ChooseSender);
+    }
+    let mut matches = mail
+        .to
+        .iter()
+        .chain(&mail.cc)
+        .chain(&mail.bcc)
+        .filter_map(|a| options.find(a));
+    // Mailing list or undisclosed recipients. Choosing the only known
+    // address silently here could reveal a different identity.
+    let first = matches.next().ok_or(Error::ChooseSender)?;
+    if matches.any(|addr| addr != first) {
+        return Err(Error::ChooseSender);
+    }
+    Ok(first.to_owned())
+}
 fn prefix(p: &str, s: &str) -> String {
     if s.to_ascii_lowercase()
         .starts_with(&format!("{}:", p.to_ascii_lowercase()))
@@ -107,6 +137,7 @@ fn start(
         thread_id: thread_id.clone(),
         ..Default::default()
     };
+    let gmail = !account.sample && account.provider == spoke_model::Provider::Gmail;
     let mut sender = account.email.clone();
     let mut other_reply = None;
     if mode == Mode::New {
@@ -114,12 +145,11 @@ fn start(
             return Err(Error::Invalid);
         }
         if let Some(chosen) = explicit {
-            sender = canonical(account, chosen)
+            sender = m
+                .sender_options(None)?
+                .find(chosen)
                 .ok_or(Error::WrongAccount)?
                 .to_owned();
-            if !account.sample && sender != account.email {
-                return Err(Error::Unavailable);
-            }
         }
     } else {
         let thread = m.thread(thread_id.as_deref().ok_or(Error::Invalid)?)?;
@@ -128,7 +158,12 @@ fn start(
             .rev()
             .find(|x| x.folder != "drafts")
             .ok_or(Error::Invalid)?;
-        sender = choose(account, mail, explicit)?;
+        let sent = gmail && m.sent_copy(mail)?;
+        sender = if gmail {
+            gmail_sender(m, mail, sent, explicit)?
+        } else {
+            choose(account, mail, explicit)?
+        };
         if mode == Mode::Forward {
             d.subject = prefix("Fwd", &mail.subject);
             d.body = format!(
@@ -150,7 +185,7 @@ fn start(
             // A recycled address can occur on either side of the rename.
             // Trust this mailbox's outgoing copy even if the provider's
             // Sent clock is ahead of the device clock at approval.
-            let authored = if primary && !before_rename {
+            let authored = if sent || (primary && !before_rename) {
                 true
             } else if primary || former {
                 m.sent_copy(mail)?
@@ -190,6 +225,7 @@ fn start(
                 let mut cc = Vec::new();
                 for addr in mail.to.iter().chain(&mail.cc) {
                     if !mine(account, addr)
+                        && !addr.eq_ignore_ascii_case(&sender)
                         && !historical(addr)
                         && !d
                             .to
@@ -239,16 +275,24 @@ pub fn parent(m: &Mailbox, item: &spoke_store::Delivery) -> Result<Option<Messag
 }
 pub fn validate(m: &Mailbox, d: &Draft) -> Result<()> {
     let sender = m.sender(d)?;
-    if !mine(&m.account, &sender) {
+    let options = m.sender_options(Some(&d.id))?;
+    if options.find(&sender).is_none() {
+        if m.account.provider == spoke_model::Provider::Gmail && !m.account.sample {
+            return Err(Error::SenderUnavailable);
+        }
         return Err(Error::WrongAccount);
-    }
-    if !m.account.sample && !sender.eq_ignore_ascii_case(&m.account.email) {
-        return Err(Error::Unavailable);
     }
     if d.to.trim().is_empty() || d.to.split([',', ';']).any(|a| a.trim().is_empty()) {
         return Err(Error::Invalid);
     }
-    spoke_sync::outgoing(&m.account, d, None, &format!("{}@spoke.invalid", d.id))
-        .map_err(Error::from)?;
+    spoke_sync::outgoing_from(
+        &m.account,
+        &sender,
+        d,
+        None,
+        &format!("{}@spoke.invalid", d.id),
+        &spoke_sync::DeliveryOptions::default(),
+    )
+    .map_err(Error::from)?;
     Ok(())
 }

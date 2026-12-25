@@ -17,7 +17,7 @@ pub use mail::{AttachmentInfo, ReaderMessage, Row};
 pub use operations::Pending;
 pub use outbox::{
     Delivery, DraftOutcome, DraftSync, DraftTrouble, EarlierSend, Outbox, Reminder, SendOutcome,
-    UncertainSend,
+    SenderOptions, UncertainSend,
 };
 pub use overview::{DraftRow, OtherReply};
 pub use query::{Filter, SearchField, View};
@@ -264,7 +264,7 @@ impl Store {
                 }
                 let db = open_db(&path, &key)?;
                 apply_schema(&db)?;
-                outbox::migrate_and_recover(&db, account.sample)?;
+                outbox::migrate_and_recover(&db, &account)?;
                 operations::moves::recover(&db, account.provider)?;
                 store.boxes.insert(
                     id,
@@ -309,7 +309,7 @@ impl Store {
             .execute("INSERT INTO cleanup VALUES(?1)", [&generation])?;
         let db = open_db(&self.path(&generation)?, key.as_slice())?;
         apply_schema(&db)?;
-        outbox::migrate_and_recover(&db, account.sample)?;
+        outbox::migrate_and_recover(&db, &account)?;
         let pending = if let Some(readers) = &self.readers {
             let pair = readers::read_pair(
                 &self.path(&generation)?,

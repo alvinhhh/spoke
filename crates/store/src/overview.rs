@@ -37,7 +37,7 @@ impl Mailbox {
                 "SELECT max(CASE
                 WHEN q.state IN ('sending','uncertain') THEN 4
                 WHEN q.id IS NULL AND d.conflict<>3 AND EXISTS (
-                    SELECT 1 FROM reply_risks a WHERE a.draft=o.id) THEN 3
+                    SELECT 1 FROM copy_risks a WHERE a.draft=o.id) THEN 3
                 WHEN q.state IN ('queued','failed') THEN 2
                 WHEN q.id IS NULL AND d.conflict<>3 THEN 1
                 ELSE 0 END)

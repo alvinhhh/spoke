@@ -53,6 +53,8 @@ pub enum Error {
     SyncBusy,
     #[error("chooseSender")]
     ChooseSender,
+    #[error("senderUnavailable")]
+    SenderUnavailable,
     #[error("conflict")]
     Conflict,
     #[error("uncertain")]
@@ -88,6 +90,7 @@ impl From<spoke_sync::Error> for Error {
             S::Certificate => Self::Certificate,
             S::WindowClosed => Self::Cancelled,
             S::AccountMismatch => Self::WrongAccount,
+            S::SenderUnavailable => Self::SenderUnavailable,
             S::AddressChanged => Self::AddressChanged,
             S::Offline | S::Server => Self::Offline,
             S::Unauthorized | S::Expired => Self::Unauthorized,
@@ -723,6 +726,32 @@ impl Engine {
                     sender.as_deref(),
                     clock,
                 )?);
+            }
+            SenderOptions {
+                account_id,
+                draft_id,
+            } => {
+                return value(
+                    &state
+                        .store
+                        .mailbox(&account_id)?
+                        .sender_options(draft_id.as_deref())?,
+                );
+            }
+            CopyFromPrimary {
+                account_id,
+                draft_id,
+                sender,
+                expected_revision,
+            } => {
+                let copy = state.store.mailbox(&account_id)?.copy_from_primary(
+                    &draft_id,
+                    &sender,
+                    expected_revision,
+                    clock,
+                )?;
+                state.draft_changed(&copy);
+                return value(&copy);
             }
             Identity { account_id, draft } => {
                 return value(&state.store.mailbox(&account_id)?.sender(&draft)?);

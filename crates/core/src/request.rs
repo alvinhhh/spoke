@@ -112,6 +112,16 @@ pub enum Request {
         draft_id: String,
         message_id: Option<String>,
     },
+    SenderOptions {
+        account_id: String,
+        draft_id: Option<String>,
+    },
+    CopyFromPrimary {
+        account_id: String,
+        draft_id: String,
+        sender: String,
+        expected_revision: i64,
+    },
     Identity {
         account_id: String,
         draft: Draft,

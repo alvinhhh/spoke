@@ -29,9 +29,9 @@ const MAX_DEPTH: usize = 16;
 type Source<'a> = mail_parser::Message<'a>;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Purpose {
+pub(crate) enum Purpose<'a> {
     Import,
-    Compare([u8; 32]),
+    Compare([u8; 32], &'a str),
 }
 
 /// A discarded reply keeps only a fingerprint until provider cleanup. Use
@@ -58,7 +58,7 @@ fn stamp(parent: Option<&str>, references: &[impl serde::Serialize]) -> Result<[
 /// draft. Before treating a new version as ours, rule out changes the editor
 /// cannot represent. Saved drafts have a single plain body and optional files.
 /// HTML used for a tracking pixel is added at submission, never at draft save.
-pub(crate) fn check_source(raw: &[u8], account: &Account, expected: [u8; 32]) -> Result<()> {
+pub(crate) fn check_source(raw: &[u8], expected_from: &str, expected: [u8; 32]) -> Result<()> {
     let (head, body) = split(raw);
     let source = headers(head)?;
     let mut from = false;
@@ -85,7 +85,7 @@ pub(crate) fn check_source(raw: &[u8], account: &Account, expected: [u8; 32]) ->
         let matches = addresses
             .next()
             .and_then(|a| a.address())
-            .is_some_and(|a| a.eq_ignore_ascii_case(&account.email));
+            .is_some_and(|a| a.eq_ignore_ascii_case(expected_from));
         if *seen || !matches || addresses.next().is_some() {
             return Err(Error::Conflict);
         }

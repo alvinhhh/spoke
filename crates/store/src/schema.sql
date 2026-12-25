@@ -68,6 +68,13 @@ CREATE TABLE IF NOT EXISTS attempts (
     sent_at INTEGER, confirmed INTEGER NOT NULL DEFAULT 0, replied INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS draft_attempts ON attempts(draft,revision);
+-- A grant can disappear while the response to a submission is in flight.
+-- Keep the approved From and content fingerprint after deleting the draft.
+-- A recovered copy may use a new Message-ID or a different From.
+CREATE TABLE IF NOT EXISTS attempt_content (
+    internet_id TEXT PRIMARY KEY REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    sender TEXT NOT NULL, content TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS draft_copies (
     draft TEXT PRIMARY KEY, internet_id TEXT NOT NULL,
     claim TEXT, busy INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL DEFAULT 0,
@@ -135,6 +142,27 @@ CREATE TABLE IF NOT EXISTS reply_targets (
 );
 CREATE INDEX IF NOT EXISTS replies_to ON origins(tid,parent,sender);
 
+-- A lost response to a sender change must not create a second draft.
+CREATE TABLE IF NOT EXISTS sender_copies (
+    source TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    copy TEXT NOT NULL REFERENCES origins(id) ON DELETE CASCADE,
+    PRIMARY KEY(source,revision)
+);
+
+-- A surviving editor can recover a discarded draft as the same sender.
+-- Never derive that identity from a request made by the editor.
+CREATE TABLE IF NOT EXISTS retired_senders (
+    draft TEXT PRIMARY KEY REFERENCES retired(draft) ON DELETE CASCADE, sender TEXT NOT NULL
+);
+-- Keep evidence of earlier submissions across recovery and sender changes,
+-- even if the user subsequently discards the original or an intermediate
+-- copy. Only the opaque draft IDs survive, like the IDs in retired.
+CREATE TABLE IF NOT EXISTS draft_sources (
+    copy TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(copy,source)
+);
+CREATE INDEX IF NOT EXISTS copied_drafts ON draft_sources(source,copy);
+
 -- A definite refusal lets the user continue an edited draft. Keep the original
 -- attempt for reconciliation in case stronger delivery evidence arrives later.
 CREATE TABLE IF NOT EXISTS refused_replies (
@@ -146,6 +174,10 @@ SELECT a.draft FROM attempts a
 WHERE a.sent_at IS NOT NULL OR NOT EXISTS (
     SELECT 1 FROM refused_replies r WHERE r.internet_id=a.internet_id AND r.started=a.started
 );
+
+CREATE VIEW IF NOT EXISTS copy_risks AS
+SELECT draft FROM reply_risks UNION ALL
+SELECT d.copy FROM draft_sources d JOIN reply_risks r ON r.draft=d.source;
 
 -- Each trip through the outbox gets its own Undo target, even when the
 -- draft, its revision and the send time are unchanged.

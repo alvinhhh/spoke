@@ -80,6 +80,12 @@ Test a development client on both systems, including a renewal after the access 
 - **macOS** can use an [iOS client](https://developers.google.com/identity/sign-in/ios/start-integrating) through Google Sign-In. The iPhone sign-in code would have to be extended to the Mac.
 - **Windows** has no such library. Google [lists](https://developers.google.com/identity/protocols/oauth2/resources/loopback-migration) a Universal Windows Platform client type, but the guide does not explain it, so ask Google whether it fits. Otherwise add the Desktop secret at build time as a value that is not confidential. Google says an installed app's secret [is not treated as one](https://developers.google.com/identity/protocols/oauth2), but its [policy](https://developers.google.com/identity/protocols/oauth2/policies) keeps client credentials out of public repositories.
 
+### Sending addresses
+
+The existing `gmail.modify` scope covers [listing Gmail sending addresses](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.settings.sendAs/list). Spoke requests only the address, primary flag and [verification status](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.settings.sendAs). It requires one primary that matches the connected mailbox and offers only alternates marked `accepted`. Adding or verifying an address happens in Gmail. Spoke does not change the user's Gmail settings.
+
+Before distribution, use an approved test account with one verified and one pending address. Test a direct reply, a list message and a message addressed to both identities. Remove the alternate after saving a draft and again while a send is scheduled. Verify that Spoke never substitutes the primary without a new draft and explicit approval. With permission for delivery testing, compare the received From, reply headers and optional receipt address against the selection. Check the Sent copy too. A settings lookup and a send are separate provider requests, so the grant can change between them.
+
 ### Verification
 
 `gmail.modify` is a [restricted scope](https://developers.google.com/workspace/gmail/api/auth/scopes), so a public app needs [Google's review](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification). Email clients are an [approved use](https://developers.google.com/workspace/workspace-api-user-data-developer-policy).
@@ -126,6 +132,10 @@ Third-party apps are allowed by default. An administrator can [restrict Gmail](h
 2. Add the redirects under the platforms in the table. Do not add a Web platform or a client secret.
 3. Add the delegated Graph permissions `User.Read`, `Mail.ReadWrite` and `Mail.Send`. Microsoft's library adds `offline_access`, which keeps people signed in.
 4. Set a publisher domain and complete [publisher verification](https://learn.microsoft.com/en-us/entra/identity-platform/publisher-verification-overview). It is free, but needs a verified Microsoft partner account and a domain other than `onmicrosoft.com`.
+
+### Sending from another mailbox
+
+Spoke requests delegated `Mail.Send` for the signed-in mailbox. Sending as a different Microsoft mailbox [also requires delegated permission and Exchange rights](https://learn.microsoft.com/en-us/graph/outlook-send-mail-from-other-user). Spoke does not request `Mail.Send.Shared` or treat an address on an incoming message as permission to send through it.
 
 ### Consent
 

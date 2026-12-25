@@ -497,7 +497,16 @@ impl Engine {
                 let failures = content_failures(self.lock()?.store.mailbox(id)?, poll)?;
                 client.set_content_retry(failures >= 2);
             }
-            self.pull_page(&account, &client, query, cancel, poll)
+            let page = self.pull_page(&account, &client, query, cancel, poll)?;
+            // Mail is committed first. An optional settings endpoint failing
+            // must never prevent primary-address mail or mark a page missing.
+            if refreshing && account.provider == Provider::Gmail && !cancel.load(Ordering::Acquire)
+            {
+                let _ = self.refresh_senders(&account, &generation, now(), || {
+                    client.discover_gmail_senders(Instant::now() + Duration::from_secs(4))
+                });
+            }
+            Ok(page)
         })();
         let mut s = self.lock()?;
         record_result(&mut s, id, &generation, &result)?;
@@ -512,6 +521,35 @@ impl Engine {
             record_refresh(s.store.mailbox(id)?, &result)?;
         }
         result
+    }
+
+    fn refresh_senders(
+        &self,
+        account: &Account,
+        generation: &str,
+        clock: i64,
+        fetch: impl FnOnce() -> spoke_sync::Result<Vec<String>>,
+    ) -> Result<()> {
+        {
+            let state = self.lock()?;
+            let m = state.store.mailbox(&account.id)?;
+            if m.generation != generation || !m.account.email.eq_ignore_ascii_case(&account.email) {
+                return Err(Error::WrongAccount);
+            }
+            if !m.sender_check_due(clock)? {
+                return Ok(());
+            }
+            // Do not repeat a failed request on every backfill page.
+            m.set("gmailSenderCheck", &clock)?;
+        }
+        let verified = fetch()?;
+        let state = self.lock()?;
+        let m = state.store.mailbox(&account.id)?;
+        if m.generation != generation {
+            return Err(Error::WrongAccount);
+        }
+        m.set_gmail_senders(&account.email, verified, clock)?;
+        Ok(())
     }
 
     /// Read the inbox first, then follow feeds that are still delivering new

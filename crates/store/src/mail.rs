@@ -249,6 +249,8 @@ pub(crate) fn insert(
     }
     if old.is_none()
         && mail.folder == "inbox"
+        && !(account.provider == spoke_model::Provider::Gmail
+            && mail.labels.iter().any(|l| l == "SENT"))
         && !mail.from.eq_ignore_ascii_case(&account.email)
         && !account
             .aliases

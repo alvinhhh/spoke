@@ -774,7 +774,7 @@ impl<T: Transport> Client<T> {
     pub(super) fn graph_get(
         &self,
         reference: &RemoteDraft,
-        purpose: drafts::Purpose,
+        purpose: drafts::Purpose<'_>,
     ) -> Result<Draft> {
         // Revision and content come from the same reply and cannot diverge.
         let req = self
@@ -795,11 +795,11 @@ impl<T: Transport> Client<T> {
         let raw = self
             .graph_source(&reference.id)?
             .ok_or(Error::Unsupported)?;
-        if let drafts::Purpose::Compare(stamp) = purpose {
+        if let drafts::Purpose::Compare(stamp, sender) = purpose {
             // The JSON body was requested as text and cannot prove that a
             // second client did not add formatting or an HTML alternative.
             drafts::check_graph_envelope(&item, &self.account)?;
-            drafts::check_source(&raw, &self.account, stamp)?;
+            drafts::check_source(&raw, sender, stamp)?;
         }
         let source = parse_mime(&raw).map_err(|_| Error::Unsupported)?;
         if drafts::is_reply(&source) {

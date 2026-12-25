@@ -142,7 +142,7 @@ fn lost_response_keeps_the_image_active_and_reconciles_without_resending() {
             "messages/sent1",
             json!({
                 "id":"sent1","labelIds":["SENT"],
-                "payload":{"headers":[{"name":"Message-ID","value":format!("<{internet_id}>")}]}
+                "payload":{"headers":[{"name":"From","value":f.account.email},{"name":"Message-ID","value":format!("<{internet_id}>")}]}
             }),
         ),
     ]);

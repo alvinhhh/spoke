@@ -51,17 +51,30 @@ impl Mailbox {
         }
         // A confirmed Sent copy can be moved or deleted. Do not use its
         // Message-ID to introduce someone absent from the delivery.
-        let participants: Option<String> = self
+        let delivery: Option<(String, Option<String>)> = self
             .db
             .query_row(
-                "SELECT participants FROM attempts WHERE internet_id=?1 AND tid=?2 AND confirmed=1",
+                "SELECT a.participants,s.sender FROM attempts a LEFT JOIN attempt_content s USING(internet_id)
+                 WHERE a.internet_id=?1 AND a.tid=?2 AND a.confirmed=1",
                 params![mail.internet_id, mail.thread_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(participants) = participants else {
+        let Some((participants, sender)) = delivery else {
             return Ok(false);
         };
+        let bound = match sender {
+            Some(from) => from.eq_ignore_ascii_case(&mail.from),
+            None => {
+                mail.from.eq_ignore_ascii_case(&self.account.email)
+                    || self
+                        .prior_primaries()?
+                        .contains_key(&mail.from.to_ascii_lowercase())
+            }
+        };
+        if !bound {
+            return Ok(false);
+        }
         let people: Vec<String> = parse(&participants)?;
         Ok(!people.is_empty()
             && mail.to.iter().chain(&mail.cc).all(|a| {
@@ -137,7 +150,10 @@ impl Store {
             "INSERT OR REPLACE INTO settings(k,v) VALUES(?1,?2)",
             params![APPROVED, json(&next)?],
         )?;
-        tx.execute("DELETE FROM settings WHERE k='addressChange'", [])?;
+        tx.execute(
+            "DELETE FROM settings WHERE k IN ('addressChange','gmailSendAs','gmailSenderCheck')",
+            [],
+        )?;
         tx.commit()?;
         self.finish_primary(id)?;
         Ok(self.mailbox(id)?.account.clone())
@@ -239,6 +255,18 @@ mod tests {
         assert!(!m.sent_copy(&mail).unwrap());
         m.db.execute("UPDATE attempts SET confirmed=1", []).unwrap();
         assert!(m.sent_copy(&mail).unwrap());
+        let mut shared = mail.clone();
+        shared.from = "team@studio.example".into();
+        shared.to.remove(0);
+        assert!(!m.sent_copy(&shared).unwrap());
+        m.db.execute(
+            "INSERT INTO attempt_content VALUES(?1,?2,'test')",
+            params![mail.internet_id, shared.from],
+        )
+        .unwrap();
+        assert!(m.sent_copy(&shared).unwrap());
+        assert!(!m.sent_copy(&mail).unwrap());
+        m.db.execute("DELETE FROM attempt_content", []).unwrap();
         mail.cc.push("other@studio.example".into());
         assert!(!m.sent_copy(&mail).unwrap());
         mail.cc.clear();

@@ -374,6 +374,30 @@ pub fn outgoing_with_options(
     internet_id: &str,
     options: &DeliveryOptions,
 ) -> Result<Vec<u8>> {
+    outgoing_from(account, &account.email, draft, parent, internet_id, options)
+}
+
+/// Encode the user's selected address without changing the signed-in account.
+/// Only the provider client can authorize a non-primary address for submission.
+pub fn outgoing_from(
+    account: &Account,
+    sender: &str,
+    draft: &Draft,
+    parent: Option<&Message>,
+    internet_id: &str,
+    options: &DeliveryOptions,
+) -> Result<Vec<u8>> {
+    let primary = account.email.eq_ignore_ascii_case(sender);
+    if !primary
+        && !((account.sample
+            && account
+                .aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(sender)))
+            || (!account.sample && account.provider == spoke_model::Provider::Gmail))
+    {
+        return Err(Error::AccountMismatch);
+    }
     if account.id.is_empty()
         || draft.account_id != account.id
         || parent.is_some_and(|p| {
@@ -387,16 +411,23 @@ pub fn outgoing_with_options(
         return Err(Error::TooLarge);
     }
     address(&account.email)?;
+    address(sender)?;
     header(&account.name)?;
     header(&draft.subject)?;
     let body = newlines(&draft.body);
-    let mut builder = MessageBuilder::new()
-        .from((account.name.as_str(), account.email.as_str()))
+    // A personal display name need not belong on a shared address.
+    let builder = MessageBuilder::new();
+    let builder = if primary {
+        builder.from((account.name.as_str(), account.email.as_str()))
+    } else {
+        builder.from(sender)
+    };
+    let mut builder = builder
         .message_id(message_id(internet_id)?)
         .subject(draft.subject.as_str())
         .text_body(body.as_str());
     if options.request_receipt {
-        builder = builder.header(RECEIPT, Raw::new(account.email.as_str()));
+        builder = builder.header(RECEIPT, Raw::new(sender));
     }
     if let Some(src) = &options.pixel_url {
         builder = builder.html_body(pixel_html(&body, src)?);

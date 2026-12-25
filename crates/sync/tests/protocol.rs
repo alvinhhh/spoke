@@ -568,7 +568,7 @@ fn gmail_timeout_reconciles_by_exact_message_id_and_sent_label_without_retry() {
             ok(json!({})),
             ok(json!({"messages":[{"id":"sent"}]})),
             ok(
-                json!({"id":"sent","labelIds":["SENT"],"payload":{"headers":[{"name":"Message-Id","value":"<client@example.test>"}]}}),
+                json!({"id":"sent","labelIds":["SENT"],"payload":{"headers":[{"name":"From","value":"Me <me@example.test>"},{"name":"Message-Id","value":"<client@example.test>"}]}}),
             ),
         ],
     );

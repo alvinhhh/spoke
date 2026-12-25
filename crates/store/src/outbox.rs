@@ -11,6 +11,8 @@ pub(crate) mod local_sent;
 mod parents;
 mod recover;
 mod replies;
+mod senders;
+pub use senders::SenderOptions;
 #[cfg(test)]
 mod tests;
 
@@ -45,6 +47,9 @@ pub struct Delivery {
     /// The provider's copy of the draft, which any other client can send or change. Look at it right
     /// before the message is submitted, and report `Missing` or `Conflict` instead if that happened.
     pub copy: Option<DraftCopy>,
+    /// Message-ID and From for attempts with the same contents before
+    /// a sender change. Reconcile these even when the source was deleted.
+    pub earlier_submissions: Vec<(String, String)>,
     pub(crate) generation: String,
     pub(crate) claim: String,
     /// The pickup before this one.
@@ -84,6 +89,8 @@ pub struct UncertainSend {
     /// sent. A lookup of `internet_id` finds nothing then.
     #[serde(skip)]
     pub submitted: bool,
+    #[serde(skip)]
+    pub expected_sender: Option<String>,
 }
 /// A version of a draft that went out although it had been taken back for editing.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -106,14 +113,14 @@ pub struct Reminder {
 
 /// Call at every open, right after the schema and before the mailbox is used. The caller owns the
 /// mailbox alone, so every claim found here belongs to a process that is gone.
-pub(super) fn migrate_and_recover(db: &Connection, sample: bool) -> Result<()> {
+pub(super) fn migrate_and_recover(db: &Connection, account: &Account) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS draft_references ON drafts(remote,id) WHERE remote IS NOT NULL",
     )?;
-    recover::adopt(&tx)?;
+    recover::adopt(&tx, account)?;
     // Nothing leaves a sample mailbox, so an interrupted send can simply go again.
-    tx.execute_batch(if sample {
+    tx.execute_batch(if account.sample {
         "UPDATE outbox SET state='queued' WHERE state IN ('sending','uncertain')"
     } else {
         "UPDATE outbox SET state='uncertain' WHERE state='sending';
@@ -272,7 +279,7 @@ impl Mailbox {
         if d.account_id != self.account.id {
             return Err(Error::WrongAccount);
         }
-        let sender = self.own_address(sender).ok_or(Error::WrongAccount)?;
+        let sender = self.canonical_sender(sender)?;
         if retired(tx, &d.id)? {
             return Err(Error::Conflict);
         }
@@ -371,6 +378,13 @@ impl Mailbox {
             "INSERT OR IGNORE INTO retired(draft) SELECT id FROM origins WHERE id=?1",
             [id],
         )?;
+        if self.account.provider == spoke_model::Provider::Gmail && !self.account.sample {
+            tx.execute(
+                "INSERT OR IGNORE INTO retired_senders(draft,sender)
+                SELECT id,sender FROM origins WHERE id=?1",
+                [id],
+            )?;
+        }
         tx.execute(
             "DELETE FROM attempts WHERE draft=?1 AND started IS NULL",
             [id],
@@ -406,6 +420,9 @@ impl Mailbox {
         let tx = self.db.transaction()?;
         check_revision(&tx, &d.id, expected, None)?;
         store(&tx, &self.account, d, now)?;
+        if senders::copy_already_sent(&tx, d)? {
+            return Err(Error::Uncertain);
+        }
         if drafts::state(&tx, &d.id)? == drafts::CONFLICT {
             return Err(Error::Conflict);
         }
@@ -441,7 +458,7 @@ impl Mailbox {
         if let Some(a) = evidence::attempt(&tx, &internet_id)?
             && a.sent_at.is_some()
         {
-            evidence::deliver(&tx, &a, None)?;
+            evidence::deliver(&tx, self.account.provider, &a, None)?;
             state = "submitted";
         }
         let ticket = tx.query_row(
@@ -609,6 +626,7 @@ impl Mailbox {
             params![claim, now, internet_id],
         )?;
         let copy = drafts::copy(&tx, &self.account, &draft.id)?;
+        let earlier_submissions = senders::matching_sources(&tx, &draft, false)?;
         let (parent, headers) = parents::find(&tx, &draft.id, parent)?;
         tx.commit()?;
         Ok(Some(Delivery {
@@ -618,6 +636,7 @@ impl Mailbox {
             parent,
             headers,
             copy,
+            earlier_submissions,
             generation: self.generation.clone(),
             claim,
             previous,
@@ -680,7 +699,7 @@ impl Mailbox {
                     )?;
                     parents::cite(&tx, job)?;
                 }
-                evidence::deliver(&tx, &attempt, None)?;
+                evidence::deliver(&tx, self.account.provider, &attempt, None)?;
                 return Ok(tx.commit()?);
             }
             // The Sent copy arrived while the request was still open.
@@ -733,7 +752,7 @@ impl Mailbox {
         let Some(a) = evidence::attempt(&tx, internet_id)?.filter(|a| a.started.is_some()) else {
             return Ok(false);
         };
-        evidence::deliver(&tx, &a, None)?;
+        evidence::deliver(&tx, self.account.provider, &a, None)?;
         tx.commit()?;
         Ok(true)
     }
@@ -752,8 +771,9 @@ impl Mailbox {
         Ok(self
             .db
             .prepare(
-                "SELECT o.id,o.internet_id,o.subject,coalesce(a.started,o.due),coalesce(a.replied,0),a.started IS NOT NULL
+                "SELECT o.id,o.internet_id,o.subject,coalesce(a.started,o.due),coalesce(a.replied,0),a.started IS NOT NULL,s.sender
                 FROM outbox o LEFT JOIN attempts a ON a.internet_id=o.internet_id
+                LEFT JOIN attempt_content s ON s.internet_id=o.internet_id
                 WHERE o.state='uncertain' ORDER BY 4,o.id",
             )?
             .query_map([], |r| {
@@ -765,27 +785,47 @@ impl Mailbox {
                     attempted_at: r.get(3)?,
                     replied: r.get(4)?,
                     submitted: r.get(5)?,
+                    expected_sender: if self.account.provider == spoke_model::Provider::Gmail {r.get(6)?} else { None },
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
     /// Drafts to warn about before they are sent again.
     pub fn earlier_sends(&self) -> Result<Vec<EarlierSend>> {
-        Ok(self
-            .db
-            .prepare(
-                "SELECT a.draft,a.internet_id,a.sent_at,a.revision=d.revision FROM attempts a JOIN drafts d ON d.id=a.draft
-                WHERE a.sent_at IS NOT NULL AND d.conflict<>3 ORDER BY a.sent_at,a.internet_id",
-            )?
-            .query_map([], |r| {
-                Ok(EarlierSend {
-                    draft_id: r.get(0)?,
-                    internet_id: r.get(1)?,
-                    sent_at: r.get(2)?,
-                    unchanged: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut stmt=self.db.prepare(
+            "SELECT a.draft,a.internet_id,a.sent_at,a.revision=d.revision,NULL FROM attempts a JOIN drafts d ON d.id=a.draft
+             WHERE a.sent_at IS NOT NULL AND d.conflict<>3
+             UNION ALL
+             SELECT d.id,a.internet_id,a.sent_at,0,f.content FROM draft_sources s
+             JOIN attempts a ON a.draft=s.source JOIN drafts d ON d.id=s.copy
+             LEFT JOIN attempt_content f ON f.internet_id=a.internet_id
+             WHERE a.sent_at IS NOT NULL AND d.conflict<>3 ORDER BY 3,2",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut found = Vec::new();
+        let mut fingerprints = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let draft_id: String = row.get(0)?;
+            let unchanged = if let Some(expected) = row.get::<_, Option<String>>(4)? {
+                let actual = match fingerprints.entry(draft_id.clone()) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let d = self.draft(&draft_id)?.ok_or(Error::Unavailable)?;
+                        e.insert(fingerprint::of(&d))
+                    }
+                };
+                *actual == expected
+            } else {
+                row.get(3)?
+            };
+            found.push(EarlierSend {
+                draft_id,
+                internet_id: row.get(1)?,
+                sent_at: row.get(2)?,
+                unchanged,
+            });
+        }
+        Ok(found)
     }
     pub fn reminders(&self) -> Result<Vec<Reminder>> {
         Ok(self

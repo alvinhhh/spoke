@@ -213,7 +213,7 @@ fn insert(
     Ok(mail.thread_id)
 }
 pub(crate) fn rebuild(db: &Connection, tid: &str) -> Result<()> {
-    let latest:Option<(i64,String)>=db.prepare_cached("SELECT rowid,payload FROM messages WHERE tid=?1 ORDER BY sent_at DESC,uid DESC LIMIT 1")?
+    let latest:Option<(i64,String)>=db.prepare_cached("SELECT rowid,payload FROM messages WHERE tid=?1 ORDER BY folder='drafts',sent_at DESC,uid DESC LIMIT 1")?
         .query_row([tid],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((rid, raw)) = latest else {
         db.execute("DELETE FROM threads WHERE tid=?1", [tid])?;
@@ -223,6 +223,7 @@ pub(crate) fn rebuild(db: &Connection, tid: &str) -> Result<()> {
     let (category, reason) = classify(&m);
     db.prepare_cached("INSERT INTO threads(tid,newest,sent_at,total,unread,starred,has_files,inbox,sent,trash,category,reason)
         SELECT ?1,?2,?3,count(*),max(unread),max(starred),max(has_files),max(folder='inbox'),max(folder='sent'),max(folder='trash'),?4,?5 FROM messages WHERE tid=?1
+        AND (folder<>'drafts' OR rowid=?2)
         ON CONFLICT(tid) DO UPDATE SET newest=?2,sent_at=?3,total=excluded.total,unread=excluded.unread,starred=excluded.starred,
         has_files=excluded.has_files,inbox=excluded.inbox,sent=excluded.sent,trash=excluded.trash,category=?4,reason=?5")?
         .execute(params![tid,rid,m.at,category,reason])?;

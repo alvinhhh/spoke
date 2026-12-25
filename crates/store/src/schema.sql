@@ -8,6 +8,9 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS conversation ON messages(tid,sent_at DESC,uid DESC);
 CREATE INDEX IF NOT EXISTS internet ON messages(internet_id);
 CREATE INDEX IF NOT EXISTS mail_folder ON messages(folder,uid);
+-- Resolve full-text row IDs to conversations without loading each message
+-- body. This index lives inside the same encrypted database as the mail.
+CREATE INDEX IF NOT EXISTS message_filter ON messages(rowid,tid,sent_at,has_files,unread,starred,folder);
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
     sender, recipients, subject, body, filename, tokenize='unicode61 remove_diacritics 2'
 );

@@ -144,7 +144,14 @@ impl Mailbox {
     fn list_inner(&self, view: View, query: &str, now: i64, limit: usize) -> Result<Vec<Row>> {
         let mut sql=String::from("SELECT t.tid,m.sender,m.subject,m.preview,t.sent_at,t.unread,t.starred,t.total,t.has_files,
              coalesce(t.corrected,t.category),CASE WHEN t.corrected IS NULL THEN t.reason ELSE 'You chose this group' END,m.folder
-             FROM threads t JOIN messages m ON m.rowid=t.newest WHERE ");
+             FROM threads t");
+        // For broad matches, fetching every matching preview before sorting
+        // decrypts thousands of unnecessary pages. Visit the narrow timeline
+        // in display order so LIMIT applies as soon as the page is full.
+        if !query.is_empty() {
+            sql.push_str(" INDEXED BY chronological");
+        }
+        sql.push_str(" JOIN messages m ON m.rowid=t.newest WHERE ");
         let mut values: Vec<Value> = vec![];
         let view = if query.is_empty() { view } else { View::All };
         sql.push_str(match view {
@@ -165,7 +172,9 @@ impl Mailbox {
         });
         if !query.is_empty() {
             let f = Filter::parse(query)?;
-            sql.push_str(" AND t.tid IN (SELECT tid FROM messages WHERE 1");
+            sql.push_str(
+                " AND t.tid IN (SELECT tid FROM messages INDEXED BY message_filter WHERE 1",
+            );
             if !f.text.is_empty() {
                 sql.push_str(" AND rowid IN (SELECT rowid FROM search WHERE search MATCH ?)");
                 values.push(f.text.join(" AND ").into())

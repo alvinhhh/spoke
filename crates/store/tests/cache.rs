@@ -224,3 +224,62 @@ fn checkpoint_cannot_overwrite_settings_or_partially_commit_a_batch() {
     assert!(!work.contains("quote").unwrap());
     assert!(!work.status().unwrap().1);
 }
+
+#[test]
+fn indexed_filters_share_one_message_and_paginate_by_latest_delivered_date() {
+    let (dir, mut store) = fixture();
+    let m = store.mailbox_mut("work").unwrap();
+    let mut batch = Page::default();
+    for i in 0..150 {
+        let tid = format!("press-{i:03}");
+        for (j, mut msg) in [message("q1"), message("q2")].into_iter().enumerate() {
+            msg.id = format!("{tid}-{j}");
+            msg.internet_id = format!("{}@example.test", msg.id);
+            msg.thread_id = tid.clone();
+            msg.at = 1_780_000_000 + i / 3 + j as i64;
+            msg.unread = j == 1;
+            msg.starred = j == 0;
+            msg.labels = vec![if j == 0 {
+                "proof".into()
+            } else {
+                "price".into()
+            }];
+            batch.messages.push(msg);
+        }
+    }
+    m.apply(&batch, None).unwrap();
+    drop(store);
+    let store = Store::open(dir.path(), &KEY).unwrap();
+    let m = store.mailbox("work").unwrap();
+    let search = |query, count| {
+        m.list(View::Inbox, query, 1_800_000_000, count, Arc::default())
+            .unwrap()
+    };
+    let all = search("quote", 200);
+    assert_eq!(all.len(), 150);
+    assert_eq!(all[0].thread_id, "press-147");
+    assert_eq!(all[3].thread_id, "press-144");
+    assert!(all.iter().all(|r| r.count == 2));
+    for query in [
+        "has:attachment",
+        "subject:quote",
+        "is:unread 650",
+        "800 label:proof",
+        "from:maya",
+    ] {
+        assert_eq!(search(query, 61), all[..61], "{query}");
+    }
+    for query in [
+        "800 has:attachment",
+        "650 label:proof",
+        "is:unread is:starred",
+        "before:1970-01-01",
+    ] {
+        assert!(search(query, 61).is_empty(), "{query}");
+    }
+    assert_eq!(
+        m.list(View::All, "quote", 1_800_000_000, 61, Arc::new(true.into())),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(search("quote", 60), all[..60]);
+}

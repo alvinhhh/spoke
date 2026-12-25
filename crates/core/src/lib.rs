@@ -6,6 +6,8 @@ mod benchmark;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod chatgpt;
 mod compose;
+#[cfg(test)]
+mod concurrent_reads;
 mod device_model;
 mod endpoint;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -23,13 +25,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 pub use spoke_model as model;
 use spoke_model::{Mutation, ThreadKey};
-use spoke_store::{Mailbox, Row, Store, View};
+use spoke_store::{InboxReaders, Mailbox, Store};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -121,16 +123,16 @@ fn key(m: &Mailbox, tid: &str) -> ThreadKey {
 }
 struct State {
     store: Store,
-    version: u64,
+    version: Arc<AtomicU64>,
     history: VecDeque<(u64, Vec<ThreadKey>)>,
 }
 impl State {
     fn changed(&mut self, keys: Vec<ThreadKey>) {
-        self.version += 1;
+        let version = self.version.fetch_add(1, Ordering::Release) + 1;
         if keys.is_empty() {
             self.history.clear();
         }
-        self.history.push_back((self.version, keys));
+        self.history.push_back((version, keys));
         if self.history.len() > 128 {
             self.history.pop_front();
         }
@@ -162,7 +164,8 @@ impl State {
     }
 
     fn changes(&self, since: u64) -> Value {
-        let mut reset = since > self.version
+        let version = self.version.load(Ordering::Acquire);
+        let mut reset = since > version
             || self
                 .history
                 .front()
@@ -183,7 +186,7 @@ impl State {
             reset = true;
             rows.clear();
         }
-        json!({"version":self.version,"reset":reset,"keys":rows})
+        json!({"version":version,"reset":reset,"keys":rows})
     }
     fn boxes(&self, id: Option<&str>) -> Result<Vec<&Mailbox>> {
         if let Some(i) = id {
@@ -192,47 +195,28 @@ impl State {
             Ok(self.store.iter().collect())
         }
     }
-    fn list(
-        &self,
-        id: Option<&str>,
-        view: View,
-        query: &str,
-        limit: usize,
-        offset: usize,
-        cancel: Cancel,
-    ) -> Result<Value> {
-        if !(1..=200).contains(&limit) || offset > 1_000_000 {
-            return Err(Error::Invalid);
-        }
-        let mut rows: Vec<Row> = vec![];
-        let mut incomplete = false;
-        let mut offline = false;
-        let clock = now();
-        for m in self.boxes(id)? {
-            let (part, disconnected) = m.status()?;
-            incomplete |= part;
-            offline |= disconnected;
-            if !query.trim().is_empty()
-                && let Some(search) = m.get::<Value>("remoteSearch")?
-                && search["query"].as_str() == Some(query)
-            {
-                incomplete |=
-                    m.get::<bool>("searchLimited")?.unwrap_or(false) || !search["next"].is_null();
-            }
-            rows.extend(m.list(view, query, clock, offset + limit + 1, cancel.clone())?);
-        }
-        check(&cancel)?;
-        rows.sort_unstable_by(|a, b| {
-            b.at.cmp(&a.at)
-                .then_with(|| a.account_id.cmp(&b.account_id))
-                .then_with(|| a.thread_id.cmp(&b.thread_id))
+    // Each mailbox commits independently. On failure a preceding account
+    // (or an earlier tick on this one) may already be durable.
+    fn update_mailboxes(
+        &mut self,
+        mut action: impl FnMut(&mut Mailbox) -> Result<Vec<ThreadKey>>,
+    ) -> Result<bool> {
+        let mut keys = Vec::new();
+        let outcome = self.store.iter_mut().try_for_each(|m| {
+            keys.extend(action(m)?);
+            Ok::<_, Error>(())
         });
-        let more = rows.len() > offset + limit;
-        let window = &rows[offset.min(rows.len())..(offset + limit).min(rows.len())];
-        Ok(
-            json!({"rows":window,"more":more,"incomplete":incomplete,"offline":offline,"version":self.version}),
-        )
+        if let Err(error) = outcome {
+            self.changed(vec![]);
+            return Err(error);
+        }
+        let any = !keys.is_empty();
+        if any {
+            self.changed(keys);
+        }
+        Ok(any)
     }
+
     fn mutate(
         &mut self,
         keys: Vec<ThreadKey>,
@@ -261,9 +245,9 @@ impl State {
                 Some(op) => m.mutate(&tids, op, &receipt),
                 None => m.snooze(&tids, until, &receipt),
             };
-            match changed {
-                Ok(_) => {
-                    n += m.check_undo(&receipt)?.len();
+            match changed.and_then(|_| m.check_undo(&receipt)) {
+                Ok(threads) => {
+                    n += threads.len();
                     if (m.account.sample || m.account.provider == model::Provider::Pop3)
                         && matches!(
                             &operation,
@@ -275,8 +259,17 @@ impl State {
                     }
                 }
                 Err(e) => {
+                    // Readers may already have seen the first mailbox. A
+                    // compensation is a change too, even if a later undo fails.
+                    let mut failure = None;
                     for prior in self.store.iter_mut() {
-                        prior.undo(&receipt)?;
+                        if let Err(error) = prior.undo(&receipt) {
+                            failure.get_or_insert(error);
+                        }
+                    }
+                    self.changed(keys);
+                    if let Some(error) = failure {
+                        return Err(error.into());
                     }
                     return Err(e.into());
                 }
@@ -289,6 +282,8 @@ impl State {
     }
 }
 pub struct Engine {
+    readers: InboxReaders,
+    version: Arc<AtomicU64>,
     local: Arc<Mutex<State>>,
     busy: Mutex<HashSet<String>>,
     oauth: oauth::Sessions,
@@ -309,10 +304,14 @@ impl Engine {
             m.prune_images(clock)?;
         }
         let _ = pairing::Service::finish_removal(&mut store);
+        let readers = store.inbox_readers()?;
+        let version = Arc::new(AtomicU64::new(1));
         Ok(Self {
+            readers,
+            version: version.clone(),
             local: Arc::new(Mutex::new(State {
                 store,
-                version: 1,
+                version,
                 history: VecDeque::new(),
             })),
             busy: Mutex::default(),
@@ -507,6 +506,67 @@ impl Engine {
             Chatgpt { command } => return self.chatgpt.execute(self, command, &cancel),
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Handoff { command } => return self.handoff.execute(self, command, &cancel),
+            List {
+                account_id,
+                view,
+                query,
+                limit,
+                offset,
+            } => {
+                let limit = limit.unwrap_or(60);
+                let offset = offset.unwrap_or(0);
+                if !(1..=200).contains(&limit) || offset > 1_000_000 {
+                    return Err(Error::Invalid);
+                }
+                #[cfg(feature = "benchmark")]
+                let requested = std::time::Instant::now();
+                let reader = self.readers.pages()?;
+                #[cfg(feature = "benchmark")]
+                let acquired = benchmark::acquired(requested);
+                check(&cancel)?;
+                // Publish changes after commit and capture the version before
+                // any snapshot. A racing write may cause an extra refresh, but
+                // can never be hidden behind a newer change cursor.
+                let version = self.version.load(Ordering::Acquire);
+                let spoke_store::Matches {
+                    mut rows,
+                    incomplete,
+                    offline,
+                } = reader.list(
+                    account_id.as_deref(),
+                    view.unwrap_or_default(),
+                    query.as_deref().unwrap_or(""),
+                    now(),
+                    offset + limit + 1,
+                    cancel.clone(),
+                )?;
+                check(&cancel)?;
+                rows.sort_unstable_by(|a, b| {
+                    b.at.cmp(&a.at)
+                        .then_with(|| a.account_id.cmp(&b.account_id))
+                        .then_with(|| a.thread_id.cmp(&b.thread_id))
+                });
+                let more = rows.len() > offset + limit;
+                let window = &rows[offset.min(rows.len())..(offset + limit).min(rows.len())];
+                let page = json!({"rows":window,"more":more,"incomplete":incomplete,"offline":offline,"version":version});
+                #[cfg(feature = "benchmark")]
+                let page = benchmark::list_times(page, requested, acquired);
+                return Ok(page);
+            }
+            Thread {
+                account_id,
+                thread_id,
+            } => {
+                #[cfg(feature = "benchmark")]
+                let requested = std::time::Instant::now();
+                let reader = self.readers.threads()?;
+                #[cfg(feature = "benchmark")]
+                benchmark::acquired(requested);
+                check(&cancel)?;
+                let thread = reader.thread(&account_id, &thread_id)?;
+                check(&cancel)?;
+                return value(&thread);
+            }
             Remove {
                 account_id,
                 discard_unsent,
@@ -517,7 +577,7 @@ impl Engine {
         let requested = std::time::Instant::now();
         let mut state = self.lock()?;
         #[cfg(feature = "benchmark")]
-        let acquired = benchmark::acquired(requested);
+        benchmark::acquired(requested);
         check(&cancel)?;
         let clock = now();
         match r {
@@ -530,36 +590,6 @@ impl Engine {
                 let accounts = sample::install(&mut state.store, clock)?;
                 state.changed(vec![]);
                 return value(&accounts);
-            }
-            List {
-                account_id,
-                view,
-                query,
-                limit,
-                offset,
-            } => {
-                let page = state.list(
-                    account_id.as_deref(),
-                    view.unwrap_or_default(),
-                    query.as_deref().unwrap_or(""),
-                    limit.unwrap_or(60),
-                    offset.unwrap_or(0),
-                    cancel,
-                )?;
-                #[cfg(feature = "benchmark")]
-                let page = benchmark::list_times(page, requested, acquired);
-                return Ok(page);
-            }
-            Thread {
-                account_id,
-                thread_id,
-            } => {
-                return value(
-                    &state
-                        .store
-                        .mailbox(&account_id)?
-                        .reader_thread(&thread_id)?,
-                );
             }
             Attachment {
                 account_id,
@@ -632,16 +662,11 @@ impl Engine {
                 for m in state.store.iter() {
                     m.check_undo(&receipt)?;
                 }
-                let mut keys = vec![];
-                for m in state.store.iter_mut() {
-                    for tid in m.undo(&receipt)? {
-                        keys.push(key(m, &tid))
-                    }
-                }
-                if keys.is_empty() {
+                if !state.update_mailboxes(|m| {
+                    Ok(m.undo(&receipt)?.iter().map(|tid| key(m, tid)).collect())
+                })? {
                     return Err(Error::Unavailable);
                 }
-                state.changed(keys);
             }
             Compose {
                 account_id,
@@ -847,14 +872,10 @@ impl Engine {
                 return Ok(Value::String(mailbox.send_state(&draft_id, &ticket)?));
             }
             Tick => {
-                let mut keys = vec![];
-                for m in state.store.iter_mut() {
+                state.update_mailboxes(|m| {
                     m.prune_images(clock)?;
-                    keys.extend(sample::tick(m, clock)?);
-                }
-                if !keys.is_empty() {
-                    state.changed(keys)
-                }
+                    sample::tick(m, clock)
+                })?;
             }
             Changes { since } => return Ok(state.changes(since)),
             Status { account_id } => {

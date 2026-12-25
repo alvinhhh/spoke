@@ -9,6 +9,7 @@ mod overview;
 pub mod pairing;
 mod primary;
 mod query;
+mod readers;
 pub mod rules;
 pub mod tracking;
 
@@ -21,6 +22,7 @@ pub use outbox::{
 pub use overview::{DraftRow, OtherReply};
 pub use query::{Filter, SearchField, View};
 use rand::TryRngCore;
+pub use readers::{InboxRead, InboxReaders, Matches};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 use spoke_model::Account;
@@ -86,6 +88,10 @@ fn parse<T: DeserializeOwned>(s: &str) -> Result<T> {
     Ok(serde_json::from_str(s)?)
 }
 fn open_db(path: &Path, key: &[u8]) -> Result<Connection> {
+    connect(path, key, false)
+}
+
+fn connect(path: &Path, key: &[u8], read_only: bool) -> Result<Connection> {
     if key.len() != 32 {
         return Err(Error::Invalid);
     }
@@ -100,10 +106,13 @@ fn open_db(path: &Path, key: &[u8]) -> Result<Connection> {
             return Err(Error::Storage);
         }
     }
-    let db = Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    use rusqlite::OpenFlags as Flags;
+    let flags = if read_only {
+        Flags::SQLITE_OPEN_READ_ONLY | Flags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        Flags::default()
+    };
+    let db = Connection::open_with_flags(path, flags | Flags::SQLITE_OPEN_NOFOLLOW)?;
     let raw = Zeroizing::new(format!(
         "PRAGMA key=\"x'{}'\";",
         Zeroizing::new(hex(key)).as_str()
@@ -115,6 +124,15 @@ fn open_db(path: &Path, key: &[u8]) -> Result<Connection> {
         return Err(Error::Unavailable);
     }
     db.busy_timeout(std::time::Duration::from_secs(2))?;
+    if read_only {
+        // Keep transient FTS results in memory. Never run migrations, change
+        // journal mode or recover the outbox on a reader.
+        db.execute_batch(
+            "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;
+            PRAGMA trusted_schema=OFF; PRAGMA cache_size=-2048;",
+        )?;
+        return Ok(db);
+    }
     db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;
         PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-8192; PRAGMA trusted_schema=OFF;")?;
     Ok(db)
@@ -145,7 +163,11 @@ impl Drop for Owner {
 pub struct Store {
     dir: PathBuf,
     catalog: Connection,
+    // Drop readers before their writers so the final connection can
+    // checkpoint and remove SQLite sidecars on an ordinary shutdown.
+    readers: Option<InboxReaders>,
     boxes: BTreeMap<String, Mailbox>,
+    vault_lease: std::sync::Arc<()>,
     // Drop this last. A concurrent opener must never run recovery against an active send.
     _owner: std::sync::Arc<Owner>,
 }
@@ -216,6 +238,8 @@ impl Store {
             dir: dir.to_owned(),
             catalog,
             boxes: BTreeMap::new(),
+            readers: None,
+            vault_lease: std::sync::Arc::new(()),
             _owner: std::sync::Arc::new(Owner(owner)),
         };
         // Removal has already committed and discarded the mailbox key. A locked
@@ -286,6 +310,17 @@ impl Store {
         let db = open_db(&self.path(&generation)?, key.as_slice())?;
         apply_schema(&db)?;
         outbox::migrate_and_recover(&db, account.sample)?;
+        let pending = if let Some(readers) = &self.readers {
+            let pair = readers::read_pair(
+                &self.path(&generation)?,
+                key.as_slice(),
+                &account,
+                &generation,
+            )?;
+            Some((readers.update()?, pair))
+        } else {
+            None
+        };
         let tx = self.catalog.transaction()?;
         tx.execute(
             "INSERT INTO accounts VALUES(?1,?2,?3,?4)",
@@ -293,6 +328,9 @@ impl Store {
         )?;
         tx.execute("DELETE FROM cleanup WHERE generation=?1", [&generation])?;
         tx.commit()?;
+        if let Some((mut slots, pair)) = pending {
+            slots.insert(pair);
+        }
         self.boxes.insert(
             account.id.clone(),
             Mailbox {
@@ -324,6 +362,11 @@ impl Store {
         if !discard_unsent && m.has_unsent()? {
             return Err(Error::Unsent);
         }
+        let readers = self
+            .readers
+            .as_ref()
+            .map(InboxReaders::update)
+            .transpose()?;
         let tx = self.catalog.transaction()?;
         tx.execute(
             "INSERT INTO cleanup SELECT generation FROM accounts WHERE id=?1",
@@ -331,6 +374,9 @@ impl Store {
         )?;
         tx.execute("DELETE FROM accounts WHERE id=?1", [id])?;
         tx.commit()?;
+        if let Some(mut slots) = readers {
+            slots.remove(id);
+        }
         let removed = self.boxes.remove(id).ok_or(Error::Storage)?.generation;
         self.catalog
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;

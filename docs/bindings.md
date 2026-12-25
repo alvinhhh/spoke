@@ -4,6 +4,8 @@ Rust owns the state machine. Swift, Kotlin and C# own typed request and result v
 
 The synchronous C primitives below run on workers only. Native async wrappers serialize local edits, keep refresh on a distinct queue, debounce searches and reject responses after a change of account, query or generation. Request IDs are positive integers, unique per handle until completion. Calling cancel is best effort. Drop stale responses even if work completed before cancellation. Never log payloads. Secrets are supplied directly by native credential stores. Close after outstanding calls finish. A call returning after close is discarded. Nothing in this library sends telemetry.
 
+List and thread requests have separate read-only SQLCipher connections. Both can run during provider writes. A page reads coverage flags and rows in one transaction per account. The unified list merges those snapshots, so two accounts can reflect slightly different instants. The returned `version` is sampled before the reads begin. Poll `changes` starting at that version, even if the request overlapped sync. A repeated update is safe. On `reset`, reload the active scope without reusing older rows. Account removal waits for existing readers before discarding their handles.
+
 ```c
 const char *spoke_build(void);
 uint64_t spoke_open(const char *directory, const char *key_base64);

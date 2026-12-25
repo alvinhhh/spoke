@@ -104,7 +104,9 @@ impl Store {
     /// Call for the first time only on explicit opt-in. Commit the keys before
     /// creating either file so interrupted setup can resume with the same keys.
     pub fn pairing_vault(&mut self) -> Result<Vault> {
-        if Arc::strong_count(&self._owner) != 1 {
+        // Only outstanding vault handles prevent a second vault. Inbox
+        // snapshots also keep the directory locked, but never use these files.
+        if Arc::get_mut(&mut self.vault_lease).is_none() {
             return Err(Error::Conflict);
         }
         let secrets = self.dir.join(SECRETS);
@@ -195,6 +197,7 @@ impl Store {
         Ok(Arc::new(Records {
             names,
             db: Mutex::new(db),
+            _lease: self.vault_lease.clone(),
             _owner: self._owner.clone(),
         }))
     }
@@ -205,6 +208,7 @@ type StorageResult<T> = std::result::Result<T, StoreError>;
 struct Records {
     names: [&'static str; 2],
     db: Mutex<Connection>,
+    _lease: Arc<()>,
     _owner: Arc<Owner>,
 }
 
@@ -344,6 +348,23 @@ mod tests {
                 .unwrap();
         assert!(vault.secrets.load(RECORDS[0]).unwrap().is_none());
         assert!(vault.journal.load(NOTES[0]).unwrap().is_none());
+    }
+
+    #[test]
+    fn either_vault_handle_prevents_reopening_but_inbox_readers_do_not() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(dir.path(), &ROOT).unwrap();
+        let readers = store.inbox_readers().unwrap();
+        let first = store.pairing_vault().unwrap();
+        drop(first.secrets);
+        assert!(matches!(store.pairing_vault(), Err(Error::Conflict)));
+        drop(first.journal);
+        let second = store.pairing_vault().unwrap();
+        drop(readers);
+        drop(second.journal);
+        assert!(matches!(store.pairing_vault(), Err(Error::Conflict)));
+        drop(second.secrets);
+        assert!(store.pairing_vault().is_ok());
     }
 
     #[test]

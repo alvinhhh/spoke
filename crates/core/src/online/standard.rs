@@ -286,14 +286,14 @@ impl Engine {
                 check(cancel)?;
                 let (page, coverage) = match got {
                     Err(Remote::Expired) if position.is_some() => {
-                        let s = self.lock()?;
+                        let mut s = self.lock()?;
+                        s.mark_incomplete(id)?;
                         let m = s.store.mailbox(id)?;
                         // IMAP UID validity can change across a reconnect. Keep
                         // the cache until each old location is accounted for.
                         if m.account.provider == Provider::Imap {
                             m.mark_gap(None)?;
                         }
-                        m.set("incomplete", &true)?;
                         // Only the start of the wait outlives the old position.
                         let start =
                             relist_start(saved.change_started, saved.anchor.is_some(), now());
@@ -311,6 +311,7 @@ impl Engine {
                     Err(Remote::WindowClosed) if background => break,
                     Err(Remote::WindowClosed) => return Err(Error::Offline),
                     Err(e) => {
+                        self.lock()?.mark_incomplete(id)?;
                         if matches!(
                             e,
                             Remote::Protocol | Remote::Offline | Remote::TooLarge | Remote::Server
@@ -377,8 +378,8 @@ impl Engine {
             incomplete |= self.lock()?.store.mailbox(id)?.status()?.0;
             Ok(json!({"more":more,"changed":changed,"incomplete":incomplete}))
         })();
-        let s = self.lock()?;
-        record_result(&s, id, &generation, &result)?;
+        let mut s = self.lock()?;
+        record_result(&mut s, id, &generation, &result)?;
         record_refresh(s.store.mailbox(id)?, &result)?;
         // One refused login is enough. Automatic refresh stays paused even
         // after restart, until an explicit reconnect proves a new credential.

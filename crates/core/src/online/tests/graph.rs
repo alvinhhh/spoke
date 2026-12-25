@@ -6,6 +6,7 @@
 use super::super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use spoke_model::{Draft, Message};
+use spoke_store::View;
 use spoke_sync::{Method, Request as WireRequest, Response, parse_mime};
 use tempfile::TempDir;
 use url::Url;
@@ -537,7 +538,7 @@ impl Fixture {
                 let query = query.map(str::to_owned);
                 engine.pull(&self.account, &client, query, &Arc::default())
             });
-        record_result(&engine.lock().unwrap(), id, &generation, &result).unwrap();
+        record_result(&mut engine.lock().unwrap(), id, &generation, &result).unwrap();
         result
     }
     fn wake(&self, cancel: &Cancel, deadline: Instant) -> Result<Value> {

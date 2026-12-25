@@ -6,6 +6,7 @@ mod tracked_send;
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use spoke_model::Draft;
+use spoke_store::View;
 use spoke_sync::{Method, Request as WireRequest, Response};
 use tempfile::TempDir;
 
@@ -191,6 +192,79 @@ fn provider_search_surfaces_low_priority_mail_during_backfill_and_after_restart(
     assert_eq!(p["rows"][0]["threadId"], "filing");
     assert_eq!(p["incomplete"], false);
     assert_eq!(p["offline"], true);
+    f.wire.done();
+}
+
+#[test]
+fn cancelled_search_preserves_the_last_connection_result() {
+    let f = Fixture::gmail();
+    let id = &f.account.id;
+    let generation = f
+        .engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox(id)
+        .unwrap()
+        .generation
+        .clone();
+    let report = |result| {
+        let before = f.page("")["version"].as_u64().unwrap();
+        record_result(&mut f.engine.lock().unwrap(), id, &generation, &result).unwrap();
+        let page = f.page("");
+        let changes = f
+            .engine
+            .execute(Request::Changes { since: before })
+            .unwrap();
+        assert_eq!(changes["version"], page["version"]);
+        (
+            page["offline"].as_bool().unwrap(),
+            changes["reset"].as_bool().unwrap(),
+        )
+    };
+    assert_eq!(report(Err(Error::Offline)), (true, true));
+    assert_eq!(report(Err(Error::Offline)), (true, false));
+    assert_eq!(report(Err(Error::Cancelled)), (true, false));
+    assert_eq!(report(Ok(Value::Null)), (false, true));
+    assert_eq!(report(Ok(Value::Null)), (false, false));
+    f.wire.done();
+}
+
+#[test]
+fn empty_pages_publish_coverage_and_a_failed_search_restart_stays_partial() {
+    let f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"messages":[]})),
+        get("messages", json!({"nextPageToken":"next","messages":[]})),
+        reply(Method::GET, "messages", 404, json!({})),
+        reply(Method::GET, "messages", 503, json!({})),
+        reply(Method::GET, "messages", 404, json!({})),
+        get("messages", json!({"messages":[]})),
+        reply(Method::GET, "history", 404, json!({})),
+    ]);
+
+    let check = |since: u64, incomplete: bool| {
+        let page = f.page("renewal");
+        assert_eq!(page["incomplete"], incomplete);
+        let changes = f.engine.execute(Request::Changes { since }).unwrap();
+        assert_eq!(changes["version"], page["version"]);
+        assert_eq!(changes["reset"], true);
+        assert!(page["version"].as_u64().unwrap() > since);
+        page["version"].as_u64().unwrap()
+    };
+    let since = f.page("renewal")["version"].as_u64().unwrap();
+    assert_eq!(f.sync(None).unwrap()["changed"], 0);
+    let since = check(since, false);
+    assert_eq!(f.sync(Some("renewal")).unwrap()["more"], true);
+    let since = check(since, true);
+    assert_eq!(f.sync(Some("renewal")), Err(Error::Offline));
+    assert_eq!(f.page("renewal")["incomplete"], true);
+    assert_eq!(f.page("other")["incomplete"], false);
+    assert_eq!(f.sync(Some("renewal")).unwrap()["more"], false);
+    let since = check(since, false);
+    assert_eq!(f.sync(None).unwrap()["recovering"], true);
+    check(since, true);
     f.wire.done();
 }
 

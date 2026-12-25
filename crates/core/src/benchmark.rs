@@ -177,10 +177,10 @@ impl Engine {
         drop(state);
         hold += timer.elapsed();
         let timer = Instant::now();
-        let state = self.lock()?;
+        let mut state = self.lock()?;
         wait += timer.elapsed();
         let timer = Instant::now();
-        online::record_result(&state, id, &generation, &Ok(Value::Null))?;
+        online::record_result(&mut state, id, &generation, &Ok(Value::Null))?;
         drop(state);
         hold += timer.elapsed();
         Ok(json!({"accountId":id,"next":start+PAGE,"messages":inserted,

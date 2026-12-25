@@ -464,7 +464,7 @@ mod tests {
         sample::install(&mut store, NOW).unwrap();
         State {
             store,
-            version: 1,
+            version: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             history: VecDeque::new(),
         }
     }

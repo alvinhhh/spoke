@@ -180,7 +180,7 @@ fn temporary(e: Remote) -> bool {
     )
 }
 pub(super) fn record_result(
-    state: &State,
+    state: &mut State,
     id: &str,
     generation: &str,
     result: &Result<Value>,
@@ -189,13 +189,20 @@ pub(super) fn record_result(
     if m.generation != generation {
         return Err(Error::WrongAccount);
     }
-    m.set(
-        "offline",
-        &matches!(
-            result,
-            Err(Error::Offline | Error::Unauthorized | Error::AddressChanged)
-        ),
-    )?;
+    // Cancelling a local search says nothing about the connection. Keep a
+    // previous failure visible until a provider request actually completes.
+    if matches!(result, Err(Error::Cancelled)) {
+        return Ok(());
+    }
+    let offline = matches!(
+        result,
+        Err(Error::Offline | Error::Unauthorized | Error::AddressChanged)
+    );
+    if m.get::<bool>("offline")?.unwrap_or(false) != offline {
+        m.set("offline", &offline)?;
+        state.changed(vec![]);
+    }
+    let m = state.store.mailbox(id)?;
     if result.is_ok() {
         m.clear("retryAfter")?;
     }
@@ -298,6 +305,19 @@ fn record_refresh(m: &Mailbox, result: &Result<Value>) -> Result<()> {
     Ok(())
 }
 
+impl State {
+    // An expired cursor, a throttle or a failed refresh can change what the
+    // user should see without returning any new messages.
+    fn mark_incomplete(&mut self, id: &str) -> Result<()> {
+        let m = self.store.mailbox(id)?;
+        if m.get::<bool>("incomplete")? != Some(true) {
+            m.set("incomplete", &true)?;
+            self.changed(vec![]);
+        }
+        Ok(())
+    }
+}
+
 /// A page and the cursor that describes it must reach the cache together.
 pub(super) fn commit_page(
     state: &mut State,
@@ -307,6 +327,7 @@ pub(super) fn commit_page(
     more: bool,
 ) -> Result<(usize, u32)> {
     let m = state.store.mailbox_mut(id)?;
+    let was_incomplete = m.get::<bool>("incomplete")?.unwrap_or(!m.account.sample);
     let touched = if more && m.account.provider == Provider::Imap {
         let covered = page
             .next
@@ -318,15 +339,8 @@ pub(super) fn commit_page(
     } else {
         m.apply_sync(page, cursor, !more)?
     };
-    // Report immediate work only. A blocked write stays visible in pending_counts
-    // without causing every client to re-fetch its whole inbox in a tight loop.
-    let pending = if m.get::<i64>("writeRetryAfter")?.unwrap_or(0) > now() {
-        0
-    } else {
-        m.ready_edits()?
-    };
     let n = touched.len();
-    if n != 0 {
+    if n != 0 || was_incomplete != more {
         let keys = touched
             .into_iter()
             .map(|thread_id| ThreadKey {
@@ -336,6 +350,14 @@ pub(super) fn commit_page(
             .collect();
         state.changed(keys);
     }
+    let m = state.store.mailbox(id)?;
+    // Report immediate work only. A blocked write stays visible in pending_counts
+    // without causing every client to re-fetch its whole inbox in a tight loop.
+    let pending = if m.get::<i64>("writeRetryAfter")?.unwrap_or(0) > now() {
+        0
+    } else {
+        m.ready_edits()?
+    };
     Ok((n, pending))
 }
 
@@ -471,8 +493,8 @@ impl Engine {
             }
             self.pull_page(&account, &client, query, cancel, poll)
         })();
-        let s = self.lock()?;
-        record_result(&s, id, &generation, &result)?;
+        let mut s = self.lock()?;
+        record_result(&mut s, id, &generation, &result)?;
         // A newer interactive login may have offered a different address while
         // this request was in progress. Only clear the offer we started with.
         if result.is_ok()
@@ -555,7 +577,9 @@ impl Engine {
                 .mailbox(id)?
                 .get::<Search>("remoteSearch")?
                 .unwrap_or_default();
-            if search.query != q || search.next.is_none() {
+            let was_incomplete = search.limited || search.next.is_some();
+            let different_query = search.query != q;
+            if different_query || search.next.is_none() {
                 search = Search {
                     query: q,
                     ..Default::default()
@@ -568,7 +592,8 @@ impl Engine {
                     // A page can expire independently of mailbox consent.
                     // Restart just this query, merging by provider message ID.
                     check(cancel)?;
-                    self.lock()?.store.mailbox(id)?.clear("remoteSearch")?;
+                    // Leave the old incomplete marker in place until a
+                    // replacement page is committed, including on cancellation.
                     search.next = None;
                     search.hits = 0;
                     search.limited = false;
@@ -590,9 +615,11 @@ impl Engine {
                 &page,
                 Some(("remoteSearch", &serde_json::to_string(&search)?)),
             )?;
-            m.set("searchLimited", &truncated)?;
             let n = touched.len();
-            if n > 0 {
+            // Even an empty last page can resolve a coverage warning.
+            let coverage_changed =
+                was_incomplete != (truncated || more) || (different_query && was_incomplete);
+            if n > 0 || coverage_changed {
                 s.changed(
                     touched
                         .into_iter()
@@ -637,7 +664,7 @@ impl Engine {
                     | Remote::AccountMismatch
                     | Remote::WindowClosed),
                 ) => {
-                    self.lock()?.store.mailbox(id)?.set("incomplete", &true)?;
+                    self.lock()?.mark_incomplete(id)?;
                     return Err(self.network_error(id, e));
                 }
                 Err(_) => {
@@ -687,10 +714,10 @@ impl Engine {
                 stream.next = None;
                 stream.rounds = 0;
                 stream.failures = 0;
-                let s = self.lock()?;
+                let mut s = self.lock()?;
+                s.mark_incomplete(id)?;
                 let m = s.store.mailbox(id)?;
                 m.mark_gap(scope.as_deref())?;
-                m.set("incomplete", &true)?;
                 m.set("sync", &cursor)?;
                 return Ok(json!({"more":true,"changed":0,"recovering":true}));
             }
@@ -699,25 +726,25 @@ impl Engine {
                 // continue, even if a mailbox move is still propagating.
                 let gone = cursor.streams.remove(i);
                 cursor.turn = i % cursor.streams.len().max(1);
-                let state = self.lock()?;
+                let mut state = self.lock()?;
+                state.mark_incomplete(id)?;
                 let m = state.store.mailbox(id)?;
                 m.mark_gap(Some(&gone.folder))?;
-                m.set("incomplete", &true)?;
                 m.set("sync", &cursor)?;
                 return Ok(json!({"more":true,"changed":0,"recovering":true}));
             }
             Err(Remote::RateLimited { retry_after }) => {
-                let state = self.lock()?;
+                let mut state = self.lock()?;
+                state.mark_incomplete(id)?;
                 let m = state.store.mailbox(id)?;
-                m.set("incomplete", &true)?;
                 m.set("retryAfter", &(now() + retry_after.clamp(1, 86400) as i64))?;
                 return Err(Error::RateLimited);
             }
             Err(Remote::WindowClosed) => return Err(Error::Cancelled),
             Err(e) => {
-                let state = self.lock()?;
+                let mut state = self.lock()?;
+                state.mark_incomplete(id)?;
                 let m = state.store.mailbox(id)?;
-                m.set("incomplete", &true)?;
                 if !matches!(
                     e,
                     Remote::Offline | Remote::Unauthorized | Remote::AccountMismatch

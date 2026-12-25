@@ -244,6 +244,19 @@ public sealed class SpokeTestWindow
         });
     }
 
+    public bool CopyFieldsReady()
+    {
+        return Try(delegate
+        {
+            var editor = Editor();
+            if (editor == null) return false;
+            var cc = Find(editor, Edit, n => n == "Cc", true);
+            return cc != null && (bool)cc.GetCurrentPropertyValue(HasKeyboardFocus)
+                && Holds(editor, "Cc", "") && Holds(editor, "Bcc", "")
+                && Find(editor, Button, n => n == "Add Cc and Bcc", true) == null;
+        });
+    }
+
     public bool ShowOriginal()
     {
         return Try(delegate
@@ -364,7 +377,7 @@ public sealed class SpokeTestWindow
     }
 
     // Draws this window alone, also when another one covers it.
-    public void Save(string path)
+    public void Save(string path, string previous)
     {
         CheckWindow();
         Bounds bounds;
@@ -384,6 +397,25 @@ public sealed class SpokeTestWindow
             }
             CheckWindow();
             if (!HasContent(image)) throw new InvalidOperationException("Windows returned an empty picture of the app.");
+            if (!String.IsNullOrEmpty(previous))
+            {
+                // UI Automation can see the dialog before the compositor draws it.
+                // A blinking caret or focus border alone is not a new page.
+                using (var before = new Bitmap(previous))
+                {
+                    if (before.Size != image.Size) throw new InvalidOperationException("The window size changed.");
+                    int different = 0, samples = 0;
+                    for (int y = 64; y < image.Height - 20; y += 6)
+                        for (int x = 22; x < image.Width - 22; x += 6)
+                        {
+                            samples++;
+                            var a = before.GetPixel(x, y);
+                            var b = image.GetPixel(x, y);
+                            if (Math.Abs(a.R - b.R) + Math.Abs(a.G - b.G) + Math.Abs(a.B - b.B) >= 60) different++;
+                        }
+                    if (different * 100 <= samples) throw new InvalidOperationException("The picture still shows the reply editor.");
+                }
+            }
             image.Save(path, ImageFormat.Png);
         }
     }

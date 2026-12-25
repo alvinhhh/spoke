@@ -1,4 +1,5 @@
 using Microsoft.UI;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -97,7 +98,7 @@ internal sealed partial class Workspace
     }
 
     private Task<string?> ChooseSender(string[] addresses) =>
-        Pick("This conversation uses more than one of your addresses. Send from", addresses, a => a, "Continue");
+        Pick("Send from", addresses, a => a, "Continue");
 
     private async Task<SavedReply> AskSavedReply() => await Show(new()
     {
@@ -130,6 +131,7 @@ internal sealed partial class Workspace
         var form = new Grid { RowSpacing = 4, ColumnSpacing = 12, Padding = new(16, 4, 16, 16) };
         form.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         form.ColumnDefinitions.Add(new());
+        form.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         for (int i = 0; i < 10; i++) form.RowDefinitions.Add(new() { Height = i == 6 ? new(1, GridUnitType.Star) : GridLength.Auto });
         // Fields stay flat under the pointer and while typing. The line below a field shows the focus.
         var clear = new SolidColorBrush(Colors.Transparent);
@@ -153,35 +155,67 @@ internal sealed partial class Workspace
             AutomationProperties.SetName(box, name);
             session.Bind(() => box.Text, value => box.Text = value, get, set, lines);
             box.TextChanged += (_, _) => session.Capture();
-            Place(form, box, row, lines ? 0 : 1, lines ? 2 : 1);
+            Place(form, box, row, lines ? 0 : 1, lines ? 3 : 2);
             return box;
         }
         var trouble = new StackPanel { Spacing = 4, Margin = new(0, 4, 0, 8), Visibility = Visibility.Collapsed };
-        Place(form, trouble, 0, 0, 2);
+        Place(form, trouble, 0, 0, 3);
         Caption("From", 1);
         var from = Theme.Text(session.Sender);
         from.Margin = new(0, 8, 0, 8);
-        Place(form, from, 1, 1);
+        from.TextWrapping = TextWrapping.Wrap;
+        var original = Action("Show original", ShowOriginal, quiet: true);
+        original.Visibility = Shown(draft.ThreadId != null);
+        Name(original, "Show original", "Ctrl+Shift+O");
+        Place(form, from, 1, 1, draft.ThreadId == null ? 2 : 1);
+        Place(form, original, 1, 2);
         Caption("To", 2);
         var to = Field("To", 2, d => d.To, (d, v) => d with { To = v });
+        var copies = new Button { Content = "Cc, Bcc", Style = Theme.Get<Style>(Theme.Subtle) };
+        Name(copies, "Add Cc and Bcc", "");
+        Place(form, copies, 2, 2);
         TextBlock ccName = Caption("Cc", 3), bccName = Caption("Bcc", 4);
         var cc = Field("Cc", 3, d => d.Cc, (d, v) => d with { Cc = v });
         var bcc = Field("Bcc", 4, d => d.Bcc, (d, v) => d with { Bcc = v });
         Caption("Subject", 5);
-        Field("Subject", 5, d => d.Subject, (d, v) => d with { Subject = v });
+        var subject = Field("Subject", 5, d => d.Subject, (d, v) => d with { Subject = v });
+        subject.FontSize = 16;
+        subject.FontWeight = FontWeights.SemiBold;
         var body = Field("Message", 6, d => d.Body, (d, v) => d with { Body = v }, lines: true);
         (body.MinHeight, body.BorderThickness) = (160, new(0));
+        body.FontSize = 16;
+        body.Padding = new(0, 12, 0, 8);
         body.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
         foreach (var box in new[] { to, cc, bcc }) box.IsSpellCheckEnabled = false;
-        void Copies(bool show) { foreach (var item in new FrameworkElement[] { ccName, cc, bccName, bcc }) item.Visibility = Shown(show); }
+        copies.Click += (_, _) => { Copies(true); cc.Focus(FocusState.Programmatic); };
+        foreach (var button in new[] { original, copies })
+        {
+            button.HorizontalAlignment = HorizontalAlignment.Right;
+            button.Padding = new(8, 4, 8, 4);
+            button.FontSize = 13;
+        }
+        void Copies(bool show)
+        {
+            foreach (var item in new FrameworkElement[] { ccName, cc, bccName, bcc }) item.Visibility = Shown(show);
+            copies.Visibility = Shown(!show);
+            Grid.SetColumnSpan(to, show ? 2 : 1);
+        }
         Copies(draft.Cc.Length + draft.Bcc.Length > 0);
+        // Keep room for the addresses when composing in a narrow pane.
+        form.SizeChanged += (_, e) =>
+        {
+            bool small = e.NewSize.Width < 500 * display.TextScaleFactor;
+            if (small == (original.Content is FontIcon)) return;
+            original.Content = small ? Theme.Icon("\uE8A1") : "Show original";
+            copies.Content = small ? Theme.Icon("\uE8FA") : "Cc, Bcc";
+        };
 
         var files = Column(4);
         var timing = Theme.Text("", Theme.Secondary);
-        Place(form, files, 7, 0, 2);
-        Place(form, timing, 8, 0, 2);
+        Place(form, files, 7, 0, 3);
+        Place(form, timing, 8, 0, 3);
         var (choices, showChoices) = DraftChoices(session.Tracking);
-        Place(form, choices, 9, 0, 2);
+        Place(form, choices, 9, 0, 3);
         AppBarButton untimed = null!;
         void ShowDetails()
         {
@@ -235,15 +269,12 @@ internal sealed partial class Workspace
         }));
         Fill(bar, [Command("Attach files", "\uE723", "", Attach)],
         [
-            Command("Add Cc and Bcc", "\uE8FA", "", Do(() => { Copies(true); cc.Focus(FocusState.Programmatic); })),
             Command("Schedule sending…", "\uE787", "", () => Schedule("Send at", (d, at) => d with { SendAt = at })),
             Command("Remind me if nobody replies…", "\uEA8F", "", () => Schedule("Remind me at", (d, at) => d with { RemindAt = at })), untimed,
             Command("Read receipt and tracked image", "\uE9D5", "", Do(showChoices)),
             Command("Insert a snippet…", "\uE70B", "Ctrl+Shift+K", InsertSnippet), Command("Suggest text…", "\uE8D2", "", Suggest),
             Command("Discard draft", "\uE74D", "", Discard)
         ]);
-        var original = Command("Show original", "\uE8A1", "Ctrl+Shift+O", ShowOriginal);
-        if (draft.ThreadId != null) bar.SecondaryCommands.Insert(0, original);
         if (WindowsWriter.Packaged) bar.SecondaryCommands.Add(Command("Write on this PC…", "\uE70F", "Ctrl+Shift+L", WriteOnDevice));
         if (account.Sample) bar.SecondaryCommands.Add(Command("Ask a model…", "\uE8BD", "Ctrl+Shift+M", AskModel));
         var handoff = Command("Hand off reply…", "\uE756", "", HandOff);
@@ -255,7 +286,8 @@ internal sealed partial class Workspace
             bool detached = draft.ThreadId != null && session.Current.ThreadId == null;
             if (detached)
             {
-                bar.SecondaryCommands.Remove(original);
+                original.Visibility = Visibility.Collapsed;
+                Grid.SetColumnSpan(from, 2);
                 bar.SecondaryCommands.Remove(handoff);
                 ArrangeComposer();
             }

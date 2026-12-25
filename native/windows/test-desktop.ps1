@@ -70,13 +70,15 @@ function Wait-Until([string] $What, [int] $Seconds, [scriptblock] $Test) {
 
 function Save-Screenshot([string] $Name) {
     if (-not $ScreenshotFolder -or -not $script:ui) { return }
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
+    $previous = if ($Name -eq 'conversation') { Join-Path $ScreenshotFolder 'reply.png' } else { '' }
+    $tries = if ($previous) { 12 } else { 3 }
+    for ($attempt = 1; $attempt -le $tries; $attempt++) {
         try {
             [void][IO.Directory]::CreateDirectory($ScreenshotFolder)
-            $script:ui.Save((Join-Path $ScreenshotFolder "$Name.png"))
+            $script:ui.Save((Join-Path $ScreenshotFolder "$Name.png"), $previous)
             return
         } catch {
-            if ($attempt -lt 3) { Start-Sleep -Milliseconds 250; continue }
+            if ($attempt -lt $tries) { Start-Sleep -Milliseconds 250; continue }
             if ($Name -in 'first-connect','inbox','quote','reply') { throw }
             Write-Warning "No screenshot of $Name. $($_.Exception.Message)"
         }
@@ -155,6 +157,9 @@ function Open-Reply([switch] $Keyboard) {
     else { Wait-Until 'the reply button' $StepSeconds { $script:ui.Press('Reply') } }
     Wait-Until 'a reply from the work address to Maya' $StepSeconds { $script:ui.Writes($from, 'maya@paper.example', "Re: $subject") }
 
+    Wait-Until 'the reply header actions' $StepSeconds {
+        $script:ui.Shows($button, 'Show original') -and $script:ui.Shows($button, 'Add Cc and Bcc')
+    }
     Wait-Until 'the sample send action' $StepSeconds { $script:ui.Shows($button, 'Simulate send') }
 
     # The editor loads more after it opens, which can move its fields. The picture waits until they stay in place.
@@ -185,9 +190,9 @@ function Test-ReplySources {
     Wait-Until 'the button that reviews the conversation' $StepSeconds { $script:ui.Press('Review conversation') }
     Wait-Until 'the conversation dialog' $StepSeconds { $script:ui.Shows($text, 'Cached conversation') }
     Wait-Until 'the corrected quote in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $corrected) }
-    Save-Screenshot 'conversation'
     Wait-Until 'the earlier message to unfold' $StepSeconds { $script:ui.UnfoldAll($conversation, 'Maya Patel <maya@paper.example>') }
     Wait-Until 'the first estimate in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $estimate) }
+    Save-Screenshot 'conversation'
     Wait-Until 'Esc in the conversation' $StepSeconds { $script:ui.Escape($conversation) }
     Wait-Until 'the dialogs to close' $StepSeconds {
         $script:ui.Absent($text, 'Cached conversation') -and $script:ui.Absent($text, $original)
@@ -269,6 +274,9 @@ try {
     Write-Output 'Passed: after a restart, Spoke returns to the sample inbox and opens the quote again.'
     Open-Reply -Keyboard
     Write-Output 'Passed: Tab reaches the first estimate, Space opens and closes it, and R focuses a work reply to Maya.'
+    Wait-Until 'the copy fields button' $StepSeconds { $script:ui.Press('Add Cc and Bcc') }
+    Wait-Until 'empty Cc and Bcc fields with focus in Cc' $StepSeconds { $script:ui.CopyFieldsReady() }
+    Write-Output 'Passed: the To row reveals Cc and Bcc and focuses Cc.'
     Close-Reply
     Test-ArchiveAndUndo -Twice
     Write-Output 'Passed: E E Z restores the personal message and leaves the work quote archived.'

@@ -10,6 +10,7 @@ internal static class MessageLinksTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("reader links use literal UTF-16 body ranges", Literal),
+        ("inline review preserves formatting and selects one original link", InlineReview),
         ("invalid link metadata leaves mail inert", Malformed),
         ("reader rejects ambiguous web destinations", Addresses),
         ("link review belongs to the displayed message revision", Current)
@@ -42,12 +43,53 @@ internal static class MessageLinksTests
         return Task.CompletedTask;
     }
 
+    private static Task InlineReview()
+    {
+        const string prefix = "📬\r\n ";
+        const string second = "https://PRESS.example.com/layouts/wide?proof=2#captions";
+        string body = prefix + Url + "\n" + second + " " + Url;
+        int first = prefix.Length, next = first + Url.Length + 1;
+        var message = Read(body, new[] { Link(Url, first), Link(second, next) }) with
+        {
+            BodyRuns = [
+                new(first - 1, 5, BodyRun.Bold),
+                new(first + 4, 3, BodyRun.Italic | BodyRun.Heading),
+                new(next - 3, second.Length + 4, BodyRun.Monospace)
+            ]
+        };
+        var parts = MessageLinks.ReaderParts(message, true).ToArray();
+        That(string.Concat(parts.Select(p => p.Text)) == body &&
+            parts.SelectMany(p => Enumerable.Repeat(p.Style, p.Text.Length)).SequenceEqual(
+                message.BodyParts().SelectMany(p => Enumerable.Repeat(p.Style, p.Text.Length))),
+            "Link boundaries preserve selection text, highlights and every style");
+        var expected = new int?[body.Length];
+        Array.Fill(expected, 0, first, Url.Length);
+        Array.Fill(expected, 1, next, second.Length);
+        That(parts.SelectMany(p => Enumerable.Repeat(p.LinkIndex, p.Text.Length)).SequenceEqual(expected),
+            "Only supplied ranges are clickable, including one link split across styles");
+        That(MessageLinks.ReaderParts(message, false).All(p => p.LinkIndex == null), "Keep composer originals inert");
+        That(MessageLinks.ReviewIndices(message).SequenceEqual(new[] { 0, 1 }) &&
+            MessageLinks.ReviewIndices(message, 0).Single() == 0 &&
+            MessageLinks.ReviewIndices(message, 1).Single() == 1 &&
+            MessageLinks.Resolve(message, message, 1)?.OriginalString == second,
+            "The overview lists both addresses and a direct review keeps its same-host ordinal");
+        That(MessageLinks.ReviewIndices(message, -1).Length == 0 && MessageLinks.ReviewIndices(message, 2).Length == 0 &&
+            MessageLinks.Resolve(message, message with { Revision = "changed" }, 1) == null,
+            "An invalid index never falls back to the overview and a stale link cannot resolve");
+        var single = Read(Url, new[] { Link(Url) }) with { BodyRuns = [new(0, -1, BodyRun.Bold)] };
+        That(MessageLinks.ReaderParts(single, true).Single() == (Url, 0, 0),
+            "A whole-body URL stays clickable with invalid formatting");
+        return Task.CompletedTask;
+    }
+
     private static Task Malformed()
     {
         static void Inert(string body, object field)
         {
             var message = Read(body, field);
-            That(message.Body == body && !MessageLinks.CanReview(message) && MessageLinks.Resolve(message, message, 0) == null,
+            That(message.Body == body && !MessageLinks.CanReview(message) && MessageLinks.Resolve(message, message, 0) == null &&
+                MessageLinks.ReviewIndices(message).Length == 0 && MessageLinks.ReviewIndices(message, 0).Length == 0 &&
+                MessageLinks.ReaderParts(message, true).All(p => p.LinkIndex == null),
                 "Malformed metadata must leave the entire body readable without actions");
         }
         Inert(Url, "link");

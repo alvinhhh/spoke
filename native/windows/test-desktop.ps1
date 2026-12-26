@@ -196,6 +196,19 @@ function Test-LinkReview {
             $script:ui.ShowsParts($text, [string[]] ('Narrow margins', 'Wide margins'))
     }
     Save-Screenshot 'layout-message'
+    $second = 'Review link 2 to press.example.com'
+    Wait-Until 'the wide proof in the message body' $StepSeconds { $script:ui.ReviewLink($second) }
+    Wait-Until 'only the selected proof and its exact actions' $StepSeconds {
+        $script:ui.Shows($text, 'https://press.example.com/layouts/wide?proof=2#captions') -and
+            $script:ui.Exists($button, 'Copy link 2 to press.example.com') -and
+            $script:ui.Exists($button, 'Open link 2 to press.example.com') -and
+            $script:ui.Absent($button, 'Copy link 1 to press.example.com') -and
+            $script:ui.Absent($button, 'Open link 1 to press.example.com')
+    }
+    Wait-Until 'Cancel for the second link' $StepSeconds { $script:ui.Press('Cancel') }
+    Wait-Until 'focus on the exact link in the message' $StepSeconds {
+        $script:ui.Absent($button, 'Open link 2 to press.example.com') -and $script:ui.FocusedLink($second)
+    }
     Wait-Until 'the address review button' $StepSeconds { $script:ui.Press('Review 2 links') }
     # Inspect the choices without using the clipboard or asking Windows to open a site.
     Wait-Until 'the literal proof addresses and explicit choices' $StepSeconds {

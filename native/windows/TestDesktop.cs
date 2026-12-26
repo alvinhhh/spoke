@@ -11,7 +11,7 @@ using System.Threading;
 public sealed class SpokeTestWindow
 {
     // UI Automation control types.
-    public const int Button = 50000, Edit = 50004, ListItem = 50007, List = 50008, Text = 50020, Thumb = 50027;
+    public const int Button = 50000, Edit = 50004, Hyperlink = 50005, ListItem = 50007, List = 50008, Text = 50020, Thumb = 50027;
 
     private const int BoundingRectangle = 30001, ControlType = 30003, Name = 30005, IsEnabled = 30010, IsOffscreen = 30022;
     private const int HasKeyboardFocus = 30008, AutomationId = 30011, HasValue = 30043, Value = 30045, ExpandCollapseState = 30070, IsSelected = 30079;
@@ -128,14 +128,18 @@ public sealed class SpokeTestWindow
         });
     }
 
-    public bool Press(string button, string id = null)
+    public bool Press(string button, string id = null) { return Activate(Button, button, id); }
+
+    public bool ReviewLink(string label) { return Activate(Hyperlink, label, null); }
+
+    private bool Activate(int type, string label, string id)
     {
         return Try(delegate
         {
-            var element = Find(automation.ElementFromHandle(window), Button, n => n == button, true, id);
+            var element = Find(automation.ElementFromHandle(window), type, n => n == label, true, id);
             if (element == null || !(bool)element.GetCurrentPropertyValue(IsEnabled)) return false;
             if (Invoke(element)) return true;
-            Problem = "The button cannot be pressed through UI Automation.";
+            Problem = "The control cannot be invoked through UI Automation.";
             return false;
         });
     }
@@ -241,15 +245,19 @@ public sealed class SpokeTestWindow
         });
     }
 
-    public bool FocusedButton(string label)
+    public bool FocusedButton(string label) { return FocusedControl(Button, label); }
+
+    public bool FocusedLink(string label) { return FocusedControl(Hyperlink, label); }
+
+    private bool FocusedControl(int type, string label)
     {
         return Try(delegate
         {
-            var button = Focused();
-            if (button == null) return false;
-            if (Equals(button.GetCurrentPropertyValue(ControlType), Button) && Visible(button)
-                && Equals(button.GetCurrentPropertyValue(Name), label)) return true;
-            Problem = FocusReport(button, label);
+            var control = Focused();
+            if (control == null) return false;
+            if (Equals(control.GetCurrentPropertyValue(ControlType), type) && Visible(control)
+                && Equals(control.GetCurrentPropertyValue(Name), label)) return true;
+            Problem = FocusReport(control, label);
             return false;
         });
     }

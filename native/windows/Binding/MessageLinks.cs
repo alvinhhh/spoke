@@ -48,6 +48,46 @@ public readonly struct MessageLinks : IEquatable<MessageLinks>
 
     public static bool CanReview(Message message) => Validate(message, 0) != null;
 
+    // Keep the original ordinals even when reviewing a single address.
+    public static int[] ReviewIndices(Message message, int? index = null)
+    {
+        if (Validate(message, index ?? 0) == null) return [];
+        return index is int selected ? [selected] : [.. Enumerable.Range(0, message.WebLinks.Count)];
+    }
+
+    // Formatting and link ranges are independent. Split at either boundary without
+    // changing the UTF-16 offsets used by selection and search highlights.
+    public static IEnumerable<(string Text, int Style, int? LinkIndex)> ReaderParts(Message message, bool allowLinks)
+    {
+        var links = allowLinks && CanReview(message) ? message.WebLinks : default;
+        int offset = 0, index = 0;
+        foreach (var (text, style) in message.BodyParts())
+        {
+            if (index == links.Count)
+            {
+                yield return (text, style, null);
+                continue;
+            }
+            int start = offset, end = start + text.Length;
+            while (offset < end && index < links.Count)
+            {
+                var link = links[index];
+                if (link.Start >= end) break;
+                if (offset < link.Start)
+                {
+                    yield return (text[(offset - start)..(link.Start - start)], style, null);
+                    offset = link.Start;
+                }
+                int next = Math.Min(end, link.Start + link.Length);
+                yield return (text[(offset - start)..(next - start)], style, index);
+                offset = next;
+                if (offset == link.Start + link.Length) index++;
+            }
+            if (offset < end) yield return (text[(offset - start)..], style, null);
+            offset = end;
+        }
+    }
+
     private static Uri? Validate(Message message, int index)
     {
         if (message.WebLinks.items is not { Length: > 0 and <= Limit } links || (uint)index >= links.Length || message.Body == null ||

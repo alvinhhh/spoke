@@ -10,6 +10,7 @@ using System.Text;
 using Windows.Storage;
 using Windows.Storage.Pickers;
 using Windows.System;
+using Hyperlink = Microsoft.UI.Xaml.Documents.Hyperlink;
 using Path = System.IO.Path;
 using TextRun = Microsoft.UI.Xaml.Documents.Run;
 
@@ -727,7 +728,7 @@ internal sealed partial class Workspace
             privacy.TextWrapping = TextWrapping.Wrap;
             yield return privacy;
         }
-        row.Body = BodyText(message);
+        row.Body = BodyText(message, composer == null ? row : null);
         UpdateHighlight(row);
         yield return row.Body;
         if (composer == null && !sample && shown?.Thread is ThreadKey key && message.Labels.Contains("spoke:body-unavailable") &&
@@ -800,21 +801,29 @@ internal sealed partial class Workspace
         }
     }
 
-    // A single selection across the whole message. Even addresses and markup are just text.
-    private static TextBlock BodyText(Message message)
+    // Keep one selectable body. The original shown in a composer has no review actions.
+    private TextBlock BodyText(Message message, Letter? row = null)
     {
         var body = Theme.Text("");
         body.IsTextSelectionEnabled = true;
         body.TextWrapping = TextWrapping.Wrap;
         body.Margin = new(0, 10, 0, 4);
         FontFamily? code = null, quote = null;
-        foreach (var (text, style) in message.BodyParts())
+        Hyperlink? link = null;
+        int? previous = null;
+        foreach (var (text, style, index) in MessageLinks.ReaderParts(message, row != null))
         {
-            // A plain body (including invalid formatting) is one part. Gaps between styled runs still need inlines.
-            if (style == 0 && text == message.Body)
+            if (index == null && style == 0 && text == message.Body)
             {
                 body.Text = text;
                 return body;
+            }
+            // One focus target per URL, including URLs spanning several styled runs.
+            if (index != previous)
+            {
+                previous = index;
+                link = index is int i && row != null ? ReviewLink(row, body, message.WebLinks, i) : null;
+                if (link != null) body.Inlines.Add(link);
             }
             var run = new TextRun { Text = text };
             if ((style & BodyRun.Heading) != 0)
@@ -826,7 +835,7 @@ internal sealed partial class Workspace
             if ((style & BodyRun.Italic) != 0) run.FontStyle = Windows.UI.Text.FontStyle.Italic;
             if ((style & BodyRun.Monospace) != 0) run.FontFamily = code ??= new FontFamily("Consolas");
             else if ((style & BodyRun.Quote) != 0) run.FontFamily = quote ??= new FontFamily("Georgia");
-            body.Inlines.Add(run);
+            (link?.Inlines ?? body.Inlines).Add(run);
         }
         return body;
     }

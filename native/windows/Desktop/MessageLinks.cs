@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
+using Hyperlink = Microsoft.UI.Xaml.Documents.Hyperlink;
 
 namespace Spoke.Desktop;
 
@@ -33,7 +34,20 @@ internal sealed partial class Workspace
         return button;
     }
 
-    private async Task ReviewLinks(Letter row, Button opener)
+    private Hyperlink ReviewLink(Letter row, TextBlock body, MessageLinks links, int index)
+    {
+        var link = links[index];
+        var inline = new Hyperlink { IsTabStop = true };
+        AutomationProperties.SetName(inline, $"Review link {index + 1} to {link.Host}");
+        AutomationProperties.SetHelpText(inline, link.Url);
+        inline.Click += async (_, _) =>
+        {
+            if (links.Equals(row.Message.WebLinks)) await ReviewLinks(row, body, (inline, index));
+        };
+        return inline;
+    }
+
+    private async Task ReviewLinks(Letter row, FrameworkElement opener, (Hyperlink Link, int Index)? target = null)
     {
         // A flag refresh can preserve the button and text selection but change the revision.
         // Review the version on screen at click time and check it again for each action.
@@ -47,8 +61,11 @@ internal sealed partial class Workspace
             results.Matches(store, accounts, AccountId, Query) && Scope.Any(a => a.Id == reviewed.AccountId) &&
             shown?.Thread is ThreadKey key && key.AccountId == reviewed.AccountId && key.ThreadId == reviewed.ThreadId;
         bool Here() => SameReader() && opener.IsLoaded && row.Children.Contains(opener) &&
+            (target == null || opener is TextBlock body && row.Body == body && body.Inlines.Contains(target.Value.Link)) &&
             (reader.Children.Contains(row) || row.Parent is History history && reader.Children.Contains(history) && history.Children.Contains(row));
-        if (dialog != null || !Here() || !MessageLinks.CanReview(reviewed)) return;
+        if (dialog != null || !Here()) return;
+        var indices = MessageLinks.ReviewIndices(reviewed, target?.Index);
+        if (indices.Length == 0) return;
 
         var links = reviewed.WebLinks;
         var warning = Theme.Text("Opening a link can tell the sender you visited it.");
@@ -63,7 +80,7 @@ internal sealed partial class Workspace
         AutomationProperties.SetName(view, "Link addresses");
         var form = new ContentDialog
         {
-            Title = links.Count == 1 ? "Review link" : "Review links", Content = view,
+            Title = indices.Length == 1 ? "Review link" : "Review links", Content = view,
             CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.None
         };
         bool active = false, opening = false;
@@ -80,11 +97,10 @@ internal sealed partial class Workspace
             if (active && dialog == form) form.Hide();
         }
 
-        for (int i = 0; i < links.Count; i++)
+        foreach (int index in indices)
         {
-            int index = i;
             var link = links[index];
-            var host = Theme.Text(link.Host, Theme.Strong);
+            var host = Theme.Text(links.Count == 1 ? link.Host : $"{index + 1}. {link.Host}", Theme.Strong);
             var address = Theme.Text(link.Url);
             host.TextWrapping = address.TextWrapping = TextWrapping.Wrap;
             host.FlowDirection = address.FlowDirection = FlowDirection.LeftToRight;
@@ -158,7 +174,11 @@ internal sealed partial class Workspace
         opener.Unloaded += Removed;
         try { await Show(form); }
         finally { opener.Unloaded -= Removed; }
-        if (Here()) Enter(opener);
+        if (Here())
+        {
+            if (opener is Button button) Enter(button);
+            else if (dialog == null && target is { } source && !source.Link.Focus(FocusState.Programmatic)) Enter(reading);
+        }
         else if (SameReader() && !HasFocus(reader)) Enter(reading);
     }
 }

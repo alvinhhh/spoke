@@ -326,6 +326,58 @@ fn after_disconnect_a_matching_arrival_alone_does_not_prove_a_move() {
 }
 
 #[test]
+fn undo_discard_follows_a_verified_imap_copy_before_or_after_discard() {
+    for already_moved in [false, true] {
+        let (dir, mut store) = mailbox();
+        let m = store.mailbox_mut("work").unwrap();
+        m.apply(&arrivals(vec![identified(SOURCE, "inbox")]), None)
+            .unwrap();
+        let parent = m.message(SOURCE).unwrap();
+        let draft = Draft {
+            id: "reply".into(),
+            account_id: "work".into(),
+            thread_id: Some("order".into()),
+            to: "alice@shop.test".into(),
+            body: "Thanks.".into(),
+            revision: 1,
+            ..Draft::default()
+        };
+        m.start_reply(&draft, SENDER, &parent, false, false, 30)
+            .unwrap();
+        m.save(&draft, 31).unwrap();
+        if already_moved {
+            m.apply(&missing_source(vec![identified(ARCHIVED, "archive")]), None)
+                .unwrap();
+            assert_eq!(m.reply_source("order", &draft.id).unwrap().0.id, ARCHIVED);
+            m.discard(&draft.id).unwrap();
+        } else {
+            let seq = take_move(m, Mutation::Archive);
+            m.discard(&draft.id).unwrap();
+            m.apply(&arrivals(vec![identified(ARCHIVED, "archive")]), None)
+                .unwrap();
+            m.complete_pending_with_id(seq, true, false, Some(ARCHIVED))
+                .unwrap();
+        }
+        drop(store);
+        let store = Store::open(dir.path(), &KEY).unwrap();
+        let m = store.mailbox("work").unwrap();
+        let copy = m
+            .recover_with_options(
+                draft,
+                SENDER,
+                40,
+                Some("55555555555555555555555555555555"),
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(copy.thread_id.as_deref(), Some("order"));
+        assert_eq!(m.reply_source("order", &copy.id).unwrap().0.id, ARCHIVED);
+        assert_eq!(m.sender(&copy).unwrap(), SENDER);
+    }
+}
+
+#[test]
 fn copyuid_can_confirm_a_copy_already_cached_by_sync() {
     let (_dir, mut store) = mailbox();
     let m = store.mailbox_mut("work").unwrap();

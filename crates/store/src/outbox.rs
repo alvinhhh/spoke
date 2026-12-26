@@ -428,6 +428,7 @@ impl Mailbox {
             [id],
         )?;
         tracking::remember_discard(&tx, id)?;
+        replies::remember_discard(&tx, id)?;
         if self.account.provider == spoke_model::Provider::Gmail && !self.account.sample {
             tx.execute(
                 "INSERT OR IGNORE INTO retired_senders(draft,sender)

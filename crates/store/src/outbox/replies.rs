@@ -23,6 +23,105 @@ fn context(parent: &Message) -> Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
+// Include the original thread and From in the fingerprint, so even a
+// message subsequently moved into a different conversation cannot bind it.
+fn discard_binding(tid: &str, sender: &str, stamp: &[u8]) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(json(&(tid, sender.to_ascii_lowercase(), stamp))?).into())
+}
+
+pub(super) fn remember_discard(db: &Connection, id: &str) -> Result<()> {
+    let metadata = db
+        .query_row(
+            "SELECT o.tid,o.sender,t.context FROM origins o JOIN reply_targets t ON t.draft=o.id
+         WHERE o.id=?1 AND o.tid IS NOT NULL AND o.parent IS NOT NULL",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((tid, sender, stamp)) = metadata {
+        let binding = discard_binding(&tid, &sender, &stamp)?;
+        // An earlier move from another client may have removed the original
+        // UID. Keep only a unique candidate in that conversation. Undo still
+        // checks the entire content fingerprint before using any headers.
+        db.execute(
+            "INSERT INTO discard_replies(draft,parent,reply_all,binding)
+             SELECT o.id,m.uid,t.reply_all,?2 FROM origins o
+             JOIN reply_targets t ON t.draft=o.id JOIN discard_delivery d ON d.draft=o.id
+             JOIN reply_parents p ON p.draft=o.id
+             JOIN messages m ON m.tid=o.tid AND m.uid=coalesce(
+                 (SELECT uid FROM messages WHERE uid=o.parent),
+                 (SELECT min(uid) FROM (SELECT uid FROM messages
+                    WHERE internet_id=p.internet_id AND trim(p.internet_id)<>'' AND tid=o.tid
+                    AND folder<>'drafts' LIMIT 2) HAVING count(*)=1))
+             WHERE o.id=?1",
+            params![id, binding.as_slice()],
+        )?;
+    }
+    Ok(())
+}
+
+struct DiscardedReply {
+    parent: String,
+    reply_all: bool,
+    stamp: [u8; 32],
+}
+
+// Never select the newest message or trust the thread supplied by the editor.
+// A missing, replaced or expired parent leaves the text as a standalone draft.
+fn discarded_parent(
+    db: &Connection,
+    draft: &Draft,
+    sender: &str,
+) -> Result<Option<DiscardedReply>> {
+    let Some(tid) = draft.thread_id.as_deref() else {
+        return Ok(None);
+    };
+    let saved = db
+        .query_row(
+            "SELECT r.parent,r.reply_all,r.binding,m.payload FROM discard_replies r
+         JOIN discard_delivery d ON d.draft=r.draft JOIN messages m ON m.uid=r.parent
+         WHERE r.draft=?1 AND m.tid=?2 AND m.folder<>'drafts'
+         AND d.discarded_at BETWEEN unixepoch()-86400 AND unixepoch()",
+            params![draft.id, tid],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((parent, reply_all, binding, payload)) = saved else {
+        return Ok(None);
+    };
+    let Ok(message) = parse::<Message>(&payload) else {
+        return Ok(None);
+    };
+    if message.id != parent
+        || message.thread_id != tid
+        || message.account_id != draft.account_id
+        || message.folder == "drafts"
+    {
+        return Ok(None);
+    }
+    let stamp = context(&message)?;
+    Ok(
+        (discard_binding(tid, sender, &stamp)?.as_slice() == binding).then_some(DiscardedReply {
+            parent,
+            reply_all,
+            stamp,
+        }),
+    )
+}
+
 fn alternate_id(id: &str) -> Option<&str> {
     (!id.trim().is_empty()).then_some(id)
 }
@@ -151,26 +250,27 @@ impl Mailbox {
         now: i64,
         recovery_id: Option<&str>,
     ) -> Result<Draft> {
-        self.recover_with_delivery(draft, sender, now, recovery_id, None)
+        self.recover_with_options(draft, sender, now, recovery_id, None, false)
     }
 
-    /// A discard Undo restores its permitted delivery choices atomically with
-    /// the draft. A normal conflict copy never carries discard preferences.
-    pub fn recover_with_delivery(
+    /// Discard Undo can reattach a verified reply and restore its delivery
+    /// choices atomically. Ordinary copies cannot claim a discarded parent.
+    pub fn recover_with_options(
         &self,
         mut draft: Draft,
         sender: &str,
         now: i64,
         recovery_id: Option<&str>,
         restore: Option<&tracking::RestoreDelivery>,
+        undo_discard: bool,
     ) -> Result<Draft> {
-        if let Some(choice) = restore {
-            if choice.account_id != self.account.id || choice.sample != self.account.sample {
-                return Err(Error::WrongAccount);
-            }
-            if recovery_id.is_none() {
-                return Err(Error::Invalid);
-            }
+        if restore.is_some_and(|choice| {
+            choice.account_id != self.account.id || choice.sample != self.account.sample
+        }) {
+            return Err(Error::WrongAccount);
+        }
+        if (undo_discard || restore.is_some()) && recovery_id.is_none() {
+            return Err(Error::Invalid);
         }
         if recovery_id.is_some_and(|id| {
             id.len() != 32
@@ -185,6 +285,16 @@ impl Mailbox {
         }
         let tx = self.db.unchecked_transaction()?;
         let previous = draft.id.clone();
+        if undo_discard
+            && (!retired(&tx, &previous)?
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1)",
+                    [&previous],
+                    |r| r.get::<_, bool>(0),
+                )?)
+        {
+            return Err(Error::Conflict);
+        }
         let gmail = !self.account.sample && self.account.provider == spoke_model::Provider::Gmail;
         let (bound, linked) = match valid_origin(&tx, &draft) {
             Ok((bound, _)) => {
@@ -238,9 +348,11 @@ impl Mailbox {
             // Include the original id, revision, addresses, schedule and
             // attachment bytes. Do not make another in-memory copy of the files.
             let mut hash = Sha256::new();
-            // Keep existing recovery receipts valid when the command has no
-            // delivery snapshot. Changing a snapshot must not reuse a receipt.
-            if let Some(choice) = restore {
+            // Older requests keep their stamps. A retry cannot switch from
+            // an ordinary copy to an explicit Undo or change delivery choices.
+            if undo_discard {
+                serde_json::to_writer(&mut hash, &(&draft, &sender, restore, true))?;
+            } else if let Some(choice) = restore {
                 serde_json::to_writer(&mut hash, &(&draft, &sender, choice))?;
             } else {
                 serde_json::to_writer(&mut hash, &(&draft, &sender))?;
@@ -277,9 +389,24 @@ impl Mailbox {
         } else {
             None
         };
-        prepare(&mut draft, random_id(), linked);
+        let original = if undo_discard {
+            discarded_parent(&tx, &draft, &sender)?
+        } else {
+            None
+        };
+        prepare(&mut draft, random_id(), linked || original.is_some());
         if linked {
             copy_origin(&tx, &previous, &draft.id, &sender, now)?;
+        } else if let Some(original) = original {
+            tx.execute(
+                "INSERT INTO origins(id,tid,sender,parent,created) VALUES(?1,?2,?3,?4,?5)",
+                params![draft.id, draft.thread_id, sender, original.parent, now],
+            )?;
+            parents::capture(&tx, &draft.id)?;
+            tx.execute(
+                "INSERT INTO reply_targets(draft,reply_all,context) VALUES(?1,?2,?3)",
+                params![draft.id, original.reply_all, original.stamp.as_slice()],
+            )?;
         } else {
             tx.execute(
                 "INSERT INTO origins(id,tid,sender,parent,created) VALUES(?1,NULL,?2,NULL,?3)",
@@ -291,11 +418,11 @@ impl Mailbox {
         }
         // Save these in the same transaction. A crash must not cause a
         // recovered draft to inherit a more permissive mailbox default.
-        let choices = if let Some(choice) = restore {
+        let choices = if undo_discard || restore.is_some() {
             if linked {
                 return Err(Error::Conflict);
             }
-            tracking::undo_delivery(&tx, &previous, choice)?
+            tracking::undo_delivery(&tx, &previous, restore)?
         } else if linked {
             self.tracking_settings(Some(&previous))?
         } else {

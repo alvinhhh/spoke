@@ -76,12 +76,18 @@ fn resolve(db: &Connection, draft: &str) -> Result<Settings> {
     Ok(selected)
 }
 
-/// A process can restart between Discard and Undo. Retain only two permissions,
-/// an opaque draft ID and the time in the encrypted mailbox. Entries older
-/// than one day and those beyond the most recent 1,024 cannot turn requests on.
+/// The delivery choices and optional reply binding share one expiration
+/// and one use, even across restarts. Keep at most 1,024 recent discards.
 pub(crate) fn remember_discard(db: &Connection, draft: &str) -> Result<()> {
     let choice = resolve(db, draft)?;
-    if !choice.pixel && !choice.receipt {
+    if !choice.pixel
+        && !choice.receipt
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM reply_targets WHERE draft=?1)",
+            [draft],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
         return Ok(());
     }
     db.execute(
@@ -103,7 +109,7 @@ pub(crate) fn remember_discard(db: &Connection, draft: &str) -> Result<()> {
 pub(crate) fn undo_delivery(
     db: &Connection,
     draft: &str,
-    requested: &RestoreDelivery,
+    requested: Option<&RestoreDelivery>,
 ) -> Result<Settings> {
     // Consume even an expired or future-dated permission. A later clock
     // adjustment must never make it available to another recovery.
@@ -121,8 +127,10 @@ pub(crate) fn undo_delivery(
         .unwrap_or_default();
     let origin = defaults(db)?.origin;
     Ok(Settings {
-        pixel: pixel && requested.pixel && origin.is_some() && requested.origin == origin,
-        receipt: receipt && requested.receipt,
+        pixel: pixel
+            && origin.is_some()
+            && requested.is_some_and(|r| r.pixel && r.origin == origin),
+        receipt: receipt && requested.is_some_and(|r| r.receipt),
         origin,
     })
 }

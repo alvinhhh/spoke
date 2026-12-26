@@ -8,7 +8,7 @@ Only a random public image URL appears in the outgoing HTML. The service or its 
 
 ## Undoing a discard
 
-Undo checks the options shown in the editor against those in the mailbox when the draft was deleted. Both must agree to turn a request back on. Switching image services or disconnecting one cancels the old image choice, even if you reconnect the same address. Read receipts work independently. If a restore is interrupted, a retry preserves any choices you made after the draft returned.
+Undo checks the options shown in the editor against those in the mailbox when the draft was deleted. Both must agree to turn a request back on. Switching image services or disconnecting one cancels the old image choice, even if you reconnect the same address. Read receipts work independently. If a restore is interrupted, a retry preserves any choices you made after the draft returned. An unavailable delivery selection leaves both options off. You can still recover the text and, when the original can be verified, resume the reply.
 
 ## Native interface
 

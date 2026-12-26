@@ -141,6 +141,8 @@ pub enum Request {
         sender: String,
         recovery_id: Option<String>,
         restore_delivery: Option<spoke_store::tracking::RestoreDelivery>,
+        #[serde(default)]
+        undo_discard: bool,
     },
     MailboxOverview {
         account_id: Option<String>,

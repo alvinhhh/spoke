@@ -94,6 +94,14 @@ CREATE TABLE IF NOT EXISTS discard_delivery (
     draft TEXT PRIMARY KEY REFERENCES retired(draft) ON DELETE CASCADE,
     pixel INTEGER NOT NULL, receipt INTEGER NOT NULL, discarded_at INTEGER NOT NULL
 );
+-- A discarded reply can be linked only while its original message remains
+-- cached and still matches the recorded thread, sender and content.
+CREATE TABLE IF NOT EXISTS discard_replies (
+    draft TEXT PRIMARY KEY REFERENCES discard_delivery(draft) ON DELETE CASCADE,
+    parent TEXT NOT NULL REFERENCES messages(uid) ON UPDATE CASCADE ON DELETE CASCADE,
+    reply_all INTEGER NOT NULL, binding BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS discarded_parent ON discard_replies(parent);
 DELETE FROM discard_delivery WHERE discarded_at NOT BETWEEN unixepoch()-86400 AND unixepoch();
 
 -- Mail known before a cursor gap may have moved or been deleted. A message

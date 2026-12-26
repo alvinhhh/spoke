@@ -84,6 +84,10 @@ fn dump(db: &Connection) -> Vec<String> {
         "attempt_content",
         "sender_copies",
         "draft_recoveries",
+        "discard_delivery",
+        "discard_replies",
+        "reply_targets",
+        "reply_parents",
         "draft_sources",
         "retired_senders",
         "draft_copies",
@@ -2537,8 +2541,9 @@ fn discard_permissions_expire_and_rollback_with_the_draft() {
             [age],
         )
         .unwrap();
-        let recover =
-            |key: &str| m.recover_with_delivery(draft.clone(), ME, 107, Some(key), Some(&choice));
+        let recover = |key: &str| {
+            m.recover_with_options(draft.clone(), ME, 107, Some(key), Some(&choice), false)
+        };
         let key = "11111111111111111111111111111111";
         m.db.execute_batch(
             "CREATE TEMP TRIGGER interrupt_undo BEFORE INSERT ON draft_recoveries
@@ -2564,4 +2569,135 @@ fn discard_permissions_expire_and_rollback_with_the_draft() {
         let result = m.tracking_settings(Some(&other.id)).unwrap();
         assert!(!result.pixel && !result.receipt);
     }
+}
+
+fn discarded_reply() -> (Mailbox, Draft, Message) {
+    let mut m = mailbox();
+    m.db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let parent = Message {
+        account_id: "work".into(),
+        id: "p1".into(),
+        thread_id: "quote".into(),
+        internet_id: "original@paper.example".into(),
+        at: 90,
+        from: MAYA.into(),
+        to: vec![ME.into()],
+        body: "Original quote".into(),
+        folder: "inbox".into(),
+        ..Message::default()
+    };
+    receive(&mut m, parent.clone());
+    let mut d = draft("discarded", "Hold this price.");
+    d.thread_id = Some(parent.thread_id.clone());
+    d.send_at = Some(1_000);
+    d.remind_at = Some(2_000);
+    m.start_reply(&d, ME, &parent, true, false, 100).unwrap();
+    m.save(&d, 101).unwrap();
+    m.discard(&d.id).unwrap();
+    (m, d, parent)
+}
+
+#[test]
+fn undo_discard_never_guesses_a_missing_or_replaced_reply_parent() {
+    for change in [
+        "removed",
+        "reused",
+        "new thread",
+        "edited",
+        "wrong account",
+        "draft",
+        "expired",
+        "future",
+    ] {
+        let (m, mut d, mut parent) = discarded_reply();
+        match change {
+            "removed" => {
+                m.db.execute("DELETE FROM messages WHERE uid='p1'", [])
+                    .unwrap();
+            }
+            "expired" | "future" => {
+                let age = if change == "expired" { 86_401 } else { -3_600 };
+                m.db.execute(
+                    "UPDATE discard_delivery SET discarded_at=unixepoch()-?1",
+                    [age],
+                )
+                .unwrap();
+            }
+            _ => {
+                match change {
+                    "reused" => parent.internet_id = "replacement@paper.example".into(),
+                    "new thread" => {
+                        parent.thread_id = "unrelated".into();
+                        d.thread_id = Some(parent.thread_id.clone());
+                    }
+                    "edited" => parent.body.push_str(" (withdrawn)"),
+                    "wrong account" => parent.account_id = "personal".into(),
+                    "draft" => parent.folder = "drafts".into(),
+                    _ => unreachable!(),
+                }
+                m.db.execute(
+                    "UPDATE messages SET tid=?1,folder=?2,payload=?3 WHERE uid='p1'",
+                    params![parent.thread_id, parent.folder, json(&parent).unwrap()],
+                )
+                .unwrap();
+            }
+        }
+        let copy = m
+            .recover_with_options(
+                d.clone(),
+                ME,
+                107,
+                Some("33333333333333333333333333333333"),
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(copy.thread_id.is_none(), "{change}");
+        assert_eq!(copy.body, d.body);
+        assert!(copy.send_at.is_none() && copy.remind_at.is_none());
+        assert!(m.reply_source("quote", &copy.id).is_err());
+        assert_eq!(m.sender(&copy).unwrap(), ME);
+        assert!(!m.db.query_row("SELECT EXISTS(SELECT 1 FROM discard_delivery) OR EXISTS(SELECT 1 FROM discard_replies)
+            OR EXISTS(SELECT 1 FROM reply_parents) OR EXISTS(SELECT 1 FROM reply_targets)",[],|r| r.get::<_,bool>(0)).unwrap(),"{change}");
+    }
+}
+
+#[test]
+fn undo_discard_survives_a_move_and_rolls_back_all_reply_metadata_together() {
+    let (m, d, mut parent) = discarded_reply();
+    parent.id = "moved".into();
+    parent.folder = "archive".into();
+    parent.starred = true;
+    m.db.execute(
+        "UPDATE messages SET uid=?1,folder=?2,starred=1,payload=?3 WHERE uid='p1'",
+        params![parent.id, parent.folder, json(&parent).unwrap()],
+    )
+    .unwrap();
+    let before = dump(&m.db);
+    m.db.execute_batch(
+        "CREATE TEMP TRIGGER interrupt_undo BEFORE INSERT ON draft_recoveries
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    let recover = |key: &str, sender: &str| {
+        m.recover_with_options(d.clone(), sender, 107, Some(key), None, true)
+    };
+    let first = "33333333333333333333333333333333";
+    assert!(recover(first, ME).is_err());
+    assert_eq!(dump(&m.db), before);
+    m.db.execute_batch("DROP TRIGGER interrupt_undo;").unwrap();
+    assert!(matches!(
+        recover(first, &m.account.email),
+        Err(Error::WrongAccount)
+    ));
+    assert_eq!(dump(&m.db), before);
+    let copy = recover(first, ME).unwrap();
+    let (restored, newer) = m.reply_source("quote", &copy.id).unwrap();
+    assert_eq!(restored.id, parent.id);
+    assert_eq!(newer, 0);
+    assert_eq!(recover(first, ME).unwrap(), copy);
+    let second = recover("44444444444444444444444444444444", ME).unwrap();
+    assert!(second.thread_id.is_none());
+    assert_eq!(m.reply_source("quote", &copy.id).unwrap().0.id, parent.id);
+    assert!(!m.db.query_row("SELECT EXISTS(SELECT 1 FROM discard_delivery) OR EXISTS(SELECT 1 FROM discard_replies)",[],|r| r.get::<_,bool>(0)).unwrap());
 }

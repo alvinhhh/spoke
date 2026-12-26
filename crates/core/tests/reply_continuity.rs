@@ -1007,6 +1007,133 @@ fn discard_with_delivery(app: &Engine, pixel: bool, receipt: bool) -> Value {
 }
 
 #[test]
+fn undo_discard_resumes_the_original_reply_mode_and_sender_once() {
+    for (thread, mode, other) in [
+        ("quote", "reply", "replyAll"),
+        ("launch", "replyAll", "reply"),
+    ] {
+        let (dir, app) = sample();
+        let sender = "alex@northwind.example";
+        let mut request = begin(thread, mode);
+        request["sender"] = json!(sender);
+        let mut draft = fresh(&app, &request);
+        draft["body"] = json!("Please confirm the date.");
+        draft["revision"] = json!(3);
+        draft["sendAt"] = json!(2_000_000_000);
+        draft["remindAt"] = json!(2_100_000_000);
+        run(&app, json!({"op":"save","draft":draft}));
+        let original = run(&app, source(&draft));
+        let identity = |d: &Value| json!({"op":"identity","accountId":"work","draft":d});
+        let from = run(&app, identity(&draft));
+        run(
+            &app,
+            json!({"op":"discard","accountId":"work","draftId":draft["id"]}),
+        );
+        drop(app);
+
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        let mut undo = json!({"op":"recoverDraft","draft":draft,"sender":sender,
+            "undoDiscard":true,"recoveryId":"11111111111111111111111111111111"});
+        let copy = run(&app, undo.clone());
+        assert_ne!(copy["id"], draft["id"]);
+        assert_eq!(copy["threadId"], thread);
+        assert_eq!(copy["body"], draft["body"]);
+        assert!(copy["sendAt"].is_null() && copy["remindAt"].is_null());
+        drop(app);
+
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        assert_eq!(run(&app, source(&copy)), original);
+        assert_eq!(run(&app, identity(&copy)), from);
+        resumes(&app, &request, &copy, false);
+        fresh(&app, &begin(thread, other));
+        undo["recoveryId"] = json!("22222222222222222222222222222222");
+        let second = run(&app, undo);
+        assert!(second["threadId"].is_null());
+        assert!(second["sendAt"].is_null() && second["remindAt"].is_null());
+        resumes(&app, &request, &copy, false);
+        assert_eq!(run(&app, json!({"op":"outbox"})), json!([]));
+    }
+}
+
+#[test]
+fn undo_discard_keeps_the_exact_parent_and_retries_preserve_delivery_changes() {
+    let (dir, app) = sample();
+    let mut undo = discard_with_delivery(&app, true, true);
+    undo["undoDiscard"] = json!(true);
+    undo["recoveryId"] = json!("33333333333333333333333333333333");
+    let thread = run(
+        &app,
+        json!({"op":"thread","accountId":"work","threadId":"quote"}),
+    );
+    let parent = thread.as_array().unwrap().last().unwrap();
+    drop(app);
+    add_message(
+        &dir,
+        Message {
+            account_id: "work".into(),
+            thread_id: "quote".into(),
+            id: "q3".into(),
+            internet_id: "q3@paper.example".into(),
+            subject: parent["subject"].as_str().unwrap().into(),
+            folder: "inbox".into(),
+            at: parent["at"].as_i64().unwrap() + 1,
+            from: "maya@paper.example".into(),
+            to: vec!["alex@northwind.example".into()],
+            ..Message::default()
+        },
+    );
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let copy = run(&app, undo.clone());
+    let original = run(&app, source(&copy));
+    assert_eq!(original["message"]["id"], parent["id"]);
+    assert_eq!(original["newer"], 1);
+    fresh(&app, &begin("quote", "reply"));
+    assert_delivery(&app, &copy, true, true);
+    choose_delivery(&app, &copy, false, false);
+    drop(app);
+
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_eq!(run(&app, undo.clone()), copy);
+    assert_delivery(&app, &copy, false, false);
+    undo["undoDiscard"] = json!(false);
+    assert!(matches!(
+        call(&app, undo),
+        Err(Error::Store(spoke_store::Error::Conflict))
+    ));
+    assert_eq!(run(&app, json!({"op":"drafts"})), json!([copy]));
+}
+
+#[test]
+fn undo_discard_requires_a_discarded_origin_and_a_recovery_id() {
+    let (_dir, app) = sample();
+    let draft = fresh(&app, &begin("quote", "reply"));
+    run(&app, json!({"op":"save","draft":draft}));
+    let mut request = json!({"op":"recoverDraft","draft":draft,"sender":"alex@northwind.example",
+        "undoDiscard":true,"recoveryId":"44444444444444444444444444444444"});
+    assert!(call(&app, request.clone()).is_err());
+    assert_eq!(run(&app, json!({"op":"drafts"})), json!([draft]));
+    run(
+        &app,
+        json!({"op":"discard","accountId":"work","draftId":draft["id"]}),
+    );
+    let mut unkeyed = request.clone();
+    unkeyed.as_object_mut().unwrap().remove("recoveryId");
+    assert!(call(&app, unkeyed).is_err());
+    assert_eq!(run(&app, json!({"op":"drafts"})), json!([]));
+
+    request.as_object_mut().unwrap().remove("undoDiscard");
+    let ordinary = run(&app, request.clone());
+    assert!(ordinary["threadId"].is_null());
+    request["undoDiscard"] = json!(false);
+    assert_eq!(run(&app, request.clone()), ordinary);
+    request["undoDiscard"] = json!(true);
+    assert!(matches!(
+        call(&app, request),
+        Err(Error::Store(spoke_store::Error::Conflict))
+    ));
+}
+
+#[test]
 fn undo_restores_delivery_once_and_retries_preserve_later_choices() {
     let (dir, app) = sample();
     let undo = discard_with_delivery(&app, true, true);

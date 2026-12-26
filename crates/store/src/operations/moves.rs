@@ -323,6 +323,10 @@ pub(super) fn merge(db: &Connection, old: &str, new: &str) -> Result<()> {
     db.execute("UPDATE changes SET uid=?1 WHERE uid=?2", [new, old])?;
     db.execute("UPDATE origins SET parent=?1 WHERE parent=?2", [new, old])?;
     db.execute(
+        "UPDATE discard_replies SET parent=?1 WHERE parent=?2",
+        [new, old],
+    )?;
+    db.execute(
         "DELETE FROM search WHERE rowid=(SELECT rowid FROM messages WHERE uid=?1)",
         [old],
     )?;

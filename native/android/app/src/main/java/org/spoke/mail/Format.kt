@@ -97,13 +97,24 @@ internal fun reminderTimes(sent: ZonedDateTime): List<TimeOption> =
 
 /** A short name per mailbox. Mailboxes that would share one show the whole address. */
 internal fun accountLabels(accounts: List<Account>): Map<String, String> {
-    val short = accounts.associate { account ->
+    val names = accounts.associate { account ->
         val parts = account.email.substringAfterLast('@').split('.')
         account.id to parts.dropLast(1).ifEmpty { parts }.maxBy { it.length }.replaceFirstChar(Char::uppercase)
     }
+    val aliases = accounts.associate { account ->
+        account.id to when {
+            account.sample && account.id == "work" -> "Work"
+            account.sample && account.id == "personal" -> "Personal"
+            else -> names.getValue(account.id)
+        }
+    }
+    // Keep addresses visible for shared domains, even when a sample alias would mask that.
+    val domains = names.values.groupingBy { it.lowercase() }.eachCount()
+    val labels = aliases.values.groupingBy { it.lowercase() }.eachCount()
     return accounts.associate { account ->
-        val label = short.getValue(account.id)
-        account.id to if (short.values.count { it.equals(label, true) } == 1) label else account.email
+        val label = aliases.getValue(account.id)
+        val unique = domains[names.getValue(account.id).lowercase()] == 1 && labels[label.lowercase()] == 1
+        account.id to if (unique) label else account.email
     }
 }
 

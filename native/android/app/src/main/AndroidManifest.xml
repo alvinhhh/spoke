@@ -15,6 +15,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity-alias android:name=".ReminderActivity" android:targetActivity=".MainActivity"
+            android:exported="false" />
         <activity android:name="com.microsoft.identity.client.BrowserTabActivity"
             android:enabled="${msEnabled}" android:exported="true">
             <intent-filter>

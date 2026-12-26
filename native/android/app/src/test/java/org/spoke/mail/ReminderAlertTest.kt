@@ -348,6 +348,34 @@ class ReminderAlertTest {
         visible.cancelAndJoin()
     }
 
+    @Test fun aReplyAfterTheForegroundPageLimitCancelsAHeldGroup() = runTest {
+        val host = testHost()
+        val io = StandardTestDispatcher(testScheduler)
+        val engine = Engine(bridge, 1, io)
+        val alerts = ReminderAlerts(engine, false, center, backgroundScope, io, AlertSync({ true }, host::elapsed))
+        mail.accounts += home
+        var page = 0
+        mail.sync = {
+            val pending = ++page <= Sync.PAGES
+            // A live delta still has pages. Rust keeps the ID but holds notification
+            // until the final page, which contains an answer in this fixture.
+            rows = listOf(if (pending) due.copy(notify = false) else off.copy(enabled = true))
+            SyncResult(pending, 1)
+        }
+        val sync = Sync(host, engine, { mail.accounts }, alerts) { alerts.refresh() }
+        val visible = launch { sync.run() }
+        runCurrent()
+        assertEquals(Sync.PAGES, page)
+        assertTrue(center.posted.isEmpty())
+        assertTrue(acknowledged.isEmpty())
+        advanceTimeBy(Sync.MORE * 1000)
+        runCurrent()
+        assertEquals(Sync.PAGES + 1, page)
+        assertTrue(center.posted.isEmpty())
+        assertTrue(acknowledged.isEmpty())
+        visible.cancelAndJoin()
+    }
+
     @Test fun onlineEligibilityIsPerAccountAndOfflineChecksNeverInitiateSync() = runTest {
         var online = true
         val sync = AlertSync({ online }) { currentTime / 1000 }

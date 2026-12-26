@@ -18,21 +18,38 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 
 /** Opens the connected store or the sample store. Each gets its own [Mailbox], so nothing carries over. */
-internal class Shell(private val host: Host) : ViewModel() {
-    companion object { val Factory = viewModelFactory { initializer { Shell(this[APPLICATION_KEY] as Host) } } }
+internal class Shell(private val host: Host, initialTap: ReminderTap? = null, unavailable: Boolean = false) : ViewModel() {
+    companion object {
+        fun factory(tap: ReminderTap?, unavailable: Boolean = false) = viewModelFactory {
+            initializer { Shell(this[APPLICATION_KEY] as Host, tap, unavailable) }
+        }
+        val Factory = factory(null)
+    }
 
     var mailbox by mutableStateOf<Mailbox?>(null); private set
     var problem by mutableStateOf<String?>(null); private set
+    var reminderUnavailable by mutableStateOf(unavailable); private set
+    private var pendingTap = initialTap
+    val requireMailChoiceOnRestore get() = reminderUnavailable || pendingTap != null
     private var current: Job? = null
 
-    init { open() }
+    init { if (!reminderUnavailable) open() }
+
+    fun openReminder(tap: ReminderTap) {
+        mailbox?.let { it.openReminder(tap); return }
+        pendingTap = tap
+        if (reminderUnavailable) open()
+    }
 
     fun open(sample: Boolean? = null, notice: Notice? = null) {
         val returnToSettings = sample == null && mailbox?.changingAddress == true
+        if (sample != null) pendingTap = null
+        else mailbox?.let { pendingTap = it.pendingReminder }
         current?.cancel()
-        mailbox = null; problem = null
+        mailbox = null; problem = null; reminderUnavailable = false
         val job = SupervisorJob(viewModelScope.coroutineContext.job).also { current = it }
         val scope = CoroutineScope(viewModelScope.coroutineContext + job)
         scope.launch {
@@ -45,8 +62,21 @@ internal class Shell(private val host: Host) : ViewModel() {
                 host.save(settings)
                 if (accounts.isNotEmpty()) host.schedule(settings.sample)
                 if (!settings.sample) host.unschedule(true)
-                mailbox = Mailbox(host, engine, scope, settings, accounts, ::open).also {
-                    if (returnToSettings) it.show(Place.Settings)
+                // Resolve before publishing a window or reading the combined inbox.
+                var reminderAccount: String? = null
+                while (pendingTap != null) {
+                    val tap = checkNotNull(pendingTap)
+                    reminderAccount = tap.resolve(engine, settings.sample, accounts)
+                    ensureActive()
+                    if (pendingTap !== tap) continue
+                    pendingTap = null
+                    if (reminderAccount == null && accounts.isNotEmpty()) {
+                        reminderUnavailable = true
+                        return@launch
+                    }
+                }
+                mailbox = Mailbox(host, engine, scope, settings, accounts, reminderAccount, ::open).also {
+                    if (returnToSettings && reminderAccount == null) it.show(Place.Settings)
                     it.notice = notice
                 }
             } catch (e: CancellationException) { throw e }
@@ -113,7 +143,8 @@ internal sealed class ThreadDraftDialog(val source: ThreadDraftSource) {
 /** Everything on screen for one open store. */
 internal class Mailbox(
     private val host: Host, private val engine: Engine, private val scope: CoroutineScope,
-    settings: Settings, accounts: List<Account>, private val reopen: (Boolean?, Notice?) -> Unit,
+    settings: Settings, accounts: List<Account>, reminderAccount: String? = null,
+    private val reopen: (Boolean?, Notice?) -> Unit,
 ) {
     companion object {
         const val PAGE = 50
@@ -201,7 +232,10 @@ internal class Mailbox(
             watch()
         } finally {
             visible = false
-            cancelThreadDraft()
+            if (openingThreadDraft || threadDraftDialog != null) {
+                cancelThreadDraft()
+                resumeReminder()
+            }
             updateDraftView()
         }
     }
@@ -245,8 +279,8 @@ internal class Mailbox(
     // List
 
     /** Null shows every account. It also applies to drafts and the outbox. */
-    var filter by mutableStateOf<String?>(null); private set
-    var folder by mutableStateOf(Folder.inbox); private set
+    var filter by mutableStateOf(reminderAccount); private set
+    var folder by mutableStateOf(if (reminderAccount == null) Folder.inbox else Folder.reminders); private set
     var searching by mutableStateOf(false); private set
     var query by mutableStateOf(""); private set
     /** The part of [query] that is complete enough to search for. */
@@ -316,6 +350,46 @@ internal class Mailbox(
     private fun restart(wait: Long = 0) { window = PAGE; page = null; selected = null; listProblem = null; reload(wait) }
 
     fun refresh() { reload(); sync.refresh() }
+
+    var pendingReminder: ReminderTap? = null; private set
+    private var resolvingTap: Job? = null
+
+    fun openReminder(tap: ReminderTap) {
+        resolvingTap?.cancel()
+        pendingReminder = tap
+        resumeReminder()
+    }
+
+    private fun reminderBlocked() = setup != null || labeling != null || signingIn != null ||
+        refreshingAccounts || changingAddress || removal != null || removing ||
+        writing.page != null || writing.using || writing.asking != null
+
+    private fun resumeReminder() {
+        val tap = pendingReminder ?: return
+        // Keep only the tap. The group may expire while a draft loads, a dialog is open or a save fails.
+        if (preparingEditor || editor != null || senderChoice != null || savedReply != null ||
+            otherReply != null || threadDraftDialog != null || openingThreadDraft) return
+        resolvingTap = scope.launch {
+            while (isActive) {
+                if (reminderBlocked()) snapshotFlow { reminderBlocked() }.first { !it }
+                val version = composeVersion
+                val previous = listing
+                val previousPlace = place
+                val wasSearching = searching
+                val owners = accounts
+                val id = tap.resolve(engine, sample, owners)
+                ensureActive()
+                // A protected screen may have opened during the read. Discard its result, not the tap.
+                if (reminderBlocked() || owners !== accounts) continue
+                pendingReminder = null
+                if (id != null && version == composeVersion && previous == listing &&
+                    previousPlace == place && wasSearching == searching) {
+                    choose(id, Folder.reminders)
+                }
+                return@launch
+            }
+        }
+    }
 
     fun choose(account: String?, view: Folder = folder) {
         stopProvider()
@@ -725,10 +799,11 @@ internal class Mailbox(
     var boxProblem by mutableStateOf<String?>(null); private set
     private var issues by mutableStateOf(emptyMap<String, DeliveryIssues>())
     var editor by mutableStateOf<Editor?>(null); private set
-    var senderChoice by mutableStateOf<SenderChoice?>(null)
+    var senderChoice by mutableStateOf<SenderChoice?>(null); private set
     var savedReply by mutableStateOf<SavedReplyChoice?>(null); private set
     var otherReply by mutableStateOf<OtherReplyChoice?>(null); private set
     private var composeVersion = 0L
+    private var preparingEditor = false
     /** Mailboxes where suggestions are turned on. */
     var assisted by mutableStateOf(emptySet<String>()); private set
     private var boxes: Job? = null
@@ -744,8 +819,9 @@ internal class Mailbox(
 
     private fun cancelThreadDraft() {
         threadDraftDialog = null
-        threadDraftRead?.cancel()
+        val read = threadDraftRead
         threadDraftRead = null
+        read?.cancel()
     }
 
     private fun updateDraftView(refresh: Boolean = false) {
@@ -795,12 +871,43 @@ internal class Mailbox(
     fun earlier(draft: Draft) = issues[draft.accountId]?.earlier?.lastOrNull { it.draftId == draft.id }
 
     // Invalidate late results and dialog callbacks even if the same thread is reopened.
-    private fun clearCompose() {
+    private fun clearCompose(keepReminder: Boolean = false) {
+        // An editor transition supersedes a lookup, but only independent navigation supersedes the tap.
+        if (pendingReminder != null && (keepReminder || editor != null || !reminderBlocked())) {
+            resolvingTap?.cancel()
+            if (!keepReminder && editor == null) pendingReminder = null
+        }
+        preparingEditor = false
         composeVersion++
         cancelThreadDraft()
         senderChoice = null
         savedReply = null
         otherReply = null
+    }
+
+    private fun prepareEditor(version: Long, action: suspend () -> Unit): Job {
+        preparingEditor = true
+        return work {
+            try { action() } finally {
+                if (version == composeVersion) {
+                    preparingEditor = false
+                    resumeReminder()
+                }
+            }
+        }
+    }
+
+    private fun cancelCompose() {
+        clearCompose(keepReminder = true)
+        resumeReminder()
+    }
+
+    fun dismissSender(choice: SenderChoice) {
+        // Choice calls dismiss before choose on a row tap. Let choose start its request first.
+        scope.launch {
+            yield()
+            if (senderChoice === choice) cancelCompose()
+        }
     }
 
     fun compose(accountId: String, mode: Mode, sender: String? = null) =
@@ -816,7 +923,7 @@ internal class Mailbox(
         val account = account(accountId) ?: return
         val key = if (mode == Mode.new) null else opened?.takeIf { it.accountId == accountId } ?: return
         if (key != null && filter != null && filter != accountId) return
-        clearCompose()
+        clearCompose(keepReminder = true)
         val version = composeVersion
         fun current() = scope.isActive && version == composeVersion && editor == null &&
             this.account(accountId) == account && (key == null || opened == key)
@@ -826,23 +933,23 @@ internal class Mailbox(
                 if (current() && it in options) compose(accountId, mode, it)
             }
         }
-        work {
-            if (!current()) return@work
+        prepareEditor(version) {
+            if (!current()) return@prepareEditor
             if ((mode == Mode.new || choose) && sender == null && account.usesGmailSenders) {
                 val options = engine.senderOptions(account).addresses
-                if (!current()) return@work
-                if (choose || options.size > 1) { ask(options); return@work }
+                if (!current()) return@prepareEditor
+                if (choose || options.size > 1) { ask(options); return@prepareEditor }
             }
             try {
                 val reply = if (!fresh && key != null && (mode == Mode.reply || mode == Mode.replyAll))
                     engine.beginReply(key, mode, sender) else null
                 val draft = reply?.draft ?: engine.compose(accountId, mode, key?.threadId, sender)
-                if (!current()) return@work
+                if (!current()) return@prepareEditor
                 // An envelope can change while the recipient warning is on screen.
                 if (reviewed != null && (reply?.resumed != true || reviewed != draft)) throw MailError("conflict")
                 val other = reply?.otherReply
                 if (other == OtherReply.drafts) {
-                    val source = ThreadDraftSource(visit ?: return@work, account)
+                    val source = ThreadDraftSource(visit ?: return@prepareEditor, account)
                     if (source.current()) threadDraftDialog = ThreadDraftDialog.Choice(source) {
                         if (current() && source.current() && threadDraftDialog?.source === source)
                             startEditor(accountId, mode, sender, fresh = true)
@@ -856,18 +963,18 @@ internal class Mailbox(
                             }
                         },
                         startNew = { if (current()) startEditor(accountId, mode, sender, fresh = true) },
-                        cancel = { if (current()) clearCompose() },
+                        cancel = { if (current()) cancelCompose() },
                     )
                 } else if (reviewed == null && reply?.recipientsChanged == true) {
                     savedReply = SavedReplyChoice(
                         resume = { if (current()) startEditor(accountId, mode, sender, reviewed = draft) },
                         startNew = { if (current()) startEditor(accountId, mode, sender, fresh = true) },
-                        cancel = { if (current()) clearCompose() },
+                        cancel = { if (current()) cancelCompose() },
                     )
                 } else edit(account, draft, alreadySaved = reply?.resumed == true, expectedSender = sender,
                     forwarding = mode == Mode.forward)
             } catch (e: MailError) {
-                if (!current()) return@work
+                if (!current()) return@prepareEditor
                 if (e.code == "chooseSender" && (fresh || reviewed != null)) throw MailError("conflict")
                 if (e.code != "chooseSender" || sender != null) throw e
                 ask(engine.replySenders(account, messages))
@@ -883,17 +990,17 @@ internal class Mailbox(
         val owner = account(source.key.accountId) ?: return
         val target = ThreadDraftSource(source, owner)
         if (!target.current() || openingThreadDraft || threadDraftDialog != null || openingDraft?.isActive == true) return
-        clearCompose()
+        clearCompose(keepReminder = true)
         readThreadDraft(target)
     }
 
     fun dismissThreadDraft(dialog: ThreadDraftDialog) {
-        if (threadDraftDialog === dialog) cancelThreadDraft()
+        if (threadDraftDialog === dialog) cancelCompose()
     }
 
     fun continueThreadDraft(choice: ThreadDraftDialog.Choice) {
         if (threadDraftDialog !== choice || !choice.source.current()) return
-        clearCompose()
+        clearCompose(keepReminder = true)
         readThreadDraft(choice.source)
     }
 
@@ -976,7 +1083,10 @@ internal class Mailbox(
                     reload(); loadBoxes()
                 } else notice = Notice(e.description)
             } finally {
-                if (threadDraftRead === read) threadDraftRead = null
+                if (threadDraftRead === read) {
+                    threadDraftRead = null
+                    resumeReminder()
+                }
             }
         }
         threadDraftRead?.start()
@@ -992,14 +1102,14 @@ internal class Mailbox(
             (filter == null || filter == row.accountId) && row in drafts)
         if (!current()) return
         val (id, accountId) = row
-        clearCompose()
+        clearCompose(keepReminder = true)
         val version = composeVersion
         openingDraft?.cancel()
-        openingDraft = work {
+        openingDraft = prepareEditor(version) {
             val draft = engine.openDraft(accountId, id)
-            if (!currentCoroutineContext().isActive || version != composeVersion || editor != null || removing) return@work
+            if (!currentCoroutineContext().isActive || version != composeVersion || editor != null || removing) return@prepareEditor
             openingDraft = null
-            if (!current()) return@work
+            if (!current()) return@prepareEditor
             if (row.revision != null && row.revision != draft.revision) {
                 loadBoxes()
                 throw MailError("conflict")
@@ -1012,12 +1122,15 @@ internal class Mailbox(
                      expectedSender: String? = null, replacing: Editor? = null, forwarding: Boolean = replacing?.forwarding == true) {
         // Only an explicit, successful copy may replace the editor that requested it.
         if (editor !== replacing || removing || this.account(account.id) != account || draft.accountId != account.id) return
-        clearCompose()
+        clearCompose(keepReminder = true)
         replacing?.finish()
         editor = Editor(host, engine, scope, account, draft, alreadySaved, expectedSender, forwarding) { notice = it }
         updateDraftView()
     }
-    private fun closed() { editor?.stopWriting(); editor = null; updateDraftView(refresh = true) }
+    private fun closed() {
+        editor?.stopWriting(); editor = null; updateDraftView(refresh = true)
+        resumeReminder()
+    }
 
     fun closeEditor(save: Boolean = true) {
         val current = editor ?: return
@@ -1190,6 +1303,7 @@ internal class Mailbox(
     // Accounts
 
     var signingIn by mutableStateOf<Provider?>(null); private set
+    private var refreshingAccounts by mutableStateOf(false)
     var changingAddress by mutableStateOf(false); private set
     /** The page for an account at its own mail servers, while it is open. */
     var setup by mutableStateOf<Setup?>(null); private set
@@ -1212,10 +1326,13 @@ internal class Mailbox(
         }
     }
     private suspend fun connected(account: Account) {
-        accounts = engine.accounts()
-        host.schedule(false)
-        choose(account.id, Folder.inbox); loadSearches()
-        sync.refresh()
+        refreshingAccounts = true
+        try {
+            accounts = engine.accounts()
+            host.schedule(false)
+            choose(account.id, Folder.inbox); loadSearches()
+            sync.refresh()
+        } finally { refreshingAccounts = false }
     }
 
     fun signIn(activity: Activity, provider: Provider, expected: Account? = null, address: String? = expected?.email) {
@@ -1277,9 +1394,9 @@ internal class Mailbox(
     fun remove(account: Account, discardUnsent: Boolean = false) {
         removal = null
         if (removing || account.sample) return
+        removing = true
         stopProvider()
         clearCompose()
-        removing = true
         host.scope.launch {
             try {
                 val cleared = host.auth.remove(engine, account, discardUnsent)

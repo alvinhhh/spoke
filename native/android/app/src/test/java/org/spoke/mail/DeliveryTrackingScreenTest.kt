@@ -45,7 +45,7 @@ class DeliveryTrackingScreenTest {
     private val address get() = rule.onNode(hasText("Service address") and hasSetTextAction())
     private fun shown(text: String) = rule.onNodeWithText(text, substring = true).assertIsDisplayed()
     private fun gone(text: String) = rule.onNodeWithText(text, substring = true).assertDoesNotExist()
-    private fun line(detail: String, account: String = "Northwind") = rule.onNode(hasText(account) and hasText(detail) and hasClickAction()).performScrollTo()
+    private fun line(detail: String, account: String = if (host.settings.sample) "Work" else "Northwind") = rule.onNode(hasText(account) and hasText(detail) and hasClickAction()).performScrollTo()
     private fun settings() { touch("More"); tap("Settings") }
     private fun open(detail: String = "Image loads") { settings(); line(detail).performClick() }
     private fun reach(text: String) = rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(text))
@@ -78,7 +78,7 @@ class DeliveryTrackingScreenTest {
         back()
         line("Image loads and read receipts").assertIsDisplayed()
         // The other mailbox keeps its own settings.
-        line("Nothing tracked", "Harbor").assertIsDisplayed()
+        line("Nothing tracked", "Personal").assertIsDisplayed()
     }
 
     @Test fun refusedAddressIsExplainedWhereItIsTyped() {

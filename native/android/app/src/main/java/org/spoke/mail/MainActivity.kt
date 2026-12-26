@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -23,13 +24,28 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    private val shell: Shell by viewModels { Shell.Factory }
+    private var launchTap: ReminderTap? = null
+    private var restoreUnavailable = false
+    private val shell: Shell by viewModels { Shell.factory(launchTap, restoreUnavailable) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) launchTap = ReminderTap.read(this, intent)
+        else restoreUnavailable = savedInstanceState.getBoolean("reminderUnavailable")
         enableEdgeToEdge()
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { shell.foreground() } }
         setContent { SpokeTheme { Home(shell) } }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        // A fresh shell can't finish a suspended lookup. Require a choice without replaying the intent.
+        outState.putBoolean("reminderUnavailable", shell.requireMailChoiceOnRestore)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        ReminderTap.read(this, intent)?.let(shell::openReminder)
     }
 
     override fun onStop() { shell.flush(); super.onStop() }
@@ -41,6 +57,9 @@ class MainActivity : ComponentActivity() {
     Surface(Modifier.fillMaxSize()) {
         when {
             problem != null -> Box(Modifier.safeDrawingPadding().padding(16.dp)) { Problem(problem, action = "Try again") { shell.open() } }
+            shell.reminderUnavailable -> Box(Modifier.safeDrawingPadding().padding(16.dp)) {
+                Problem("Follow-up unavailable", action = "Open mail") { shell.open() }
+            }
             vm == null -> Box(Modifier.safeDrawingPadding(), contentAlignment = Alignment.Center) { Waiting("Opening mail") }
             else -> key(vm) { Window(vm) }
         }
@@ -113,7 +132,7 @@ class MainActivity : ComponentActivity() {
 @Composable private fun Questions(vm: Mailbox) {
     vm.senderChoice?.let { choice ->
         Choice("Send from", choice.options.map { it to it }, null, null,
-            { if (vm.senderChoice === choice) vm.senderChoice = null }, choice.choose)
+            { vm.dismissSender(choice) }, choice.choose)
     }
     vm.savedReply?.let { choice ->
         ReplyDialog("Continue saved reply?", "The saved reply has different recipients. Check To, Cc and Bcc before sending.",

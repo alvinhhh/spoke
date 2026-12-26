@@ -140,7 +140,7 @@ class MailboxTest {
 
     @Test fun oneListKeepsEveryRowWithItsMailbox() = runTest {
         val vm = open(testHost())
-        assertEquals(mapOf("work" to "Northwind", "personal" to "Harbor"), vm.labels)
+        assertEquals(mapOf("work" to "Work", "personal" to "Personal"), vm.labels)
         assertEquals(setOf("work", "personal"), vm.keys().map { it.accountId }.toSet())
         vm.narrow("personal"); runCurrent()
         assertEquals(setOf("personal"), vm.keys().map { it.accountId }.toSet())
@@ -1355,7 +1355,7 @@ class MailboxTest {
         assertSame(current, vm.editor)
         assertEquals("Keep typing", current.draft.body)
         assertEquals(1, host.fake.drafts.values.count { it.body == "Earlier response" && it.accountId == "work" })
-        assertEquals("Northwind · Draft restored. Set send times and reminders again in that draft.", vm.notice?.text)
+        assertEquals("Work · Draft restored. Set send times and reminders again in that draft.", vm.notice?.text)
     }
 
     @Test fun lateDiscardUndoPreservesANewerAction() = runTest {

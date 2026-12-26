@@ -105,12 +105,12 @@ class OrganizationScreenTest {
         rule.onNodeWithText("Labels added to existing mail").assertDoesNotExist()
         back()
         // Settings is still where it was.
-        line("Harbor", "No rules on").assertIsDisplayed()
+        line("Personal", "No rules on").assertIsDisplayed()
     }
 
     @Test fun cleanupShowsTheMailAndAsksBeforeItArchives() {
         start { fake.messages += listOf(oldMail(1, 30), oldMail(2, 20)) }
-        settings(); line("Harbor", "No rules on").performClick()
+        settings(); line("Personal", "No rules on").performClick()
         rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Archive older mail from one sender"))
         rule.onNode(hasText("Archive older mail from one sender") and hasClickAction()).performClick()
         field("Sender’s address").performTextInput("news")
@@ -145,7 +145,7 @@ class OrganizationScreenTest {
 
     @Test fun unsavedRuleIsNotLostWithoutAsking() {
         start()
-        settings(); line("Northwind", "No rules on").performClick()
+        settings(); line("Work", "No rules on").performClick()
         rule.onNode(hasText("Newsletters") and hasClickAction()).performClick()
         field("Label").performTextReplacement("Letters")
         touch("Back")
@@ -158,7 +158,7 @@ class OrganizationScreenTest {
 
     @Test fun rulesAndReviewsSurviveRotation() {
         start()
-        settings(); line("Northwind", "No rules on").performClick()
+        settings(); line("Work", "No rules on").performClick()
         tap("New rule")
         field("Label").performTextInput("Paper"); field("From").performTextInput("paper.example")
         activity.recreate(); rule.waitForIdle()
@@ -204,7 +204,7 @@ class OrganizationScreenTest {
 
     @Test fun historyCanBePausedAndErased() {
         start { fake.organization.remember("personal", streak = 3, days = 12) }
-        settings(); line("Harbor", "Cleared 3 days in a row").performClick()
+        settings(); line("Personal", "Cleared 3 days in a row").performClick()
         titled("Inbox Zero"); shown("alex@harbor.example")
         shown("5 threads in the inbox")
         rule.onNode(hasText("Days cleared") and hasText("12")).assertIsDisplayed()
@@ -220,9 +220,9 @@ class OrganizationScreenTest {
         rule.onNodeWithText("Milestones").assertDoesNotExist()
         button("Count cleared days").assertIsOff()
         back()
-        line("Harbor", "Off").assertIsDisplayed()
+        line("Personal", "Off").assertIsDisplayed()
         // The other account is untouched.
-        line("Northwind", "4 threads in the inbox").assertIsDisplayed()
+        line("Work", "4 threads in the inbox").assertIsDisplayed()
     }
 
     @Test fun connectedMailCountsNothingUntilSomeoneTurnsItOn() {
@@ -254,7 +254,7 @@ class OrganizationScreenTest {
         list.performScrollToNode(hasContentDescription("Label new mail “Paper”")); look("rules")
         list.performScrollToNode(hasContentDescription("Undo “Paper” on 2 messages")); look("changes")
         back(); back()
-        settings(); line("Northwind", "4 threads in the inbox"); look("settings"); line("Northwind", "4 threads in the inbox").performClick(); look("history")
+        settings(); line("Work", "4 threads in the inbox"); look("settings"); line("Work", "4 threads in the inbox").performClick(); look("history")
         titled("Inbox Zero")
         shown("alex@northwind.example")
         rule.onNodeWithText("100 days in a row").performScrollTo().assertIsDisplayed(); look("milestones")

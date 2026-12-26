@@ -206,6 +206,15 @@ class RulesTest {
         assertEquals(listOf("Travel"), visibleLabels(listOf("INBOX", "Travel", "Label_12", "CATEGORY_UPDATES", "spoke:body-unavailable", "Travel")))
     }
 
+    @Test fun sampleNamesAreStableAndShareTheSameCollisionRules() {
+        val work = account.copy(sample = true)
+        val home = account.copy(id = "personal", email = "alex@harbor.example", sample = true)
+        assertEquals(mapOf("work" to "Work", "personal" to "Personal"), accountLabels(listOf(work, home)))
+        assertEquals("Northwind", accountLabels(listOf(account))["work"])
+        val another = account.copy(id = "other", email = "m@work.example")
+        assertEquals(mapOf("work" to work.email, "other" to another.email), accountLabels(listOf(work, another)))
+    }
+
     @Test fun imapLabelsFollowTheRulesOfTheEngine() {
         listOf("Travel", "follow-up", "2026_taxes", "a.b+c", "x}").forEach { assertNull(it, labelProblem(it)) }
         listOf("Follow up", "Caf\u00e9", "\u65c5\u884c", "(a", "a)", "{a", "50%", "a*b", "\"a", "a\\b", "a]", "\$MDNSent").forEach {

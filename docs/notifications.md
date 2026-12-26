@@ -46,14 +46,14 @@ Spoke checks for due reminders while it can run. On iOS a background refresh is 
 
 A [local decision](bindings.md#follow-up-alerts) groups due reminders by mailbox and uses an opaque notification ID. A banner says “Follow-up due” without a name, address or subject. It means the local mailbox has a due reminder. A reply can already be at the provider when the device is offline. Once a qualifying reply syncs, the next check removes that reminder from the group and withdraws an empty group. Turning alerts off does not dismiss reminders.
 
-Each platform waits for a recent sync attempt before showing a new alert for a connected mailbox. Offline checks rely on cached mail. A reply can be on the next page or in a new listing after the provider dropped its sync cursor. Spoke gives those updates up to 45 seconds before showing the reminder. Restarts and other busy folders cannot extend the same alert’s wait. Initial backfill, a failed connection and a provider retry delay do not hold an alert. The next check may be later if the app is suspended.
+Each platform waits for a recent sync attempt before showing a new alert for a connected mailbox. Offline checks rely on cached mail. A reply can be on the next page, in a new listing after the provider dropped its sync cursor, or already filed outside the Microsoft inbox. Spoke gives those updates up to 45 seconds before showing the reminder. Restarts and other busy folders cannot extend the same alert’s wait. Initial backfill, a failed connection and a provider retry delay do not hold an alert. The next check may be later if the app is suspended.
 
 A reminder can request a receive-only check. This honors the provider's retry time. It never submits drafts, sends queued messages or applies mailbox actions.
 
 - On an inactive Mac a new alert can request a check. A displayed alert can request another check after 15 minutes.
-- On Android, the background worker can look for replies when an alert is due and the last attempt is over a minute old. It can check an existing banner again after 15 minutes. Cached reminders remain available offline.
-- On iOS, a background refresh checks reminders after its regular sync attempt.
-- On Windows, a new alert can request one check between regular refreshes when the app is inactive. A refresh due within 30 seconds takes priority. The in-app notice is available if Windows cannot show a banner.
+- On Android, the background worker can look for replies when an alert is due and the last attempt is over a minute old. It can check an existing banner again after 15 minutes. Tap an alert to open Reminders for that mailbox. If you’re writing a message, finish or close the draft first. Spoke checks that the reminder is still active before opening the list.
+- On iOS and macOS, a mailbox that has finished checking for replies can show an alert while another is still updating. This also applies to iOS background refresh.
+- On Windows, a new alert can request one check between regular refreshes when the app is inactive. A refresh due within 30 seconds takes priority. The in-app notice is available if Windows cannot show a banner. Turning off alerts cancels pending banner requests and closing the app waits for the setting to be saved.
 
 A reply can arrive while the OS is showing the banner. Spoke rechecks the group and requests removal, but cannot retract a sound or a banner someone has already seen.
 

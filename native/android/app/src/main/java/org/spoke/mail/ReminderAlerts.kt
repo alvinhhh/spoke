@@ -55,6 +55,38 @@ private const val SAMPLE_PREFIX = "spoke.follow-up.sample."
 private const val LIVE_PREFIX = "spoke.follow-up.live."
 private fun String.ownedBy(prefix: String) = startsWith(prefix) && removePrefix(prefix).matches(opaque)
 
+/** Only the private alias accepts taps. The exported launcher never interprets extras. */
+internal class ReminderTap private constructor(private val tag: String) {
+    companion object {
+        private fun entry(app: Context) = ComponentName(app, "org.spoke.mail.ReminderActivity")
+
+        fun pending(app: Context, tag: String): PendingIntent {
+            require(tag.ownedBy(LIVE_PREFIX) || tag.ownedBy(SAMPLE_PREFIX))
+            // The action is part of PendingIntent identity, so simultaneous alerts can't retarget one another.
+            val intent = Intent(tag).setComponent(entry(app))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            return PendingIntent.getActivity(app, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
+        }
+
+        fun read(app: Context, intent: Intent): ReminderTap? {
+            if (intent.component != entry(app) || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
+            val tag = intent.action ?: return null
+            return if (tag.ownedBy(LIVE_PREFIX) || tag.ownedBy(SAMPLE_PREFIX)) ReminderTap(tag) else null
+        }
+    }
+
+    /** Resolve only in the already selected store. Acknowledgement keeps the group ID until it expires. */
+    suspend fun resolve(engine: Engine, sample: Boolean, accounts: List<Account>): String? {
+        val prefix = if (sample) SAMPLE_PREFIX else LIVE_PREFIX
+        if (!tag.ownedBy(prefix) || accounts.isEmpty()) return null
+        val rows = try { engine.alertList().validated() }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { return null }
+        val row = rows.singleOrNull { it.id == tag.removePrefix(prefix) } ?: return null
+        return accounts.singleOrNull { it.id == row.accountId && it.sample == sample }?.id
+    }
+}
+
 /** Serialize closing sample mail with any post already in progress, including from a late worker. */
 internal class SampleAlerts(private val center: AlertCenter, private val selected: () -> Boolean) : AlertCenter by center {
     @Synchronized override fun post(tag: String) = selected() && center.post(tag)
@@ -324,7 +356,6 @@ internal class AndroidAlertCenter(private val app: Context) : AlertCenter {
         manager.createNotificationChannel(NotificationChannel(FOLLOW_UP_CHANNEL, "Follow-up alerts",
             NotificationManager.IMPORTANCE_DEFAULT))
         if (access() != AlertAccess.Ready) return false
-        val open = Intent.makeMainActivity(ComponentName(app, MainActivity::class.java))
         val notification = Notification.Builder(app, FOLLOW_UP_CHANNEL)
             .setSmallIcon(R.drawable.ic_follow_up)
             .setContentTitle("Follow-up due")
@@ -332,7 +363,7 @@ internal class AndroidAlertCenter(private val app: Context) : AlertCenter {
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setLocalOnly(true)
             .setAutoCancel(true)
-            .setContentIntent(PendingIntent.getActivity(app, 0, open, PendingIntent.FLAG_IMMUTABLE))
+            .setContentIntent(ReminderTap.pending(app, tag))
             .build()
         // Permission can be revoked between checking the channel and calling Android.
         try { manager.notify(tag, FOLLOW_UP_ID, notification) }

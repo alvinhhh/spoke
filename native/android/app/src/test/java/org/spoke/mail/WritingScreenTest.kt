@@ -82,8 +82,8 @@ class WritingScreenTest {
 
     @Test fun preparedRepliesStartOnlyAfterTheyWereExplained() {
         show { SettingsForWriting() }
-        button("Harbor").assert(hasText("Turned off"))
-        tap("Northwind")
+        button("Personal").assert(hasText("Turned off"))
+        tap("Work")
         shown("alex@northwind.example")
         tap("Turn on prepared replies")
         shown("It becomes a draft only if you use it, and nothing is sent.")
@@ -109,7 +109,7 @@ class WritingScreenTest {
     @Test fun sentMessagesAreChosenOneByOne() {
         answer("style", """{"accountId":"work","recipient":"courier@port.example","greeting":"none","paragraphBreak":false,"examples":["none"]}""")
         show { SettingsForWriting() }
-        tap("Northwind"); tap("Choose sent messages")
+        tap("Work"); tap("Choose sent messages")
         shown("It keeps how they open, not their text.")
         shown("Could you confirm the delivery window on Monday?")
         button("Learn from these").assertIsNotEnabled()

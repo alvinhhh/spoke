@@ -411,7 +411,7 @@ class OrganizationTest {
         assertEquals(listOf("Cleared 3 days in a row"), vm.clearedInboxes())
         // The other account still has mail, so only this one is named among all.
         vm.narrow(null); runCurrent()
-        assertEquals(listOf("Harbor: Cleared 3 days in a row"), vm.clearedInboxes())
+        assertEquals(listOf("Personal: Cleared 3 days in a row"), vm.clearedInboxes())
         vm.notice!!.perform(); runCurrent()
         assertFalse(history().today)
         assertTrue(vm.clearedInboxes().isEmpty())

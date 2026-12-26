@@ -63,16 +63,7 @@ internal val Edge = 24.dp
     Text(text, modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
 
-/** Keep full addresses when two mailboxes would have the same name, even in sample mail. */
-internal fun Mailbox.listAccountName(id: String): String {
-    val name = labels[id].orEmpty()
-    if (!sample || '@' in name || name.isEmpty()) return name
-    return when (id) {
-        "work" -> "Work"
-        "personal" -> "Personal"
-        else -> name
-    }
-}
+internal fun Mailbox.listAccountName(id: String): String = labels[id].orEmpty()
 
 @Composable internal fun AccountName(vm: Mailbox, id: String, modifier: Modifier = Modifier,
                                      style: TextStyle = MaterialTheme.typography.bodySmall) =

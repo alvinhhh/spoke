@@ -105,7 +105,12 @@ internal sealed partial class Workspace
         return new() { Label = label, Icon = Theme.Icon(glyph), Flyout = flyout };
     }
 
-    private static string ReplyLabel(Entry[] rows) => rows is [{ Match.Earlier: true }] ? "Reply to latest" : "Reply";
+    private static string ReplyLabel(Entry[] rows) => rows switch
+    {
+        [{ Match.Earlier: true }] => "Reply to latest",
+        [{ Source: Row { HasDraft: true } }] => "Reply or resume draft",
+        _ => "Reply"
+    };
 
     private (bool Any, bool One, bool Group, bool Reminder, bool Undo)? commandState;
 
@@ -116,6 +121,10 @@ internal sealed partial class Workspace
         // Keep unchanged commands out of the overflow menu's layout work.
         bool any = rows.Length > 0, one = rows.Length == 1, reminder = rows is [{ Source: Reminder }], canUndo = last != null;
         bool group = one && rows[0].Thread == replyAllThread;
+        // The full-page reader is off screen while the list resets. Keep
+        // its command layout until a row opens or Arrange reveals the pane.
+        if (!any && !panes && !detail && commandState is { } previous)
+            (any, one, group, reminder) = (previous.Any, previous.One, previous.Group, previous.Reminder);
         if (commandState?.Any != any)
             foreach (var button in conversation) button.Visibility = Shown(any);
         if (commandState?.One != one)

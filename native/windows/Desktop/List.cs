@@ -537,6 +537,26 @@ internal sealed partial class Workspace
         return true;
     }
 
+    // One keyboard archive inside a day has a known successor. The write,
+    // undo snapshot and subsequent refresh use the same path as any selection.
+    private bool RemoveFocusedRow(Entry row)
+    {
+        if (panes || detail || list.SelectedItems.Count != 1 ||
+            !ReferenceEquals(Selected, row) || !ReferenceEquals(FocusedRow, row)) return false;
+        var day = days.FirstOrDefault(group => group.Name == row.Heading);
+        if (day == null) return false;
+        int at = day.IndexOf(row);
+        if (at < 0 || at + 1 >= day.Count || !ReferenceEquals(day[at], row)) return false;
+        var next = day[at + 1];
+        Quietly(() =>
+        {
+            day.RemoveAt(at);
+            if (list.SelectedItems.Count != 1 || !ReferenceEquals(Selected, next)) Choose(next);
+        });
+        if (!ReferenceEquals(FocusedRow, next)) FocusList(next, tryRealized: true);
+        return true;
+    }
+
     // Changes only the rows that differ, so the selection, scroll position and focus stay put.
     private void Merge(IEnumerable<Entry> entries, ThreadKey[]? restore = null, bool keepFocus = true, bool tryRealized = false,
         bool followRestore = true, bool checkPage = false)
@@ -579,7 +599,7 @@ internal sealed partial class Workspace
         {
             // Undo can finish from a store refresh instead of the in-memory
             // preview. Follow the restored selection in either case.
-            var target = restore != null && followRestore ? Selected : Rows.FirstOrDefault(r => r.Key == focus.Key);
+            var target = restore != null && followRestore ? Selected : Rows.FirstOrDefault(r => r.Key == focus.Key) ?? Selected;
             if (target == null || FocusedRow?.Key != target.Key) FocusList(target, tryRealized);
         }
     }

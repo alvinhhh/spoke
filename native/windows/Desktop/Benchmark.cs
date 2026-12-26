@@ -320,9 +320,19 @@ internal sealed partial class Workspace
             app.timer.Stop();
             await Settle();
             await CheckFlags(app.Rows.First());
+            app.Quietly(app.list.SelectedItems.Clear);
+            app.UpdateCommands();
             app.look = app.look with { ReadingPane = true };
             app.Arrange();
-            await Settle(() => app.panes && app.shown?.Thread != null);
+            // Arrange refreshes the newly visible toolbar before the asynchronous
+            // page reload can select a conversation and repair stale commands.
+            if (!app.panes || app.Targets.Length != 0 || app.replyButton.IsEnabled ||
+                app.replyButton.Visibility != Visibility.Collapsed)
+                throw new BenchmarkStop("A reader with no selection retained the previous reply command.");
+            await Settle(() => app.Selected?.Thread != null && app.shown?.Thread == app.Selected.Thread);
+            if (app.Targets is not [{ Thread: not null }] || !app.replyButton.IsEnabled ||
+                app.replyButton.Visibility != Visibility.Visible || app.replyButton.Label != ReplyLabel(app.Targets))
+                throw new BenchmarkStop("A hidden reader did not refresh its commands after changing panes.");
             await CheckFlags(app.Rows.First(row => row.Key != app.shown?.Key));
         }
 
@@ -499,10 +509,13 @@ internal sealed partial class Workspace
             gone = null;
             if (archive[0].Data is not Receipt { Changed: 1 } || app.last == null || app.Rows.Any(r => r.Key == key))
                 throw new BenchmarkStop("The conversation was not archived.");
+            if (at + 1 >= all.Length || app.Selected?.Key != all[at + 1] || app.FocusedRow?.Key != all[at + 1])
+                throw new BenchmarkStop("Archive did not leave the next conversation selected and focused.");
             undoMatches = () => app.Selected?.Key == key && app.Rows.Select(r => r.Key).SequenceEqual(all);
             await Measure("undo" + suffix, key.Item2, () => undoMatches() && InPlace(app.Rows.ToArray(), at, 2),
                 place, t => screen.Press(t, VirtualKey.Z));
             if (app.last != null || !undoMatches()) throw new BenchmarkStop("The conversation did not come back.");
+            if (app.FocusedRow?.Key != key) throw new BenchmarkStop("Undo did not return focus to the restored conversation.");
             undoMatches = null;
         }
 

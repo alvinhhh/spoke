@@ -121,8 +121,11 @@ internal sealed partial class Workspace
                     hold = pages.Start();
                     if (archive && rows is [{ Source: Row }] && results.Matches(mail, accounts, AccountId, Query))
                         archived = ArchivedRow<Entry>.Capture(change, Rows.ToArray(), r => r.Thread, more.Visibility == Visibility.Visible);
-                    var gone = rows.Select(r => r.Key).ToHashSet();
-                    Merge(Rows.Where(r => !gone.Contains(r.Key)), tryRealized: archive && !detail);
+                    if (!archive || rows is not [var singleRow] || !RemoveFocusedRow(singleRow))
+                    {
+                        var gone = rows.Select(r => r.Key).ToHashSet();
+                        Merge(Rows.Where(r => !gone.Contains(r.Key)), tryRealized: archive && !detail);
+                    }
                     if (panes && composer == null) _ = Run(() => Read(Selected));
                 }
                 if (leaves && detail && !panes) Return();

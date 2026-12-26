@@ -312,13 +312,22 @@ fn passage_start(text: &str, first: usize) -> (usize, bool) {
     let mut units = 0;
     let mut fallback = first;
     let mut after_space = false;
+    let mut next_line = None;
     for (i, ch) in text[..first].char_indices().rev() {
-        if matches!(
-            ch,
-            '\n' | '\r' | '\0' | '\u{2028}' | '\u{2029}' | '。' | '！' | '？'
-        ) || (after_space && matches!(ch, '.' | '!' | '?'))
+        if matches!(ch, '\0' | '\u{2028}' | '\u{2029}' | '。' | '！' | '？')
+            || (after_space && matches!(ch, '.' | '!' | '?'))
         {
             return (i + ch.len_utf8(), false);
+        }
+        // Plain mail often wraps mid-sentence. Only a blank line (possibly
+        // quoted) ends a paragraph. Count CRLF once, at the LF in reverse.
+        if ch == '\n' || (ch == '\r' && !text[i + 1..first].starts_with('\n')) {
+            if let Some(start) = next_line {
+                return (start, false);
+            }
+            next_line = Some(i + 1);
+        } else if !ch.is_whitespace() && ch != '>' {
+            next_line = None;
         }
         units += ch.len_utf16();
         if units > 64 {
@@ -422,6 +431,51 @@ mod tests {
             assert_eq!(hits[0].start, expected.encode_utf16().count());
             assert_eq!(hits[0].length, 3);
         }
+    }
+
+    #[test]
+    fn wrapped_prices_keep_the_negation_and_literal_quote_markers() {
+        for newline in ["\r\n", "\n", "\r"] {
+            for quote in ["", "> ", "> > "] {
+                let line = format!("{quote}🪷 We can no longer offer the price of");
+                let text =
+                    format!("Previous note.{newline}{line}{newline}{quote}800 for this order.");
+                let first = text.find("800").unwrap();
+                let (excerpt, hits) = passage(&text, std::slice::from_ref(&(first..first + 3)));
+                let prefix = format!("{line} {quote}");
+                assert_eq!(excerpt, format!("{prefix}800 for this order."));
+                assert_eq!(
+                    hits,
+                    [MatchRange {
+                        start: prefix.encode_utf16().count(),
+                        length: 3
+                    }]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blank_lines_end_wrapped_paragraphs() {
+        for newline in ["\r\n", "\n", "\r"] {
+            for blank in ["", " \t ", "> ", " > > "] {
+                let text = format!("Old price{newline}{blank}{newline}> New price{newline}> 800");
+                let first = text.find("800").unwrap();
+                let (excerpt, _) = passage(&text, std::slice::from_ref(&(first..text.len())));
+                assert_eq!(excerpt, "> New price > 800");
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_context_beyond_the_budget_is_marked_as_clipped() {
+        let text = format!("{}800", "> 🪷 words\r\n".repeat(1000));
+        let first = text.find("800").unwrap();
+        let (excerpt, hits) = passage(&text, std::slice::from_ref(&(first..text.len())));
+        assert!(excerpt.starts_with('…'));
+        assert!(excerpt.ends_with("words 800"));
+        assert!(hits[0].start <= 45);
+        assert_eq!(hits[0].start + 3, excerpt.encode_utf16().count());
     }
 
     #[test]

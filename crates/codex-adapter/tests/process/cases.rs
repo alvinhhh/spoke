@@ -54,19 +54,15 @@ pub fn run() {
         .iter()
         .filter(|(name, _)| name.contains(&filter))
         .collect();
-    for group in chosen.chunks(4) {
-        let threads: Vec<_> = group
-            .iter()
-            .map(|(name, case)| {
-                let thread = thread::Builder::new().name((*name).into());
-                (name, thread.spawn(case).unwrap())
-            })
-            .collect();
-        for (name, thread) in threads {
-            let passed = thread.join().is_ok();
-            failed += usize::from(!passed);
-            println!("test {name} ... {}", if passed { "ok" } else { "FAILED" });
-        }
+    // A fork during a sibling's executable copy can briefly inherit the
+    // writable descriptor, preventing Linux from starting that executable.
+    // Keep the per-case thread for panic reporting, but finish one process
+    // tree before preparing another. Each case still uses the real pipes.
+    for &(name, case) in &chosen {
+        let thread = thread::Builder::new().name((*name).into());
+        let passed = thread.spawn(case).unwrap().join().is_ok();
+        failed += usize::from(!passed);
+        println!("test {name} ... {}", if passed { "ok" } else { "FAILED" });
     }
     println!("\n{} run, {failed} failed", chosen.len());
     process::exit(i32::from(failed > 0));

@@ -55,7 +55,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
             }
         case .reply, .replyAll, .forward, .summarize:
             guard let selected = model.selection else { return false }
-            return !model.messages.isEmpty && (model.marked.isEmpty || model.marked == [selected])
+            return !model.hasNewMessage && !model.messages.isEmpty && (model.marked.isEmpty || model.marked == [selected])
         case .archive, .star, .read, .snooze, .move, .trash: return !model.activeKeys.isEmpty
         case .undo: return model.canUndo
         case .next, .previous: return !model.rows.isEmpty
@@ -84,7 +84,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .move: model.sheet = .label
         case .undo: model.undoLast()
         case .search:
-            model.mobileThread = false
+            #if os(iOS)
+            if !model.showsSplitReader { model.leaveReader() }
+            #endif
             model.searchFocus = true
         case .next: model.step(1)
         case .previous: model.step(-1)
@@ -126,10 +128,7 @@ struct KeyMonitor: NSViewRepresentable {
                     model.readSelection()
                     return nil
                 case 53:
-                    if model.selecting || !model.marked.isEmpty { model.selecting = false; model.marked.removeAll() }
-                    else if model.readerPresented { model.readerPresented = false }
-                    else { return event }
-                    return nil
+                    return model.escapeInbox() ? nil : event
                 case 125, 126:
                     model.step(event.keyCode == 125 ? 1 : -1)
                     return nil

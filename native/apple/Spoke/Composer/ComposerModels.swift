@@ -283,6 +283,24 @@ enum SuggestionEvent: Equatable, Sendable {
 typealias SuggestionHandler =
     @MainActor (SuggestionRequest) async throws -> AsyncThrowingStream<SuggestionEvent, Error>
 
+/// The facts an edited suggestion is checked against. File contents never become part of it.
+struct SuggestionReviewInput: Equatable, Sendable {
+    let draft: ComposeDraft
+    let hasAttachments: Bool
+    let threadVersion: String?
+
+    init(draft: ComposeDraft, threadVersion: String?) {
+        var textOnly = draft
+        textOnly.attachments.removeAll()
+        self.draft = textOnly
+        hasAttachments = !draft.attachments.isEmpty
+        self.threadVersion = threadVersion
+    }
+}
+
+/// Checks the edited message of one request on this device and returns what the user should verify.
+typealias SuggestionRecheck = @MainActor (UUID, SuggestionReviewInput, String) async throws -> [String]
+
 enum WritingTool: String, Identifiable, Sendable {
     case templates = "Local templates"
     case device = "Apple Intelligence"
@@ -303,6 +321,8 @@ struct ComposerAssistance {
     var request: SuggestionHandler?
     var prepared: Bool
     var check: (@MainActor (UUID, ComposeDraft, String) async throws -> Void)?
+    /// Suggestions can be edited before they are accepted only if this can check the edit.
+    var recheck: SuggestionRecheck?
     var dismiss: (@MainActor () -> Void)?
 
     static var off: ComposerAssistance { ComposerAssistance() }
@@ -316,6 +336,7 @@ struct ComposerAssistance {
         prepared: Bool = false,
         request: SuggestionHandler? = nil,
         check: (@MainActor (UUID, ComposeDraft, String) async throws -> Void)? = nil,
+        recheck: SuggestionRecheck? = nil,
         dismiss: (@MainActor () -> Void)? = nil
     ) {
         self.access = access
@@ -326,6 +347,7 @@ struct ComposerAssistance {
         self.prepared = prepared
         self.request = request
         self.check = check
+        self.recheck = recheck
         self.dismiss = dismiss
     }
 }

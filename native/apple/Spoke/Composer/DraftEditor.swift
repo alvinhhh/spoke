@@ -36,7 +36,8 @@ struct DraftEditor {
         next.cc = RecipientFieldState.bareAddresses(in: next.cc)
         next.bcc = RecipientFieldState.bareAddresses(in: next.bcc)
         next.revision = old.revision
-        guard DraftIdentity(next) == identity, next != old else { return old }
+        guard DraftIdentity(next) == identity,
+              next != old || !next.body.utf8.elementsEqual(old.body.utf8) else { return old }
         next.revision += 1
         draft.wrappedValue = next
         autosave(next)

@@ -14,6 +14,9 @@ struct SuggestionReviewView: View {
     @Binding var instruction: String
     var isInstructionFocused: FocusState<Bool>.Binding
     let onRequest: () -> Void
+    /// The whole suggestion after a change. The draft stays as it is.
+    let onEdit: (String, UUID) -> Void
+    let onRecheck: () -> Void
     /// The second value is the text the user was shown when they accepted.
     let onAccept: (SuggestionPlacement, String) -> Void
     let onOpenSource: (SuggestionSource) -> Void
@@ -30,7 +33,10 @@ struct SuggestionReviewView: View {
     private var showsComparison: Bool {
         // Text that has changed since is not what the suggestion was made for.
         if session.split != nil, fit != .unchanged { return false }
-        return session.isAcceptable && hasOwnText
+        return session.isReviewable && !session.text.isEmpty && hasOwnText
+    }
+    private var offersEditing: Bool {
+        templates && assistance.recheck != nil && session.canEdit && fit == .unchanged
     }
 
     private var hasText: Bool { !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -44,13 +50,15 @@ struct SuggestionReviewView: View {
             let pinned = false
             let scrollHeader = false
             #endif
+            // Leaves the heading, Done and the first line of the check in view.
+            let editorHeight = min(420, max(120, area.size.height - 186))
             VStack(alignment: .leading, spacing: 0) {
                 if !scrollHeader { heading }
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
                             if scrollHeader { heading }
-                            content(pinned: pinned)
+                            content(pinned: pinned, editorHeight: editorHeight)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(14)
@@ -60,8 +68,9 @@ struct SuggestionReviewView: View {
                     .onChange(of: session.phase) {
                         if session.phase == .ready { proxy.scrollTo("reviewStart", anchor: .top) }
                     }
+                    .onChange(of: session.isEditing) { proxy.scrollTo("reviewStart", anchor: .top) }
                 }
-                if pinned && access.isAllowed && (session.phase == .idle || session.isAcceptable) {
+                if pinned && access.isAllowed && (session.phase == .idle || session.isReviewable) {
                     ComposerRule()
                     HStack {
                         if session.phase == .idle {
@@ -122,8 +131,8 @@ struct SuggestionReviewView: View {
         }
     }
 
-    @ViewBuilder private func content(pinned: Bool) -> some View {
-        if assistance.tools.count > 1, let select = assistance.select {
+    @ViewBuilder private func content(pinned: Bool, editorHeight: CGFloat) -> some View {
+        if !session.isEditing, assistance.tools.count > 1, let select = assistance.select {
             Picker("Write with", selection: Binding(get: { assistance.tool }, set: { tool in
                 guard tool != assistance.tool else { return }
                 session.clear()
@@ -143,8 +152,8 @@ struct SuggestionReviewView: View {
         case .unavailable(let reason):
             ComposerNotice(symbol: "exclamationmark.circle", text: reason)
         case .allowed:
-            if session.phase != .idle { review(pinned: pinned) }
-            if session.phase != .streaming { form(pinned: pinned) }
+            if session.phase != .idle { review(pinned: pinned, editorHeight: editorHeight) }
+            if session.phase != .streaming, !session.isEditing { form(pinned: pinned) }
         }
     }
 
@@ -219,17 +228,20 @@ struct SuggestionReviewView: View {
 
     // MARK: Review
 
-    @ViewBuilder private func review(pinned: Bool) -> some View {
+    @ViewBuilder private func review(pinned: Bool, editorHeight: CGFloat) -> some View {
         phaseStatus
 
-        if !session.text.isEmpty {
-            if showsComparison {
-                Toggle("Show changes", isOn: $showsChanges).font(.callout)
+        if session.isEditing {
+            editor(height: editorHeight)
+        } else {
+            if showsComparison || offersEditing { reviewControls }
+            if !session.text.isEmpty {
+                SuggestionText(
+                    text: session.reviewText,
+                    original: showsComparison && showsChanges ? ownText : nil)
             }
-            SuggestionText(
-                text: session.text.trimmingCharacters(in: .newlines),
-                original: showsComparison && showsChanges ? ownText : nil)
         }
+        editStatus
         if !session.questions.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Check before sending").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
@@ -258,7 +270,87 @@ struct SuggestionReviewView: View {
                 }
             }
         }
-        if session.isAcceptable && !pinned { decision }
+        if session.isReviewable && !pinned { decision }
+    }
+
+    private var reviewControls: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            if showsComparison {
+                Toggle("Show changes", isOn: $showsChanges).font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Spacer(minLength: 0)
+            }
+            if offersEditing {
+                Button("Edit") { session.beginEditing() }
+                    .buttonStyle(.bordered).tint(MailColor.ink).touchTarget()
+                    .disabled(!canAccept)
+                    .accessibilityLabel("Edit suggestion")
+                    .accessibilityHint("Your message does not change until you accept the suggestion")
+                    .accessibilityIdentifier("suggestion.edit")
+            }
+        }
+    }
+
+    @ViewBuilder private func editor(height: CGFloat) -> some View {
+        HStack(spacing: 12) {
+            Text("Edit suggestion").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                isInstructionFocused.wrappedValue = false
+                session.finishEditing()
+            } label: { Text("Done").fontWeight(.semibold) }
+                .buttonStyle(.bordered).tint(MailColor.ink).touchTarget()
+                .accessibilityHint("Returns to the review")
+                .accessibilityIdentifier("suggestion.done")
+        }
+        let editorID = session.editID
+        TextEditor(text: Binding(get: { session.text }, set: { text in
+            if let editorID { onEdit(text, editorID) }
+        }))
+            .font(.body)
+            .scrollContentBackground(.hidden)
+            .focused(isInstructionFocused)
+            .disabled(!canAccept)
+            .padding(6)
+            .frame(height: height)
+            .background(ComposerStyle.surface)
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(MailColor.line))
+            .accessibilityLabel("Suggested text")
+            .accessibilityIdentifier("suggestion.text")
+            // Also after a change of layout, which makes a new field for the same text.
+            .task { isInstructionFocused.wrappedValue = true }
+            // Typing and its undo history belong to one suggestion.
+            .id(editorID)
+        if case .outdated(let reason) = fit {
+            ComposerNotice(symbol: "clock.arrow.circlepath", text: reason, isProblem: true)
+        }
+    }
+
+    @ViewBuilder private var editStatus: some View {
+        switch session.editCheck {
+        case .passed, .waiting:
+            EmptyView()
+        case .checking:
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("Checking your edit…").font(.callout)
+            }
+            .accessibilityElement(children: .combine)
+        case .invalid(let reason):
+            ComposerNotice(symbol: "exclamationmark.triangle", text: reason, isProblem: true)
+        case .failed:
+            ComposerNotice(
+                symbol: "exclamationmark.triangle",
+                text: "Couldn’t check your edit. Try again or ask for a new suggestion.",
+                isProblem: true
+            ) {
+                Button("Check again", action: onRecheck)
+            }
+        }
     }
 
     @ViewBuilder private var phaseStatus: some View {
@@ -323,7 +415,7 @@ struct SuggestionReviewView: View {
                 Button(secondary, action: onSecondary).buttonStyle(.bordered).tint(MailColor.ink).touchTarget()
             }
         }
-        .disabled(!canAccept)
+        .disabled(!canAccept || !session.isAcceptable)
         #if os(macOS)
         Text("Changes the draft only. \(ComposerCommand.acceptSuggestion.shortcutText)")
             .font(.caption).foregroundStyle(MailColor.secondary)

@@ -69,6 +69,9 @@ final class EditorSession: Identifiable {
     private var proposalId: String?
     private var proposalSources = [MailMessage]()
     private var proposalSplit: DraftSplit?
+    /// The division with the message that was last checked. Nil while an edit is unresolved.
+    private var reviewedSplit: DraftSplit?
+    @ObservationIgnored private var recheckID: UUID?
     @ObservationIgnored private var writer: Task<Void, Never>?
     @ObservationIgnored private var requestID: UUID?
 
@@ -339,6 +342,8 @@ final class EditorSession: Identifiable {
         proposalId = nil
         proposalSources = []
         proposalSplit = nil
+        reviewedSplit = nil
+        recheckID = nil
     }
 
     func propose(_ request: SuggestionRequest) async throws -> AsyncThrowingStream<SuggestionEvent, Error> {
@@ -385,6 +390,7 @@ final class EditorSession: Identifiable {
         }
         proposalSources = sources
         proposalSplit = split
+        reviewedSplit = split
         return AsyncThrowingStream { [split] continuation in
             if let split {
                 continuation.yield(.reviewText(split.message))
@@ -407,8 +413,10 @@ final class EditorSession: Identifiable {
         guard let proposalId, requestID == request, draft == snapshot, !inOutbox, !busy,
               !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MailFailure(code: "conflict") }
         // The engine checks the draft, but doesn't see the new body.
-        if let proposalSplit, !proposalSplit.fits(snapshot.body) || !proposalSplit.makes(body) {
-            throw MailFailure(code: "conflict")
+        if let proposalSplit {
+            guard proposalSplit.fits(snapshot.body), reviewedSplit?.makes(body) == true else {
+                throw MailFailure(code: "conflict")
+            }
         }
         var textOnly = snapshot
         textOnly.attachments.removeAll()
@@ -416,6 +424,28 @@ final class EditorSession: Identifiable {
         guard requestID == request, self.proposalId == proposalId, draft == snapshot, !inOutbox, !busy else {
             throw MailFailure(code: "conflict")
         }
+    }
+
+    /// Compares an edited message with the draft and cited mail on this device. The proposal stays
+    /// open, no model is involved, and `input` has no file contents.
+    func recheckSuggestion(_ request: UUID, _ input: SuggestionReviewInput, _ edited: String) async throws -> [String] {
+        func isCurrent() -> Bool {
+            requestID == request && !inOutbox && !busy
+                && SuggestionReviewInput(draft: draft, threadVersion: input.threadVersion) == input
+        }
+        guard let proposalId, let proposalSplit, isCurrent(), proposalSplit.fits(input.draft.body) else {
+            throw MailFailure(code: "conflict")
+        }
+        let id = UUID()
+        recheckID = id
+        reviewedSplit = nil
+        let warnings: [WritingWarning] = try await engine.call(.init(
+            op: "suggestionWarnings", accountId: account.id, draft: input.draft, proposalId: proposalId,
+            editedBody: edited, hasAttachments: input.hasAttachments))
+        try Task.checkCancellation()
+        guard recheckID == id, self.proposalId == proposalId, isCurrent() else { throw MailFailure(code: "conflict") }
+        reviewedSplit = proposalSplit.showing(edited)
+        return warnings.map { $0.description }
     }
 
     func showSource(_ link: SuggestionSource) {
@@ -469,6 +499,7 @@ struct ComposeHost: View {
             ? .allowed(destination: tool == .device ? "Apple Intelligence on this device" : "local templates",
                        sharedContext: session.draft.threadId == nil ? nil : "this conversation")
             : .unavailable(reason: "This writing tool is off for this account.")
+        let recheck: SuggestionRecheck? = tool == .templates ? session.recheckSuggestion : nil
         let assistance = ComposerAssistance(access: access, tool: tool, tools: tools,
             select: { selectedTool = $0 }, threadVersion: version, prepared: tool == .templates && session.prepared != nil,
             request: { request in
@@ -489,7 +520,7 @@ struct ComposeHost: View {
                 case .device: try await session.deviceWriter.check(id, snapshot: snapshot, reviewed: body)
                 }
                 guard session.draft == snapshot, !session.busy, !session.inOutbox else { throw MailFailure(code: "conflict") }
-            }, dismiss: session.cancelSuggestion)
+            }, recheck: recheck, dismiss: session.cancelSuggestion)
         VStack(spacing: 0) {
             if session.senderUnavailable && !session.needsRecovery {
                 VStack(alignment: .leading, spacing: 5) {

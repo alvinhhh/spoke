@@ -116,10 +116,359 @@ struct ConversationTable: View {
     let compact: Bool
     static let headingHeight: CGFloat = 27
 
-    /// Hang the date beside the first message and keep it visible as the day scrolls.
-    /// Narrow windows keep a separate heading above the messages.
-    @ViewBuilder
-    private func dateHeading(_ row: MailRow, _ columns: InboxColumns) -> some View {
+    var body: some View {
+        VStack(spacing: 0) {
+            CoverageNotice()
+            if model.rows.isEmpty && !model.fetching {
+                Text(model.query.isEmpty ? "No conversations" : "No local matches")
+                    .font(.title3).foregroundStyle(MailColor.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                InboxViewport(model: model, compact: compact, locale: locale)
+            }
+            if model.selecting || !model.marked.isEmpty { SelectionTools() }
+        }
+    }
+}
+
+/// Read a consistent page in SwiftUI. A covered inbox can accept updates
+/// without formatting or laying out the conversations behind the reader.
+private struct InboxViewport: NSViewRepresentable {
+    let model: Workspace
+    let rows: [MailRow]
+    let accounts: [MailAccount]
+    let accountId: String?
+    let folder: MailView
+    let selection: MailKey?
+    let marked: Set<MailKey>
+    let selecting, more, compact, editingSearch: Bool
+    let query: String
+    let locale: Locale
+    #if SPOKE_BENCHMARK
+    let victim: MailKey?
+    #endif
+    @Environment(\.isEnabled) var enabled
+
+    init(model: Workspace, compact: Bool, locale: Locale) {
+        self.model = model
+        self.compact = compact
+        self.locale = locale
+        rows = model.rows
+        accounts = model.accounts
+        accountId = model.accountId
+        folder = model.folder
+        selection = model.selection
+        marked = model.marked
+        selecting = model.selecting
+        editingSearch = model.editingSearch
+        more = model.more
+        query = model.query
+        #if SPOKE_BENCHMARK
+        victim = model.benchmarkVictim
+        #endif
+    }
+
+    func makeNSView(context: Context) -> InboxScroll { InboxScroll(frame: .zero) }
+
+    func updateNSView(_ scroll: InboxScroll, context: Context) {
+        scroll.show(self)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: InboxScroll, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+}
+
+/// A day's origin depends only on the number of rows and headings before it.
+/// A jump to a distant selection can skip all the intervening views.
+@MainActor
+struct InboxLayout {
+    let days: [InboxDateGroup]
+    let count: Int
+    let rowHeight, heading, pinnedHeight: CGFloat
+
+    init(days: [InboxDateGroup], compact: Bool, marginDates: Bool) {
+        self.days = days
+        count = days.last?.rows.endIndex ?? 0
+        rowHeight = compact ? 27 : 32
+        heading = marginDates ? 14 : ConversationTable.headingHeight
+        pinnedHeight = marginDates ? 0 : heading
+    }
+
+    func start(_ day: Int) -> CGFloat {
+        let index = day < days.count ? days[day].rows.startIndex : count
+        return CGFloat(index) * rowHeight + CGFloat(day) * heading
+    }
+
+    var height: CGFloat { start(days.count) }
+
+    func day(at y: CGFloat) -> Int {
+        var low = 0, high = days.count
+        while low < high {
+            let middle = (low + high) / 2
+            if start(middle + 1) <= y { low = middle + 1 } else { high = middle }
+        }
+        return low
+    }
+
+    func origin(of index: Int, day: Int) -> CGFloat {
+        CGFloat(index) * rowHeight + CGFloat(day + 1) * heading
+    }
+
+    func visibleRows(day: Int, in rect: CGRect) -> Range<Int> {
+        let range = days[day].rows.indices
+        let top = start(day) + heading
+        func clamp(_ offset: CGFloat) -> Int {
+            min(range.upperBound, range.lowerBound + max(0, Int(offset)))
+        }
+        // The full-width heading obscures the rows beneath it. Keep partially
+        // visible rows, but leave covered buttons out of the focus and AX trees.
+        let visibleTop = min(rect.maxY, rect.minY + pinnedHeight)
+        return clamp(floor((visibleTop - top) / rowHeight))..<clamp(ceil((rect.maxY - top) / rowHeight))
+    }
+
+    /// Preserve the first surviving conversation's position. A reader at the
+    /// top should see incoming mail immediately. A scrolled reader should not
+    /// lose their place when a day moves into or out of the date margin.
+    func anchoredTop(from old: InboxLayout, in rect: CGRect) -> CGFloat? {
+        guard rect.minY > 0 else { return nil }
+        var offsets = [MailKey: CGFloat]()
+        var day = old.day(at: rect.minY)
+        while day < old.days.count && old.start(day) < rect.maxY {
+            for index in old.visibleRows(day: day, in: rect) {
+                let key = old.days[day].rows[index].id
+                // Measure from the unobscured edge so repeated width changes
+                // cannot bring another row into view and move the anchor.
+                let y = old.origin(of: index, day: day) - rect.minY - old.pinnedHeight
+                let offset = pinnedHeight + (y < 0 ? y * rowHeight / old.rowHeight : y)
+                // Most updates leave the first visible row at the same index.
+                if offsets.isEmpty, days.indices.contains(day), days[day].rows.indices.contains(index),
+                   days[day].rows[index].id == key {
+                    return origin(of: index, day: day) - offset
+                }
+                offsets[key] = offset
+            }
+            day += 1
+        }
+        guard let firstOffset = offsets.values.min() else { return nil }
+        // The anchor itself may have been archived. Prefer the earliest visible
+        // survivor, even when an incoming message has reordered the page.
+        var best: (offset: CGFloat, top: CGFloat)?
+        for (day, group) in days.enumerated() {
+            for index in group.rows.indices {
+                guard let offset = offsets[group.rows[index].id], offset < (best?.offset ?? .infinity) else { continue }
+                best = (offset, origin(of: index, day: day) - offset)
+                if offset == firstOffset { return best?.top }
+            }
+        }
+        return best?.top
+    }
+
+    func reveal(_ index: Int, in rect: CGRect) -> CGFloat {
+        guard index > 0, let day = days.firstIndex(where: { $0.rows.indices.contains(index) }) else { return 0 }
+        let y = origin(of: index, day: day)
+        if y < rect.minY + heading {
+            let preceding = min(rowHeight, max(0, rect.height - heading - rowHeight))
+            return max(0, y - heading - preceding)
+        }
+        return max(rect.minY, y + rowHeight - rect.height)
+    }
+}
+
+private final class InboxDocument: NSView {
+    override var isFlipped: Bool { true }
+
+    // Pinned headings paint above the rows but precede them in reading order.
+    var readingOrder: [NSView] = []
+    override func accessibilityChildren() -> [Any]? {
+        NSAccessibility.unignoredChildren(from: readingOrder)
+    }
+}
+
+private final class InboxScroll: NSScrollView {
+    private let document = InboxDocument(frame: .zero)
+    private var page: InboxViewport?
+    private var displayed: InboxViewport?
+    private var columns: InboxColumns?
+    private var labels = [String: String]()
+    private var displayedLayout: InboxLayout?
+    private var rows = [MailKey: InboxRow]()
+    private var headings = [Date: NSHostingView<DayHeading>]()
+    private var footer: NSHostingView<InboxFooter>?
+    private var lastVisible: MailKey?
+    private var renderedBounds: NSRect?
+    private var rendering = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        drawsBackground = false
+        hasVerticalScroller = true
+        autohidesScrollers = true
+        automaticallyAdjustsContentInsets = false
+        documentView = document
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func reflectScrolledClipView(_ clipView: NSClipView) {
+        super.reflectScrolledClipView(clipView)
+        if clipView === contentView { refresh() }
+    }
+
+    override func layout() {
+        super.layout()
+        refresh()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        refresh()
+    }
+
+    func show(_ page: InboxViewport) {
+        self.page = page
+        renderedBounds = nil
+        refresh()
+    }
+
+    private func refresh() {
+        guard !rendering, let page, !isHiddenOrHasHiddenAncestor, !contentView.bounds.isEmpty,
+              renderedBounds != contentView.bounds else { return }
+        rendering = true
+        defer { rendering = false }
+        let width = contentView.bounds.width
+        let previous = displayed
+        let accountsChanged = previous?.accounts != page.accounts || previous?.accountId != page.accountId
+        if accountsChanged { labels = MailAccount.inboxLabels(page.accounts) }
+        if accountsChanged || document.frame.width != width || previous?.locale != page.locale {
+            columns = InboxColumns(width: width, locale: page.locale, unified: page.accountId == nil ? page.accounts : [])
+        }
+        guard let columns else { return }
+        let rowsChanged = previous?.rows != page.rows
+        let days = rowsChanged ? InboxDateGroup.group(page.rows) : displayedLayout?.days ?? []
+        let layout = InboxLayout(days: days, compact: page.compact, marginDates: columns.marginDates)
+        let priorBounds = renderedBounds ?? contentView.bounds
+        let footerHeight: CGFloat = page.more ? 68 : 0
+        let size = NSSize(width: width, height: max(contentView.bounds.height, layout.height + footerHeight + 28))
+        if document.frame.size != size { document.setFrameSize(size) }
+        var reveal: CGFloat?
+        if let previous, previous.query != page.query || previous.folder != page.folder {
+            reveal = 0
+        } else if previous?.selection != page.selection || previous?.accountId != page.accountId,
+                  let selection = page.selection, let index = page.rows.firstIndex(where: { $0.id == selection }) {
+            reveal = layout.reveal(index, in: contentView.bounds)
+        } else if let old = displayedLayout, previous?.accountId == page.accountId,
+                  rowsChanged || old.heading != layout.heading || old.rowHeight != layout.rowHeight {
+            reveal = layout.anchoredTop(from: old, in: priorBounds)
+        }
+        if let reveal {
+            let top = max(0, min(reveal, size.height - contentView.bounds.height))
+            if top != contentView.bounds.minY { contentView.scroll(to: NSPoint(x: 0, y: top)) }
+        }
+        displayed = page
+        displayedLayout = layout
+        let rect = contentView.bounds
+        renderedBounds = rect
+        render(page, layout: layout, columns: columns, rect: rect, footerHeight: footerHeight)
+    }
+
+    private func render(_ page: InboxViewport, layout: InboxLayout, columns: InboxColumns,
+                        rect: CGRect, footerHeight: CGFloat) {
+        let width = rect.width
+        let days = layout.days
+        // A stationary pointer need not generate a tracking event when a sync,
+        // archive or scroll moves a different conversation underneath it.
+        var pointer: NSPoint?
+        if let window, window.isVisible, NSApp.isActive {
+            let point = document.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            if rect.contains(point), point.y >= rect.minY + layout.pinnedHeight { pointer = point }
+        }
+        var sections = [(day: Int, range: Range<Int>)]()
+        var day = layout.day(at: rect.minY)
+        while day < days.count && layout.start(day) < rect.maxY {
+            sections.append((day, layout.visibleRows(day: day, in: rect)))
+            day += 1
+        }
+        // Keep controls for keys still on screen, including the first responder.
+        // Rebind only controls that just scrolled out or changed mailbox.
+        let keys = Set(sections.flatMap { $0.range.map { page.rows[$0].id } })
+        var spare = rows.keys.filter { !keys.contains($0) }.compactMap { rows.removeValue(forKey: $0) }
+        var order = [NSView]()
+        var paint = [NSView]()
+        var pinned = [NSView]()
+        for (day, range) in sections {
+            let group = days[day]
+            guard let first = group.rows.first else { continue }
+            let title = DayHeading(row: first, columns: columns, locale: page.locale)
+            let header = headings[group.id] ?? NSHostingView(rootView: title)
+            if header.rootView != title { header.rootView = title }
+            if header.superview == nil { header.sizingOptions = [] }
+            let height = columns.marginDates ? layout.rowHeight : layout.heading
+            let y = max(rect.minY, layout.start(day)) + (columns.marginDates ? layout.heading : 0)
+            let frame = CGRect(x: 0, y: min(y, layout.start(day + 1) - height),
+                               width: columns.marginDates ? columns.time - 6 : width, height: height)
+            if header.frame != frame { header.frame = frame }
+            headings[group.id] = header
+            order.append(header)
+            pinned.append(header)
+            for index in range {
+                let row = page.rows[index]
+                let view = rows[row.id] ?? spare.popLast() ?? InboxRow(frame: .zero)
+                let frame = NSRect(x: 0, y: layout.origin(of: index, day: day), width: width, height: layout.rowHeight)
+                if view.frame != frame { view.frame = frame }
+                view.show(TableEntry(model: page.model, row: row, columns: columns,
+                                     account: page.accounts.first { $0.id == row.accountId },
+                                     label: columns.accountWidth > 0 ? labels[row.accountId] : nil,
+                                     selecting: page.selecting, selected: !page.selecting && page.selection == row.id,
+                                     marked: page.marked.contains(row.id), enabled: page.enabled,
+                                     focused: page.selection == row.id && !page.editingSearch),
+                          hovered: pointer.map { frame.contains($0) } ?? false)
+                #if SPOKE_BENCHMARK
+                view.markFrame(first: index == 0, victim: page.victim, query: page.query)
+                #endif
+                rows[row.id] = view
+                order.append(view)
+                paint.append(view)
+            }
+        }
+        for view in spare { view.detach() }
+        let dates = Set(sections.map { days[$0.day].id })
+        headings = headings.filter { dates.contains($0.key) }
+        paint += pinned
+        if page.more, layout.height < rect.maxY {
+            let button = footer ?? NSHostingView(rootView: InboxFooter(model: page.model))
+            if button.superview == nil { button.sizingOptions = [] }
+            button.frame = CGRect(x: 0, y: layout.height, width: width, height: footerHeight)
+            footer = button
+            paint.append(button)
+            order.append(button)
+        } else {
+            footer = nil
+        }
+        document.readingOrder = order
+        if document.subviews != paint { document.subviews = paint }
+        let end = page.more ? page.rows.last?.id : nil
+        let visible = end.flatMap { keys.contains($0) ? $0 : nil }
+        if let visible, visible != lastVisible { page.model.reachedEnd(visible) }
+        lastVisible = visible
+    }
+}
+
+private struct InboxFooter: View {
+    let model: Workspace
+    var body: some View {
+        LoadOlderMail().environment(model).buttonStyle(.borderless)
+            .padding(24).frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct DayHeading: View, Equatable {
+    let row: MailRow
+    let columns: InboxColumns
+    let locale: Locale
+
+    var body: some View {
         if columns.marginDates {
             let calendar = Calendar.current
             let label = if calendar.isDateInToday(row.date) || calendar.isDateInYesterday(row.date) {
@@ -129,18 +478,13 @@ struct ConversationTable: View {
             } else {
                 row.date.formatted(.dateTime.locale(locale).year(.twoDigits).month(.twoDigits).day(.twoDigits))
             }
-            let height: CGFloat = compact ? 27 : 32
-            Color.clear.frame(height: 14)
-                .overlay(alignment: .bottomLeading) {
-                    Text(label)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(MailColor.secondary)
-                        .lineLimit(1).minimumScaleFactor(0.85)
-                        .frame(width: columns.time - columns.dateInset - 6, height: height, alignment: .leading)
-                        .padding(.leading, columns.dateInset)
-                        .offset(y: height)
-                        .accessibilityLabel(row.dayName).accessibilityAddTraits(.isHeader)
-                }
+            Text(label)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(MailColor.secondary)
+                .lineLimit(1).minimumScaleFactor(0.85)
+                .frame(width: columns.time - columns.dateInset - 6, alignment: .leading)
+                .padding(.leading, columns.dateInset)
+                .accessibilityLabel(row.dayName).accessibilityAddTraits(.isHeader)
                 .allowsHitTesting(false)
         } else {
             Text(row.dayName)
@@ -149,109 +493,27 @@ struct ConversationTable: View {
                 .accessibilityAddTraits(.isHeader)
                 .padding(.leading, columns.time + columns.clock.textInset)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: Self.headingHeight)
+                .frame(maxHeight: .infinity)
                 .background(MailColor.paper)
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            CoverageNotice()
-            if model.rows.isEmpty && !model.fetching {
-                Text(model.query.isEmpty ? "No conversations" : "No local matches")
-                    .font(.title3).foregroundStyle(MailColor.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                GeometryReader { g in
-                    let width = g.size.width
-                    let columns = InboxColumns(width: width, locale: locale, unified: model.accountId == nil ? model.accounts : [])
-                    let labels = MailAccount.inboxLabels(model.accounts)
-                    ScrollViewReader { scroll in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                                ForEach(InboxDateGroup.group(model.rows)) { group in
-                                    Section {
-                                        ForEach(group.rows) { row in
-                                            TableEntry(row: row, compact: compact, columns: columns,
-                                                       account: model.accounts.first { $0.id == row.accountId },
-                                                       label: columns.accountWidth > 0 ? labels[row.accountId] : nil,
-                                                       selecting: model.selecting,
-                                                       selected: !model.selecting && model.selection == row.id,
-                                                       marked: model.marked.contains(row.id))
-                                                .equatable()
-                                                #if SPOKE_BENCHMARK
-                                                .background {
-                                                    let first = model.rows.first?.id == row.id
-                                                    if first || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, model.query, first: first)) }
-                                                }
-                                                #endif
-                                                .id(row.id)
-                                                .onAppear {
-                                                    if row.id == model.rows.last?.id && model.more && !model.fetching {
-                                                        model.loadMore()
-                                                    }
-                                                }
-                                        }
-                                    } header: {
-                                        if let first = group.rows.first {
-                                            dateHeading(first, columns)
-                                        }
-                                    }
-                                }
-                                if model.more {
-                                    LoadOlderMail().buttonStyle(.borderless).padding(24)
-                                }
-                            }
-                            .frame(width: width, alignment: .leading)
-                            .padding(.bottom, 28)
-                            .frame(maxWidth: .infinity)
-                        }
-                        .onChange(of: model.selection) { previous, selection in
-                            guard let selection else { return }
-                            // The pinned heading covers the top of the viewport.
-                            // Keep the preceding line in view when walking back up.
-                            if selection == model.rows.first?.id {
-                                scroll.scrollTo(selection, anchor: .bottom)
-                            } else if let previous,
-                               let from = model.rows.firstIndex(where: { $0.id == previous }),
-                               let to = model.rows.firstIndex(where: { $0.id == selection }),
-                               to > 0, to < from {
-                                scroll.scrollTo(model.rows[to - 1].id)
-                            } else {
-                                scroll.scrollTo(selection)
-                            }
-                        }
-                        .onChange(of: model.rows.first?.id) {
-                            if !model.query.isEmpty, let key = model.rows.first?.id { scroll.scrollTo(key, anchor: .bottom) }
-                        }
-                    }
-                }
-            }
-            if model.selecting || !model.marked.isEmpty { SelectionTools() }
         }
     }
 }
 
-private struct TableEntry: View, Equatable {
-    @Environment(Workspace.self) private var model
+@MainActor
+private struct TableEntry {
+    let model: Workspace
     let row: MailRow
-    let compact: Bool
     let columns: InboxColumns
     let account: MailAccount?
     let label: String?
     private var clock: ConversationLine.ClockColumn { columns.clock }
-    let selecting, selected, marked: Bool
-    @State private var hover = false
+    let selecting, selected, marked, enabled, focused: Bool
 
-    // Moving the keyboard selection should only redraw the two affected rows.
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.selected == rhs.selected && lhs.marked == rhs.marked
-            && lhs.selecting == rhs.selecting && lhs.compact == rhs.compact
-            && lhs.label == rhs.label && lhs.columns == rhs.columns
-            && lhs.account == rhs.account && lhs.row == rhs.row
+    func matches(_ other: Self) -> Bool {
+        model === other.model && selected == other.selected && focused == other.focused && marked == other.marked
+            && selecting == other.selecting && enabled == other.enabled && label == other.label
+            && columns == other.columns && account == other.account && row == other.row
     }
-
-    private var height: CGFloat { compact ? 27 : 32 }
 
     private var rowTitle: String {
         let subject = row.subject.isEmpty ? "(No subject)" : row.subject
@@ -269,82 +531,16 @@ private struct TableEntry: View, Equatable {
         return flags.joined(separator: ", ")
     }
 
-    private func entry(tools: Bool, checkbox: Bool) -> some View {
-        Button(action: open) {
-            ConversationLine(content: .init(row: row, clock: clock, time: row.date.formatted(clock.format),
-                                            account: label,
-                                            senderWidth: columns.senderWidth, accountWidth: columns.accountWidth,
-                                            showTools: tools, showCheckbox: checkbox))
-                .allowsHitTesting(false)
-                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(account?.email ?? row.sender)
-        .accessibilityIdentifier("thread." + row.accountId + "." + row.threadId)
-        .accessibilityLabel(rowTitle)
-        .accessibilityValue(rowStatus)
-        .accessibilityAddTraits(marked || selected ? .isSelected : [])
-        .accessibilityAction(named: Text(marked ? "Deselect" : "Select")) { mark() }
-        .accessibilityAction(named: "Archive") { SwipeCommand.archive.run(row, in: model) }
-        .accessibilityAction(named: Text(row.unread ? "Mark read" : "Mark unread")) { SwipeCommand.read.run(row, in: model) }
-        .accessibilityAction(named: "Snooze") { SwipeCommand.snooze.run(row, in: model) }
+    func line(tools: Bool, checkbox: Bool) -> ConversationLine {
+        ConversationLine(content: .init(row: row, clock: clock, time: row.date.formatted(clock.format),
+                                        account: label, senderWidth: columns.senderWidth,
+                                        accountWidth: columns.accountWidth, showTools: tools, showCheckbox: checkbox),
+                         title: rowTitle, status: rowStatus, help: account?.email ?? row.sender,
+                         selected: selected, marked: marked, open: open, mark: mark,
+                         run: { $0.run(row, in: model) })
     }
 
-    var body: some View {
-        let tools = hover && !selecting
-        let checkbox = selecting || marked || hover
-        ZStack {
-            entry(tools: tools, checkbox: checkbox)
-            if checkbox {
-                Button(action: mark) {
-                    Image(systemName: marked ? "checkmark.square.fill" : "square")
-                        .font(.system(size: 13)).foregroundStyle(marked ? MailColor.focus : MailColor.secondary)
-                        .frame(width: 26, height: height).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).accessibilityLabel((marked ? "Deselect " : "Select ") + row.sender)
-                .padding(.leading, clock.checkbox).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if tools {
-                HStack(spacing: 0) {
-                    tool(.read, row.unread ? "Mark read" : "Mark unread")
-                    tool(.star, row.starred ? "Remove star" : "Star")
-                    tool(.snooze, "Snooze")
-                    tool(.archive, "Archive")
-                }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-            }
-        }
-        .frame(height: height)
-        .padding(.leading, columns.leading)
-        .padding(.trailing, columns.trailing)
-        .lineLimit(1)
-        .contentShape(Rectangle())
-        .background {
-            if selected || marked {
-                MailColor.inboxSelection.padding(.leading, columns.marginDates ? columns.leading : 0)
-            }
-        }
-        .overlay(alignment: .leading) {
-            if selected {
-                Rectangle().fill(MailColor.ink).frame(width: 3, height: height)
-                    .padding(.leading, columns.marginDates ? columns.leading : 0)
-                    .allowsHitTesting(false).accessibilityHidden(true)
-            }
-        }
-        .onHover { hover = $0 }
-        .contextMenu {
-            Button(marked ? "Deselect" : "Select") { mark() }
-            Button("Open") { model.open(row.id); model.readSelection() }
-            Divider()
-            ForEach(SwipeCommand.allCases) { item in
-                Button { item.run(row, in: model) } label: { Label(item.title, systemImage: item.icon(row)) }
-            }
-            Button("Move to Inbox") { model.perform(.restore, label: "Moved to Inbox", on: [row.id]) }
-        }
-    }
-
-    private func mark() {
+    func mark() {
         if !model.marked.insert(row.id).inserted { model.marked.remove(row.id) }
     }
 
@@ -359,11 +555,202 @@ private struct TableEntry: View, Equatable {
         model.readSelection()
     }
 
+    func menu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(InboxAction(marked ? "Deselect" : "Select", run: mark))
+        menu.addItem(InboxAction("Open") { model.open(row.id); model.readSelection() })
+        menu.addItem(.separator())
+        for action in SwipeCommand.allCases {
+            let item = InboxAction(action.title) { action.run(row, in: model) }
+            item.image = NSImage(systemSymbolName: action.icon(row), accessibilityDescription: nil)
+            menu.addItem(item)
+        }
+        menu.addItem(InboxAction("Move to Inbox") {
+            model.perform(.restore, label: "Moved to Inbox", on: [row.id])
+        })
+        return menu
+    }
+}
+
+private final class InboxAction: NSMenuItem {
+    private let run: () -> Void
+
+    init(_ name: String, run: @escaping () -> Void) {
+        self.run = run
+        super.init(title: name, action: #selector(invoke), keyEquivalent: "")
+        target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError() }
+
+    @objc private func invoke() { run() }
+}
+
+private struct InboxControls: View {
+    let entry: TableEntry
+    let tools: Bool
+    private var row: MailRow { entry.row }
+    private var marked: Bool { entry.marked }
+
+    var body: some View {
+        ZStack {
+            Button(action: entry.mark) {
+                Image(systemName: marked ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 13)).foregroundStyle(marked ? MailColor.focus : MailColor.secondary)
+                    .frame(width: 26).frame(maxHeight: .infinity).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).accessibilityLabel((marked ? "Deselect " : "Select ") + row.sender)
+            .padding(.leading, entry.columns.clock.checkbox).frame(maxWidth: .infinity, alignment: .leading)
+            if tools {
+                HStack(spacing: 0) {
+                    tool(.read, row.unread ? "Mark read" : "Mark unread")
+                    tool(.star, row.starred ? "Remove star" : "Star")
+                    tool(.snooze, "Snooze")
+                    tool(.archive, "Archive")
+                }
+                .padding(.trailing, entry.columns.accountWidth)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+        .disabled(!entry.enabled)
+    }
+
     private func tool(_ action: SwipeCommand, _ label: String) -> some View {
-        Button { action.run(row, in: model) } label: {
+        Button { action.run(row, in: entry.model) } label: {
             Image(systemName: action.icon(row)).font(.system(size: 13))
-                .frame(width: 29, height: 27).contentShape(Rectangle())
+                .frame(width: InboxColumns.toolWidth, height: 27).contentShape(Rectangle())
         }.buttonStyle(QuietButton()).accessibilityLabel(label).help(label)
     }
+}
+
+private final class InboxRow: NSView {
+    private let button = ConversationLine.RowButton(frame: .zero)
+    private var controls: NSHostingView<InboxControls>?
+    private var entry: TableEntry?
+    private var hover = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        addSubview(button)
+        button.autoresizingMask = [.width, .height]
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func mouseEntered(with event: NSEvent) { setHover(true) }
+    override func mouseExited(with event: NSEvent) { setHover(false) }
+
+    private func setHover(_ value: Bool) {
+        guard hover != value else { return }
+        hover = value
+        update()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let entry, entry.enabled else { return nil }
+        return entry.menu()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard frame.contains(point), !isHidden, let entry else { return nil }
+        let local = convert(point, from: superview)
+        if let controls {
+            let x = local.x - controls.frame.minX
+            let check = entry.columns.clock.checkbox
+            if (check..<(check + 26)).contains(x) ||
+                (controls.rootView.tools && entry.columns.hoverActions(in: controls.frame.width).contains(x)) {
+                return controls.hitTest(local)
+            }
+        }
+        return button.hitTest(local) ?? self
+    }
+
+    func detach() {
+        if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: self) {
+            window?.makeFirstResponder(nil)
+        }
+        button.invalidateActions()
+        hover = false
+        entry = nil
+    }
+
+    func show(_ next: TableEntry, hovered: Bool) {
+        if entry?.matches(next) == true {
+            setHover(hovered)
+            return
+        }
+        if let entry, entry.row.id != next.row.id { detach() }
+        hover = hovered
+        entry = next
+        let columns = next.columns
+        let frame = NSRect(x: columns.leading, y: 0, width: max(0, bounds.width - columns.leading - columns.trailing),
+                           height: bounds.height)
+        if button.frame != frame { button.frame = frame }
+        button.isEnabled = next.enabled
+        needsDisplay = true
+        update()
+    }
+
+    private func update() {
+        guard let entry else { return }
+        let tools = hover && !entry.selecting
+        let checkbox = hover || entry.marked || entry.selecting
+        button.show(entry.line(tools: tools, checkbox: checkbox))
+        if checkbox {
+            let content = InboxControls(entry: entry, tools: tools)
+            if let controls {
+                controls.rootView = content
+                controls.frame = button.frame
+            } else {
+                let view = NSHostingView(rootView: content)
+                view.sizingOptions = []
+                view.frame = button.frame
+                view.autoresizingMask = [.width, .height]
+                addSubview(view)
+                controls = view
+            }
+        } else {
+            controls?.removeFromSuperview()
+            controls = nil
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let entry, entry.selected || entry.marked else { return }
+        let inset = entry.columns.marginDates ? entry.columns.leading : 0
+        NSColor(MailColor.inboxSelection).setFill()
+        NSRect(x: inset, y: 0, width: bounds.width - inset, height: bounds.height).fill()
+        if entry.selected && entry.focused {
+            NSColor(MailColor.ink).setFill()
+            NSRect(x: inset, y: 0, width: 3, height: bounds.height).fill()
+        }
+    }
+
+    #if SPOKE_BENCHMARK
+    private var marker: NSHostingView<BenchmarkMarker>?
+
+    func markFrame(first: Bool, victim: MailKey?, query: String) {
+        guard let key = entry?.row.id, first || victim == key else {
+            marker?.removeFromSuperview()
+            marker = nil
+            return
+        }
+        let content = BenchmarkMarker(.row(key, query, first: first))
+        if let marker {
+            if marker.rootView.content != content.content { marker.rootView = content }
+        } else {
+            let view = NSHostingView(rootView: content)
+            view.sizingOptions = []
+            view.frame = bounds
+            view.autoresizingMask = [.width, .height]
+            addSubview(view, positioned: .below, relativeTo: button)
+            marker = view
+        }
+    }
+    #endif
 }
 #endif

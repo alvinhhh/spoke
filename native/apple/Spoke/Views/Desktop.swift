@@ -53,7 +53,10 @@ struct DesktopMail: View {
             }
         }
         .onChange(of: model.selection) { if model.selection == nil { model.readerPresented = false } }
-        .onChange(of: split) { model.readerPresented = false }
+        .onChange(of: split, initial: true) { old, value in
+            model.showsSplitReader = value
+            if old != value { model.readerPresented = false }
+        }
     }
 
     private func navigation(_ reading: Bool) -> some View {
@@ -136,8 +139,8 @@ struct DesktopMail: View {
 
     private func activateSearch() {
         model.readerPresented = false
-        activatingSearch = true
-        searching = true
+        if activatingSearch { searching = true }
+        else { activatingSearch = true }
     }
 
     private var searchField: some View {
@@ -151,11 +154,17 @@ struct DesktopMail: View {
                           prompt: Text("Search").foregroundColor(MailColor.secondary))
                     .textFieldStyle(.plain).focused($searching).font(.system(size: 13))
                     .accessibilityIdentifier("mail.search")
-                    .onAppear { searching = true }
+                    // The mouse-up on the replaced button can otherwise
+                    // reclaim first responder after the field appears.
+                    .task {
+                        await Task.yield()
+                        guard !Task.isCancelled, activatingSearch else { return }
+                        searching = true
+                    }
                     .onSubmit { searching = false }
                     .onExitCommand { model.search(""); searching = false }
             } else {
-                Button(action: activateSearch) {
+                Button { MailCommand.search.run(in: model) } label: {
                     HStack(spacing: 5) {
                         if model.query.isEmpty { KeyCap("/") }
                         Text(model.query.isEmpty ? "Search" : model.query)
@@ -179,8 +188,14 @@ struct DesktopMail: View {
         .padding(.horizontal, 8).frame(width: activatingSearch || !model.query.isEmpty ? 272 : 74, height: 26)
         .background(activatingSearch || !model.query.isEmpty ? MailColor.field : .clear, in: RoundedRectangle(cornerRadius: 6))
         .overlay { RoundedRectangle(cornerRadius: 7).stroke(searching ? MailColor.focus : .clear, lineWidth: 1).allowsHitTesting(false) }
-        .contentShape(Rectangle()).onTapGesture { if !activatingSearch { activateSearch() } }
-        .onChange(of: searching) { if !searching { activatingSearch = false } }
+        .contentShape(Rectangle()).onTapGesture {
+            if !activatingSearch { MailCommand.search.run(in: model) }
+        }
+        .onChange(of: searching) {
+            model.editingSearch = searching
+            if !searching { activatingSearch = false }
+        }
+        .onDisappear { model.editingSearch = false }
     }
 
     private func icon(_ name: String, _ symbol: String, perform: @escaping () -> Void) -> some View {
@@ -195,20 +210,36 @@ struct DesktopMail: View {
             Text("Sample inbox").font(.system(size: 11)).foregroundStyle(MailColor.secondary)
                 .opacity(model.isSample ? 1 : 0).accessibilityHidden(!model.isSample)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if reading {
-                Group {
-                    hint("R", "Reply") { MailCommand.reply.run(in: model) }.accessibilityIdentifier("reply")
-                    hint("⇧R", "Reply all") { MailCommand.replyAll.run(in: model) }.accessibilityIdentifier("replyAll")
-                    hint("F", "Forward") { MailCommand.forward.run(in: model) }.accessibilityIdentifier("forward")
-                }
-                .disabled(model.working || !MailCommand.reply.available(in: model))
+            if searching {
+                hint("↩", "Results") { searching = false }
+                hint("Esc", "Close search") { model.search(""); searching = false }
+            } else if model.rows.isEmpty && !model.query.isEmpty {
+                hint("/", "Edit search") { activateSearch() }
+                hint("Esc", "Close search") { model.search("") }
             } else {
-                hint("J", "Next") { model.step(1) }
-                hint("K", "Previous") { model.step(-1) }
-                hint("↩", "Open") { model.readSelection() }
+                if reading {
+                    Group {
+                        hint("R", "Reply") { MailCommand.reply.run(in: model) }.accessibilityIdentifier("reply")
+                        hint("⇧R", "Reply all") { MailCommand.replyAll.run(in: model) }.accessibilityIdentifier("replyAll")
+                        hint("F", "Forward") { MailCommand.forward.run(in: model) }.accessibilityIdentifier("forward")
+                    }
+                    .disabled(model.working || !MailCommand.reply.available(in: model))
+                } else {
+                    hint("J", "Next") { model.step(1) }
+                    hint("K", "Previous") { model.step(-1) }
+                    if split {
+                        hint("R", "Reply") { MailCommand.reply.run(in: model) }
+                            .disabled(!MailCommand.reply.available(in: model))
+                    } else {
+                        hint("↩", "Open") { model.readSelection() }
+                    }
+                }
+                hint("E", "Archive") { MailCommand.archive.run(in: model) }
+                hint("H", "Snooze") { MailCommand.snooze.run(in: model) }
+                if !reading && !model.query.isEmpty {
+                    hint("Esc", "Close search") { model.search("") }
+                }
             }
-            hint("E", "Archive") { MailCommand.archive.run(in: model) }
-            hint("H", "Snooze") { MailCommand.snooze.run(in: model) }
             HStack(spacing: 16) {
                 hint("⌘K", "Commands") { model.sheet = .commands }
                 Button { showShortcuts = false } label: {

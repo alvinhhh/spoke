@@ -13,6 +13,13 @@ struct InboxColumns: Equatable {
     var marginDates: Bool { leading >= 66 }
     var dateInset: CGFloat { max(12, leading - 55) }
     var subject: CGFloat { sender + senderWidth + afterSender }
+    static let toolWidth: CGFloat = 29
+    static let toolsWidth = toolWidth * 4
+
+    func hoverActions(in width: CGFloat) -> Range<CGFloat> {
+        let edge = max(0, width - accountWidth)
+        return max(0, edge - Self.toolsWidth)..<edge
+    }
     static let gap: CGFloat = 16
 
     init(width: CGFloat, locale: Locale, unified: [MailAccount] = []) {
@@ -39,13 +46,15 @@ extension EnvironmentValues {
     }
 }
 
-/// One baseline for the text columns. The enclosing SwiftUI button owns
-/// keyboard focus, the accessibility label, the menu and all mouse actions.
-struct ConversationLine: NSViewRepresentable {
+/// One AppKit button per visible conversation. It owns keyboard focus and
+/// accessibility, and its text columns share a single baseline.
+@MainActor
+struct ConversationLine {
     /// A clock can start with a day period or end with one. Keep its full label and
     /// the hit area of the checkbox clear of the gutter in both cases.
     struct ClockColumn: Equatable {
         static let inset: CGFloat = 12
+        fileprivate static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
         let format: Date.FormatStyle
         let width: CGFloat
         let textInset: CGFloat
@@ -58,7 +67,7 @@ struct ConversationLine: NSViewRepresentable {
             format = style
             let widths = [11, 23].compactMap { hour -> CGFloat? in
                 guard let sample = calendar.date(bySettingHour: hour, minute: 59, second: 0, of: Date()) else { return nil }
-                return (sample.formatted(style) as NSString).size(withAttributes: [.font: Line.timeFont]).width
+                return (sample.formatted(style) as NSString).size(withAttributes: [.font: Self.timeFont]).width
             }
             let textWidth = ceil(widths.max() ?? 54)
             width = max(40, textWidth + 2)
@@ -76,15 +85,72 @@ struct ConversationLine: NSViewRepresentable {
     }
 
     let content: Content
+    let title, status, help: String
+    let selected, marked: Bool
+    var open: () -> Void
+    var mark: () -> Void
+    var run: (SwipeCommand) -> Void
 
-    func makeNSView(context: Context) -> Line {
+    final class RowButton: NSButton {
         let line = Line(frame: .zero)
-        line.setAccessibilityElement(false)
-        return line
-    }
+        private var entry: ConversationLine?
+        private var actionVersion = 0
 
-    func updateNSView(_ line: Line, context: Context) {
-        line.content = content
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            isBordered = false
+            title = ""
+            target = self
+            action = #selector(activate)
+            line.setAccessibilityElement(false)
+            line.frame = bounds
+            line.autoresizingMask = [.width, .height]
+            addSubview(line)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        @objc private func activate() { entry?.open() }
+
+        override func menu(for event: NSEvent) -> NSMenu? { superview?.menu(for: event) }
+
+        func invalidateActions() {
+            actionVersion &+= 1
+            entry = nil
+            setAccessibilityCustomActions([])
+        }
+
+        func show(_ next: ConversationLine) {
+            let previous = entry
+            entry = next
+            line.content = next.content
+            if previous?.help != next.help { toolTip = next.help }
+            if previous?.title != next.title { setAccessibilityLabel(next.title) }
+            if previous?.status != next.status { setAccessibilityValueDescription(next.status) }
+            setAccessibilitySelected(next.marked || next.selected)
+            let row = next.content.row
+            if previous?.content.row.id != row.id {
+                setAccessibilityIdentifier("thread." + row.accountId + "." + row.threadId)
+            }
+            guard previous?.content.row.id != row.id || previous?.marked != next.marked ||
+                  previous?.content.row.unread != row.unread else { return }
+            actionVersion &+= 1
+            let version = actionVersion
+            func action(_ name: String, _ perform: @escaping (ConversationLine) -> Void) -> NSAccessibilityCustomAction {
+                return NSAccessibilityCustomAction(name: name) { [weak self] in
+                    guard let self, self.isEnabled, self.actionVersion == version, let entry = self.entry else { return false }
+                    perform(entry)
+                    return true
+                }
+            }
+            setAccessibilityCustomActions([
+                action(next.marked ? "Deselect" : "Select") { $0.mark() },
+                action("Archive") { $0.run(.archive) },
+                action(row.unread ? "Mark read" : "Mark unread") { $0.run(.read) },
+                action("Snooze") { $0.run(.snooze) }
+            ])
+        }
     }
 
     final class Line: NSView {
@@ -101,7 +167,6 @@ struct ConversationLine: NSViewRepresentable {
             needsDisplay = true
         }
 
-        fileprivate static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
         private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         private static let metadataFont = NSFont.systemFont(ofSize: 11.5)
         private static let previewFont = NSFont.systemFont(ofSize: 12.5)
@@ -181,7 +246,7 @@ struct ConversationLine: NSViewRepresentable {
                 ])
             }
 
-            text(content.time, ClockColumn.inset, content.clock.width, Self.timeFont, Self.muted, Self.right)
+            text(content.time, ClockColumn.inset, content.clock.width, ClockColumn.timeFont, Self.muted, Self.right)
             if row.unread && !content.showCheckbox {
                 Self.focus.setFill()
                 NSBezierPath(ovalIn: NSRect(x: content.clock.checkbox + 10, y: bounds.midY - 3, width: 6, height: 6)).fill()
@@ -199,14 +264,14 @@ struct ConversationLine: NSViewRepresentable {
             text(row.sender, senderX, senderWidth, senderFont, color)
 
             // The subject stays put across mailboxes, with one right-aligned
-            // account column after the clip and star. Hover actions use its space.
+            // account column. Keep the identity visible while acting on a row.
             var start = senderX + content.senderWidth + InboxColumns.gap
             let slot: CGFloat = 21
             let marksEnd = bounds.maxX - content.accountWidth
+            if let account = content.account, content.accountWidth > 0 {
+                text(account, marksEnd + 8, content.accountWidth - 8, Self.metadataFont, Self.secondary, Self.address)
+            }
             if !content.showTools {
-                if let account = content.account, content.accountWidth > 0 {
-                    text(account, marksEnd + 8, content.accountWidth - 8, Self.metadataFont, Self.secondary, Self.address)
-                }
                 func accessory(_ image: NSImage?, offset: CGFloat) {
                     guard let image else { return }
                     let rect = NSRect(x: (marksEnd - offset - image.size.width * 0.5).rounded(),
@@ -218,7 +283,8 @@ struct ConversationLine: NSViewRepresentable {
                 if row.hasAttachments { accessory(Self.attachment, offset: slot * 1.5) }
             }
 
-            let right = content.showTools ? bounds.maxX - 122 : marksEnd - slot * 2 - 6
+            let icons = row.hasAttachments ? slot * 2 : (row.starred ? slot : 0)
+            let right = marksEnd - (content.showTools ? InboxColumns.toolsWidth : icons) - 6
             if row.hasDraft == true {
                 let label = "Draft"
                 let width = ceil((label as NSString).size(withAttributes: [.font: Self.draft]).width)

@@ -273,6 +273,275 @@ final class SuggestionSessionTests: XCTestCase {
     }
 }
 
+/// Editing a suggestion before it is accepted. All drafts and checks here are made up.
+@MainActor
+final class SuggestionEditingTests: XCTestCase {
+    private static let kept = "\r\n\r\n-- \nSam\u{308}\t \n\n> USD 650? \n"
+    private var session: SuggestionSession!
+
+    override func setUp() async throws { session = SuggestionSession() }
+
+    /// Checks that end only when the test says so, even if they were canceled.
+    @MainActor private final class Checker {
+        private(set) var calls: [(id: UUID, input: SuggestionReviewInput, text: String)] = []
+        private var waiting: [Int: CheckedContinuation<[String], Error>] = [:]
+
+        func check(_ id: UUID, _ input: SuggestionReviewInput, _ text: String) async throws -> [String] {
+            calls.append((id, input, text))
+            let index = calls.count - 1
+            return try await withCheckedThrowingContinuation { waiting[index] = $0 }
+        }
+        func finish(_ index: Int, _ result: Result<[String], Error> = .success([])) {
+            waiting.removeValue(forKey: index)?.resume(with: result)
+        }
+    }
+
+    private struct Refused: Error {}
+
+    private func wait(
+        until condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line
+    ) async {
+        let deadline = Date().addingTimeInterval(2)
+        while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertTrue(condition(), "Timed out", file: file, line: line)
+    }
+
+    /// Long enough for a late result to do harm.
+    private func settle() async { try? await Task.sleep(for: .milliseconds(20)) }
+
+    private func reply(_ own: String = "Mine.") -> ComposeDraft {
+        ComposeDraft(id: "d1", accountId: "work", threadId: "t1", to: "dana@example.com", body: own + Self.kept)
+    }
+
+    private func suggest(_ message: String, for draft: ComposeDraft) async throws {
+        let split = try XCTUnwrap(DraftSplit(of: draft.body, message: message, text: message + Self.kept))
+        session.start(SuggestionRequest(draft: draft, threadVersion: "v1", action: .shorten, instruction: "")) { _ in
+            AsyncThrowingStream {
+                $0.yield(.split(split))
+                $0.yield(.question("Old note"))
+                $0.finish()
+            }
+        }
+        await wait { self.session.phase == .ready }
+    }
+
+    private func input(_ draft: ComposeDraft, _ version: String = "v1") -> SuggestionReviewInput {
+        SuggestionReviewInput(draft: draft, threadVersion: version)
+    }
+
+    private func preview(_ draft: ComposeDraft, _ version: String = "v1") -> String? {
+        session.preview(.replaceMessage, into: draft, reviewedMessage: "Mine.", threadVersion: version)
+    }
+
+    private func edit(_ text: String, _ draft: ComposeDraft, _ checker: Checker, after delay: Duration = .zero) {
+        guard let editor = session.editID else { return XCTFail("No active editor") }
+        session.edit(text, editor: editor, for: input(draft), after: delay, using: checker.check)
+    }
+
+    func testAnEditIsAcceptedOnlyAfterDoneAndItsCheck() async throws {
+        var draft = reply()
+        let before = draft.body, checker = Checker()
+        try await suggest("Suggested", for: draft)
+        session.beginEditing()
+        XCTAssertFalse(session.isAcceptable, "Opening the editor blocks every way to accept")
+        XCTAssertNil(preview(draft))
+
+        edit("Edited", draft, checker)
+        XCTAssertEqual(session.editCheck, .checking)
+        XCTAssertEqual(session.questions, [], "Notes about the old text are gone")
+        await wait { checker.calls.count == 1 }
+        session.finishEditing()
+        XCTAssertTrue(session.isReviewable)
+        XCTAssertNil(session.accept(.replaceMessage, into: draft, reviewedMessage: "Mine.", threadVersion: "v1"))
+
+        checker.finish(0, .success(["Check the amount", "Check the amount"]))
+        await wait { self.session.isAcceptable }
+        XCTAssertEqual(session.questions, ["Check the amount"])
+        XCTAssertEqual(draft.body, before)
+        let body = try XCTUnwrap(session.accept(
+            .replaceMessage, into: draft, reviewedMessage: "Mine.", threadVersion: "v1"))
+        XCTAssertEqual(Array(body.utf8), Array(("Edited" + Self.kept).utf8))
+        XCTAssertFalse(session.isEdited)
+        draft.body = body
+        XCTAssertEqual(session.undoAcceptance(in: draft).map { Array($0.utf8) }, Array(before.utf8))
+    }
+
+    func testComparisonIncludesTheExactNewlinesThatWillBeApplied() async throws {
+        let draft = reply(), checker = Checker()
+        try await suggest("Suggested", for: draft)
+        session.beginEditing()
+        edit("Mine.\n", draft, checker)
+        session.finishEditing()
+        await wait { checker.calls.count == 1 }
+        checker.finish(0)
+        await wait { self.session.isAcceptable }
+        XCTAssertEqual(session.reviewText, "Mine.\n")
+        XCTAssertEqual(preview(draft), session.reviewText + Self.kept)
+        let comparison = SuggestionComparison(original: "Mine.", suggestion: session.reviewText)
+        XCTAssertNotEqual(comparison.blocks, [.same("Mine.")])
+    }
+
+    func testUndoOnlyAcceptsTheSameAccountAndExactAppliedBytes() {
+        var current = reply()
+        let before = current.body
+        session.accepted("Caf\u{e9}", into: current)
+        current.body = "Cafe\u{301}"
+        XCTAssertNil(session.undoAcceptance(in: current))
+        current.body = "Caf\u{e9}"
+        let other = ComposeDraft(id: current.id, accountId: "personal", body: current.body)
+        XCTAssertNil(session.undoAcceptance(in: other))
+        XCTAssertEqual(session.undoAcceptance(in: current), before)
+    }
+
+    func testDoneWithoutAChangeNeedsNoCheck() async throws {
+        let draft = reply(), checker = Checker()
+        try await suggest("Suggested", for: draft)
+        session.beginEditing()
+        edit("Suggested", draft, checker)
+        session.finishEditing()
+        XCTAssertFalse(session.isEdited)
+        XCTAssertEqual(session.questions, ["Old note"])
+        XCTAssertEqual(preview(draft), "Suggested" + Self.kept)
+        XCTAssertTrue(checker.calls.isEmpty)
+    }
+
+    func testTypingChecksOnlyTheLastTextAndLateAnswersAreIgnored() async throws {
+        let draft = reply(), checker = Checker()
+        try await suggest("Suggested", for: draft)
+        session.beginEditing()
+        edit("E", draft, checker, after: .seconds(30))
+        edit("Ed", draft, checker, after: .seconds(30))
+        edit("First", draft, checker)
+        await wait { checker.calls.count == 1 }
+        edit("Second", draft, checker)
+        await wait { checker.calls.count == 2 }
+        XCTAssertEqual(checker.calls.map(\.text), ["First", "Second"])
+
+        session.finishEditing()
+        checker.finish(0, .success(["Late"]))
+        await settle()
+        XCTAssertEqual(session.editCheck, .checking)
+        XCTAssertNil(preview(draft))
+        checker.finish(1)
+        await wait { self.session.isAcceptable }
+        XCTAssertEqual(session.questions, [])
+        XCTAssertEqual(preview(draft), "Second" + Self.kept)
+    }
+
+    func testALateAnswerCannotChangeALaterSuggestion() async throws {
+        let draft = reply()
+        for result in [Result<[String], Error>.success(["Late"]), .failure(Refused())] {
+            let checker = Checker()
+            try await suggest("First", for: draft)
+            session.beginEditing()
+            edit("Edited", draft, checker)
+            await wait { checker.calls.count == 1 }
+
+            let first = try XCTUnwrap(session.editID)
+            session.clear()
+            try await suggest("Second", for: draft)
+            session.beginEditing()
+            checker.finish(0, result)
+            await settle()
+            session.edit("From the old editor", editor: first, for: input(draft), using: checker.check)
+            XCTAssertTrue(session.isEditing)
+            session.finishEditing()
+            XCTAssertEqual(session.text, "Second")
+            XCTAssertEqual(session.questions, ["Old note"])
+            XCTAssertEqual(session.editCheck, .passed)
+            XCTAssertFalse(session.isEditing)
+            XCTAssertEqual(preview(draft), "Second" + Self.kept)
+        }
+    }
+
+    func testAFailedCheckKeepsTheEditAndCanBeRepeated() async throws {
+        let draft = reply(), checker = Checker()
+        try await suggest("Suggested", for: draft)
+        session.beginEditing()
+        edit("Edited", draft, checker)
+        session.finishEditing()
+        await wait { checker.calls.count == 1 }
+        checker.finish(0, .failure(Refused()))
+        await wait { self.session.editCheck == .failed }
+        XCTAssertEqual(session.text, "Edited")
+        XCTAssertTrue(session.isReviewable)
+        XCTAssertNil(preview(draft))
+
+        session.recheck(for: input(draft), after: .zero, using: checker.check)
+        await wait { checker.calls.count == 2 }
+        checker.finish(1)
+        await wait { self.session.isAcceptable }
+        XCTAssertEqual(preview(draft), "Edited" + Self.kept)
+    }
+
+    func testACheckIsGoodForOneDraftAndThread() async throws {
+        let draft = reply(), checker = Checker()
+        try await suggest("Suggested", for: draft)
+        session.beginEditing()
+        edit("See the attached file", draft, checker)
+        session.finishEditing()
+        await wait { checker.calls.count == 1 }
+        checker.finish(0)
+        await wait { self.session.isAcceptable }
+
+        var other = draft
+        other.cc = "sam@example.com"
+        XCTAssertNil(preview(other))
+        other = draft
+        other.body = "Mine, changed." + Self.kept
+        XCTAssertNil(preview(other))
+        XCTAssertNil(preview(draft, "v2"))
+        XCTAssertNotNil(preview(draft))
+
+        // Nothing is asked about a draft that the suggestion no longer fits.
+        session.recheck(for: input(other), after: .zero, using: checker.check)
+        XCTAssertEqual(session.editCheck, .waiting)
+        XCTAssertFalse(session.isAcceptable)
+        XCTAssertEqual(session.text, "See the attached file")
+        await settle()
+        XCTAssertEqual(checker.calls.count, 1)
+
+        session.recheck(for: input(draft), after: .zero, using: checker.check)
+        await wait { checker.calls.count == 2 }
+        checker.finish(1)
+        await wait { self.session.isAcceptable }
+        XCTAssertNotNil(preview(draft), "Taking the change back is enough")
+    }
+
+    func testTextThatCannotBeCheckedIsRefused() async throws {
+        let draft = reply(), checker = Checker()
+        try await suggest("Suggested", for: draft)
+        session.beginEditing()
+        for text in [" \n", String(repeating: "a", count: SuggestionSession.maximumEditedLength + 1)] {
+            edit(text, draft, checker)
+            guard case .invalid = session.editCheck else { return XCTFail("Not refused") }
+        }
+        await settle()
+        XCTAssertTrue(checker.calls.isEmpty)
+        edit("", draft, checker)
+        session.finishEditing()
+        XCTAssertTrue(session.isReviewable && session.canEdit, "Empty text can still be edited")
+        XCTAssertNil(preview(draft))
+
+        session.beginEditing()
+        edit("pay\u{202E} 650", draft, checker)
+        XCTAssertEqual(session.text, "pay 650")
+        session.clear()
+    }
+
+    func testOnlyADividedAndFinishedSuggestionCanBeEdited() async {
+        session.start(SuggestionRequest(draft: reply(), threadVersion: "v1", action: .write, instruction: "")) { _ in
+            AsyncThrowingStream { $0.yield(.text("Suggested")); $0.finish() }
+        }
+        session.beginEditing()
+        XCTAssertFalse(session.isEditing)
+        await wait { self.session.phase == .ready }
+        session.beginEditing()
+        XCTAssertFalse(session.isEditing)
+        XCTAssertTrue(session.isAcceptable)
+    }
+}
+
 final class SuggestionComparisonTests: XCTestCase {
     private typealias Block = SuggestionComparison.Block
 

@@ -95,6 +95,31 @@ struct LoadOlderMail: View {
     }
 }
 
+/// One stable list item for each heading and each conversation. A new
+/// message at midnight cannot change the identity of the rows below it.
+struct InboxEntry: Identifiable {
+    enum ID: Hashable {
+        case heading(MailKey)
+        case conversation(MailKey)
+    }
+    let id: ID
+    let index: Int
+
+    static func items(_ rows: [MailRow], calendar: Calendar = .current) -> [Self] {
+        let groups = InboxDateGroup.group(rows, calendar: calendar)
+        var items = [Self]()
+        items.reserveCapacity(rows.count + groups.count)
+        for group in groups {
+            let first = group.rows.startIndex
+            items.append(Self(id: .heading(rows[first].id), index: first))
+            for i in group.rows.indices {
+                items.append(Self(id: .conversation(rows[i].id), index: i))
+            }
+        }
+        return items
+    }
+}
+
 struct MailList: View {
     @Environment(Workspace.self) private var model
     @AppStorage("previewLines") private var previewLines = 1
@@ -110,7 +135,7 @@ struct MailList: View {
     var body: some View {
         VStack(spacing: 0) {
             #if os(iOS)
-            header
+            InboxHeader(search: $search, searchOpen: $searchOpen)
             #endif
             CoverageNotice()
             if model.rows.isEmpty && !model.fetching && !model.offline && !model.incomplete
@@ -131,12 +156,16 @@ struct MailList: View {
             }
             if model.selecting || !model.marked.isEmpty { SelectionTools() }
             #if os(iOS)
-            if !model.selecting && model.marked.isEmpty { mobileBar }
+            if !model.selecting && model.marked.isEmpty {
+                InboxBar(search: $search, searchOpen: $searchOpen)
+            }
             #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ComposerStyle.surface)
         #if os(iOS)
+        .onChange(of: model.accountId) { search = false; searchOpen = false }
+        .onChange(of: model.folder) { search = false; searchOpen = false }
         .onChange(of: model.searchFocus, initial: true) {
             if model.searchFocus {
                 searchOpen = true
@@ -144,79 +173,26 @@ struct MailList: View {
                 model.searchFocus = false
             }
         }
-        .toolbar(.hidden, for: .navigationBar)
         #endif
     }
-
-    #if os(iOS)
-    private var header: some View {
-        HStack(spacing: 6) {
-            if searchOpen || !model.query.isEmpty {
-                HStack(spacing: 9) {
-                    SearchFilterIcon { search = true }
-                    TextField("Search " + model.searchScope, text: Binding(get: { model.query }, set: { model.search($0) }))
-                        .textFieldStyle(.plain).focused($search).onAppear { search = true }
-                        .accessibilityIdentifier("mail.search")
-                        .autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.search)
-                        .onSubmit { search = false }
-                    if !model.query.isEmpty && model.accountId != nil {
-                        Button { model.sheet = .saved } label: { Image(systemName: "bookmark").touchTarget() }
-                            .buttonStyle(.plain).accessibilityLabel("Save search")
-                    }
-                }.padding(.leading, 12).frame(minHeight: 44)
-                    .background(MailColor.field, in: RoundedRectangle(cornerRadius: 11))
-                Button("Cancel") { model.search(""); search = false; searchOpen = false }.touchTarget().fixedSize()
-            } else {
-                Text(model.heading).font(.title2.weight(.semibold)).lineLimit(1)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
-                InboxActivity()
-                Button { searchOpen = true } label: { Image(systemName: "magnifyingglass").touchTarget() }
-                    .accessibilityLabel("Search").accessibilityIdentifier("search")
-                Menu {
-                    Button(model.selecting ? "Cancel selection" : "Select conversations") {
-                        model.marked.removeAll()
-                        model.selecting.toggle()
-                    }
-                    Button("Refresh") { model.reload(); model.refresh() }
-                    Menu("Message preview") { PreviewLengthPicker().pickerStyle(.inline) }
-                    Button("Commands") { model.sheet = .commands }
-                    if model.accountId != nil { Button("Saved searches") { model.sheet = .saved } }
-                    Button("Settings") { model.sheet = .options }
-                } label: { Image(systemName: "ellipsis").touchTarget() }.accessibilityLabel("Inbox options")
-            }
-        }
-        .foregroundStyle(.primary)
-        .padding(.leading, 22).padding(.trailing, 13).padding(.vertical, 2)
-    }
-    #endif
 
     private var conversations: some View {
         ScrollViewReader { scroll in
             List {
-                // Each conversation produces one list row. Day boundaries are
-                // calculated once from the same page snapshot as the rows.
-                ForEach(InboxDateGroup.group(model.rows)) { day in
-                    if let first = day.rows.first {
-                        InboxDay(row: first, first: day.rows.startIndex == 0)
-                            .listRowBackground(Color.clear).listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 22))
-                    }
-                    ForEach(day.rows) { row in
-                        messageRow(row)
-                            #if SPOKE_BENCHMARK
-                            .background {
-                                let first = model.rows.first?.id == row.id
-                                if first || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, model.query, first: first)) }
-                            }
-                            #endif
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                            .onAppear {
-                                if row.id == model.rows.last?.id && model.more && !model.fetching { model.loadMore() }
-                            }
-                    }
+                let page = model.rows
+                ForEach(InboxEntry.items(page)) { entry in
+                    let row = page[entry.index]
+                    entryView(entry, row: row)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        #if os(iOS)
+                        .onGeometryChange(for: Bool.self) { proxy in
+                            let rect = proxy.frame(in: .named("mailList"))
+                            return (rect.minY <= 0 && rect.maxY > 0) || (entry.index == 0 && rect.minY >= 0)
+                        } action: { atTop in
+                            if atTop { model.firstVisible = row.id }
+                        }
+                        #endif
                 }
                 if model.more {
                     LoadOlderMail()
@@ -227,19 +203,49 @@ struct MailList: View {
             .environment(\.defaultMinListRowHeight, 0)
             #if os(macOS)
             .onChange(of: model.selection) {
-                if let key = model.selection { scroll.scrollTo(key) }
+                if let key = model.selection { scroll.scrollTo(InboxEntry.ID.conversation(key)) }
             }
             #endif
             #if SPOKE_BENCHMARK
             .onChange(of: model.benchmarkVictim) {
-                if let key = model.benchmarkVictim { scroll.scrollTo(key, anchor: .center) }
+                if let key = model.benchmarkVictim { scroll.scrollTo(InboxEntry.ID.conversation(key), anchor: .center) }
             }
             #endif
-            .onChange(of: model.query) { if let key = model.rows.first?.id { scroll.scrollTo(key, anchor: .top) } }
+            .onChange(of: model.query) { if let key = model.rows.first?.id { scroll.scrollTo(InboxEntry.ID.conversation(key), anchor: .top) } }
             #if os(iOS)
-            .refreshable { model.refresh(); await model.waitForRefresh(); model.reload() }
+            .coordinateSpace(name: "mailList")
+            .onChange(of: model.restoreScroll, initial: true) {
+                if let key = model.restoreScroll {
+                    scroll.scrollTo(InboxEntry.ID.conversation(key), anchor: .top)
+                    model.restoreScroll = nil
+                }
+            }
+            .refreshable {
+                model.refresh()
+                await model.waitForRefresh(cancelOnExit: false)
+                if !Task.isCancelled { model.reload() }
+            }
             .scrollDismissesKeyboard(.interactively)
             #endif
+        }
+    }
+
+    @ViewBuilder
+    private func entryView(_ entry: InboxEntry, row: MailRow) -> some View {
+        switch entry.id {
+        case .heading:
+            InboxDay(row: row, first: entry.index == 0)
+                .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 22))
+        case .conversation:
+            messageRow(row)
+                #if SPOKE_BENCHMARK
+                .background {
+                    let first = entry.index == 0
+                    if first || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, model.query, first: first)) }
+                }
+                #endif
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                .onAppear { model.reachedEnd(row.id) }
         }
     }
 
@@ -259,6 +265,9 @@ struct MailList: View {
                         .frame(minWidth: 44, minHeight: 56).contentShape(Rectangle())
                         #endif
                 }.buttonStyle(.plain).accessibilityLabel(checked ? "Deselect" : "Select")
+                #if os(iOS)
+                .accessibilityHidden(true)
+                #endif
             }
             Button {
                 search = false
@@ -267,10 +276,11 @@ struct MailList: View {
                 if NSEvent.modifierFlags.contains(.command) { mark(row); return }
                 model.open(row.id)
                 #else
-                model.open(row.id, showMobile: !showsReadingPane)
+                model.selectConversation(row.id, besideList: showsReadingPane)
                 #endif
             } label: {
                 ConversationLabel(row: row, account: account, previewLines: compact ? 0 : previewLines)
+                    .equatable()
                     #if os(iOS)
                     .padding(.leading, model.selecting ? 0 : 8).padding(.trailing, 22)
                     .padding(.vertical, 8)
@@ -286,10 +296,18 @@ struct MailList: View {
         #endif
         .background((selected || checked) ? MailColor.selected : Color.clear)
         #if os(macOS)
+        .overlay(alignment: .leading) {
+            if selected && !model.editingSearch { Rectangle().fill(MailColor.ink).frame(width: 3) }
+        }
         .overlay(alignment: .bottom) { if !selected && !checked { Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.horizontal, 22) } }
         #endif
         .contextMenu {
-            Button(checked ? "Deselect" : "Select") { mark(row) }
+            Button(checked ? "Deselect" : "Select") {
+                #if os(iOS)
+                model.selecting = true
+                #endif
+                mark(row)
+            }
             ForEach(SwipeCommand.allCases) { item in
                 Button { item.run(row, in: model) } label: { Label(item.title, systemImage: item.icon(row)) }
             }
@@ -308,9 +326,62 @@ struct MailList: View {
     private func swipe(_ item: SwipeCommand, _ row: MailRow) -> some View {
         Button { item.run(row, in: model) } label: { Label(item.title, systemImage: item.icon(row)) }.tint(item.color)
     }
+}
 
-    #if os(iOS)
-    private var mobileBar: some View {
+#if os(iOS)
+private struct InboxHeader: View {
+    @Environment(Workspace.self) private var model
+    @FocusState.Binding var search: Bool
+    @Binding var searchOpen: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if searchOpen || !model.query.isEmpty {
+                HStack(spacing: 9) {
+                    SearchFilterIcon { search = true }
+                    TextField("Search " + model.searchScope, text: Binding(get: { model.query }, set: { model.search($0) }))
+                        .textFieldStyle(.plain).focused($search)
+                        .accessibilityIdentifier("mail.search")
+                        .autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.search)
+                        .onSubmit { search = false }
+                    if !model.query.isEmpty && model.accountId != nil {
+                        Button { model.sheet = .saved } label: { Image(systemName: "bookmark").touchTarget() }
+                            .buttonStyle(.plain).accessibilityLabel("Save search")
+                    }
+                }.padding(.leading, 12).frame(minHeight: 44)
+                    .background(MailColor.field, in: RoundedRectangle(cornerRadius: 11))
+                Button("Cancel") { model.search(""); search = false; searchOpen = false }.touchTarget().fixedSize()
+            } else {
+                Text(model.heading).font(.title2.weight(.semibold)).lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                InboxActivity()
+                Button { searchOpen = true; search = true } label: { Image(systemName: "magnifyingglass").touchTarget() }
+                    .accessibilityLabel("Search").accessibilityIdentifier("search")
+                Menu {
+                    Button(model.selecting ? "Cancel selection" : "Select conversations") {
+                        model.marked.removeAll()
+                        model.selecting.toggle()
+                    }
+                    Button("Refresh") { model.reload(); model.refresh() }
+                    Menu("Message preview") { PreviewLengthPicker().pickerStyle(.inline) }
+                    Button("Commands") { model.sheet = .commands }
+                    if model.accountId != nil { Button("Saved searches") { model.sheet = .saved } }
+                    Button("Settings") { model.sheet = .options }
+                } label: { Image(systemName: "ellipsis").touchTarget() }.accessibilityLabel("Inbox options")
+            }
+        }
+        .foregroundStyle(.primary)
+        .padding(.leading, 22).padding(.trailing, 13).padding(.vertical, 2)
+    }
+}
+
+private struct InboxBar: View {
+    @Environment(Workspace.self) private var model
+    @FocusState.Binding var search: Bool
+    @Binding var searchOpen: Bool
+
+    var body: some View {
         HStack(spacing: 12) {
             Button { model.sheet = .folders } label: { Image(systemName: "tray.full").touchTarget() }
                 .accessibilityLabel("Mailboxes")
@@ -358,10 +429,17 @@ struct MailList: View {
             .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
             .font(.title3).foregroundStyle(.primary)
     }
-    #endif
 }
 
-struct ConversationLabel: View {
+#endif
+
+struct ConversationLabel: View, Equatable {
+    // Keep action closures on the current row. Only skip unchanged label
+    // content when a sync page updates a different conversation.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row && lhs.account == rhs.account && lhs.previewLines == rhs.previewLines
+    }
+
     let row: MailRow
     let account: MailAccount?
     let previewLines: Int

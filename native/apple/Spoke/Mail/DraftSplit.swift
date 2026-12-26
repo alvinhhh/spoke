@@ -16,10 +16,11 @@ struct DraftSplit: Equatable, Sendable {
     /// `text` is the engine's new body, with `message` in place of the user's own text. Nil if it
     /// doesn't fit `body`, because then nobody could tell what the message would replace.
     init?(of body: String, message: String, text: String) {
-        guard text.hasPrefix(message) else { return nil }
+        guard text.hasPrefix(message), text.utf8.starts(with: message.utf8) else { return nil }
         let rest = text.dropFirst(message.count)
         let kept = rest.drop(while: \.isWhitespace)
-        guard body.hasSuffix(kept) else { return nil }
+        // Swift's own comparison also takes another spelling of the same letter.
+        guard body.hasSuffix(kept), body.utf8.suffix(kept.utf8.count).elementsEqual(kept.utf8) else { return nil }
         let own = body.dropLast(kept.count)
         ownText = own.lastIndex { !$0.isWhitespace }.map { String(own[...$0]) } ?? ""
         self.message = message
@@ -43,8 +44,10 @@ struct DraftSplit: Equatable, Sendable {
         return above + message + rest
     }
 
-    /// Whether accepting the message can lead to `body`.
+    /// Whether accepting the message can lead to `body`, to the byte.
     func makes(_ body: String) -> Bool {
-        body == self.body(.replaceMessage) || body == self.body(.addBelowMessage)
+        [SuggestionPlacement.replaceMessage, .addBelowMessage].contains {
+            body.utf8.elementsEqual(self.body($0).utf8)
+        }
     }
 }

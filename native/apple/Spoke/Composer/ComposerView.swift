@@ -184,8 +184,10 @@ private struct ComposerContent: View {
         if host.status.senderUnavailable { return .senderUnavailable }
         if let openEndpoint { return ComposerSendHold(openEndpoint.step) }
         if let openPaired { return ComposerSendHold(openPaired.step) }
-        if checking != nil { return .reviewing }
-        if let pending = ComposerSendHold(suggestion.phase, isShown: suggestionsVisible, hasText: !suggestion.text.isEmpty) {
+        if checking != nil || suggestion.isEditing { return .reviewing }
+        // Edited text can be empty and still be up for review.
+        let hasText = !suggestion.text.isEmpty || suggestion.isEdited
+        if let pending = ComposerSendHold(suggestion.phase, isShown: suggestionsVisible, hasText: hasText) {
             return pending
         }
         #if os(iOS)
@@ -325,7 +327,9 @@ private struct ComposerContent: View {
             host.assistance.dismiss?()
         }
         .onChange(of: suggestion.phase) { _, phase in announce(phase) }
-        .onChange(of: showsSuggestion) { if showsSuggestion { closeWriters() } }
+        .onChange(of: showsSuggestion) {
+            if showsSuggestion { closeWriters() } else { suggestion.finishEditing() }
+        }
         .onChange(of: panelVisible) {
             if !panelVisible, canEdit, focus == nil { bodyHandle.focus() }
         }
@@ -335,8 +339,31 @@ private struct ComposerContent: View {
         }
     }
 
-    private var placedSession: some View {
+    /// An edited suggestion was checked against the draft and thread as they were.
+    private var reviewingSession: some View {
         editingSession
+        .onChange(of: reviewInput) { recheckSuggestion() }
+        .onChange(of: suggestion.isAcceptable) {
+            if suggestionsVisible, suggestion.isEdited, suggestion.isAcceptable {
+                AccessibilityNotification.Announcement(suggestion.questions.isEmpty
+                    ? "Edited suggestion ready to review"
+                    : "Edited suggestion ready to review. Check the notes before sending.").post()
+            }
+        }
+        .onChange(of: suggestion.editCheck) {
+            guard suggestionsVisible else { return }
+            switch suggestion.editCheck {
+            case .failed:
+                AccessibilityNotification.Announcement("Couldn’t check your edit. Your message was not changed.").post()
+            case .invalid(let reason):
+                AccessibilityNotification.Announcement(reason).post()
+            default: break
+            }
+        }
+    }
+
+    private var placedSession: some View {
+        reviewingSession
         #if os(macOS)
         // Once open, the fields stay open until the user folds them. They must not go while
         // someone is still typing in one.
@@ -1399,6 +1426,9 @@ private struct ComposerContent: View {
         Task {
             do {
                 try await host.actions.queueSend(submitted)
+                // Queuing retires the engine proposal, even after Undo Send.
+                suggestion.clear()
+                showsSuggestion = false
             } catch {
                 problem = "Not added to the outbox. \(error.localizedDescription)"
             }
@@ -1473,6 +1503,8 @@ private struct ComposerContent: View {
             instruction: $suggestionInstruction,
             isInstructionFocused: $isInstructing,
             onRequest: requestSuggestion,
+            onEdit: editSuggestion,
+            onRecheck: recheckSuggestion,
             onAccept: acceptSuggestion,
             onOpenSource: host.actions.openSource,
             onConversation: host.reviewConversation,
@@ -1494,6 +1526,20 @@ private struct ComposerContent: View {
             using: handler)
     }
 
+    private var reviewInput: SuggestionReviewInput {
+        SuggestionReviewInput(draft: draft, threadVersion: host.assistance.threadVersion)
+    }
+
+    private func editSuggestion(_ text: String, _ editor: UUID) {
+        guard canEdit, checking == nil, host.assistance.access.isAllowed, let recheck = host.assistance.recheck else { return }
+        suggestion.edit(text, editor: editor, for: reviewInput, using: recheck)
+    }
+
+    private func recheckSuggestion() {
+        guard let recheck = host.assistance.recheck else { return }
+        suggestion.recheck(for: reviewInput, using: recheck)
+    }
+
     private func acceptSuggestion(_ placement: SuggestionPlacement, _ reviewedMessage: String) {
         guard canEdit, checking == nil, host.assistance.access.isAllowed,
               let requestId = suggestion.request?.id else { return }
@@ -1508,7 +1554,9 @@ private struct ComposerContent: View {
             do {
                 try await host.assistance.check?(requestId, snapshot, body)
                 try Task.checkCancellation()
-                guard canEdit, editor.current == snapshot, suggestion.request?.id == requestId,
+                guard canEdit, let current = editor.current, current == snapshot,
+                      current.body.utf8.elementsEqual(snapshot.body.utf8), suggestion.request?.id == requestId,
+                      host.assistance.threadVersion == version,
                       host.assistance.access.isAllowed,
                       suggestion.accept(placement, into: snapshot, reviewedMessage: reviewedMessage, threadVersion: version) == body else {
                     problem = "The draft changed. Review it again."

@@ -131,6 +131,39 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testOnlyTheLastLocallyCheckedEditCanReplaceAReply() async throws {
+        try await withInbox { mail, _ in
+            try await mail.setLocal(true, for: "work")
+            let session = try await reply(to: quote, in: mail)
+            let draft = session.draft
+            let request = SuggestionRequest(draft: draft, threadVersion: "v1", action: .write, instruction: "")
+            let input = SuggestionReviewInput(draft: draft, threadVersion: "v1")
+            let stream = try await session.propose(request)
+            var parts: DraftSplit?
+            for try await value in stream {
+                if case .split(let split) = value { parts = split }
+            }
+            let split = try XCTUnwrap(parts)
+            let first = "Is EUR 650 or USD 800 due on Monday?"
+            let warnings = try await session.recheckSuggestion(request.id, input, first)
+            for term in ["EUR 650", "USD 800", "Monday"] {
+                XCTAssertTrue(warnings.contains { $0.contains(term) })
+            }
+            let corrected = "Is USD 650 due on Friday?"
+            let valid = try await session.recheckSuggestion(request.id, input, corrected)
+            XCTAssertTrue(valid.isEmpty)
+            do {
+                try await session.checkSuggestion(request.id, draft, split.showing(first).body(.replaceMessage))
+                XCTFail("No longer the checked edit")
+            } catch let failure as MailFailure { XCTAssertEqual(failure.code, "conflict") }
+            try await session.checkSuggestion(request.id, draft, split.showing(corrected).body(.replaceMessage))
+            XCTAssertEqual(session.draft, draft)
+            XCTAssertEqual(session.sender, "alex@northwind.example")
+            XCTAssertFalse(session.inOutbox)
+            XCTAssertFalse(mail.enabledAI.contains("personal"))
+        }
+    }
+
     func testReviewConversationDoesNotReplaceAnOriginalOrChangeTheDraft() async throws {
         try await withInbox { mail, _ in
             let session = try await reply(to: quote, in: mail)
@@ -326,6 +359,133 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testNewMailCanPushTheOpenThreadPastAnEntirePage() async throws {
+        let rows = (0..<180).map { n in
+            MailRow(accountId: "work", threadId: "thread-\(n)", sender: "Maya", subject: "Proof",
+                    preview: "", at: Int64(500 - n), unread: true, starred: false, count: 1,
+                    hasAttachments: false, category: "", reason: "", folder: "inbox")
+        }
+        let window = MailWindow(accountId: "work", view: .inbox, query: "", visible: 60,
+                                adding: nil, retaining: rows[124])
+        let page = try await window.load { request in
+            XCTAssertEqual(request.accountId, "work")
+            let offset = try XCTUnwrap(request.offset)
+            let count = try XCTUnwrap(request.limit)
+            XCTAssertEqual(count, 60)
+            XCTAssertTrue([0, 60, 120].contains(offset))
+            return MailPage(rows: Array(rows[offset..<(offset + count)]), more: true,
+                            incomplete: offset == 60, offline: offset == 120, version: 10)
+        }
+        XCTAssertEqual(page.rows, rows)
+        XCTAssertTrue(page.incomplete && page.more && page.offline)
+
+        let switched = MailWindow(accountId: "personal", view: .inbox, query: "", visible: 60,
+                                  adding: nil, retaining: rows[124])
+        _ = try await switched.load { request in
+            XCTAssertEqual(request.accountId, "personal")
+            XCTAssertEqual(request.offset, 0)
+            let personal = rows.prefix(60).map { value in
+                var row = value
+                row.accountId = "personal"
+                return row
+            }
+            return MailPage(rows: personal, more: true, incomplete: false, offline: false, version: 11)
+        }
+    }
+
+    func testAnOpenRowSnapshotNeverOutlivesItsAccountOrSelection() async throws {
+        try await withInbox { mail, _ in
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            let i = try XCTUnwrap(mail.rows.firstIndex { $0.id == quote })
+            mail.rows[i].subject = "Updated proof"
+            XCTAssertEqual(mail.selectedRow?.subject, "Updated proof")
+            mail.navigate(.inbox, account: "personal")
+            XCTAssertNil(mail.selectedRow)
+            XCTAssertTrue(mail.messages.isEmpty)
+            try await settle(mail)
+            XCTAssertNil(mail.selectedRow)
+            mail.open(weekend, showMobile: true)
+            try await settle(mail)
+            XCTAssertEqual(mail.selectedRow?.id, weekend)
+        }
+    }
+
+    func testBackReusesTheInboxAndOpeningAnotherMailboxUsesTheNewThread() async throws {
+        try await withInbox { mail, _ in
+            let navigation = MailNavigation(model: mail)
+            let windowScene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: windowScene)
+            window.rootViewController = navigation
+            window.isHidden = false
+            defer { window.isHidden = true; window.rootViewController = nil }
+            let inbox = try XCTUnwrap(navigation.topViewController)
+            XCTAssertTrue(navigation.isNavigationBarHidden)
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            navigation.setReading(mail.mobileThread)
+            try await until { !navigation.isNavigationBarHidden }
+            let reader = try XCTUnwrap(navigation.topViewController)
+            XCTAssertFalse(inbox === reader)
+            XCTAssertEqual(navigation.viewControllers.count, 2)
+            XCTAssertNotNil(reader.navigationItem.rightBarButtonItem)
+            XCTAssertTrue(navigation.interactivePopGestureRecognizer?.isEnabled == true)
+            navigation.popViewController(animated: false)
+            try await until { !mail.mobileThread && navigation.isNavigationBarHidden }
+            XCTAssertTrue(inbox === navigation.topViewController)
+            XCTAssertTrue(mail.activeKeys.isEmpty)
+            XCTAssertFalse(MailCommand.trash.available(in: mail))
+            XCTAssertFalse(MailCommand.reply.available(in: mail))
+            mail.navigate(.inbox, account: "personal")
+            try await settle(mail)
+            mail.open(weekend, showMobile: true)
+            try await settle(mail)
+            navigation.setReading(mail.mobileThread)
+            XCTAssertTrue(reader === navigation.topViewController)
+            XCTAssertEqual(mail.selection, weekend)
+            XCTAssertTrue(mail.messages.allSatisfy { $0.accountId == "personal" })
+            mail.navigate(.inbox, account: "work")
+            navigation.setReading(mail.mobileThread)
+            XCTAssertTrue(inbox === navigation.topViewController)
+            XCTAssertFalse(mail.mobileThread)
+        }
+    }
+
+    func testNewReplyLeavesReadingPositionAndCommandsBoundToTheVisibleMessage() async throws {
+        try await withInbox { mail, _ in
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            let correction = mail.messages
+            XCTAssertEqual(correction.map(\.id), ["q1", "q2"])
+            mail.messages = Array(correction.prefix(1))
+            for _ in 0..<2 {
+                let generation = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+                mail.finishThreadRead(.success(correction), for: quote, generation: generation)
+                XCTAssertEqual(mail.messages.last?.id, "q1")
+                XCTAssertTrue(mail.hasNewMessage)
+                XCTAssertFalse(MailCommand.reply.available(in: mail))
+                XCTAssertFalse(MailCommand.summarize.available(in: mail))
+            }
+            mail.revealLatest()
+            XCTAssertEqual(mail.messages.last?.id, "q2")
+            XCTAssertFalse(mail.hasNewMessage)
+            XCTAssertTrue(MailCommand.reply.available(in: mail))
+
+            mail.messages = Array(correction.prefix(1))
+            let generation = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+            mail.finishThreadRead(.success(correction), for: quote, generation: generation)
+            XCTAssertTrue(mail.hasNewMessage)
+            mail.leaveReader()
+            mail.revealLatest()
+            XCTAssertTrue(mail.messages.isEmpty)
+            XCTAssertFalse(mail.hasNewMessage)
+            XCTAssertFalse(MailCommand.trash.available(in: mail))
+            MailCommand.next.run(in: mail)
+            try await settle(mail)
+            XCTAssertTrue(mail.mobileThread)
+        }
+    }
+
     func testAConversationMovedElsewhereReturnsToTheList() async throws {
         try await withInbox { mail, _ in
             let engine = try XCTUnwrap(mail.engine)
@@ -400,6 +560,77 @@ final class InboxFlowTests: XCTestCase {
             try await settle(mail)
             try await Task.sleep(for: .milliseconds(35))
             XCTAssertFalse(mail.mobileThread)
+        }
+    }
+
+    func testConversationIdentitySurvivesAnInsertedFirstRow() async throws {
+        try await withInbox { mail, _ in
+            let rows = mail.rows
+            XCTAssertGreaterThan(rows.count, 2)
+            let entries = InboxEntry.items(rows)
+            XCTAssertEqual(entries.first?.id, .heading(try XCTUnwrap(rows.first).id))
+            XCTAssertEqual(Set(entries.map(\.id)).count, entries.count)
+            let conversations = entries.compactMap { item -> InboxEntry.ID? in
+                guard case .conversation(let key) = item.id else { return nil }
+                XCTAssertEqual(key, rows[item.index].id)
+                return item.id
+            }
+            XCTAssertEqual(conversations, rows.map { .conversation($0.id) })
+            let before = InboxEntry.items(Array(rows.dropFirst())).map(\.id)
+            for key in conversations.dropFirst() {
+                XCTAssertTrue(before.contains(key))
+            }
+        }
+    }
+
+    func testCancelSearchRestoresSplitReadingAndListPositionIndependently() async throws {
+        try await withInbox { mail, _ in
+            mail.showsSplitReader = true
+            mail.open(quote)
+            try await settle(mail)
+            mail.firstVisible = renewal
+            mail.search("Maya")
+            try await settle(mail)
+            mail.search("")
+            try await settle(mail)
+            XCTAssertEqual(mail.restoreScroll, renewal)
+            XCTAssertEqual(mail.selection, quote)
+            XCTAssertFalse(mail.mobileThread)
+        }
+    }
+
+    func testCancelSearchWithoutAVisibleAnchorNeverScrollsToAClosedThread() async throws {
+        try await withInbox { mail, _ in
+            mail.open(renewal)
+            try await settle(mail)
+            mail.firstVisible = nil
+            mail.search("Maya")
+            try await settle(mail)
+            mail.search("")
+            try await settle(mail)
+            XCTAssertNil(mail.restoreScroll)
+            XCTAssertNil(mail.selection)
+        }
+    }
+
+    func testCancelSearchReturnsToTheVisibleThreadUnlessTheMailboxChanged() async throws {
+        try await withInbox { mail, _ in
+            mail.firstVisible = renewal
+            mail.search("Maya")
+            try await settle(mail)
+            mail.search("Maya Patel")
+            try await settle(mail)
+            mail.search("")
+            try await settle(mail)
+            XCTAssertEqual(mail.restoreScroll, renewal)
+            XCTAssertNil(mail.selection)
+            mail.firstVisible = weekend
+            mail.search("registry")
+            mail.navigate(.inbox, account: "work")
+            try await settle(mail)
+            XCTAssertNil(mail.restoreScroll)
+            XCTAssertNil(mail.firstVisible)
+            XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "work" })
         }
     }
 

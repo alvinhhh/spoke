@@ -81,6 +81,22 @@ final class DraftSplitTests: XCTestCase {
         let split = try XCTUnwrap(DraftSplit(of: "Caf\u{E9}", message: "Hi", text: "Hi"))
         XCTAssertTrue(split.fits("Caf\u{E9}"))
         XCTAssertFalse(split.fits("Cafe\u{301}"))
+        XCTAssertTrue(split.showing("Caf\u{E9}").makes("Caf\u{E9}"))
+        XCTAssertFalse(split.showing("Caf\u{E9}").makes("Cafe\u{301}"))
+        XCTAssertNil(DraftSplit(of: "Mine.\n\n> Caf\u{E9}", message: "Hi", text: "Hi\n\n> Cafe\u{301}"))
+    }
+
+    func testAnEditedMessageKeepsWhatStaysToTheByte() throws {
+        let kept = "\r\n\r\n-- \r\nZoe\u{308}\t \n\n> a\u{202E}b \n"
+        let split = try XCTUnwrap(DraftSplit(of: "Mine." + kept, message: "Hi", text: "Hi" + kept))
+        for message in ["Edited", "", "Two\n\nparagraphs\n", "-- \nNot a signature", "> Not a quote"] {
+            let edited = split.showing(message)
+            XCTAssertEqual(edited.ownText, "Mine.")
+            XCTAssertTrue(edited.fits("Mine." + kept))
+            XCTAssertEqual(Array(edited.body(.replaceMessage).utf8), Array((message + kept).utf8))
+            XCTAssertEqual(Array(edited.body(.addBelowMessage).utf8), Array(("Mine.\n\n" + message + kept).utf8))
+        }
+        XCTAssertFalse(split.showing("Edited").makes("Hi" + kept), "The text before the edit is no longer up for review")
     }
 
     func testATextForAnotherDraftFitsNothing() {

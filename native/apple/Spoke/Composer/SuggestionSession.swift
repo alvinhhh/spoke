@@ -30,13 +30,27 @@ final class SuggestionSession {
         case failed(String)
     }
 
+    /// Whether the text on screen is the text that was checked.
+    enum EditCheck: Equatable {
+        /// Not edited, or checked since the last edit.
+        case passed
+        case checking
+        /// The draft or thread changed. `fit` says why.
+        case waiting
+        /// The text cannot be checked as it is.
+        case invalid(String)
+        case failed
+    }
+
     private struct Acceptance {
-        var draftId: String
+        var identity: DraftIdentity
         var before: String
         var after: String
     }
 
     static let maximumBytes = 100_000
+    /// The engine checks no more than this, in Unicode scalars.
+    static let maximumEditedLength = 16_384
 
     private(set) var phase: Phase = .idle
     private(set) var request: SuggestionRequest?
@@ -45,14 +59,36 @@ final class SuggestionSession {
     private(set) var split: DraftSplit?
     private(set) var sources: [SuggestionSource] = []
     private(set) var questions: [String] = []
+    private(set) var editID: UUID?
+    var isEditing: Bool { editID != nil }
+
+    var reviewText: String {
+        split == nil ? text.trimmingCharacters(in: .newlines) : text
+    }
+
+    /// Stays true after Done, because edited text always needs its own check.
+    private(set) var isEdited = false
+    private(set) var editCheck: EditCheck = .passed
 
     private var acceptance: Acceptance?
+    /// What the current text was checked against, once that succeeded.
+    private var checkedInput: SuggestionReviewInput?
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var checkTask: Task<Void, Never>?
+    @ObservationIgnored private var checkID: UUID?
 
-    /// Only text the user can see in full may be accepted.
-    var isAcceptable: Bool {
-        phase == .ready && !trimmedText.isEmpty
+    /// Finished text that is shown for a decision, whether or not it can be accepted yet.
+    var isReviewable: Bool {
+        phase == .ready && !isEditing && (isEdited || !trimmedText.isEmpty)
     }
+
+    /// Only text the user can see in full may be accepted, and edited text only once it was checked.
+    var isAcceptable: Bool {
+        phase == .ready && !trimmedText.isEmpty && !isEditing && editCheck == .passed
+    }
+
+    /// Without the engine's division, nothing could check an edit.
+    var canEdit: Bool { phase == .ready && split != nil && !isEditing }
 
     private var trimmedText: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -95,6 +131,81 @@ final class SuggestionSession {
         split = nil
         sources = []
         questions = []
+        cancelCheck()
+        editID = nil
+        isEdited = false
+        editCheck = .passed
+    }
+
+    // MARK: Editing
+
+    func beginEditing() {
+        guard canEdit else { return }
+        editID = UUID()
+    }
+
+    func finishEditing() { editID = nil }
+
+    /// Changes the suggestion only. Its division keeps what stays in the draft, to the byte.
+    func edit(
+        _ new: String, editor: UUID, for input: SuggestionReviewInput,
+        after delay: Duration = .milliseconds(350), using handler: @escaping SuggestionRecheck
+    ) {
+        let new = Self.plainText(new)
+        guard editID == editor, !new.utf8.elementsEqual(text.utf8) else { return }
+        text = new
+        split = split?.showing(new)
+        isEdited = true
+        recheck(for: input, after: delay, using: handler)
+    }
+
+    /// Checks edited text again, after an edit or because the draft or thread changed. Only the
+    /// latest check counts.
+    func recheck(
+        for input: SuggestionReviewInput,
+        after delay: Duration = .milliseconds(350), using handler: @escaping SuggestionRecheck
+    ) {
+        guard isEdited, phase == .ready, let request else { return }
+        cancelCheck()
+        questions = []
+        guard fit(with: input.draft, threadVersion: input.threadVersion) == .unchanged else {
+            editCheck = .waiting
+            return
+        }
+        guard !trimmedText.isEmpty else {
+            editCheck = .invalid("Write some text to use this suggestion.")
+            return
+        }
+        guard text.unicodeScalars.count <= Self.maximumEditedLength else {
+            editCheck = .invalid("This text is too long to check. Shorten it to use this suggestion.")
+            return
+        }
+        editCheck = .checking
+        let id = UUID(), edited = text
+        checkID = id
+        checkTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+                guard self?.checkID == id else { return }
+                let warnings = try await handler(request.id, input, edited)
+                guard let self, self.checkID == id else { return }
+                self.cancelCheck()
+                for warning in warnings { self.addQuestion(warning) }
+                self.checkedInput = input
+                self.editCheck = .passed
+            } catch {
+                guard let self, self.checkID == id else { return }
+                self.cancelCheck()
+                self.editCheck = .failed
+            }
+        }
+    }
+
+    private func cancelCheck() {
+        checkTask?.cancel()
+        checkTask = nil
+        checkID = nil
+        checkedInput = nil
     }
 
     func fit(with draft: ComposeDraft, threadVersion: String?) -> SuggestionFit {
@@ -125,8 +236,9 @@ final class SuggestionSession {
         threadVersion: String?
     ) -> String? {
         guard isAcceptable else { return nil }
+        if isEdited, checkedInput != SuggestionReviewInput(draft: draft, threadVersion: threadVersion) { return nil }
         if case .outdated = fit(with: draft, threadVersion: threadVersion) { return nil }
-        if let split { return split.ownText == reviewedMessage ? split.body(placement) : nil }
+        if let split { return split.ownText.utf8.elementsEqual(reviewedMessage.utf8) ? split.body(placement) : nil }
         let parts = MessageBody(draft.body)
         guard parts.message == reviewedMessage else { return nil }
 
@@ -146,18 +258,19 @@ final class SuggestionSession {
     ) -> String? {
         guard let body = preview(placement, into: draft, reviewedMessage: reviewedMessage, threadVersion: threadVersion) else { return nil }
         clear()
-        acceptance = Acceptance(draftId: draft.id, before: draft.body, after: body)
+        acceptance = Acceptance(identity: DraftIdentity(draft), before: draft.body, after: body)
         return body
     }
 
     /// For text that another writing tool has checked, so that it can be undone the same way.
     func accepted(_ body: String, into draft: ComposeDraft) {
-        acceptance = Acceptance(draftId: draft.id, before: draft.body, after: body)
+        acceptance = Acceptance(identity: DraftIdentity(draft), before: draft.body, after: body)
     }
 
     /// Undo is offered only while the accepted text is untouched, so it cannot remove later edits.
     func canUndoAcceptance(in draft: ComposeDraft) -> Bool {
-        acceptance.map { $0.draftId == draft.id && $0.after == draft.body } ?? false
+        guard let acceptance, acceptance.identity == DraftIdentity(draft) else { return false }
+        return acceptance.after.utf8.elementsEqual(draft.body.utf8)
     }
 
     func undoAcceptance(in draft: ComposeDraft) -> String? {
@@ -185,9 +298,13 @@ final class SuggestionSession {
         case .source(let source):
             if !sources.contains(source) { sources.append(source) }
         case .question(let question):
-            let question = Self.plainText(question).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !question.isEmpty, !questions.contains(question) { questions.append(question) }
+            addQuestion(question)
         }
+    }
+
+    private func addQuestion(_ question: String) {
+        let question = Self.plainText(question).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !question.isEmpty, !questions.contains(question) { questions.append(question) }
     }
 
     private func show(_ new: String) {

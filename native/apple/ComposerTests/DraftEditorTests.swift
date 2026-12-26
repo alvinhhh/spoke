@@ -36,6 +36,15 @@ final class DraftEditorTests: XCTestCase {
         XCTAssertEqual(host.saved, host.boundWhenSaved)
     }
 
+    func testCanonicallyEquivalentTextStillSavesTheNewBytes() {
+        let host = Host(ComposeDraft(id: "d", accountId: "work", body: "Caf\u{e9}", revision: 1))
+        let replacement = "Cafe\u{301}"
+        host.editor.apply { $0.body = replacement }
+        XCTAssertEqual(host.saved.map(\.revision), [2])
+        XCTAssertEqual(host.saved.first.map { Array($0.body.utf8) }, Array(replacement.utf8))
+        XCTAssertEqual(Array(host.draft.body.utf8), Array(replacement.utf8))
+    }
+
     func testAnEditThatChangesNothingIsNotSaved() {
         let host = Host(ComposeDraft(id: "d", accountId: "work", body: "a", revision: 7))
         XCTAssertEqual(host.editor.apply { $0.body = "a" }, host.draft)

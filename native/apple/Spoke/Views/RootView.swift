@@ -1,6 +1,9 @@
 import SwiftUI
 
 struct RootView: View {
+    #if os(iOS)
+    @ScaledMetric(relativeTo: .callout) private var noticeClearance: CGFloat = 76
+    #endif
     @Environment(Workspace.self) private var model
     private var presentedScreen: Binding<Workspace.Screen?> {
         Binding(get: {
@@ -43,7 +46,7 @@ struct RootView: View {
                 HStack(spacing: 16) {
                     Text(notice.message)
                     if let receipt = notice.receipt {
-                        Button("Undo") { model.undoLast(receipt) }.bold().buttonStyle(.plain)
+                        Button { model.undoLast(receipt) } label: { Text("Undo").bold().touchTarget() }.buttonStyle(.plain)
                     }
                     Button { model.notice = nil } label: { Image(systemName: "xmark").touchTarget() }
                         .buttonStyle(.plain).accessibilityLabel("Dismiss")
@@ -55,7 +58,13 @@ struct RootView: View {
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13))
                 .overlay(RoundedRectangle(cornerRadius: 13).stroke(.secondary.opacity(0.18)))
                 .shadow(color: .black.opacity(0.10), radius: 10, y: 2)
-                .padding(.horizontal).padding(.bottom, 16).id(notice.id)
+                .padding(.horizontal)
+                #if os(iOS)
+                .padding(.bottom, max(76, noticeClearance))
+                #else
+                .padding(.bottom, 16)
+                #endif
+                .id(notice.id)
             }
         }
         #if os(macOS)
@@ -225,9 +234,11 @@ struct MailColumns: View {
     @Environment(Workspace.self) var model
     #if os(iOS)
     @Environment(\.horizontalSizeClass) var size
+    @State private var splitEntry: MailKey?
+    @State private var returnToInbox = false
+    @State private var splitRequest: UInt64 = 0
     #endif
     var body: some View {
-        @Bindable var model = model
         #if os(macOS)
         let replying = model.editor?.replyThread != nil
         DesktopMail()
@@ -241,22 +252,30 @@ struct MailColumns: View {
                 }
             }
         #else
-        NavigationStack {
-            GeometryReader { g in
-                let split = size == .regular && g.size.width >= 780
-                HStack(spacing: 0) {
-                    MailList(showsReadingPane: split)
-                        .frame(width: split ? min(390, g.size.width * 0.42) : nil)
-                    if split {
-                        Divider()
-                        ReadingPane()
-                    }
-                }
-                .onChange(of: split) {
-                    model.mobileThread = !split && model.selectedRow != nil
+        GeometryReader { g in
+            let split = size == .regular && g.size.width >= 780
+            HStack(spacing: 0) {
+                MailStack(model: model, split: split, reading: !split && model.mobileThread)
+                    .frame(width: split ? min(390, g.size.width * 0.42) : nil)
+                    .ignoresSafeArea()
+                if split {
+                    Divider()
+                    ReadingPane().id(model.selection)
                 }
             }
-            .navigationDestination(isPresented: $model.mobileThread) { ReadingPane() }
+            .onChange(of: split, initial: true) { previous, split in
+                model.showsSplitReader = split
+                guard previous != split || split else { return }
+                if split {
+                    splitRequest = model.readerRequest
+                    returnToInbox = !model.mobileThread
+                    splitEntry = model.selection
+                    model.mobileThread = false
+                } else {
+                    let stayedInInbox = returnToInbox && model.selection == splitEntry && model.readerRequest == splitRequest
+                    model.mobileThread = !stayedInInbox && model.selectedRow != nil
+                }
+            }
         }
         #endif
     }

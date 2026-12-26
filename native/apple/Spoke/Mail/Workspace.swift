@@ -25,7 +25,7 @@ final class Workspace {
     #if SPOKE_BENCHMARK
     var benchmarkVictim: MailKey?
     #endif
-    var rows: [MailRow] = []
+    var rows: [MailRow] = [] { didSet { updateSelectedRow() } }
     var query = ""
     var more = false
     var incomplete = false
@@ -40,6 +40,10 @@ final class Workspace {
         didSet {
             guard selection != oldValue else { return }
             selectionVersion &+= 1
+            waitingMessages = nil
+            pendingRead = nil
+            refreshAfterRead = nil
+            updateSelectedRow()
             threadFailure = nil
             replyReview = nil
             if pendingMode != .new && sheet == .chooseFrom { sheet = nil }
@@ -141,10 +145,45 @@ final class Workspace {
         return sheet
     }
     var afterSheet: MailCommand?
+    @ObservationIgnored private(set) var readerRequest: UInt64 = 0
     var mobileThread = false {
         didSet { cancelReaderDelay() }
     }
-    var readerPresented = false
+    var readerPresented = false {
+        didSet { if !readerPresented && !showsSplitReader { revealLatest() } }
+    }
+    @ObservationIgnored var showsSplitReader = false
+    private var waitingMessages: [MailMessage]?
+    var hasNewMessage: Bool { waitingMessages != nil }
+
+    func revealLatest() {
+        guard let latest = waitingMessages else { return }
+        waitingMessages = nil
+        messages = latest
+        summary = nil
+        sourceID = nil
+        prepareReplies()
+    }
+
+    #if os(iOS)
+
+    // A completed back gesture releases the command target. A cancelled
+    // gesture and a change of size class both keep the live selection.
+    func leaveReader() {
+        mobileThread = false
+        threadTask?.cancel()
+        messageGeneration += 1
+        selection = nil
+        messages = []
+        summary = nil
+        sourceID = nil
+    }
+
+    func selectConversation(_ key: MailKey, besideList: Bool) {
+        if besideList { readerRequest &+= 1 }
+        open(key, showMobile: !besideList)
+    }
+    #endif
     var enabledAI = Set<String>()
     var deviceMailboxes = Set<String>()
     var preparingMailboxes = Set<String>()
@@ -158,7 +197,33 @@ final class Workspace {
     var savedSearches: [String: String] = [:]
     var sourceID: String?
     var searchFocus = false
-    var selectedRow: MailRow? { rows.first { $0.id == selection } }
+    #if os(macOS)
+    var editingSearch = false
+
+    /// Leave one layer at a time. In split view the reader is always visible.
+    func escapeInbox() -> Bool {
+        if selecting || !marked.isEmpty {
+            selecting = false
+            marked.removeAll()
+        } else if readerPresented && !showsSplitReader {
+            readerPresented = false
+        } else if !query.isEmpty {
+            search("")
+        } else {
+            return false
+        }
+        return true
+    }
+    #endif
+    private(set) var selectedRow: MailRow?
+
+    // A new page should not invalidate the reader when only other
+    // conversations changed.
+    private func updateSelectedRow() {
+        let next = selection.flatMap { key in rows.first { $0.id == key } }
+        if selectedRow != next { selectedRow = next }
+    }
+
     var selectedAccount: MailAccount? { accounts.first { $0.id == accountId } }
     var currentAccount: MailAccount? { accounts.first { $0.id == selection?.accountId } ?? selectedAccount }
     var isSample: Bool { !accounts.isEmpty && accounts.allSatisfy(\.sample) }
@@ -186,8 +251,17 @@ final class Workspace {
     private var departing = Set<MailKey>()
     private var navigableRows: [MailRow] { departing.isEmpty ? rows : rows.filter { !departing.contains($0.id) } }
     @ObservationIgnored private var needsReload = false
+    @ObservationIgnored private var pendingEnd: MailKey?
+    @ObservationIgnored private var pendingRead: MailKey?
+    @ObservationIgnored private var refreshAfterRead: MailKey?
     @ObservationIgnored private var scopeGeneration: UInt64 = 0
-    @ObservationIgnored private var previousSearchFocus: MailKey?
+    @ObservationIgnored private var previousSearchFocus: MailRow?
+    @ObservationIgnored private var previousPageSize = 0
+    #if os(iOS)
+    @ObservationIgnored private var previousReading: MailRow?
+    @ObservationIgnored var firstVisible: MailKey?
+    var restoreScroll: MailKey?
+    #endif
     @ObservationIgnored private(set) lazy var access = AccountAccess()
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var threadTask: Task<Void, Never>?
@@ -406,6 +480,7 @@ final class Workspace {
 
     func navigate(_ view: MailView, account: String?, search: String = "") {
         scopeGeneration &+= 1
+        pendingEnd = nil
         departing.removeAll()
         if replyListAccount != nil { sheet = nil; replyListAccount = nil }
         if accountId != account {
@@ -420,6 +495,12 @@ final class Workspace {
         preparationTask?.cancel()
         preparedReplies.removeAll()
         previousSearchFocus = nil
+        previousPageSize = 0
+        #if os(iOS)
+        firstVisible = nil
+        previousReading = nil
+        restoreScroll = nil
+        #endif
         folder = view
         accountId = account
         query = search
@@ -441,8 +522,21 @@ final class Workspace {
     func search(_ input: String) {
         guard query != input else { return }
         scopeGeneration &+= 1
+        pendingEnd = nil
         departing.removeAll()
-        if query.isEmpty { previousSearchFocus = selection }
+        if query.isEmpty {
+            previousPageSize = rows.count
+            #if os(iOS)
+            previousReading = showsSplitReader ? selectedRow : nil
+            previousSearchFocus = firstVisible.flatMap { key in rows.first { $0.id == key } }
+            #else
+            previousSearchFocus = selectedRow
+            #endif
+        }
+        #if os(iOS)
+        firstVisible = nil
+        restoreScroll = nil
+        #endif
         readerPresented = false
         mobileThread = false
         preparationTask?.cancel()
@@ -455,9 +549,16 @@ final class Workspace {
         messages = []
         rows = []
         remoteTask?.cancel()
-        let anchor = input.isEmpty ? previousSearchFocus : nil
-        if input.isEmpty { previousSearchFocus = nil }
+        let anchor = input.isEmpty ? previousSearchFocus?.id : nil
         reload(searchChange: true, focus: anchor)
+    }
+
+    // The last row can appear while a sync refresh is in progress.
+    // Load the next page if that row is still last when it finishes.
+    func reachedEnd(_ key: MailKey) {
+        guard more, key == rows.last?.id else { return }
+        if fetching { pendingEnd = key }
+        else { loadMore() }
     }
 
     func loadMore(_ count: Int = 60) {
@@ -472,8 +573,17 @@ final class Workspace {
         guard let engine, !accounts.isEmpty else { rows = []; fetching = false; return }
         let expected = sequence
         let focusVersion = selectionVersion
+        let returning = query.isEmpty && previousPageSize > 0 && adding == nil
+        var retain = selectedRow ?? (returning ? previousSearchFocus : nil)
+        #if os(iOS)
+        if returning, showsSplitReader, selection == nil, let reading = previousReading,
+           reading.at < (retain?.at ?? .max) {
+            retain = reading
+        }
+        #endif
         let request = MailWindow(accountId: accountId, view: folder, query: query,
-                                 visible: rows.count, adding: adding)
+                                 visible: returning ? max(previousPageSize, rows.count) : rows.count,
+                                 adding: adding, retaining: retain)
         let deadline: ContinuousClock.Instant? = searchChange && !query.isEmpty ? .now.advanced(by: .milliseconds(15)) : nil
         fetching = true
         loadTask = engine.read(request, after: deadline) { [weak self] (response: Result<MailPage, Error>) in
@@ -482,11 +592,21 @@ final class Workspace {
                 if expected == sequence {
                     fetching = false
                     if needsReload { reload() }
+                    else if let end = pendingEnd {
+                        pendingEnd = nil
+                        reachedEnd(end)
+                    }
                 }
             }
             do {
                 guard !Task.isCancelled && expected == sequence else { return }
                 let page = try response.get()
+                if adding == nil, page.more, selectionVersion != focusVersion,
+                   let selectedRow, !page.rows.contains(where: { $0.id == selectedRow.id }) {
+                    // A tap during refresh changed the row to preserve.
+                    needsReload = true
+                    return
+                }
                 if adding != nil {
                     let seen = Set(rows.map(\.id))
                     rows.append(contentsOf: page.rows.filter { !seen.contains($0.id) })
@@ -506,6 +626,21 @@ final class Workspace {
                     sourceID = nil
                     mobileThread = false
                     readerPresented = false
+                }
+                if returning {
+                    #if os(iOS)
+                    if selectionVersion == focusVersion, let key = previousSearchFocus?.id,
+                       key != rows.first?.id, rows.contains(where: { $0.id == key }) {
+                        restoreScroll = key
+                    }
+                    if showsSplitReader, selectionVersion == focusVersion, selection == nil,
+                       let key = previousReading?.id, rows.contains(where: { $0.id == key }) {
+                        open(key)
+                    }
+                    previousReading = nil
+                    #endif
+                    previousSearchFocus = nil
+                    previousPageSize = 0
                 }
                 #if os(macOS)
                 if let focus, selectionVersion == focusVersion, rows.contains(where: { $0.id == focus }) {
@@ -533,6 +668,7 @@ final class Workspace {
     // recent read for the current selection may finish presenting the thread.
     func beginThreadRead(_ key: MailKey, showMobile: Bool) -> Int? {
         guard !departing.contains(key), rows.contains(where: { $0.id == key }) else { return nil }
+        if showMobile { readerRequest &+= 1 }
         let requested = showMobile || (readerDelay != nil && selection == key)
         cancelReaderDelay()
         threadTask?.cancel()
@@ -541,6 +677,8 @@ final class Workspace {
         preparationTask?.cancel()
         if selection != key { messages = []; summary = nil; sourceID = nil }
         selection = key
+        pendingRead = key
+        refreshAfterRead = nil
         if threadFailure != nil { threadFailure = nil }
         if requested && !mobileThread {
             if messages.isEmpty {
@@ -562,6 +700,13 @@ final class Workspace {
 
     func finishThreadRead(_ response: Result<[MailMessage], Error>, for key: MailKey, generation: Int) {
         guard !Task.isCancelled, generation == messageGeneration, key == selection else { return }
+        pendingRead = nil
+        defer {
+            if refreshAfterRead == key {
+                refreshAfterRead = nil
+                open(key)
+            }
+        }
         if readerDelay != nil { presentMobileReader() }
         switch response {
         case .failure:
@@ -575,6 +720,23 @@ final class Workspace {
                 threadFailure = "The messages didn’t match this conversation."
                 return
             }
+            // Do not swap the paragraph under someone's finger when a reply
+            // arrives. A removal or replacement still takes effect immediately.
+            if mobileThread || readerPresented || showsSplitReader,
+               let old = messages.last(where: { $0.folder != "drafts" }),
+               let new = result.last(where: { $0.folder != "drafts" }),
+               old.id != new.id,
+               let lastRead = result.lastIndex(where: { $0.id == old.id }),
+               result[lastRead].folder != "drafts",
+               result[lastRead...].contains(where: { $0.id == new.id && $0.folder != "drafts" }) {
+                let previous = Array(result[...lastRead])
+                if messages != previous { messages = previous }
+                waitingMessages = result
+                summary = nil
+                preparedReplies[key] = nil
+                return
+            }
+            if waitingMessages != nil { waitingMessages = nil }
             if messages != result {
                 summary = nil
                 preparedReplies[key] = nil
@@ -611,7 +773,11 @@ final class Workspace {
         guard !rows.isEmpty else { return }
         let index = rows.firstIndex { $0.id == selection } ?? (delta > 0 ? -1 : 0)
         let target = min(rows.count - 1, max(0, index + delta))
+        #if os(iOS)
+        selectConversation(rows[target].id, besideList: showsSplitReader)
+        #else
         open(rows[target].id)
+        #endif
         if more && target > rows.count - 5 && !fetching { loadMore() }
     }
 
@@ -766,6 +932,12 @@ final class Workspace {
     func announce(_ text: String, receipt: String? = nil) {
         noticeTask?.cancel()
         notice = Notice(message: text, receipt: receipt)
+        #if os(iOS)
+        if UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(notification: .announcement, argument: receipt == nil ? text : text + ". Undo available.")
+            if receipt != nil { return }
+        }
+        #endif
         noticeTask = Task {
             try? await Task.sleep(for: .seconds(6))
             if !Task.isCancelled { notice = nil }
@@ -847,7 +1019,10 @@ extension Workspace {
         if delta.reset || accountId == nil || delta.keys.contains(where: { $0.accountId == accountId }) {
             refreshVisiblePage()
             if let key = selection, delta.reset || delta.keys.contains(key) {
-                open(key)
+                // A page that arrived during the first read still counts.
+                // Coalesce updates without repeatedly cancelling an open.
+                if pendingRead == key { refreshAfterRead = key }
+                else { open(key) }
             }
         }
     }
@@ -1143,7 +1318,7 @@ extension Workspace {
         let scope = scopeGeneration
         let key = mode == .new ? nil : selection
         let version = selectionVersion
-        guard mode == .new || key != nil else { return }
+        guard mode == .new || (key != nil && !hasNewMessage) else { return }
         let available = accounts.first { $0.id == (key?.accountId ?? accountId) }
         guard let account = chosen ?? available ?? (accounts.count == 1 ? accounts.first : nil) else {
             chooseAddress(mode)
@@ -1181,7 +1356,7 @@ extension Workspace {
                     start = MailReplyStart(draft: draft, resumed: false, recipientsChanged: false, otherReply: nil)
                 }
                 guard self.engine === engine, editor == nil, pendingEditor == nil, visit == sheetGeneration, scope == scopeGeneration,
-                      key == nil || (key == selection && version == selectionVersion), accounts.contains(account) else { return }
+                      key == nil || (key == selection && version == selectionVersion && !hasNewMessage), accounts.contains(account) else { return }
                 guard start.draft.accountId == account.id,
                       start.draft.threadId == (mode == .forward ? nil : key?.threadId) else {
                     throw MailFailure(code: "wrongAccount")
@@ -1310,8 +1485,14 @@ extension Workspace {
 }
 
 extension Workspace {
-    func waitForRefresh() async {
+    func waitForRefresh(cancelOnExit: Bool = true) async {
         let task = syncTask
+        // The list can leave the screen while a foreground sync serves
+        // every mailbox. Only an expiring OS background task owns cancellation.
+        if !cancelOnExit {
+            await task?.value
+            return
+        }
         await withTaskCancellationHandler {
             await task?.value
         } onCancel: { task?.cancel() }

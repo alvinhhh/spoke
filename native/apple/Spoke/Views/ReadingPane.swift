@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct ReadingPane: View {
     @State private var earlierOpen = false
+    @State private var revealVersion = 0
     @State private var expanded = Set<String>()
 
     @Environment(Workspace.self) private var model
@@ -33,23 +34,32 @@ struct ReadingPane: View {
                         Divider()
                     }
                     #endif
-                    conversation(row)
+                    conversation(row).id(revealVersion)
+                    if model.hasNewMessage {
+                        Divider()
+                        Button {
+                            earlierOpen = false
+                            expanded.removeAll()
+                            model.revealLatest()
+                            revealVersion &+= 1
+                        } label: {
+                            Label("Read new message", systemImage: "envelope.badge")
+                                .font(.body.weight(.medium)).touchTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(ComposerStyle.accent)
+                        .padding(.vertical, 8)
+                        .accessibilityIdentifier("reader.latest")
+                    }
                     #if os(iOS)
-                    ReplyTools(row: row).padding(.horizontal, 21).padding(.vertical, 8)
-                        .frame(maxWidth: 640)
-                        .frame(maxWidth: .infinity)
-                        .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
+                    if !model.hasNewMessage {
+                        ReplyTools(row: row).padding(.horizontal, 21).padding(.vertical, 8)
+                            .frame(maxWidth: 640)
+                            .frame(maxWidth: .infinity)
+                            .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
+                    }
                     #endif
                 }
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar(model.mobileThread ? .visible : .hidden, for: .navigationBar)
-                .toolbar {
-                    if model.mobileThread {
-                        ToolbarItem(placement: .topBarTrailing) { ReaderControls(row: row) }
-                    }
-                }
-                #endif
             } else {
                 Text("Select a conversation").foregroundStyle(MailColor.secondary)
             }
@@ -180,10 +190,10 @@ struct ReadingPane: View {
                             .id(latest.id)
                     }
                     #if os(macOS)
-                    if split || !showShortcuts || model.selecting || !model.marked.isEmpty {
+                    if !model.hasNewMessage && (split || !showShortcuts || model.selecting || !model.marked.isEmpty) {
                         Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.top, 16)
                         ReplyTools(row: row).padding(.top, 7)
-                    } else if !delivered.isEmpty {
+                    } else if !model.hasNewMessage && !delivered.isEmpty {
                         Button { MailCommand.reply.run(in: model) } label: {
                             Label("Reply", systemImage: "arrowshape.turn.up.left")
                                 .font(.system(size: 13, weight: .medium))

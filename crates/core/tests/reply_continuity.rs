@@ -409,9 +409,10 @@ fn only_saved_replies_appear_in_lists_and_typing_does_not_refresh_the_inbox() {
         list["version"].as_u64().unwrap()
     };
     let initial = check_mark(false);
-    let changed = |since: u64| {
+    let changed = |since: u64, markers_only: bool| {
         let diff = run(&app, json!({"op":"changes","since":since}));
         assert_eq!(diff["reset"], false);
+        assert_eq!(diff["draftMarkersOnly"], markers_only);
         assert_eq!(
             diff["keys"],
             json!([{"accountId":"work","threadId":"quote"}])
@@ -421,26 +422,31 @@ fn only_saved_replies_appear_in_lists_and_typing_does_not_refresh_the_inbox() {
     d["body"] = json!("Please confirm the delivery date.");
     d["revision"] = json!(1);
     run(&app, json!({"op":"save","draft":d}));
-    let first = changed(initial);
+    let first = changed(initial, true);
+    for since in [first, u64::MAX] {
+        let diff = run(&app, json!({"op":"changes","since":since}));
+        assert_eq!(diff["draftMarkersOnly"], false);
+    }
     assert_eq!(check_mark(true), first);
     d["body"] = json!("Please confirm the delivery date and time.");
     d["revision"] = json!(2);
     run(&app, json!({"op":"save","draft":d}));
     assert_eq!(check_mark(true), first);
     run(&app, json!({"op":"queue","draft":d}));
-    let queued = changed(first);
+    let queued = changed(first, false);
+    assert_eq!(changed(initial, false), queued);
     assert_eq!(check_mark(false), queued);
     run(
         &app,
         json!({"op":"cancelSend","accountId":"work","draftId":d["id"]}),
     );
-    let cancelled = changed(queued);
+    let cancelled = changed(queued, false);
     assert_eq!(check_mark(true), cancelled);
     run(
         &app,
         json!({"op":"discard","accountId":"work","draftId":d["id"]}),
     );
-    assert_eq!(check_mark(false), changed(cancelled));
+    assert_eq!(check_mark(false), changed(cancelled, false));
 }
 
 #[test]

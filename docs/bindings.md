@@ -58,7 +58,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | reminders | accountId | Local follow-ups with draftId, threadId, due and state |
 | dismiss | accountId, draftId | null. Dismiss an active follow-up |
 | reminderAlerts | action, action-specific fields | [Per-mailbox notification decisions](#follow-up-alerts) |
-| changes | since:Long | {version:Long,keys:ThreadKey[],reset:Bool} |
+| changes | since:Long | {version:Long,keys:ThreadKey[],reset:Bool,draftMarkersOnly:Bool}. Refresh lists but keep the open conversation in place when only a reply draft badge changed. A reset, a mixed batch or an absent flag requires the usual refresh. |
 | remove | accountId, discardUnsent?:Bool | null, error unsent requires explicit confirmation. Then remove tokens. |
 | connect | provider (gmail or graph), token:String, expectedId?:String | Account verified by profile. Token lives only in memory. |
 | sync | accountId, token:String | {more:Bool,changed:Int,incomplete?:Bool,partial?:Bool} for one page. Graph checks overdue inbox mail first, then continues the saved folder rotation. A partial result means one folder failed while other folders can still load. |

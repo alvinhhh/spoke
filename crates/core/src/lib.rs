@@ -127,18 +127,30 @@ fn key(m: &Mailbox, tid: &str) -> ThreadKey {
         thread_id: tid.into(),
     }
 }
+struct ChangeBatch {
+    version: u64,
+    keys: Vec<ThreadKey>,
+    draft_marker_only: bool,
+}
 struct State {
     store: Store,
     version: Arc<AtomicU64>,
-    history: VecDeque<(u64, Vec<ThreadKey>)>,
+    history: VecDeque<ChangeBatch>,
 }
 impl State {
     fn changed(&mut self, keys: Vec<ThreadKey>) {
+        self.record_change(keys, false);
+    }
+    fn record_change(&mut self, keys: Vec<ThreadKey>, draft_marker_only: bool) {
         let version = self.version.fetch_add(1, Ordering::Release) + 1;
         if keys.is_empty() {
             self.history.clear();
         }
-        self.history.push_back((version, keys));
+        self.history.push_back(ChangeBatch {
+            version,
+            keys,
+            draft_marker_only,
+        });
         if self.history.len() > 128 {
             self.history.pop_front();
         }
@@ -163,8 +175,14 @@ impl State {
         let first = draft.thread_id.is_some() && m.draft_thread(&draft.id)?.is_none();
         m.save_if_current(draft, now, expected_revision, allow_replay)?;
         // Typing changes the draft, but only the first save adds a mark to the inbox.
-        if first {
-            self.draft_changed(draft);
+        if first && let Some(thread_id) = &draft.thread_id {
+            self.record_change(
+                vec![ThreadKey {
+                    account_id: draft.account_id.clone(),
+                    thread_id: thread_id.clone(),
+                }],
+                true,
+            );
         }
         Ok(())
     }
@@ -175,14 +193,19 @@ impl State {
             || self
                 .history
                 .front()
-                .is_some_and(|(v, _)| since.saturating_add(1) < *v);
+                .is_some_and(|batch| since.saturating_add(1) < batch.version);
         let mut rows = vec![];
         let mut seen = HashSet::new();
-        for (_, batch) in self.history.iter().filter(|(v, _)| *v > since) {
-            if batch.is_empty() {
+        // A typing autosave updates the draft badge, but cannot invalidate
+        // an open conversation. Any other event in the interval wins, even
+        // one for the same key that would be deduplicated below.
+        let mut draft_markers_only = since < version;
+        for batch in self.history.iter().filter(|batch| batch.version > since) {
+            draft_markers_only &= batch.draft_marker_only;
+            if batch.keys.is_empty() {
                 reset = true;
             }
-            for k in batch {
+            for k in &batch.keys {
                 if seen.insert((&k.account_id, &k.thread_id)) {
                     rows.push(k);
                 }
@@ -192,7 +215,8 @@ impl State {
             reset = true;
             rows.clear();
         }
-        json!({"version":version,"reset":reset,"keys":rows})
+        json!({"version":version,"reset":reset,"keys":rows,
+            "draftMarkersOnly": !reset && draft_markers_only && !rows.is_empty()})
     }
     fn boxes(&self, id: Option<&str>) -> Result<Vec<&Mailbox>> {
         if let Some(i) = id {

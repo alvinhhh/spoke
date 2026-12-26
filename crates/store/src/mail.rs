@@ -682,6 +682,32 @@ impl Mailbox {
             |r| r.get(0),
         )?)
     }
+    /// Only bundled messages are eligible. Derive from the current local body,
+    /// so a removed message stays removed and a later edit stays intact.
+    pub fn refresh_sample_previews(&mut self, ids: &[&str]) -> Result<()> {
+        if !self.account.sample || !self.get::<bool>("seeded")?.unwrap_or(false) {
+            return Err(Error::Invalid);
+        }
+        let tx = self.db.transaction()?;
+        for id in ids {
+            let Some(payload) = tx
+                .query_row("SELECT payload FROM messages WHERE uid=?1", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let mail: Message = parse(&payload)?;
+            tx.execute(
+                "UPDATE messages SET preview=?2 WHERE uid=?1 AND preview<>?2",
+                params![id, preview::snippet(&mail.body)],
+            )?;
+        }
+        put_setting(&tx, "samplePreviews", "true")?;
+        Ok(tx.commit()?)
+    }
+
     pub fn message(&self, id: &str) -> Result<Message> {
         let raw = self
             .db
@@ -709,6 +735,81 @@ mod checkpoint_tests {
         }
         store.register(work).unwrap();
         store
+    }
+
+    #[test]
+    fn sample_previews_refresh_atomically_without_reseeding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), &[71; 32]).unwrap();
+        let accounts: Vec<Account> =
+            serde_json::from_str(include_str!("../../../fixtures/accounts.json")).unwrap();
+        store
+            .register(accounts.into_iter().find(|a| a.id == "work").unwrap())
+            .unwrap();
+        let m = store.mailbox_mut("work").unwrap();
+        assert!(matches!(
+            m.refresh_sample_previews(&["q2"]),
+            Err(Error::Invalid)
+        ));
+        let mut mail: Vec<Message> =
+            serde_json::from_str(include_str!("../../../fixtures/messages.json")).unwrap();
+        mail.retain(|v| v.account_id == "work");
+        let edited = mail.iter_mut().find(|v| v.id == "q2").unwrap();
+        edited.body = "Hi Alex,\n\nCorrection from the printer.".into();
+        edited.unread = false;
+        edited.starred = true;
+        m.apply(
+            &Page {
+                messages: mail,
+                ..Default::default()
+            },
+            Some(("seeded", "true")),
+        )
+        .unwrap();
+        let before = m.message("q2").unwrap();
+        let draft = spoke_model::Draft {
+            id: "kept".into(),
+            account_id: "work".into(),
+            thread_id: Some("quote".into()),
+            body: "Checking with the team".into(),
+            revision: 1,
+            ..Default::default()
+        };
+        m.origin(&draft, &m.account.email, Some("q2"), 100).unwrap();
+        m.save(&draft, 100).unwrap();
+        m.db.execute_batch(
+            "UPDATE messages SET preview='Hi Alex,';
+             CREATE TEMP TRIGGER stop_refresh BEFORE UPDATE OF preview ON messages
+             WHEN NEW.uid='q1' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+        let preview = |m: &Mailbox, id: &str| -> String {
+            m.db.query_row("SELECT preview FROM messages WHERE uid=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert!(m.refresh_sample_previews(&["q2", "q1"]).is_err());
+        assert_eq!(preview(m, "q2"), "Hi Alex,");
+        assert_eq!(m.get::<bool>("samplePreviews").unwrap(), None);
+        m.db.execute_batch("DROP TRIGGER stop_refresh").unwrap();
+        m.refresh_sample_previews(&["q2", "missing"]).unwrap();
+        drop(store);
+        let store = Store::open(dir.path(), &[71; 32]).unwrap();
+        let m = store.mailbox("work").unwrap();
+        assert_eq!(m.get::<bool>("samplePreviews").unwrap(), Some(true));
+        assert_eq!(preview(m, "q1"), "Hi Alex,");
+        assert_eq!(preview(m, "q2"), "Correction from the printer.");
+        assert_eq!(m.message("q2").unwrap(), before);
+        assert_eq!(m.draft("kept").unwrap(), Some(draft));
+        assert!(matches!(m.message("missing"), Err(Error::Unavailable)));
+        let mut regular = mailbox(&tempfile::tempdir().unwrap(), false);
+        let m = regular.mailbox_mut("work").unwrap();
+        m.set("seeded", &true).unwrap();
+        assert!(matches!(
+            m.refresh_sample_previews(&["q2"]),
+            Err(Error::Invalid)
+        ));
     }
 
     #[test]

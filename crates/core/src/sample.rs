@@ -32,14 +32,30 @@ pub fn install(store: &mut Store, now: i64) -> Result<Vec<Account>> {
     Ok(store.accounts())
 }
 
-/// Older sample installations keep their read state, edits and ordering.
-/// Only add the extra conversations to a previously seeded sample mailbox.
+/// Refresh derived snippets without replaying mail over local edits or drafts.
 pub fn upgrade(store: &mut Store) -> Result<()> {
+    let mut preview_sources = Vec::new();
     for m in store.iter_mut() {
-        if !m.account.sample
-            || !m.get::<bool>("seeded")?.unwrap_or(false)
-            || m.get::<bool>("sampleHistory")?.unwrap_or(false)
-        {
+        if !m.account.sample || !m.get::<bool>("seeded")?.unwrap_or(false) {
+            continue;
+        }
+        if !m.get::<bool>("samplePreviews")?.unwrap_or(false) {
+            if preview_sources.is_empty() {
+                for source in [
+                    include_str!("../../../fixtures/messages.json"),
+                    include_str!("../../../fixtures/history.json"),
+                ] {
+                    preview_sources.extend(serde_json::from_str::<Vec<Message>>(source)?);
+                }
+            }
+            let ids: Vec<_> = preview_sources
+                .iter()
+                .filter(|mail| mail.account_id == m.account.id)
+                .map(|mail| mail.id.as_str())
+                .collect();
+            m.refresh_sample_previews(&ids)?;
+        }
+        if m.get::<bool>("sampleHistory")?.unwrap_or(false) {
             continue;
         }
         let (id, offset) = match m.account.id.as_str() {

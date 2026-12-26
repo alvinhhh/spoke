@@ -121,6 +121,10 @@ internal static class ContractTests
         search.Pages.Finish(submittedPage);
         That(search.Pages.Active(update) && search.TakeFocus(searching: true) && !search.TakeFocus(searching: true),
             "The replacement page can focus results once for the same search");
+        That(!search.TakeInitialPosition(false) && search.TakeInitialPosition(true),
+            "An empty local page leaves the first result position for incoming matches");
+        That(!search.Select(store, accounts, Work.Id, "quote") && !search.TakeInitialPosition(true),
+            "Refreshing the same results must not scroll back to the top");
         search.Pages.Finish(update);
         search.RequestFocus(searching: false);
         That(!search.TakeFocus(searching: true), "Opening search keeps the next key in the box");
@@ -134,6 +138,8 @@ internal static class ContractTests
         search.Select(store, accounts, Work.Id, "quote");
         That(!search.TakeFocus(searching: true), "Returning to the same text cannot resurrect the previous focus request");
 
+        That(search.TakeInitialPosition(true) && !search.TakeInitialPosition(true),
+            "Editing back to the same query resets its position once even when typing keeps focus");
         var first = search.Pages.Start();
         var refreshes = 0;
         Task<bool> Refresh() { refreshes++; return Task.FromResult(true); }

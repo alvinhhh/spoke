@@ -14,6 +14,16 @@ public sealed class SearchSession
     public ThreadKey[]? RestoreSelection(long origin, ThreadKey[]? selection) =>
         origin == Generation ? selection : null;
 
+    // An edit can be followed by an empty page before a provider or sync
+    // returns matches. Only the first populated page starts at the top.
+    private bool startAtTop;
+    public bool TakeInitialPosition(bool populated)
+    {
+        if (!populated || !startAtTop) return false;
+        startAtTop = false;
+        return true;
+    }
+
     // A same-query refresh can replace the page that was supposed to focus
     // the results. Carry that request until the first matching page arrives.
     private bool? focusWhileSearching;
@@ -77,6 +87,7 @@ public sealed class SearchSession
     {
         if (!reset && Matches(store, accounts, accountId, query)) return false;
         Generation++;
+        startAtTop = true;
         CancelFocus();
         if (!InMailbox(store, accounts, accountId)) Saved.Cancel();
         mailbox = (store, accounts, accountId);

@@ -54,6 +54,7 @@ internal sealed partial class Workspace
     private DateTime today = DateTime.Today;
     private bool rebuilding, lines;
     private int nextOffset;
+    private long listInput;
 
     private IEnumerable<Entry> Rows => days.SelectMany(d => d);
     private Entry? Selected => list.SelectedItem as Entry;
@@ -87,6 +88,9 @@ internal sealed partial class Workspace
         }
 
         AutomationProperties.SetName(list, "Conversations");
+        list.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => listInput++), true);
+        list.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, _) => listInput++), true);
+        list.PreviewKeyDown += (_, _) => listInput++;
         list.Resources = Theme.Rows();
         T Get<T>(string key) => (T)list.Resources[key];
         list.ItemContainerStyle = Get<Style>("RowStyle");
@@ -168,6 +172,28 @@ internal sealed partial class Workspace
         return null;
     }
 
+    // The grouped panel can restore an old anchor when its new containers
+    // are measured. Correct it after focus and once the first layout has rendered.
+    private void StartResults()
+    {
+        long generation = results.Generation, input = listInput;
+        void Position()
+        {
+            if (closing || generation != results.Generation || input != listInput || !MailShown ||
+                listPane.Visibility != Visibility.Visible || !list.IsLoaded) return;
+            list.UpdateLayout();
+            if (ListScroller(list) is { VerticalOffset: > 0 } viewer)
+                viewer.ChangeView(null, 0, null, true);
+        }
+        void FirstFrame(object? sender, object args)
+        {
+            CompositionTarget.Rendered -= FirstFrame;
+            Position();
+        }
+        Position();
+        CompositionTarget.Rendered += FirstFrame;
+    }
+
     private void Clear(bool replaceView) => Quietly(() =>
     {
         Reveal(null);
@@ -177,9 +203,6 @@ internal sealed partial class Workspace
         if (list.SelectedItems.Count > 0) list.SelectedItems.Clear();
         if (!replaceView)
         {
-            // Group reuse must not preserve an offset from a previous query.
-            if (ListScroller(list) is { VerticalOffset: > 0 } viewer)
-                viewer.ChangeView(null, 0, null, true);
             days.Clear();
             return;
         }
@@ -280,6 +303,8 @@ internal sealed partial class Workspace
             bool requested = results.TakeFocus(searching);
             if ((append || requested) && dialog == null && composer == null && MailShown && listPane.Visibility == Visibility.Visible)
                 FocusList(append ? Rows.ElementAtOrDefault(known) : null);
+            if (results.TakeInitialPosition(days.Count != 0) && !append && restore == null)
+                StartResults();
             if (restore != null && Selected is Entry restored) list.ScrollIntoView(restored);
             // An open message stays open when its row leaves the list. A delivery state moves on by itself.
             if (shown is Entry before && Rows.FirstOrDefault(r => r.Key == before.Key) is Entry now)

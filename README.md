@@ -17,7 +17,7 @@
 <p align="center">
   <a href="./docs/gallery.md#inbox"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/mac-split-dark.png">
-    <img width="100%" src="./.github/readme/mac-split.png" alt="Work and Personal mail on Mac, with a revised quote open beside the inbox">
+    <img width="100%" src="./.github/readme/mac-split.png" alt="The Mac inbox with mailboxes on the left, a revised quote open in the middle and Maya’s Work conversations on the right">
   </picture></a>
 </p>
 
@@ -30,7 +30,7 @@ Spoke connects directly to your mail provider. There’s no Spoke account, serve
 
 ## What you get
 
-- **One inbox.** Keep accounts together or work through them separately. Search cached mail offline, including a renewal notice in a newsletter.
+- **[One inbox](docs/gallery.md#inbox).** Switch accounts on the left. See recent conversations with the sender on the right, scoped to the account that received the message. Search cached mail offline.
 - **[Keyboard](docs/gallery.md#commands-and-search) and swipe controls.** Move with <kbd>J</kbd> and <kbd>K</kbd>, reply with <kbd>R</kbd> and undo with <kbd>Z</kbd>. On a phone, choose what a swipe does.
 - **[Replies in context](docs/gallery.md#earlier-matches).** Search can open an older message. Compare it with the latest reply, check attachments and [reopen a saved draft](docs/gallery.md#saved-drafts) with its original recipients.
 - **Follow-ups.** Snooze a thread, schedule a message or set a reminder that cancels when a reply arrives. [Delivery and reminders](docs/notifications.md)

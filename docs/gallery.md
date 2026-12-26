@@ -6,13 +6,15 @@ These are the native apps running the [two-account sample](build.md#sample-walkt
 
 ## Inbox
 
-Maya sent a print quote to Work and a ceramics invitation to Personal. They stay in separate threads, even when both accounts are open.
+Maya sent a print quote to Work and a ceramics invitation to Personal. Press <kbd>J</kbd> to move from one to the other. The contact sidebar switches to the conversations and sending address for that account.
 
 <p align="center">
   <a href="../.github/readme/mac-split.png"><img src="../.github/readme/mac-split.png" width="100%" alt="Mac split view showing two accounts and a corrected print quote"></a>
 </p>
 
-*Mac, with the reading pane open.* [Dark appearance](../.github/readme/mac-split-dark.png)
+*Mac, with the reading pane open.* [Dark appearance](../.github/readme/mac-split-dark.png) · [Small window](../.github/readme/mac-split-narrow.png)
+
+Toggle mailboxes with <kbd>⌘</kbd> + <kbd>B</kbd> and contact details with <kbd>⌘</kbd> + <kbd>.</kbd> on Mac. Use <kbd>Ctrl</kbd> in place of <kbd>⌘</kbd> on Windows.
 
 <p align="center">
   <a href="../.github/readme/mac-inbox.png"><img src="../.github/readme/mac-inbox.png" width="49%" alt="Mac inbox with Work and Personal conversations grouped by date"></a>
@@ -167,6 +169,12 @@ Tap Maya’s name to open the message used for the suggestion. Open **Conversati
 [Tracking and receipts on Mac](../.github/readme/mac-delivery-options.png) shows separate controls for image loads and read receipts. The sample sends neither.
 
 ## Follow-ups
+
+<p align="center">
+  <a href="../.github/readme/mac-follow-ups.png"><img src="../.github/readme/mac-follow-ups.png" width="100%" alt="Mac follow-ups for Work and Personal, with the delivery reminder open beside its message"></a>
+</p>
+
+*Mac.* Choose **Done** to clear the selected reminder or **Later** to reschedule it. Press <kbd>Z</kbd> to undo. An incoming reply can clear the reminder automatically.
 
 <p align="center">
   <a href="../.github/readme/android-follow-up.png"><img src="../.github/readme/android-follow-up.png" width="37%" alt="Android sample message from Work with a reminder set for 11:26"></a>

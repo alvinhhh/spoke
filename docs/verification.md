@@ -86,7 +86,7 @@ All eight groups met the targets on this emulator. During backfill, p95 search t
 
 ### Windows
 
-The [50,000-message profile](windows-benchmark.md#input-to-screen-with-background-writes) on [Windows Server 2025](https://github.com/alvinhhh/spoke/actions/runs/51936382588/job/160576772120) ran on commit `9de8194`. At p95, the slowest submitted search took 143.1 ms idle and 145.8 ms during sync. Typed search took 179.6 and 188.6 ms. The slowest thread group took 116.9 and 106.7 ms. Archive with 200 loaded rows took 104.7 and 108.8 ms to appear and 19.2 and 257.7 ms to commit. Search met the 250 ms target. Some opens and actions missed 100 ms. A compact VM window with animations off does not qualify a Windows release.
+The [Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/51948083775/job/160613501818) at `b7159dc` used [50,000 synthetic messages](windows-benchmark.md#background-checkpoints). At p95, the slowest cached thread group took 103.8 ms idle and 119.2 ms with sync. Archive with 200 rows loaded took 129.8 and 122.9 ms to appear, and 13.3 and 21.3 ms to commit. The slowest submitted search took 137.7 and 139.6 ms. Typed search took 156.3 and 177.9 ms. Search passed the timing target. Some opens and actions exceeded 100 ms including screen capture. A compact VM window with animations off cannot qualify a release.
 
 ## Release gates
 

@@ -2,8 +2,10 @@
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
     <OutputType>Exe</OutputType>
+    <DefineConstants>$(DefineConstants);SPOKE_BENCHMARK</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Desktop/BenchmarkCadence.cs" Link="BenchmarkCadence.cs" />
     <!-- Test the library produced by the WinUI compile, without building another copy. -->
     <Reference Include="Spoke.Binding">
       <HintPath>$(BenchmarkBinding)</HintPath>

@@ -83,17 +83,25 @@ internal sealed class BenchmarkScreen(nint window)
             var place = trial.Place!.Value;
             frame ??= new(screen, place);
             int count = place.Width * place.Height;
-            var times = new List<(long Start, long End, long FlushNs)>();
+            var times = new List<(long Start, long End, long FlushNs)>(32);
             long stillEnd = 0, flushNs = 0;
             while (true)
             {
-                // At most one copy for each picture that Windows puts together.
                 if (times.Count > 0)
                 {
-                    long before = BenchmarkClock.Now;
-                    int result = DwmFlush();
-                    flushNs += BenchmarkClock.Now - before;
-                    Marshal.ThrowExceptionForHR(result);
+                    // Read the desktop again without waiting for a compositor fence on early retries.
+                    // Sleep and capture costs stay in elapsed time. Only actual DwmFlush calls count as flushes.
+                    if (BenchmarkCadence.PassiveDelayMs(times.Count, times[0].Start, times[^1].Start, BenchmarkClock.Now) is int delay)
+                    {
+                        if (delay > 0) Thread.Sleep(delay);
+                    }
+                    else
+                    {
+                        long before = BenchmarkClock.Now;
+                        int result = DwmFlush();
+                        flushNs += BenchmarkClock.Now - before;
+                        Marshal.ThrowExceptionForHR(result);
+                    }
                 }
                 var picture = Picture(times.Count + 1, place);
                 var (start, end) = frame.Copy(picture, pixels);

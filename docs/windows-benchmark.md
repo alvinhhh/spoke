@@ -2,6 +2,26 @@
 
 How to measure Spoke for Windows on 50,000 synthetic messages, and what the numbers mean. The mailbox, the names and the sync are those of the [core benchmark](benchmark.md).
 
+## Background checkpoints
+
+The [26 December profile of b7159dc](https://github.com/alvinhhh/spoke/actions/runs/51948083775/job/160613501818) ran a release build on 50,000 messages. Windows Server 2025 reported four logical Xeon 6973P-C processors, 16 GB of RAM and Hyper-V Video at 64 Hz. The window was 960 × 670 at 100% with animations off. The build ID began with `7f477536` and the fixture ID with `41ebb82c`. Each workload ran once. The earlier profile used a different CPU, so a timing difference alone cannot establish what the worker saved.
+
+| Operation | Idle p95 (ms) | Sync p95 (ms) |
+|---|---:|---:|
+| Slowest group of cached thread opens | 103.8 | 119.2 |
+| Archive, 50 loaded rows | 124.9 | 123.8 |
+| Archive, 200 loaded rows | 129.8 | 122.9 |
+| Undo, 50 loaded rows | 93.0 | 120.1 |
+| Undo, 200 loaded rows | 99.6 | 119.5 |
+| Slowest submitted search | 137.7 | 139.6 |
+| Typed search | 156.3 | 177.9 |
+| Durable Archive, 200 loaded rows | 13.3 | 21.3 |
+| Durable Undo, 200 loaded rows | 9.8 | 29.7 |
+
+The first inbox appeared in 815.8 ms idle and 1,269.6 ms during sync. Peak working sets were 287 and 322 MB. The 3,265 sync pages held the engine lock for 47.8 ms at p95 and 795.1 ms at most. A transaction took 43.9 ms at p95. The worker reported 569 complete and 12 partial checkpoints, with no busy or failed attempts. The 116 commits that reached the automatic checkpoint threshold with all frames copied still took 276.4 ms at the median.
+
+Search met the 250 ms target. Some opens and actions exceeded the 100 ms limit for the first matching screen copy. With 200 rows during sync, 111 of 120 Archive attempts needed a second look at the screen. The p95 span from the UI check to observed pixels was 108.4 ms. The last miss and first hit bracketed the p95 between 20.1 and 122.9 ms. This leaves the exact presentation time unresolved.
+
 ## Where the writer paused
 
 A [Windows profile of 9769357](https://github.com/alvinhhh/spoke/actions/runs/51942164707/job/160594930252) separated preparing a page from committing it. This was one launch per workload on a Windows Server 2025 VM with four logical EPYC 7763 processors, 16 GB RAM and Hyper-V Video, at 960 × 670, 100% and 64 Hz. The 50,000-message mailbox used fixture `6569a08f` and build `49cc2207`. Animations were off.
@@ -189,6 +209,8 @@ The targets apply to `visible`. For archive and undo, `stored` must meet the sam
 **Screen observer (schema 5).** `drawnNs` marks the Rendered callback before the UI check. `readyNs` follows the successful check and precedes the signal to the observer. The report gives input to `ready`, the callback work (`uiCheck`), the delay until copying begins (`handoff`) and the full time from ready to visible (`observer`). `firstCopyStartNs` and `firstCopyEndNs` bracket the first post-check capture, whether it matched or missed.
 
 `firstMatchIndex` starts at 1. `hitRate` is the percentage of measured attempts matching on copy 1 for each action and load. On misses, `retry` spans the first copy’s end through the matching copy’s end, including cumulative `dwmFlushNs` waits before the match. Later waits for stability are excluded. The final copy must start at least 150 ms after the first stable copy ends. Older receipts omit these diagnostics. All capture costs through the match remain in `visible`.
+
+Up to and including the profile of `b7159dc`, the observer waited for `DwmFlush` before every retry. It now samples the same region of the desktop about every 8 ms for up to 16 retries or 128 ms, then resumes waiting for the compositor before each copy. Slow captures and timer delays count in full. There is no attempt to catch up. An early miss can now have zero flush time. The pixel match, stability interval and target checks stay the same.
 
 **Restoring a row.** In a single-pane inbox, pressing Z after one completed archive can put the row back from memory. This requires the same mailbox, query and neighbors, in order. The preview keeps any edits to the surviving rows. A pending write, changed list, open message or multiple selection uses the ordinary refresh. The write still goes through the queue. A failed write retracts the preview and reports the failure.
 

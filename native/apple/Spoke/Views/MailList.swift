@@ -40,6 +40,11 @@ enum SwipeCommand: String, CaseIterable, Identifiable {
 }
 
 private enum InboxRowInsets {
+    #if os(iOS)
+    static let defaultPreviewLines = 2
+    #else
+    static let defaultPreviewLines = 1
+    #endif
     static let leading: CGFloat = 16
     static let trailing: CGFloat = 20
     static let selectionWidth: CGFloat = 44
@@ -55,7 +60,7 @@ private enum InboxRowInsets {
 #if os(iOS)
 struct PreviewLengthPicker: View {
     @AppStorage("compactList") private var compact = false
-    @AppStorage("previewLines") private var lines = 1
+    @AppStorage("previewLines") private var lines = InboxRowInsets.defaultPreviewLines
 
     var body: some View {
         Picker("Message preview", selection: Binding(
@@ -135,7 +140,7 @@ struct InboxEntry: Identifiable {
 
 struct MailList: View {
     @Environment(Workspace.self) private var model
-    @AppStorage("previewLines") private var previewLines = 1
+    @AppStorage("previewLines") private var previewLines = InboxRowInsets.defaultPreviewLines
     @AppStorage("compactList") private var compact = false
     @AppStorage("leadingAction") var leadingAction = SwipeCommand.read
     @AppStorage("trailingAction") var trailingAction = SwipeCommand.archive
@@ -329,7 +334,7 @@ struct MailList: View {
                     #if os(iOS)
                     .padding(.leading, model.selecting ? 0 : InboxRowInsets.leading)
                     .padding(.trailing, InboxRowInsets.trailing)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, !compact && previewLines == 2 ? 7 : 10)
                     .frame(minHeight: compact || previewLines == 0 || row.preview.isEmpty ? 60 : 80)
                     #endif
                     .contentShape(Rectangle())

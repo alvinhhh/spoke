@@ -68,12 +68,17 @@ internal sealed partial class Workspace
         if (indices.Length == 0) return;
 
         var links = reviewed.WebLinks;
-        var warning = Theme.Text("Opening a link can tell the sender you visited it.");
+        var warning = Theme.Text("Opening a link can tell the sender you visited it.", Theme.Secondary);
         warning.TextWrapping = TextWrapping.Wrap;
-        var entries = Column(20, warning);
+        var entries = Column(18, warning);
+        // Keep focus on the viewport until a link is chosen. Draw its
+        // outline outside the scrolling text, including between entries.
+        entries.Margin = new(6, 4, 18, 4);
         var view = new ScrollViewer
         {
             Content = entries, IsTabStop = true, MaxWidth = 500,
+            Margin = new(-6, 6, -6, 6), FocusVisualMargin = new(-4),
+            MinWidth = Math.Clamp(root.ActualWidth - 120, 0, 420),
             MaxHeight = Math.Clamp(root.ActualHeight - 240, 160, 500),
             HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
@@ -100,7 +105,7 @@ internal sealed partial class Workspace
         foreach (int index in indices)
         {
             var link = links[index];
-            var host = Theme.Text(links.Count == 1 ? link.Host : $"{index + 1}. {link.Host}", Theme.Strong);
+            var host = Theme.Text(links.Count == 1 ? link.Host : $"{index + 1} of {links.Count}  ·  {link.Host}", Theme.Strong);
             var address = Theme.Text(link.Url);
             host.TextWrapping = address.TextWrapping = TextWrapping.Wrap;
             host.FlowDirection = address.FlowDirection = FlowDirection.LeftToRight;

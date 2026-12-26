@@ -128,8 +128,14 @@ internal sealed partial class Workspace
         // What a closed control must not keep to itself.
         private static string Inside(Message[] messages)
         {
-            int unread = messages.Count(m => m.Unread);
-            return string.Join(" · ", new[] { unread > 0 ? $"{unread} unread" : "", Files(messages.Sum(m => m.Attachments.Length)) }.Where(s => s.Length > 0));
+            int unread = 0, files = 0;
+            foreach (var message in messages)
+            {
+                if (message.Unread) unread++;
+                files += message.Attachments.Length;
+            }
+            if (unread == 0) return Files(files);
+            return files == 0 ? $"{unread} unread" : $"{unread} unread · {Files(files)}";
         }
 
         private static TextBlock Note(string text)
@@ -311,5 +317,14 @@ internal sealed partial class Workspace
     }
 
     // What stays is never taken out, which would drop the focus or a text selection.
-    private static void Put(StackPanel panel, List<UIElement> next) => Listing.Update(panel.Children, next, e => e, (_, _) => true);
+    private static void Put(StackPanel panel, List<UIElement> next)
+    {
+        var children = panel.Children;
+        if (children.Count == 0)
+        {
+            foreach (var child in next) children.Add(child);
+            return;
+        }
+        Listing.Update(children, next, e => e, (_, _) => true);
+    }
 }

@@ -224,8 +224,15 @@ internal sealed partial class Workspace
             return false;
         }
         var source = threads.Start();
+        Task<Message[]>? opening = null;
         try
         {
+            // Start the local read before dismantling the old XAML tree. Drafts
+            // and outgoing rows have their own loaders, as does multi-selection.
+            int selected = list.SelectedItems.Count;
+            if ((!panes || selected <= 1) && entry is { Thread: ThreadKey requested, Source: not (DraftRow or Outgoing) })
+                opening = Messages(requested, source.Token);
+
             // A refresh keeps what is unfolded. Coming back from the list is a new visit and starts at the newest message, or at
             // the older one that a search found.
             // A new match within the same conversation only moves the highlight.
@@ -240,7 +247,6 @@ internal sealed partial class Workspace
                 reader.Children.Clear();
             }
             if (panes || detail) UpdateCommands();
-            int selected = list.SelectedItems.Count;
             if (entry == null || (panes && selected > 1))
             {
                 reader.Children.Clear();
@@ -249,9 +255,10 @@ internal sealed partial class Workspace
             else if (entry.Source is DraftRow row)
                 await Edit(await mail.OpenDraft(row.AccountId, row.Id, Seen(row.AccountId, row.Id, row.Revision), source.Token), source: source);
             else if (entry.Source is Outgoing item) ShowOutgoing(item);
-            else if (entry.Thread is ThreadKey key)
+            else if (entry.Thread is ThreadKey key && opening is { } fetching)
             {
-                var messages = await Messages(key, source.Token);
+                opening = null;
+                var messages = await fetching;
                 if (!threads.Active(source) || composer != null) return false;
                 // The result page can finish before the conversation does.
                 if (shown != null && shown.Key == entry.Key && shown.Thread == key) entry = shown;
@@ -277,12 +284,22 @@ internal sealed partial class Workspace
             await Load();
             throw;
         }
-        finally { threads.Finish(source); }
+        finally
+        {
+            // If setup threw before the await, cancel and observe the read.
+            // Preserve the setup exception and finish the slot on this dispatcher.
+            if (opening != null)
+            {
+                source.Cancel();
+                await ((Task)opening).ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
+            }
+            threads.Finish(source);
+        }
     }
 
     private async Task<Message[]> Messages(ThreadKey key, CancellationToken ct = default)
     {
-        try { return await mail.Thread(key, ct); }
+        try { return await mail.Thread(key, ct).ConfigureAwait(false); }
         // The engine answers this way for a conversation it no longer has.
         catch (MailException e) when (e.Code == "unavailable") { return []; }
     }
@@ -509,7 +526,8 @@ internal sealed partial class Workspace
     // Shown again after a sync, this changes only what differs. What was in full view stays in full view, so new mail folds nothing away.
     private void ShowThread(Message[] messages, int newest, string note = "", bool below = false)
     {
-        bool inside = HasFocus(reader);
+        bool fresh = reader.Children.Count == 0;
+        bool inside = !fresh && HasFocus(reader);
         var focus = inside ? FocusManager.GetFocusedElement(root.XamlRoot) : null;
         var next = new List<UIElement>();
         if (messages.Length == 0) next.Add(Theme.Text("This conversation is no longer on this device.", Theme.Secondary));
@@ -524,8 +542,8 @@ internal sealed partial class Workspace
             AutomationProperties.SetName(reading, Named(messages[^1].Subject));
             // Below a reply, the subject is already in the reply.
             if (!below) next.Add(Header(messages[^1].Subject, Owner(messages[^1].AccountId), note, shown?.Thread));
-            var letters = reader.Children.OfType<Letter>().ToDictionary(l => (l.Message.AccountId, l.Message.Id));
-            int first = letters.Count == 0 ? -1 : Array.FindIndex(messages, m => letters.ContainsKey((m.AccountId, m.Id)));
+            var letters = fresh ? null : reader.Children.OfType<Letter>().ToDictionary(l => (l.Message.AccountId, l.Message.Id));
+            int first = letters is not { Count: > 0 } ? -1 : Array.FindIndex(messages, m => letters.ContainsKey((m.AccountId, m.Id)));
             first = first >= 0 ? Math.Min(first, newest) : newest >= LeastFolded ? newest : 0;
             // A sync can remove either end of the link while the result is still selected.
             var match = !below && shown is { Thread: ThreadKey key, Match: { Earlier: true } hit }
@@ -535,7 +553,7 @@ internal sealed partial class Workspace
             {
                 // A new visit starts with an empty reader. Only a refresh
                 // has an existing disclosure whose expanded rows can survive.
-                History? history = reader.Children.OfType<History>().FirstOrDefault();
+                History? history = fresh ? null : reader.Children.OfType<History>().FirstOrDefault();
                 if (history != null)
                 {
                     var ids = messages.Select(m => (m.AccountId, m.Id)).ToHashSet();
@@ -551,7 +569,8 @@ internal sealed partial class Workspace
             for (var i = first; i < messages.Length; i++)
             {
                 var message = messages[i];
-                if (letters.TryGetValue((message.AccountId, message.Id), out var letter) && letter.Fold != null && i < newest)
+                var letter = letters?.GetValueOrDefault((message.AccountId, message.Id));
+                if (letter?.Fold != null && i < newest)
                 {
                     if (TimeChanged(message) || !Same(letter.Message, message))
                     {

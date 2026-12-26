@@ -1581,7 +1581,7 @@ extension Workspace {
                 }
                 let prepared = mode == .reply && !start.resumed ? key.flatMap { preparedReplies[$0] } : nil
                 try await present(start.draft, existing: start.resumed, prepared: prepared,
-                                  selectionAtStart: key == nil ? nil : version, expectedSender: address)
+                                  selectionAtStart: key == nil ? nil : version, expectedSender: address, isForward: mode == .forward)
             } catch let failure as MailFailure where failure.code == "chooseSender" {
                 guard self.engine === engine, visit == sheetGeneration, scope == scopeGeneration, key == nil || (key == selection && version == selectionVersion) else { return }
                 guard case .check = choice else { show(MailFailure(code: "conflict")); return }
@@ -1591,7 +1591,7 @@ extension Workspace {
     }
 
     func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil,
-                 selectionAtStart: UInt64? = nil, expectedSender: String? = nil) async throws {
+                 selectionAtStart: UInt64? = nil, expectedSender: String? = nil, isForward: Bool = false) async throws {
         guard let engine, let account = accounts.first(where: { $0.id == d.accountId }), editor == nil else {
             throw MailFailure(code: "wrongAccount")
         }
@@ -1605,7 +1605,7 @@ extension Workspace {
             throw MailFailure(code: "wrongAccount")
         }
         let session = EditorSession(engine: engine, draft: d, account: account, sender: sender, existing: existing,
-                                    endpointKeys: access.endpointKeys, pairing: pairing)
+                                    isForward: isForward, endpointKeys: access.endpointKeys, pairing: pairing)
         session.senderUnavailable = revoked
         if let prepared, let id = prepared.proposalId, preparingMailboxes.contains(d.accountId) {
             let check = MailRequest(op: "checkSuggestion", accountId: d.accountId, draft: d, proposalId: id)
@@ -1634,7 +1634,7 @@ extension Workspace {
             throw MailFailure(code: "wrongAccount")
         }
         let replacement = EditorSession(engine: engine, draft: copy, account: account, sender: account.email,
-                                        existing: true, endpointKeys: access.endpointKeys, pairing: pairing)
+                                        existing: true, isForward: source.isForward, endpointKeys: access.endpointKeys, pairing: pairing)
         activateEditor(replacement)
         Task { try? await loadSideLists() }
     }

@@ -80,7 +80,7 @@ struct ReadingPane: View {
                     conversation(row)
                     if model.hasNewMessage {
                         Divider()
-                        Button {
+                        let readLatest = Button {
                             history.readLatest(in: model)
                         } label: {
                             Label("Read new message", systemImage: "envelope.badge")
@@ -90,6 +90,15 @@ struct ReadingPane: View {
                         .foregroundStyle(ComposerStyle.accent)
                         .padding(.vertical, 8)
                         .accessibilityIdentifier("reader.latest")
+                        #if os(iOS)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 12) { ReaderFiling(row: row); readLatest }
+                            VStack(spacing: 0) { readLatest; ReaderFiling(row: row) }
+                        }
+                        .padding(.horizontal, 14)
+                        #else
+                        readLatest
+                        #endif
                     }
                     #if os(macOS)
                     if split && !model.hasNewMessage {
@@ -101,7 +110,7 @@ struct ReadingPane: View {
                     }
                     #else
                     if !model.hasNewMessage {
-                        ReplyTools(row: row).padding(.horizontal, 21).padding(.vertical, 8)
+                        ReplyTools(row: row).padding(.horizontal, 14).padding(.vertical, 8)
                             .frame(maxWidth: 640)
                             .frame(maxWidth: .infinity)
                             .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
@@ -160,6 +169,13 @@ struct ReadingPane: View {
                             .padding(.top, 6)
                             .accessibilityLabel("Mailbox " + account.email)
                     }
+                    #if os(iOS)
+                    if row.hasDraft == true {
+                        Label("Saved draft in this conversation", systemImage: "pencil")
+                            .font(.footnote.weight(.medium)).foregroundStyle(MailColor.secondary)
+                            .padding(.top, 5)
+                    }
+                    #endif
                     if model.summaryLoading {
                         ProgressView().controlSize(.small).padding(.top, 18)
                     }
@@ -367,7 +383,7 @@ struct ReadingPane: View {
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 10, weight: .medium)).frame(width: 26)
                             Text(verbatim: message.sender).lineLimit(1).font(.body.weight(.medium))
-                                .frame(width: columns.senderWidth, alignment: .leading)
+                                .frame(width: columns.readerSenderWidth, alignment: .leading)
                                 .padding(.trailing, columns.afterSender)
                             Text(verbatim: message.historyExcerpt)
                                 .font(.callout).lineLimit(1)
@@ -433,6 +449,26 @@ private struct MessageTime: View {
     }
 }
 
+#if os(iOS)
+private struct ReaderFiling: View {
+    @Environment(Workspace.self) private var model
+    let row: MailRow
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach([SwipeCommand.archive, .snooze]) { command in
+                Button { command.run(row, in: model) } label: {
+                    Label(command.title, systemImage: command.icon(row)).labelStyle(.iconOnly).touchTarget()
+                }
+                .accessibilityLabel(command.title).help(command.title)
+            }
+        }
+        .font(.body).foregroundStyle(MailColor.read).buttonStyle(.plain)
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+}
+#endif
+
 struct ReaderControls: View {
     @Environment(Workspace.self) private var model
     let row: MailRow
@@ -440,10 +476,12 @@ struct ReaderControls: View {
     var besideList = false
     var body: some View {
         HStack(spacing: 6) {
+            #if os(macOS)
             if includesFiling {
                 tool("Archive", "archivebox", .archive)
                 tool("Snooze", "clock", .snooze)
             }
+            #endif
             if !besideList {
                 tool(row.starred ? "Remove star" : "Star", row.starred ? "star.fill" : "star", .star)
             }
@@ -535,6 +573,10 @@ struct ReplyTools: View {
     #if os(iOS)
     @Environment(\.dynamicTypeSize) private var textSize
 
+    private var replyTitle: String {
+        row.searchMatch?.earlier == true ? "Reply to latest" : "Reply"
+    }
+
     var body: some View {
         let account = model.accounts.first { $0.id == row.accountId }
         let latest = model.messages.last { $0.folder != "drafts" }
@@ -543,31 +585,36 @@ struct ReplyTools: View {
             || model.editor != nil || model.pendingEditor != nil
         let showAll = !directReplyOnly(latest, account: account)
         let reply = replyButton(account, showAll: showAll)
-        let others = HStack(spacing: 12) {
+            .disabled(disabled).opacity(disabled ? 0.45 : 1)
+        let others = HStack(spacing: 6) {
             if showAll {
                 action("Reply all", icon: "arrowshape.turn.up.left.2", id: "replyAll") { model.compose(.replyAll) }
             }
             action("Forward", icon: "arrowshape.turn.up.right", id: "forward") { model.compose(.forward) }
         }
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) { reply; others }
+        .labelStyle(.iconOnly).font(.body)
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .disabled(disabled).opacity(disabled ? 0.45 : 1)
+        Group {
             if textSize.isAccessibilitySize {
                 VStack(spacing: 4) {
                     reply
-                    ViewThatFits(in: .horizontal) {
+                    HStack {
+                        ReaderFiling(row: row)
+                        Spacer()
                         others
-                        others.labelStyle(.titleOnly)
-                        others.labelStyle(.iconOnly)
                     }
                 }
             } else {
-                HStack(spacing: 12) { reply; others.labelStyle(.titleOnly) }
-                HStack(spacing: 12) { reply; others.labelStyle(.iconOnly) }
+                HStack(spacing: 6) {
+                    ReaderFiling(row: row)
+                    reply
+                    others
+                }
             }
         }
         .font(.callout.weight(.medium))
         .foregroundStyle(MailColor.read).buttonStyle(.plain)
-        .disabled(disabled).opacity(disabled ? 0.45 : 1)
     }
 
     private func replyButton(_ account: MailAccount?, showAll: Bool) -> some View {
@@ -575,13 +622,13 @@ struct ReplyTools: View {
             ViewThatFits(in: .horizontal) {
                 if let account {
                     HStack(spacing: 6) {
-                        Label(row.replyLabel, systemImage: "arrowshape.turn.up.left")
+                        Label(replyTitle, systemImage: "arrowshape.turn.up.left")
                             .labelStyle(.titleAndIcon).fontWeight(.semibold)
                         Text(verbatim: "· " + account.shortName).foregroundStyle(MailColor.secondary)
                     }.fixedSize(horizontal: true, vertical: false)
                 }
                 VStack(spacing: 2) {
-                    Text(row.replyLabel).fontWeight(.semibold)
+                    Text(replyTitle).fontWeight(.semibold)
                         .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                     if let account {
                         Text(verbatim: account.shortName).font(.caption)
@@ -605,7 +652,8 @@ struct ReplyTools: View {
                 Button("Forward from another address…") { model.chooseAddress(.forward) }
             }
         }
-        .accessibilityIdentifier("reply").accessibilityLabel(row.replyLabel)
+        .accessibilityIdentifier("reply").accessibilityLabel(replyTitle)
+        .accessibilityHint(row.hasDraft == true ? "A matching draft will reopen." : "")
         .accessibilityValue(account.map { $0.sample ? "\($0.shortName), \($0.email)" : $0.email } ?? "")
     }
     #else
@@ -785,7 +833,7 @@ struct MessageCard: View {
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
                     Text(verbatim: record.sender).font(.body.weight(.semibold)).lineLimit(2)
                         .foregroundStyle(MailColor.ink)
-                        .frame(width: columns.senderWidth, alignment: .leading)
+                        .frame(width: columns.readerSenderWidth, alignment: .leading)
                         .padding(.trailing, columns.afterSender)
                     Text(verbatim: record.from).font(.callout)
                         .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)

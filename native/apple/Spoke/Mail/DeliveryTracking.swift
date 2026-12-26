@@ -9,6 +9,14 @@ enum DeliveryTracking {
         let origin: String?
         let pixel, receipt: Bool
 
+        var compactRequest: String? {
+            switch (pixel, receipt) {
+            case (true, true): "Tracking + receipt"
+            case (false, false): nil
+            default: description
+            }
+        }
+
         var description: String {
             switch (pixel, receipt) {
             case (true, true): "Image tracking and read receipt"

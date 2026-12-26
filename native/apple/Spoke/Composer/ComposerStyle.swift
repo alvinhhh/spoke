@@ -204,6 +204,15 @@ struct ComposerAudience: Equatable {
 
     var text: String { recipients == 1 ? "1 recipient" : recipients == 0 ? "no recipients" : "\(recipients) recipients" }
 
+    // Never push a warning or an enabled delivery option off the trailing
+    // edge behind a list of recipients. Bcc stays out of the visible label.
+    func compactStatus(request: String?) -> String {
+        if let request {
+            return incomplete > 0 ? "Check addresses · " + request : request
+        }
+        return problem ?? text
+    }
+
     /// The Mac keeps the recipient field on screen. Repeat the address only
     /// if the field is showing a display name instead.
     var summary: String {

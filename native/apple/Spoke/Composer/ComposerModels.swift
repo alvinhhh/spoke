@@ -68,7 +68,12 @@ enum ComposerSaveState: Equatable, Sendable {
     case unknown
     case saving
     case saved
-    case failed(String)
+    case failed(String, retryable: Bool = false)
+
+    var canRetry: Bool {
+        if case .failed(_, retryable: true) = self { return true }
+        return false
+    }
 }
 
 /// Where the message is, as reported by the host. The composer never assumes a send succeeded.

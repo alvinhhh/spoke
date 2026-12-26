@@ -47,6 +47,8 @@ struct RecipientField: View {
     }
 
     #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     private var showsSingleAddress: Bool {
         focus.wrappedValue != field && typed.isEmpty && state.entry.isEmpty &&
             state.recipients.count == 1 && state.recipients[0].isValid
@@ -130,7 +132,12 @@ struct RecipientField: View {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MailColor.flag)
                     .leavesBaselineToText()
             }
+            #if os(iOS)
+            // Keep Edit and Remove as sibling buttons with separate hit targets.
+            editButton(recipient)
+            #else
             Text(verbatim: recipient.displayName).lineLimit(1).truncationMode(.middle)
+            #endif
             if isEditable {
                 Button {
                     remove(recipient)
@@ -150,21 +157,28 @@ struct RecipientField: View {
         .background(MailColor.field, in: RoundedRectangle(cornerRadius: 6))
     }
 
+    #if os(iOS)
+    private func editButton(_ recipient: Recipient, fillsRow: Bool = false) -> some View {
+        let label = typeSize.isAccessibilitySize || !recipient.isValid ? recipient.raw : recipient.displayName
+        return Button { edit(recipient) } label: {
+            Text(verbatim: label)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+                .frame(minWidth: 44, maxWidth: fillsRow ? .infinity : nil, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEditable)
+    }
+    #endif
+
     @ViewBuilder private func recipientLabel(_ recipient: Recipient) -> some View {
         #if os(iOS)
         if showsSingleAddress {
-            Button { edit(recipient) } label: {
-                Text(verbatim: recipient.displayName)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!isEditable)
+            editButton(recipient, fillsRow: true)
         } else {
             token(recipient)
-                .onTapGesture(count: 2) { edit(recipient) }
         }
         #else
         token(recipient)

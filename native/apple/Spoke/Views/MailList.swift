@@ -39,6 +39,19 @@ enum SwipeCommand: String, CaseIterable, Identifiable {
     }
 }
 
+private enum InboxRowInsets {
+    static let leading: CGFloat = 16
+    static let trailing: CGFloat = 20
+    static let selectionWidth: CGFloat = 44
+    static let selectionSpacing: CGFloat = 6
+    static let unreadWidth: CGFloat = 7
+    static let unreadSpacing: CGFloat = 7
+
+    static func senderInset(selecting: Bool) -> CGFloat {
+        (selecting ? selectionWidth + selectionSpacing : leading) + unreadWidth + unreadSpacing
+    }
+}
+
 #if os(iOS)
 struct PreviewLengthPicker: View {
     @AppStorage("compactList") private var compact = false
@@ -182,20 +195,41 @@ struct MailList: View {
         ScrollViewReader { scroll in
             List {
                 let page = model.rows
+                #if os(iOS)
+                // Rows show the time. Keep their day in view when scrolling or returning to a hit.
+                ForEach(InboxDateGroup.group(page)) { group in
+                    Section {
+                        ForEach(group.rows.indices.map { InboxEntry(id: .conversation(page[$0].id), index: $0) }) { entry in
+                            let row = page[entry.index]
+                            entryView(entry, row: row)
+                                .onGeometryChange(for: Bool.self) { proxy in
+                                    let rect = proxy.frame(in: .named("mailList"))
+                                    return (rect.minY <= 0 && rect.maxY > 0) || (entry.index == 0 && rect.minY >= 0)
+                                } action: { atTop in
+                                    if atTop { model.firstVisible = row.id }
+                                }
+                                .listRowInsets(EdgeInsets())
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                        }
+                    } header: {
+                        if let first = group.rows.first {
+                            InboxDay(row: first, first: group.rows.startIndex == 0)
+                                .padding(.leading, InboxRowInsets.senderInset(selecting: model.selecting))
+                                .padding(.trailing, InboxRowInsets.trailing)
+                                .textCase(nil)
+                                .listRowInsets(EdgeInsets())
+                                .listRowBackground(MailColor.paper)
+                        }
+                    }
+                }
+                #else
                 ForEach(InboxEntry.items(page)) { entry in
-                    let row = page[entry.index]
-                    entryView(entry, row: row)
+                    entryView(entry, row: page[entry.index])
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
-                        #if os(iOS)
-                        .onGeometryChange(for: Bool.self) { proxy in
-                            let rect = proxy.frame(in: .named("mailList"))
-                            return (rect.minY <= 0 && rect.maxY > 0) || (entry.index == 0 && rect.minY >= 0)
-                        } action: { atTop in
-                            if atTop { model.firstVisible = row.id }
-                        }
-                        #endif
                 }
+                #endif
                 if model.more {
                     LoadOlderMail()
                         .frame(minHeight: 44)
@@ -239,7 +273,12 @@ struct MailList: View {
         switch entry.id {
         case .heading:
             InboxDay(row: row, first: entry.index == 0)
+                #if os(iOS)
+                .padding(.leading, InboxRowInsets.senderInset(selecting: model.selecting))
+                .padding(.trailing, InboxRowInsets.trailing)
+                #else
                 .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 22))
+                #endif
         case .conversation:
             messageRow(row)
                 #if SPOKE_BENCHMARK
@@ -248,7 +287,9 @@ struct MailList: View {
                     if first || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, model.query, first: first)) }
                 }
                 #endif
+                #if os(macOS)
                 .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                #endif
                 .onAppear { model.reachedEnd(row.id) }
         }
     }
@@ -262,12 +303,12 @@ struct MailList: View {
         let account = model.accountId != nil ? nil : model.accounts.first { $0.id == row.accountId }
         let selected = showsReadingPane && row.id == model.selection && !model.selecting
         #endif
-        return HStack(alignment: .top, spacing: 6) {
+        return HStack(alignment: .top, spacing: InboxRowInsets.selectionSpacing) {
             if model.selecting {
                 Button { mark(row) } label: {
                     Image(systemName: checked ? "checkmark.circle.fill" : "circle").font(.title3)
                         #if os(iOS)
-                        .frame(minWidth: 44, minHeight: 56).contentShape(Rectangle())
+                        .frame(minWidth: InboxRowInsets.selectionWidth, minHeight: 56).contentShape(Rectangle())
                         #endif
                 }.buttonStyle(.plain).accessibilityLabel(checked ? "Deselect" : "Select")
                 #if os(iOS)
@@ -287,9 +328,10 @@ struct MailList: View {
                 ConversationLabel(row: row, account: account, previewLines: compact ? 0 : previewLines)
                     .equatable()
                     #if os(iOS)
-                    .padding(.leading, model.selecting ? 0 : 8).padding(.trailing, 22)
-                    .padding(.vertical, 8)
-                    .frame(minHeight: 56)
+                    .padding(.leading, model.selecting ? 0 : InboxRowInsets.leading)
+                    .padding(.trailing, InboxRowInsets.trailing)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: compact || previewLines == 0 || row.preview.isEmpty ? 60 : 80)
                     #endif
                     .contentShape(Rectangle())
             }.buttonStyle(RowPress())
@@ -300,7 +342,14 @@ struct MailList: View {
         .padding(.leading, 8).padding(.trailing, 22).padding(.vertical, compact ? 9 : 10)
         #endif
         .background((selected || checked) ? MailColor.selected : Color.clear)
-        #if os(macOS)
+        #if os(iOS)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(MailColor.line).frame(height: 0.5)
+                .padding(.leading, InboxRowInsets.senderInset(selecting: model.selecting))
+                .padding(.trailing, InboxRowInsets.trailing)
+                .allowsHitTesting(false)
+        }
+        #else
         .overlay(alignment: .leading) {
             if selected && !model.editingSearch { Rectangle().fill(MailColor.ink).frame(width: 3) }
         }
@@ -473,8 +522,9 @@ struct ConversationLabel: View, Equatable {
     @Environment(\.dynamicTypeSize) private var textSize
     private var large: Bool { textSize.isAccessibilitySize }
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Circle().fill(row.unread ? MailColor.focus : .clear).frame(width: 7, height: 7)
+        HStack(alignment: .firstTextBaseline, spacing: InboxRowInsets.unreadSpacing) {
+            Circle().fill(row.unread ? MailColor.focus : .clear)
+                .frame(width: InboxRowInsets.unreadWidth, height: InboxRowInsets.unreadWidth)
                 .alignmentGuide(.firstTextBaseline) { d in d[.bottom] + 1.5 }
             #if os(iOS)
             mobileSummary
@@ -582,12 +632,15 @@ struct ConversationLabel: View, Equatable {
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     sender
-                    if textSize < .xxLarge { count }
+                    if textSize < .xxLarge {
+                        count
+                        accountName
+                    }
                     Spacer(minLength: 0)
-                    if textSize < .xxLarge { draftMark }
                     time.fixedSize()
                 }
             }
+            if textSize >= .xxLarge { accountName }
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text(row.subject.isEmpty ? "(No subject)" : row.subject)
                     .font(.subheadline.weight(row.unread ? .medium : .regular))
@@ -596,7 +649,7 @@ struct ConversationLabel: View, Equatable {
                 if textSize < .xxLarge {
                     Spacer(minLength: 0)
                     marks
-                    accountName.layoutPriority(1)
+                    draftMark
                 }
             }
             if let match = row.searchMatch, match.hasContext {
@@ -606,15 +659,18 @@ struct ConversationLabel: View, Equatable {
                     .font(.footnote).foregroundStyle(MailColor.secondary)
                     .lineLimit(min(2, previewLines))
             }
-            if textSize >= .xxLarge {
-                if large { accountName }
-                if large || account != nil || row.starred || row.hasAttachments || row.hasDraft == true || row.count > 1 {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        if !large { status }
-                        marks
-                        if large { time }
-                        else { accountName }
+            if large {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) { indicators }
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack { marks }
+                        time
                     }
+                }
+            } else if textSize >= .xxLarge && (row.starred || row.hasAttachments || row.hasDraft == true || row.count > 1) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    status
+                    marks
                 }
             }
         }
@@ -642,17 +698,22 @@ struct ConversationLabel: View, Equatable {
 
     @ViewBuilder private var draftMark: some View {
         if row.hasDraft == true {
-            Text("Draft").font(.caption.weight(.semibold))
-                .foregroundStyle(MailColor.read).fixedSize()
-                .padding(.trailing, 3)
+            Text("Draft")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(MailColor.focus)
+                .fixedSize()
+                .accessibilityLabel("Draft")
         }
     }
 
     @ViewBuilder private var accountName: some View {
         if let account {
-            Text(verbatim: account.shortName).font(.caption.weight(.medium)).foregroundStyle(MailColor.read)
+            Text(verbatim: account.shortName)
+                .font(.caption.weight(.semibold)).foregroundStyle(account.color)
                 .lineLimit(large ? nil : 1).truncationMode(.middle)
-                .frame(maxWidth: account.sample || textSize >= .xxLarge ? nil : 105, alignment: .trailing)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: account.sample || textSize >= .xxLarge ? nil : 115, alignment: .leading)
+                .accessibilityLabel(Text(verbatim: account.shortName))
         }
     }
     #else
@@ -683,8 +744,13 @@ struct ConversationLabel: View, Equatable {
 
     private var time: some View {
         let date = row.date
+        #if os(macOS)
         let calendar = Calendar.autoupdatingCurrent
+        #endif
         return Group {
+            #if os(iOS)
+            Text(date, format: .dateTime.hour().minute())
+            #else
             if calendar.isDateInToday(date) {
                 Text(date, format: .dateTime.hour().minute())
             } else if calendar.isDate(date, equalTo: .now, toGranularity: .year) {
@@ -692,6 +758,7 @@ struct ConversationLabel: View, Equatable {
             } else {
                 Text(date, format: .dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits))
             }
+            #endif
         }
         .accessibilityLabel(Text(date, format: .dateTime.year().month(.wide).day().hour().minute()))
         .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary)

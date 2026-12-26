@@ -48,6 +48,7 @@ final class EditorRecoveryRaceTests: XCTestCase {
         }
         XCTAssertTrue(editor.needsRecovery)
         guard case .failed = editor.status.save else { return XCTFail("Missing save failure") }
+        XCTAssertFalse(editor.status.save.canRetry, "A conflict requires recovery, not an ordinary save")
     }
 
     private func typeDuringRetry(_ editor: EditorSession) {
@@ -272,6 +273,19 @@ final class EditorRecoveryRaceTests: XCTestCase {
             return editor
         }
         return editor
+    }
+
+    func testRetryFromSaveNoticeConfirmsTheSameRevisionWithoutWritingTwice() async throws {
+        let loss = LostSave()
+        let editor = try await unconfirmedReply(loss)
+        let current = editor.draft
+        XCTAssertTrue(editor.status.save.canRetry)
+        editor.autosave(current)
+        try await editor.flush()
+        XCTAssertEqual(editor.status.save, .saved)
+        XCTAssertFalse(editor.status.save.canRetry)
+        XCTAssertEqual(editor.draft, current)
+        XCTAssertEqual(loss.calls.map(\.op), ["save", "openDraft", "openDraft"])
     }
 
     func testLaterEditUsesTheConfirmedSaveAsItsBase() async throws {

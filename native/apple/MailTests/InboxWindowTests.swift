@@ -337,6 +337,23 @@ final class InboxWindowTests: XCTestCase {
         await reopened.shutdown()
     }
 
+    func testForwardTitleFollowsTheActionAndNeverInfersIntentFromTheMessage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        mail.compose(.forward)
+        try await ready { !mail.working }
+        let forward = try XCTUnwrap(mail.editor)
+        XCTAssertTrue(forward.isForward)
+        XCTAssertNil(forward.replyThread)
+        XCTAssertEqual(forward.account.id, "work")
+        let restored = EditorSession(engine: engine, draft: forward.draft, account: forward.account,
+                                     sender: forward.sender, existing: true)
+        XCTAssertFalse(restored.isForward)
+        await engine.shutdown()
+    }
+
     func testReplyReturnsToASavedDraftAndAsksBeforeResumingChangedRecipients() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1247,16 +1264,18 @@ final class InboxWindowTests: XCTestCase {
                 XCTAssertEqual(single.accountWidth, 0)
                 let unified = InboxColumns(width: width, locale: Locale(identifier: locale), unified: [account, other])
                 XCTAssertEqual(unified.sender, columns.sender)
-                XCTAssertEqual(unified.subject, columns.subject)
+                XCTAssertEqual(unified.subject, columns.subject + unified.accountWidth)
+                XCTAssertEqual(unified.sender + unified.readerSenderWidth + unified.afterSender, unified.subject)
                 XCTAssertEqual(unified.marginDates, width >= 1216)
                 if unified.marginDates {
                     XCTAssertGreaterThanOrEqual(unified.leading - unified.dateInset, 64)
                 }
-                XCTAssertGreaterThan(width - unified.subject - unified.trailing - unified.accountWidth - 48, 136)
+                XCTAssertGreaterThan(width - unified.subject - unified.trailing - 48, 136)
                 XCTAssertGreaterThanOrEqual(unified.accountWidth, 85)
                 let content = width - unified.leading - unified.trailing
                 let actions = unified.hoverActions(in: content)
-                XCTAssertEqual(actions.upperBound + unified.accountWidth, content)
+                XCTAssertEqual(actions.upperBound, content)
+                XCTAssertEqual(actions, single.hoverActions(in: content))
                 XCTAssertEqual(actions.upperBound - actions.lowerBound, InboxColumns.toolWidth * 4)
                 XCTAssertGreaterThan(actions.lowerBound + unified.leading - unified.subject, 100)
             }

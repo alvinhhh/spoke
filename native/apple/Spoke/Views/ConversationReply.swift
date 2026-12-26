@@ -7,6 +7,7 @@ struct ConversationReply: View {
     let session: EditorSession
     let thread: String
     @Environment(\.locale) private var locale
+    @Environment(Workspace.self) private var model
     private var expanded: Bool { session.expandedReply }
     @State private var source: EditorSession.ReplySource?
     @State private var failure: ReplyReadFailure?
@@ -21,7 +22,8 @@ struct ConversationReply: View {
 
     var body: some View {
         GeometryReader { area in
-            let columns = InboxColumns(width: area.size.width, locale: locale)
+            let columns = InboxColumns(width: area.size.width, locale: locale,
+                                       unified: model.accountId == nil ? model.accounts : [])
             let comparing = source.map { $0.earlier > 0 && session.expandedHistory == ReplyBoundary($0.message) } ?? false
             let originalHeight = expanded ? 0 : max(0, area.size.height - Self.editorHeight(in: area.size.height, comparing: comparing))
             VStack(spacing: 0) {

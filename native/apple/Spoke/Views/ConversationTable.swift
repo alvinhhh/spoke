@@ -619,7 +619,6 @@ private struct InboxControls: View {
                     tool(.snooze, "Snooze")
                     tool(.archive, "Archive")
                 }
-                .padding(.trailing, entry.columns.accountWidth)
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }

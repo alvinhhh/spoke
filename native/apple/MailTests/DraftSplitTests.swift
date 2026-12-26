@@ -255,6 +255,16 @@ final class ComposerPresentationTests: XCTestCase {
         XCTAssertEqual(unfinished.problem, "2 incomplete addresses")
     }
 
+    func testCompactDeliveryKeepsWarningsAndBothRequestsAheadOfRecipients() {
+        let valid = ComposerAudience(draft(to: "dana@example.com", bcc: "private@example.com"))
+        let unfinished = ComposerAudience(draft(to: "dana@example.com, sam@"))
+        XCTAssertEqual(valid.compactStatus(request: nil), "2 recipients")
+        XCTAssertEqual(unfinished.compactStatus(request: nil), "1 incomplete address")
+        let both = DeliveryTracking.Selection(accountId: "work", sample: true, origin: nil, pixel: true, receipt: true)
+        XCTAssertEqual(valid.compactStatus(request: both.compactRequest), "Tracking + receipt")
+        XCTAssertEqual(unfinished.compactStatus(request: both.compactRequest), "Check addresses · Tracking + receipt")
+    }
+
     func testSendingWaitsForASuggestionOnScreen() {
         XCTAssertNil(ComposerSendHold(.idle, isShown: true, hasText: false))
         XCTAssertNil(ComposerSendHold(.failed("No answer"), isShown: true, hasText: false))

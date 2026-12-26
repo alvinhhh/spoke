@@ -35,12 +35,14 @@ struct InboxColumns: Equatable {
     var afterSender: CGFloat { Self.gap }
     var marginDates: Bool { leading >= 76 }
     var dateInset: CGFloat { max(12, leading - 65) }
-    var subject: CGFloat { sender + senderWidth + afterSender }
+    // The reader can use the mailbox column for a longer sender name.
+    var readerSenderWidth: CGFloat { senderWidth + accountWidth }
+    var subject: CGFloat { sender + readerSenderWidth + afterSender }
     static let toolWidth: CGFloat = 29
     static let toolsWidth = toolWidth * 4
 
     func hoverActions(in width: CGFloat) -> Range<CGFloat> {
-        let edge = max(0, width - accountWidth)
+        let edge = max(0, width)
         return max(0, edge - Self.toolsWidth)..<edge
     }
     static let gap: CGFloat = 16
@@ -207,7 +209,7 @@ struct ConversationLine {
         private static let star = symbol("star.fill", NSColor(MailColor.flag))
         private static let left = paragraph(.left)
         private static let right = paragraph(.right)
-        private static let address = paragraph(.right, .byTruncatingMiddle)
+        private static let address = paragraph(.left, .byTruncatingMiddle)
         private static let draft = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
 
         private static func paragraph(_ alignment: NSTextAlignment, _ mode: NSLineBreakMode = .byTruncatingTail) -> NSParagraphStyle {
@@ -327,14 +329,15 @@ struct ConversationLine {
             }
             text(row.sender, senderX, senderWidth, senderFont, color)
 
-            // The subject stays put across mailboxes, with one right-aligned
-            // account column. Keep the identity visible while acting on a row.
-            var start = senderX + content.senderWidth + InboxColumns.gap
-            let slot: CGFloat = 21
-            let marksEnd = bounds.maxX - content.accountWidth
+            // Give the mailbox a fixed column beside the sender. Hover actions
+            // stay at the same edge in both a single mailbox and All accounts.
+            let nameEnd = senderX + content.senderWidth
             if let account = content.account, content.accountWidth > 0 {
-                text(account, marksEnd + 8, content.accountWidth - 8, Self.metadataFont, Self.muted, Self.address)
+                text(account, nameEnd + 8, content.accountWidth - 8, Self.metadataFont, Self.secondary, Self.address)
             }
+            var start = nameEnd + content.accountWidth + InboxColumns.gap
+            let slot: CGFloat = 21
+            let marksEnd = bounds.maxX
             if !content.showTools {
                 func accessory(_ image: NSImage?, offset: CGFloat) {
                     guard let image else { return }

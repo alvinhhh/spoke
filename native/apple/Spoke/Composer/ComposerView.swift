@@ -57,6 +57,7 @@ struct ComposerView: View {
     let status: ComposerStatus
     let assistance: ComposerAssistance
     let sample: Bool
+    let isForward: Bool
     let configureAssistance: (() -> Void)?
     let handoff: (() -> Void)?
     let showOriginal: (() -> Void)?
@@ -80,6 +81,7 @@ struct ComposerView: View {
         status: ComposerStatus = ComposerStatus(),
         assistance: ComposerAssistance = .off,
         sample: Bool = false,
+        isForward: Bool = false,
         configureAssistance: (() -> Void)? = nil,
         handoff: (() -> Void)? = nil,
         showOriginal: (() -> Void)? = nil,
@@ -99,6 +101,7 @@ struct ComposerView: View {
         self.status = status
         self.assistance = assistance
         self.sample = sample
+        self.isForward = isForward
         self.configureAssistance = configureAssistance
         self.handoff = handoff
         self.showOriginal = showOriginal
@@ -121,6 +124,7 @@ struct ComposerView: View {
 struct ComposeDelivery: Sendable {
     let summary: String
     let enabled: Bool
+    let compactRequest: String?
     /// Whether `enabled` was read from the draft. Until then the composer does not claim it is off.
     var isKnown = false
     let show: @MainActor @Sendable () -> Void
@@ -179,6 +183,9 @@ private struct ComposerContent: View {
     @State private var hasUnclearSignature = false
     @State private var asksAboutSubject = false
     @State private var asksToDiscard = false
+    #if os(iOS)
+    @State private var showsRoute = false
+    #endif
     private var bodyHandle: BodyEditorHandle { host.input.body }
     @FocusState private var focus: ComposerField?
     @FocusState private var isInstructing: Bool
@@ -186,6 +193,7 @@ private struct ComposerContent: View {
     private static let reviewAnchor = "review"
     private static let noticeAnchor = "notices"
     @State private var revealNotice = 0
+    @State private var announcedSaveFailure = false
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.locale) private var locale
@@ -366,6 +374,16 @@ private struct ComposerContent: View {
             if !panelVisible, canEdit, focus == nil { bodyHandle.focus() }
         }
         .onChange(of: problem) { if let problem { announceProblem(problem) } }
+        .onChange(of: host.status.save) {
+            // Keep the caret visible and avoid repeating a disk error on every edit.
+            switch host.status.save {
+            case .failed(let reason, _) where !announcedSaveFailure:
+                announcedSaveFailure = true
+                AccessibilityNotification.Announcement("Draft not saved. \(reason)").post()
+            case .saved: announcedSaveFailure = false
+            default: break
+            }
+        }
         .onChange(of: outbox.deliveryProblem) {
             if let message = outbox.deliveryProblem { announceProblem(message) }
         }
@@ -487,6 +505,16 @@ private struct ComposerContent: View {
         return true
     }
 
+    private func retrySave() {
+        guard canEdit, host.status.save.canRetry, let current = editor.current else { return }
+        if let hold = host.input.hold(for: current.body) {
+            problem = hold.rawValue
+            return
+        }
+        // Reconcile the same revision first. An earlier write may already be durable.
+        host.actions.autosave(current)
+    }
+
     private func close() {
         if let hold = host.input.hold(for: draft.body) {
             problem = hold.rawValue
@@ -518,8 +546,7 @@ private struct ComposerContent: View {
 
     private var heading: String {
         #if os(iOS)
-        // A phone has no room for both, and this is the one that must be seen.
-        if host.sample { return "Sample · No delivery" }
+        if host.isForward { return "Forward" }
         #endif
         return draft.threadId == nil ? "New message" : "Reply"
     }
@@ -538,15 +565,15 @@ private struct ComposerContent: View {
         #endif
         return HStack(spacing: 6) {
             iconButton("Close and keep draft", "xmark", help: ComposerCommand.close.help) { close() }
+            #if os(iOS)
+            phoneHeading
+            #else
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(heading).font(.body.weight(.semibold)).foregroundStyle(MailColor.ink)
                     .lineLimit(1).accessibilityAddTraits(.isHeader)
-                    #if os(macOS)
                     .frame(minWidth: headingWidth, alignment: .leading)
                     .padding(.leading, caption - afterClose)
                     .layoutPriority(2)
-                    #endif
-                #if os(macOS)
                 if host.sample { Text("Sample · No delivery").fixedSize() }
                 if let show = host.showOriginal {
                     Button(action: show) { originalLabel.contentShape(Rectangle()) }
@@ -562,9 +589,7 @@ private struct ComposerContent: View {
                         // Takes the room that the heading and the save status leave.
                         .layoutPriority(1)
                 }
-                #endif
                 Spacer(minLength: 4)
-                #if os(macOS)
                 // Keeps its width, so that saving while someone types doesn't move the label.
                 ZStack(alignment: .trailingFirstTextBaseline) {
                     Text("Draft saved").hidden()
@@ -572,12 +597,8 @@ private struct ComposerContent: View {
                 }
                 .fixedSize()
                 .layoutPriority(2)
-                #else
-                saveStatus
-                #endif
             }
             .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
-            #if os(macOS)
             if let inline {
                 iconButton(
                     inline.expanded ? "Collapse reply" : "Expand reply",
@@ -597,8 +618,35 @@ private struct ComposerContent: View {
         .frame(height: titleBar > 0 ? titleBar : 40)
         #else
         .padding(.horizontal, 8).frame(minHeight: 54)
+        // Same limit as the bar at the bottom, so that both leave room to write.
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         #endif
     }
+
+    #if os(iOS)
+    /// The save status goes below at the largest sizes, where it would squeeze the title.
+    private var phoneHeading: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
+        return layout {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(heading).font(.body.weight(.semibold)).foregroundStyle(MailColor.ink)
+                    .lineLimit(1).accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("compose.title")
+                if host.sample {
+                    Text("Sample · No delivery").fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("compose.sample")
+                }
+            }
+            .layoutPriority(1)
+            saveStatus.frame(maxWidth: .infinity, alignment: typeSize.isAccessibilitySize ? .leading : .trailing)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 6)
+        .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+    }
+    #endif
 
     #if os(macOS)
     /// Shortens the sender before anything else, and never the time. Names neither while the
@@ -650,12 +698,18 @@ private struct ComposerContent: View {
                 Text("Draft saved").fixedSize()
                 Text("Saved").accessibilityLabel("Draft saved")
             }
-        case .failed:
-            Label {
-                Text("Draft not saved").foregroundStyle(MailColor.ink)
-            } icon: {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MailColor.flag)
+        case .failed(let reason, _):
+            Button { revealNotice += 1 } label: {
+                Label {
+                    Text("Draft not saved").foregroundStyle(MailColor.ink)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MailColor.flag)
+                }
+                .touchTarget()
             }
+            .buttonStyle(.plain)
+            .accessibilityHint("Show save error")
+            .help(reason)
         }
     }
 
@@ -811,7 +865,10 @@ private struct ComposerContent: View {
 
     @ViewBuilder private func fields(_ column: ComposerColumn) -> some View {
         row("To", column) {
-            HStack(alignment: .firstTextBaseline) {
+            let recipientsLayout = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                : AnyLayout(HStackLayout(alignment: .firstTextBaseline))
+            recipientsLayout {
                 recipients("To", .to, \.to)
                 if !copyFieldsVisible {
                     Button("Cc/Bcc") { showCopyFields() }
@@ -849,7 +906,7 @@ private struct ComposerContent: View {
                 .padding(.trailing, column.trailing - ComposerColumn.margin)
                 .id(Self.noticeAnchor)
             #if os(iOS)
-            row("From", column) { sender() }
+            row("From", column) { sender().accessibilityIdentifier("compose.from") }
             fields(column)
             #endif
             BodyEditor(
@@ -938,7 +995,8 @@ private struct ComposerContent: View {
             #if os(macOS)
             .padding(.vertical, 2).frame(minHeight: 30)
             #else
-            .padding(.vertical, 4).frame(minHeight: 46)
+            // A recipient is a 44 pt target. Every row is as tall, so From and To line up.
+            .padding(.vertical, 4).frame(minHeight: 52)
             #endif
             #if os(iOS)
             ComposerRule().padding(.horizontal, 16)
@@ -985,7 +1043,8 @@ private struct ComposerContent: View {
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             if let current, !current.label.isEmpty, current.label.caseInsensitiveCompare(current.address) != .orderedSame {
                 Text(verbatim: current.mailbox.map { "Through " + $0 } ?? current.label)
-                    .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+                    .font(.subheadline).foregroundStyle(MailColor.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         #endif
@@ -1006,10 +1065,15 @@ private struct ComposerContent: View {
             ? draft.issues(identities: host.identities, attachmentLimit: host.attachmentLimit) : []
         VStack(alignment: .leading, spacing: 10) {
             outboxNotice
-            if case .failed(let reason) = host.status.save {
+            if case .failed(let reason, _) = host.status.save {
                 ComposerNotice(
                     symbol: "externaldrive.badge.exclamationmark",
-                    text: "Your latest changes are not saved. \(reason)", isProblem: true)
+                    text: "Changes not saved. \(reason)", isProblem: true) {
+                    if host.status.save.canRetry && canEdit {
+                        Button("Try again") { retrySave() }
+                            .accessibilityLabel("Try saving draft again")
+                    }
+                }
             }
             if let problem {
                 ComposerNotice(symbol: "exclamationmark.triangle", text: problem, isProblem: true) {
@@ -1232,15 +1296,50 @@ private struct ComposerContent: View {
                 .accessibilityLabel(Text(facts(
                     audience, route: route(to: audience.singleAddress ?? audience.text))))
             #else
+            // Leave the full route one tap away. Only one address can
+            // truncate here, so an alias can never merge with its mailbox.
+            let current = host.identities.first { $0.accountId == draft.accountId }
+            let target = audience.singleAddress ?? audience.text
+            let details = facts(audience, route: route(to: target))
             let line = ViewThatFits(in: .horizontal) {
-                if let address = audience.singleAddress {
-                    Text(facts(audience, route: route(to: address))).fixedSize(horizontal: true, vertical: false)
+                Text(facts(audience, route: senderFacts + AttributedString(" to ") + strong(target)))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel(Text(details))
+                Button { showsRoute = true } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ViewThatFits(in: .horizontal) {
+                                Text(senderFacts).fixedSize(horizontal: true, vertical: false)
+                                Text(verbatim: current?.address ?? "Account not available")
+                                    .fontWeight(.semibold).foregroundStyle(MailColor.ink)
+                                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                                    .truncationMode(.middle)
+                            }
+                            Text(verbatim: audience.compactStatus(request: delivery?.compactRequest))
+                                .foregroundStyle(audience.incomplete == 0 ? MailColor.ink : MailColor.flag)
+                                .lineLimit(2)
+                        }
+                        Image(systemName: "info.circle").accessibilityHidden(true)
+                    }
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                Text(facts(audience, route: route(to: audience.text)))
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(details))
+                .accessibilityHint("Show delivery details")
+                .alert("Delivery details", isPresented: $showsRoute) {
+                    Button("Done", role: .cancel) {}
+                } message: { Text(details) }
             }
+            .accessibilityIdentifier("compose.route")
             #endif
             line
+                #if os(iOS)
+                .font(.footnote)
+                #else
                 .font(ComposerStyle.detail)
+                #endif
                 .foregroundStyle(MailColor.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -1252,17 +1351,29 @@ private struct ComposerContent: View {
         return part
     }
 
+    #if os(iOS)
+    /// The account and address, or for an alias the address and the mailbox it goes through.
+    private var senderFacts: AttributedString {
+        guard let sender = host.identities.first(where: { $0.accountId == draft.accountId }) else {
+            return AttributedString("From ") + strong("an account that is not available")
+        }
+        var address = strong(sender.address)
+        address.inlinePresentationIntent = .stronglyEmphasized
+        if let mailbox = sender.mailbox {
+            return AttributedString("From ") + address + AttributedString(" through ") + strong(mailbox)
+        }
+        guard sender.senderWithLabel != sender.senderDescription else { return AttributedString("From ") + address }
+        return strong(sender.label) + AttributedString(" · ") + address
+    }
+    #endif
+
     private func route(to target: String) -> AttributedString {
         let sender = host.identities.first { $0.accountId == draft.accountId }
         #if os(iOS)
-        if let sender, sender.senderWithLabel != sender.senderDescription {
-            var account = strong(sender.label)
-            account.inlinePresentationIntent = .stronglyEmphasized
-            return account + AttributedString(" · ") + strong(sender.address)
-                + AttributedString(" to ") + strong(target)
-        }
-        #endif
+        let address = sender?.senderWithLabel
+        #else
         let address = sender?.senderDescription
+        #endif
         return AttributedString("From ") + strong(address ?? "an account that is not available")
             + AttributedString(" to ") + strong(target)
     }
@@ -1307,6 +1418,19 @@ private struct ComposerContent: View {
                 Spacer(minLength: 8)
                 Group { compactTools }.modifier(QuietTool())
             }
+            #if os(iOS)
+            // Keep a writing area when the keyboard and large text compete for height.
+            HStack(spacing: 8) {
+                sendButton
+                Spacer(minLength: 0)
+                iconMenu("More actions", "ellipsis.circle") {
+                    Button("Attach files", systemImage: "paperclip") { isPickingFiles = true }
+                    suggestButton
+                    Button("Send later", systemImage: "clock") { sheet = .sendLater }
+                    moreItems
+                }
+            }
+            #endif
             VStack(alignment: .leading, spacing: 4) {
                 sendButton
                 HStack(spacing: 8) { compactTools }.modifier(QuietTool())

@@ -130,6 +130,8 @@ final class EditorSession: Identifiable {
     let sender: String
     // The surface stays fixed for the editor's lifetime, including recovery.
     let replyThread: String?
+    /// Restored standalone drafts can contain arbitrary quoted mail. Only an explicit Forward opens this way.
+    let isForward: Bool
     var reading: ReplyReading?
     private(set) var replyVersion: UInt64 = 0
     /// From the last `original()`. Nil until one succeeds, and again after one fails.
@@ -262,7 +264,7 @@ final class EditorSession: Identifiable {
     @ObservationIgnored private var writer: Task<Void, Never>?
     @ObservationIgnored private var requestID: UUID?
 
-    init(engine: MailEngine, draft: ComposeDraft, account: MailAccount, sender: String, existing: Bool,
+    init(engine: MailEngine, draft: ComposeDraft, account: MailAccount, sender: String, existing: Bool, isForward: Bool = false,
          endpointKeys: EndpointKeys? = nil, pairing: PairingCenter? = nil,
          draftCall: (@MainActor (MailRequest) async throws -> ComposeDraft)? = nil) {
         id = draft.id
@@ -273,6 +275,7 @@ final class EditorSession: Identifiable {
         self.editableDraft = draft
         self.draftCall = draftCall ?? { try await engine.call($0, lane: .write) }
         replyThread = draft.threadId
+        self.isForward = isForward && draft.threadId == nil
         if existing { lastSaved = draft; status.save = .saved }
         if account.sample, let endpointKeys {
             let client = EndpointClient(account: account, engine: engine, keys: endpointKeys)
@@ -387,7 +390,7 @@ final class EditorSession: Identifiable {
                 } catch let failure as MailFailure where failure.code == "conflict" {
                     requireRecovery()
                 } catch {
-                    if pending == nil { status.save = .failed("Keep the draft open and retry.") }
+                    if pending == nil { status.save = .failed("Keep this draft open.", retryable: true) }
                 }
             }
         }
@@ -980,7 +983,7 @@ struct ComposeHost: View {
             }
             ComposerView(draft: $session.draft, input: session.input, identities: [identity], snippets: snippets, signatures: signatures,
                          status: session.status, assistance: tools.isEmpty ? .off : assistance,
-                         sample: account.sample, configureAssistance: { setup = true }, handoff: offerHandoff,
+                         sample: account.sample, isForward: session.isForward, configureAssistance: { setup = true }, handoff: offerHandoff,
                          showOriginal: showOriginal, replyTarget: session.replyTarget, reviewConversation: reviewConversation,
                          endpoint: session.endpointWriter, paired: session.pairedWriter,
                          actions: ComposerActions(autosave: session.autosave,
@@ -1008,6 +1011,7 @@ struct ComposeHost: View {
         .environment(\.composeDelivery, ComposeDelivery(
             summary: selection?.description ?? "Delivery options",
             enabled: selection?.pixel == true || selection?.receipt == true,
+            compactRequest: selection?.compactRequest,
             isKnown: selection != nil,
             show: { deliveryOptions = true }
         ))

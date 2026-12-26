@@ -98,7 +98,7 @@ Use one `remoteSearch` per eligible Gmail or Microsoft mailbox. IMAP and POP3 us
 
 For a missing body use `loadMessage` with the selected message’s ID and revision as strings. Pass a current OAuth token for Gmail or Microsoft, or the app password for the registered IMAP or POP3 server. This read cannot advance sync, submit a draft or drain the outbox. A stale selection, changed identity or missing message requires a fresh read. A completed download may also change the set of matching rows.
 
-A message in `thread` may contain `webLinks`, an array of `{start,length,host,url}`. Offsets and lengths use UTF-16 code units in the visible plain text. The reader considers up to 32 literal HTTPS links in the first 256 KiB and skips drafts and unavailable bodies. Display the destination for review. Before copying or opening a link recheck the account, thread, message, revision and exact text range. Never fetch a preview.
+A message in `thread` may contain `webLinks`, an array of unique destinations with `{start,length,host,url}`. The optional `repeats` array contains later start offsets of the same exact address, in order. Offsets and lengths use UTF-16 code units in the visible plain text. Rust returns at most 32 distinct literal HTTPS destinations and 32 more occurrences across the first 256 KiB of each message. Drafts and unavailable bodies have none. Validate every range, including repeats, against the text and reject overlaps. All visible copies lead to the same entry in the review list. Display the destination for review. Before copying or opening a link recheck the account, thread, message, revision and exact text range. Never fetch a preview.
 
 ## Draft recovery and sending identity
 

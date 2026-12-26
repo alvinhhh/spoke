@@ -6,6 +6,7 @@ use url::{Host, Url};
 const MAX_BODY: usize = 256 * 1024;
 const MAX_LINK: usize = 2048;
 const MAX_LINKS: usize = 32;
+const MAX_REPEATS: usize = 32;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,6 +16,9 @@ pub struct WebLink {
     pub length: usize,
     pub host: String,
     pub url: String,
+    /// Further occurrences share the same destination in the review list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repeats: Vec<usize>,
 }
 
 /// Keep the authority and path unambiguous across Foundation, URI and System.Uri.
@@ -115,7 +119,8 @@ fn boundary(text: &str, mut at: usize) -> usize {
 }
 
 pub fn in_body(body: &str) -> Vec<WebLink> {
-    let mut links = Vec::new();
+    let mut links: Vec<WebLink> = Vec::new();
+    let mut repeat_count = 0;
     let mut end = 0;
     let mut prior = 0;
     let mut utf16 = 0;
@@ -124,36 +129,45 @@ pub fn in_body(body: &str) -> Vec<WebLink> {
         if start < end {
             continue;
         }
+        // Consume the entire token even when its prefix is rejected. A URL
+        // embedded in a long or malformed destination isn't a separate link.
+        let found =
+            body[start..limit].find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'));
+        end = start + found.unwrap_or(limit - start);
+        if (end == limit && limit < body.len()) || end - start > MAX_LINK + 4 {
+            continue;
+        }
         let opener = body[..start].chars().next_back();
         if opener.is_some_and(|c| !c.is_whitespace() && !matches!(c, '<' | '"' | '(' | '[' | '\''))
         {
             continue;
         }
-        let stop = boundary(body, limit.min(start + MAX_LINK + 4));
-        let found =
-            body[start..stop].find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'));
-        end = start + found.unwrap_or(stop - start);
-        if found.is_none() && stop < body.len() {
-            continue; // Never offer the prefix of a truncated address.
-        }
         let Some(text) = literal(&body[start..end], opener, &body[end..]) else {
             continue;
         };
-        let Some(host) = public_host(text) else {
-            continue;
-        };
-        if links.iter().any(|link: &WebLink| link.url == text) {
-            continue;
-        }
+        // Count repeats separately so quoting a link many times cannot
+        // displace another destination. Only repeat a previously checked URL.
         utf16 += body[prior..start].encode_utf16().count();
         prior = start;
-        links.push(WebLink {
-            start: utf16,
-            length: text.len(), // Only ASCII can pass public_host.
-            host,
-            url: text.to_string(),
-        });
-        if links.len() == MAX_LINKS {
+        if let Some(link) = links.iter_mut().find(|link| link.url == text) {
+            if repeat_count == MAX_REPEATS {
+                continue;
+            }
+            link.repeats.push(utf16);
+            repeat_count += 1;
+        } else if links.len() < MAX_LINKS {
+            let Some(host) = public_host(text) else {
+                continue;
+            };
+            links.push(WebLink {
+                start: utf16,
+                length: text.len(), // Only ASCII can pass public_host.
+                host,
+                url: text.to_string(),
+                repeats: Vec::new(),
+            });
+        }
+        if links.len() == MAX_LINKS && repeat_count == MAX_REPEATS {
             break;
         }
     }
@@ -181,6 +195,56 @@ mod tests {
             let text = &utf16[link.start..link.start + link.length];
             assert_eq!(String::from_utf16(text).unwrap(), link.url);
         }
+    }
+
+    #[test]
+    fn interleaved_repeats_keep_the_original_destination_and_exact_offsets() {
+        let a = "https://press.example.com/q%2F?a=2#proof";
+        let b = "https://press.example.com/q%2f?a=2#proof";
+        let body = format!("📄 {a} <{b}> 🐈 {b}.\n{a} <{a}> prefix{a} {b}...");
+        let links = in_body(&body);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].repeats.len(), 2);
+        assert_eq!(links[1].repeats.len(), 1);
+        let mut marks: Vec<_> = links
+            .iter()
+            .flat_map(|link| {
+                std::iter::once(link.start)
+                    .chain(link.repeats.iter().copied())
+                    .map(move |at| (at, link.url.as_str()))
+            })
+            .collect();
+        marks.sort_unstable();
+        let units: Vec<_> = body.encode_utf16().collect();
+        for ((at, url), expected) in marks.into_iter().zip([a, b, b, a, a]) {
+            assert_eq!(url, expected);
+            assert_eq!(String::from_utf16(&units[at..at + url.len()]).unwrap(), url);
+        }
+    }
+
+    #[test]
+    fn repeat_limits_apply_across_destinations_without_suppressing_unique_matches() {
+        let a = "https://press.example.com/a ";
+        let b = "https://press.example.com/b ";
+        let body = format!(
+            "{}{}https://press.example.com/c",
+            a.repeat(23),
+            b.repeat(50)
+        );
+        let links = in_body(&body);
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].repeats.len(), 22);
+        assert_eq!(links[1].repeats.len(), MAX_REPEATS - 22);
+        let wire = serde_json::to_value(&links).unwrap();
+        assert_eq!(wire[0]["repeats"][0], a.len());
+        assert!(wire[2].get("repeats").is_none());
+
+        let first = (0..MAX_LINKS)
+            .map(|i| format!("https://example.com/{i} "))
+            .collect::<String>();
+        let links = in_body(&format!("{first}{a}https://example.com/0"));
+        assert_eq!(links.len(), MAX_LINKS);
+        assert_eq!(links[0].repeats, vec![first.len() + a.len()]);
     }
 
     #[test]
@@ -278,6 +342,24 @@ mod tests {
             "https://a.co.uk:8443/",
         ] {
             assert!(in_body(text).is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_outer_tokens_cannot_expose_a_nested_destination() {
+        let inner = "https://site.example.com";
+        let good = "https://press.example.com";
+        for prefix in [
+            "xhttps://a.com/?u=".into(),
+            format!("{good}/{}", "x".repeat(MAX_LINK)),
+        ] {
+            let body = format!("🎞 {prefix}({inner})\u{85}{good}\u{85}{good}");
+            let links = in_body(&body);
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].url, good);
+            let start = body.encode_utf16().count() - 2 * good.len() - 1;
+            assert_eq!(links[0].start, start);
+            assert_eq!(links[0].repeats, vec![start + good.len() + 1]);
         }
     }
 

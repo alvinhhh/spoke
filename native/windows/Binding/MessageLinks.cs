@@ -6,13 +6,36 @@ namespace Spoke;
 public sealed record WebLink([property: JsonRequired] int Start, [property: JsonRequired] int Length,
     [property: JsonRequired] string Host, [property: JsonRequired] string Url)
 {
+    [JsonInclude, JsonPropertyName("repeats"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    internal RepeatStarts Repeats { get; init; }
+
     public override string ToString() => "WebLink(<redacted>)";
+
+    // An exact substring can still be a prefix or part of a longer URL.
+    // Check the supplied span only. The mail parser owns link discovery.
+    internal bool WholeLiteral(string body, int start)
+    {
+        if (start < 0 || start > body.Length - Length || !body.AsSpan(start, Length).SequenceEqual(Url)) return false;
+        char opener = start == 0 ? ' ' : body[start - 1];
+        if (!char.IsWhiteSpace(opener) && !"<\"(['".Contains(opener)) return false;
+        int end = start + Length;
+        if (opener == '<') return end < body.Length && body[end] == '>';
+        char? closer = opener switch { '[' => ']', '\'' => '\'', _ => null };
+        for (; end < body.Length; end++)
+        {
+            char next = body[end];
+            if (char.IsWhiteSpace(next) || next is '<' or '>' or '"') return true;
+            if (next == '.' && end + 1 < body.Length && body[end + 1] == '.') return false;
+            if (next == closer) closer = null;
+            else if (!".,!?;:)".Contains(next)) return false;
+        }
+        return true;
+    }
 
     internal Uri? Destination(string body)
     {
         const string scheme = "https://";
-        if (Start < 0 || Length is <= 0 or > 2048 || Start > body.Length - Length ||
-            Url == null || Length != Url.Length || !body.AsSpan(Start, Length).SequenceEqual(Url) ||
+        if (Length is <= 0 or > 2048 || Url == null || Length != Url.Length || !WholeLiteral(body, Start) ||
             !Url.StartsWith(scheme, StringComparison.OrdinalIgnoreCase) ||
             Url.Any(c => c is < '!' or > '~' or '\\') || Host is not { Length: >= 4 and <= 253 }) return null;
 
@@ -33,11 +56,53 @@ public sealed record WebLink([property: JsonRequired] int Start, [property: Json
     }
 }
 
+// An omitted array and an empty array describe the same link.
+[JsonConverter(typeof(RepeatStartsConverter))]
+internal readonly struct RepeatStarts(int[] starts) : IEquatable<RepeatStarts>
+{
+    private readonly int[]? values = starts;
+    public ReadOnlySpan<int> Values => values;
+    public bool Equals(RepeatStarts other) => Values.SequenceEqual(other.Values);
+    public override bool Equals(object? obj) => obj is RepeatStarts other && Equals(other);
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        foreach (int start in Values) hash.Add(start);
+        return hash.ToHashCode();
+    }
+}
+
+internal sealed class RepeatStartsConverter : JsonConverter<RepeatStarts>
+{
+    public override RepeatStarts Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.StartArray) throw new JsonException();
+        List<int> starts = [];
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.EndArray) return new([.. starts]);
+            if (starts.Count == MessageLinks.RepeatLimit || reader.TokenType != JsonTokenType.Number ||
+                !reader.TryGetInt32(out int start)) throw new JsonException();
+            starts.Add(start);
+        }
+        throw new JsonException();
+    }
+
+    public override void Write(Utf8JsonWriter writer, RepeatStarts repeats, JsonSerializerOptions options)
+    {
+        writer.WriteStartArray();
+        foreach (int start in repeats.Values) writer.WriteNumberValue(start);
+        writer.WriteEndArray();
+    }
+}
+
 // Value equality keeps a freshly decoded, unchanged conversation from replacing the selected text.
 [JsonConverter(typeof(MessageLinksConverter))]
 public readonly struct MessageLinks : IEquatable<MessageLinks>
 {
     internal const int Limit = 32;
+    internal const int RepeatLimit = 32;
+    private readonly record struct Occurrence(int Start, int End, int LinkIndex);
     private readonly WebLink[]? items;
     internal MessageLinks(WebLink[] links) => items = links;
     public int Count => items?.Length ?? 0;
@@ -59,11 +124,11 @@ public readonly struct MessageLinks : IEquatable<MessageLinks>
     // changing the UTF-16 offsets used by selection and search highlights.
     public static IEnumerable<(string Text, int Style, int? LinkIndex)> ReaderParts(Message message, bool allowLinks)
     {
-        var links = allowLinks && CanReview(message) ? message.WebLinks : default;
+        var links = allowLinks ? Validate(message, 0)?.Ranges : null;
         int offset = 0, index = 0;
         foreach (var (text, style) in message.BodyParts())
         {
-            if (index == links.Count)
+            if (links == null || index == links.Count)
             {
                 yield return (text, style, null);
                 continue;
@@ -78,33 +143,53 @@ public readonly struct MessageLinks : IEquatable<MessageLinks>
                     yield return (text[(offset - start)..(link.Start - start)], style, null);
                     offset = link.Start;
                 }
-                int next = Math.Min(end, link.Start + link.Length);
-                yield return (text[(offset - start)..(next - start)], style, index);
+                int next = Math.Min(end, link.End);
+                yield return (text[(offset - start)..(next - start)], style, link.LinkIndex);
                 offset = next;
-                if (offset == link.Start + link.Length) index++;
+                if (offset == link.End) index++;
             }
             if (offset < end) yield return (text[(offset - start)..], style, null);
             offset = end;
         }
     }
 
-    private static Uri? Validate(Message message, int index)
+    private static (Uri Destination, List<Occurrence> Ranges)? Validate(Message message, int index)
     {
         if (message.WebLinks.items is not { Length: > 0 and <= Limit } links || (uint)index >= links.Length || message.Body == null ||
             message.Folder == "drafts" || message.Labels?.Contains("spoke:body-unavailable") == true ||
             string.IsNullOrWhiteSpace(message.Id) || string.IsNullOrWhiteSpace(message.AccountId) ||
             string.IsNullOrWhiteSpace(message.ThreadId) || string.IsNullOrWhiteSpace(message.Revision)) return null;
         var distinct = new HashSet<string>(StringComparer.Ordinal);
+        List<Occurrence> ranges = new(links.Length);
         Uri? selected = null;
-        int end = 0;
+        int end = 0, remaining = RepeatLimit;
         for (int i = 0; i < links.Length; i++)
         {
             var link = links[i];
             if (link == null || link.Start < end || link.Destination(message.Body) is not Uri uri || !distinct.Add(link.Url)) return null;
             if (i == index) selected = uri;
             end = link.Start + link.Length;
+            ranges.Add(new(link.Start, end, i));
+
+            var repeats = link.Repeats.Values;
+            if (repeats.Length > remaining) return null;
+            remaining -= repeats.Length;
+            int previousEnd = end;
+            foreach (int start in repeats)
+            {
+                if (start < previousEnd || !link.WholeLiteral(message.Body, start)) return null;
+                previousEnd = start + link.Length;
+                ranges.Add(new(start, previousEnd, i));
+            }
         }
-        return selected;
+        // Repeats can interleave with other addresses. Preserve the original review indices.
+        if (remaining != RepeatLimit)
+        {
+            ranges.Sort(static (a, b) => a.Start.CompareTo(b.Start));
+            for (int i = 1; i < ranges.Count; i++)
+                if (ranges[i].Start < ranges[i - 1].End) return null;
+        }
+        return (selected!, ranges);
     }
 
     public static Uri? Resolve(Message reviewed, Message current, int index)
@@ -112,7 +197,7 @@ public readonly struct MessageLinks : IEquatable<MessageLinks>
         if (reviewed.AccountId != current.AccountId ||
             reviewed.ThreadId != current.ThreadId || reviewed.Id != current.Id || reviewed.Revision != current.Revision ||
             reviewed.Body != current.Body || !reviewed.WebLinks.Equals(current.WebLinks)) return null;
-        return Validate(current, index);
+        return Validate(current, index)?.Destination;
     }
 }
 

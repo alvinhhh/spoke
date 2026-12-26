@@ -157,6 +157,7 @@ fn only_complete_reader_messages_offer_literal_web_destinations() {
         "<p>Proof &#128206; <a href=\"https://press.example.com/sample?a=4&amp;b=2\">Review</a></p>",
         "<img width=\"1\" height=\"1\" src=\"https://image.example.com/open?view=5\">",
         "<script> https://hidden.example.com/script </script>",
+        "<p>Updated 📎 <a href=\"https://press.example.com/sample?a=4&amp;b=2\">Review again</a></p>",
         "<p>http://other.example.com/ https://me@work.example.com/</p>"
     );
     let mut mail = spoke_sync::parse_mime(raw.as_bytes()).unwrap();
@@ -190,6 +191,14 @@ fn only_complete_reader_messages_offer_literal_web_destinations() {
     let utf16: Vec<_> = result[0]["body"].as_str().unwrap().encode_utf16().collect();
     assert_eq!(
         String::from_utf16(&utf16[start..start + expected.len()]).unwrap(),
+        expected
+    );
+    let repeats = links[0]["repeats"].as_array().unwrap();
+    assert_eq!(repeats.len(), 1);
+    let later = repeats[0].as_u64().unwrap() as usize;
+    assert!(later > start + expected.len());
+    assert_eq!(
+        String::from_utf16(&utf16[later..later + expected.len()]).unwrap(),
         expected
     );
     mail.body.clear();

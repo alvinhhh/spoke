@@ -126,6 +126,74 @@ final class MessageLinksTests: XCTestCase {
         XCTAssertEqual(LinkDestination.all(in: message(body, links: [second, first])).map(\.address), [other])
     }
 
+    func testRepeatedAddressesShareReviewButHaveIndependentPressTargets() throws {
+        let body = "📎 \(brief) \(proof)\n🖼️ \(brief) \(proof)"
+        var first = link(brief, in: body), second = link(proof, in: body)
+        let laterFirst = (body as NSString).range(of: brief, options: .backwards).location
+        let laterSecond = (body as NSString).range(of: proof, options: .backwards).location
+        first.repeats = [laterFirst]
+        second.repeats = [laterSecond]
+        let raw = try JSONEncoder().encode([first, second])
+        let record = message(body, links: try JSONDecoder().decode([MessageLink].self, from: raw))
+        let review = try XCTUnwrap(LinkReview(record))
+        XCTAssertEqual(review.destinations.map(\.address), [brief, proof])
+        let text = render(record, review: review)
+        var ids = Set<String>()
+        for (index, position) in [(0, first.start), (1, second.start), (0, laterFirst), (1, laterSecond)] {
+            let id = try XCTUnwrap(text.attribute(.reviewedLink, at: position, effectiveRange: nil) as? String)
+            XCTAssertTrue(ids.insert(id).inserted)
+            XCTAssertEqual(review.destination(for: id), review.destinations[index])
+        }
+        let chosen = review.destinations[1]
+        let selection = MailKey(accountId: "work", threadId: "t")
+        XCTAssertNotNil(review.confirmed(chosen, in: [record], selection: selection))
+        second.repeats = nil
+        XCTAssertNil(review.confirmed(chosen, in: [message(body, links: [first, second])], selection: selection))
+    }
+
+    func testBadRepeatedOffsetsCannotMarkAnotherAddress() {
+        let body = "\(brief)\n\(proof)\n\(brief)\n\(brief)"
+        var first = link(brief, in: body)
+        let second = link(proof, in: body)
+        let end = body.utf16.count - first.length
+        for offsets in [[-1], [Int.max], [Int.min], [0], [second.start], [end + 1], [end, end],
+                        [end, end - first.length - 1]] {
+            first.repeats = offsets
+            XCTAssertNil(LinkReview(message(body, links: [first, second])))
+        }
+        // A nested URL could match exactly inside the longer address. It may not take over its mark.
+        let nested = "https://press.example.com/go?next=" + brief
+        let text = "\(brief)\n\(nested)"
+        first.repeats = [text.utf16.count - first.length]
+        XCTAssertNil(LinkReview(message(text, links: [first, link(nested, in: text)])))
+    }
+
+    func testAnAddressCannotBeReviewedAsAPrefixOrSuffix() {
+        for more in ["7", "..", "/other", "%20more", "&x=1", "🚀"] {
+            let text = brief + " " + brief + more
+            var entry = link(brief, in: text)
+            entry.repeats = [brief.utf16.count + 1]
+            XCTAssertNil(LinkReview(message(text, links: [entry])))
+        }
+        for text in ["prefix" + brief, "<" + brief, brief + "/other"] {
+            XCTAssertNil(LinkReview(message(text, links: [link(brief, in: text)])))
+        }
+        for text in ["(" + brief + ").", "<" + brief + ">", "[" + brief + "]", "'" + brief + "'"] {
+            XCTAssertNotNil(LinkReview(message(text, links: [link(brief, in: text)])))
+        }
+    }
+
+    func testMaximumRepeatCountIsSharedByAllLinks() {
+        let body = String(repeating: brief + " " + proof + "\n", count: 18)
+        let step = brief.utf16.count + proof.utf16.count + 2
+        var first = link(brief, in: body), second = link(proof, in: body)
+        first.repeats = (1 ... 16).map { $0 * step }
+        second.repeats = (1 ... 16).map { $0 * step + first.length + 1 }
+        XCTAssertEqual(LinkReview(message(body, links: [first, second]))?.destinations.count, 2)
+        first.repeats?.append(17 * step)
+        XCTAssertNil(LinkReview(message(body, links: [first, second])))
+    }
+
     func testListLimit() {
         let urls = (10 ..< 43).map { "https://press.example.com/\($0)" }
         let body = urls.joined(separator: "\n")
@@ -351,6 +419,24 @@ final class MessageLinksTests: XCTestCase {
             window.makeFirstResponder(view)
             view.mouseDown(with: try event(.leftMouseDown, at: point))
         }
+    }
+
+    @MainActor func testPressAndReleaseMustBeOnTheSameCopy() throws {
+        let body = brief + "\n" + brief
+        var entry = link(brief, in: body)
+        entry.repeats = [entry.length + 1]
+        let record = message(body, links: [entry])
+        let review = try XCTUnwrap(LinkReview(record))
+        let reader = Reader(render(record, review: review))
+        defer { reader.window.close() }
+        let first = try reader.point(in: range(of: brief, in: record))
+        let last = try reader.point(in: (body as NSString).range(of: brief, options: .backwards))
+        XCTAssertTrue(reader.view.acceptsFirstMouse(for: try reader.event(.leftMouseDown, at: first)))
+        try reader.pressLink(first, release: last)
+        XCTAssertTrue(reader.chosen.isEmpty)
+        try reader.pressLink(last)
+        XCTAssertEqual(reader.chosen.count, 1)
+        XCTAssertEqual(review.destination(for: try XCTUnwrap(reader.chosen.first)), review.destinations.first)
     }
 
     @MainActor func testReleaseOnAnotherLinkAndDragDoNotActivate() throws {

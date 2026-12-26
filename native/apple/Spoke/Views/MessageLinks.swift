@@ -13,6 +13,7 @@ extension MessageLink: RedactedLink {}
 /// A web address that matches the message text and that Foundation reads the same way.
 struct LinkDestination: Equatable, Identifiable, Sendable, RedactedLink {
     let start: Int
+    let occurrences: [Int]
     let host: String
     let address: String
     let url: URL
@@ -34,6 +35,7 @@ struct LinkDestination: Equatable, Identifiable, Sendable, RedactedLink {
               parts.user == nil, parts.password == nil, parts.port == nil
         else { return nil }
         start = link.start
+        occurrences = [link.start] + (link.repeats ?? [])
         host = link.host
         self.address = address
         self.url = url
@@ -60,6 +62,30 @@ struct LinkDestination: Equatable, Identifiable, Sendable, RedactedLink {
         }
     }
 
+    /// An exact match alone can mark a shorter address inside a longer one.
+    /// Check the edges of Rust's range without discovering any new links.
+    private static func whole(_ range: NSRange, in body: NSString) -> Bool {
+        func character(_ index: Int) -> Unicode.Scalar? {
+            index >= 0 && index < body.length ? Unicode.Scalar(body.character(at: index)) : nil
+        }
+        let opener = character(range.location - 1)
+        if range.location != 0 {
+            guard let opener, opener.properties.isWhitespace || "<\"(['".unicodeScalars.contains(opener) else { return false }
+        }
+        var index = NSMaxRange(range)
+        if opener == "<" { return character(index) == ">" }
+        var closer: Unicode.Scalar? = opener == "[" ? "]" : opener == "'" ? "'" : nil
+        while index < body.length {
+            guard let next = character(index) else { return false }
+            if next.properties.isWhitespace || "<>\"".unicodeScalars.contains(next) { return true }
+            if next == ".", character(index + 1) == "." { return false }
+            if next == closer { closer = nil }
+            else if !".,!?;:)".unicodeScalars.contains(next) { return false }
+            index += 1
+        }
+        return true
+    }
+
     /// The parser sends at most 32 distinct addresses in text order. Leave out any that don't check out.
     static func all(in message: MailMessage) -> [LinkDestination] {
         guard let links = message.webLinks, (1 ... 32).contains(links.count), message.folder != "drafts",
@@ -68,11 +94,34 @@ struct LinkDestination: Equatable, Identifiable, Sendable, RedactedLink {
         var result = [LinkDestination]()
         var seen = Set<String>()
         var end = 0
+        let hasRepeats = links.contains { $0.repeats?.isEmpty == false }
+        var remaining = 32
+        var ranges = [NSRange]()
         for link in links {
+            let later = link.repeats ?? []
+            guard later.count <= remaining else { return [] }
+            remaining -= later.count
             guard link.start >= end, let destination = LinkDestination(link, in: body),
-                  seen.insert(destination.address).inserted else { continue }
+                  seen.insert(destination.address).inserted else {
+                // With interleaved ranges an invalid entry could conceal an overlap.
+                if hasRepeats { return [] }
+                continue
+            }
+            var previous = -1
+            for start in destination.occurrences {
+                guard start > previous, start <= body.length - link.length else { return [] }
+                let range = NSRange(location: start, length: link.length)
+                guard whole(range, in: body) else { return [] }
+                if start != link.start, !body.substring(with: range).utf16.elementsEqual(link.url.utf16) { return [] }
+                ranges.append(range)
+                previous = start
+            }
             result.append(destination)
             end = link.start + link.length
+        }
+        if hasRepeats {
+            ranges.sort { $0.location < $1.location }
+            for (left, right) in zip(ranges, ranges.dropFirst()) where NSMaxRange(left) > right.location { return [] }
         }
         return result
     }
@@ -118,10 +167,13 @@ struct LinkReview: Identifiable, RedactedLink {
     }
 
     /// Marks a link in the text. It says nothing about the address, and only this review understands it.
-    func identifier(for destination: LinkDestination) -> String { "\(id.uuidString)/\(destination.start)" }
+    func identifier(for destination: LinkDestination) -> String { identifier(at: destination.start) }
+
+    // Each copy has its own mark. A press that ends on another copy is not a click.
+    func identifier(at start: Int) -> String { "\(id.uuidString)/\(start)" }
 
     func destination(for identifier: String) -> LinkDestination? {
-        destinations.first { self.identifier(for: $0) == identifier }
+        destinations.first { entry in entry.occurrences.contains { self.identifier(at: $0) == identifier } }
     }
 
     /// Check again when an action runs, against the conversation that is open now.
@@ -498,13 +550,14 @@ struct LinkedText {
             result.addAttribute(.backgroundColor, value: native(MailColor.searchHighlight), range: hit)
         }
         for destination in review.destinations {
-            // The destination was checked against this exact body.
-            let range = NSRange(location: destination.start, length: destination.address.utf16.count)
-            result.addAttributes([.reviewedLink: review.identifier(for: destination),
-                                  .underlineStyle: NSUnderlineStyle.single.rawValue], range: range)
-            #if os(macOS)
-            result.addAttribute(.cursor, value: NSCursor.pointingHand, range: range)
-            #endif
+            for start in destination.occurrences {
+                let range = NSRange(location: start, length: destination.address.utf16.count)
+                result.addAttributes([.reviewedLink: review.identifier(at: start),
+                                      .underlineStyle: NSUnderlineStyle.single.rawValue], range: range)
+                #if os(macOS)
+                result.addAttribute(.cursor, value: NSCursor.pointingHand, range: range)
+                #endif
+            }
         }
         return result
     }
@@ -590,6 +643,12 @@ final class LinkedTextView: NSTextView {
 
     // Tab goes on to the Review links button, as it does for other messages.
     override var canBecomeKeyView: Bool { false }
+
+    // A first click may show the review. Only a separate action in that sheet can open a URL.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        if let event, identifier(at: event) != nil { return true }
+        return super.acceptsFirstMouse(for: event)
+    }
 
     private func identifier(at event: NSEvent) -> String? { hit(at: event)?.id }
 

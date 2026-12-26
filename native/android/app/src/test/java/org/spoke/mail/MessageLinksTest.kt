@@ -43,6 +43,140 @@ class MessageLinksTest {
         requireNotNull(action.linkInteractionListener).onClick(action)
     }
 
+    private fun interleaved(): Message {
+        val second = "https://$host/second"
+        val body = "$prefix$address 📬 $second\r\n<$address> $second\r\n\r\n> $address"
+        val original = message()
+        val first = original.webLinks.single()
+        return original.copy(body = body, webLinks = listOf(
+            first.copy(repeats = listOf(body.indexOf(address, prefix.length + 1), body.lastIndexOf(address))),
+            WebLink(body.indexOf(second), second.length, host, second, listOf(body.lastIndexOf(second))),
+        ))
+    }
+
+    @Test fun nextLineSeparatesBothCopiesOfTheSameAddress() {
+        val source = message().copy(
+            body = "\u0085$address\u0085$address\u0085",
+            webLinks = listOf(WebLink(1, address.length, host, address, listOf(address.length + 2))),
+        )
+        val review = MessageLinkReview(visit, source)
+        val text = review.annotate(AnnotatedString(source.body), Color.Blue) {}
+        assertEquals(2, text.getLinkAnnotations(0, text.length).size)
+    }
+
+    @Test fun interleavedUtf16RepeatsReviewTheSameUniqueDestinationsInReadingOrder() {
+        val source = interleaved()
+        val thread = listOf(source)
+        val review = MessageLinkReview(visit, source)
+        val text = review.annotate(AnnotatedString(source.body), Color.Blue) { review.show(visit, thread, it) }
+        val actions = text.getLinkAnnotations(0, text.length)
+        val indices = listOf(0, 1, 0, 1, 0)
+        assertEquals(indices.size, actions.size)
+        assertNull(review.session)
+        actions.forEachIndexed { position, range ->
+            val index = indices[position]
+            val url = source.webLinks[index].url
+            assertEquals(url, text.text.substring(range.start, range.end))
+            assertEquals("review-$index", (range.item as LinkAnnotation.Clickable).tag)
+            range.item.tap()
+            val token = requireNotNull(review.session)
+            assertEquals(index..index, token.indices)
+            assertEquals(url, review.destination(token, index, visit, thread)?.toString())
+            assertNull(review.destination(token, 1 - index, visit, thread))
+            review.close(token)
+        }
+        review.show(visit, thread)
+        assertEquals(0..1, requireNotNull(review.session).indices)
+        assertEquals(source.webLinks, review.links)
+    }
+
+    @Test fun hiddenAndPartiallyVisibleRepeatsAreNeverAnnotated() {
+        val source = interleaved()
+        val boundary = source.body.beforeQuote(splitQuote(source.body).first)
+        val review = MessageLinkReview(visit, source, boundary)
+        val visible = source.body.take(boundary)
+        for (body in listOf(visible, source.body)) {
+            val text = review.annotate(AnnotatedString(body), Color.Blue) { fail() }
+            val actions = text.getLinkAnnotations(0, text.length)
+            assertEquals(4, actions.size)
+            assertEquals(boundary, actions.last().end)
+        }
+        val clipped = review.annotate(AnnotatedString(visible.dropLast(1)), Color.Blue) { fail() }
+        assertEquals(3, clipped.getLinkAnnotations(0, clipped.length).size)
+    }
+
+    @Test fun staleRepeatTapsAndChangedNestedListsCannotAuthorizeActions() {
+        val original = interleaved()
+        val first = original.webLinks.first()
+        val starts = first.repeats.toMutableList()
+        val source = original.copy(webLinks = listOf(first.copy(repeats = starts), original.webLinks.last()))
+        val review = MessageLinkReview(visit, source)
+        var thread = listOf(source.copy(revision = "2"))
+        val text = review.annotate(AnnotatedString(source.body), Color.Blue) { review.show(visit, thread, it) }
+        val tap = text.getLinkAnnotations(0, text.length).last().item
+        tap.tap()
+        assertNull(review.session)
+        thread = listOf(source)
+        tap.tap()
+        val token = requireNotNull(review.session)
+        starts.removeAt(1) // Still valid metadata, but the tapped occurrence is gone.
+        assertEquals(first, review.links.first())
+        assertNull(review.destination(token, 0, visit, thread))
+        review.close(token)
+        tap.tap()
+        assertNull(review.session)
+    }
+
+    @Test fun malformedRepeatsLeaveTheBodyInert() {
+        val source = interleaved()
+        val (first, second) = source.webLinks
+        val (a, b) = first.repeats
+        for (starts in listOf(listOf(-1), listOf(Int.MAX_VALUE), listOf(first.start), listOf(a, a),
+            listOf(b, a), listOf(a + 1), listOf(second.start), listOf(second.repeats.single()))) {
+            val bad = source.copy(webLinks = listOf(first.copy(repeats = starts), second))
+            val review = MessageLinkReview(visit, bad)
+            assertTrue(review.links.isEmpty())
+            val text = review.annotate(AnnotatedString(bad.body), Color.Blue) { fail() }
+            assertTrue(text.getLinkAnnotations(0, text.length).isEmpty())
+        }
+        for (suffix in listOf("/more", "?extra", "…")) {
+            assertTrue(MessageLinkReview(visit, source.copy(body = source.body + suffix)).links.isEmpty())
+        }
+        val changedCase = source.body.replaceRange(b, b + address.length, address.lowercase())
+        assertTrue(MessageLinkReview(visit, source.copy(body = changedCase)).links.isEmpty())
+        val backwards = first.copy(start = a, repeats = listOf(first.start))
+        assertTrue(MessageLinkReview(visit, source.copy(webLinks = listOf(backwards))).links.isEmpty())
+
+        // Both literals match whole tokens in isolation, but their ranges intersect.
+        val inner = "https://$host/inner"
+        val outer = "https://$host/($inner)"
+        val body = "$outer $outer"
+        val overlap = message(outer).copy(body = body, webLinks = listOf(
+            WebLink(0, outer.length, host, outer, listOf(outer.length + 1)),
+            WebLink(body.lastIndexOf(inner), inner.length, host, inner),
+        ))
+        assertTrue(MessageLinkReview(visit, overlap).links.isEmpty())
+    }
+
+    @Test fun repeatLimitIsSharedAcrossAllUniqueLinks() {
+        val body = StringBuilder()
+        val links = List(32) { index ->
+            val url = "https://$host/$index"
+            WebLink(body.length, url.length, host, url).also { body.append(url).append(' ') }
+        }.map { link ->
+            link.copy(repeats = listOf(body.length)).also { body.append(link.url).append(' ') }
+        }
+        val source = message().copy(body = body.toString(), webLinks = links)
+        val review = MessageLinkReview(visit, source)
+        val text = review.annotate(AnnotatedString(source.body), Color.Blue) { fail() }
+        assertEquals(32, review.links.size)
+        assertEquals(64, text.getLinkAnnotations(0, text.length).size)
+        val last = links.last()
+        val excess = source.copy(body = source.body + last.url,
+            webLinks = links.dropLast(1) + last.copy(repeats = last.repeats + source.body.length))
+        assertTrue(MessageLinkReview(visit, excess).links.isEmpty())
+    }
+
     @Test fun tappingSecondLiteralScopesConfirmationAndKeepsOverviewNumbering() {
         val source = withQuotedLink()
         val thread = listOf(source)
@@ -153,7 +287,16 @@ class MessageLinksTest {
         assertTrue(MessageLinkReview(visit, plain).links.isEmpty())
         val encoded = Json.encodeToString(original)
         assertTrue(encoded.contains("\"webLinks\""))
+        assertFalse(encoded.contains("\"repeats\""))
         assertEquals(original, Json.decodeFromString<Message>(encoded))
+        val legacy = original.copy(body = original.body + address)
+        val text = MessageLinkReview(visit, legacy).annotate(AnnotatedString(legacy.body), Color.Blue) { fail() }
+        assertEquals(prefix.length, text.getLinkAnnotations(0, text.length).single().start)
+        val repeated = interleaved()
+        val payload = Json.encodeToString(repeated)
+        assertTrue(payload.contains("\"repeats\":["))
+        assertEquals(repeated, Json.decodeFromString<Message>(payload))
+        assertFalse(repeated.webLinks.toString().contains("example.com"))
         assertFalse(original.toString().contains("example.com"))
         assertFalse(original.webLinks.toString().contains("example.com"))
     }

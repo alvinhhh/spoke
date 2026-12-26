@@ -35,7 +35,11 @@ import java.net.URI
 import java.net.URISyntaxException
 import kotlinx.serialization.Serializable
 
-@Serializable data class WebLink(val start: Int, val length: Int, val host: String, val url: String) {
+@Serializable data class WebLink(
+    val start: Int, val length: Int, val host: String, val url: String,
+    /** Additional UTF-16 offsets of the same literal in the original body. */
+    val repeats: List<Int> = emptyList(),
+) {
     override fun toString() = "WebLink(<redacted>)"
 }
 
@@ -44,9 +48,13 @@ private val topLevel = Regex("[a-z]{2,63}|xn--[a-z0-9-]+[a-z0-9]")
 
 // A syntactically valid prefix can still omit part of the authority, path or query.
 // Allow the wrappers and trailing prose punctuation stripped by the reader.
-private fun WebLink.isWholeLiteral(body: String): Boolean {
+// Match Rust char::is_whitespace, including NEL, without admitting JVM-only separators.
+private fun Char.isLinkSpace() = this == '\u0085' || (isWhitespace() && this !in '\u001C'..'\u001F')
+
+private fun WebLink.isWholeLiteral(body: String, start: Int): Boolean {
+    if (start !in 0..(body.length - length) || !body.regionMatches(start, url, 0, length)) return false
     val opener = body.getOrNull(start - 1)
-    if (opener != null && !opener.isWhitespace() && opener !in "<\"(['") return false
+    if (opener != null && !opener.isLinkSpace() && opener !in "<\"(['") return false
     var end = start + length
     if (opener == '<') return body.getOrNull(end) == '>'
     var closer = when (opener) {
@@ -57,7 +65,7 @@ private fun WebLink.isWholeLiteral(body: String): Boolean {
     while (end < body.length) {
         val c = body[end]
         when {
-            c.isWhitespace() || c in "<>\"" -> return true
+            c.isLinkSpace() || c in "<>\"" -> return true
             c == '.' && body.getOrNull(end + 1) == '.' -> return false
             c in ".,!?;:)" -> Unit
             c == closer -> closer = null
@@ -69,9 +77,8 @@ private fun WebLink.isWholeLiteral(body: String): Boolean {
 }
 
 // Check the exact text supplied by the reader. Never discover destinations in the message here.
-private fun WebLink.checkedUri(body: String): Uri? {
-    if (length !in 1..2048 || length != url.length || start !in 0..(body.length - length) ||
-        !body.regionMatches(start, url, 0, length) || !url.startsWith("https://") || !isWholeLiteral(body) ||
+private fun WebLink.checkedUri(): Uri? {
+    if (length !in 1..2048 || length != url.length || !url.startsWith("https://") ||
         url.any { it !in '!'..'~' || it == '\\' }) return null
     if (host.length !in 4..253 || '.' !in host || !topLevel.matches(host.substringAfterLast('.')) ||
         !host.split('.').all(dnsLabel::matches)) return null
@@ -87,16 +94,36 @@ private fun WebLink.checkedUri(body: String): Uri? {
     }
 }
 
-private fun Message.checkedLinks(): List<WebLink> {
-    if (folder == "drafts" || "spoke:body-unavailable" in labels || id.isBlank() || revision.isBlank() || webLinks.size !in 1..32) return emptyList()
+private class LinkOccurrence(val index: Int, val start: Int, val end: Int)
+private class CheckedLinks(val links: List<WebLink>, val destinations: List<Uri>, val occurrences: List<LinkOccurrence>)
+
+private fun Message.checkedLinks(): CheckedLinks? {
+    if (folder == "drafts" || "spoke:body-unavailable" in labels || id.isBlank() || revision.isBlank() || webLinks.size !in 1..32) return null
     val seen = HashSet<String>()
-    var end = 0
-    for (link in webLinks) {
-        if (link.start < end || link.checkedUri(body) == null || !seen.add(link.url)) return emptyList()
-        end = link.start + link.length
+    val links = mutableListOf<WebLink>()
+    val destinations = mutableListOf<Uri>()
+    val occurrences = mutableListOf<LinkOccurrence>()
+    var remaining = 32
+    for ((index, entry) in webLinks.withIndex()) {
+        if (entry.repeats.size > remaining) return null
+        remaining -= entry.repeats.size
+        // Freeze both levels of the decoded list before binding actions to their ordinals.
+        val link = entry.copy(repeats = entry.repeats.toList())
+        val uri = link.checkedUri() ?: return null
+        if (link.start <= (links.lastOrNull()?.start ?: -1) || !seen.add(link.url)) return null
+        links.add(link)
+        destinations.add(uri)
+        var previous = -1
+        for (start in listOf(link.start) + link.repeats) {
+            if (start <= previous || !link.isWholeLiteral(body, start)) return null
+            occurrences.add(LinkOccurrence(index, start, start + link.length))
+            previous = start
+        }
     }
-    // Freeze the order shown in the dialog, even if the decoded list is mutable.
-    return webLinks.toList()
+    // Repeats can interleave with other destinations. Keep the dialog in canonical order.
+    occurrences.sortBy { it.start }
+    for (i in 1 until occurrences.size) if (occurrences[i].start < occurrences[i - 1].end) return null
+    return CheckedLinks(links, destinations, occurrences)
 }
 
 internal class MessageLinkReview(
@@ -106,7 +133,8 @@ internal class MessageLinkReview(
     private val reading: () -> Boolean = { true },
 ) {
     private val all = message.checkedLinks()
-    val links = all.takeWhile { it.start + it.length <= visibleEnd }
+    val links = all?.links.orEmpty().takeWhile { it.start + it.length <= visibleEnd }
+    private val visible = all?.occurrences.orEmpty().takeWhile { it.end <= visibleEnd }
     private var disposed = false
     // Keep the original ordinals even when the dialog contains only the tapped link.
     class Session(val indices: IntRange)
@@ -117,24 +145,22 @@ internal class MessageLinkReview(
         if (links.isEmpty() || !message.body.startsWith(content.text)) return content
         val styles = TextLinkStyles(style = SpanStyle(color = color, textDecoration = TextDecoration.Underline))
         return AnnotatedString.Builder(content).apply {
-            links.forEachIndexed { index, link ->
-                val end = link.start + link.length
-                if (end <= content.length) {
-                    // A URL annotation can dispatch to the browser. This action only requests review.
-                    addLink(LinkAnnotation.Clickable("review-$index", styles) { review(index) }, link.start, end)
-                }
+            for (occurrence in visible) {
+                if (occurrence.end > content.length) break
+                val index = occurrence.index
+                // A URL annotation can dispatch to the browser. This action only requests review.
+                addLink(LinkAnnotation.Clickable("review-$index", styles) { review(index) }, occurrence.start, occurrence.end)
             }
         }.toAnnotatedString()
     }
 
-    private fun current(active: ThreadVisit?, messages: List<Message>): Message? {
+    private fun current(active: ThreadVisit?, messages: List<Message>): CheckedLinks? {
         if (disposed || active !== visit || visit.key.accountId != message.accountId ||
             visit.key.threadId != message.threadId || !reading()) return null
-        return messages.singleOrNull { it.id == message.id }?.takeIf {
-            it.accountId == message.accountId && it.threadId == message.threadId && it.at == message.at && it.folder != "drafts" &&
-                "spoke:body-unavailable" !in it.labels && it.revision == message.revision &&
-                it.body == message.body && it.webLinks == all
-        }
+        val live = messages.singleOrNull { it.id == message.id } ?: return null
+        if (live.accountId != message.accountId || live.threadId != message.threadId || live.at != message.at ||
+            live.revision != message.revision || live.body != message.body) return null
+        return live.checkedLinks()?.takeIf { it.links == all?.links }
     }
 
     fun show(active: ThreadVisit?, messages: List<Message>, index: Int? = null) {
@@ -153,8 +179,7 @@ internal class MessageLinkReview(
 
     fun destination(token: Session, index: Int, active: ThreadVisit?, messages: List<Message>): Uri? {
         if (token !== session || index !in token.indices) return null
-        val live = current(active, messages) ?: return null
-        return links.getOrNull(index)?.checkedUri(live.body)
+        return current(active, messages)?.destinations?.getOrNull(index)
     }
 }
 

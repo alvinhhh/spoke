@@ -139,6 +139,7 @@ struct BodyRun: Codable, Equatable, Sendable {
 struct MessageLink: Codable, Equatable, Sendable {
     let start, length: Int
     let host, url: String
+    var repeats: [Int]? = nil
 }
 
 struct AttachmentPreview: Decodable, Sendable, CustomStringConvertible {

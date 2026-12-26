@@ -11,6 +11,8 @@ internal static class MessageLinksTests
     [
         ("reader links use literal UTF-16 body ranges", Literal),
         ("inline review preserves formatting and selects one original link", InlineReview),
+        ("repeated links retain their original review actions", RepeatedReview),
+        ("repeated links have a separate message-wide limit", RepeatLimit),
         ("invalid link metadata leaves mail inert", Malformed),
         ("reader rejects ambiguous web destinations", Addresses),
         ("link review belongs to the displayed message revision", Current)
@@ -22,6 +24,8 @@ internal static class MessageLinksTests
     }));
 
     private static WebLink Link(string url, int start = 0, string host = Host) => new(start, url.Length, host, url);
+    private static object Repeated(string url, int start, object repeats) =>
+        new { start, length = url.Length, host = Host, url, repeats };
 
     private static Task Literal()
     {
@@ -82,16 +86,99 @@ internal static class MessageLinksTests
         return Task.CompletedTask;
     }
 
+    private static Task RepeatedReview()
+    {
+        const string prefix = "📬 ", gap = " 📝\r\n", second = Url + "2";
+        string body = prefix + string.Join(gap, Url, second, Url, second, Url, Url);
+        int a = prefix.Length, b = a + Url.Length + gap.Length;
+        int c = b + second.Length + gap.Length, d = c + Url.Length + gap.Length;
+        int e = d + second.Length + gap.Length, f = e + Url.Length + gap.Length;
+        Message Decode(int last) => Read(body, new[]
+        {
+            Repeated(Url, a, new[] { c, last }), Repeated(second, b, new[] { d })
+        });
+        var message = Decode(e) with { BodyRuns = [new(c + 2, 5, BodyRun.Bold)] };
+        var parts = MessageLinks.ReaderParts(message, true).ToArray();
+        var expected = new int?[body.Length];
+        foreach (int start in new[] { a, c, e }) Array.Fill(expected, 0, start, Url.Length);
+        foreach (int start in new[] { b, d }) Array.Fill(expected, 1, start, second.Length);
+        That(string.Concat(parts.Select(p => p.Text)) == body &&
+            parts.SelectMany(p => Enumerable.Repeat(p.LinkIndex, p.Text.Length)).SequenceEqual(expected) &&
+            parts.Any(p => p.LinkIndex == 0 && p.Style == BodyRun.Bold && p.Text == Url.Substring(2, 5)),
+            "Mark interleaved UTF-16 ranges across formatting and leave the unlisted copy plain");
+        That(MessageLinks.ReaderParts(message, false).All(p => p.LinkIndex == null) &&
+            MessageLinks.ReviewIndices(message).SequenceEqual(new[] { 0, 1 }) &&
+            MessageLinks.ReviewIndices(message, 2).Length == 0, "Only unique addresses have review actions");
+        var fresh = Decode(e);
+        That(message.WebLinks.Equals(fresh.WebLinks) && message.WebLinks.GetHashCode() == fresh.WebLinks.GetHashCode() &&
+            MessageLinks.Resolve(message, fresh, 0)?.OriginalString == Url &&
+            MessageLinks.Resolve(message, fresh, 1)?.OriginalString == second,
+            "A fresh download keeps both original destinations");
+        var changed = Decode(f);
+        That(MessageLinks.CanReview(changed) && !message.WebLinks.Equals(changed.WebLinks) &&
+            MessageLinks.Resolve(message, changed, 1) == null,
+            "Moving a repeat alone invalidates the whole review");
+        var empty = Read(Url, new[] { Repeated(Url, 0, Array.Empty<int>()) });
+        That(empty.WebLinks.Equals(Read(Url, new[] { Link(Url) }).WebLinks) &&
+            !Wire.Encode(empty.WebLinks[0]).Contains("repeats"), "Empty repeats behave like an old payload");
+        return Task.CompletedTask;
+    }
+
+    private static Task RepeatLimit()
+    {
+        var urls = Enumerable.Range(0, 32).Select(i => Url + i.ToString("D2")).ToArray();
+        int step = urls[0].Length + 1;
+        string body = string.Join(" ", urls.Concat(urls).Append(urls[0]));
+        var links = urls.Select((url, i) => Repeated(url, i * step, new[] { (32 + i) * step })).ToArray();
+        var full = Read(body, links);
+        That(MessageLinks.ReviewIndices(full).Length == 32 &&
+            MessageLinks.ReaderParts(full, true).Count(p => p.LinkIndex != null) == 64,
+            "Accept 32 addresses plus 32 repeats");
+        links[0] = Repeated(urls[0], 0, new[] { 32 * step, 64 * step });
+        Inert(body, links);
+        Inert(string.Join(" ", Enumerable.Repeat(Url, 34)),
+            new[] { Repeated(Url, 0, Enumerable.Range(1, 33).Select(i => i * (Url.Length + 1)).ToArray()) });
+        return Task.CompletedTask;
+    }
+
+    private static void Inert(string body, object field)
+    {
+        var message = Read(body, field);
+        That(message.Body == body && !MessageLinks.CanReview(message) && MessageLinks.Resolve(message, message, 0) == null &&
+            MessageLinks.ReviewIndices(message).Length == 0 && MessageLinks.ReviewIndices(message, 0).Length == 0 &&
+            MessageLinks.ReaderParts(message, true).All(p => p.LinkIndex == null),
+            "Malformed metadata must leave the entire body readable without actions");
+    }
+
     private static Task Malformed()
     {
-        static void Inert(string body, object field)
+        int step = Url.Length + 1;
+        string copies = string.Join(" ", Url, Url, Url);
+        foreach (string tail in new[] { "/other", "7", "%20more", "&extra=true", "..", "📝" })
         {
-            var message = Read(body, field);
-            That(message.Body == body && !MessageLinks.CanReview(message) && MessageLinks.Resolve(message, message, 0) == null &&
-                MessageLinks.ReviewIndices(message).Length == 0 && MessageLinks.ReviewIndices(message, 0).Length == 0 &&
-                MessageLinks.ReaderParts(message, true).All(p => p.LinkIndex == null),
-                "Malformed metadata must leave the entire body readable without actions");
+            Inert(Url + tail, new[] { Link(Url) });
+            Inert(Url + " " + Url + tail, new[] { Repeated(Url, 0, new[] { step }) });
         }
+        Inert("<" + Url, new[] { Link(Url, 1) });
+        Inert("prefix" + Url, new[] { Link(Url, 6) });
+        foreach (string body in new[] { $"<{Url}>", $"({Url}).", $"[{Url}]", $"'{Url}'" })
+            That(MessageLinks.CanReview(Read(body, new[] { Link(Url, 1) })), "Accept surrounding prose punctuation");
+        foreach (object repeats in new object[]
+        {
+            step, new[] { step.ToString() }, new int?[] { null }, new[] { step + 0.5 }, new[] { 1L + int.MaxValue },
+            new[] { -1 }, new[] { int.MaxValue }, new[] { 0 }, new[] { step - 1 }, new[] { 2 * step + 1 },
+            new[] { step, step }, new[] { 2 * step, step }
+        }) Inert(copies, new[] { Repeated(Url, 0, repeats) });
+        Inert(copies, new[] { Repeated(Url, step, new[] { 0 }) });
+        Inert(Url + " " + Url.ToUpperInvariant(), new[] { Repeated(Url, 0, new[] { step }) });
+        const string outer = "https://press.example.com/go/" + Url;
+        int nested = outer.Length - Url.Length;
+        Inert(Url + " " + outer, new[] { Repeated(Url, 0, new[] { step + nested }), Link(outer, step) });
+        int last = step + outer.Length + 1;
+        Inert(Url + " " + outer + " " + outer, new[]
+        {
+            Repeated(Url, 0, new[] { last + nested }), Repeated(outer, step, new[] { last })
+        });
         Inert(Url, "link");
         Inert(Url, Array.Empty<WebLink>());
         Inert(Url, new object?[] { null });

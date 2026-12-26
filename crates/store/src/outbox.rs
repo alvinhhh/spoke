@@ -427,6 +427,7 @@ impl Mailbox {
             "INSERT OR IGNORE INTO retired(draft) SELECT id FROM origins WHERE id=?1",
             [id],
         )?;
+        tracking::remember_discard(&tx, id)?;
         if self.account.provider == spoke_model::Provider::Gmail && !self.account.sample {
             tx.execute(
                 "INSERT OR IGNORE INTO retired_senders(draft,sender)

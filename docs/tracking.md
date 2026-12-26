@@ -6,6 +6,10 @@ Outgoing image tracking needs a separately configured [image service](open-servi
 
 Only a random public image URL appears in the outgoing HTML. The service or its network operator can see a request's network address and time. It receives no account, message text or recipient address from Spoke. Image caching, blocking, scanners, forwarding and mail privacy proxies can all affect the result. Show “Images loaded” with the first request time or “No image load recorded”. Neither is proof of reading, delivery, or recipient identity.
 
+## Undoing a discard
+
+Undo checks the options shown in the editor against those in the mailbox when the draft was deleted. Both must agree to turn a request back on. Switching image services or disconnecting one cancels the old image choice, even if you reconnect the same address. Read receipts work independently. If a restore is interrupted, a retry preserves any choices you made after the draft returned.
+
 ## Native interface
 
 All commands use `op: "tracking"`, an `accountId` and one `action`. Dispatch away from the UI thread. Keep the captured account and draft until the action finishes. Discard stale responses. The sending identity and final Send action remain in the composer.

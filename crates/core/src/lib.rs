@@ -776,13 +776,18 @@ impl Engine {
                 draft,
                 sender,
                 recovery_id,
+                restore_delivery,
             } => {
-                let recovered = state.store.mailbox(&draft.account_id)?.recover_draft_once(
-                    draft,
-                    &sender,
-                    clock,
-                    recovery_id.as_deref(),
-                )?;
+                let recovered = state
+                    .store
+                    .mailbox(&draft.account_id)?
+                    .recover_with_delivery(
+                        draft,
+                        &sender,
+                        clock,
+                        recovery_id.as_deref(),
+                        restore_delivery.as_ref(),
+                    )?;
                 state.draft_changed(&recovered);
                 return value(&recovered);
             }

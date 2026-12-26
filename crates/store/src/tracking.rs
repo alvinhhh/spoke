@@ -13,6 +13,18 @@ pub struct Settings {
     pub receipt: bool,
 }
 
+/// The choices the user saw before discarding. They are an upper bound on
+/// what Undo may restore, never a request to configure a tracking service.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestoreDelivery {
+    pub account_id: String,
+    pub sample: bool,
+    origin: Option<String>,
+    pixel: bool,
+    receipt: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
@@ -62,6 +74,57 @@ fn resolve(db: &Connection, draft: &str) -> Result<Settings> {
         selected.receipt = receipt;
     }
     Ok(selected)
+}
+
+/// A process can restart between Discard and Undo. Retain only two permissions,
+/// an opaque draft ID and the time in the encrypted mailbox. Entries older
+/// than one day and those beyond the most recent 1,024 cannot turn requests on.
+pub(crate) fn remember_discard(db: &Connection, draft: &str) -> Result<()> {
+    let choice = resolve(db, draft)?;
+    if !choice.pixel && !choice.receipt {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO discard_delivery(draft,pixel,receipt,discarded_at)
+         SELECT id,?2,?3,unixepoch() FROM origins WHERE id=?1",
+        params![draft, choice.pixel, choice.receipt],
+    )?;
+    db.execute(
+        "DELETE FROM discard_delivery
+         WHERE discarded_at NOT BETWEEN unixepoch()-86400 AND unixepoch() OR rowid <= (
+         SELECT rowid FROM discard_delivery ORDER BY rowid DESC LIMIT 1 OFFSET 1024)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Called inside the recovery transaction on the first copy only. A replay
+/// checks the original request and leaves later delivery preferences alone.
+pub(crate) fn undo_delivery(
+    db: &Connection,
+    draft: &str,
+    requested: &RestoreDelivery,
+) -> Result<Settings> {
+    // Consume even an expired or future-dated permission. A later clock
+    // adjustment must never make it available to another recovery.
+    let (pixel, receipt) = db
+        .query_row(
+            "DELETE FROM discard_delivery WHERE draft=?1
+             RETURNING pixel,receipt,discarded_at BETWEEN unixepoch()-86400 AND unixepoch()",
+            [draft],
+            |row| {
+                let valid = row.get::<_, bool>(2)?;
+                Ok((valid && row.get(0)?, valid && row.get(1)?))
+            },
+        )
+        .optional()?
+        .unwrap_or_default();
+    let origin = defaults(db)?.origin;
+    Ok(Settings {
+        pixel: pixel && requested.pixel && origin.is_some() && requested.origin == origin,
+        receipt: receipt && requested.receipt,
+        origin,
+    })
 }
 
 /// Part of the same transaction that durably queues the delivery.
@@ -149,6 +212,7 @@ impl Mailbox {
                 "UPDATE tracking_choices SET origin=NULL WHERE origin IS NOT NULL",
                 [],
             )?;
+            tx.execute("UPDATE discard_delivery SET pixel=0 WHERE pixel=1", [])?;
         }
         tx.execute(
             "INSERT OR REPLACE INTO settings(k,v) VALUES('tracking',?1)",

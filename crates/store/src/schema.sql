@@ -88,6 +88,14 @@ CREATE TABLE IF NOT EXISTS draft_links (
 );
 CREATE TABLE IF NOT EXISTS retired (draft TEXT PRIMARY KEY);
 
+-- Only the options actually enabled at discard may return on explicit Undo.
+-- No service address, message or recipient is kept in this record.
+CREATE TABLE IF NOT EXISTS discard_delivery (
+    draft TEXT PRIMARY KEY REFERENCES retired(draft) ON DELETE CASCADE,
+    pixel INTEGER NOT NULL, receipt INTEGER NOT NULL, discarded_at INTEGER NOT NULL
+);
+DELETE FROM discard_delivery WHERE discarded_at NOT BETWEEN unixepoch()-86400 AND unixepoch();
+
 -- Mail known before a cursor gap may have moved or been deleted. A message
 -- remains searchable until the provider positively reports its removal.
 CREATE TABLE IF NOT EXISTS recheck (

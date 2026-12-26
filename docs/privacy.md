@@ -23,7 +23,7 @@ The app keeps a catalog and separate encrypted mailbox databases. They contain c
 
 Apple Keychain, Android Keystore-backed storage and Windows DPAPI protect keys or credential records on their respective platforms. The provider’s SDK or system browser may also retain a sign-in session. Keychain and browser state can survive an uninstall.
 
-The Drafts list can show a short excerpt of a draft and whether it has Cc or Bcc recipients. A recovered copy keeps the old draft’s delivery preferences when they are available. When the original draft was removed or sent, the copy starts with image tracking and read receipts off. Review these options before sending.
+The Drafts list can show a short excerpt of a draft and whether it has Cc or Bcc recipients. Saving a copy keeps the active draft’s delivery choices. A copy of a sent or removed draft starts with image tracking and read receipts off. Undoing a discard can restore options that were on at deletion. To check this, the encrypted mailbox keeps a draft ID, the two options and the time for up to 1,024 recent discards with active options. Only records from the last 24 hours can be used. Undo consumes the record. Opening the mailbox or recording a new discard with active options clears expired records.
 
 On Apple devices and Android, **Share latest message** passes the plain text of the most recent non-draft message to the system share sheet. This can include quoted text and signatures within that message. Spoke excludes attachments, address fields, separate earlier messages and draft text.
 

@@ -146,11 +146,32 @@ impl Mailbox {
     /// never authorizes a write to an existing copy or a change of sender.
     pub fn recover_draft_once(
         &self,
-        mut draft: Draft,
+        draft: Draft,
         sender: &str,
         now: i64,
         recovery_id: Option<&str>,
     ) -> Result<Draft> {
+        self.recover_with_delivery(draft, sender, now, recovery_id, None)
+    }
+
+    /// A discard Undo restores its permitted delivery choices atomically with
+    /// the draft. A normal conflict copy never carries discard preferences.
+    pub fn recover_with_delivery(
+        &self,
+        mut draft: Draft,
+        sender: &str,
+        now: i64,
+        recovery_id: Option<&str>,
+        restore: Option<&tracking::RestoreDelivery>,
+    ) -> Result<Draft> {
+        if let Some(choice) = restore {
+            if choice.account_id != self.account.id || choice.sample != self.account.sample {
+                return Err(Error::WrongAccount);
+            }
+            if recovery_id.is_none() {
+                return Err(Error::Invalid);
+            }
+        }
         if recovery_id.is_some_and(|id| {
             id.len() != 32
                 || !id
@@ -217,7 +238,13 @@ impl Mailbox {
             // Include the original id, revision, addresses, schedule and
             // attachment bytes. Do not make another in-memory copy of the files.
             let mut hash = Sha256::new();
-            serde_json::to_writer(&mut hash, &(&draft, &sender))?;
+            // Keep existing recovery receipts valid when the command has no
+            // delivery snapshot. Changing a snapshot must not reuse a receipt.
+            if let Some(choice) = restore {
+                serde_json::to_writer(&mut hash, &(&draft, &sender, choice))?;
+            } else {
+                serde_json::to_writer(&mut hash, &(&draft, &sender))?;
+            }
             let stamp: [u8; 32] = hash.finalize().into();
             let found: Option<(String, Option<Vec<u8>>)> = tx
                 .query_row(
@@ -264,7 +291,12 @@ impl Mailbox {
         }
         // Save these in the same transaction. A crash must not cause a
         // recovered draft to inherit a more permissive mailbox default.
-        let choices = if linked {
+        let choices = if let Some(choice) = restore {
+            if linked {
+                return Err(Error::Conflict);
+            }
+            tracking::undo_delivery(&tx, &previous, choice)?
+        } else if linked {
             self.tracking_settings(Some(&previous))?
         } else {
             tracking::Settings {

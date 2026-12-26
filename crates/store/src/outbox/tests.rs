@@ -2506,3 +2506,62 @@ fn a_pending_provider_deletion_or_edit_scrubs_the_recovery_receipt() {
         assert!(matches!(recover(&m), Err(Error::Conflict)));
     }
 }
+
+#[test]
+fn discard_permissions_expire_and_rollback_with_the_draft() {
+    for age in [0, 86_401, -3_600] {
+        let mut m = mailbox();
+        let draft = draft("edited", "A draft, never queued");
+        compose(&m, &draft);
+        let selected = tracking::Settings {
+            origin: Some("https://images.example.org".to_owned()),
+            pixel: true,
+            receipt: true,
+        };
+        m.configure_tracking(&selected).unwrap();
+        let choice: tracking::RestoreDelivery = serde_json::from_value(serde_json::json!({
+            "origin": selected.origin, "accountId": "work", "sample": false,
+            "pixel": true, "receipt": true
+        }))
+        .unwrap();
+        m.discard(&draft.id).unwrap();
+        let delivery_count = |m: &Mailbox| {
+            m.db.query_row("SELECT count(*) FROM discard_delivery", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(delivery_count(&m), 1);
+        m.db.execute(
+            "UPDATE discard_delivery SET discarded_at=unixepoch()-?1",
+            [age],
+        )
+        .unwrap();
+        let recover =
+            |key: &str| m.recover_with_delivery(draft.clone(), ME, 107, Some(key), Some(&choice));
+        let key = "11111111111111111111111111111111";
+        m.db.execute_batch(
+            "CREATE TEMP TRIGGER interrupt_undo BEFORE INSERT ON draft_recoveries
+             BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+        assert!(recover(key).is_err());
+        assert_eq!(delivery_count(&m), 1);
+        assert!(m.drafts().unwrap().is_empty());
+        m.db.execute_batch("DROP TRIGGER interrupt_undo;").unwrap();
+        let copy = recover(key).unwrap();
+        let result = m.tracking_settings(Some(&copy.id)).unwrap();
+        assert_eq!((result.pixel, result.receipt), (age == 0, age == 0));
+        // Check before reopen. Startup cleanup would otherwise hide an
+        // unconsumed permission after the system clock moved backwards.
+        assert_eq!(delivery_count(&m), 0, "age {age}");
+        reopen(&m);
+        assert_eq!(delivery_count(&m), 0);
+        assert_eq!(recover(key).unwrap(), copy);
+        // The first completed Undo consumed the right to restore these
+        // options. Another local editor cannot turn them on with a new id.
+        let other = recover("22222222222222222222222222222222").unwrap();
+        let result = m.tracking_settings(Some(&other.id)).unwrap();
+        assert!(!result.pixel && !result.receipt);
+    }
+}

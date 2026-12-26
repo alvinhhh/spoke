@@ -960,3 +960,137 @@ fn an_unchanged_recovery_keeps_its_own_parent_after_the_source_retires() {
         assert_eq!(drafts[0].id, saved["id"]);
     }
 }
+
+const UNDO_ORIGIN: &str = "https://images.example.com";
+
+fn configure_delivery(app: &Engine, origin: Option<&str>) {
+    run(
+        app,
+        json!({"op":"tracking","accountId":"work","action":"configure",
+            "origin":origin,"pixel":false,"receipt":false,"confirmed":true}),
+    );
+}
+
+fn choose_delivery(app: &Engine, draft: &Value, pixel: bool, receipt: bool) -> Value {
+    run(
+        app,
+        json!({"op":"tracking","accountId":"work","action":"choose","draftId":draft["id"],
+            "origin":UNDO_ORIGIN,"pixel":pixel,"receipt":receipt}),
+    )
+}
+
+fn assert_delivery(app: &Engine, draft: &Value, pixel: bool, receipt: bool) {
+    let status = run(
+        app,
+        json!({"op":"tracking","accountId":"work","action":"status","draftId":draft["id"]}),
+    );
+    assert_eq!(status["pixel"], pixel);
+    assert_eq!(status["receipt"], receipt);
+}
+
+fn discard_with_delivery(app: &Engine, pixel: bool, receipt: bool) -> Value {
+    configure_delivery(app, Some(UNDO_ORIGIN));
+    let mut draft = fresh(app, &begin("quote", "reply"));
+    draft["revision"] = json!(1);
+    run(app, json!({"op":"save","draft":draft}));
+    let delivery = choose_delivery(app, &draft, true, true);
+    if !pixel || !receipt {
+        // The editor's snapshot predates a change in another window.
+        choose_delivery(app, &draft, pixel, receipt);
+    }
+    run(
+        app,
+        json!({"op":"discard","accountId":"work","draftId":draft["id"]}),
+    );
+    json!({"op":"recoverDraft","draft":draft,"sender":"alex@northwind.example",
+        "recoveryId":"bb402ef7fc6d4514810345e59d5f9712","restoreDelivery":delivery})
+}
+
+#[test]
+fn undo_restores_delivery_once_and_retries_preserve_later_choices() {
+    let (dir, app) = sample();
+    let undo = discard_with_delivery(&app, true, true);
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let copy = run(&app, undo.clone());
+    assert_ne!(copy["id"], undo["draft"]["id"]);
+    assert_delivery(&app, &copy, true, true);
+    choose_delivery(&app, &copy, false, false);
+    drop(app);
+
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_eq!(run(&app, undo.clone()), copy);
+    for field in ["pixel", "receipt"] {
+        let mut changed = undo.clone();
+        changed["restoreDelivery"][field] = json!(false);
+        assert!(matches!(
+            call(&app, changed),
+            Err(Error::Store(spoke_store::Error::Conflict))
+        ));
+    }
+    assert_delivery(&app, &copy, false, false);
+    assert_eq!(
+        run(&app, json!({"op":"drafts"})).as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn undo_requires_a_recovery_id_and_matching_delivery_account_before_copying() {
+    let (_dir, app) = sample();
+    let undo = discard_with_delivery(&app, true, true);
+    let mut unkeyed = undo.clone();
+    unkeyed.as_object_mut().unwrap().remove("recoveryId");
+    assert!(call(&app, unkeyed).is_err());
+    for (field, value) in [("accountId", json!("personal")), ("sample", json!(false))] {
+        let mut changed = undo.clone();
+        changed["restoreDelivery"][field] = value;
+        assert!(call(&app, changed).is_err(), "{field}");
+    }
+    assert_eq!(run(&app, json!({"op":"drafts"})), json!([]));
+    let copy = run(&app, undo);
+    assert_delivery(&app, &copy, true, true);
+}
+
+#[test]
+fn undo_only_restores_options_both_requested_and_active_at_discard() {
+    for (pixel, receipt) in [(true, false), (false, true)] {
+        let (_dir, app) = sample();
+        let stale = discard_with_delivery(&app, pixel, receipt);
+        assert_delivery(&app, &run(&app, stale), pixel, receipt);
+
+        let (_dir, app) = sample();
+        let mut subset = discard_with_delivery(&app, true, true);
+        subset["restoreDelivery"]["pixel"] = json!(pixel);
+        subset["restoreDelivery"]["receipt"] = json!(receipt);
+        assert_delivery(&app, &run(&app, subset), pixel, receipt);
+    }
+}
+
+#[test]
+fn ordinary_recovery_after_discard_never_opts_in_to_delivery() {
+    let (_dir, app) = sample();
+    let undo = discard_with_delivery(&app, true, true);
+    let mut ordinary = undo.clone();
+    ordinary.as_object_mut().unwrap().remove("restoreDelivery");
+    let copy = run(&app, ordinary);
+    assert!(matches!(
+        call(&app, undo),
+        Err(Error::Store(spoke_store::Error::Conflict))
+    ));
+    assert_delivery(&app, &copy, false, false);
+}
+
+#[test]
+fn disconnect_invalidates_only_the_undo_pixel_even_after_reconnecting() {
+    for reconnect in [false, true] {
+        let (_dir, app) = sample();
+        let undo = discard_with_delivery(&app, true, true);
+        configure_delivery(&app, None);
+        if reconnect {
+            configure_delivery(&app, Some(UNDO_ORIGIN));
+        }
+        let copy = run(&app, undo);
+        assert_delivery(&app, &copy, false, true);
+    }
+}

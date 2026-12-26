@@ -140,6 +140,7 @@ pub enum Request {
         draft: Draft,
         sender: String,
         recovery_id: Option<String>,
+        restore_delivery: Option<spoke_store::tracking::RestoreDelivery>,
     },
     MailboxOverview {
         account_id: Option<String>,

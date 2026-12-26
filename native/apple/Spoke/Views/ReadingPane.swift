@@ -1,16 +1,64 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct ReadingPane: View {
-    @State private var earlierOpen = false
-    @State private var revealVersion = 0
-    @State private var expanded = Set<String>()
-    @State private var visited: MailKey?
-
-    private struct Arrival: Equatable {
+// The split view can keep its reader when two searches open the same
+// conversation. Track the actual hit and each visit, including a return to
+// the same result after a different selection.
+struct ReaderHistory {
+    struct Arrival: Hashable {
         let key: MailKey
-        let message: String?
+        let visit: UInt64
+        var match: String?
+        var latest: String?
     }
+
+    var earlierOpen = false
+    var expanded = Set<String>()
+    private(set) var current: Arrival?
+    private var requested: Arrival?
+    private(set) var comparingLatest = false
+
+    // A search jump only changes the reading position. Replies still address
+    // the latest message, even after the reader returns to a folded hit.
+    mutating func compare(_ arrival: Arrival, latest: Bool) -> Bool {
+        guard arrival == current, let match = arrival.match else { return false }
+        comparingLatest = latest
+        if !latest {
+            earlierOpen = true
+            expanded.insert(match)
+        }
+        return true
+    }
+
+    func destination(_ key: MailKey, visit: UInt64, match: String?) -> Arrival {
+        if let requested, requested.key == key, requested.visit == visit { return requested }
+        return Arrival(key: key, visit: visit, match: match)
+    }
+
+    // An explicit request to read new mail wins over a search hit that
+    // became an earlier message. The row can refresh in either order.
+    @MainActor mutating func readLatest(in model: Workspace) {
+        guard model.hasNewMessage, let key = model.selection else { return }
+        model.revealLatest()
+        guard let last = model.messages.last(where: { $0.folder != "drafts" }),
+              last.accountId == key.accountId, last.threadId == key.threadId else { return }
+        requested = Arrival(key: key, visit: model.selectionVersion, latest: last.id)
+    }
+
+    mutating func arrive(_ next: Arrival) -> Bool {
+        guard current != next else { return false }
+        current = next
+        comparingLatest = false
+        if requested != next { requested = nil }
+        earlierOpen = next.match != nil
+        expanded.removeAll()
+        if let match = next.match { expanded.insert(match) }
+        return true
+    }
+}
+
+struct ReadingPane: View {
+    @State private var history = ReaderHistory()
 
     @Environment(Workspace.self) private var model
     #if os(macOS)
@@ -40,14 +88,11 @@ struct ReadingPane: View {
                         Divider()
                     }
                     #endif
-                    conversation(row).id(revealVersion)
+                    conversation(row)
                     if model.hasNewMessage {
                         Divider()
                         Button {
-                            earlierOpen = false
-                            expanded.removeAll()
-                            model.revealLatest()
-                            revealVersion &+= 1
+                            history.readLatest(in: model)
                         } label: {
                             Label("Read new message", systemImage: "envelope.badge")
                                 .font(.body.weight(.medium)).touchTarget()
@@ -76,6 +121,7 @@ struct ReadingPane: View {
 
     private func conversation(_ row: MailRow) -> some View {
         let match = row.searchMatch?.earlierMessage(in: model.messages, for: row.id)
+        let arrival = history.destination(row.id, visit: model.selectionVersion, match: match)
         return ScrollViewReader { scroll in
             ScrollView {
                 // A folded thread contains just a few views. Only the history
@@ -112,8 +158,8 @@ struct ReadingPane: View {
                         SummaryView(result: result) { ref in
                             model.sourceID = ref
                             if ref != visible.last?.id {
-                                earlierOpen = true
-                                expanded.insert(ref)
+                                history.earlierOpen = true
+                                history.expanded.insert(ref)
                             }
                             Task { @MainActor in
                                 await Task.yield()
@@ -135,13 +181,13 @@ struct ReadingPane: View {
                     if groupHistory {
                         let count = visible.count - 1
                         Button {
-                            earlierOpen.toggle()
+                            history.earlierOpen.toggle()
                             #if os(iOS)
-                            if !earlierOpen { expanded.removeAll() }
+                            if !history.earlierOpen { history.expanded.removeAll() }
                             #endif
                         } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: earlierOpen ? "chevron.down" : "chevron.right")
+                                Image(systemName: history.earlierOpen ? "chevron.down" : "chevron.right")
                                     .font(.caption.weight(.medium))
                                     .accessibilityHidden(true)
                                 Text("\(count) earlier messages")
@@ -151,7 +197,7 @@ struct ReadingPane: View {
                             .foregroundStyle(MailColor.secondary).frame(minHeight: 38).touchTarget()
                             .contentShape(Rectangle())
                         }.buttonStyle(.plain)
-                        .accessibilityValue(earlierOpen ? "Expanded" : "Collapsed")
+                        .accessibilityValue(history.earlierOpen ? "Expanded" : "Collapsed")
                         #if os(macOS)
                         .padding(.top, 13)
                         #else
@@ -162,29 +208,30 @@ struct ReadingPane: View {
                         Divider()
                         #endif
                     }
-                    if visible.count > 1, !groupHistory || earlierOpen {
-                        let history = ForEach(visible.dropLast()) { message in
+                    if visible.count > 1, !groupHistory || history.earlierOpen {
+                        let olderRows = ForEach(visible.dropLast()) { message in
                             earlier(message, hit: row.searchMatch?.bodyHit(in: message, for: row.id),
-                                    onward: onward(from: message, match: match, visible: visible, scroll: scroll))
+                                    onward: jump(from: message, arrival: arrival, visible: visible, scroll: scroll))
                                 .background(model.sourceID == message.id ? MailColor.selected : .clear)
                                 .id(message.id)
                         }
                         if groupHistory {
-                            LazyVStack(alignment: .leading, spacing: 0) { history }
+                            LazyVStack(alignment: .leading, spacing: 0) { olderRows }
                         } else {
-                            history.padding(.top, 12)
+                            olderRows.padding(.top, 12)
                         }
                     }
                     if let latest = visible.last {
                         #if os(iOS)
-                        if match == nil, groupHistory ? earlierOpen : visible.dropLast().contains(where: { expanded.contains($0.id) }) {
+                        if match == nil, groupHistory ? history.earlierOpen : visible.dropLast().contains(where: { history.expanded.contains($0.id) }) {
                             Text("Latest message")
                                 .font(.callout.weight(.medium)).foregroundStyle(MailColor.secondary)
                                 .accessibilityAddTraits(.isHeader).padding(.top, 12)
                         }
                         #endif
-                        MessageCard(record: latest, latestInReader: true, identifyLatest: match != nil,
-                                    searchHit: row.searchMatch?.bodyHit(in: latest, for: row.id))
+                        let back = jump(from: latest, arrival: arrival, visible: visible, scroll: scroll)
+                        MessageCard(record: latest, latestInReader: true, identifyLatest: match != nil && back == nil,
+                                    searchHit: row.searchMatch?.bodyHit(in: latest, for: row.id), onward: back)
                             .padding(.top, visible.count > 1 ? 12 : 20)
                             .background(model.sourceID == latest.id ? MailColor.selected : .clear)
                             .id(latest.id)
@@ -218,25 +265,21 @@ struct ReadingPane: View {
                 .frame(maxWidth: 640, alignment: .leading)
                 .frame(maxWidth: .infinity)
                 #endif
-            }.id(row.id)
-                .onChange(of: Arrival(key: row.id, message: match), initial: true) { old, next in
-                    if old.key != next.key {
-                        earlierOpen = false
-                        expanded.removeAll()
-                        visited = nil
-                    }
-                    guard let target = next.message, visited != next.key else { return }
-                    visited = next.key
-                    earlierOpen = true
-                    expanded.insert(target)
+            }.id(arrival)
+                .onChange(of: arrival, initial: true) { _, next in
+                    guard history.arrive(next), let target = next.latest ?? next.match else { return }
                     // Leave the subject visible for a short, two-message exchange.
-                    if model.messages.first(where: { $0.folder != "drafts" })?.id != target {
-                        Task { @MainActor in
-                            await Task.yield()
-                            guard model.selection == next.key, expanded.contains(target),
-                                  model.selectedRow?.searchMatch?.messageId == target else { return }
-                            scroll.scrollTo(target, anchor: .top)
+                    guard next.latest != nil || model.messages.first(where: { $0.folder != "drafts" })?.id != target else { return }
+                    Task { @MainActor in
+                        await Task.yield()
+                        guard model.selection == next.key, model.selectionVersion == next.visit,
+                              history.current == next else { return }
+                        if next.latest != nil {
+                            guard model.messages.last(where: { $0.folder != "drafts" })?.id == target else { return }
+                        } else {
+                            guard history.expanded.contains(target), model.selectedRow?.searchMatch?.messageId == target else { return }
                         }
+                        scroll.scrollTo(target, anchor: .top)
                     }
                 }
         }
@@ -272,24 +315,38 @@ struct ReadingPane: View {
         .contentShape(Rectangle())
     }
 
-    private func onward(from message: MailMessage, match: String?, visible: [MailMessage],
-                        scroll: ScrollViewProxy) -> NewerMessages? {
-        guard message.id == match, let latest = visible.last, latest.id != message.id,
-              let index = visible.firstIndex(where: { $0.id == message.id }) else { return nil }
-        return NewerMessages(count: visible.count - index - 1, date: latest.date) {
-            guard model.selection == MailKey(accountId: message.accountId, threadId: message.threadId) else { return }
-            scroll.scrollTo(latest.id, anchor: .top)
+    private func jump(from message: MailMessage, arrival: ReaderHistory.Arrival, visible: [MailMessage],
+                      scroll: ScrollViewProxy) -> SearchJump? {
+        guard let match = arrival.match, let latest = visible.last, latest.id != match,
+              let index = visible.firstIndex(where: { $0.id == match }) else { return nil }
+        let back = message.id == latest.id
+        guard back ? history.comparingLatest : message.id == match else { return nil }
+        let target = back ? visible[index] : latest
+        return SearchJump(back: back, count: visible.count - index - 1, date: target.date) {
+            @MainActor func isCurrent() -> Bool {
+                model.editor == nil && model.selection == arrival.key && model.selectionVersion == arrival.visit &&
+                model.selectedRow?.searchMatch?.earlierMessage(in: model.messages, for: arrival.key) == match &&
+                model.messages.last(where: { $0.folder != "drafts" })?.id == latest.id
+            }
+            guard isCurrent(), history.compare(arrival, latest: !back) else { return }
+            Task { @MainActor in
+                // Re-expand folded history and lay out the destination before scrolling.
+                await Task.yield()
+                guard isCurrent(), history.current == arrival, history.comparingLatest == !back,
+                      !back || (history.earlierOpen && history.expanded.contains(match)) else { return }
+                scroll.scrollTo(target.id, anchor: .top)
+            }
         }
     }
 
-    private func earlier(_ message: MailMessage, hit: NSRange?, onward: NewerMessages?) -> some View {
+    private func earlier(_ message: MailMessage, hit: NSRange?, onward: SearchJump?) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            if expanded.contains(message.id) {
+            if history.expanded.contains(message.id) {
                 MessageCard(record: message, searchHit: hit, onward: onward, collapse: {
-                    expanded.remove(message.id)
+                    history.expanded.remove(message.id)
                 }).padding(.vertical, 12)
             } else {
-                Button { expanded.insert(message.id) } label: {
+                Button { history.expanded.insert(message.id) } label: {
                     #if os(macOS)
                     if let columns {
                         HStack(alignment: .firstTextBaseline, spacing: 0) {
@@ -599,30 +656,17 @@ extension MailMessage {
     }
 }
 
-struct NewerMessages: View {
+struct SearchJump: View {
+    let back: Bool
     let count: Int
     let date: Date
     let jump: () -> Void
 
-    private var latest: String {
-        let format = Calendar.current.isDateInToday(date)
-            ? Date.FormatStyle().hour().minute()
-            : Date.FormatStyle().month(.abbreviated).day().hour().minute()
-        return "Latest, " + date.formatted(format)
-    }
-
     var body: some View {
         Button(action: jump) {
             HStack(spacing: 4) {
-                #if os(macOS)
-                ViewThatFits(in: .horizontal) {
-                    Text(verbatim: latest).fixedSize()
-                    Text("Latest").fixedSize()
-                }
-                #else
-                Text("Go to latest")
-                #endif
-                Image(systemName: "arrow.down").imageScale(.small).accessibilityHidden(true)
+                Text(back ? "Back to match" : "Go to latest")
+                Image(systemName: back ? "arrow.up" : "arrow.down").imageScale(.small).accessibilityHidden(true)
             }
             .font(.footnote.weight(.medium).monospacedDigit())
             .foregroundStyle(MailColor.read)
@@ -630,13 +674,14 @@ struct NewerMessages: View {
             .touchTarget().contentShape(Rectangle())
         }
         #if os(macOS)
-        .buttonStyle(QuietButton()).help("Go to the latest message")
+        .buttonStyle(QuietButton()).help(back ? "Back to the earlier match  ⌥⌘↑" : "Go to the latest message  ⌥⌘↓")
+        .keyboardShortcut(back ? .upArrow : .downArrow, modifiers: [.option, .command])
         #else
         .buttonStyle(.plain)
         #endif
-        .accessibilityLabel(Text(verbatim: "Go to latest message, " + date.formatted()))
-        .accessibilityValue(count == 1 ? "1 newer message" : "\(count) newer messages")
-        .accessibilityIdentifier("search.latest")
+        .accessibilityLabel(Text(verbatim: (back ? "Back to earlier match, " : "Go to latest message, ") + date.formatted()))
+        .accessibilityValue(back ? "" : count == 1 ? "1 newer message" : "\(count) newer messages")
+        .accessibilityIdentifier(back ? "search.match" : "search.latest")
     }
 }
 
@@ -646,7 +691,7 @@ struct MessageCard: View {
     var latestInReader = false
     var identifyLatest = false
     var searchHit: NSRange? = nil
-    var onward: NewerMessages? = nil
+    var onward: SearchJump? = nil
     var collapse: (() -> Void)? = nil
     @State private var showDetails = false
     #if os(macOS)
@@ -684,10 +729,7 @@ struct MessageCard: View {
             .buttonStyle(.plain)
             .accessibilityLabel("From \(record.sender), \(record.from)")
             .accessibilityHint(showDetails ? "Hide message details" : "Show message details")
-            if let onward {
-                Spacer(minLength: 10)
-                onward
-            } else if identifyLatest {
+            if identifyLatest {
                 Spacer(minLength: 10)
                 Text("Latest").font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
             }
@@ -696,15 +738,23 @@ struct MessageCard: View {
     }
     #endif
 
+    @ViewBuilder private var matchHeader: some View {
+        if let onward {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(onward.back ? "Latest" : "Earlier match").font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                onward
+            }
+        }
+    }
+
     private var timing: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             if identifyLatest {
                 Text("Latest").font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
             }
             MessageTime(date: record.date)
-            #if os(macOS)
-            if let onward { onward }
-            #endif
         }
     }
 
@@ -763,17 +813,13 @@ struct MessageCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             #if os(macOS)
-            if let columns { wideHeader(columns) } else { narrowHeader() }
+            VStack(alignment: .leading, spacing: 4) {
+                matchHeader
+                if let columns { wideHeader(columns) } else { narrowHeader() }
+            }
             #else
             VStack(alignment: .leading, spacing: 0) {
-                if let onward {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text("Earlier match").font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
-                            .accessibilityAddTraits(.isHeader)
-                        Spacer(minLength: 0)
-                        onward
-                    }
-                }
+                matchHeader
                 ViewThatFits(in: .horizontal) {
                     narrowHeader()
                     VStack(alignment: .leading, spacing: 0) {

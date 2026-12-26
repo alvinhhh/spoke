@@ -35,7 +35,7 @@ final class Workspace {
     var working = false
     var signingIn = false
     var connected = false
-    @ObservationIgnored private var selectionVersion: UInt64 = 0
+    @ObservationIgnored private(set) var selectionVersion: UInt64 = 0
     var selection: MailKey? {
         didSet {
             guard selection != oldValue else { return }
@@ -86,7 +86,9 @@ final class Workspace {
     }
     var syncing = false
     var ticking = false
-    var remoteLimited = false
+    enum ProviderSearch { case idle, searching, partial, interrupted }
+    private(set) var providerSearch: ProviderSearch = .idle
+    var remoteLimited: Bool { providerSearch == .partial || providerSearch == .interrupted }
     var snoozeKeys = [MailKey]()
     var selecting = false
     var drafts: [MailDraftRow] = []
@@ -423,6 +425,15 @@ final class Workspace {
         }
     }
 
+    // Removal and address changes can fail (for example, if a draft was
+    // saved in the meantime). Keep the search and its retry action in that case.
+    func stopAccountWork() async {
+        if providerSearch == .searching { providerSearch = .interrupted }
+        let running = [remoteTask, syncTask]
+        for task in running { task?.cancel() }
+        for task in running { await task?.value }
+    }
+
     func confirmAddress(_ offer: AddressChange) async throws {
         guard let engine, !working, !removingAccount, !changingAddress, editor == nil, pendingEditor == nil,
               let account = accounts.first(where: { $0.id == offer.accountId }),
@@ -430,9 +441,7 @@ final class Workspace {
         working = true
         changingAddress = true
         defer { working = false; changingAddress = false }
-        let running = [remoteTask, syncTask]
-        for task in running { task?.cancel() }
-        for task in running { await task?.value }
+        await stopAccountWork()
         guard await waitForEdits() else { throw MailFailure(code: "conflict") }
         do {
             let status: MailStatus = try await engine.call(.init(op: "status", accountId: account.id))
@@ -460,9 +469,7 @@ final class Workspace {
             removingAccount = false
             Task { [alerts] in await alerts?.endRemoval(of: account.id) }
         }
-        let running = [remoteTask, syncTask]
-        for task in running { task?.cancel() }
-        for task in running { await task?.value }
+        await stopAccountWork()
         guard await waitForEdits() else { throw MailFailure(code: "conflict") }
         var cleanupFailure: MailFailure?
         do { try await access.remove(account, discard: discard, engine: engine) }
@@ -504,7 +511,7 @@ final class Workspace {
         folder = view
         accountId = account
         query = search
-        remoteLimited = false
+        providerSearch = .idle
         selecting = false
         selection = nil
         marked.removeAll()
@@ -541,7 +548,7 @@ final class Workspace {
         mobileThread = false
         preparationTask?.cancel()
         query = input
-        remoteLimited = false
+        providerSearch = .idle
         summary = nil
         threadTask?.cancel()
         marked.removeAll()
@@ -1169,39 +1176,49 @@ extension Workspace {
     }
 
     func remoteSearch() {
-        guard let engine, !removingAccount, !changingAddress else { return }
+        remoteTask?.cancel()
         let scope = accountId
         let filter = query
         let targets = accounts.filter { !$0.sample && !$0.provider.isStandard && (scope == nil || scope == $0.id) }
-        remoteTask?.cancel()
+        guard !filter.isEmpty, !targets.isEmpty else { providerSearch = .idle; return }
+        guard let engine, !removingAccount, !changingAddress else { providerSearch = .interrupted; return }
+        providerSearch = .searching
         remoteTask = Task {
-            do {
-                try await Task.sleep(for: .milliseconds(300))
-                for account in targets {
-                    guard !Task.isCancelled, query == filter && scope == accountId else { return }
-                    do {
-                        let token = try await access.access(account, engine: engine)
-                        let request = MailRequest(op: "remoteSearch", accountId: account.id, query: filter, token: token)
-                        var result: ProviderResult?
-                        for attempt in 0..<5 {
-                            do {
-                                result = try await engine.call(request, lane: .sync)
-                                break
-                            } catch let e as MailFailure where e.code == "conflict" && attempt < 4 {
-                                try await Task.sleep(for: .milliseconds(500))
-                            }
-                        }
-                        guard !Task.isCancelled && filter == query && scope == accountId else { return }
-                        if result?.more == true || result?.incomplete == true { remoteLimited = true }
-                        if result?.changed ?? 0 > 0 { refreshVisiblePage() }
-                    } catch {
-                        if !Task.isCancelled && filter == query && scope == accountId {
-                            remoteLimited = true
-                            if (error as? MailFailure)?.code == "unauthorized" { access.invalidate(account.id) }
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            var outcome = ProviderSearch.idle
+            @MainActor func active() -> Bool {
+                !Task.isCancelled && filter == query && scope == accountId && self.engine === engine
+            }
+            for account in targets {
+                guard active() else { return }
+                do {
+                    guard accounts.contains(account) else { throw MailFailure(code: "wrongAccount") }
+                    let token = try await access.access(account, engine: engine)
+                    let request = MailRequest(op: "remoteSearch", accountId: account.id, query: filter, token: token)
+                    var result: ProviderResult?
+                    for attempt in 0..<5 {
+                        // A sign-in renewal can finish after cancellation or after
+                        // the mailbox was reconnected with another identity.
+                        guard active() else { return }
+                        guard accounts.contains(account) else { throw MailFailure(code: "wrongAccount") }
+                        do {
+                            result = try await engine.call(request, lane: .sync)
+                            break
+                        } catch let e as MailFailure where e.code == "conflict" && attempt < 4 {
+                            try await Task.sleep(for: .milliseconds(500))
                         }
                     }
+                    guard active() else { return }
+                    guard accounts.contains(account) else { throw MailFailure(code: "wrongAccount") }
+                    if outcome == .idle && (result?.more == true || result?.incomplete == true) { outcome = .partial }
+                    if result?.changed ?? 0 > 0 { refreshVisiblePage() }
+                } catch {
+                    guard active() else { return }
+                    outcome = .interrupted
+                    if (error as? MailFailure)?.code == "unauthorized", accounts.contains(account) { access.invalidate(account.id) }
                 }
-            } catch { }
+            }
+            if active() { providerSearch = outcome }
         }
     }
 

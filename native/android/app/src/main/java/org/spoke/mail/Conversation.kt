@@ -96,16 +96,18 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     val earlier = delivered != null && match in 0 until latest
     val replyLabels = if (earlier) ReplyLabels.Latest else ReplyLabels.Standard
     // Chosen once per visit, so new mail never folds away what someone is reading.
-    val start = rememberSaveable(key, thread.isEmpty()) { thread.getOrNull(foldSize(thread))?.id.orEmpty() }
+    val start = rememberSaveable(visit, thread.isEmpty()) { thread.getOrNull(foldSize(thread))?.id.orEmpty() }
     val fold = thread.indexOfFirst { it.id == start }.coerceAtLeast(0)
-    var unfolded by rememberSaveable(key, thread.isEmpty()) { mutableStateOf(earlier) }
+    var unfolded by rememberSaveable(visit, thread.isEmpty()) { mutableStateOf(earlier) }
     val hidden = if (unfolded) 0 else fold
     // The subject and optional disclosure precede the messages. Set the initial position
     // when the thread arrives, then let LazyColumn follow its stable keys through refreshes.
     val firstMessage = if (fold > 0) 2 else 1
-    val list = key(thread.isEmpty()) {
+    val list = key(visit, thread.isEmpty()) {
         rememberLazyListState(if (earlier && match >= hidden) firstMessage + match - hidden else 0)
     }
+    var backToMatch by rememberSaveable(visit, matchId, earlier) { mutableStateOf(false) }
+    var revealId by remember(visit, matchId, earlier) { mutableStateOf<String?>(null) }
     val more = remember(key) { MoreState() }
     var allow by remember(key) { mutableStateOf(false) }
     val context = LocalContext.current
@@ -119,9 +121,17 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                 if (back != null) Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = back)
             }, actions = actions@{
                 if (draftOnly != null) return@actions
-                if (earlier) Action(Symbols.Latest, "Go to latest message") {
-                    list.requestScrollToItem(firstMessage + latest - hidden)
-                    visit?.clearMatch()
+                if (earlier) Action(
+                    if (backToMatch) Symbols.Earlier else Symbols.Latest,
+                    if (backToMatch) "Back to earlier match" else "Go to latest message",
+                ) {
+                    val destination = if (backToMatch) match else latest
+                    val unfold = destination < hidden
+                    if (unfold) unfolded = true
+                    // Only a tap requests a scroll. Keep the destination fixed across mail arrivals.
+                    revealId = thread[destination].id
+                    list.requestScrollToItem(firstMessage + destination - if (unfold) 0 else hidden)
+                    backToMatch = !backToMatch
                 }
                 Action(Symbols.Archive, "Archive") { vm.act(target, Mutation.archive) }
                 Action(Icons.Outlined.Delete, "Move to Trash") { vm.act(target, Mutation.trash) }
@@ -188,8 +198,11 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     earlier && hidden + index == latest -> "Latest"
                     else -> null
                 }
-                MessageView(vm, message, clock, open = matched || hidden + index >= latest, label = label,
-                    hit = if (matched) visit?.hit?.bodyHit(key, message) else null)
+                key(visit) {
+                    MessageView(vm, message, clock, open = matched || hidden + index >= latest, label = label,
+                        hit = if (matched) visit?.hit?.bodyHit(key, message) else null,
+                        reveal = revealId == message.id, onRevealed = { revealId = null })
+                }
             }
             if (draftOnly == null) preparedReply(vm, vm.writing, key, clock)
         }
@@ -266,18 +279,26 @@ private fun String.beforeQuote(prefix: String): Int {
 
 internal fun Color.matchBackground() = if (luminance() > 0.5f) Color(0xffffda80) else Color(0xff684407)
 
-@Composable private fun MessageView(vm: Mailbox, message: Message, clock: Clock, open: Boolean, label: String?, hit: SearchHighlight?) {
-    var expanded by rememberSaveable(message.id) { mutableStateOf(open) }
+@Composable private fun MessageView(vm: Mailbox, message: Message, clock: Clock, open: Boolean, label: String?, hit: SearchHighlight?,
+                                    reveal: Boolean, onRevealed: () -> Unit) {
+    var showBody by rememberSaveable(message.id) { mutableStateOf(open) }
     val partial = "spoke:body-unavailable" in message.labels
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val type = MaterialTheme.typography
     val (text, quote) = remember(message.body) { splitQuote(message.body) }
     val boundary = remember(message.body, hit) { if (hit != null) message.body.beforeQuote(text) else text.length }
-    var quoted by rememberSaveable(message.id) {
-        mutableStateOf(hit != null && quote.isNotEmpty() && hit.start + hit.length > boundary)
+    val hitInQuote = hit != null && quote.isNotEmpty() && hit.start + hit.length > boundary
+    var showQuote by rememberSaveable(message.id) { mutableStateOf(hitInQuote) }
+    // Measure the destination open even if LazyColumn restores a collapsed, offscreen row.
+    val expanded = reveal || showBody
+    val quoted = showQuote || (reveal && hitInQuote)
+    if (reveal) SideEffect {
+        showBody = true
+        if (hitInQuote) showQuote = true
+        onRevealed()
     }
     Column(Modifier.fillMaxWidth().padding(bottom = if (expanded) 12.dp else 0.dp)) {
-        Column(Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Collapse" else "Expand", role = Role.Button) { expanded = !expanded }
+        Column(Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Collapse" else "Expand", role = Role.Button) { showBody = !expanded }
             .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
             .padding(horizontal = Edge, vertical = 12.dp)) {
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -324,7 +345,7 @@ internal fun Color.matchBackground() = if (luminance() > 0.5f) Color(0xffffda80)
                 }.toAnnotatedString()
             }
             MessageText(content, Modifier.padding(horizontal = Edge).padding(top = 4.dp, bottom = 12.dp))
-            if (quote.isNotEmpty()) TextButton(onClick = { quoted = !quoted }, Modifier.padding(horizontal = Edge - 12.dp)) {
+            if (quote.isNotEmpty()) TextButton(onClick = { showQuote = !quoted }, Modifier.padding(horizontal = Edge - 12.dp)) {
                 Text(if (quoted) "Hide quoted text" else "Show quoted text", Modifier.weight(1f, fill = false).padding(end = 4.dp))
                 Disclosure(quoted)
             }

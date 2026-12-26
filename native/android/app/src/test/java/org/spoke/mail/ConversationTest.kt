@@ -57,6 +57,8 @@ class ConversationTest {
     private fun header(sender: String, state: String) = rule.onNode(hasText(sender) and hasClickAction() and hasStateDescription(state))
     private val reply get() = rule.onNode(hasText("Reply") and hasClickAction())
     private val replyToLatest get() = rule.onNode(hasText("Reply to latest") and hasClickAction())
+    private val goToLatest get() = rule.onNodeWithContentDescription("Go to latest message")
+    private val backToMatch get() = rule.onNodeWithContentDescription("Back to earlier match")
     private fun arrive(change: FakeEngine.() -> Unit) {
         fake.change()
         ShadowLooper.idleMainLooper(6_000, TimeUnit.MILLISECONDS); rule.waitForIdle()
@@ -146,7 +148,7 @@ class ConversationTest {
         assertTrue(text.getLinkAnnotations(0, text.length).isEmpty())
     }
 
-    @Test fun openingAnEarlierHitUnfoldsItOnceAndLatestReturnsToNewMail() {
+    @Test fun jumpsKeepTheOriginalHitAndOnlyFollowNewMailOnRequest() {
         fake.install()
         (-15..-1).forEach { fake.add(it) }
         val old = fake.thread(key).first().copy(body = "Estimate USD 800")
@@ -160,9 +162,63 @@ class ConversationTest {
         arrive { add(1) }
         header("Sender -8", "Collapsed").assertIsDisplayed()
         replyToLatest.assertIsDisplayed()
-        rule.onNodeWithContentDescription("Go to latest message").performClick()
-        header("Sender 1", "Expanded").assertIsDisplayed()
-        rule.onNodeWithContentDescription("Go to latest message").assertDoesNotExist()
+        goToLatest.performClick()
+        header("Sender 1", "Expanded").assertIsDisplayed().assert(hasText("Latest"))
+        goToLatest.assertDoesNotExist()
+        backToMatch.assertIsDisplayed()
+        replyToLatest.assertIsDisplayed().assert(hasText("Work"))
+        reply.assertDoesNotExist()
+        rule.onNodeWithText("Forward latest").assertIsDisplayed()
+        arrive {
+            (2..12).forEach { add(it) }
+            add(13, folder = "drafts")
+        }
+        header("Sender 1", "Expanded").assertIsDisplayed().assert(hasText("Latest").not())
+        backToMatch.performClick()
+        header(old.sender, "Expanded").assertIsDisplayed().assert(hasText("Earlier match"))
+        assertHighlighted(old.body)
+        replyToLatest.assertIsDisplayed().assert(hasText("Work"))
+        goToLatest.performClick()
+        header("Sender 12", "Expanded").assertIsDisplayed().assert(hasText("Latest"))
+        rule.onNodeWithText("Body 13").assertDoesNotExist()
+    }
+
+    @Test fun jumpsReopenCollapsedMessagesAndUnfoldTheQuotedHit() {
+        fake.install()
+        (-15..-1).forEach { fake.add(it) }
+        val old = fake.thread(key).first().copy(body = "Thanks\r\n\r\n> Estimate USD 800")
+        openResult(old, "Estimate USD 800", "Earlier")
+        assertHighlighted(old.body)
+        rule.onNodeWithText("Hide quoted text").performClick()
+        header(old.sender, "Expanded").performClick()
+        header(old.sender, "Collapsed").assertIsDisplayed()
+        rule.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
+        rule.onNodeWithText("Hide 16 earlier messages").performClick()
+        rule.onNodeWithText("Show 16 earlier messages").assertIsDisplayed()
+        header("Maya Patel", "Expanded").assert(hasText("Latest")).performClick()
+        header("Maya Patel", "Collapsed").assertIsDisplayed()
+        goToLatest.performClick()
+        header("Maya Patel", "Expanded").assertIsDisplayed().assert(hasText("Latest"))
+        rule.onNodeWithText("The new quote is USD 650", substring = true).assertIsDisplayed()
+        backToMatch.performClick()
+        header(old.sender, "Expanded").assertIsDisplayed().assert(hasText("Earlier match"))
+        assertHighlighted(old.body)
+        rule.onNodeWithText("Hide quoted text").performClick()
+        rule.onNodeWithText("Show quoted text").assertIsDisplayed()
+        goToLatest.performClick()
+        backToMatch.performClick()
+        assertHighlighted(old.body)
+    }
+
+    @Test fun invalidatedHitRemovesTheReturnActionAndLatestLabels() {
+        val old = fake.install().thread(key).first().copy(body = "Estimate USD 800")
+        openResult(old, old.body, "Earlier")
+        goToLatest.performClick()
+        backToMatch.assertIsDisplayed()
+        arrive { deliver(old.copy(body = "Updated")) }
+        backToMatch.assertDoesNotExist()
+        goToLatest.assertDoesNotExist()
+        rule.onNodeWithText("Earlier match").assertDoesNotExist()
         rule.onNodeWithText("Latest").assertDoesNotExist()
         replyToLatest.assertDoesNotExist()
         reply.assertIsDisplayed().assert(hasText("Work"))

@@ -57,9 +57,14 @@ struct CoverageNotice: View {
             HStack(spacing: 8) {
                 Image(systemName: model.offline ? "wifi.slash" : "arrow.triangle.2.circlepath")
                 Text(warning ?? (model.offline ? "Offline. Showing cached mail." :
+                     model.providerSearch == .interrupted ? "Online search didn’t finish." :
                      model.remoteLimited ? "More results may be available online." : "Syncing older mail. Results may be incomplete."))
                 Spacer()
                 if warning != nil { Button("Accounts") { model.sheet = .options }.buttonStyle(.borderless) }
+                else if !model.offline && model.providerSearch == .interrupted {
+                    Button("Try again") { model.remoteSearch() }.buttonStyle(.borderless)
+                        .accessibilityLabel("Retry online search")
+                }
             }
             .font(.callout).foregroundStyle(MailColor.secondary)
             .padding(.horizontal, 22).padding(.vertical, 9)

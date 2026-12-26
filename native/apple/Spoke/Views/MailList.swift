@@ -145,7 +145,9 @@ struct MailList: View {
                 ContentUnavailableView {
                     Label(model.query.isEmpty ? "No conversations" : "No local matches", systemImage: model.query.isEmpty ? "tray" : "magnifyingglass")
                 } description: {
-                    if model.incomplete || model.remoteLimited || model.offline {
+                    if model.providerSearch == .searching && !model.offline {
+                        Text("Searching online…")
+                    } else if model.incomplete || model.remoteLimited || model.offline {
                         Text("Results may be incomplete.")
                     } else if !model.query.isEmpty {
                         Text("Check the filters or search all accounts.")
@@ -404,13 +406,19 @@ private struct InboxBar: View {
                     )) {
                         Text("All accounts").tag(String?.none)
                         ForEach(model.accounts) { account in
-                            Text(account.email).tag(Optional(account.id))
+                            Text(verbatim: account.shortName).tag(Optional(account.id))
                         }
                     }.pickerStyle(.inline)
                 } label: {
                     HStack(spacing: 5) {
-                        Text(model.isSample && model.accountId == nil ? "Sample inbox" : model.searchScope)
-                            .lineLimit(1).truncationMode(.middle)
+                        if model.isSample && model.accountId == nil {
+                            ViewThatFits(in: .horizontal) {
+                                Text("All accounts · Sample").fixedSize()
+                                Text("Sample inbox").lineLimit(1)
+                            }
+                        } else {
+                            Text(verbatim: model.searchScope).lineLimit(1).truncationMode(.middle)
+                        }
                         Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
                     }.font(.subheadline.weight(.medium)).frame(minHeight: 44).contentShape(Rectangle())
                 }

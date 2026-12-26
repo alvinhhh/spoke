@@ -120,6 +120,91 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(editor.sender, "alex@northwind.example")
     }
 
+    func testInterruptedOnlineSearchKeepsLocalResultsUntilThePersonRetriesOrLeaves() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.search("800")
+        try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+        let rows = mail.rows
+        let selected = mail.selection
+        let accounts = mail.accounts
+        XCTAssertEqual(mail.providerSearch, .idle)
+        mail.accounts.append(MailAccount(id: "extra", provider: .graph, email: "extra@example.test",
+                                         name: "Extra", aliases: [], signature: "", sample: false))
+        // Cancel on the same actor before the first suspension. The synthetic
+        // email address never reaches credential lookup or a provider.
+        mail.remoteSearch()
+        XCTAssertEqual(mail.providerSearch, .searching)
+        await mail.stopAccountWork()
+        XCTAssertEqual(mail.providerSearch, .interrupted)
+        XCTAssertTrue(mail.remoteLimited)
+        XCTAssertEqual(mail.rows, rows)
+        XCTAssertEqual(mail.selection, selected)
+        mail.remoteSearch()
+        XCTAssertEqual(mail.providerSearch, .searching)
+        mail.accounts = accounts
+        mail.navigate(.inbox, account: "personal")
+        try await ready { !mail.fetching && mail.selectedRow?.accountId == "personal" }
+        XCTAssertEqual(mail.providerSearch, .idle)
+        XCTAssertFalse(mail.remoteLimited)
+        XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "personal" })
+    }
+
+    func testSplitReaderFollowsHitsBetweenSearchesWithoutReopeningACollapsedMessage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.showsSplitReader = true
+        var history = ReaderHistory()
+        @MainActor func destination() throws -> ReaderHistory.Arrival {
+            let row = try XCTUnwrap(mail.selectedRow)
+            let match = row.searchMatch?.earlierMessage(in: mail.messages, for: row.id)
+            return history.destination(row.id, visit: mail.selectionVersion, match: match)
+        }
+
+        mail.search("800")
+        try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+        let first = try destination()
+        XCTAssertTrue(history.arrive(first))
+        XCTAssertEqual(history.expanded, ["q1"])
+        XCTAssertTrue(history.compare(first, latest: true))
+        XCTAssertTrue(history.comparingLatest)
+        history.expanded.remove("q1")
+        XCTAssertFalse(history.arrive(try destination()))
+        XCTAssertTrue(history.expanded.isEmpty)
+
+        mail.search("650")
+        try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+        let correction = try destination()
+        XCTAssertEqual(correction.key, first.key)
+        XCTAssertNotEqual(correction.visit, first.visit)
+        XCTAssertTrue(history.arrive(correction))
+        XCTAssertFalse(history.comparingLatest)
+        XCTAssertFalse(history.compare(first, latest: false))
+        XCTAssertFalse(history.compare(correction, latest: true))
+        XCTAssertFalse(history.earlierOpen)
+        XCTAssertTrue(history.expanded.isEmpty)
+
+        mail.search("800")
+        try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+        let returned = try destination()
+        XCTAssertTrue(history.arrive(returned))
+        XCTAssertEqual(history.expanded, ["q1"])
+        XCTAssertFalse(history.compare(first, latest: true))
+        XCTAssertTrue(history.compare(returned, latest: true))
+        history.expanded.removeAll()
+        history.earlierOpen = false
+        XCTAssertTrue(history.compare(returned, latest: false))
+        XCTAssertTrue(history.earlierOpen)
+        XCTAssertFalse(history.comparingLatest)
+        XCTAssertEqual(history.expanded, ["q1"])
+        // Another matching message can be indexed during the same visit.
+        let moved = history.destination(returned.key, visit: returned.visit, match: "q0")
+        XCTAssertTrue(history.arrive(moved))
+        XCTAssertEqual(history.expanded, ["q0"])
+    }
+
     func testSearchHighlightsDoNotSplitASurrogateOrTrustInvalidLengths() {
         func ranges(_ hits: [SearchMatch.Hit]) -> [NSRange] {
             SearchMatch(messageId: "q1", at: 1, folder: "inbox", earlier: true, field: .body,

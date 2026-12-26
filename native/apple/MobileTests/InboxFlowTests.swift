@@ -549,6 +549,58 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testReadingTheNewReplyWinsOverAnOlderSearchHit() async throws {
+        try await withInbox { mail, _ in
+            mail.search("800")
+            try await settle(mail)
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            let hit = try XCTUnwrap(mail.selectedRow?.searchMatch)
+            let conversation = mail.messages
+            XCTAssertEqual(conversation.map(\.id), ["q1", "q2"])
+            mail.messages = Array(conversation.prefix(1))
+            var history = ReaderHistory()
+            @MainActor func destination() -> ReaderHistory.Arrival {
+                history.destination(quote, visit: mail.selectionVersion,
+                                    match: hit.earlierMessage(in: mail.messages, for: quote))
+            }
+            XCTAssertTrue(history.arrive(destination()))
+            XCTAssertNil(history.current?.match)
+            let ticket = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+            mail.finishThreadRead(.success(conversation), for: quote, generation: ticket)
+            XCTAssertTrue(mail.hasNewMessage)
+            XCTAssertFalse(MailCommand.reply.available(in: mail))
+            history.readLatest(in: mail)
+            XCTAssertEqual(hit.earlierMessage(in: mail.messages, for: quote), "q1")
+            let revealed = destination()
+            XCTAssertTrue(history.arrive(revealed))
+            XCTAssertEqual(history.current?.latest, "q2")
+            XCTAssertNil(history.current?.match)
+            XCTAssertFalse(history.earlierOpen)
+            XCTAssertTrue(history.expanded.isEmpty)
+            XCTAssertFalse(history.arrive(destination()))
+            XCTAssertTrue(MailCommand.reply.available(in: mail))
+
+            // Returning from the results should find the older estimate again.
+            mail.leaveReader()
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            XCTAssertTrue(history.arrive(destination()))
+            XCTAssertEqual(history.expanded, ["q1"])
+            XCTAssertNil(history.current?.latest)
+            let returned = destination()
+            XCTAssertTrue(history.compare(returned, latest: true))
+            history.earlierOpen = false
+            history.expanded.removeAll()
+            XCTAssertTrue(history.compare(returned, latest: false))
+            XCTAssertTrue(history.earlierOpen)
+            XCTAssertEqual(history.expanded, ["q1"])
+            XCTAssertFalse(history.compare(revealed, latest: false))
+            XCTAssertEqual(mail.messages.last?.id, "q2")
+            XCTAssertTrue(MailCommand.reply.available(in: mail))
+        }
+    }
+
     func testNewReplyLeavesReadingPositionAndCommandsBoundToTheVisibleMessage() async throws {
         try await withInbox { mail, _ in
             mail.open(quote, showMobile: true)

@@ -163,15 +163,9 @@ struct MobileContact: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Copy address, " + contact.email)
-            HStack(spacing: 7) {
-                Circle().fill(account.color).frame(width: 7, height: 7)
-                Text(verbatim: account.shortName).lineLimit(1).truncationMode(.middle)
-            }
-            .font(.footnote).foregroundStyle(MailColor.secondary)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Mailbox " + account.email)
             Button { perform { model.writeTo(contact, for: visit.key) } } label: {
-                Label("New message", systemImage: "square.and.pencil")
+                Label("Write from " + account.shortName, systemImage: "square.and.pencil")
+                    .lineLimit(2).truncationMode(.middle)
                     .font(.callout.weight(.semibold)).padding(.horizontal, 10)
                     .frame(maxWidth: .infinity, minHeight: 48)
                     .background(MailColor.field, in: RoundedRectangle(cornerRadius: 12))
@@ -186,7 +180,8 @@ struct MobileContact: View {
 
     private func recent(_ contact: MailContact, visit: ContactVisit) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Recent conversations").font(.footnote.weight(.medium))
+            Text(verbatim: "Recent in " + visit.account.shortName)
+                .lineLimit(2).truncationMode(.middle).font(.footnote.weight(.medium))
                 .foregroundStyle(MailColor.secondary).accessibilityAddTraits(.isHeader)
             if contact.recent.isEmpty {
                 Text("No other conversations in this mailbox.")

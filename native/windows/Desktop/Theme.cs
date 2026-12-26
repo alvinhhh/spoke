@@ -95,10 +95,7 @@ internal static class Theme
               <Thickness x:Key="RowFocusInner">0</Thickness>
               <Thickness x:Key="RowFocusMargin">-1</Thickness>
               <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="#90000000" />
-              <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">True</x:Boolean>
-              <SolidColorBrush x:Key="ListViewItemSelectionIndicatorBrush" Color="#9E392D" />
-              <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPointerOverBrush" Color="#9E392D" />
-              <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPressedBrush" Color="#9E392D" />
+              <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">False</x:Boolean>
               <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#17755237" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#21755237" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#2E755237" />
@@ -108,10 +105,7 @@ internal static class Theme
               <Thickness x:Key="RowFocusInner">0</Thickness>
               <Thickness x:Key="RowFocusMargin">-1</Thickness>
               <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="#90FFFFFF" />
-              <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">True</x:Boolean>
-              <SolidColorBrush x:Key="ListViewItemSelectionIndicatorBrush" Color="#FFAD95" />
-              <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPointerOverBrush" Color="#FFAD95" />
-              <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPressedBrush" Color="#FFAD95" />
+              <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">False</x:Boolean>
               <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#23FFE1C2" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#2DFFE1C2" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#37FFE1C2" />
@@ -158,7 +152,7 @@ internal static class Theme
             <Setter Property="AutomationProperties.AccessibilityView" Value="Raw" />
           </Style>
           <Style x:Key="DayStyle" TargetType="ListViewHeaderItem">
-            <Setter Property="Padding" Value="32,20,16,6" />
+            <Setter Property="Padding" Value="32,14,16,6" />
             <Setter Property="IsTabStop" Value="False" />
             <Setter Property="Template">
               <Setter.Value>
@@ -243,20 +237,23 @@ internal static class Theme
               </Grid.ColumnDefinitions>
               <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
+                <!-- At large text sizes the account and time can move below the sender. -->
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
               </Grid.RowDefinitions>
               <Ellipse x:Name="Unread" Width="6" Height="6" VerticalAlignment="Center" Fill="{ThemeResource UnreadBrush}" />
-              <TextBlock x:Name="From" Grid.Column="1" Style="{StaticResource RowTextStyle}" />
-              <TextBlock x:Name="Mailbox" FontWeight="SemiBold" Grid.Column="2" MinWidth="52" MaxWidth="96" TextAlignment="Left"
+              <TextBlock x:Name="From" Grid.Column="1" TextTrimming="CharacterEllipsis" Style="{StaticResource RowTextStyle}" />
+              <TextBlock x:Name="Mailbox" FontWeight="SemiBold" Grid.Column="2" HorizontalAlignment="Left"
                          Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
               <StackPanel x:Name="End" Grid.Column="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
                 <TextBlock x:Name="Marks" Style="{StaticResource RowMarkStyle}" Text="&#xE723;" />
                 <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
                 <TextBlock x:Name="Time" Style="{StaticResource RowNoteStyle}" TextAlignment="Right" Typography.NumeralAlignment="Tabular" />
               </StackPanel>
-              <TextBlock x:Name="Subject" TextTrimming="WordEllipsis" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowTextStyle}" />
-              <TextBlock x:Name="Preview" TextTrimming="WordEllipsis" Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowNoteStyle}" />
+              <TextBlock x:Name="Subject" TextTrimming="CharacterEllipsis" HorizontalAlignment="Left"
+                         Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowTextStyle}" />
+              <TextBlock x:Name="Preview" TextTrimming="CharacterEllipsis" Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowNoteStyle}" />
               <Grid x:Name="Slot" Grid.Column="3" Margin="0,-5,0,-5" HorizontalAlignment="Right" VerticalAlignment="Center" />
             </Grid>
           </DataTemplate>

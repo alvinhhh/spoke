@@ -50,9 +50,24 @@ struct MessageNavigation: View {
     }
 }
 
+private struct ContactSidebarKey: FocusedValueKey {
+    typealias Value = Binding<Bool>
+}
+
+extension FocusedValues {
+    var contactSidebar: Binding<Bool>? {
+        get { self[ContactSidebarKey.self] }
+        set { self[ContactSidebarKey.self] = newValue }
+    }
+}
+
 struct DesktopColumns: Equatable {
     static let bar: CGFloat = 44
-    static let sideBySide: CGFloat = 756
+    static let sideBySide: CGFloat = 728
+
+    static func narrowSplit(width: CGFloat, mailboxes: Bool, split: Bool) -> Bool {
+        split && DesktopColumns(width: width, mailboxes: mailboxes, contact: true, split: true).center < sideBySide
+    }
     let left, center, right: CGFloat
 
     init(width: CGFloat, mailboxes: Bool, contact: Bool, split: Bool = false) {
@@ -73,7 +88,8 @@ struct DesktopMail: View {
     @AppStorage("showMailShortcuts") private var showShortcuts = true
     @AppStorage("compactList") private var compact = false
     @AppStorage("showMailboxSidebar") private var mailboxes = true
-    @AppStorage("showContactSidebar") private var contact = true
+    @AppStorage("showContactSidebar") private var showContact = true
+    @AppStorage("showContactInNarrowSplit") private var narrowContact = false
     @State private var mailboxMenu = false
     @FocusState private var searching: Bool
     @State private var activatingSearch = false
@@ -81,7 +97,10 @@ struct DesktopMail: View {
     var body: some View {
         let reading = !split && model.readerPresented && model.selectedRow != nil
         GeometryReader { layout in
-            let columns = DesktopColumns(width: layout.size.width, mailboxes: mailboxes, contact: contact, split: split)
+            // Preserve the user's wide layout when a smaller window needs the room for the message.
+            let narrow = DesktopColumns.narrowSplit(width: layout.size.width, mailboxes: mailboxes, split: split)
+            let contact = narrow ? $narrowContact : $showContact
+            let columns = DesktopColumns(width: layout.size.width, mailboxes: mailboxes, contact: contact.wrappedValue, split: split)
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     if mailboxes {
@@ -100,13 +119,13 @@ struct DesktopMail: View {
                         .overlay(alignment: .trailing) { sidebarEdge }
                     }
                     VStack(spacing: 0) {
-                        navigation(reading, width: columns.center)
+                        navigation(reading, width: columns.center, contact: contact)
                         mailContent(reading, width: columns.center)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .frame(width: columns.center)
-                    if contact {
-                        ContactSidebar { contact = false }
+                    if contact.wrappedValue {
+                        ContactSidebar { contact.wrappedValue = false }
                             .frame(width: columns.right)
                             .overlay(alignment: .leading) { sidebarEdge }
                     }
@@ -116,6 +135,7 @@ struct DesktopMail: View {
                 }
             }
             .frame(width: layout.size.width, height: layout.size.height)
+            .focusedSceneValue(\.contactSidebar, contact)
         }
         .background(MailColor.paper)
         .background(KeyMonitor(model: model))
@@ -151,8 +171,10 @@ struct DesktopMail: View {
     @ViewBuilder private func mailContent(_ reading: Bool, width: CGFloat) -> some View {
         if split {
             if width >= DesktopColumns.sideBySide {
+                let minimum = min(308, width - 448)
+                let maximum = min(414, max(minimum, width - 548))
                 HSplitView {
-                    MailList().frame(minWidth: 308, idealWidth: 336, maxWidth: min(414, max(308, width - 548)))
+                    MailList().frame(minWidth: minimum, idealWidth: min(336, maximum), maxWidth: maximum)
                     ReadingPane().frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
@@ -211,7 +233,7 @@ struct DesktopMail: View {
         }
     }
 
-    private func navigation(_ reading: Bool, width: CGFloat) -> some View {
+    private func navigation(_ reading: Bool, width: CGFloat, contact: Binding<Bool>) -> some View {
         let hasSearch = activatingSearch || !model.query.isEmpty
         let inlineTabs = mailboxes && !hasSearch && Self.splits.contains(model.folder)
         return HStack(spacing: 5) {
@@ -226,8 +248,8 @@ struct DesktopMail: View {
                 .buttonStyle(QuietButton()).accessibilityLabel("Back to " + model.heading)
                 .keyboardShortcut(model.editor == nil ? KeyboardShortcut(.escape, modifiers: []) : nil)
                 .help("Back  Esc")
-            } else if inlineTabs && width >= (contact ? 592 : 628) {
-                tabs(numbers: width >= (contact ? 700 : 738)).padding(.leading, 10)
+            } else if inlineTabs && width >= (contact.wrappedValue ? 592 : 628) {
+                tabs(numbers: width >= (contact.wrappedValue ? 700 : 738)).padding(.leading, 10)
             } else {
                 Button { mailboxMenu.toggle() } label: {
                     HStack(spacing: 7) {
@@ -282,7 +304,7 @@ struct DesktopMail: View {
                     Button("Commands") { model.sheet = .commands }
                     Divider()
                     Toggle("Mailbox sidebar", isOn: $mailboxes)
-                    Toggle("Contact sidebar", isOn: $contact)
+                    Toggle("Contact sidebar", isOn: contact)
                     Toggle("Compact rows", isOn: $compact)
                     Toggle("Reading pane", isOn: $split)
                     Toggle("Shortcut bar", isOn: $showShortcuts)
@@ -297,9 +319,9 @@ struct DesktopMail: View {
                         .accessibilityIdentifier("compose")
                 }
             }
-            if !contact {
+            if !contact.wrappedValue {
                 separator
-                icon("Show contact sidebar  ⌘.", "sidebar.right") { contact = true }
+                icon("Show contact sidebar  ⌘.", "sidebar.right") { contact.wrappedValue = true }
                     .accessibilityIdentifier("sidebar.toggleContact")
             }
         }

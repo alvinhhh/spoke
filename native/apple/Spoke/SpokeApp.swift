@@ -10,7 +10,7 @@ struct SpokeApp: App {
     #endif
     #if os(macOS)
     @AppStorage("showMailboxSidebar") private var mailboxes = true
-    @AppStorage("showContactSidebar") private var contact = true
+    @FocusedValue(\.contactSidebar) private var contact
     @AppStorage("readerBesideList") private var split = false
     #if !SPOKE_BENCHMARK
     @NSApplicationDelegateAdaptor(QuitDelegate.self) private var quit
@@ -50,9 +50,9 @@ struct SpokeApp: App {
                     Toggle("Mailbox sidebar", isOn: $mailboxes)
                         .keyboardShortcut("b")
                         .disabled(!model.connected || model.editor != nil || model.sheet != nil)
-                    Toggle("Contact sidebar", isOn: $contact)
+                    Toggle("Contact sidebar", isOn: contact ?? .constant(false))
                         .keyboardShortcut(".")
-                        .disabled(!model.connected || model.editor != nil || model.sheet != nil)
+                        .disabled(contact == nil || !model.connected || model.editor != nil || model.sheet != nil)
                     Toggle("Reading pane", isOn: $split)
                         .keyboardShortcut("2", modifiers: [.command, .option])
                         .disabled(!model.connected || model.editor != nil || model.sheet != nil)

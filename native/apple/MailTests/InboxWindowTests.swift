@@ -1821,6 +1821,8 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(InboxPreview.fit("1234567890000", font: font, width: 47), "…")
         let width = ("Breakdown. …" as NSString).size(withAttributes: [.font: font]).width
         XCTAssertEqual(InboxPreview.fit("Breakdown. Confirm delivery?", font: font, width: width), "Breakdown…")
+        XCTAssertEqual(InboxPreview.fit("Your intercontinental flight", font: font, width: 82, inline: true), "")
+        XCTAssertEqual(InboxPreview.fit("Yes.", font: font, width: 82, inline: true), "Yes.")
     }
 
     func testInboxClockLeavesRoomForTheWholeTime() throws {
@@ -2513,6 +2515,11 @@ final class InboxWindowTests: XCTestCase {
             XCTAssertEqual(focus.center, width)
             let split = DesktopColumns(width: width, mailboxes: true, contact: true, split: true)
             XCTAssertGreaterThanOrEqual(split.center, full.center)
+            XCTAssertFalse(DesktopColumns.narrowSplit(width: width, mailboxes: true, split: false))
+            let narrow = DesktopColumns.narrowSplit(width: width, mailboxes: true, split: true)
+            XCTAssertEqual(narrow, width < 1142)
+            let fit = DesktopColumns(width: width, mailboxes: true, contact: !narrow, split: true)
+            XCTAssertGreaterThanOrEqual(fit.center, DesktopColumns.sideBySide)
             if width >= 1280 {
                 XCTAssertGreaterThanOrEqual(split.center, 850)
             }

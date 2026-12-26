@@ -16,7 +16,7 @@ using TextRun = Microsoft.UI.Xaml.Documents.Run;
 
 namespace Spoke.Desktop;
 
-// The rows: one line each, under a heading for the day. A search adds a line for the passage it found.
+// Group conversations by day. Search results keep the passage separate from the latest message.
 internal sealed partial class Workspace
 {
     private sealed record Entry(object Source, (string Account, string Id) Key, ThreadKey? Thread, string Heading, string From, string Subject,
@@ -59,8 +59,7 @@ internal sealed partial class Workspace
     private Dictionary<string, string> compactLabels = [];
     private double labelWidth;
 
-    // Measure once per set of accounts. Adjacent subjects stay aligned even
-    // when the labels are different lengths or use different scripts.
+    // Measure once per set of accounts so different scripts share the same column.
     private void RefreshLabels()
     {
         labels = Mailboxes.Labels(accounts);
@@ -78,7 +77,13 @@ internal sealed partial class Workspace
         }
     }
     private Button more = null!, quickStar = null!, quickRead = null!, quickTrash = null!;
-    private (ListViewItem Item, Grid Slot, UIElement End, Entry Row)? hover;
+    private readonly CheckBox quickSelect = new()
+    {
+        Width = 24, Height = 28, MinWidth = 0, MinHeight = 0, Padding = new(0),
+        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+        Margin = new(-13, -5, -5, -5), IsTabStop = false, AllowFocusOnInteraction = false
+    };
+    private (ListViewItem Item, Grid Cell, Grid Slot, UIElement End, Entry Row)? hover;
     private DateTime today = DateTime.Today;
     private DataTemplate matchTemplate = null!;
     private bool rebuilding;
@@ -147,6 +152,7 @@ internal sealed partial class Workspace
         list.Footer = more;
         UseLayout(InboxLayout.SingleLine);
 
+        AutomationProperties.SetName(quickSelect, "Select conversation");
         quickStar = Quick("\uE734", "Star", "S", ToggleStar);
         quickRead = Quick("\uE8C3", "Mark as read", "U", ToggleRead);
         quickTrash = Quick("\uE74D", "Move to trash", "Delete", Trash);
@@ -675,19 +681,34 @@ internal sealed partial class Workspace
     // A recycled container can switch between the wide and stacked templates.
     // Cache the controls by template root, never by row or conversation.
     private readonly ConditionalWeakTable<Grid, RowParts> rowParts = new();
+
+    private void StackResized(object sender, SizeChangedEventArgs change)
+    {
+        if (change.NewSize.Width == change.PreviousSize.Width) return;
+        var cell = sender as Grid ?? VisualTreeHelper.GetParent((TextBlock)sender) as Grid;
+        if (cell != null && rowParts.TryGetValue(cell, out var parts))
+        {
+            parts.ArrangeStack(cell);
+            if (sender is Grid && Equals(hover?.Cell, cell)) SizeActions(cell);
+        }
+    }
+
     private sealed class RowParts
     {
         private readonly TextBlock from, subject, mailbox, time, marks, star;
         private readonly Ellipse unread;
         private readonly TextBlock? preview;
         private readonly bool below;
+        private readonly FrameworkElement? end, slot;
+        private double accountWidth;
+        private bool draft, showDetail;
         private readonly TextRun? title, detail;
         private TextBlock? match, latest;
         public const string Passage = "SearchPassage", Latest = "LatestPreview";
         private double scale, inset;
         private bool? compact, bold, files, starred, showMailbox, showPreview;
 
-        public RowParts(Grid cell)
+        public RowParts(Grid cell, SizeChangedEventHandler resized)
         {
             TextBlock Text(string name) => (TextBlock)cell.FindName(name);
             from = Text("From");
@@ -709,7 +730,62 @@ internal sealed partial class Workspace
                 title = (TextRun)subject.Inlines[0];
                 detail = (TextRun)subject.Inlines[1];
             }
-            else time.MinWidth = 0;
+            else if (!below)
+            {
+                end = (FrameworkElement)cell.FindName("End");
+                slot = (FrameworkElement)cell.FindName("Slot");
+                // A recycled native template can already have these handlers.
+                if (cell.Tag == null)
+                {
+                    cell.Tag = "stack";
+                    cell.SizeChanged += resized;
+                    subject.SizeChanged += resized;
+                }
+            }
+        }
+
+        // The left-aligned subject measures against the entire line. Give its
+        // remaining space to the excerpt only if several words can fit.
+        public void ArrangeStack(Grid cell)
+        {
+            if (preview == null || end == null || slot == null || cell.ActualWidth <= 0 || scale <= 0) return;
+            double width = cell.ActualWidth - cell.ColumnDefinitions[0].Width.Value - cell.ColumnSpacing;
+            bool narrow = width < 390 * scale;
+            // Reminders and scheduled messages can include a date as well as a time.
+            bool separate = width < 235 * scale || (narrow && time.Text.Length > 10);
+            int header = separate ? 1 : 0;
+            Grid.SetColumnSpan(from, separate ? 3 : 1);
+            Grid.SetColumn(mailbox, separate ? 1 : 2);
+            Grid.SetColumnSpan(mailbox, separate ? 2 : 1);
+            Grid.SetRow(mailbox, header);
+            Grid.SetRow(end, header);
+            Grid.SetRow(slot, header);
+            mailbox.Width = separate ? double.NaN : Math.Min(accountWidth, (narrow ? 64 : 120) * scale);
+            // Reserve the hover targets in the column, leaving the icons and time right-aligned.
+            cell.ColumnDefinitions[3].MinWidth = narrow ? 72 : Math.Max(144, 100 * scale);
+            time.MinWidth = 56 * scale;
+            // A horizontal StackPanel measures its children at infinite width.
+            // Let a long local date wrap before it pushes the account out of view.
+            time.TextWrapping = separate ? TextWrapping.Wrap : TextWrapping.NoWrap;
+            double reserved = (showMailbox == true ? 44 : 0) + (starred == true ? 20 : 0) + (files == true ? 20 : 0);
+            time.MaxWidth = separate ? Math.Max(time.MinWidth, width - 20 - reserved * scale) : double.PositiveInfinity;
+
+            bool ownLine = narrow || draft;
+            double start = ownLine ? 0 : Math.Ceiling(subject.ActualWidth) + 10;
+            bool show = showDetail && (ownLine || subject.ActualWidth > 0 && width - start >= 96 * scale);
+            if (show)
+            {
+                Grid.SetRow(preview, ownLine ? 3 : 2);
+                preview.Margin = new(start, ownLine ? 0 : 1, 0, 0);
+            }
+            if (showPreview != show) { preview.Visibility = Shown(show); showPreview = show; }
+            bool hasExtraLine = (ownLine && show) || match?.Visibility == Visibility.Visible;
+            double space = compact == true ? 4 : hasExtraLine ? 5 : 8;
+            if (space != inset)
+            {
+                cell.Padding = new(0, space, 0, space);
+                inset = space;
+            }
         }
 
         // Most rows never show a match, so its line is made for the first one.
@@ -730,9 +806,10 @@ internal sealed partial class Workspace
                 match = (TextBlock)template.LoadContent();
                 if (preview != null)
                 {
-                    // A narrow row needs a second line to reach the hit behind the label.
-                    (match.TextWrapping, match.MaxLines) = (TextWrapping.Wrap, 2);
-                    Place(cell, match, Grid.GetRow(preview), Grid.GetColumn(preview), Grid.GetColumnSpan(preview));
+                    // At narrow widths the context alone can occupy two lines before the hit.
+                    (match.TextWrapping, match.MaxLines) = (TextWrapping.Wrap, below ? 2 : 0);
+                    // The ordinary stacked excerpt may currently sit beside the subject.
+                    Place(cell, match, below ? Grid.GetRow(preview) : 3, Grid.GetColumn(preview), Grid.GetColumnSpan(preview));
                 }
                 else
                 {
@@ -800,24 +877,26 @@ internal sealed partial class Workspace
             time.Text = entry.Time;
             if (preview != null)
             {
-                if (below && scale != textScale)
+                subject.Text = entry.Subject + entry.CountSuffix;
+                preview.Text = entry.Preview;
+                // A compact list still distinguishes two drafts replying to the same message.
+                draft = entry.Source is DraftRow;
+                showDetail = !matched && (!dense || draft) && entry.Preview.Length > 0;
+                if (!below)
+                {
+                    scale = textScale;
+                    accountWidth = labelWidth * scale;
+                    compact = dense;
+                    ArrangeStack(cell);
+                    return;
+                }
+                if (scale != textScale)
                 {
                     cell.ColumnDefinitions[1].Width = new(138 * textScale);
                     scale = textScale;
                 }
-                if (compact != dense)
-                {
-                    double space = below || dense ? 6 : 9;
-                    cell.Padding = new(0, space, 0, space);
-                    // Keep senders aligned as the selection moves through the inbox.
-                    if (!below) (preview.TextWrapping, preview.MaxLines) = (TextWrapping.NoWrap, 1);
-                    compact = dense;
-                }
-                subject.Text = entry.Subject + entry.CountSuffix;
-                preview.Text = entry.Preview;
-                // A compact list still distinguishes two drafts replying to the same message.
-                bool show = !matched && (!dense || entry.Source is DraftRow) && entry.Preview.Length > 0;
-                if (showPreview != show) { preview.Visibility = Shown(show); showPreview = show; }
+                if (inset != 6) { cell.Padding = new(0, 6, 0, 6); inset = 6; }
+                if (showPreview != showDetail) { preview.Visibility = Shown(showDetail); showPreview = showDetail; }
                 return;
             }
             if (scale != textScale)
@@ -852,9 +931,18 @@ internal sealed partial class Workspace
         item.MinHeight = look.Compact ? 32 : 40;
         if (item.ContentTemplateRoot is not Grid cell) return;
 
-        var parts = rowParts.GetValue(cell, static root => new RowParts(root));
+        if (!rowParts.TryGetValue(cell, out var parts))
+        {
+            parts = new RowParts(cell, StackResized);
+            rowParts.Add(cell, parts);
+        }
         parts.Bind(cell, entry, owner == null ? "" : compactLabels.GetValueOrDefault(owner.Id, owner.Email), labelWidth,
             accounts.Length > 1 && AccountId == null, look.Compact, display.TextScaleFactor, matchTemplate);
+        if (Equals(hover?.Item, item))
+        {
+            if (!ReferenceEquals(hover?.Row, entry)) Reveal(item);
+            else SizeActions(cell);
+        }
     }
 
     private void Redraw()
@@ -893,8 +981,11 @@ internal sealed partial class Workspace
     // visible when deciding which conversation to archive or trash.
     private void Reveal(ListViewItem? item)
     {
-        if (hover is (_, var slot, var end, _))
+        if (hover is (_, var previous, var slot, var end, _))
         {
+            previous.Children.Remove(quickSelect);
+            quickSelect.ClearValue(CheckBox.IsCheckedProperty);
+            ((Ellipse)previous.FindName("Unread")).Opacity = 1;
             slot.Children.Clear();
             end.Opacity = 1;
             hover = null;
@@ -903,12 +994,24 @@ internal sealed partial class Workspace
         Name(quickStar, row.Starred ? "Remove star" : "Star", "S");
         ((FontIcon)quickStar.Content).Glyph = row.Starred ? "\uE735" : "\uE734";
         Name(quickRead, row.Unread ? "Mark as read" : "Mark as unread", "U");
-        var next = (Item: item, Slot: (Grid)cell.FindName("Slot"), End: (UIElement)cell.FindName("End"), Row: row);
-        bool narrow = !lines && cell.ActualWidth < 430 * display.TextScaleFactor;
-        quickStar.Visibility = quickTrash.Visibility = Shown(!narrow);
+        var next = (Item: item, Cell: cell, Slot: (Grid)cell.FindName("Slot"), End: (UIElement)cell.FindName("End"), Row: row);
+        // The list owns selection. Ctrl+click and Ctrl+Space update this same check.
+        quickSelect.SetBinding(CheckBox.IsCheckedProperty, new Binding
+        {
+            Source = item, Path = new PropertyPath(nameof(ListViewItem.IsSelected)), Mode = BindingMode.TwoWay
+        });
+        ((Ellipse)cell.FindName("Unread")).Opacity = 0;
+        cell.Children.Add(quickSelect);
+        SizeActions(cell);
         next.Slot.Children.Add(strip);
         next.End.Opacity = 0;
         hover = next;
+    }
+
+    private void SizeActions(Grid cell)
+    {
+        bool narrow = !lines && cell.ActualWidth < 430 * display.TextScaleFactor;
+        quickStar.Visibility = quickTrash.Visibility = Shown(!narrow);
     }
 
     private void ShowRowMenu(UIElement sender, ContextRequestedEventArgs e)

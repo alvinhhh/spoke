@@ -15,7 +15,7 @@ internal sealed partial class Workspace
     private readonly List<(string? Id, MailboxLink Link)> accountLinks = [];
     private Account[]? sidebarAccounts;
 
-    private sealed record MailboxLink(Button Button, TextBlock Label, Rectangle Selection, TextBlock? Suffix)
+    private sealed record MailboxLink(Button Button, TextBlock Label, FrameworkElement Selection, TextBlock? Suffix)
     {
         public void Mark(bool current)
         {
@@ -26,7 +26,7 @@ internal sealed partial class Workspace
         }
     }
 
-    private MailboxLink MailboxAction(string label, string glyph, Func<Task> run, TextBlock? suffix = null)
+    private MailboxLink MailboxAction(string label, string glyph, Func<Task> run, TextBlock? suffix = null, bool account = false)
     {
         var button = Action("", () =>
         {
@@ -35,9 +35,9 @@ internal sealed partial class Workspace
         }, quiet: true);
         button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         button.Padding = new(0);
-        button.MinHeight = 32;
+        button.MinHeight = 30;
         AutomationProperties.SetName(button, label);
-        var content = new Grid { ColumnSpacing = 10, Padding = new(10, 5, 10, 5) };
+        var content = new Grid { ColumnSpacing = 10, Padding = new(10, 4, 10, 4) };
         content.ColumnDefinitions.Add(new() { Width = new(16) });
         content.ColumnDefinitions.Add(new());
         var icon = Theme.Icon(glyph);
@@ -54,12 +54,27 @@ internal sealed partial class Workspace
             suffix.VerticalAlignment = VerticalAlignment.Center;
             Place(content, suffix, 0, 2);
         }
-        var selection = new Rectangle
+        FrameworkElement selection;
+        if (account)
         {
-            Style = Theme.Get<Style>("LineStyle"), Height = double.NaN, RadiusX = 4, RadiusY = 4,
-            Visibility = Visibility.Collapsed
-        };
-        button.Content = new Grid { Children = { selection, content } };
+            content.ColumnDefinitions.Add(new() { Width = new(16) });
+            var check = Theme.Icon("\uE73E");
+            check.FontSize = 12;
+            check.Visibility = Visibility.Collapsed;
+            AutomationProperties.SetAccessibilityView(check, AccessibilityView.Raw);
+            Place(content, check, 0, 2);
+            selection = check;
+            button.Content = content;
+        }
+        else
+        {
+            selection = new Rectangle
+            {
+                Style = Theme.Get<Style>("LineStyle"), Height = double.NaN, RadiusX = 4, RadiusY = 4,
+                Visibility = Visibility.Collapsed
+            };
+            button.Content = new Grid { Children = { selection, content } };
+        }
         return new(button, name, selection, suffix);
     }
 
@@ -85,7 +100,7 @@ internal sealed partial class Workspace
         Place(head, collapse, 0, 1);
         Place(sidebar, head, 0);
 
-        var links = Column(12);
+        var links = Column(8);
         mailboxView.RegisterPropertyChangedCallback(SplitView.IsPaneOpenProperty, (_, _) => RefreshInboxCounts());
         links.Margin = new(8, 4, 8, 8);
         foreach (var group in Folders) links.Children.Add(Group(group));
@@ -167,7 +182,7 @@ internal sealed partial class Workspace
 
         void AddMailbox(string? id, string label, string address)
         {
-            var link = MailboxAction(label, id == null ? "\uE8B7" : "\uE77B", () => ShowMailbox(id));
+            var link = MailboxAction(label, id == null ? "\uE8B7" : "\uE77B", () => ShowMailbox(id), account: true);
             Name(link.Button, address, "");
             accountLinks.Add((id, link));
             mailboxChoices.Children.Add(link.Button);

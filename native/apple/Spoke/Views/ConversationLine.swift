@@ -5,13 +5,16 @@ import SwiftUI
 /// Fit the excerpt at a natural break. Tail clipping can make an amount
 /// like “400 copies” appear to be “40…” in a narrow reading pane.
 enum InboxPreview {
-    static func fit(_ value: String, font: NSFont, width: CGFloat) -> String {
+    // An ellipsis or a stray initial beside the subject looks like part of the subject.
+    static let minimumInlineWidth: CGFloat = 82
+
+    static func fit(_ value: String, font: NSFont, width: CGFloat, inline: Bool = false) -> String {
         guard !value.isEmpty, width > 0 else { return "" }
         let style: [NSAttributedString.Key: Any] = [.font: font]
         let text = NSAttributedString(string: value, attributes: style)
         if text.size().width <= width { return value }
         let available = width - ("…" as NSString).size(withAttributes: style).width
-        guard available > 0 else { return "…" }
+        guard available > 0 else { return inline ? "" : "…" }
         let typesetter = CTTypesetterCreateWithAttributedString(text)
         let end = CTTypesetterSuggestLineBreak(typesetter, 0, Double(available))
         let source = value as NSString
@@ -23,6 +26,8 @@ enum InboxPreview {
         }
         prefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
         while let last = prefix.last, last == "." || last == "…" { prefix.removeLast() }
+        // A word break can strand a short prefix ("Your…") even in a wide slot.
+        if inline && prefix.utf8.count < 9 { return "" }
         return prefix + "…"
     }
 }
@@ -297,7 +302,7 @@ struct ConversationLine {
                 if let result = row.searchMatch, result.hasContext {
                     text = matchedPreview(result, latest: row.date, width: width)
                 } else {
-                    let value = InboxPreview.fit(row.preview, font: Self.previewFont, width: width)
+                    let value = InboxPreview.fit(row.preview, font: Self.previewFont, width: width, inline: true)
                     text = NSAttributedString(string: value, attributes: Self.previewStyle)
                 }
                 let line = CTLineCreateWithAttributedString(text)
@@ -419,7 +424,7 @@ struct ConversationLine {
                 drawPreview(row, x: x, width: width, baseline: baseline + 2 * step)
             } else if (searching || !row.preview.isEmpty) && available > 0 {
                 let offset = min(subjectRoom, ceil((subject as NSString).size(withAttributes: [.font: subjectFont]).width)) + 8
-                if available - offset >= 18 {
+                if available - offset >= (searching ? 18 : InboxPreview.minimumInlineWidth) {
                     drawPreview(row, x: start + offset, width: available - offset, baseline: baseline)
                 }
             }

@@ -246,6 +246,7 @@ struct MailList: View {
             .listStyle(.plain).scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight, 0)
             #if os(macOS)
+            .contentMargins(.horizontal, 0, for: .scrollContent)
             .environment(\.splitInboxLabels, model.accountId == nil && model.accounts.count > 1
                          ? MailAccount.inboxMarks(model.accounts) : [:])
             .onChange(of: model.selection) {
@@ -348,7 +349,7 @@ struct MailList: View {
             .accessibilityAddTraits(checked || selected ? .isSelected : [])
         }
         #if os(macOS)
-        .padding(.leading, 14).padding(.trailing, 16).padding(.vertical, compact ? 9 : 10)
+        .padding(.leading, 14).padding(.trailing, 16).padding(.vertical, compact ? 5 : 8)
         #endif
         .background((selected || checked) ? MailColor.selected : Color.clear)
         #if os(iOS)
@@ -362,7 +363,6 @@ struct MailList: View {
         .overlay(alignment: .leading) {
             if selected && !model.editingSearch { Rectangle().fill(MailColor.ink).frame(width: 3) }
         }
-        .overlay(alignment: .bottom) { if !selected && !checked { Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.horizontal, 22) } }
         #endif
         .contextMenu {
             Button(checked ? "Deselect" : "Select") {
@@ -599,31 +599,23 @@ struct ConversationLabel: View, Equatable {
                         Text("Draft").font(.caption.weight(.semibold)).foregroundStyle(MailColor.read)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    Text(row.subject.isEmpty ? "(No subject)" : row.subject)
-                        .font(.subheadline.weight(row.unread ? .medium : .regular))
-                        .lineLimit(large ? nil : 1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(alignment: .firstTextBaseline, spacing: 0) {
+                        Text(verbatim: row.subject.isEmpty ? "(No subject)" : row.subject)
+                            .font(.system(size: 12.5, weight: row.unread ? .medium : .regular))
+                            .lineLimit(large ? nil : 1)
+                            .layoutPriority(1)
+                        if previewLines == 1 && !large && row.searchMatch?.hasContext != true && !row.preview.isEmpty {
+                            inlinePreview
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if let match = row.searchMatch, match.hasContext {
                     matchPreview(match, font: .subheadline)
-                } else if previewLines > 0, !row.preview.isEmpty {
-                    if previewLines == 1 && !large {
-                        let font = NSFont.preferredFont(forTextStyle: .subheadline)
-                        Text(" ").font(Font(font))
-                            .frame(maxWidth: .infinity)
-                            .overlay(alignment: .leading) {
-                                GeometryReader { area in
-                                    Text(verbatim: InboxPreview.fit(row.preview, font: font, width: area.size.width))
-                                        .font(Font(font)).lineLimit(1).foregroundStyle(MailColor.secondary)
-                                }
-                            }
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(Text(verbatim: row.preview))
-                    } else {
-                        Text(verbatim: row.preview)
-                            .lineLimit(min(2, previewLines))
-                            .font(.subheadline).foregroundStyle(MailColor.secondary)
-                    }
+                } else if (large || previewLines > 1) && previewLines > 0 && !row.preview.isEmpty {
+                    Text(verbatim: row.preview)
+                        .lineLimit(min(2, previewLines))
+                        .font(.subheadline).foregroundStyle(MailColor.secondary)
                 }
                 if large { HStack { Spacer(minLength: 0); indicators.fixedSize() } }
             }
@@ -783,6 +775,25 @@ struct ConversationLabel: View, Equatable {
         }
     }
     #else
+    // The subject takes priority. Never shorten it to make room for an excerpt.
+    private var inlinePreview: some View {
+        let font = NSFont.systemFont(ofSize: 12.5)
+        return Text(" ").font(Font(font))
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .overlay(alignment: .leading) {
+                GeometryReader { area in
+                    let width = area.size.width - 8
+                    if width >= InboxPreview.minimumInlineWidth {
+                        Text(verbatim: InboxPreview.fit(row.preview, font: font, width: width, inline: true))
+                            .font(Font(font)).lineLimit(1).foregroundStyle(MailColor.secondary)
+                            .padding(.leading, 8)
+                    }
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: row.preview))
+    }
+
     @ViewBuilder private var identity: some View {
         if let account, let label = labels[account.id] {
             Text(verbatim: label).font(.system(size: 11, weight: .medium))

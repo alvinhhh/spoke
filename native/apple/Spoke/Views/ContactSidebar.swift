@@ -199,7 +199,12 @@ struct ContactSidebar: View {
 
     private func recent(_ contact: MailContact, visit: ContactVisit) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            section("Recent conversations").padding(.bottom, 3)
+            let account = visit.account
+            let label = MailAccount.inboxLabels(model.accounts)[account.id] ?? account.shortName
+            section("Recent in " + label)
+                .lineLimit(1).truncationMode(.middle).help(account.email)
+                .accessibilityLabel("Recent conversations in " + account.inboxAccessibilityName)
+                .padding(.bottom, 3)
             if contact.recent.isEmpty {
                 Text("No other conversations in this mailbox.").font(.system(size: 13))
                     .foregroundStyle(MailColor.secondary).fixedSize(horizontal: false, vertical: true)

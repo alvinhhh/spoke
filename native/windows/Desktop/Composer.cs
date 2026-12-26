@@ -15,7 +15,7 @@ internal sealed partial class Workspace
 {
     private sealed record Editing(DraftSession Session, Account Account, Entry? Origin, ScrollViewer Pane, Grid Layout, TextBox Body,
         StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote,
-        Border Space, Action<bool> NameOriginal)
+        Border Space, Action<bool> NameOriginal, TextBlock State)
     {
         // The message above the draft, whether the window has room for it, and whether someone hid it.
         public Answered? Answered { get; set; }
@@ -345,7 +345,7 @@ internal sealed partial class Workspace
             }.OfType<string>()));
         }
 
-        var state = Theme.Text(session.Stored ? "Saved" : "", Theme.Secondary);
+        var state = Theme.Text(SavedState(session), Theme.Secondary);
         state.VerticalAlignment = VerticalAlignment.Center;
         AutomationProperties.SetLiveSetting(state, AutomationLiveSetting.Polite);
         var autosave = new DispatcherTimer();
@@ -355,7 +355,7 @@ internal sealed partial class Workspace
             try
             {
                 await session.Flush();
-                if (!session.Dirty) state.Text = "Saved";
+                if (!session.Dirty) state.Text = SavedState(session);
             }
             catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
             {
@@ -384,7 +384,13 @@ internal sealed partial class Workspace
         var bar = Toolbar();
         var close = IconButton("\uE72B", "Save and close", "Esc");
         close.Click += async (_, _) => await Run(SaveAndClose);
-        bar.Content = Line(close, state);
+        // Let longer failure messages wrap beside the close button.
+        var status = new Grid { ColumnSpacing = 8 };
+        status.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        status.ColumnDefinitions.Add(new());
+        Place(status, close, 0);
+        Place(status, state, 0, 1);
+        bar.Content = status;
         untimed = Command("Clear times", "\uE894", "", Do(() =>
         {
             session.Edit(d => d with { SendAt = null, RemindAt = null });
@@ -406,7 +412,7 @@ internal sealed partial class Workspace
         {
             if (composer?.Session != session) return;
             ShowDetails();
-            state.Text = session.Dirty ? "Saving…" : "Saved";
+            state.Text = session.Dirty ? "Saving…" : SavedState(session);
             bool detached = draft.ThreadId != null && session.Current.ThreadId == null;
             if (detached)
             {
@@ -455,7 +461,7 @@ internal sealed partial class Workspace
         space.SizeChanged += (_, _) => FitOriginal();
         AutomationProperties.SetName(pane, "Message editor");
         var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote,
-            space, NameOriginal);
+            space, NameOriginal, state);
         // Follow the original in both visual and keyboard order. The editor gets focus on open.
         Grid.SetRow(pane, 2);
         readerPane.Children.Insert(readerPane.Children.IndexOf(edge), pane);
@@ -471,41 +477,58 @@ internal sealed partial class Workspace
         await ShowTrouble(editing);
     }
 
+    // Empty for a new draft that was never written to the store.
+    private static string SavedState(DraftSession session) => session.SavedInStore ? "Draft saved" : "";
+
     private static void ReplyCue(Grid form, TextBox body, DraftSession session, string signature)
     {
         body.PlaceholderText = "Write a reply";
-        // A signature occupies the same text box. Only the exact initial body has two lines
-        // reserved above it. Keep the hint out of the text, selection and accessibility tree.
+        // A signature occupies the same text box, so the box never shows its own placeholder. Only the exact initial body has
+        // two lines reserved above it. Keep the hint out of the text, selection and accessibility tree.
         if (signature.Length == 0) return;
         var initial = "\n\n-- \n" + signature.ReplaceLineEndings("\n");
         if (session.Current.Body.ReplaceLineEndings("\n") != initial) return;
 
+        // Bind has already put the signature in the control. Compare the text
+        // as WinUI represents it, without renormalizing a long reply on scroll.
+        var original = body.Text;
+        body.Select(0, 0);
         var cue = Theme.Text(body.PlaceholderText, Theme.Secondary);
         cue.FontSize = body.FontSize;
         cue.IsHitTestVisible = false;
         cue.VerticalAlignment = VerticalAlignment.Top;
+        // Starts just after the caret, which stays visible in front of it.
         cue.Margin = new(2, body.Padding.Top, 20, 0);
         cue.TextWrapping = TextWrapping.NoWrap;
         cue.Visibility = Visibility.Collapsed;
         AutomationProperties.SetAccessibilityView(cue, AccessibilityView.Raw);
         Place(form, cue, 6, 0, 3);
 
-        void Ready(object sender, RoutedEventArgs args)
+        // Like a placeholder, it depends only on what is there now. Focus, a click, spelling marks and a selection
+        // that comes and goes raise the same events as an edit, and must not remove it for good.
+        ScrollViewer? scroll = null;
+        bool composing = false, scrolled = false, pristine = true;
+        void Update() => cue.Visibility = Shown(pristine && scroll != null && !composing && !scrolled &&
+            body.SelectionStart == 0 && body.SelectionLength == 0 && body.PlaceholderText.Length > 0);
+        // The template, and with it the scroller, exists once the box has a size.
+        body.SizeChanged += (_, _) =>
         {
-            body.Loaded -= Ready;
-            if (body.PlaceholderText.Length == 0 || body.SelectionStart != 0 || body.SelectionLength != 0 ||
-                body.Text.ReplaceLineEndings("\n") != initial || ListScroller(body) is not { VerticalOffset: 0 } scroll) return;
-
-            // A scroll can bring the signature up under the first line even without an edit.
-            cue.Visibility = Visibility.Visible;
-            void Hide() => cue.Visibility = Visibility.Collapsed;
-            body.TextChanging += (_, _) => Hide();
-            body.TextCompositionStarted += (_, _) => Hide();
-            body.SelectionChanged += (_, _) => { if (body.SelectionStart != 0 || body.SelectionLength != 0) Hide(); };
-            scroll.ViewChanging += (_, e) => { if (e.NextView.VerticalOffset > 0) Hide(); };
-            session.Copied += Hide;
-        }
-        body.Loaded += Ready;
+            if (scroll == null && ListScroller(body) is ScrollViewer found)
+            {
+                scroll = found;
+                scrolled = found.VerticalOffset > 0;
+                // A scroll can bring the signature up under the first line even without an edit.
+                found.ViewChanging += (_, e) => { scrolled = e.NextView.VerticalOffset > 0; Update(); };
+                found.ViewChanged += (_, _) => { scrolled = found.VerticalOffset > 0; Update(); };
+            }
+            Update();
+        };
+        body.TextChanging += (_, _) => { pristine = body.Text == original; Update(); };
+        body.SelectionChanged += (_, _) => Update();
+        body.TextCompositionStarted += (_, _) => { composing = true; Update(); };
+        body.TextCompositionEnded += (_, _) => { composing = false; Update(); };
+        // A reply that becomes a new message loses the hint.
+        body.RegisterPropertyChangedCallback(TextBox.PlaceholderTextProperty, (_, _) => Update());
     }
 
     // The name that goes out with the message. Only the mailbox's own address has one. Any other address is sent without a name,
@@ -639,6 +662,8 @@ internal sealed partial class Workspace
         readingRow.Height = open ? GridLength.Auto : new(1, GridUnitType.Star);
         // Padding would cut off scrolled text, and here every line counts.
         reading.Padding = open ? new(16, 0, 16, 0) : new(16, 12, 16, 32);
+        // Text that is cut off by scrolling still ends clear of the line above the draft.
+        reading.Margin = new(0, 0, 0, open ? OriginalGap : 0);
         // With two areas to write and read in, the frame shows which one the keys move.
         reading.UseSystemFocusVisuals = open || panes;
         if (open && edge.GetBindingExpression(Shape.FillProperty) == null)
@@ -804,13 +829,22 @@ internal sealed partial class Workspace
                 if (composer?.Session != session || !session.RecoveryChanged || closing || finishing) return;
                 var timer = composer.Autosave;
                 try { await session.SaveSeparateCopy(); }
-                finally { if (composer?.Session == session && session.Dirty) timer.Start(); }
+                finally
+                {
+                    if (composer is Editing open && open.Session == session)
+                    {
+                        if (session.Dirty) timer.Start();
+                        else open.State.Text = SavedState(session);
+                    }
+                }
             });
     }
 
     private void RetryDiscard(Editing open)
     {
         open.Autosave.Stop();
+        // The stored draft may be gone by now.
+        open.State.Text = "";
         Notify("Couldn’t confirm whether the draft was discarded.", InfoBarSeverity.Warning, "Retry discard",
             () => composer == open && open.Session.DiscardPending ? Discard() : Task.CompletedTask);
         notice.ActionButton?.Focus(FocusState.Programmatic);
@@ -841,6 +875,7 @@ internal sealed partial class Workspace
             if (composer != open) return;
             if (open.Session.DiscardPending) { RetryDiscard(open); return; }
             if (open.Session.Dirty && !open.Session.RecoveryChanged) open.Autosave.Start();
+            else if (!open.Session.Dirty) open.State.Text = SavedState(open.Session);
             open.Pane.IsEnabled = true;
             open.Body.Focus(FocusState.Programmatic);
             throw;

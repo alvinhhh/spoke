@@ -27,6 +27,7 @@ internal static class DraftSessionTests
         ("discard never follows a recovery copy", DiscardDuringCopy),
         ("lost discard response cannot resurrect edits", LostDiscard),
         ("discard retry never adopts another revision", RetryDiscard),
+        ("a refused discard verifies the saved indicator", VerifyAfterDiscard),
         ("failed send releases pending edits", FailedSend),
         ("lost send response prevents a second send", LostSend),
         ("discarded draft stays closed", Closed)
@@ -129,6 +130,7 @@ internal static class DraftSessionTests
             }).On("recoverDraft", r =>
             {
                 var id = r.GetProperty("recoveryId").GetString();
+                That(!r.TryGetProperty("restoreDelivery", out _), "A conflict copy is not a discard Undo");
                 That(Guid.TryParseExact(id, "N", out var parsed) && parsed.ToString("N") == id &&
                     Sent(r).Matches(Letter with { Body = "Mine", Revision = 4 }), "Retry the original payload and a valid ID");
                 if (key == null)
@@ -282,7 +284,8 @@ internal static class DraftSessionTests
         That(copy?.Id == "copy-d2" && !lost.CanRetry && !lost.KeptTracking && lost.Count == 2, "Only the second item remained");
         await Fails("changed", () => lost.Restore());
         var calls = engine.Calls.Where(c => c.Op == "recoverDraft").Select(c => c.Request).ToArray();
-        That(calls.Length == 3 && Sent(calls[0]).Matches(first) && Sent(calls[1]).Matches(second) &&
+        That(calls.Length == 3 && calls.All(r => !r.TryGetProperty("restoreDelivery", out _)) &&
+            Sent(calls[0]).Matches(first) && Sent(calls[1]).Matches(second) &&
             calls[0].GetProperty("recoveryId").GetString() != calls[1].GetProperty("recoveryId").GetString() &&
             calls[1].GetRawText() == calls[2].GetRawText(), "Restore each item once, retry exactly the unconfirmed request");
     }
@@ -550,6 +553,30 @@ internal static class DraftSessionTests
         session.Edit(d => d with { Body = "Still mine" });
         That(!session.DiscardPending && session.Current.Body == "Still mine" && session.Saved == Letter.Revision,
             "A confirmed conflict restores editing without adopting the unseen draft");
+    }
+
+    private static async Task VerifyAfterDiscard()
+    {
+        foreach (var found in new[] { Letter, Letter with { Body = "Changed" }, Letter with { Revision = 4 } })
+        {
+            var engine = new Recorder(new Script()
+                .On("discard", _ => throw new MailException("conflict"))
+                .On("openDraft", _ => found)
+                .On("save", r => Sent(r)));
+            await using var mail = new Mail(engine);
+            var session = new DraftSession(mail, Letter, Sender);
+            That(session.SavedInStore, "An opened draft starts saved");
+            await Fails("conflict", session.Discard);
+            That(session.SavedInStore == found.Matches(Letter) && !session.Dirty && session.Current == Letter,
+                "Only an identical readback confirms the saved indicator");
+            await session.Flush();
+            That(session.SavedInStore == found.Matches(Letter) && engine.Count("save") == 0,
+                "An idle autosave cannot clear a conflict");
+            session.Edit(d => d with { Body = "Updated" });
+            That(!session.SavedInStore, "Typing hides the saved indicator");
+            await session.Flush();
+            That(session.SavedInStore && engine.Count("save") == 1, "An acknowledged save restores the indicator");
+        }
     }
 
     private static async Task FailedSend()

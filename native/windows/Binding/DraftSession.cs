@@ -42,6 +42,12 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     // Every write names it, so that a version this editor never showed is neither replaced, discarded nor sent.
     private long Expected => Stored ? Saved : Mail.NotStored;
     public bool Dirty => Saved < Current.Revision || unconfirmed != null;
+    // A rejected discard can expose an edit in a different window. We must
+    // keep the old revision as our write guard without claiming it is saved.
+    private bool saveUnverified;
+    public bool SavedInStore => Stored && !Dirty && !saveUnverified && !SendUncertain;
+
+    private void ConfirmSaved(long revision) => (Stored, Saved, saveUnverified) = (true, revision, false);
     // A discard can be retried against the same revision. A send needs review in Outbox or Sent.
     public bool DiscardPending { get; private set; }
     public bool SendUncertain { get; private set; }
@@ -203,7 +209,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
             if (found.AccountId != sent.AccountId || found.Id != sent.Id) throw new MailException("wrongAccount");
             if (found.Matches(sent))
             {
-                (Stored, Saved) = (true, sent.Revision);
+                ConfirmSaved(sent.Revision);
                 confirmed = true;
                 if (attempt.BeforeReview is Draft before)
                 {
@@ -248,7 +254,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
                 var answer = await mail.Save(sent, Expected);
                 if (!answer.Matches(sent))
                     throw new MailException("internal");
-                (Stored, Saved) = (true, answer.Revision);
+                ConfirmSaved(answer.Revision);
             }
             // Conflict means a newer version is stored. WrongAccount means the draft was removed elsewhere.
             catch (MailException e) when (e.Code is "conflict" or "wrongAccount")
@@ -288,7 +294,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
             SendAt = Current.SendAt == mine.SendAt ? null : Current.SendAt,
             RemindAt = Current.RemindAt == mine.RemindAt ? null : Current.RemindAt
         };
-        (Stored, Saved) = (true, fresh.Revision);
+        ConfirmSaved(fresh.Revision);
         Tracking.Move(fresh.Id);
         Copied?.Invoke();
     }
@@ -355,6 +361,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         if (!Stored) return true;
         // A failed save may have left our previous version intact. Discard
         // names only our acknowledged revision, never the one read by ID.
+        saveUnverified = true;
         try { await mail.Discard(Current.AccountId, Current.Id, Expected); }
         catch
         {
@@ -378,6 +385,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         {
             var found = await mail.OpenDraft(Current.AccountId, Current.Id);
             if (found.AccountId != Current.AccountId || found.Id != Current.Id) throw new MailException("wrongAccount");
+            saveUnverified = !found.Matches(Current);
         }
         catch (MailException e) when (e.Code is "unavailable" or "conflict") { return e.Code == "unavailable"; }
         return false;
@@ -489,7 +497,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
                 if (applied.Revision <= original.Revision ||
                     !applied.Matches(original with { Body = applied.Body, Revision = applied.Revision })) throw new MailException("internal");
                 // The result is stored, so this is what the next save follows.
-                (Stored, Saved) = (true, applied.Revision);
+                ConfirmSaved(applied.Revision);
                 Capture();
                 if (Current != original)
                 {

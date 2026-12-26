@@ -14,6 +14,7 @@ internal static class TrackingTests
         ("draft close captures edits made during a tracking save", LeaveDuringChoice),
         ("slow tracking choice", Slow), ("tracking choice that cannot be saved", Refused), ("tracking settings that cannot be read", Unreadable),
         ("tracking choice under another draft ID", Moved), ("replaced image service", Replaced),
+        ("delivery choices on discard Undo", UndoChoices), ("lost discard Undo response", ReplayUndo),
         ("image results", Results), ("image history in pages", Pages), ("image requests take turns with sync", Turns)
     ];
 
@@ -48,6 +49,7 @@ internal static class TrackingTests
             {
                 var next = Field<Draft>(r, "draft") with { Id = "d" + Interlocked.Increment(ref drafts),
                     SendAt = null, RemindAt = null, Revision = 1 };
+                if (r.TryGetProperty("restoreDelivery", out var settings)) Choices[next.Id] = Wire.Read<TrackingSettings>(settings);
                 return Drafts[next.Id] = next;
             })
             .On("save", r =>
@@ -326,19 +328,78 @@ internal static class TrackingTests
             await form.Session.Queue(form.Session.Current, tracking.Current);
             That(box.Queued.Single() == tracking.Current, "And is sent with it");
         }
+    }
 
+    private static async Task UndoChoices()
+    {
         var again = new Mailbox { Choices = { ["d1"] = On with { Pixel = false } } };
         await using var store = again.Mail;
+        async Task<(Draft Draft, bool Kept)> Undo(TrackingSettings? settings)
+        {
+            var lost = new DiscardUndo(store);
+            lost.Remember(Letter, Work.Email, settings);
+            var copy = await lost.Restore() ?? throw new InvalidOperationException("Missing draft");
+            That(lost.Restored == 1 && !lost.CanRetry && copy.Id != Letter.Id, "Keep the recovered text even when settings are unknown");
+            return (copy, lost.KeptTracking);
+        }
         var before = await DraftTracking.Read(store, Letter);
-        var back = await DraftSession.Recreate(store, Letter, "sam@work.example");
-        That(await DraftTracking.Restore(store, back, before) && again.Asks(back.Id) == before && back.Id != "d1", "Undoing a discard restores the choice");
+        var (back, kept) = await Undo(before);
+        That(kept && again.Asks(back.Id) == before, "Undoing a discard restores the choice");
+        again.Before = action =>
+        {
+            if (action == "status")
+                foreach (var (id, choice) in again.Choices)
+                    if (choice.Receipt) again.Choices[id] = choice with { Receipt = false };
+        };
+        (back, kept) = await Undo(On with { Receipt = true });
+        That(!kept && again.Asks(back.Id) == On, "A lost receipt alone warrants a warning, even when the image stayed on");
+        again.Before = null;
         again.Defaults = On with { Origin = Other };
-        That(await DraftTracking.Restore(store, back, On with { Receipt = true }) && again.Asks(back.Id) is { Origin: Other, Pixel: false, Receipt: true },
-            "But never moves an image to another service");
-        again.Refusal = action => action == "choose" ? "internal" : null;
-        That(!await DraftTracking.Restore(store, back, before) && !await DraftTracking.Restore(store, back, null), "What wasn't restored is reported");
+        (back, kept) = await Undo(On with { Receipt = true });
+        That(!kept && again.Asks(back.Id) is { Origin: Other, Pixel: false, Receipt: true },
+            "Report the lost image and never move it to another service");
+        again.Defaults = On;
         again.Refusal = _ => "internal";
+        That(!(await Undo(before)).Kept && !(await Undo(null)).Kept, "Missing or unreadable settings are reported");
         That(await DraftTracking.Read(store, Letter) == null, "An unreadable choice doesn't stop a discard");
+        That(again.Log.All(action => action == "status"), "Undo only reads delivery settings");
+    }
+
+    private static async Task ReplayUndo()
+    {
+        foreach (var edit in new[] { false, true })
+        {
+            var before = Nothing with { Receipt = true };
+            var current = Nothing;
+            var file = new Attachment("quote.txt", "text/plain", "QQ==");
+            var source = Letter with { Attachments = [file] };
+            Draft? recovered = null;
+            var engine = new Recorder(new Script().On("recoverDraft", r =>
+            {
+                if (recovered != null) return recovered;
+                recovered = Field<Draft>(r, "draft") with { Id = "back" };
+                current = Field<TrackingSettings>(r, "restoreDelivery");
+                throw new MailException("storage");
+            }).On("tracking", r => current));
+            await using var mail = new Mail(engine);
+            var lost = new DiscardUndo(mail);
+            lost.Remember(source, Work.Email, before);
+            await Fails("storage", () => lost.Restore());
+            That(lost.CanRetry && lost.Restored == 0 && current == before, "The receipt was stored before the response was lost");
+            source.Attachments[0] = file with { Name = "edited.txt" };
+            if (edit) current = current with { Receipt = false };
+            var copy = await lost.Restore();
+            var calls = engine.Calls;
+            That(calls.Select(c => c.Op).SequenceEqual(["recoverDraft", "recoverDraft", "tracking"]) &&
+                Guid.TryParseExact(Text(calls[0].Request, "recoveryId"), "N", out _) &&
+                calls[0].Request.GetRawText() == calls[1].Request.GetRawText() &&
+                calls[0].Request.GetProperty("restoreDelivery").GetRawText() ==
+                    """{"accountId":"w","sample":false,"origin":null,"pixel":false,"receipt":true}""" &&
+                Text(calls[2].Request, "action") == "status" && Text(calls[2].Request, "draftId") == "back",
+                "Retry the exact request and only read the recovered choice");
+            That(copy is { Id: "back", Attachments: [{ Name: "quote.txt" }] } && !lost.CanRetry && lost.Restored == 1 &&
+                lost.KeptTracking == !edit && current.Receipt == !edit, "Report a changed receipt without enabling it again");
+        }
     }
 
     private static async Task Replaced()
@@ -625,16 +686,22 @@ internal static class TrackingTests
             await store.Mail.TrackingStatus("work", form.Session.Current.Id) == quiet, "A copy keeps the choice");
         var (lost, asks) = (form.Session.Current, tracking.Current);
         await form.Session.Discard();
-        var back = await DraftSession.Recreate(store.Mail, lost, form.Session.Sender);
-        That(await DraftTracking.Read(store.Mail, back) == on with { Pixel = false, Receipt = false },
-            "A discarded draft starts with both requests off until its original choice is known");
-        That(await DraftTracking.Restore(store.Mail, back, asks) && await DraftTracking.Read(store.Mail, back) == quiet,
+        var undo = new DiscardUndo(store.Mail);
+        undo.Remember(lost, form.Session.Sender, asks);
+        var back = await undo.Restore() ?? throw new InvalidOperationException("Missing draft");
+        That(undo.KeptTracking && await DraftTracking.Read(store.Mail, back) == quiet,
             "Undo restores the original choice");
+        var request = store.Engine.Calls.Last(c => c.Op == "recoverDraft").Request;
+        That(Field<TrackingSettings>(request, "restoreDelivery") == quiet, "Undo includes the original delivery choices");
 
-        // Another service gets no draft that had chosen the first one.
         var own = new DraftTracking(store.Mail, "work", back.Id);
         await own.Load();
         await own.Choose(pixel: true, receipt: false);
+        var replay = Wire.Decode<Draft>(store.Engine.Call(1UL << 40, request.GetRawText()));
+        That(replay.Matches(back) && await DraftTracking.Read(store.Mail, back) == on,
+            "Replaying the original Undo keeps the later choice and leaves the receipt off");
+
+        // Another service gets no draft that had chosen the first one.
         var other = await client.Configure(on with { Origin = Other }, confirmed: true);
         await Fails("trackingChanged", () => own.Choose(receipt: true));
         That(own.Current == other with { Pixel = false, Receipt = true }, "The image stays off until somebody chooses it again");
@@ -642,6 +709,12 @@ internal static class TrackingTests
         That(await store.Mail.TrackingStatus("work", back.Id) == other with { Receipt = true }, "Chosen for the new service");
         var none = await client.Configure(other.Change("", true, true), confirmed: true);
         That(none == nothing with { Receipt = true } && await store.Mail.TrackingStatus("work", back.Id) == none, "Removing the service leaves the receipt");
+
+        await client.Configure(on with { Receipt = true }, confirmed: true);
+        await store.Mail.Discard(back.AccountId, back.Id, back.Revision);
+        var detached = await DraftSession.Recreate(store.Mail, back, form.Session.Sender);
+        That(await DraftTracking.Read(store.Mail, detached) == on with { Pixel = false, Receipt = false },
+            "Ordinary recovery starts with both requests off even when both mailbox defaults are on");
 
         int calls = store.Engine.Count("tracking");
         await Fails("imageSample", () => client.Check(Sent));

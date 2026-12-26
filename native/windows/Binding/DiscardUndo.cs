@@ -22,7 +22,7 @@ public sealed class DiscardUndo(Mail mail)
 
     public void Remember(Draft draft, string sender, TrackingSettings? settings, bool unconfirmed = false)
     {
-        pending.Enqueue(new(draft, sender, settings, unconfirmed));
+        pending.Enqueue(new(draft with { Attachments = [.. draft.Attachments] }, sender, settings, unconfirmed));
         Unconfirmed |= unconfirmed;
         Count++;
     }
@@ -57,7 +57,7 @@ public sealed class DiscardUndo(Mail mail)
                     pending.Dequeue();
                     continue;
                 }
-                last = await DraftSession.Recreate(mail, item.Draft, item.Sender, item.Key);
+                last = await mail.RecoverDraft(item.Draft, item.Sender, item.Key, item.Settings);
             }
             catch (MailException e) when (e.Code is "wrongAccount" or "senderUnavailable" or "conflict" or "invalid" or "tooLarge")
             {
@@ -74,7 +74,9 @@ public sealed class DiscardUndo(Mail mail)
             Restored++;
             HadTimes |= item.Draft.SendAt != null || item.Draft.RemindAt != null;
             Detached |= item.Draft.ThreadId != null && last.ThreadId == null;
-            try { KeptTracking &= await DraftTracking.Restore(mail, last, item.Settings); }
+            // A replay can return a draft somebody has edited since recovery.
+            // Report a difference without writing over their choice.
+            try { KeptTracking &= item.Settings != null && await DraftTracking.Read(mail, last) == item.Settings; }
             catch (Exception e) when (e is not (ObjectDisposedException or OperationCanceledException))
             {
                 KeptTracking = false;

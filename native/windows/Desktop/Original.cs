@@ -11,6 +11,8 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     private readonly QuerySlot originals = new();
+    // Below the original, also while its text is scrolled.
+    private const double OriginalGap = 8;
 
     // What stands above a draft. Without the message, the notice says why.
     private sealed record Answered(Message? Message, TextBlock Notice);
@@ -60,7 +62,7 @@ internal sealed partial class Workspace
         AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
         SetNote(note, notice);
         var content = Column(4);
-        content.Margin = new(0, 12, 0, 12);
+        content.Margin = new(0, 12, 0, 12 - OriginalGap);
         if (message != null) content.Children.Add(Head(message, When(message.At)));
         content.Children.Add(note);
         if (message != null)
@@ -79,12 +81,13 @@ internal sealed partial class Workspace
         if (inside && reading.Visibility == Visibility.Visible) Enter(reading);
     }
 
-    // Divides the height between the draft and the message it answers. The fields and at least five lines of the draft come first.
+    // Divides the height between the draft and the message it answers. The fields and at least six lines of the draft come first:
+    // room to type above a usual signature.
     // If too little is left to read in, the message waits in its dialog. A short message leaves the rest to the draft.
     private void FitOriginal()
     {
         if (composer is not Editing open) return;
-        double scale = display.TextScaleFactor, least = 128 * scale;
+        double scale = display.TextScaleFactor, least = 144 * scale;
         double fields = open.Layout.ActualHeight - open.Space.ActualHeight, room = readerPane.ActualHeight - fields;
         double height = Math.Floor(Math.Min(room - least, room * 0.52));
         open.Fits = open.Layout.ActualHeight > 0 && height >= 96 * scale;
@@ -93,7 +96,8 @@ internal sealed partial class Workspace
         // The focus must not go with it.
         if (!show && HasFocus(reading)) open.Body.Focus(FocusState.Programmatic);
         (reading.Visibility, edge.Visibility) = (Shown(show), Shown(show));
-        if (show && Math.Abs(reading.MaxHeight - height) >= 1) reading.MaxHeight = height;
+        double tallest = height - OriginalGap;
+        if (show && Math.Abs(reading.MaxHeight - tallest) >= 1) reading.MaxHeight = tallest;
         open.NameOriginal(show);
         if (show && !open.Placed)
         {
@@ -103,10 +107,12 @@ internal sealed partial class Workspace
         }
 
         // The text scrolls by itself while the fields leave it enough room. In a smaller window the whole form scrolls.
-        open.Body.MinHeight = show ? 128 : 160;
         double free = Math.Floor(open.Pane.ActualHeight - fields);
         double most = free >= least - 1 ? free : Math.Max(160, open.Pane.ActualHeight);
         if (Math.Abs(open.Body.MaxHeight - most) >= 1) open.Body.MaxHeight = most;
+        // Larger text needs a taller box, but never one taller than the pane that scrolls it.
+        double min = Math.Min(show ? least : 160 * scale, most);
+        if (Math.Abs(open.Body.MinHeight - min) >= 1) open.Body.MinHeight = min;
     }
 
     // Opens at either of the two. The other one takes its place in the same dialog, so one Esc always returns to the reply.

@@ -3,7 +3,8 @@ using System.Text.Json.Serialization;
 namespace Spoke;
 
 // What outgoing mail of one mailbox, or one of its drafts, asks for. Without an origin there is no image service. Spoke brings none.
-public sealed record TrackingSettings(string AccountId, bool Sample, string? Origin, bool Pixel, bool Receipt)
+public sealed record TrackingSettings(string AccountId, bool Sample,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Origin, bool Pixel, bool Receipt)
 {
     // Where the image choice starts in the form. The first service begins with images on. Receipts stay off until somebody asks for them.
     [JsonIgnore] public bool SuggestsPixel => Origin == null || Pixel;
@@ -329,14 +330,5 @@ public sealed class DraftTracking(Mail mail, string accountId, string draftId)
     {
         try { return await mail.TrackingStatus(draft.AccountId, draft.Id); }
         catch (MailException) { return null; }
-    }
-
-    // False if the draft may ask for something else now. An image comes back only from the service it was chosen for.
-    public static async Task<bool> Restore(Mail mail, Draft draft, TrackingSettings? before)
-    {
-        if (before == null || await Read(mail, draft) is not TrackingSettings now) return false;
-        try { await mail.ChooseTracking(draft.Id, now with { Pixel = before.Pixel && before.Origin == now.Origin, Receipt = before.Receipt }); }
-        catch (MailException) { return false; }
-        return true;
     }
 }

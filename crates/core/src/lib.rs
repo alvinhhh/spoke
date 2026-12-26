@@ -849,6 +849,37 @@ impl Engine {
                     &cancel,
                 )?);
             }
+            ThreadDraftRows {
+                account_id,
+                thread_id,
+                include_preview,
+                limit,
+                offset,
+            } => {
+                return value(&state.thread_draft_page(
+                    &account_id,
+                    &thread_id,
+                    include_preview,
+                    limit,
+                    offset,
+                    &cancel,
+                )?);
+            }
+            OpenThreadDraft {
+                account_id,
+                thread_id,
+                draft_id,
+                expected_revision,
+                require_single,
+            } => {
+                return value(&compose::open_thread_draft(
+                    state.store.mailbox(&account_id)?,
+                    &thread_id,
+                    &draft_id,
+                    expected_revision,
+                    require_single,
+                )?);
+            }
             OpenDraft {
                 account_id,
                 draft_id,

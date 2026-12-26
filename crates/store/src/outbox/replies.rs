@@ -540,6 +540,31 @@ impl Mailbox {
         view: impl FnOnce(Message) -> Result<T>,
     ) -> Result<(T, u32, u32)> {
         let tx = self.db.unchecked_transaction()?;
+        self.resolve_reply_in(&tx, tid, draft, view)
+    }
+
+    // Older drafts may be edited explicitly, but only a verified reply to the
+    // latest message can skip review of its saved recipients.
+    pub(crate) fn current_reply_parent(
+        &self,
+        tx: &Connection,
+        tid: &str,
+        draft: &str,
+    ) -> Result<Option<Message>> {
+        match self.resolve_reply_in(tx, tid, draft, Ok) {
+            Ok((mail, 0, _)) => Ok(Some(mail)),
+            Ok(_) | Err(Error::Unavailable | Error::Conflict) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn resolve_reply_in<T>(
+        &self,
+        tx: &Connection,
+        tid: &str,
+        draft: &str,
+        view: impl FnOnce(Message) -> Result<T>,
+    ) -> Result<(T, u32, u32)> {
         let (parent, internet_id, stamp, original_at) = tx
             .prepare_cached(
                 "SELECT o.parent,p.internet_id,t.context,m.sent_at
@@ -713,13 +738,15 @@ impl Mailbox {
         let tx = self.db.unchecked_transaction()?;
         if resume {
             let mut query = tx.prepare_cached(
-                "SELECT d.id FROM origins o
+                // Count every matching draft before checking whether the
+                // provider copy of the only candidate is safe to resume.
+                "SELECT d.id, d.conflict=0 AND d.synced>=-1 FROM origins o
                  JOIN reply_targets t ON t.draft=o.id
                  JOIN drafts d ON d.id=o.id
                  JOIN reply_parents p ON p.draft=o.id
                  WHERE o.tid=?1 AND (o.parent=?2 OR p.internet_id=?6)
                  AND o.sender=?3 COLLATE NOCASE AND t.reply_all=?4 AND t.context=?5
-                 AND d.conflict=0
+                 AND d.conflict<>3
                  AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=o.id)
                  AND NOT EXISTS (SELECT 1 FROM retired r WHERE r.draft=o.id)
                  AND NOT EXISTS (SELECT 1 FROM copy_risks a WHERE a.draft=o.id)
@@ -735,10 +762,10 @@ impl Mailbox {
                         stamp.as_slice(),
                         alternate_id(&parent.internet_id)
                     ],
-                    |r| r.get::<_, String>(0),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if let [id] = ids.as_slice() {
+            if let [(id, true)] = ids.as_slice() {
                 let saved = self.draft(id)?.ok_or(Error::Conflict)?;
                 if saved.id != *id
                     || saved.account_id != fresh.account_id

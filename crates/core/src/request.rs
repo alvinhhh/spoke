@@ -159,6 +159,21 @@ pub enum Request {
         limit: Option<usize>,
         offset: Option<usize>,
     },
+    ThreadDraftRows {
+        account_id: String,
+        thread_id: String,
+        #[serde(default)]
+        include_preview: bool,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    },
+    OpenThreadDraft {
+        account_id: String,
+        thread_id: String,
+        draft_id: String,
+        expected_revision: i64,
+        require_single: bool,
+    },
     OpenDraft {
         account_id: String,
         draft_id: String,

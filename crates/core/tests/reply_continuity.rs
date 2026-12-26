@@ -117,6 +117,140 @@ fn resumes(app: &Engine, request: &Value, draft: &Value, changed: bool) {
     );
 }
 
+fn open_from_thread(draft: &Value) -> Value {
+    json!({"op":"openThreadDraft","accountId":draft["accountId"],"threadId":draft["threadId"],
+        "draftId":draft["id"],"expectedRevision":draft["revision"],"requireSingle":false})
+}
+
+fn sole_reply(draft: &Value) -> Value {
+    let mut request = open_from_thread(draft);
+    request["requireSingle"] = json!(true);
+    request
+}
+
+#[test]
+fn thread_draft_pages_are_scoped_and_reopen_the_selected_revision() {
+    let (dir, app) = sample();
+    let mut request =
+        json!({"op":"threadDraftRows","accountId":"work","threadId":"quote","limit":1});
+    let empty = json!({"rows":[],"more":false});
+    assert_eq!(run(&app, request.clone()), empty);
+
+    let mut unrelated = fresh(&app, &begin("launch", "reply"));
+    unrelated["body"] = json!("Unrelated account announcement");
+    run(&app, json!({"op":"save","draft":unrelated}));
+    assert_eq!(run(&app, request.clone()), empty);
+
+    let mut first = fresh(&app, &begin("quote", "reply"));
+    first["body"] = json!("I can collect these Friday.");
+    let mut second = fresh(&app, &begin("quote", "replyAll"));
+    second["body"] = json!("Which paper is in stock?");
+    second["revision"] = json!(2);
+    for draft in [&first, &second] {
+        run(&app, json!({"op":"save","draft":draft}));
+    }
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let page = run(&app, request.clone());
+    assert_eq!(page["more"], true);
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert!(page["rows"][0].get("preview").is_none());
+    assert!(page["rows"][0].get("body").is_none());
+    let (head, tail) = if page["rows"][0]["id"] == first["id"] {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    assert_eq!(page["rows"][0]["id"], head["id"]);
+    request["offset"] = json!(1);
+    request["includePreview"] = json!(true);
+    let next = run(&app, request.clone());
+    assert_eq!(next["more"], false);
+    assert_eq!(next["rows"][0]["id"], tail["id"]);
+    assert_eq!(next["rows"][0]["preview"], tail["body"]);
+    for draft in [&first, &second] {
+        resumes(&app, &open_from_thread(draft), draft, false);
+        assert!(matches!(
+            call(&app, sole_reply(draft)),
+            Err(Error::Store(spoke_store::Error::Conflict))
+        ));
+    }
+    request["offset"] = json!(0);
+    request["accountId"] = json!("personal");
+    assert_eq!(run(&app, request.clone()), empty);
+    request["accountId"] = json!("work");
+    for (key, invalid) in [
+        ("limit", json!(0)),
+        ("limit", json!(201)),
+        ("offset", json!(10001)),
+        ("threadId", json!("")),
+        ("accountId", Value::Null),
+    ] {
+        let mut invalid_request = request.clone();
+        invalid_request[key] = invalid;
+        assert!(call(&app, invalid_request).is_err());
+    }
+    for (key, value) in [
+        ("accountId", json!("personal")),
+        ("threadId", json!("launch")),
+        ("draftId", unrelated["id"].clone()),
+        ("requireSingle", Value::Null),
+        ("expectedRevision", Value::Null),
+        ("expectedRevision", json!(-1)),
+    ] {
+        let mut wrong = open_from_thread(&first);
+        wrong[key] = value;
+        assert!(call(&app, wrong).is_err());
+    }
+    let old = open_from_thread(&first);
+    first["revision"] = json!(1);
+    first["body"] = json!("Saturday instead.");
+    run(
+        &app,
+        json!({"op":"save","draft":first,"expectedRevision":0}),
+    );
+    assert!(matches!(
+        call(&app, old),
+        Err(Error::Store(spoke_store::Error::Conflict))
+    ));
+    resumes(&app, &open_from_thread(&first), &first, false);
+    run(
+        &app,
+        json!({"op":"discard","accountId":"work","draftId":first["id"]}),
+    );
+    assert!(call(&app, open_from_thread(&first)).is_err());
+    resumes(&app, &sole_reply(&second), &second, false);
+    assert_eq!(run(&app, request)["more"], false);
+}
+
+#[test]
+fn thread_draft_cannot_bypass_delivery_review_for_another_copy() {
+    let (_dir, app) = sample();
+    let mut queued = fresh(&app, &begin("quote", "replyAll"));
+    let mut draft = fresh(&app, &begin("quote", "reply"));
+    queued["body"] = json!("Review copy");
+    draft["body"] = json!("Working copy");
+    run(&app, json!({"op":"save","draft":draft}));
+    run(&app, json!({"op":"queue","draft":queued}));
+    let list = run(
+        &app,
+        json!({"op":"threadDraftRows","accountId":"work","threadId":"quote"}),
+    );
+    assert_eq!(list["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(list["rows"][0]["id"], draft["id"]);
+    for copy in [&draft, &queued] {
+        assert!(matches!(
+            call(&app, open_from_thread(copy)),
+            Err(Error::Store(spoke_store::Error::Conflict))
+        ));
+    }
+    run(
+        &app,
+        json!({"op":"cancelSend","accountId":"work","draftId":queued["id"]}),
+    );
+    resumes(&app, &open_from_thread(&draft), &draft, false);
+}
+
 #[test]
 fn saved_reply_survives_restart_and_signature_change_without_rewriting() {
     let (dir, app) = sample();
@@ -171,6 +305,12 @@ fn edited_recipients_are_preserved_and_compared_to_a_fresh_reply_all() {
         draft[field] = json!(value);
         run(&app, json!({"op":"save","draft":draft}));
         resumes(&app, &request, &draft, draft[field] != original[field]);
+        resumes(
+            &app,
+            &sole_reply(&draft),
+            &draft,
+            draft[field] != original[field],
+        );
         assert_eq!(run(&app, json!({"op":"drafts"})), json!([draft]));
     }
 }
@@ -282,6 +422,53 @@ fn saved_reply_cannot_choose_an_alias_or_bypass_account_checks() {
 }
 
 #[test]
+fn opening_a_reply_accepts_a_move_but_reviews_a_reused_message_id() {
+    let (dir, app) = sample();
+    let request = begin("quote", "reply");
+    let draft = fresh(&app, &request);
+    run(&app, json!({"op":"save","draft":draft}));
+    drop(app);
+    {
+        let mut store = Store::open(dir.path(), &KEY).unwrap();
+        let m = store.mailbox_mut("work").unwrap();
+        let mut parent = m.message("q2").unwrap();
+        assert!(!parent.internet_id.is_empty());
+        parent.id = "moved".into();
+        parent.folder = "archive".into();
+        m.apply(
+            &Page {
+                messages: vec![parent],
+                removed: vec!["q2".into()],
+                ..Page::default()
+            },
+            None,
+        )
+        .unwrap();
+    }
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_eq!(run(&app, source(&draft))["message"]["id"], "moved");
+    resumes(&app, &sole_reply(&draft), &draft, false);
+    drop(app);
+    {
+        let mut store = Store::open(dir.path(), &KEY).unwrap();
+        let m = store.mailbox_mut("work").unwrap();
+        let mut replacement = m.message("moved").unwrap();
+        replacement.reply_to = "another@paper.example".into();
+        replacement.revision = "other".into();
+        m.apply(
+            &Page {
+                messages: vec![replacement],
+                ..Page::default()
+            },
+            None,
+        )
+        .unwrap();
+    }
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    resumes(&app, &sole_reply(&draft), &draft, true);
+}
+
+#[test]
 fn only_a_newer_non_draft_message_changes_the_reply_parent() {
     let (dir, app) = sample();
     let request = begin("quote", "reply");
@@ -321,6 +508,7 @@ fn only_a_newer_non_draft_message_changes_the_reply_parent() {
     let next = fresh(&app, &request);
     assert_ne!(next["id"], draft["id"]);
     assert_eq!(next["to"], draft["to"]);
+    resumes(&app, &sole_reply(&draft), &draft, true);
     let original = run(&app, source(&draft));
     assert_eq!(original["message"]["id"], parent["id"]);
     assert_eq!(original["newer"], 1);
@@ -380,6 +568,10 @@ fn withdrawn_sends_with_a_conflict_or_late_confirmation_stay_in_drafts() {
                 "withdrawn"
             };
             assert_eq!(run(&app, request.clone())["otherReply"], warning);
+            assert!(matches!(
+                call(&app, open_from_thread(&draft)),
+                Err(Error::Store(spoke_store::Error::Conflict))
+            ));
             assert_ne!(fresh(&app, &request)["id"], draft["id"]);
             assert_eq!(run(&app, json!({"op":"drafts"})), json!([draft]));
         };
@@ -468,7 +660,17 @@ fn mailbox_flags_do_not_hide_a_saved_reply_but_replacement_content_invalidates_i
     add_message(&dir, parent.clone());
     let app = Engine::open(dir.path(), &KEY).unwrap();
     resumes(&app, &request, &d, false);
+    resumes(&app, &sole_reply(&d), &d, false);
     drop(app);
+    parent.reply_to = "alternate@paper.example".into();
+    parent.revision = "changed-reply-to".into();
+    add_message(&dir, parent.clone());
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    resumes(&app, &sole_reply(&d), &d, true);
+    assert_ne!(fresh(&app, &request)["to"], d["to"]);
+    drop(app);
+
+    parent.reply_to.clear();
     parent.body = "Please disregard my previous amount.".into();
     parent.revision = "corrected-body".into();
     add_message(&dir, parent);
@@ -508,6 +710,7 @@ fn legacy_draft_without_a_content_stamp_can_only_be_opened_explicitly() {
         json!({"op":"openDraft","accountId":"work","draftId":draft.id}),
     );
     assert_eq!(kept, json!(draft));
+    resumes(&app, &sole_reply(&kept), &kept, true);
     assert!(matches!(
         call(&app, source(&kept)),
         Err(Error::Store(spoke_store::Error::Unavailable))

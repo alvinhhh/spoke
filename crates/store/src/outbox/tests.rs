@@ -1643,6 +1643,127 @@ mod another_client {
         receive(m, listed(p, version, mid, &theirs));
     }
 
+    fn saved_thread_reply(p: Provider) -> (Mailbox, Draft, Message, DraftSync) {
+        let mut m = mailbox();
+        m.account.provider = p;
+        let parent = Message {
+            account_id: "work".into(),
+            id: "parent".into(),
+            thread_id: "t".into(),
+            internet_id: "opening@paper.example".into(),
+            at: 90,
+            from: MAYA.into(),
+            to: vec![ME.into()],
+            folder: "inbox".into(),
+            ..Message::default()
+        };
+        receive(&mut m, parent.clone());
+        let d = Draft {
+            thread_id: Some("t".into()),
+            ..first()
+        };
+        m.start_reply(&d, ME, &parent, false, false, 100).unwrap();
+        m.save(&d, 101).unwrap();
+        let upload = m.claim_draft(110).unwrap().unwrap();
+        (m, d, parent, upload)
+    }
+
+    #[test]
+    fn an_interrupted_upload_does_not_block_offline_reply_editing() {
+        for p in BOTH {
+            let (m, d, parent, _) = saved_thread_reply(p);
+            reopen(&m);
+            assert_eq!(troubles(&m), ["unconfirmed"]);
+            let opened = m.open_thread_draft("t", &d.id, d.revision, true).unwrap();
+            assert_eq!(opened.draft, d);
+            let candidate = Draft {
+                id: "new".into(),
+                ..d.clone()
+            };
+            assert_eq!(
+                m.start_reply(&candidate, ME, &parent, false, true, 120)
+                    .unwrap(),
+                Some(d.clone())
+            );
+            let later = edited(&d, "I will be there at 5.");
+            m.save_if_current(&later, 125, Some(d.revision), false)
+                .unwrap();
+            assert_eq!(m.draft(&d.id).unwrap(), Some(later));
+        }
+    }
+
+    #[test]
+    fn a_second_match_under_review_never_makes_a_clean_reply_unique() {
+        for p in BOTH {
+            let (mut m, d, parent, upload) = saved_thread_reply(p);
+            m.settle_draft(&upload, DraftOutcome::Saved(&reference(p, 1)), 111)
+                .unwrap();
+            suspect(&mut m, &upload.delivery.internet_id, 2);
+            let clean = Draft {
+                id: "clean".into(),
+                ..d.clone()
+            };
+            m.start_reply(&clean, ME, &parent, false, false, 112)
+                .unwrap();
+            m.save(&clean, 113).unwrap();
+            let fresh = Draft {
+                id: "new".into(),
+                ..d.clone()
+            };
+            assert!(
+                m.start_reply(&fresh, ME, &parent, false, true, 120)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                m.open_thread_draft("t", &clean.id, clean.revision, true),
+                Err(Error::Conflict)
+            ));
+            assert_eq!(
+                m.open_thread_draft("t", &clean.id, clean.revision, false)
+                    .unwrap()
+                    .draft,
+                clean
+            );
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_remote_edit_blocks_both_reply_shortcuts_until_checked() {
+        for p in BOTH {
+            let (mut m, d, parent, upload) = saved_thread_reply(p);
+            m.settle_draft(&upload, DraftOutcome::Saved(&reference(p, 1)), 111)
+                .unwrap();
+            let open = |m: &Mailbox| m.open_thread_draft("t", &d.id, d.revision, true);
+            assert!(open(&m).unwrap().current_parent.is_some());
+
+            suspect(&mut m, &upload.delivery.internet_id, 2);
+            assert_eq!(troubles(&m), ["unconfirmed"]);
+            assert!(matches!(open(&m), Err(Error::Conflict)));
+            let candidate = Draft {
+                id: "new".into(),
+                ..d.clone()
+            };
+            assert!(
+                m.start_reply(&candidate, ME, &parent, false, true, 120)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(m.draft(&d.id).unwrap(), Some(d.clone()));
+
+            let check = m.claim_draft(130).unwrap().unwrap();
+            assert!(check.check);
+            m.settle_draft(&check, DraftOutcome::Saved(&reference(p, 2)), 131)
+                .unwrap();
+            assert_eq!(open(&m).unwrap().draft, d);
+            assert_eq!(
+                m.start_reply(&candidate, ME, &parent, false, true, 132)
+                    .unwrap(),
+                Some(d)
+            );
+        }
+    }
+
     #[test]
     fn finding_a_sent_child_review_matches_feed_discovery() {
         for p in BOTH {

@@ -98,6 +98,113 @@ pub struct ReplyStart {
     other_reply: Option<OtherReply>,
 }
 
+fn reply_recipients(
+    m: &Mailbox,
+    mail: &Message,
+    sender: &str,
+    sent: bool,
+    reply_all: bool,
+) -> Result<(String, String)> {
+    let account = &m.account;
+    // An address may have belonged to this mailbox when the thread
+    // began. Avoid copying the new owner on replies to older mail.
+    let history = m.prior_primaries()?;
+    let before_rename = history.values().any(|until| mail.at <= *until);
+    let former = history.contains_key(&mail.from.to_ascii_lowercase());
+    let primary = mail.from.eq_ignore_ascii_case(&account.email);
+    // A recycled address can occur on either side of the rename.
+    // Trust this mailbox's outgoing copy even if the provider's
+    // Sent clock is ahead of the device clock at approval.
+    let authored = if sent || (primary && !before_rename) {
+        true
+    } else if primary || former {
+        m.sent_copy(mail)?
+    } else {
+        mine(account, &mail.from)
+    };
+    let historical = |addr: &str| {
+        (authored && addr.eq_ignore_ascii_case(&mail.from))
+            || history
+                .get(&addr.to_ascii_lowercase())
+                .is_some_and(|until| mail.at <= *until)
+    };
+    // Without a Sent copy a self-cc from an earlier identity could
+    // be either direction. Leave addressing to the person replying.
+    let ambiguous = !authored
+        && historical(&mail.from)
+        && mail
+            .to
+            .iter()
+            .chain(&mail.cc)
+            .any(|a| a.eq_ignore_ascii_case(&mail.from));
+    let to = if ambiguous {
+        String::new()
+    } else if authored {
+        mail.to
+            .iter()
+            .filter(|a| !mine(account, a) && !historical(a))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else if mail.reply_to.is_empty() {
+        mail.from.clone()
+    } else {
+        mail.reply_to.clone()
+    };
+    let mut cc = Vec::new();
+    if reply_all && !ambiguous {
+        for addr in mail.to.iter().chain(&mail.cc) {
+            if !mine(account, addr)
+                && !addr.eq_ignore_ascii_case(sender)
+                && !historical(addr)
+                && !to.split(',').any(|to| to.trim().eq_ignore_ascii_case(addr))
+                && !cc
+                    .iter()
+                    .any(|other: &String| other.eq_ignore_ascii_case(addr))
+            {
+                cc.push(addr.clone())
+            }
+        }
+    }
+    Ok((to, cc.join(", ")))
+}
+
+// Unlike begin_reply, this path must not bind a new origin or pick a different
+// reply. A changed or missing parent leaves the saved envelope intact for review.
+pub fn open_thread_draft(
+    m: &Mailbox,
+    thread: &str,
+    id: &str,
+    revision: i64,
+    require_single: bool,
+) -> Result<ReplyStart> {
+    let opened = m.open_thread_draft(thread, id, revision, require_single)?;
+    let draft = opened.draft;
+    let recipients_changed = if let Some(mail) = opened.current_parent {
+        let sender = m.sender(&draft)?;
+        let sent = !m.account.sample
+            && m.account.provider == spoke_model::Provider::Gmail
+            && m.sent_copy(&mail)?;
+        let (to, cc) = reply_recipients(m, &mail, &sender, sent, opened.reply_all)?;
+        !spoke_sync::same_envelope(
+            &draft,
+            &Draft {
+                to,
+                cc,
+                ..Default::default()
+            },
+        )
+    } else {
+        true
+    };
+    Ok(ReplyStart {
+        draft,
+        resumed: true,
+        recipients_changed,
+        other_reply: None,
+    })
+}
+
 pub fn begin_reply(
     m: &Mailbox,
     thread_id: String,
@@ -176,70 +283,7 @@ fn start(
             d.thread_id = None;
         } else {
             d.subject = prefix("Re", &mail.subject);
-            // An address may have belonged to this mailbox when the thread
-            // began. Avoid copying the new owner on replies to older mail.
-            let history = m.prior_primaries()?;
-            let before_rename = history.values().any(|until| mail.at <= *until);
-            let former = history.contains_key(&mail.from.to_ascii_lowercase());
-            let primary = mail.from.eq_ignore_ascii_case(&account.email);
-            // A recycled address can occur on either side of the rename.
-            // Trust this mailbox's outgoing copy even if the provider's
-            // Sent clock is ahead of the device clock at approval.
-            let authored = if sent || (primary && !before_rename) {
-                true
-            } else if primary || former {
-                m.sent_copy(mail)?
-            } else {
-                mine(account, &mail.from)
-            };
-            let historical = |addr: &str| {
-                (authored && addr.eq_ignore_ascii_case(&mail.from))
-                    || history
-                        .get(&addr.to_ascii_lowercase())
-                        .is_some_and(|until| mail.at <= *until)
-            };
-            // Without a Sent copy a self-cc from an earlier identity could
-            // be either direction. Leave addressing to the person replying.
-            let ambiguous = !authored
-                && historical(&mail.from)
-                && mail
-                    .to
-                    .iter()
-                    .chain(&mail.cc)
-                    .any(|a| a.eq_ignore_ascii_case(&mail.from));
-            d.to = if ambiguous {
-                String::new()
-            } else if authored {
-                mail.to
-                    .iter()
-                    .filter(|a| !mine(account, a) && !historical(a))
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            } else if mail.reply_to.is_empty() {
-                mail.from.clone()
-            } else {
-                mail.reply_to.clone()
-            };
-            if mode == Mode::ReplyAll && !ambiguous {
-                let mut cc = Vec::new();
-                for addr in mail.to.iter().chain(&mail.cc) {
-                    if !mine(account, addr)
-                        && !addr.eq_ignore_ascii_case(&sender)
-                        && !historical(addr)
-                        && !d
-                            .to
-                            .split(',')
-                            .any(|to| to.trim().eq_ignore_ascii_case(addr))
-                        && !cc
-                            .iter()
-                            .any(|other: &String| other.eq_ignore_ascii_case(addr))
-                    {
-                        cc.push(addr.clone())
-                    }
-                }
-                d.cc = cc.join(", ");
-            }
+            (d.to, d.cc) = reply_recipients(m, mail, &sender, sent, mode == Mode::ReplyAll)?;
             if resume {
                 other_reply = m.other_reply(&mail.thread_id)?;
             }

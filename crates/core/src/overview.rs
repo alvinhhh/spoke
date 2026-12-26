@@ -41,7 +41,55 @@ pub(super) struct Overview {
     searches: BTreeMap<String, String>,
 }
 
+impl DraftPage {
+    fn finish(
+        state: &State,
+        mut rows: Vec<DraftRow>,
+        limit: usize,
+        include_preview: bool,
+        cancel: &Cancel,
+    ) -> Result<Self> {
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        if include_preview {
+            for row in &mut rows {
+                check(cancel)?;
+                row.preview = state.store.mailbox(&row.account_id)?.draft_preview(row)?;
+            }
+        }
+        check(cancel)?;
+        Ok(Self { rows, more })
+    }
+
+    fn bounds(limit: Option<usize>, offset: Option<usize>) -> Result<(usize, usize)> {
+        let limit = limit.unwrap_or(100);
+        let offset = offset.unwrap_or(0);
+        if !(1..=200).contains(&limit) || offset > 10_000 {
+            return Err(Error::Invalid);
+        }
+        Ok((limit, offset))
+    }
+}
+
 impl State {
+    pub(super) fn thread_draft_page(
+        &self,
+        account: &str,
+        thread: &str,
+        include_preview: bool,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        cancel: &Cancel,
+    ) -> Result<DraftPage> {
+        let (limit, offset) = DraftPage::bounds(limit, offset)?;
+        check(cancel)?;
+        let rows = self
+            .store
+            .mailbox(account)?
+            .thread_draft_rows(thread, limit + 1, offset)?;
+        DraftPage::finish(self, rows, limit, include_preview, cancel)
+    }
+
     pub(super) fn draft_page(
         &self,
         account: Option<&str>,
@@ -50,11 +98,7 @@ impl State {
         offset: Option<usize>,
         cancel: &Cancel,
     ) -> Result<DraftPage> {
-        let limit = limit.unwrap_or(100);
-        let offset = offset.unwrap_or(0);
-        if !(1..=200).contains(&limit) || offset > 10_000 {
-            return Err(Error::Invalid);
-        }
+        let (limit, offset) = DraftPage::bounds(limit, offset)?;
         let mut rows = vec![];
         for m in self.boxes(account)? {
             check(cancel)?;
@@ -66,17 +110,8 @@ impl State {
                 .then_with(|| a.account_id.cmp(&b.account_id))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let more = rows.len() > offset + limit;
         rows.drain(..offset.min(rows.len()));
-        rows.truncate(limit);
-        if include_preview {
-            for row in &mut rows {
-                check(cancel)?;
-                row.preview = self.store.mailbox(&row.account_id)?.draft_preview(row)?;
-            }
-        }
-        check(cancel)?;
-        Ok(DraftPage { rows, more })
+        DraftPage::finish(self, rows, limit, include_preview, cancel)
     }
 
     pub(super) fn overview(

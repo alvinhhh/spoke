@@ -23,7 +23,7 @@ pub use outbox::{
     Delivery, DraftOutcome, DraftSync, DraftTrouble, EarlierSend, MissingCopy, Outbox, Reminder,
     ReplyHeaderCheck, SendOutcome, SenderOptions, UncertainSend,
 };
-pub use overview::{DraftRow, OtherReply};
+pub use overview::{DraftRow, OpenedThreadDraft, OtherReply};
 pub use query::{Filter, MatchField, MatchRange, SearchField, SearchMatch, View};
 use rand::TryRngCore;
 pub use readers::{InboxRead, InboxReaders, Matches};

@@ -237,7 +237,7 @@ function Test-EarlierSearchResult {
     Wait-Until 'the price of the earlier estimate in search' $StepSeconds {
         $script:ui.SearchQuote($false, $false, $true)
     }
-    $result = [string[]] ($quote + 'Found in an earlier message' + 'USD 800')
+    $result = [string[]] ($quote + 'Found in an earlier message' + 'USD 800' + 'Latest message: ' + 'USD 650')
     Wait-Until 'an earlier price identified in the Work result' $StepSeconds {
         $script:ui.ShowsParts($row, $result) -and $script:ui.RowAbsent($weekend)
     }

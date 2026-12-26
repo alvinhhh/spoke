@@ -13,7 +13,8 @@ public readonly record struct MatchRange([property: JsonRequired] int Start, [pr
 // latest message, so whatever comes from an older one has to say so.
 public sealed record SearchMatch([property: JsonRequired] string MessageId, [property: JsonRequired] long At,
     [property: JsonRequired] string Folder, [property: JsonRequired] bool Earlier, [property: JsonRequired] MatchField Field,
-    [property: JsonRequired] string Text, [property: JsonRequired] MatchRange[] Highlights, MatchRange? BodyRange = null)
+    [property: JsonRequired] string Text, [property: JsonRequired] MatchRange[] Highlights, MatchRange? BodyRange = null,
+    bool Quoted = false)
 {
     private bool Draft => Folder == "drafts";
     private string Place => Folder switch
@@ -27,7 +28,7 @@ public sealed record SearchMatch([property: JsonRequired] string MessageId, [pro
     // Every page brings a new array. A refresh must not take the same match for a changed row.
     public bool Equals(SearchMatch? other) => other is not null &&
         (MessageId, At, Folder, Earlier, Field, Text) == (other.MessageId, other.At, other.Folder, other.Earlier, other.Field, other.Text) &&
-        BodyRange == other.BodyRange && Highlights.SequenceEqual(other.Highlights);
+        BodyRange == other.BodyRange && Quoted == other.Quoted && Highlights.SequenceEqual(other.Highlights);
     public override int GetHashCode() => HashCode.Combine(MessageId, At, Text);
     public override string ToString() => "SearchMatch(<redacted>)";
 
@@ -46,10 +47,15 @@ public sealed record SearchMatch([property: JsonRequired] string MessageId, [pro
         return message.Body.AsSpan(hit.Start, hit.Length).SequenceEqual(Text.AsSpan(Highlights[0].Start, hit.Length)) ? hit : null;
     }
 
+    // Quoted text can be in the latest message but still describe an old offer.
+    public bool ShowsLatest(Row row) => row.Folder != "drafts" && (Earlier || Draft || Quoted) &&
+        !string.IsNullOrWhiteSpace(row.Preview) && (Field != MatchField.Provider || Flat(row.Preview) != Flat(Text));
+
     // What to know about the passage before reading it. Empty for the text of the latest message in the inbox.
     public string Context(DateTime today, CultureInfo culture) => string.Join(" · ", new[]
     {
-        Draft ? "Draft" : Earlier ? "Earlier" : "", Earlier ? Time(today, culture) : "", Place,
+        Draft ? "Draft" : Earlier ? "Earlier match" : "", Earlier ? Time(today, culture) : "", Place,
+        Quoted ? "Quoted text" : "",
         Field switch { MatchField.Subject => "Subject", MatchField.Sender => "From", MatchField.Recipients => "To", MatchField.Filename => "File", _ => "" }
     }.Where(s => s.Length > 0));
 
@@ -71,6 +77,7 @@ public sealed record SearchMatch([property: JsonRequired] string MessageId, [pro
         var where = Draft ? "Found in a draft" : Earlier ? "Found in an earlier message" : "Found in the latest message";
         if (Earlier) where += " from " + (Timeline.Local(At, culture)?.ToString("g", culture) ?? "an unknown date");
         if (Place != "") where += ", " + Place;
+        if (Quoted) where += ", quoted text";
         where += Field switch
         {
             MatchField.Subject => ", subject", MatchField.Sender => ", sender", MatchField.Recipients => ", recipients",

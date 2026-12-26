@@ -182,11 +182,11 @@ internal sealed partial class Workspace
         AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
         SetNote(note, notice);
         var content = Column(4);
-        content.Margin = new(0, 12, 0, 12 - OriginalGap);
+        content.Margin = new(0, 8, 0, 12 - OriginalGap);
         if (message != null)
         {
             content.Children.Add(Head(message, When(message.At)));
-            AddOriginalRecipients(content, message, compact: true);
+            content.Children.Add(OriginalDetails(message));
         }
         content.Children.Add(note);
         if (message != null)
@@ -205,15 +205,17 @@ internal sealed partial class Workspace
         if (inside && reading.Visibility == Visibility.Visible) Enter(reading);
     }
 
-    // Divides the height between the draft and the message it answers. The fields and at least six lines of the draft come first:
-    // room to type above a usual signature.
-    // If too little is left to read in, the message waits in its dialog. A short message leaves the rest to the draft.
+    // The fields and toolbar keep their measured height. Reserve at least four lines plus padding
+    // for typing. A long signature scrolls inside the box instead of pushing the controls out of view.
     private void FitOriginal()
     {
         if (composer is not Editing open) return;
-        double scale = display.TextScaleFactor, least = 144 * scale;
+        double scale = display.TextScaleFactor;
+        double least = Math.Max(120 * scale, Math.Ceiling(3 * open.Subject.ActualHeight));
         double fields = open.Layout.ActualHeight - open.Space.ActualHeight, room = readerPane.ActualHeight - fields;
-        double height = Math.Floor(Math.Min(room - least, room * 0.52));
+        // On a compact window allow the header and about eight lines before splitting the space
+        // evenly. The Auto row gives any unused height straight back to the draft.
+        double height = Math.Floor(Math.Min(room - least, Math.Max(224 * scale, room * 0.52)));
         open.Fits = open.Layout.ActualHeight > 0 && height >= 96 * scale;
         bool show = open.Fits && !open.Hidden && open.Answered != null && open.Session.Current.ThreadId != null;
 
@@ -233,7 +235,7 @@ internal sealed partial class Workspace
 
         // The text scrolls by itself while the fields leave it enough room. In a smaller window the whole form scrolls.
         double free = Math.Floor(open.Pane.ActualHeight - fields);
-        double most = free >= least - 1 ? free : Math.Max(160, open.Pane.ActualHeight);
+        double most = free >= (show ? least : 144 * scale) - 1 ? free : Math.Max(160, open.Pane.ActualHeight);
         if (Math.Abs(open.Body.MaxHeight - most) >= 1) open.Body.MaxHeight = most;
         // Larger text needs a taller box, but never one taller than the pane that scrolls it.
         double min = Math.Min(show ? least : 160 * scale, most);
@@ -316,14 +318,54 @@ internal sealed partial class Workspace
         return page;
     }
 
+    // Windows can hide the scrollbar even when the next paragraph or an attachment is below
+    // the fold. Put the full view beside the recipients, clear of the subject and editor.
+    private Grid OriginalDetails(Message message)
+    {
+        var row = new Grid { ColumnSpacing = 8 };
+        row.ColumnDefinitions.Add(new());
+        row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        if (OriginalRecipients(message, compact: true) is TextBlock recipients)
+        {
+            recipients.VerticalAlignment = VerticalAlignment.Center;
+            Place(row, recipients, 0);
+        }
+        var full = new HyperlinkButton
+        {
+            Content = "View full message", FontSize = 12, Padding = new(0), MinHeight = 0,
+            Visibility = Visibility.Collapsed
+        };
+        AutomationProperties.SetAcceleratorKey(full, "Ctrl+Shift+O");
+        ToolTipService.SetToolTip(full, Hint("View full message", "Ctrl+Shift+O"));
+        full.Click += async (_, _) => await Run(ShowOriginal);
+        Place(row, full, 0, 1);
+
+        // The reader is shared with the inbox and conversation. Observe it only while this
+        // original is on screen, including after returning from the conversation.
+        long token = 0;
+        void Update()
+        {
+            bool more = reading.ScrollableHeight > 0;
+            if (!more && full.FocusState != FocusState.Unfocused) Enter(reading);
+            full.Visibility = Shown(more);
+        }
+        row.Loaded += (_, _) =>
+        {
+            token = reading.RegisterPropertyChangedCallback(ScrollViewer.ScrollableHeightProperty, (_, _) => Update());
+            Update();
+        };
+        row.Unloaded += (_, _) => reading.UnregisterPropertyChangedCallback(ScrollViewer.ScrollableHeightProperty, token);
+        return row;
+    }
+
     // Show the addressing of the original email separately from the new
     // envelope. Never infer recipients from the draft's From address.
-    private static void AddOriginalRecipients(StackPanel content, Message message, bool compact)
+    private static TextBlock? OriginalRecipients(Message message, bool compact)
     {
         var lines = new List<string>();
         if (message.To.Length > 0) lines.Add("To " + string.Join(", ", message.To));
         if (message.Cc.Length > 0) lines.Add("Cc " + string.Join(", ", message.Cc));
-        if (lines.Count == 0) return;
+        if (lines.Count == 0) return null;
         var text = string.Join(compact ? "  ·  " : Environment.NewLine, lines);
         var addresses = Theme.Text(text, Theme.Secondary);
         if (compact)
@@ -334,7 +376,7 @@ internal sealed partial class Workspace
         }
         else addresses.TextWrapping = TextWrapping.Wrap;
         AutomationProperties.SetAutomationId(addresses, "OriginalRecipients");
-        content.Children.Add(addresses);
+        return addresses;
     }
 
     private ScrollViewer OriginalPage(ReplySource original, Func<bool> current)
@@ -342,7 +384,7 @@ internal sealed partial class Workspace
         var message = original.Message;
         var content = Column(4, Theme.Text(Named(message.Subject), Theme.Strong), ModelText("From " + Sender(message)),
             Theme.Text(When(message.At), Theme.Secondary));
-        AddOriginalRecipients(content, message, compact: false);
+        if (OriginalRecipients(message, compact: false) is TextBlock recipients) content.Children.Add(recipients);
         if (original.NewerNotice.Length > 0) content.Children.Add(Theme.Text(original.NewerNotice));
         AddText(content, message, current);
         return SourcePage(content, "Original message");

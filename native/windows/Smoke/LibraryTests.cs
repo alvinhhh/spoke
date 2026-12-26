@@ -765,18 +765,26 @@ internal static class LibraryTests
         That(old is { MessageId: "q1", Earlier: true, Field: MatchField.Body, Informative: true } && source?.Id == "q1" && source.At == old.At,
             "The first estimate is the earlier message");
         That(old.Pieces(4)[1] == "800" && string.Concat(old.Pieces(4)) == old.Text && !old.Text.Contains("650"), "Its passage shows only its own price");
+        That(old.ShowsLatest(row) && row.Preview.Contains("650"), "Keep the current quote visible above the estimate");
+        That((old with { Folder = "drafts", Earlier = false }).ShowsLatest(row) &&
+            !old.ShowsLatest(row with { Folder = "drafts" }), "Only a delivered message can be shown above a matching draft");
         var first = messages.Single(m => m.Id == "q1");
         That(old.InBody(Quote, first) is MatchRange hit && first.Body.Substring(hit.Start, hit.Length) == "800" &&
             old.InBody(Quote, first with { Body = first.Body.Replace("800", "650") }) == null &&
             old.InBody(Quote, first with { At = first.At + 1 }) == null &&
             old.InBody(Quote, first with { AccountId = "personal" }) == null &&
             (old with { BodyRange = new(int.MaxValue, 3) }).InBody(Quote, first) == null, "Highlight only the unchanged earlier amount");
-        That(old.Context(DateTime.Today, CultureInfo.InvariantCulture).StartsWith("Earlier · "), "It says that it is earlier");
+        That(old.Context(DateTime.Today, CultureInfo.InvariantCulture).StartsWith("Earlier match · "), "It says that it is earlier");
         That(old.Source(new("personal", "quote"), messages) == null && old.Source(new("work", "visit"), messages) == null &&
             old.Source(Quote, messages.Select(m => m with { Folder = "drafts" })) == null, "Never another account, conversation or a draft");
         That(await Hit("800") == estimate, "A refresh of the same search changes no row");
 
         var corrected = (await Hit("650")).SearchMatch!;
+        var quoted = corrected with { Quoted = true };
+        That(quoted != corrected && !corrected.ShowsLatest(row) && quoted.ShowsLatest(row) &&
+            quoted.Context(DateTime.Today, CultureInfo.InvariantCulture) == "Quoted text" &&
+            quoted.Spoken(CultureInfo.InvariantCulture).Contains(", quoted text"), "Identify history quoted inside the newest message");
+        That(!(old with { Field = MatchField.Provider, Text = row.Preview }).ShowsLatest(row), "Never repeat the provider status as a preview");
         That(corrected is { Earlier: false, Field: MatchField.Body } && corrected.MessageId == latest.Id && corrected.Pieces(4)[1] == "650" &&
             !corrected.Text.Contains("800") && corrected.Context(DateTime.Today, CultureInfo.InvariantCulture) == "", "The correction is the latest message");
         var file = (await Hit("file:print")).SearchMatch!;
@@ -821,9 +829,9 @@ internal static class LibraryTests
 
         var match = Match("Text", new MatchRange(0, 4));
         string Label(SearchMatch m) => m.Context(today, culture);
-        That(Label(match with { At = At(today.AddHours(9)) }) == "Earlier · 09:00", "Today needs only the time");
-        That(Label(match with { At = At(today.AddDays(-3).AddHours(9)), Folder = "sent" }) == "Earlier · Mon 09:00 · Sent", "This week names the day");
-        That(Label(match with { At = At(today.AddDays(-30)), Field = MatchField.Sender }) == "Earlier · Aug 25 · From", "Older mail has a date");
+        That(Label(match with { At = At(today.AddHours(9)) }) == "Earlier match · 09:00", "Today needs only the time");
+        That(Label(match with { At = At(today.AddDays(-3).AddHours(9)), Folder = "sent" }) == "Earlier match · Mon 09:00 · Sent", "This week names the day");
+        That(Label(match with { At = At(today.AddDays(-30)), Field = MatchField.Sender }) == "Earlier match · Aug 25 · From", "Older mail has a date");
         That(Label(match with { Earlier = false, Folder = "archive", Field = MatchField.Filename }) == "Archive · File", "The latest message has its time in the row");
         That(Label(match with { At = At(today.AddHours(9)), Folder = "drafts" }) == "Draft · 09:00", "A draft is not earlier mail");
         That(match.Spoken(culture).StartsWith("Found in an earlier message from ") && match.Spoken(culture).EndsWith(": Text"), "Say where it was found first");

@@ -388,12 +388,11 @@ internal sealed partial class Workspace
             string scope = AccountId is string id ? labels.GetValueOrDefault(id, Owner(id).Email)
                 : accounts.Length == 1 ? accounts[0].Email : "All accounts";
             string address = AccountId is string selected ? Owner(selected).Email : scope;
-            if (searchScope.Text != scope) searchScope.Text = scope;
             if (searching) ShowGuideKeys(HasFocus(search));
             AutomationProperties.SetItemStatus(menu, current.Name + ", " + address);
             ToolTipService.SetToolTip(menu, address);
             mailboxNote.Text = sample ? scope + " · Sample" : address;
-            ShowMailboxNote();
+            UpdateMailboxScope();
             if (MailShown) Title = current.Name + " - Spoke";
             if (today != DateTime.Today) archived = null;
             today = DateTime.Today;
@@ -526,8 +525,7 @@ internal sealed partial class Workspace
                 var time = at is DateTime sent ? Timeline.Time(sent, today, culture) : "";
                 var match = row.SearchMatch is { Informative: true } found ? found : null;
                 // A passage from the latest message takes the place of its preview. An older one goes below it.
-                var preview = match is { Earlier: false } ? "" : Flat(row.Preview);
-                if (match is { Field: MatchField.Provider, Earlier: true } && preview == Flat(match.Text)) preview = "";
+                var preview = match == null || match.ShowsLatest(row) ? Flat(row.Preview) : "";
                 entries.Add(new(row, (row.AccountId, row.ThreadId), row.Key, heading, Flat(row.Sender),
                     (row.HasDraft ? "Draft · " : "") + Named(row.Subject), preview, time,
                     row.Unread, row.Starred, row.HasAttachments, Match: match, Context: match?.Context(today, culture) ?? ""));
@@ -661,7 +659,7 @@ internal sealed partial class Workspace
         private readonly TextBlock? preview;
         private readonly bool below;
         private readonly TextRun? title, detail;
-        private TextBlock? match;
+        private TextBlock? match, latest;
         public const string Passage = "SearchPassage";
         private double scale, inset;
         private bool? compact, bold, files, starred, showMailbox, showPreview;
@@ -680,6 +678,7 @@ internal sealed partial class Workspace
             // passage and padding even when it comes back for ordinary mail.
             inset = cell.Padding.Top;
             match = cell.Children.OfType<TextBlock>().FirstOrDefault(line => line.Name == Passage);
+            if (match != null) latest = cell.Children.OfType<TextBlock>().FirstOrDefault(line => line.Name == "LatestPreview");
             preview = cell.FindName("Preview") as TextBlock;
             below = preview != null && cell.ColumnDefinitions.Count == 5;
             if (preview == null)
@@ -698,6 +697,7 @@ internal sealed partial class Workspace
                 if (match is { Visibility: Visibility.Visible })
                 {
                     match.Visibility = Visibility.Collapsed;
+                    HideLatest();
                     foreach (var run in match.Inlines.OfType<TextRun>()) run.Text = "";
                 }
                 return false;
@@ -722,11 +722,39 @@ internal sealed partial class Workspace
                     Place(cell, match, 1, Grid.GetColumn(subject), cell.ColumnDefinitions.Count - Grid.GetColumn(subject));
                 }
             }
+            // Only allocate an extra line for a result where the excerpt
+            // could be mistaken for what the sender most recently said.
+            if (entry.Preview.Length > 0)
+            {
+                if (latest == null)
+                {
+                    var position = Grid.GetRow(match);
+                    cell.RowDefinitions.Add(new() { Height = GridLength.Auto });
+                    latest = new TextBlock
+                    {
+                        Name = "LatestPreview", Style = Theme.Get<Style>("RowNoteStyle"),
+                        TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.WordEllipsis,
+                        Margin = new(0, 2, 0, 0)
+                    };
+                    Place(cell, latest, position, Grid.GetColumn(match), Grid.GetColumnSpan(match));
+                    Grid.SetRow(match, position + 1);
+                }
+                latest.Text = "Latest · " + entry.Preview;
+                latest.Visibility = Visibility.Visible;
+            }
+            else HideLatest();
             match.Visibility = Visibility.Visible;
             ((TextRun)match.Inlines[0]).Text = entry.Context.Length > 0 ? entry.Context + "  " : "";
             var pieces = found.Pieces(match.Inlines.Count / 2 - 1);
             for (int i = 0; i < pieces.Length; i++) ((TextRun)match.Inlines[i + 1]).Text = pieces[i];
             return true;
+        }
+
+        private void HideLatest()
+        {
+            if (latest is not { Visibility: Visibility.Visible }) return;
+            latest.Visibility = Visibility.Collapsed;
+            latest.Text = "";
         }
 
         public void Bind(Grid cell, Entry entry, string label, double labelWidth, bool multiple, bool dense, double textScale, DataTemplate template)
@@ -757,6 +785,9 @@ internal sealed partial class Workspace
                 {
                     double space = below || dense ? 6 : 10;
                     cell.Padding = new(0, space, 0, space);
+                    // One narrow line can end just before the fact that matters.
+                    // Allow two in every standard row, so selection never moves the list.
+                    if (!below) (preview.TextWrapping, preview.MaxLines) = dense ? (TextWrapping.NoWrap, 1) : (TextWrapping.Wrap, 2);
                     compact = dense;
                 }
                 subject.Text = entry.Subject + entry.CountSuffix;
@@ -779,7 +810,7 @@ internal sealed partial class Workspace
                 inset = room;
             }
             title!.Text = entry.Subject;
-            detail!.Text = entry.CountSuffix + (entry.Preview.Length > 0 ? "  " + entry.Preview : "");
+            detail!.Text = entry.CountSuffix + (!matched && entry.Preview.Length > 0 ? "  " + entry.Preview : "");
         }
     }
 

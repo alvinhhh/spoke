@@ -41,7 +41,7 @@ internal sealed partial class Workspace
     private readonly Divider readerDivider = new() { Visibility = Visibility.Collapsed };
     private readonly ScrollViewer settings = new() { Visibility = Visibility.Collapsed, IsTabStop = true };
     private readonly TextBlock heading = Theme.Text("Inbox", Theme.Heading), mailboxNote = Theme.Text("", Theme.Secondary);
-    private readonly TextBlock searchScope = Theme.Text("", Theme.Secondary);
+    private readonly TextBlock chooserScope = Theme.Text("", Theme.Secondary);
     private readonly MenuFlyout folders = new() { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
     private readonly CommandBar tools = Toolbar();
     private Button menu = null!, outbox = null!, shortcuts = null!;
@@ -53,6 +53,7 @@ internal sealed partial class Workspace
     // Panes: list and message side by side. Detail: otherwise, the message is on screen and not the list.
     private bool panes, detail;
     private (double Width, double TextScale) arrangedAt;
+    private bool multipleMailboxes;
 
     private string? AccountId => accounts.Length > 1 ? chosen : null;
     private IEnumerable<Account> Scope => accounts.Where(a => AccountId == null || a.Id == AccountId);
@@ -141,13 +142,15 @@ internal sealed partial class Workspace
         var arrow = Theme.Icon("\uE70D");
         arrow.FontSize = 12;
         arrow.VerticalAlignment = VerticalAlignment.Center;
-        var location = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 9 };
-        location.Children.Add(heading);
-        location.Children.Add(searchScope);
-        location.Children.Add(arrow);
-        searchScope.Visibility = Visibility.Collapsed;
-        searchScope.TextTrimming = TextTrimming.CharacterEllipsis;
-        mailboxNote.TextTrimming = TextTrimming.CharacterEllipsis;
+        var location = new Grid { ColumnSpacing = 9 };
+        location.ColumnDefinitions.Add(new());
+        location.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        var caption = new StackPanel();
+        caption.Children.Add(heading);
+        caption.Children.Add(chooserScope);
+        Place(location, caption, 0);
+        Place(location, arrow, 0, 1);
+        chooserScope.Visibility = Visibility.Collapsed;
         menu = new Button
         {
             Content = location, Style = Theme.Get<Style>(Theme.Subtle), Flyout = folders,
@@ -161,8 +164,12 @@ internal sealed partial class Workspace
         shortcuts.Content = command;
         Name(shortcuts, "Commands and shortcuts", "Ctrl+K");
         folders.Opening += (_, _) => FillFolders();
-        foreach (var note in new[] { heading, mailboxNote, searchScope })
-            (note.TextWrapping, note.VerticalAlignment) = (TextWrapping.NoWrap, VerticalAlignment.Center);
+        foreach (var note in new[] { heading, mailboxNote, chooserScope })
+        {
+            note.TextWrapping = TextWrapping.NoWrap;
+            note.TextTrimming = TextTrimming.CharacterEllipsis;
+            note.VerticalAlignment = VerticalAlignment.Center;
+        }
         outbox = Action("", () => Go(Kind.Outbox), quiet: true);
         outbox.Visibility = Visibility.Collapsed;
         find = Command("Search", "\uE721", "/", OpenSearch);
@@ -173,6 +180,8 @@ internal sealed partial class Workspace
             Command("Refresh", "\uE72C", "F5", Refresh), Command("Search filters…", "\uE71C", "", ChooseFilters),
             Command("Commands and shortcuts", "\uE765", "Ctrl+K", Palette), Command("Settings", "\uE713", "", ShowSettings)
         ]);
+        toolbar.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        toolbar.RowDefinitions.Add(new() { Height = GridLength.Auto });
         toolbar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         toolbar.ColumnDefinitions.Add(new());
         toolbar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -391,8 +400,6 @@ internal sealed partial class Workspace
         toolbar.Margin = new(side + (searching ? 4 : 20), 0, side, 0);
         double units = (width - 2 * side) / scale;
         shortcuts.Visibility = Shown(units >= 760);
-        searchScope.MaxWidth = Math.Clamp(units - 456, 68, 172) * scale;
-        searchScope.Visibility = Shown(searching && units >= 545);
         tools.Visibility = Shown(!searching || units >= 545);
         guide.Margin = new(side, 0, side, 0);
         bool showGuide = look.ShowShortcuts && (searching || place == Inbox) && units >= 480;
@@ -415,14 +422,53 @@ internal sealed partial class Workspace
         UseLayout(look.Layout(units));
         if (moveFocus && listPane.Visibility == Visibility.Visible && MailShown && dialog == null)
             FocusList(tryRealized: true);
-        // Each unified row already names the account. Avoid a clipped “All…”
-        // alongside the folder when the split divider leaves very little room.
-        ShowMailboxNote();
+        ArrangeMailbox(units, scale);
+        UpdateMailboxScope();
     }
 
-    private void ShowMailboxNote() =>
-        mailboxNote.Visibility = Shown(AccountId != null || accounts.Length < 2 ||
-            listPane.ActualWidth >= 485 * display.TextScaleFactor);
+    private void ArrangeMailbox(double units, double scale)
+    {
+        multipleMailboxes = accounts.Length > 1;
+        bool stacked = multipleMailboxes && !searching && units < 485;
+        // Keep the same keyboard stop. In a split pane the account fits under
+        // the folder, even when there is no room for a separate address.
+        mailboxNote.Visibility = Shown(!stacked);
+        chooserScope.Visibility = Shown(stacked || searching && (multipleMailboxes || units >= 545));
+        heading.MaxWidth = stacked ? 120 * scale : double.PositiveInfinity;
+        // Reserve the caption, chevron, padding and gaps before fitting icons.
+        tools.IsDynamicOverflowEnabled = stacked;
+        tools.MaxWidth = stacked ? Math.Max(44, (units - 120) * scale - 72) : double.PositiveInfinity;
+
+        // Give the input the full line when sharing it with the chooser would
+        // leave little space after the filter and Cancel buttons.
+        bool below = searching && multipleMailboxes && units < 340;
+        Position(title, stacked); // Only the pending Outbox button can remain.
+        Position(finder, below);
+        double reserve = units >= 545 ? 456 : 270;
+        chooserScope.MaxWidth = (stacked ? 120 : below ? 172 : Math.Clamp(units - reserve, 68, 172)) * scale;
+
+        static void Position(Grid item, bool secondLine)
+        {
+            Grid.SetRow(item, secondLine ? 1 : 0);
+            Grid.SetColumn(item, secondLine ? 0 : 1);
+            Grid.SetColumnSpan(item, secondLine ? 3 : 1);
+        }
+    }
+
+    private void UpdateMailboxScope()
+    {
+        // A reload can add or remove an account without resizing the pane.
+        if (multipleMailboxes != (accounts.Length > 1) && listPane.ActualWidth > 0)
+        {
+            double scale = display.TextScaleFactor;
+            ArrangeMailbox((listPane.ActualWidth - 2 * toolbar.Margin.Right) / scale, scale);
+        }
+        if (chooserScope.Visibility != Visibility.Visible) return;
+        string scope = AccountId is string id ? compactLabels.GetValueOrDefault(id) ?? accounts.FirstOrDefault(a => a.Id == id)?.Email ?? "Account unavailable"
+            : accounts.Length == 1 ? accounts[0].Email : "All accounts";
+        if (!searching && sample) scope += " · Sample";
+        if (chooserScope.Text != scope) chooserScope.Text = scope;
+    }
 
     private static Visibility Shown(bool visible) => visible ? Visibility.Visible : Visibility.Collapsed;
 

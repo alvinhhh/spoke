@@ -16,7 +16,7 @@ internal sealed partial class Workspace
 {
     private sealed record Editing(DraftSession Session, Account Account, Entry? Origin, ScrollViewer Pane, Grid Layout, TextBox Body,
         StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote,
-        Border Space, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, Action<bool> ShowHistory, TextBlock State,
+        Border Space, TextBox Subject, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, Action<bool> ShowHistory, TextBlock State,
         InfoBar FileProgress)
     {
         public Control? FileWarning { get; set; }
@@ -510,7 +510,7 @@ internal sealed partial class Workspace
         space.SizeChanged += (_, _) => FitOriginal();
         AutomationProperties.SetName(pane, "Message editor");
         var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote,
-            space, NameOriginal, NameConversation, ShowHistory, state, fileProgress);
+            space, subject, NameOriginal, NameConversation, ShowHistory, state, fileProgress);
         // Follow the original in both visual and keyboard order. The editor gets focus on open.
         Grid.SetRow(pane, 2);
         readerPane.Children.Insert(readerPane.Children.IndexOf(edge), pane);

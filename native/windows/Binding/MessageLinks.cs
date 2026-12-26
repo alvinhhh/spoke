@@ -122,9 +122,19 @@ public readonly struct MessageLinks : IEquatable<MessageLinks>
 
     // Formatting and link ranges are independent. Split at either boundary without
     // changing the UTF-16 offsets used by selection and search highlights.
-    public static IEnumerable<(string Text, int Style, int? LinkIndex)> ReaderParts(Message message, bool allowLinks)
+    public static IEnumerable<(string Text, int Style, int? LinkIndex)> ReaderParts(Message message, bool allowLinks) =>
+        ReaderParts(message, allowLinks, out _);
+
+    // Share this rendering decision with the review button. Clicks still validate independently.
+    public static IEnumerable<(string Text, int Style, int? LinkIndex)> ReaderParts(Message message, bool allowLinks, out bool canReview)
     {
         var links = allowLinks ? Validate(message, 0)?.Ranges : null;
+        canReview = links != null;
+        return ReaderParts(message, links);
+    }
+
+    private static IEnumerable<(string Text, int Style, int? LinkIndex)> ReaderParts(Message message, List<Occurrence>? links)
+    {
         int offset = 0, index = 0;
         foreach (var (text, style) in message.BodyParts())
         {

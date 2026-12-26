@@ -801,13 +801,13 @@ internal sealed partial class Workspace
             privacy.TextWrapping = TextWrapping.Wrap;
             yield return privacy;
         }
-        row.Body = BodyText(message, composer == null ? row : null);
+        row.Body = BodyText(message, composer == null ? row : null, out bool canReview);
         UpdateHighlight(row);
         yield return row.Body;
         if (composer == null && !sample && shown?.Thread is ThreadKey key && message.Labels.Contains("spoke:body-unavailable") &&
             Scope.FirstOrDefault(a => a.Id == key.AccountId) is Account owner && Mail.CanLoadMessage(owner, key, message))
             yield return LoadMessageAction(row, key);
-        if (composer == null && message.Folder != "drafts" && MessageLinks.CanReview(message))
+        if (composer == null && canReview)
             yield return ReviewLinksButton(row);
         foreach (var attachment in AttachmentRows(message)) yield return attachment;
     }
@@ -875,7 +875,9 @@ internal sealed partial class Workspace
     }
 
     // Keep one selectable body. The original shown in a composer has no review actions.
-    private TextBlock BodyText(Message message, Letter? row = null)
+    private TextBlock BodyText(Message message) => BodyText(message, null, out _);
+
+    private TextBlock BodyText(Message message, Letter? row, out bool canReview)
     {
         var body = Theme.Text("");
         body.IsTextSelectionEnabled = true;
@@ -884,7 +886,7 @@ internal sealed partial class Workspace
         FontFamily? code = null, quote = null;
         Hyperlink? link = null;
         int? previous = null;
-        foreach (var (text, style, index) in MessageLinks.ReaderParts(message, row != null))
+        foreach (var (text, style, index) in MessageLinks.ReaderParts(message, row != null, out canReview))
         {
             if (index == null && style == 0 && text == message.Body)
             {

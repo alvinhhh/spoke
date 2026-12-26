@@ -640,7 +640,7 @@ internal static class LibraryTests
         catch (OperationCanceledException) { }
         await Fails("unauthorized", () => { vault.Load("../a"); return Task.CompletedTask; });
         That(vault.LoadAppearance() == new Appearance(), "One list is the default");
-        That(vault.LoadAppearance().ShowShortcuts, "The inbox shows keyboard shortcuts by default");
+        That(!vault.LoadAppearance().ShowShortcuts, "The shortcut guide is opt-in");
         vault.SaveAppearance(new(ReadingPane: true, ListShare: 0.4, Compact: true, ShowShortcuts: false));
         That(vault.LoadAppearance() == new Appearance(true, 0.4, true, false), "Density, layout and shortcut preference survive reopening");
         That(!Directory.EnumerateFiles(root).Any(f => Path.GetFileName(f).Count(c => c == '.') > 1), "No temporary files are left");

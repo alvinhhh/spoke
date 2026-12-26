@@ -11,6 +11,7 @@ internal static class MessageLinksTests
     [
         ("reader links use literal UTF-16 body ranges", Literal),
         ("inline review preserves formatting and selects one original link", InlineReview),
+        ("reader ranges and review availability share message eligibility", ReaderAvailability),
         ("repeated links retain their original review actions", RepeatedReview),
         ("repeated links have a separate message-wide limit", RepeatLimit),
         ("invalid link metadata leaves mail inert", Malformed),
@@ -61,7 +62,9 @@ internal static class MessageLinksTests
                 new(next - 3, second.Length + 4, BodyRun.Monospace)
             ]
         };
-        var parts = MessageLinks.ReaderParts(message, true).ToArray();
+        var rendering = MessageLinks.ReaderParts(message, true, out bool canReview);
+        That(canReview, "Review availability is ready before body enumeration");
+        var parts = rendering.ToArray();
         That(string.Concat(parts.Select(p => p.Text)) == body &&
             parts.SelectMany(p => Enumerable.Repeat(p.Style, p.Text.Length)).SequenceEqual(
                 message.BodyParts().SelectMany(p => Enumerable.Repeat(p.Style, p.Text.Length))),
@@ -71,7 +74,8 @@ internal static class MessageLinksTests
         Array.Fill(expected, 1, next, second.Length);
         That(parts.SelectMany(p => Enumerable.Repeat(p.LinkIndex, p.Text.Length)).SequenceEqual(expected),
             "Only supplied ranges are clickable, including one link split across styles");
-        That(MessageLinks.ReaderParts(message, false).All(p => p.LinkIndex == null), "Keep composer originals inert");
+        var original = MessageLinks.ReaderParts(message, false, out bool originalCanReview);
+        That(!originalCanReview && original.All(p => p.LinkIndex == null), "Keep composer originals inert");
         That(MessageLinks.ReviewIndices(message).SequenceEqual(new[] { 0, 1 }) &&
             MessageLinks.ReviewIndices(message, 0).Single() == 0 &&
             MessageLinks.ReviewIndices(message, 1).Single() == 1 &&
@@ -83,6 +87,24 @@ internal static class MessageLinksTests
         var single = Read(Url, new[] { Link(Url) }) with { BodyRuns = [new(0, -1, BodyRun.Bold)] };
         That(MessageLinks.ReaderParts(single, true).Single() == (Url, 0, 0),
             "A whole-body URL stays clickable with invalid formatting");
+        return Task.CompletedTask;
+    }
+
+    private static Task ReaderAvailability()
+    {
+        var valid = Read(Url, new[] { Link(Url) });
+        Message[] unavailable =
+        [
+            Read(Url), valid with { Folder = "drafts" }, valid with { Labels = ["spoke:body-unavailable"] },
+            valid with { AccountId = "" }, valid with { ThreadId = "" }, valid with { Id = "" },
+            valid with { Revision = "" }
+        ];
+        foreach (var message in unavailable)
+        {
+            var parts = MessageLinks.ReaderParts(message, true, out bool canReview).ToArray();
+            That(!canReview && parts.All(p => p.LinkIndex == null) && string.Concat(parts.Select(p => p.Text)) == Url,
+                "Ineligible messages retain their full body without inline or overview actions");
+        }
         return Task.CompletedTask;
     }
 
@@ -98,11 +120,11 @@ internal static class MessageLinksTests
             Repeated(Url, a, new[] { c, last }), Repeated(second, b, new[] { d })
         });
         var message = Decode(e) with { BodyRuns = [new(c + 2, 5, BodyRun.Bold)] };
-        var parts = MessageLinks.ReaderParts(message, true).ToArray();
+        var parts = MessageLinks.ReaderParts(message, true, out bool canReview).ToArray();
         var expected = new int?[body.Length];
         foreach (int start in new[] { a, c, e }) Array.Fill(expected, 0, start, Url.Length);
         foreach (int start in new[] { b, d }) Array.Fill(expected, 1, start, second.Length);
-        That(string.Concat(parts.Select(p => p.Text)) == body &&
+        That(canReview && string.Concat(parts.Select(p => p.Text)) == body &&
             parts.SelectMany(p => Enumerable.Repeat(p.LinkIndex, p.Text.Length)).SequenceEqual(expected) &&
             parts.Any(p => p.LinkIndex == 0 && p.Style == BodyRun.Bold && p.Text == Url.Substring(2, 5)),
             "Mark interleaved UTF-16 ranges across formatting and leave the unlisted copy plain");
@@ -144,9 +166,10 @@ internal static class MessageLinksTests
     private static void Inert(string body, object field)
     {
         var message = Read(body, field);
-        That(message.Body == body && !MessageLinks.CanReview(message) && MessageLinks.Resolve(message, message, 0) == null &&
+        var parts = MessageLinks.ReaderParts(message, true, out bool canReview).ToArray();
+        That(message.Body == body && !canReview && !MessageLinks.CanReview(message) && MessageLinks.Resolve(message, message, 0) == null &&
             MessageLinks.ReviewIndices(message).Length == 0 && MessageLinks.ReviewIndices(message, 0).Length == 0 &&
-            MessageLinks.ReaderParts(message, true).All(p => p.LinkIndex == null),
+            parts.All(p => p.LinkIndex == null) && string.Concat(parts.Select(p => p.Text)) == body,
             "Malformed metadata must leave the entire body readable without actions");
     }
 
@@ -236,6 +259,8 @@ internal static class MessageLinksTests
         string body = Url + " " + Url + "2";
         var reviewed = Read(body, new[] { Link(Url) });
         var fresh = Read(body, new[] { Link(Url) });
+        var parts = MessageLinks.ReaderParts(reviewed, true, out bool canReview).ToArray();
+        That(canReview && parts.Any(p => p.LinkIndex == 0), "Render review actions before the message changes");
         That(reviewed.WebLinks.Equals(fresh.WebLinks) && MessageLinks.Resolve(reviewed, fresh, 0) != null,
             "A fresh decode of the same link retains selection");
         Message[] changed =

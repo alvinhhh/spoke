@@ -187,6 +187,30 @@ function Hide-InboxMailboxes {
     }
 }
 
+function Switch-InboxMailbox([string] $Current, [string] $Target) {
+    Wait-Until "the $Current mailbox switcher" $StepSeconds { $script:ui.Press($Current) }
+    # A WinUI radio menu item exposes a toggle or selection pattern depending on the runtime.
+    Wait-Until "the mailbox choice $Target" $StepSeconds {
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($script:app.MainWindowHandle)
+        $filter = [System.Windows.Automation.AndCondition]::new(
+            [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem),
+            [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $Target))
+        try {
+            $item = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $filter)
+            if (-not $item -or $item.Current.IsOffscreen -or -not $item.Current.IsEnabled -or $item.Current.ProcessId -ne $script:app.Id) { return $false }
+            $operation = $null
+            if ($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref] $operation)) { $operation.Invoke() }
+            elseif ($item.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref] $operation)) { $operation.Toggle() }
+            else {
+                $item.SetFocus()
+                if (-not $item.Current.HasKeyboardFocus) { return $false }
+                [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+            }
+            return $true
+        } catch [System.Windows.Automation.ElementNotAvailableException] { return $false }
+    }
+}
+
 function Test-InboxSidebars {
     Wait-Until 'the mailbox sidebar beside the inbox' $StepSeconds {
         $script:ui.Shows($button, 'Hide mailbox sidebar') -and $script:ui.Absent($button, 'Show mailbox sidebar') -and
@@ -237,12 +261,12 @@ function Test-InboxSidebars {
         $script:ui.Absent($button, 'Show mailbox sidebar') -and $script:ui.Shows($button, 'Hide mailbox sidebar')
     }
 
-    Wait-Until 'the personal mailbox button' $StepSeconds { $script:ui.Press('alex@harbor.example') }
+    Switch-InboxMailbox 'All accounts' 'alex@harbor.example'
     Wait-Until 'the personal inbox without the work quote' $StepSeconds {
         $script:ui.RowAbsent($quote) -and $script:ui.RowSelected($weekend) -and $script:ui.FocusedQuote($false, $weekend)
     }
     if (-not $folded) { Assert-ContactHistory -Personal }
-    Wait-Until 'the All accounts button' $StepSeconds { $script:ui.Press('All accounts') }
+    Switch-InboxMailbox 'alex@harbor.example' 'All accounts'
     Assert-SampleInbox $StepSeconds
     Wait-Until 'the unified inbox with the work quote selected and focused' $StepSeconds {
         $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample')) -and
@@ -787,7 +811,7 @@ try {
     $script:ui.Maximize()
     Wait-Until 'the sample inbox button' $StepSeconds { $script:ui.Press('Try sample inbox') }
     Assert-SampleInbox $StepSeconds
-    Wait-Until 'inbox keyboard shortcuts' $StepSeconds { $script:ui.Shows($button, 'Hide keyboard shortcuts') }
+    Wait-Until 'the uncluttered inbox with the shortcut bar off' $StepSeconds { $script:ui.Absent($button, 'Hide keyboard shortcuts') }
     Wait-Until 'the command palette outside the overflow menu' $StepSeconds {
         $script:ui.Shows($button, 'Commands and shortcuts')
     }
@@ -799,6 +823,13 @@ try {
     }
     Test-InboxSidebars
     Write-Output 'Passed: Ctrl+B and Ctrl+period toggle the sidebars, J and K show mailbox-specific history and All accounts restores the work quote.'
+    Send-SpokeKeys '^k' -OnRow $quote
+    Send-SpokeKeys 'show shortcut bar' -InPalette
+    Wait-Until 'Show shortcut bar in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Show shortcut bar'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Wait-Until 'inbox keyboard shortcuts' $StepSeconds { $script:ui.Shows($button, 'Hide keyboard shortcuts') }
     Test-SearchAndReturn
     Wait-Until 'the list shortcut guide after closing search' $StepSeconds { $script:ui.Shows($text, 'Archive') }
     Wait-Until 'the control to hide the shortcuts' $StepSeconds { $script:ui.Press('Hide keyboard shortcuts') }

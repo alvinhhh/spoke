@@ -28,7 +28,7 @@ internal sealed partial class Workspace
         public string? PresentedEmail;
         public ContactProfile? Profile;
         public FollowUp[]? Reminders;
-        public bool Editable, ShowReply;
+        public bool Editable;
     }
 
     private FrameworkElement MakeContextSidebar(Action collapse)
@@ -118,8 +118,7 @@ internal sealed partial class Workspace
         {
             if (ReferenceEquals(current.Row, row))
             {
-                if (current.Reminders != null && (current.Editable != (Conversation == row.Key) ||
-                    current.ShowReply != (!panes && !detail))) DrawContact(current);
+                if (current.Reminders != null && current.Editable != (Conversation == row.Key)) DrawContact(current);
                 return;
             }
             // Replacing a name-only list row (e.g. a flag change) is not
@@ -223,7 +222,6 @@ internal sealed partial class Workspace
 
         var rows = Targets;
         visit.Editable = rows is [{ Thread: ThreadKey key }] && key == visit.Row.Key;
-        visit.ShowReply = !panes && !detail;
         if (visit.Reminders is { Length: > 0 } reminders)
         {
             content.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle"), Margin = new(8, 0, 8, 0) });
@@ -244,49 +242,7 @@ internal sealed partial class Workspace
             foreach (var item in sender.Recent) history.Children.Add(ContactHistoryRow(visit, item));
             content.Children.Add(history);
         }
-        if (visit.Editable && visit.Profile != null)
-        {
-            var actions = Column(0);
-            if (visit.ShowReply)
-                actions.Children.Add(Shortcut(ReplyLabel(rows), "\uE97A", "R", () => Compose(ComposeMode.Reply)));
-            actions.Children.Add(Shortcut("Summarize", "\uE8D2", "", Summarize));
-            content.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle"), Margin = new(8, 0, 8, -7) });
-            content.Children.Add(actions);
-        }
         contactScroll.Content = content;
-
-        Button Shortcut(string label, string glyph, string keyHint, Func<Task> invoke)
-        {
-            var button = Action(label, () =>
-            {
-                // Ctrl+arrow may have moved focus without changing the selected conversation.
-                if (!OnContact(visit) || Conversation != visit.Row.Key || visit.Profile == null) return Task.CompletedTask;
-                CloseSidebarOverlays();
-                return invoke();
-            }, quiet: true);
-            var line = new Grid { ColumnSpacing = 9 };
-            line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            line.ColumnDefinitions.Add(new());
-            line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            var icon = Theme.Icon(glyph);
-            icon.FontSize = 15;
-            Place(line, icon, 0);
-            var text = Theme.Text(label);
-            text.TextTrimming = TextTrimming.CharacterEllipsis;
-            text.TextWrapping = TextWrapping.NoWrap;
-            Place(line, text, 0, 1);
-            if (keyHint.Length != 0)
-            {
-                var hint = Theme.Text(keyHint, Theme.Secondary);
-                hint.VerticalAlignment = VerticalAlignment.Center;
-                Place(line, hint, 0, 2);
-            }
-            button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-            button.Padding = new(7, 4, 7, 4);
-            button.Content = line;
-            Name(button, label, keyHint);
-            return button;
-        }
     }
 
     private FrameworkElement ContactIdentity(ContactVisit visit, ContactProfile profile, string mailbox)
@@ -296,10 +252,11 @@ internal sealed partial class Workspace
         var words = (hasName ? name : profile.Email).Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string initial = StringInfo.GetNextTextElement(words[0]);
         if (words.Length > 1) initial += StringInfo.GetNextTextElement(words[^1]);
-        var avatar = new PersonPicture { Initials = initial.ToUpperInvariant(), Width = 36, Height = 36 };
+        var avatar = new PersonPicture { Initials = initial.ToUpperInvariant(), Width = 48, Height = 48,
+            HorizontalAlignment = HorizontalAlignment.Left };
         AutomationProperties.SetAccessibilityView(avatar, AccessibilityView.Raw);
         var label = Theme.Text(hasName ? name : profile.Email, Theme.Strong);
-        label.FontSize = hasName ? 16 : 14;
+        label.FontSize = hasName ? 17 : 14;
         label.MaxLines = hasName ? 2 : 1;
         label.TextWrapping = hasName ? TextWrapping.WrapWholeWords : TextWrapping.NoWrap;
         label.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -313,11 +270,8 @@ internal sealed partial class Workspace
             identity.Children.Add(address);
         }
         ToolTipService.SetToolTip(identity, hasName ? name + "\n" + profile.Email : profile.Email);
-        var person = new Grid { ColumnSpacing = 10, Margin = new(8, 0, 8, 0) };
-        person.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        person.ColumnDefinitions.Add(new());
-        Place(person, avatar, 0);
-        Place(person, identity, 0, 1);
+        var person = Column(10, avatar, identity);
+        person.Margin = new(8, 0, 8, 0);
         var compose = Action("Compose", () => ComposeContact(visit, profile), quiet: true);
         compose.HorizontalAlignment = compose.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         compose.Padding = new(7, 4, 4, 4);
@@ -450,6 +404,11 @@ internal sealed partial class Workspace
             };
             contactPreview = (target, viewer);
             await Show(viewer);
+            // WinUI restores focus to the history button. Give keyboard triage
+            // back to the original row only while it is still the active inbox.
+            if (Current() && !detail && !panes && dialog == null && composer == null &&
+                Selected?.Thread == visit.Row.Key && listPane.Visibility == Visibility.Visible)
+                FocusList(tryRealized: true);
         }
         catch (Exception) when (!Current()) { }
         finally

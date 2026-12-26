@@ -10,7 +10,6 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Shapes;
 using Windows.System;
 using TextRun = Microsoft.UI.Xaml.Documents.Run;
 
@@ -65,7 +64,6 @@ internal sealed partial class Workspace
         labels = Mailboxes.Labels(accounts);
         compactLabels = Mailboxes.CompactLabels(labels);
         var measure = Theme.Text("", Theme.Secondary);
-        measure.FontWeight = FontWeights.SemiBold;
         measure.IsTextScaleFactorEnabled = false;
         measure.TextWrapping = TextWrapping.NoWrap;
         labelWidth = 56;
@@ -696,7 +694,6 @@ internal sealed partial class Workspace
     private sealed class RowParts
     {
         private readonly TextBlock from, subject, mailbox, time, marks, star;
-        private readonly Ellipse unread;
         private readonly TextBlock? preview;
         private readonly bool below;
         private readonly FrameworkElement? end, slot;
@@ -717,7 +714,6 @@ internal sealed partial class Workspace
             time = Text("Time");
             marks = Text("Marks");
             star = Text("Star");
-            unread = (Ellipse)cell.FindName("Unread");
             // The native cell can outlive its managed cache entry. Reuse its
             // passage and padding even when it comes back for ordinary mail.
             inset = cell.Padding.Top;
@@ -762,7 +758,7 @@ internal sealed partial class Workspace
             Grid.SetRow(slot, header);
             mailbox.Width = separate ? double.NaN : Math.Min(accountWidth, (narrow ? 64 : 120) * scale);
             // Reserve the hover targets in the column, leaving the icons and time right-aligned.
-            cell.ColumnDefinitions[3].MinWidth = narrow ? 72 : Math.Max(144, 100 * scale);
+            cell.ColumnDefinitions[3].MinWidth = narrow ? 72 : Math.Max(128, 100 * scale);
             time.MinWidth = 56 * scale;
             // A horizontal StackPanel measures its children at infinite width.
             // Let a long local date wrap before it pushes the account out of view.
@@ -770,17 +766,19 @@ internal sealed partial class Workspace
             double reserved = (showMailbox == true ? 44 : 0) + (starred == true ? 20 : 0) + (files == true ? 20 : 0);
             time.MaxWidth = separate ? Math.Max(time.MinWidth, width - 20 - reserved * scale) : double.PositiveInfinity;
 
-            bool ownLine = narrow || draft;
-            double start = ownLine ? 0 : Math.Ceiling(subject.ActualWidth) + 10;
-            bool show = showDetail && (ownLine || subject.ActualWidth > 0 && width - start >= 96 * scale);
+            // Keep ordinary mail to two lines. Drafts need their excerpt even
+            // when a long subject fills the second line.
+            bool ownLine = draft || separate;
+            double start = ownLine ? 0 : Math.Ceiling(subject.ActualWidth) + 16;
+            bool show = showDetail && (ownLine || subject.ActualWidth > 0 && width - start >= 104 * scale);
             if (show)
             {
                 Grid.SetRow(preview, ownLine ? 3 : 2);
-                preview.Margin = new(start, ownLine ? 0 : 1, 0, 0);
+                preview.Margin = new(start, ownLine ? 2 : 4, 0, 0);
             }
             if (showPreview != show) { preview.Visibility = Shown(show); showPreview = show; }
             bool hasExtraLine = (ownLine && show) || match?.Visibility == Visibility.Visible;
-            double space = compact == true ? 4 : hasExtraLine ? 5 : 8;
+            double space = compact == true ? 4 : hasExtraLine ? 7 : 10;
             if (space != inset)
             {
                 cell.Padding = new(0, space, 0, space);
@@ -863,7 +861,6 @@ internal sealed partial class Workspace
             bool matched = ShowMatch(cell, entry, template);
             if (bold != entry.Unread)
             {
-                unread.Visibility = Shown(entry.Unread);
                 from.FontWeight = subject.FontWeight = entry.Unread ? FontWeights.SemiBold : FontWeights.Normal;
                 bold = entry.Unread;
             }
@@ -872,8 +869,16 @@ internal sealed partial class Workspace
             if (showMailbox != multiple) { mailbox.Visibility = Shown(multiple); showMailbox = multiple; }
             from.Text = entry.From;
             mailbox.Text = label;
-            if (multiple && (below || preview == null) && mailbox.Width != labelWidth * textScale)
-                mailbox.Width = labelWidth * textScale;
+            if (below || preview == null)
+            {
+                if (multiple && mailbox.Width != labelWidth * textScale) mailbox.Width = labelWidth * textScale;
+                if (scale != textScale)
+                {
+                    time.MinWidth = 56 * textScale;
+                    cell.ColumnDefinitions[1].Width = new(152 * textScale);
+                    scale = textScale;
+                }
+            }
             time.Text = entry.Time;
             if (preview != null)
             {
@@ -890,20 +895,9 @@ internal sealed partial class Workspace
                     ArrangeStack(cell);
                     return;
                 }
-                if (scale != textScale)
-                {
-                    cell.ColumnDefinitions[1].Width = new(138 * textScale);
-                    scale = textScale;
-                }
-                if (inset != 6) { cell.Padding = new(0, 6, 0, 6); inset = 6; }
+                if (inset != 10) { cell.Padding = new(0, 10, 0, 10); inset = 10; }
                 if (showPreview != showDetail) { preview.Visibility = Shown(showDetail); showPreview = showDetail; }
                 return;
-            }
-            if (scale != textScale)
-            {
-                time.MinWidth = 56 * textScale;
-                cell.ColumnDefinitions[1].Width = new(138 * textScale);
-                scale = textScale;
             }
             double room = !matched ? 0 : dense ? 4 : 7;
             if (inset != room)
@@ -928,7 +922,7 @@ internal sealed partial class Workspace
             entry.Match?.Spoken(CultureInfo.CurrentCulture) ?? "",
             entry.Match != null && entry.Preview != "" ? "Latest message: " + entry.Preview : entry.Preview
         }.Where(s => s.Length > 0)));
-        item.MinHeight = look.Compact ? 32 : 40;
+        item.MinHeight = look.Compact ? 32 : lines ? 42 : 60;
         if (item.ContentTemplateRoot is not Grid cell) return;
 
         if (!rowParts.TryGetValue(cell, out var parts))
@@ -955,7 +949,7 @@ internal sealed partial class Workspace
     {
         var button = IconButton(glyph, name, keys);
         // The row keeps the keyboard focus. Its own keys and menu do the same, so Tab need not stop at buttons that come and go.
-        (button.Width, button.Height, button.IsTabStop, button.AllowFocusOnInteraction) = (36, 28, false, false);
+        (button.Width, button.Height, button.IsTabStop, button.AllowFocusOnInteraction) = (32, 28, false, false);
         button.Click += async (_, _) =>
         {
             if (hover?.Row is not Entry row) return;
@@ -985,7 +979,6 @@ internal sealed partial class Workspace
         {
             previous.Children.Remove(quickSelect);
             quickSelect.ClearValue(CheckBox.IsCheckedProperty);
-            ((Ellipse)previous.FindName("Unread")).Opacity = 1;
             slot.Children.Clear();
             end.Opacity = 1;
             hover = null;
@@ -1000,7 +993,6 @@ internal sealed partial class Workspace
         {
             Source = item, Path = new PropertyPath(nameof(ListViewItem.IsSelected)), Mode = BindingMode.TwoWay
         });
-        ((Ellipse)cell.FindName("Unread")).Opacity = 0;
         cell.Children.Add(quickSelect);
         SizeActions(cell);
         next.Slot.Children.Add(strip);

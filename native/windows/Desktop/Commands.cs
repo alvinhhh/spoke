@@ -206,6 +206,8 @@ internal sealed partial class Workspace
         };
         if (MailShown)
         {
+            commands.Add((look.ShowShortcuts ? "Hide shortcut bar" : "Show shortcut bar", "",
+                () => Restyle(look with { ShowShortcuts = !look.ShowShortcuts })));
             commands.Add((mailboxView.IsPaneOpen ? HideMailbox : ShowMailboxPane, "Ctrl+B", Do(ToggleMailboxSidebar)));
             commands.Add((contextView.IsPaneOpen ? HideContext : ShowContextPane, "Ctrl+.", Do(ToggleContextSidebar)));
         }

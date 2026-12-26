@@ -8,25 +8,27 @@ A failure before the timing report is written can leave a diagnostic in the temp
 
 ## Cached opens and visible changes
 
-The [26 December run on e274efa](https://github.com/alvinhhh/spoke/actions/runs/51996547357/job/160767131544) used build `adef6838`, fixture `28ba71f0`, Windows Server 2025 and a 960 × 670 window. The VM had four logical processors on an AMD EPYC 7763, 16 GB of RAM and Hyper-V Video. The first visible inbox appeared after 1,987.7 ms idle and 955.0 ms on the second launch with sync. Peak working sets were 231 and 260 MB.
+The [26 December run on 6dbe1f96](https://github.com/alvinhhh/spoke/actions/runs/52019151229/job/160839159107) used 50,000 synthetic messages, build `43ffe94b` and fixture `ef9ec1d1`. The Windows Server 2025 VM had four logical Intel Xeon Platinum 8573C processors, 16 GB RAM and Hyper-V Video. The window was 960 × 670 at 100% and 64 Hz, animations off, mailboxes visible and the contact pane closed. First inbox display took 2,134.4 ms idle and 1,903.5 ms on the second launch with sync. Peak working sets were 308 and 354 MB.
 
 | Operation | Idle p95 (ms) | Sync p95 (ms) |
 |---|---:|---:|
-| Cached open, single message | 72.2 | 88.2 |
-| Cached open, typical thread | 79.5 | 108.3 |
-| Cached open, medium thread | 74.5 | 82.5 |
-| Cached open, long thread | 80.5 | 82.1 |
-| Cached open, 120 messages | 95.9 | 103.7 |
-| Archive, 50 loaded rows | 87.0 | 89.8 |
-| Archive, 200 loaded rows | 92.0 | 95.3 |
-| Undo, 50 loaded rows | 80.5 | 83.0 |
-| Undo, 200 loaded rows | 77.5 | 88.0 |
-| Slowest submitted search | 121.2 | 138.5 |
-| Typed search | 156.2 | 170.9 |
-| Durable Archive, 200 loaded rows | 14.3 | 28.1 |
-| Durable Undo, 200 loaded rows | 7.2 | 32.6 |
+| Cached open, single message | 89.6 | 103.3 |
+| Cached open, typical thread | 96.3 | 94.4 |
+| Cached open, medium thread | 115.0 | 90.5 |
+| Cached open, long thread | 95.4 | 97.7 |
+| Cached open, 120 messages | 110.5 | 127.9 |
+| Archive, 50 loaded rows | 95.2 | 89.2 |
+| Archive, 200 loaded rows | 95.4 | 97.5 |
+| Undo, 50 loaded rows | 80.0 | 87.3 |
+| Undo, 200 loaded rows | 81.9 | 81.8 |
+| Slowest submitted search | 139.8 | 147.4 |
+| Typed search | 155.3 | 177.3 |
+| Durable Archive, 200 loaded rows | 20.6 | 34.1 |
+| Durable Undo, 200 loaded rows | 8.9 | 30.3 |
 
-Two groups missed the open target during sync. For a typical conversation, p95 time in the engine was 0.5 ms, applying the reply took 28.8 ms, and copying the first matching screen took 45.4 ms. These are separate percentiles. All 3,013 backfill pages reported checkpoint counts. The p95 lock hold was 43.7 ms, with a maximum of 623.0 ms.
+Archive, Undo and search met the targets. Four cached-open groups exceeded 100 ms including screen capture. Their lower bounds were below 100 ms, so the run cannot establish whether the user saw a delay above that threshold. The 120-message thread during sync had p95 bounds of 76.5–127.9 ms. Individual p95s were 6.0 ms in the engine, 2.9 ms in the bridge, 2.1 ms decoding, 31.5 ms applying the result and 46.1 ms copying the first matching screen. The percentiles come from different attempts and cannot be added.
+
+This is the baseline before removing repeated message encoding and decoding work. The [previous run](https://github.com/alvinhhh/spoke/actions/runs/52014165179/job/160823222669) used the same fixture on an AMD EPYC 7763 VM. Its 120-message opens had p95 upper bounds of 103.4 ms idle and 106.3 ms during sync. Runner differences limit comparisons between builds. A desktop at normal size with animations enabled still needs a separate check.
 
 ### Earlier Windows run
 

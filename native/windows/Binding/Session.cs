@@ -206,7 +206,7 @@ public sealed class Vault(string root, Func<byte[], byte[], byte[]> protect, Fun
 public enum InboxLayout { SingleLine, PreviewBelow, Stacked }
 
 // Use the width available for mail after margins and Windows text scaling.
-public sealed record Appearance(bool ReadingPane = false, double ListShare = 0.36, bool Compact = false, bool ShowShortcuts = true)
+public sealed record Appearance(bool ReadingPane = false, double ListShare = 0.36, bool Compact = false, bool ShowShortcuts = false)
 {
     public bool ShowMailboxes { get; init; } = true;
     public bool ShowContext { get; init; } = true;

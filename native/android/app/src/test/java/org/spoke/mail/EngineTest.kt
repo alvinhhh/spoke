@@ -143,7 +143,7 @@ class EngineTest {
         assertEquals(Provider.imap, engine.connectStandard(servers, "secret").provider)
         engine.connectStandard(servers, "secret", "imap-1")
         assertEquals(servers, engine.serverSettings("imap-1"))
-        assertEquals(SyncResult(more = true, changed = 3), engine.syncStandard("imap-1", "secret", background = false))
+        assertEquals(SyncResult(more = true, changed = 3, incomplete = true), engine.syncStandard("imap-1", "secret", background = false))
         assertEquals(listOf("""{"op":"mailSettings","email":"name@icloud.com"}""", """{"op":"mailSettings","email":"name@pm.me"}""",
             """{"op":"connectStandard","settings":$known,"appPassword":"secret"}""",
             """{"op":"connectStandard","settings":$known,"appPassword":"secret","expectedId":"imap-1"}""",

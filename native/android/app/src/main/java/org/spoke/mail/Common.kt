@@ -114,7 +114,7 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                                hasDraft: Boolean = false, copies: String? = null, searchPreview: AnnotatedString? = null) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    val lines = if (LocalDensity.current.fontScale >= 1.5f) 2 else 1
+    val fontScale = LocalDensity.current.fontScale
     val account = if (vm.filter == null && vm.accounts.size > 1) vm.listAccountName(accountId) else ""
     // TalkBack can prefer a single icon description over all the text in a merged row.
     // Supply one description while keeping the original text available to accessibility services.
@@ -127,30 +127,44 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
         ).joinToString(", ")
     }
     val gap = Arrangement.spacedBy(6.dp)
-    Column(entry.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 6.dp)) {
-        HStack(if (unread && dot) Modifier.unreadDot(LocalPalette.current.unread) else Modifier, gap) {
-            HStack(Modifier.weight(1f).alignByBaseline(), gap) {
-                Text(title, Modifier.weight(1f, fill = false).alignByBaseline(), maxLines = lines, overflow = TextOverflow.Ellipsis,
-                    style = type.titleMedium.copy(fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal))
-                if (copies != null) Text(copies, Modifier.maxShare(0.5f).alignByBaseline(), quiet,
-                    style = type.labelMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
-                if (count > 1) Text("($count)", Modifier.maxShare(0.3f).alignByBaseline(), quiet,
-                    style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    BoxWithConstraints(entry.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 6.dp)) {
+        // Use the space left in this pane after the selection box and margins.
+        val stack = vm.place == Place.Mail && (fontScale >= 1.3f || maxWidth < 300.dp)
+        val lines = if (stack || fontScale >= 1.5f) 2 else 1
+        val subjectStyle = if (unread) type.titleSmall else type.bodyMedium
+        Column {
+            HStack(if (unread && dot) Modifier.unreadDot(LocalPalette.current.unread) else Modifier, gap) {
+                HStack(Modifier.weight(1f).alignByBaseline(), gap) {
+                    Text(title, Modifier.weight(1f, fill = false).alignByBaseline(), maxLines = lines, overflow = TextOverflow.Ellipsis,
+                        style = type.titleMedium.copy(fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal))
+                    if (copies != null) Text(copies, Modifier.maxShare(0.5f).alignByBaseline(), quiet,
+                        style = type.labelMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
+                    if (count > 1) Text("($count)", Modifier.maxShare(0.3f).alignByBaseline(), quiet,
+                        style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (hasDraft && !stack) Text("Draft", Modifier.maxShare(0.3f).alignByBaseline().padding(end = 4.dp),
+                    MaterialTheme.colorScheme.tertiary, style = type.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (time.isNotEmpty()) Text(time, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
+                    style = type.bodySmall.copy(fontFeatureSettings = "tnum"), maxLines = lines, overflow = TextOverflow.Ellipsis)
             }
-            if (hasDraft) Text("Draft", Modifier.maxShare(0.3f).alignByBaseline().padding(end = 4.dp),
-                MaterialTheme.colorScheme.tertiary, style = type.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (time.isNotEmpty()) Text(time, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
-                style = type.bodySmall.copy(fontFeatureSettings = "tnum"), maxLines = lines, overflow = TextOverflow.Ellipsis)
+            val snippet = @Composable {
+                if (searchPreview != null) Text(searchPreview, color = quiet, style = type.bodyMedium, maxLines = lines + 1, overflow = TextOverflow.Ellipsis)
+                else if (!preview.isNullOrBlank()) Text(preview, color = quiet, style = type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
+            }
+            if (stack) {
+                Text(detail, style = subjectStyle, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                snippet()
+            }
+            HStack(Modifier.fillMaxWidth(), gap, Alignment.CenterVertically) {
+                if (!stack) Rest(detail, subjectStyle, lines = lines)
+                else if (hasDraft) Text("Draft", color = MaterialTheme.colorScheme.tertiary, style = type.labelMedium)
+                if (files) Icon(Symbols.Attach, null, Modifier.size(15.dp), tint = quiet)
+                if (starred) Icon(Icons.Default.Star, null, Modifier.size(16.dp), tint = LocalPalette.current.star)
+                if (account.isNotBlank()) Text(account, if (stack) Modifier else Modifier.maxShare(0.28f), LocalPalette.current.accountInk(accountId),
+                    style = type.bodySmall.copy(fontWeight = FontWeight.Medium), maxLines = if (stack) 2 else 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (!stack) snippet()
         }
-        HStack(Modifier.fillMaxWidth(), gap, Alignment.CenterVertically) {
-            Rest(detail, if (unread) type.titleSmall else type.bodyMedium, lines = lines)
-            if (files) Icon(Symbols.Attach, null, Modifier.size(15.dp), tint = quiet)
-            if (starred) Icon(Icons.Default.Star, null, Modifier.size(16.dp), tint = LocalPalette.current.star)
-            if (account.isNotBlank()) Text(account, Modifier.maxShare(0.28f), LocalPalette.current.accountInk(accountId),
-                style = type.bodySmall.copy(fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        if (searchPreview != null) Text(searchPreview, color = quiet, style = type.bodyMedium, maxLines = lines + 1, overflow = TextOverflow.Ellipsis)
-        else if (!preview.isNullOrBlank()) Text(preview, color = quiet, style = type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
     }
 }
 

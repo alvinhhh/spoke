@@ -17,6 +17,11 @@ import kotlinx.serialization.json.*
 private val excerptBreaks = Regex("""[\p{Z}\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+""")
 private const val DRAFT_PAGE_SIZE = 200
 
+internal fun Message.canLoad(account: Account) =
+    !account.sample && accountId == account.id && accountId.isNotBlank() && threadId.isNotBlank() && id.isNotBlank() &&
+        folder.isNotBlank() && folder != "drafts" && "spoke:body-unavailable" in labels &&
+        (revision.isNotBlank() || account.provider.standard && revision.isEmpty())
+
 /** Enforce the wire limit in Unicode scalars, even for a malformed response. */
 private fun draftExcerpt(text: String, limit: Int = 160): String? {
     if (text.length > 2 * limit || text.codePointCount(0, text.length) > limit) return null
@@ -432,11 +437,21 @@ internal class Engine internal constructor(
     suspend fun backgroundSync(id: String, token: String) = request<SyncResult>("backgroundSync", refresh) {
         account(id); put("token", token)
     }
-    /** Receive only. Never submit queued messages or pending mailbox edits. */
-    suspend fun checkReplies(mailbox: Account, credential: String) = request<SyncResult>("checkReplies", refresh) {
+    private fun JsonObjectBuilder.receiveFrom(mailbox: Account, credential: String) {
         if (mailbox.sample) throw MailError("wrongAccount")
         account(mailbox.id)
         put(if (mailbox.provider.standard) "appPassword" else "token", credential)
+    }
+    /** Receive only. Never submit queued messages or pending mailbox edits. */
+    suspend fun checkReplies(mailbox: Account, credential: String) = request<SyncResult>("checkReplies", refresh) {
+        receiveFrom(mailbox, credential)
+    }
+    suspend fun loadMessage(mailbox: Account, message: Message, credential: String) = request<SyncResult>("loadMessage", refresh) {
+        if (!message.canLoad(mailbox)) throw MailError("conflict")
+        receiveFrom(mailbox, credential)
+        put("threadId", message.threadId)
+        put("messageId", message.id)
+        put("messageRevision", message.revision)
     }
     /** What this device knows about an address. Nothing is sent anywhere. */
     suspend fun mailSettings(email: String) = request<MailSettings>("mailSettings") { put("email", email) }

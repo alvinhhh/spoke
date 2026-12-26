@@ -137,7 +137,8 @@ class ConversationTest {
         openDraft.performClick()
         rule.onNodeWithText("Choose a draft").assertIsDisplayed()
         rule.onNodeWithText(held.subject).assertIsDisplayed().assertHasNoClickAction()
-        rule.onNodeWithText("Account: alex@northwind.example").assertIsDisplayed()
+        rule.onNodeWithText("alex@northwind.example").assertIsDisplayed()
+        rule.onNode(hasText("Work") and hasAnyAncestor(isDialog())).assertIsDisplayed()
         rule.onNodeWithText("Another thread").assertDoesNotExist()
         rule.onNodeWithText("Another account").assertDoesNotExist()
         rule.onNodeWithText("Bcc: private@example.org").assertHasClickAction()
@@ -150,7 +151,7 @@ class ConversationTest {
         rule.onNodeWithText(held.subject).assertIsDisplayed()
         rule.onNodeWithText("First offer").assertIsDisplayed()
         rule.onNodeWithText("From: alex@northwind.example").assertIsDisplayed()
-        rule.onNodeWithText("Back to picker").performClick()
+        rule.onNodeWithText("Other drafts").performClick()
         rule.onNodeWithText("Second offer").assertHasClickAction()
         rule.onNodeWithText("First offer").performClick()
         rule.onNodeWithText("Edit draft").performClick()
@@ -160,6 +161,30 @@ class ConversationTest {
         assertEquals(3, calls.size)
         assertTrue(calls.all { it["draftId"] == JsonPrimitive("held") && it["requireSingle"] == JsonPrimitive(false) })
         for (op in listOf("openDraft", "beginReply", "compose", "queue", "save")) assertTrue(fake.operations(op).isEmpty())
+    }
+
+    @Config(qualifiers = "w411dp-h680dp-420dpi")
+    @Test fun largeRecipientReviewGivesEditItsOwnRowBeforeOtherDrafts() {
+        RuntimeEnvironment.setFontScale(2f)
+        val held = Draft("held", key.accountId, key.threadId, to = "saved@example.org", subject = "Saved quote",
+            body = "First offer", revision = 2)
+        open {
+            drafts[held.id] = held
+            changedRecipients += held.id
+            drafts["other"] = held.copy(id = "other", body = "Second offer")
+        }
+        openDraft.performClick()
+        rule.onNode(hasScrollToIndexAction() and hasAnyAncestor(isDialog())).performScrollToNode(hasText(held.body))
+        rule.onNodeWithText(held.body).performClick()
+        val edit = rule.onNodeWithText("Edit draft").assertIsDisplayed().assertIsEnabled().getBoundsInRoot()
+        val other = rule.onNodeWithText("Other drafts").assertIsDisplayed()
+        val bounds = other.getBoundsInRoot()
+        val cancel = rule.onNodeWithText("Cancel").assertIsDisplayed().getBoundsInRoot()
+        assertTrue(edit.bottom <= cancel.top && edit.bottom <= bounds.top)
+        assertTrue(edit.left < bounds.left && edit.right >= bounds.right)
+        other.performClick()
+        rule.onNodeWithText("Choose a draft").assertIsDisplayed()
+        assertEquals(1, fake.operations("openThreadDraft").size)
     }
 
     @Test fun anotherReplyOffersTheThreadPickerAndKeepsDistinctSubjects() {
@@ -197,7 +222,7 @@ class ConversationTest {
         rule.onNodeWithText("Bcc: ${held.bcc}").performScrollTo().assertIsDisplayed()
         rule.onNodeWithText(context.preview).performScrollTo().assertIsDisplayed()
         rule.onNodeWithText(held.body).assertDoesNotExist()
-        rule.onNodeWithText("Back to picker").assertDoesNotExist()
+        rule.onNodeWithText("Other drafts").assertDoesNotExist()
         rule.onNodeWithText("Edit draft").assertIsDisplayed()
         rule.onNodeWithText("Cancel").assertIsDisplayed().performClick()
         reply.assertIsDisplayed()
@@ -303,6 +328,23 @@ class ConversationTest {
         assertEquals(match.text, body.copy(earlier = false).preview(clock, NOW, NOW, Color.Black).text)
     }
 
+    @Test fun providerMatchShowsPlainTextAndLocatesTheMessage() {
+        val clock = Clock(ZoneOffset.UTC, Locale.US, true) { "HH:mm" }
+        val text = "Gmail match · Message text unavailable"
+        val hit = SearchMatch("q1", NOW, "inbox", false, "provider", text)
+        assertEquals(text, hit.preview(clock, NOW, NOW, Color.Black).text)
+
+        val old = fake.install().thread(key).first().copy(at = NOW - 60, folder = "sent", body = text)
+        val range = SearchHighlight(0, 5)
+        val earlier = hit.copy(messageId = old.id, at = old.at, folder = old.folder, earlier = true,
+            highlights = listOf(range), bodyRange = range)
+        val shown = earlier.preview(clock, NOW, NOW, Color.Black)
+        assertEquals("Earlier 10:04 · Sent · $text", shown.text)
+        assertTrue(shown.spanStyles.isEmpty())
+        assertTrue(earlier.identifies(key, old))
+        assertNull(earlier.bodyHit(key, old))
+    }
+
     private fun openResult(message: Message, excerpt: String, context: String, hasDraft: Boolean = false) {
         fake.deliver(message)
         val latest = fake.thread(key).last()
@@ -377,10 +419,10 @@ class ConversationTest {
         rule.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
         rule.onNodeWithText("Hide 16 earlier messages").performClick()
         rule.onNodeWithText("Show 16 earlier messages").assertIsDisplayed()
-        header("Maya Patel", "Expanded").assert(hasText("Latest")).performClick()
-        header("Maya Patel", "Collapsed").assertIsDisplayed()
+        header("Maya Patel", "Unread, Expanded").assert(hasText("Latest")).performClick()
+        header("Maya Patel", "Unread, Collapsed").assertIsDisplayed()
         goToLatest.performClick()
-        header("Maya Patel", "Expanded").assertIsDisplayed().assert(hasText("Latest"))
+        header("Maya Patel", "Unread, Expanded").assertIsDisplayed().assert(hasText("Latest"))
         rule.onNodeWithText("The new quote is USD 650", substring = true).assertIsDisplayed()
         backToMatch.performClick()
         header(old.sender, "Expanded").assertIsDisplayed().assert(hasText("Earlier match"))

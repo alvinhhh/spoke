@@ -91,6 +91,49 @@ class ScreenTest {
             .assert(hasContentDescription("Maya Patel, 2 messages, Draft, Revised quote", substring = true))
         fun left(text: String) = rule.onNodeWithText(text, useUnmergedTree = true).getBoundsInRoot().left
         assertTrue(left("Draft") > left("(2)") + 48.dp)
+        val subject = rule.onNodeWithText("Revised quote", useUnmergedTree = true).getBoundsInRoot()
+        val account = rule.onNodeWithText("Work", useUnmergedTree = true).getBoundsInRoot()
+        assertTrue(account.left > subject.right && account.top < subject.bottom)
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun narrowMailKeepsTheDeadlineAboveTheAccount() = checkMailWrapping()
+
+    @Test fun largeMailKeepsTheDeadlineAboveTheAccount() {
+        RuntimeEnvironment.setFontScale(2f)
+        checkMailWrapping()
+    }
+
+    private fun checkMailWrapping() {
+        val subject = "Review the revised print estimate by Friday at noon"
+        val preview = "Please confirm by Friday at noon."
+        start {
+            val mail = Row("work", "quote", "Maya Patel", subject, preview, NOW, true, true, 2, true,
+                "important", "", "inbox", hasDraft = true)
+            fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(mail), false, false, false, 1))
+        }
+        row(subject).assert(hasStateDescription("Unread")).assert(hasContentDescription(
+            "Maya Patel, 2 messages, Draft, $subject, Has files, Starred, Work", substring = true))
+        fun part(text: String) = rule.onNodeWithText(text, useUnmergedTree = true).assertIsDisplayed()
+        for (text in listOf(subject, preview, "Draft", "Work")) {
+            val layouts = mutableListOf<TextLayoutResult>()
+            part(text).performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            val layout = layouts.single()
+            // On a fractional density Compose can report didOverflowWidth
+            // for a line which actually ends inside its rounded pixel box.
+            val last = layout.lineCount - 1
+            assertEquals(text.length, layout.getLineEnd(last, visibleEnd = true))
+            assertTrue(layout.getLineBottom(last) <= layout.size.height + 0.5f)
+            for (line in 0..last) {
+                assertFalse("$text was ellipsized", layout.isLineEllipsized(line))
+                assertTrue("$text ran off the left", layout.getLineLeft(line) >= -0.5f)
+                assertTrue("$text ran off the right", layout.getLineRight(line) <= layout.size.width + 0.5f)
+            }
+            if (text == subject) assertTrue(layout.lineCount > 1)
+        }
+        val bottom = part(preview).getBoundsInRoot().bottom
+        assertTrue(part("Work").getBoundsInRoot().top >= bottom)
+        assertTrue(part("Draft").getBoundsInRoot().top >= bottom)
     }
 
     @Test fun missingMailIsMentionedAfterTheLastRow() {
@@ -849,6 +892,29 @@ class ScreenTest {
         activity.recreate(); rule.waitForIdle()
         tap("Connect")
         assertEquals("abcdefgh", fake.operations("connectStandard").single().getValue("appPassword").jsonPrimitive.content)
+    }
+
+    @Test fun onlineSearchNeedsATapForEachPageAndFinishesEvenWithoutNewMail() {
+        start {
+            settings = Settings(sample = false)
+            fake.accounts += Account("work", Provider.gmail, "alex@example.org", "Alex", emptyList(), "", false)
+            fake.incomplete = true
+            fake.answers["remoteSearch"] = Json.parseToJsonElement("""{"more":true,"changed":0,"incomplete":true}""")
+        }
+        touch("Search")
+        rule.onNode(hasSetTextAction()).performTextInput("invoice"); idle(500)
+        shown("No matches on this device")
+        assertTrue(fake.operations("remoteSearch").isEmpty())
+        tap("Search mail not on this device")
+        rule.onNode(hasText("Find more online") and hasClickAction()).assertIsDisplayed()
+        rule.onNodeWithText("Some mail has not been downloaded yet.").assertDoesNotExist()
+        assertEquals(1, fake.operations("remoteSearch").size)
+        fake.incomplete = false
+        fake.answers["remoteSearch"] = Json.parseToJsonElement("""{"more":false,"changed":0,"incomplete":false}""")
+        tap("Find more online")
+        shown("No matches for “invoice”")
+        rule.onNodeWithText("Find more online").assertDoesNotExist()
+        assertEquals(2, fake.operations("remoteSearch").size)
     }
 
     @Test fun mailServersAreOnlySearchedOnThisDevice() {

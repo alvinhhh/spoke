@@ -92,6 +92,14 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
     }
 }
 
+internal class MessageLoad(message: Message) {
+    private val id = message.id
+    private val revision = message.revision
+    private val at = message.at
+    var problem by mutableStateOf<String?>(null)
+    fun matches(message: Message) = message.id == id && message.revision == revision && message.at == at
+}
+
 internal class ThreadDraftSource(val visit: ThreadVisit, val owner: Account)
 
 internal sealed class ThreadDraftDialog(val source: ThreadDraftSource) {
@@ -362,28 +370,68 @@ internal class Mailbox(
     /** Adds a filter to what has been typed. One that ends in a colon still needs its value. */
     fun narrowSearch(filter: String) = search("${query.trimEnd()} $filter".trimStart() + if (filter.endsWith(':')) "" else " ", 0)
 
-    private var remote: Job? = null
-    var searchingProvider by mutableStateOf(false); private set
-    private fun stopProvider() { remote?.cancel(); searchingProvider = false }
+    private var remote by mutableStateOf<Job?>(null)
+    val searchingProvider get() = remote != null
+    // Null before the first request. A missing answer after that can be retried.
+    private var providerResults by mutableStateOf<Map<String, SyncResult>?>(null)
+    private fun stopProvider() {
+        remote?.cancel()
+        remote = null
+        providerResults = null
+    }
     /** The accounts on screen whose provider can also search mail that is not on this device. */
-    val elsewhere get() = accounts.filter { !it.sample && !it.provider.standard && (filter == null || it.id == filter) }
-    /** Asks the providers for matches that are not on this device yet. */
+    private val elsewhere by derivedStateOf {
+        this.accounts.filter { !it.sample && !it.provider.standard && (filter == null || it.id == filter) }
+    }
+    private val remainingProviders by derivedStateOf { elsewhere.filter { providerResults?.get(it.id)?.more != false } }
+    val providerAction get() = when {
+        remainingProviders.isEmpty() -> null
+        providerResults == null -> "Search mail not on this device"
+        providerResults.orEmpty().values.any { it.more } -> "Find more online"
+        else -> "Retry online search"
+    }
+    val providerLimited get() = providerResults.orEmpty().values.any { it.limited }
+    val providerPending get() = providerResults != null && remainingProviders.isNotEmpty()
+    val incompleteSearch get() = terms.isNotEmpty() && elsewhere.isNotEmpty() &&
+        (providerPending || providerLimited || (page?.incomplete ?: providerResults.orEmpty().values.any { it.incomplete }))
+
+    /** One page per unfinished account. The provider keeps the cursor for these exact terms. */
     fun searchProvider() {
         val text = terms
-        if (text.isEmpty()) return
-        stopProvider()
-        searchingProvider = true
-        remote = scope.launch {
-            for (account in elsewhere) try {
-                host.auth.search(engine, account, text)
-                reload()
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                notice = Notice("${labels[account.id]}: ${e.description()}")
-                if (e.code == "addressChanged") work { sync.reread(account.id) }
+        val providers = elsewhere
+        val pending = remainingProviders
+        if (text.isEmpty() || searchingProvider || pending.isEmpty() || removing || !scope.isActive) return
+        if (providerResults == null) providerResults = emptyMap()
+        remote = scope.launch(start = CoroutineStart.LAZY) {
+            val request = coroutineContext.job
+            fun current() = isActive && remote === request && terms == text && elsewhere == providers && !removing
+            try {
+                for (account in pending) {
+                    if (!current()) return@launch
+                    val result = try { host.auth.search(engine, account, text) }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: Exception) {
+                        if (!current()) return@launch
+                        notice = Notice("${labels[account.id]}: ${e.description()}")
+                        if (e.code == "addressChanged") work { sync.reread(account.id) }
+                        null
+                    }
+                    if (!current()) return@launch
+                    if (result != null) {
+                        // The next list reflects any downloads since this response.
+                        if (result.incomplete && page?.incomplete == false) page = page?.copy(incomplete = true)
+                        providerResults = providerResults.orEmpty() + (account.id to result)
+                        // Newer hits can push a selected row past the end of the loaded window.
+                        window += result.changed
+                    }
+                    // A failed request may still have saved some mail.
+                    reload()
+                }
+            } finally {
+                if (remote === request) remote = null
             }
-            searchingProvider = false
         }
+        remote?.start()
     }
 
     fun startSelecting() { selected = emptySet() }
@@ -518,6 +566,8 @@ internal class Mailbox(
     var summary by mutableStateOf<Summary?>(null); private set
     var summarizing by mutableStateOf(false); private set
     private var reader: Job? = null
+    private var messageLoader: Job? = null
+    var messageLoad by mutableStateOf<MessageLoad?>(null); private set
     private var summarizer: Job? = null
     /** Labels seen in each account. The engine cannot list them. */
     private val known = mutableMapOf<String, Set<String>>()
@@ -530,10 +580,50 @@ internal class Mailbox(
     private fun open(next: ThreadVisit) { closeThread(); visit = next; loadThread() }
     fun closeThread() {
         clearCompose()
+        messageLoader?.cancel(); messageLoad = null
         reader?.cancel(); closeSummary()
         visit = null; messages = emptyList(); reminders = emptyList(); localLabels = emptyList(); threadProblem = null
         draftOnlySubject = null
     }
+    fun canLoadMessage(source: ThreadVisit, message: Message): Boolean {
+        val owner = account(source.key.accountId) ?: return false
+        return !sample && visit === source && source.key.threadId == message.threadId && message.canLoad(owner) &&
+            place == Place.Mail && editor == null && setup == null && labeling == null && !removing &&
+            (filter == null || filter == owner.id)
+    }
+
+    fun loadMessage(source: ThreadVisit, message: Message) {
+        val owner = account(source.key.accountId) ?: return
+        val load = MessageLoad(message)
+        fun current() = scope.isActive && account(owner.id) == owner && canLoadMessage(source, message) &&
+            messages.singleOrNull { it.id == message.id }?.let { load.matches(it) && it.canLoad(owner) } == true
+        if (messageLoader?.isActive == true || !current()) return
+        messageLoad = load
+        messageLoader = scope.launch {
+            try {
+                // Authorization serializes each page and rechecks the open message after waiting.
+                host.auth.loadMessage(engine, owner, message, ::current) ?: return@launch
+                if (!isActive || !current()) return@launch
+                // Another window may already have cached the body. Read it even when changed is zero.
+                loadThread()
+                reload()
+                reader?.join()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (isActive && current()) load.problem = when (e.code) {
+                    "conflict", "invalid" -> "This message changed. Reopen the thread."
+                    "unavailable" -> "The message is unavailable or too large to load."
+                    "rateLimited" -> "Provider limit reached. Try again later."
+                    "unauthorized" -> if (owner.provider.standard) MailError("appPassword").description else e.description()
+                    "denied" -> if (owner.provider.standard) MailError("serverDenied").description else e.description()
+                    else -> e.description()
+                }
+            } finally {
+                if (messageLoad === load && load.problem == null) messageLoad = null
+            }
+        }
+    }
+
     private fun loadThread() {
         val current = visit ?: return
         val key = current.key
@@ -1187,6 +1277,7 @@ internal class Mailbox(
     fun remove(account: Account, discardUnsent: Boolean = false) {
         removal = null
         if (removing || account.sample) return
+        stopProvider()
         clearCompose()
         removing = true
         host.scope.launch {

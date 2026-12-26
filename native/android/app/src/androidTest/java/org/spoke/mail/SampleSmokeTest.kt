@@ -140,6 +140,33 @@ class SampleSmokeTest {
         assertEquals("unavailable", failure { engine.openDraft("work", saved.id) })
     }
 
+    @Test fun linkReviewUsesOnlyTheOriginalWorkMessage() = runBlocking {
+        val layouts = ThreadKey("work", "layouts")
+        val messages = engine.thread(layouts)
+        val message = messages.single()
+        assertEquals(layouts, ThreadKey(message.accountId, message.threadId))
+        assertEquals("w3", message.id)
+        assertEquals("sam@northwind.example", message.from)
+        assertEquals("Page layouts for review", message.subject)
+        assertEquals(layouts, engine.list("work", query = "layouts").rows.single().key)
+        assertTrue(engine.list("personal", query = "layouts").rows.isEmpty())
+        val urls = listOf(
+            "https://press.example.com/layouts/narrow",
+            "https://press.example.com/layouts/wide?proof=2#captions"
+        )
+        assertEquals(urls.map { WebLink(message.body.indexOf(it), it.length, "press.example.com", it) }, message.webLinks)
+
+        val visit = ThreadVisit(layouts, false, null)
+        val review = MessageLinkReview(visit, message)
+        review.show(visit, messages)
+        val token = requireNotNull(review.session)
+        assertEquals(urls, urls.indices.map { review.destination(token, it, visit, messages)?.toString() })
+        val otherAccount = message.copy(accountId = "personal")
+        assertNull(review.destination(token, 0, visit, listOf(otherAccount)))
+        review.close()
+        assertNull(review.destination(token, 0, visit, messages))
+    }
+
     @Test fun deviceRequestCannotUseAnotherMailboxOrSend() = runBlocking {
         val writer = DeviceWriting(engine)
         val work = engine.compose("work", Mode.reply, "quote")

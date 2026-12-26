@@ -120,15 +120,19 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
         Bar(list.canScrollBackward) {
             // The mailbox stays named while a long thread scrolls.
             TopAppBar(title = {
-                AccountName(vm, account.id, Modifier.padding(start = if (back == null) Edge - 16.dp else 0.dp), MaterialTheme.typography.titleSmall)
+                Column(Modifier.padding(start = if (back == null) Edge - 16.dp else 0.dp)) {
+                    Text(vm.listAccountName(account.id), color = LocalPalette.current.accountInk(account.id),
+                        style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (earlier && list.firstVisibleItemIndex > 0 && LocalDensity.current.fontScale < 1.4f) {
+                        Text(delivered?.subject.orEmpty().ifBlank { "No subject" }, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
             }, navigationIcon = {
                 if (back != null) Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = back)
             }, actions = actions@{
                 if (draftOnly != null) return@actions
-                if (earlier) Action(
-                    if (backToMatch) Symbols.Earlier else Symbols.Latest,
-                    if (backToMatch) "Back to earlier match" else "Go to latest message",
-                ) {
+                if (earlier) JumpToMessage(backToMatch) {
                     val destination = if (backToMatch) match else latest
                     val unfold = destination < hidden
                     if (unfold) unfolded = true
@@ -138,8 +142,9 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     backToMatch = !backToMatch
                 }
                 Action(Symbols.Archive, "Archive") { vm.act(target, Mutation.archive) }
-                Action(Icons.Outlined.Delete, "Move to Trash") { vm.act(target, Mutation.trash) }
-                Overflow(listOf(
+                if (!earlier) Action(Icons.Outlined.Delete, "Move to Trash") { vm.act(target, Mutation.trash) }
+                Overflow(listOfNotNull(
+                    if (earlier) Item("Move to Trash") { vm.act(target, Mutation.trash) } else null,
                     Item(if (unread) "Mark read" else "Mark unread") { vm.act(target, Mutation.read(unread)) },
                     Item(if (starred) "Remove star" else "Star") { vm.act(target, Mutation.star(!starred)) },
                     Item("Snooze") { more.snoozing = true },
@@ -205,7 +210,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     else -> null
                 }
                 key(visit) {
-                    MessageView(vm, message, clock, open = matched || hidden + index >= latest, label = label,
+                    MessageView(vm, visit?.takeIf { it.key == key }, message, clock, open = matched || hidden + index >= latest, label = label,
                         hit = if (matched) visit?.hit?.bodyHit(key, message) else null,
                         reveal = revealId == message.id, onRevealed = { revealId = null })
                 }
@@ -222,19 +227,42 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     if (allow) AllowSuggestions(vm, account, { allow = false }) { vm.summarize() }
 }
 
+@Composable private fun JumpToMessage(backToMatch: Boolean, jump: () -> Unit) {
+    val icon = if (backToMatch) Symbols.Earlier else Symbols.Latest
+    val description = if (backToMatch) "Back to earlier match" else "Go to latest message"
+    if (LocalDensity.current.fontScale >= 1.4f) {
+        Action(icon, description, onClick = jump)
+    } else {
+        TextButton(onClick = jump, contentPadding = PaddingValues(horizontal = 8.dp),
+            modifier = Modifier.semantics { contentDescription = description }) {
+            Icon(icon, null, Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(if (backToMatch) "Match" else "Latest", maxLines = 1)
+        }
+    }
+}
+
 /** Keep actions visible while reading a long list. In a short window let everything scroll together. */
 @Composable private fun DraftDialog(
-    title: String, dismiss: () -> Unit, actions: @Composable FlowRowScope.() -> Unit, content: LazyListScope.() -> Unit,
+    title: String, dismiss: () -> Unit, primary: (@Composable (Modifier) -> Unit)? = null,
+    actions: @Composable FlowRowScope.() -> Unit, content: LazyListScope.() -> Unit,
 ) {
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.padding(16.dp).widthIn(max = 520.dp).fillMaxWidth(),
             shape = AlertDialogDefaults.shape, color = AlertDialogDefaults.containerColor) {
             BoxWithConstraints {
-                val compact = maxHeight < 340.dp * LocalDensity.current.fontScale
+                val scale = LocalDensity.current.fontScale
+                // Review can scroll a few addresses at a time while keeping Edit draft in view.
+                val compact = maxHeight < (if (primary != null) 240.dp else 340.dp) * scale
+                val stack = scale >= 1.3f || maxWidth < 340.dp
                 val buttons = @Composable {
                     FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-                        itemVerticalAlignment = Alignment.CenterVertically, content = actions)
+                        itemVerticalAlignment = Alignment.CenterVertically) {
+                        if (stack) primary?.invoke(Modifier.fillMaxWidth())
+                        actions()
+                        if (!stack) primary?.invoke(Modifier)
+                    }
                 }
                 Column {
                     LazyColumn(Modifier.weight(1f, fill = false)) {
@@ -275,7 +303,14 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             item {
                 Column(inset.padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     if (shared != null) Text(shared.title, style = type.titleMedium)
-                    Text("Account: ${dialog.source.owner.email}", color = quiet, style = type.bodyMedium)
+                    val owner = dialog.source.owner
+                    val name = vm.listAccountName(owner.id)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (name.isNotBlank() && !name.equals(owner.email, ignoreCase = true)) {
+                            Text(name, Modifier.alignByBaseline(), LocalPalette.current.accountInk(owner.id), style = type.labelLarge)
+                        }
+                        Text(owner.email, Modifier.alignByBaseline(), quiet, style = type.bodyMedium)
+                    }
                 }
             }
             itemsIndexed(rows, key = { _, row -> row.id }) { _, row ->
@@ -287,10 +322,11 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
         }
         is ThreadDraftDialog.Review -> {
             val back = if (dialog.pickerOffset == null) null else ({ vm.backToThreadDrafts(dialog) })
-            DraftDialog("Check saved recipients", back ?: cancel, actions = {
+            DraftDialog("Check saved recipients", back ?: cancel, primary = { modifier ->
+                FilledTonalButton(onClick = { vm.acceptThreadDraft(dialog) }, modifier = modifier) { Text("Edit draft") }
+            }, actions = {
                 TextButton(onClick = cancel) { Text("Cancel") }
-                if (back != null) TextButton(onClick = back) { Text("Back to picker") }
-                FilledTonalButton(onClick = { vm.acceptThreadDraft(dialog) }) { Text("Edit draft") }
+                if (back != null) TextButton(onClick = back) { Text("Other drafts") }
             }) {
                 val reply = dialog.reply
                 val draft = reply.draft
@@ -338,18 +374,23 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
         .semantics { contentDescription = spoken.joinToString(", ") }
         .padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         if (subject != null) Text(subject, style = type.titleMedium)
-        Text(to, style = type.titleSmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        val stackTime = LocalDensity.current.fontScale >= 1.3f
+        HStack(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(to, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant, style = type.bodyMedium,
+                maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (!stackTime) DraftTimestamp(time, fullTime, row.hasAttachments)
+        }
         for (line in listOfNotNull(cc, bcc))
             Text(line, color = MaterialTheme.colorScheme.primary, style = type.bodyMedium,
                 maxLines = 3, overflow = TextOverflow.Ellipsis)
         row.preview?.let { DraftBodyPreview(it) }
-        DraftTimestamp(time, fullTime, row.hasAttachments)
+        if (stackTime) DraftTimestamp(time, fullTime, row.hasAttachments)
     }
 }
 
 @Composable private fun DraftBodyPreview(text: String) {
     Text(text, Modifier.padding(top = 3.dp), style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        color = MaterialTheme.colorScheme.onSurface, maxLines = 3, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable private fun DraftTimestamp(time: String, fullTime: String, files: Boolean) {
@@ -434,7 +475,7 @@ private fun String.beforeQuote(prefix: String): Int {
 
 internal fun Color.matchBackground() = if (luminance() > 0.5f) Color(0xffffda80) else Color(0xff684407)
 
-@Composable private fun MessageView(vm: Mailbox, message: Message, clock: Clock, open: Boolean, label: String?, hit: SearchHighlight?,
+@Composable private fun MessageView(vm: Mailbox, visit: ThreadVisit?, message: Message, clock: Clock, open: Boolean, label: String?, hit: SearchHighlight?,
                                     reveal: Boolean, onRevealed: () -> Unit) {
     var showBody by rememberSaveable(message.id) { mutableStateOf(open) }
     val partial = "spoke:body-unavailable" in message.labels
@@ -454,13 +495,16 @@ internal fun Color.matchBackground() = if (luminance() > 0.5f) Color(0xffffda80)
     }
     Column(Modifier.fillMaxWidth().padding(bottom = if (expanded) 12.dp else 0.dp)) {
         Column(Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Collapse" else "Expand", role = Role.Button) { showBody = !expanded }
-            .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+            .semantics {
+                val state = if (expanded) "Expanded" else "Collapsed"
+                stateDescription = if (message.unread && label != null) "Unread, $state" else state
+            }
             .padding(horizontal = Edge, vertical = 12.dp)) {
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(message.sender, Modifier.padding(end = 12.dp).alignByBaseline(), style = type.titleMedium,
                     fontWeight = if (message.unread) FontWeight.Bold else null)
                 FlowRow(Modifier.alignByBaseline(), horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                    if (message.unread) Text("Unread", Modifier.alignByBaseline(), LocalPalette.current.unread, style = type.labelMedium)
+                    if (message.unread && label == null) Text("Unread", Modifier.alignByBaseline(), LocalPalette.current.unread, style = type.labelMedium)
                     if (label != null) Text(label, Modifier.alignByBaseline(), MaterialTheme.colorScheme.primary, style = type.labelMedium)
                     HStack(Modifier.alignByBaseline(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
                         Text(clock.sent(message.at, vm.minute), Modifier.weight(1f, fill = false), quiet, style = type.bodySmall)
@@ -477,7 +521,7 @@ internal fun Color.matchBackground() = if (luminance() > 0.5f) Color(0xffffda80)
             }
         }
         if (expanded) {
-            if (partial) Problem("This message could not be read completely.", Modifier.padding(horizontal = Edge))
+            if (partial) IncompleteMessage(vm, visit, message)
             if (message.remoteImages > 0 || message.suspectedTrackers > 0) {
                 Text(if (message.suspectedTrackers > 0) "Possible tracking image blocked" else "Remote images blocked",
                     Modifier.padding(horizontal = Edge, vertical = 3.dp), color = quiet, style = type.bodySmall)
@@ -504,7 +548,32 @@ internal fun Color.matchBackground() = if (luminance() > 0.5f) Color(0xffffda80)
                 Text(if (quoted) "Hide quoted text" else "Show quoted text", Modifier.weight(1f, fill = false).padding(end = 4.dp))
                 Disclosure(quoted)
             }
+            if (!partial && message.webLinks.isNotEmpty()) {
+                val visibleEnd = if (quoted || quote.isEmpty()) message.body.length else message.body.beforeQuote(text)
+                MessageLinks(vm, message, visibleEnd)
+            }
             MessageFiles(vm, message)
+        }
+    }
+}
+
+@Composable private fun IncompleteMessage(vm: Mailbox, visit: ThreadVisit?, message: Message) {
+    if (visit == null || !vm.canLoadMessage(visit, message)) {
+        Problem("This message could not be read completely.", Modifier.padding(horizontal = Edge))
+        return
+    }
+    val load = vm.messageLoad
+    val busy = load != null && load.problem == null
+    val target = load?.takeIf { it.matches(message) }
+    val problem = target?.problem
+    Column(Modifier.padding(horizontal = Edge).semantics { liveRegion = LiveRegionMode.Polite }) {
+        if (problem != null) Problem(problem)
+        FlowRow(verticalArrangement = Arrangement.Center, itemVerticalAlignment = Alignment.CenterVertically) {
+            if (problem == null) Text("Message incomplete", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = { vm.loadMessage(visit, message) }, enabled = !busy) {
+                Text(if (busy && target != null) "Loading message…" else "Load message")
+            }
         }
     }
 }

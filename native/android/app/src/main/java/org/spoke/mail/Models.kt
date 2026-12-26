@@ -94,7 +94,9 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val bodyRuns: List<BodyRun> = emptyList(), val remoteImages: Int = 0,
     val suspectedTrackers: Int = 0, val receiptRequested: Boolean = false,
     val attachmentInfo: List<AttachmentInfo?> = emptyList(),
+    val webLinks: List<WebLink> = emptyList(),
 ) {
+    override fun toString() = "Message(<redacted>)"
     val sender get() = senderName.ifBlank { from }
     val reviewable get() = id.isNotBlank() && folder != "drafts" && bcc.isEmpty() && attachments.all { it.data.isEmpty() }
     fun fileAt(index: Int): AttachmentInfo? = attachmentInfo.getOrNull(index)?.takeIf {
@@ -175,7 +177,9 @@ enum class Group(val title: String) {
 ) {
     fun affectsMessages(key: ThreadKey) = reset || (!draftMarkersOnly && key in keys)
 }
-@Serializable data class SyncResult(val more: Boolean, val changed: Int)
+@Serializable data class SyncResult(
+    val more: Boolean, val changed: Int, val incomplete: Boolean = false, val limited: Boolean = false,
+)
 /** [failed] counts changes the provider refused. [retryAfter] is when the provider accepts requests again. */
 @Serializable data class Status(
     val failed: Int, val localAI: Boolean, val retryAfter: Long? = null, val outgoingError: String? = null,

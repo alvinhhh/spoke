@@ -117,6 +117,7 @@ private fun LazyListScope.end(vm: Mailbox) {
     } else if (page == null) item("loading") { Waiting() }
     else if (page.rows.isEmpty()) item("empty") {
         Empty(when {
+            vm.incompleteSearch -> "No matches on this device"
             vm.terms.isNotEmpty() -> "No matches for “${vm.terms}”"
             vm.folder == Folder.inbox -> (listOf("No mail in your inbox") + vm.clearedInboxes()).joinToString("\n")
             vm.folder == Folder.all -> "No mail"
@@ -126,10 +127,17 @@ private fun LazyListScope.end(vm: Mailbox) {
         LaunchedEffect(page.rows.size) { vm.more() }
         Waiting()
     }
-    // This is where older mail is missing, and nothing moves when the text comes or goes.
-    if (problem == null && page?.incomplete == true && !page.more) item("incomplete") {
-        Text("Some mail has not been downloaded yet.", Modifier.padding(horizontal = Edge, vertical = 16.dp),
-            MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+    if (problem == null && page != null && !page.more) {
+        val note = when {
+            vm.providerLimited -> "Some mail couldn’t be searched online."
+            vm.providerPending || (page.rows.isEmpty() && vm.incompleteSearch) -> null
+            page.incomplete || vm.incompleteSearch -> "Some mail has not been downloaded yet."
+            else -> null
+        }
+        if (note != null) item("incomplete") {
+            Text(note, Modifier.padding(horizontal = Edge, vertical = 16.dp),
+                MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        }
     }
 }
 @Composable internal fun Empty(text: String) =
@@ -298,6 +306,7 @@ internal fun SearchMatch.preview(clock: Clock, latest: Long, now: Long, ink: Col
     val offset = length
     val excerpt = this@preview.text
     append(excerpt)
+    if (field == "provider") return@buildAnnotatedString
     for (hit in highlights) {
         if (hit.fits(excerpt)) addStyle(SpanStyle(color = ink, fontWeight = FontWeight.SemiBold),
             offset + hit.start, offset + hit.start + hit.length)
@@ -439,11 +448,18 @@ private class Filters(vm: Mailbox) {
 
 @Composable private fun SearchTools(vm: Mailbox) {
     var naming by remember { mutableStateOf(false) }
-    val far = vm.elsewhere.isNotEmpty()
     FlowRow(CellInset, itemVerticalAlignment = Alignment.CenterVertically) {
         if (vm.listProblem == null && vm.searches.none { it.query == vm.terms }) TextButton(onClick = { naming = true }) { Text("Save search") }
-        if (far && vm.searchingProvider) Text("Searching the provider…", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelLarge)
-        else if (far) TextButton(onClick = vm::searchProvider) { Text("Search mail not on this device") }
+        val busy = vm.searchingProvider
+        val action = if (busy) "Searching online…" else vm.providerAction
+        if (action != null) {
+            // Keep the same focus target while waiting. searchProvider also
+            // rejects repeat activation from a keyboard or accessibility service.
+            TextButton(onClick = vm::searchProvider, modifier = Modifier.semantics {
+                liveRegion = LiveRegionMode.Polite
+                if (busy) disabled()
+            }) { Text(action) }
+        }
     }
     if (naming) TextPrompt("Save search", "Name", "Save", vm.terms, dismiss = { naming = false }) { vm.saveSearch(it) }
 }

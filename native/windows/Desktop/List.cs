@@ -528,7 +528,7 @@ internal sealed partial class Workspace
                     var key = row.Key;
                     if (key == follow) follow = null;
                     entries.Add(new(row, (row.AccountId, row.ThreadId), key, item.Heading(now), item.To,
-                        Named(row.Subject), Flat(row.Preview), Soon(item.Due), row.Unread, row.Starred, row.HasAttachments));
+                        Named(row.Subject), Flat(row.Preview), ReminderTime(item.Due), row.Unread, row.Starred, row.HasAttachments));
                     continue;
                 }
                 var at = Timeline.Local(row.At, culture);
@@ -555,6 +555,16 @@ internal sealed partial class Workspace
         "queued" => "Waiting to send", "sending" => "Sending", "uncertain" => "Not confirmed",
         "failed" => "Not sent", "submitted" => "Sent to provider", _ => item.State
     };
+    private static string ReminderTime(long at)
+    {
+        var culture = CultureInfo.CurrentCulture;
+        if (Timeline.Local(at, culture) is not DateTime local) return "Unknown date";
+        var today = DateTime.Today;
+        if (local.Date == today) return "Today, " + local.ToString("t", culture);
+        if (local.Date == today.AddDays(1)) return "Tomorrow, " + local.ToString("t", culture);
+        return local.ToString("g", culture);
+    }
+
     private static string Soon(long at) => Timeline.Local(at, CultureInfo.CurrentCulture) is DateTime local
         ? local.ToString(local.Date == DateTime.Today ? "t" : "g") : "Unknown date";
 
@@ -797,11 +807,10 @@ internal sealed partial class Workspace
                 }
                 if (compact != dense)
                 {
-                    double space = below || dense ? 6 : 10;
+                    double space = below || dense ? 6 : 9;
                     cell.Padding = new(0, space, 0, space);
-                    // One narrow line can end just before the fact that matters.
-                    // Allow two in every standard row, so selection never moves the list.
-                    if (!below) (preview.TextWrapping, preview.MaxLines) = dense ? (TextWrapping.NoWrap, 1) : (TextWrapping.Wrap, 2);
+                    // Keep senders aligned as the selection moves through the inbox.
+                    if (!below) (preview.TextWrapping, preview.MaxLines) = (TextWrapping.NoWrap, 1);
                     compact = dense;
                 }
                 subject.Text = entry.Subject + entry.CountSuffix;

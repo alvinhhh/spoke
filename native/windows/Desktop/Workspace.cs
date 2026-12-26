@@ -279,11 +279,11 @@ internal sealed partial class Workspace : Window
 #endif
     }
 
-    private const string Undone = "Undone.";
+    private const string Undone = "Undone.", DraftSaved = "Draft saved.";
 
     private void LeaveConfirmation()
     {
-        if (notice.IsOpen && notice.Message == Undone && notice.ActionButton == null &&
+        if (notice.IsOpen && notice.Message is (Undone or DraftSaved) && notice.ActionButton == null &&
             notice.Severity == InfoBarSeverity.Informational && !HasFocus(notice)) notice.IsOpen = false;
     }
 

@@ -162,8 +162,10 @@ function Assert-ContactHistory([switch] $Personal) {
     $expected = 'Press proof timing', 'Red ink swatches'
     $other = 'Birthday cake', 'Movie on the lawn'
     if ($Personal) { $expected, $other = $other, $expected }
+    $history = if ($Personal) { 'Recent in Personal' } else { 'Recent in Work' }
     Wait-Until "Maya's history with $($expected[0])" $StepSeconds {
-        if (-not $script:ui.Shows($button, 'Hide context sidebar') -or
+        if (-not $script:ui.Shows($text, $history) -or
+            -not $script:ui.Shows($button, 'Hide context sidebar') -or
             -not $script:ui.Absent($button, 'Show context sidebar') -or
             -not $script:ui.Shows($button, 'Compose to maya@paper.example')) { return $false }
         foreach ($title in $expected) {
@@ -187,7 +189,7 @@ function Hide-InboxMailboxes {
 function Test-InboxSidebars {
     Wait-Until 'the mailbox sidebar beside the inbox' $StepSeconds {
         $script:ui.Shows($button, 'Hide mailbox sidebar') -and $script:ui.Absent($button, 'Show mailbox sidebar') -and
-            $script:ui.Shows($button, 'All mailboxes')
+            $script:ui.Shows($button, 'All accounts')
     }
     # At the minimum width for the reading-pane test the right pane can
     # fold automatically. Hiding the left pane makes room for it there.
@@ -225,7 +227,7 @@ function Test-InboxSidebars {
         $script:ui.RowAbsent($quote) -and $script:ui.RowSelected($weekend) -and $script:ui.FocusedQuote($false, $weekend)
     }
     if (-not $folded) { Assert-ContactHistory -Personal }
-    Wait-Until 'the All mailboxes button' $StepSeconds { $script:ui.Press('All mailboxes') }
+    Wait-Until 'the All accounts button' $StepSeconds { $script:ui.Press('All accounts') }
     Assert-SampleInbox $StepSeconds
     Wait-Until 'the unified inbox with the work quote selected and focused' $StepSeconds {
         $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample')) -and
@@ -781,7 +783,7 @@ try {
         $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote)
     }
     Test-InboxSidebars
-    Write-Output 'Passed: Ctrl+B and Ctrl+period toggle the sidebars, J and K show mailbox-specific history and All mailboxes restores the work quote.'
+    Write-Output 'Passed: Ctrl+B and Ctrl+period toggle the sidebars, J and K show mailbox-specific history and All accounts restores the work quote.'
     Test-SearchAndReturn
     Wait-Until 'the list shortcut guide after closing search' $StepSeconds { $script:ui.Shows($text, 'Archive') }
     Wait-Until 'the control to hide the shortcuts' $StepSeconds { $script:ui.Press('Hide keyboard shortcuts') }

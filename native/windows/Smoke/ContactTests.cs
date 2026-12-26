@@ -10,6 +10,34 @@ internal static class ContactTests
         var other = new ContactThread("previous", "Plans", 4_000_000_000, true);
         var reminder = new FollowUp("draft", "revision", 1234, 1, "Sam");
         var profile = new ContactProfile("Sam", "sam@example.org", [other], [reminder]);
+        var owner = new Account("work", "gmail", "me@example.org", "Me", ["alias@example.org"], "", false);
+        var listed = new Row("work", "current", "Sam", "Plans", "", 10, false, false, 1, false, "", "", "inbox");
+        var open = new Message("work", "m", "current", "", "", [], "Sam <SAM@example.org>", "Sam",
+            [owner.Email], [], "different@example.org", "Plans", "", 10, false, false, "inbox", [], [], "1");
+        var replacement = open with { From = "other@example.org", Revision = "2" };
+        var changed = profile with { Email = replacement.From, Recent = [other with { }] };
+        var original = ContactSpeaker.From(owner, listed, [open]);
+        var refreshed = ContactSpeaker.From(owner, listed, [replacement]);
+        That(original?.Matches(profile) == true && original?.Matches(changed) == false &&
+            refreshed != original && refreshed?.Matches(changed) == true && refreshed?.Matches(profile) == false,
+            "Replacing a message can change its sender without changing its id, thread, name or list row");
+        That(ContactSpeaker.From(owner, listed with { Sender = replacement.From }, [open]) == original &&
+            ContactSpeaker.From(owner, listed, [replacement with { Id = "reply" }, open]) == refreshed,
+            "The open reader wins until it presents the new reply");
+        That(ContactSpeaker.From(owner, listed, []) == null &&
+            ContactSpeaker.From(owner, listed, [open with { AccountId = "home" }]) == null &&
+            ContactSpeaker.From(owner, listed, [open with { ThreadId = "other" }]) == null,
+            "An empty or unrelated reader cannot authorize a contact");
+        That(ContactSpeaker.From(owner, listed, null)?.Matches(changed, profile.Email) == false &&
+            ContactSpeaker.From(owner, listed with { Sender = profile.Email }, null)?.Matches(changed) == false,
+            "A name-only refresh cannot replace a presented address, and a listed address must match");
+        That(changed.Recent[0] == other && profile.Owns(other) && !changed.Owns(other),
+            "A delayed history action cannot transfer to another contact sharing the same conversation");
+        var sent = open with { From = owner.Email, Labels = ["SENT"], To = [owner.Aliases[0], replacement.From] };
+        That(ContactSpeaker.From(owner, listed, [sent, replacement with { Labels = ["DRAFT"] },
+            replacement with { Folder = "trash" }, open with { From = owner.Aliases[0] }, open]) == original &&
+            ContactSpeaker.From(owner, listed, [sent]) == refreshed,
+            "A received sender survives sent replies, aliases and hidden messages. Sent-only uses the first external recipient");
         var script = new Script().On("contactContext", request =>
             request.GetProperty("accountId").GetString() == "work" ? profile : null);
         var engine = new Recorder(script);
@@ -51,5 +79,19 @@ internal static class ContactTests
         }
         finally { release.Set(); }
         await Canceled(stale);
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var finish = new ManualResetEventSlim();
+        script.On("contactContext", _ => { started.SetResult(); finish.Wait(); return profile; });
+        var pending = mail.ContactContext(key);
+        ContactSpeaker? current;
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            current = ContactSpeaker.From(owner, listed, [replacement]);
+        }
+        finally { finish.Set(); }
+        That(await pending is { } delayed && current?.Matches(delayed) == false,
+            "A late contact result is stale even when the thread key and row are unchanged and cancellation lost the race");
     }
 }

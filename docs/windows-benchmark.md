@@ -419,5 +419,6 @@ For each action the receipt can include a `layout` record. It gives the list hei
 - The measurement shares the processor with the app. One core is busy for up to 17 ms before an input, and the app compares its rows with the fixture after each frame until they fit.
 - The mailbox grows by 12 messages with each page of the sync.
 - `start` follows a fresh copy of the mailbox, so its files are cached. Only `cold` avoids that.
-- Each run uses one window size with a single-line list and the reading pane closed.
+- Each run keeps the same window size and leaves the reading pane closed. From receipt version 6, the preview appears below the subject. The 960-wide window shows mailboxes and a 772-wide list. At 1100, it shows both sidebars and a 667-wide list. Widths are in logical pixels at standard text size.
+- Older receipts used a single-line list. Compare results only within the same layout. The [first profile after adding sidebars](https://github.com/alvinhhh/spoke/actions/runs/52009473399) failed the old layout check, so it has no valid times.
 - There is no provider. An archive is stored, not sent.

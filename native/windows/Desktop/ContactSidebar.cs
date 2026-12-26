@@ -17,12 +17,14 @@ internal sealed partial class Workspace
     private ContactVisit? contactVisit;
     private (long Generation, long Selection, ThreadKey Key)? contactFocus;
 
-    private sealed class ContactVisit(Mail store, CancellationToken lifetime, long generation, Row row)
+    private sealed class ContactVisit(Mail store, CancellationToken lifetime, long generation, Row row, ContactSpeaker? speaker)
     {
         public readonly Mail Store = store;
         public readonly CancellationToken Lifetime = lifetime;
         public readonly long Generation = generation;
         public readonly Row Row = row;
+        public readonly ContactSpeaker? Speaker = speaker;
+        public string? PresentedEmail;
         public ContactProfile? Profile;
         public FollowUp[]? Reminders;
         public bool Editable;
@@ -83,19 +85,44 @@ internal sealed partial class Workspace
         return entry?.Source is Row row && Scope.Any(a => a.Id == row.AccountId) ? row : null;
     }
 
+    private IEnumerable<Message> ContactMessages()
+    {
+        for (int i = reader.Children.Count - 1; i >= 0; i--)
+        {
+            if (reader.Children[i] is Letter letter) yield return letter.Message;
+            else if (reader.Children[i] is History history)
+                for (int j = history.Earlier.Length - 1; j >= 0; j--) yield return history.Earlier[j];
+        }
+    }
+
+    private ContactSpeaker? DisplayedSpeaker(Row row)
+    {
+        bool readingThread = (panes || detail) && shown?.Thread == row.Key && (!panes || list.SelectedItems.Count <= 1);
+        return ContactSpeaker.From(Owner(row.AccountId), row, readingThread ? ContactMessages() : null);
+    }
+
     private bool OnContact(ContactVisit visit) => contactVisit == visit && visit.Store == mail &&
-        !visit.Lifetime.IsCancellationRequested && visit.Generation == results.Generation && ContactRow()?.Key == visit.Row.Key;
+        !visit.Lifetime.IsCancellationRequested && visit.Generation == results.Generation &&
+        ReferenceEquals(ContactRow(), visit.Row) && DisplayedSpeaker(visit.Row) == visit.Speaker;
 
     private void RefreshContextSidebar(bool visible)
     {
         if (!visible && !contactVisible) return;
         contactVisible = visible;
         var row = ContactRow();
+        var speaker = row == null ? null : DisplayedSpeaker(row);
+        string? presentedEmail = null;
         if (row != null && contactVisit is { } current && current.Store == mail && !current.Lifetime.IsCancellationRequested &&
-            current.Generation == results.Generation && ReferenceEquals(current.Row, row))
+            current.Generation == results.Generation && current.Row.Key == row.Key && current.Speaker == speaker)
         {
-            if (current.Reminders != null && current.Editable != (Conversation == row.Key)) DrawContact(current);
-            return;
+            if (ReferenceEquals(current.Row, row))
+            {
+                if (current.Reminders != null && current.Editable != (Conversation == row.Key)) DrawContact(current);
+                return;
+            }
+            // Replacing a name-only list row (e.g. a flag change) is not
+            // evidence that the same name now belongs to another mailbox.
+            presentedEmail = current.PresentedEmail;
         }
 
         contactReads.Cancel();
@@ -107,7 +134,7 @@ internal sealed partial class Workspace
             contactScroll.Content = visible && composer == null ? ContactNote("Select a conversation to see contact details.") : null;
             return;
         }
-        contactVisit = new(mail, work.Token, results.Generation, row);
+        contactVisit = new(mail, work.Token, results.Generation, row, speaker) { PresentedEmail = presentedEmail };
         contactScroll.Content = null;
         InvalidateContactContext();
     }
@@ -132,6 +159,10 @@ internal sealed partial class Workspace
             if (!Current()) return;
             var reminders = profile?.FollowUps ?? await visit.Store.FollowUps(visit.Row.Key, read.Token);
             if (!Current()) return;
+            // A poll can see a new reply before either view presents it.
+            // Reminders belong to the thread, even when its contact changed.
+            if (profile != null && visit.Speaker?.Matches(profile, visit.PresentedEmail) != true) profile = null;
+            visit.PresentedEmail ??= profile?.Email;
             if (visit.Reminders != null && visit.Reminders.SequenceEqual(reminders) &&
                 visit.Profile?.Email == profile?.Email && visit.Profile?.Name == profile?.Name &&
                 (visit.Profile == null || visit.Profile.Recent.SequenceEqual(profile!.Recent))) return;
@@ -162,6 +193,9 @@ internal sealed partial class Workspace
         var label = Theme.Text(heading, Theme.Secondary);
         label.FontWeight = FontWeights.SemiBold;
         label.Margin = new(8, 0, 8, 5);
+        label.TextTrimming = TextTrimming.CharacterEllipsis;
+        label.TextWrapping = TextWrapping.NoWrap;
+        ToolTipService.SetToolTip(label, heading);
         AutomationProperties.SetHeadingLevel(label, AutomationHeadingLevel.Level3);
         return Column(2, label);
     }
@@ -173,7 +207,8 @@ internal sealed partial class Workspace
         if (visit.Profile is { } profile)
         {
             content.Children.Add(ContactIdentity(visit, profile));
-            var history = ContactSection("Recent conversations");
+            string mailbox = compactLabels.GetValueOrDefault(visit.Row.AccountId, Owner(visit.Row.AccountId).Email);
+            var history = ContactSection("Recent in " + mailbox);
             if (profile.Recent.Length == 0)
                 history.Children.Add(new TextBlock { Text = "No other conversations", Style = Theme.Get<Style>(Theme.Secondary), Margin = new(8, 0, 8, 0) });
             foreach (var item in profile.Recent) history.Children.Add(ContactHistoryRow(visit, item));
@@ -215,9 +250,9 @@ internal sealed partial class Workspace
         var avatar = new PersonPicture { Initials = initial.ToUpperInvariant(), Width = 36, Height = 36 };
         AutomationProperties.SetAccessibilityView(avatar, AccessibilityView.Raw);
         var label = Theme.Text(hasName ? name : profile.Email, Theme.Strong);
-        label.FontSize = 16;
-        label.MaxLines = 2;
-        label.TextWrapping = TextWrapping.Wrap;
+        label.FontSize = hasName ? 16 : 14;
+        label.MaxLines = hasName ? 2 : 1;
+        label.TextWrapping = hasName ? TextWrapping.WrapWholeWords : TextWrapping.NoWrap;
         label.TextTrimming = TextTrimming.CharacterEllipsis;
         var identity = Column(2, label);
         identity.VerticalAlignment = VerticalAlignment.Center;
@@ -314,7 +349,8 @@ internal sealed partial class Workspace
 
     private async Task OpenContactThread(ContactVisit visit, ContactThread item)
     {
-        if (!OnContact(visit) || visit.Profile?.Recent.Contains(item) != true) return;
+        bool Here() => OnContact(visit) && visit.Profile?.Owns(item) == true;
+        if (!Here()) return;
         var key = new ThreadKey(visit.Row.AccountId, item.ThreadId);
         if (Rows.FirstOrDefault(row => row.Thread == key) is { } listed)
         {
@@ -329,7 +365,7 @@ internal sealed partial class Workspace
         // viewer so list commands still target the actual selection.
         var source = contactOpens.Start();
         using var read = CancellationTokenSource.CreateLinkedTokenSource(source.Token, visit.Lifetime);
-        bool Current() => contactOpens.Active(source) && OnContact(visit);
+        bool Current() => contactOpens.Active(source) && Here();
         try
         {
             var messages = await visit.Store.Thread(key, read.Token);
@@ -348,12 +384,16 @@ internal sealed partial class Workspace
 
     private FrameworkElement ContactReminder(ContactVisit visit, FollowUp reminder)
     {
-        var due = Theme.Text(When(reminder.Due));
+        var due = Theme.Text(ReminderTime(reminder.Due));
         due.FontWeight = FontWeights.SemiBold;
-        var recipient = Theme.Text(reminder.To, Theme.Secondary);
-        recipient.TextTrimming = TextTrimming.CharacterEllipsis;
-        recipient.TextWrapping = TextWrapping.NoWrap;
-        var row = Column(2, due, recipient);
+        ToolTipService.SetToolTip(due, When(reminder.Due));
+        bool oneRecipient = visit.Reminders?.Length == 1 && visit.Profile != null;
+        var detail = Theme.Text(oneRecipient ? Named(visit.Row.Subject) : reminder.To, Theme.Secondary);
+        detail.TextTrimming = TextTrimming.CharacterEllipsis;
+        detail.TextWrapping = oneRecipient ? TextWrapping.Wrap : TextWrapping.NoWrap;
+        detail.MaxLines = oneRecipient ? 2 : 1;
+        ToolTipService.SetToolTip(detail, reminder.To);
+        var row = Column(5, due, detail);
         row.Margin = new(8, 0, 8, 6);
         if (!visit.Editable) return row;
         async Task Change(long? at)
@@ -362,10 +402,10 @@ internal sealed partial class Workspace
             await EditFollowUp(visit.Row with { FollowUp = reminder }, at);
             if (OnContact(visit)) InvalidateContactContext();
         }
-        var done = Action("Done", () => Change(null), quiet: true);
+        var done = Action("Done", () => Change(null));
         var menu = new MenuFlyout();
         foreach (var option in LaterChoices(Choice, Change)) menu.Items.Add(option);
-        var later = new Button { Content = "Later", Style = Theme.Get<Style>(Theme.Subtle), Flyout = menu };
+        var later = new Button { Content = "Later", Flyout = menu };
         Name(done, "Complete reminder · " + reminder.To + " · " + due.Text, "");
         Name(later, "Reschedule reminder · " + reminder.To + " · " + due.Text, "");
         row.Children.Add(Line(done, later));

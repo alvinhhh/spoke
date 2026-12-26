@@ -70,7 +70,7 @@ internal sealed partial class Workspace
     {
         bool active = stage.Children.Contains(desk) && MailShown;
         showMailboxes.Visibility = Shown(active && !mailboxView.IsPaneOpen);
-        showContext.Visibility = Shown(active && !contextView.IsPaneOpen);
+        showContext.Visibility = Shown(active && composer == null && !contextView.IsPaneOpen);
         // The buttons sit beside the draggable region, clear of the caption buttons.
         double width = (showMailboxes.Visibility == Visibility.Visible ? showMailboxes.Width : 0)
             + (showContext.Visibility == Visibility.Visible ? showContext.Width : 0);
@@ -89,11 +89,13 @@ internal sealed partial class Workspace
         bool active = MailShown && stage.Children.Contains(desk);
         mailboxView.Visibility = Shown(active);
         double units = width / scale;
-        double room = units - (panes ? 900 : 550);
+        // At 1280 logical pixels both sidebars fit around a 320 / 480
+        // split. The divider can still move down to the list and reader minima.
+        double room = units - (panes ? 810 : 550);
         // Reserve enough for the chosen reading mode before allocating either side.
         // A temporarily folded pane returns automatically as space becomes available.
-        Fit(mailboxView, SidebarLook.ShowMailboxes, Math.Clamp(Math.Round(units * 0.16), 188, 226));
-        Fit(contextView, SidebarLook.ShowContext, Math.Clamp(Math.Round(units * 0.22), 245, 300));
+        Fit(mailboxView, SidebarLook.ShowMailboxes, Math.Clamp(Math.Round(units * 0.15), 188, 226));
+        Fit(contextView, composer == null && SidebarLook.ShowContext, Math.Clamp(Math.Round(units * 0.21), 245, 300));
         newMessage.Visibility = settingsCommand.Visibility = Shown(!MailboxInline);
         ShowOutboxCount();
         UpdateSidebarButtons();
@@ -110,7 +112,10 @@ internal sealed partial class Workspace
     }
 
     private void ToggleMailboxSidebar() => ToggleSidebar(mailboxView);
-    private void ToggleContextSidebar() => ToggleSidebar(contextView);
+    private void ToggleContextSidebar()
+    {
+        if (composer == null) ToggleSidebar(contextView);
+    }
 
     private void ToggleSidebar(SplitView view)
     {

@@ -522,7 +522,7 @@ internal sealed partial class Workspace
             ShowDetail(true);
             Enter(draft.To.Length == 0 ? to : body);
         }
-        else ArrangeComposer();
+        else Arrange();
         await ShowTrouble(editing);
     }
 
@@ -851,7 +851,7 @@ internal sealed partial class Workspace
         shown = null;
         reader.Children.Clear();
         reading.ClearValue(AutomationProperties.NameProperty);
-        ArrangeComposer();
+        Arrange();
     }
 
     // Back to where the message was started: the conversation it answers, or the list.
@@ -885,7 +885,7 @@ internal sealed partial class Workspace
         if (composer is not Editing open) return;
         if (!await Leave()) return;
         bool kept = open.Session.Stored;
-        await Finish(open.Origin, open.Session.SavedInStore && place.Kind != Kind.Drafts ? "Draft saved." : null, reload: kept);
+        await Finish(open.Origin, open.Session.SavedInStore && place.Kind != Kind.Drafts ? DraftSaved : null, reload: kept);
     }
 
     private static readonly string NothingToSend = new MailException("emptyReply").Message;

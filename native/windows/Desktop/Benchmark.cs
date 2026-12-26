@@ -287,7 +287,7 @@ internal sealed partial class Workspace
                 double all = end.All - work.All, others = end.Used - work.Used - (self.TotalProcessorTime - busy).Ticks;
                 var receipt = new
                 {
-                    schema = 5, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
+                    schema = 6, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
                     messages = 2 * (run.Smoke ? BenchmarkFixture.SmokePerAccount : BenchmarkFixture.PerAccount),
                     warmups = run.Smoke ? SmokeWarm : Warm, rounds = run.Smoke ? SmokeRounds : Rounds,
                     build = run.Build, fixture = BenchmarkRun.Fixture, managedDebug = ManagedDebug,
@@ -920,7 +920,9 @@ internal sealed partial class Workspace
                 debugger = Debugger.IsAttached,
                 animations = app.display.AnimationsEnabled, textScale = app.display.TextScaleFactor, dark = app.root.ActualTheme == ElementTheme.Dark,
                 width = Math.Round(app.root.ActualWidth), height = Math.Round(app.root.ActualHeight), scale = screen.Scale,
-                readingPane = app.panes, singleLine = app.lines
+                readingPane = app.panes, singleLine = app.lines, layout = app.layout.ToString(),
+                mailboxes = app.MailboxInline, contact = app.contextView.IsPaneOpen, overlay = app.OverlayOpen,
+                listWidth = Math.Round(app.listPane.ActualWidth)
             };
         }
     }

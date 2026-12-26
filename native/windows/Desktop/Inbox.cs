@@ -310,7 +310,7 @@ internal sealed partial class Workspace
         folders.Items.Add(Submenu("Categories", [.. Categories.Select(Folder)]));
         if (accounts.Length < 2) return;
         folders.Items.Add(new MenuFlyoutSeparator());
-        folders.Items.Add(Radio("All mailboxes", "mailbox", chosen == null, () => ShowMailbox(null)));
+        folders.Items.Add(Radio("All accounts", "mailbox", chosen == null, () => ShowMailbox(null)));
         foreach (var account in accounts) folders.Items.Add(Radio(account.Email, "mailbox", chosen == account.Id, () => ShowMailbox(account.Id)));
     }
 
@@ -604,6 +604,7 @@ internal sealed partial class Workspace
 
     private void Select(Location next)
     {
+        LeaveConfirmation();
         place = next;
         detail = false;
         Searching(false);

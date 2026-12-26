@@ -145,7 +145,7 @@ internal sealed partial class Workspace
             accountLinks.Clear();
             mailboxChoices.Children.Clear();
             mailboxChoices.Children.Add(Section(accounts.Length > 1 ? "Mailboxes" : "Mailbox"));
-            if (accounts.Length > 1) AddMailbox(null, "All mailboxes", "All mailboxes");
+            if (accounts.Length > 1) AddMailbox(null, "All accounts", "All accounts");
             foreach (var account in accounts)
             {
                 if (accounts.Length > 1) AddMailbox(account.Id, compactLabels.GetValueOrDefault(account.Id, account.Email), account.Email);

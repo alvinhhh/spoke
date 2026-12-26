@@ -437,7 +437,7 @@ function Get-LockOverlap($Calls, $Pages, [int] $First) {
 
 # Refuses a receipt that is incomplete, contradicts itself or comes from another kind of build. Returns its attempts.
 function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Compact) {
-    Assert-That (($Run.schema -is [int] -or $Run.schema -is [long]) -and $Run.schema -in 1, 2, 3, 4, 5 -and
+    Assert-That (($Run.schema -is [int] -or $Run.schema -is [long]) -and $Run.schema -in 1, 2, 3, 4, 5, 6 -and
         $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
     Assert-That ($null -eq $Run.failure) "The launch failed. $($Run.failure)"
     Assert-That ($Run.scenario -cin 'idle', 'sync', 'start') 'The scenario is unknown.'
@@ -450,7 +450,18 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
     Assert-That ((Get-HostKey $at) -ceq (Get-HostKey $Run.endHost)) 'The computer or the window changed during the launch.'
     $narrow = [Math]::Abs($at.width - 960) -le 1
     $standard = $Compact ? ($narrow -and -not $Small) : ([Math]::Abs($at.width - 1100) -le 1 -or ($Small -and $narrow))
-    Assert-That ($standard -and $at.singleLine -and -not $at.readingPane) 'The window did not have the standard layout.'
+    if ($Run.schema -ge 6) {
+        # Measure the shipping layout. Both sizes show the mailbox sidebar.
+        # At 960 the right pane folds away, leaving 772 units for the list.
+        $expected = $narrow ? 772 : 667
+        $standard = $standard -and $at.textScale -eq 1 -and $at.layout -ceq 'PreviewBelow' -and
+            $at.singleLine -is [bool] -and -not $at.singleLine -and $at.mailboxes -is [bool] -and $at.mailboxes -and
+            $at.contact -is [bool] -and $at.contact -eq (-not $narrow) -and $at.overlay -is [bool] -and -not $at.overlay -and
+            $at.listWidth -is [ValueType] -and [Math]::Abs([double]$at.listWidth - $expected) -le 3
+    } else {
+        $standard = $standard -and $at.singleLine
+    }
+    Assert-That ($standard -and -not $at.readingPane) 'The window did not have the standard layout.'
     $moments = $Run.scenario -ceq 'start' ? 'start end' : 'start warm end'
     Assert-That (($Run.memory.ForEach({ $_.at }) -join ' ') -ceq $moments) 'Memory was not recorded.'
 
@@ -810,6 +821,9 @@ function Write-Report([object[]] $Items) {
     "Windows $($at.system) on $($at.machine)"
     "$($at.processor), $($at.cores) logical processors, $([Math]::Round($at.memoryBytes / 1GB)) GB, $($at.graphics -join ' and ')"
     "Window of $($at.width) by $($at.height) at $($at.scale * 100)%, display at $($at.refresh) Hz"
+    if ($runs[0].schema -ge 6) {
+        "Inbox $($at.layout), list width $($at.listWidth), mailboxes $($at.mailboxes), contact $($at.contact)"
+    }
     if ($flags.Count -gt 0) { "Not a benchmark: the computer ran $($flags -join ', ')." }
 
     'The start in ms after the request, and the memory of the process in MB.'
@@ -1193,6 +1207,25 @@ function Test-Script {
     $idle = @(Test-Receipt (New-Receipt idle) $true)
     $sync = @(Test-Receipt (New-Receipt sync) $true)
     [void] @(Test-Receipt (New-Receipt start) $true)
+    foreach ($width in 960, 1100) {
+        $panels = New-ObserverReceipt
+        $panels.schema = 6
+        $panels.startHost.width = $width
+        $panels.startHost.singleLine = $false
+        $panels.startHost | Add-Member -NotePropertyMembers @{
+            layout = 'PreviewBelow'; mailboxes = $true; overlay = $false
+            contact = ($width -eq 1100); listWidth = ($width -eq 960 ? 772 : 667)
+        }
+        $panels.endHost = $panels.startHost
+        [void] @(Test-Receipt $panels $true)
+        foreach ($field in 'singleLine', 'mailboxes', 'contact', 'overlay', 'readingPane', 'listWidth', 'layout') {
+            $original = $panels.startHost.$field
+            $panels.startHost.$field = $original -is [bool] ? (-not $original) : 0
+            $reason = try { [void] @(Test-Receipt $panels $true); 'none' } catch { $_.Exception.Message }
+            Assert-That ($reason.Contains('standard layout')) "Changed $field accepted at $width."
+            $panels.startHost.$field = $original
+        }
+    }
     $smallScreen = New-Receipt start
     $smallScreen.startHost.width = $smallScreen.endHost.width = 960
     [void] @(Test-Receipt $smallScreen $true)

@@ -163,7 +163,11 @@ fn exercise(protocol: Protocol, name: &'static str, trust_test_server: bool) -> 
     )
     .and_then(|io| match protocol {
         Protocol::Smtp => smtp::probe(io, "ada", "pw", true),
-        Protocol::Imap => imap::probe(Incoming::Upgraded(io), "ada", "pw"),
+        Protocol::Imap => imap::probe(
+            imap::Endpoint::new(Incoming::Upgraded(io), name),
+            "ada",
+            "pw",
+        ),
         Protocol::Pop3 => pop3::probe(Incoming::Upgraded(io), "ada", "pw"),
     });
     peer.join().unwrap();
@@ -301,7 +305,11 @@ fn cancelling_an_outstanding_capability_request_suppresses_authentication() {
         )
         .unwrap();
         let result = match protocol {
-            Protocol::Imap => imap::probe(Incoming::Upgraded(io), "ada", "pw"),
+            Protocol::Imap => imap::probe(
+                imap::Endpoint::new(Incoming::Upgraded(io), HOST),
+                "ada",
+                "pw",
+            ),
             Protocol::Smtp => smtp::probe(io, "ada", "pw", true),
             Protocol::Pop3 => unreachable!(),
         };

@@ -70,6 +70,13 @@ impl Server {
         })
     }
 
+    fn imap(&self) -> Result<imap::Endpoint<tls::Secure>> {
+        Ok(imap::Endpoint::new(
+            self.incoming()?,
+            &self.settings.incoming_host,
+        ))
+    }
+
     fn outgoing(&self) -> Result<tls::Secure> {
         self.check()?;
         let s = &self.settings;
@@ -99,7 +106,7 @@ impl MailProtocol for Server {
     fn probe(&self) -> Result<()> {
         let s = &self.settings;
         match s.provider {
-            Provider::Imap => imap::probe(self.incoming()?, &s.username, &self.secret)?,
+            Provider::Imap => imap::probe(self.imap()?, &s.username, &self.secret)?,
             Provider::Pop3 => pop3::probe(self.incoming()?, &s.username, &self.secret)?,
             _ => return Err(Error::Invalid),
         }
@@ -121,7 +128,7 @@ impl MailProtocol for Server {
         let s = &self.settings;
         match s.provider {
             Provider::Imap => imap::page(
-                self.incoming()?,
+                self.imap()?,
                 &s.username,
                 &self.secret,
                 account_id,
@@ -145,20 +152,14 @@ impl MailProtocol for Server {
         if self.settings.provider != Provider::Imap {
             return Err(Error::Unsupported);
         }
-        imap::mutate(
-            self.incoming()?,
-            &self.settings.username,
-            &self.secret,
-            id,
-            op,
-        )
+        imap::mutate(self.imap()?, &self.settings.username, &self.secret, id, op)
     }
 
     fn imap_present(&self, _account_id: &str, id: &str) -> Result<bool> {
         if self.settings.provider != Provider::Imap {
             return Err(Error::Unsupported);
         }
-        imap::present(self.incoming()?, &self.settings.username, &self.secret, id)
+        imap::present(self.imap()?, &self.settings.username, &self.secret, id)
     }
 
     fn imap_change(
@@ -171,7 +172,7 @@ impl MailProtocol for Server {
             return Err(Error::Unsupported);
         }
         imap::mutate_checked(
-            self.incoming()?,
+            self.imap()?,
             &self.settings.username,
             &self.secret,
             id,
@@ -185,7 +186,7 @@ impl MailProtocol for Server {
             return Err(Error::Unsupported);
         }
         imap::message(
-            self.incoming()?,
+            self.imap()?,
             &self.settings.username,
             &self.secret,
             account_id,

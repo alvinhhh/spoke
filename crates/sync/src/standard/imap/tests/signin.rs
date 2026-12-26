@@ -78,7 +78,7 @@ fn start(user: &str, secret: &str, steps: impl IntoIterator<Item = Step>) -> Res
 #[test]
 fn starttls_forgets_the_greeting_and_requests_protected_capabilities() {
     let mut script = Script::new([
-        Says("* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN] ready\r\n"),
+        Says("* OK [CAPABILITY IMAP4rev1 ID SASL-IR AUTH=PLAIN] ready\r\n"),
         Client("T1 STARTTLS\r\n"),
         Says("* CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN\r\n* OK waiting\r\nT1 ok Begin TLS\r\n"),
         // The verified stream has a different capability set and no second greeting.
@@ -90,8 +90,112 @@ fn starttls_forgets_the_greeting_and_requests_protected_capabilities() {
         Says("S2 OK [CAPABILITY IMAP4rev1] signed in\r\n"),
     ]);
     crate::standard::incoming::imap(&mut &mut script).unwrap();
-    Session::start(Incoming::Upgraded(&mut script), "ada", "pw").unwrap();
+    let endpoint = Endpoint::new(Incoming::Upgraded(&mut script), "imap.163.com");
+    Session::start(endpoint, "ada", "pw").unwrap();
     assert!(script.steps.is_empty());
+}
+
+#[test]
+fn netease_sync_identifies_only_the_product_after_sign_in() {
+    for host in ["imap.163.com", "imap.126.com", "IMAP.126.COM"] {
+        let mut script = Script::new([
+            Says("* OK [CAPABILITY IMAP4rev1] ready\r\n"),
+            Client("S1 LOGIN \"ada@example.test\" \"pw\"\r\n"),
+            Says("S1 OK signed in\r\n"),
+            Client("S2 CAPABILITY\r\n"),
+            Says("* CAPABILITY IMAP4rev1 iD IDLE\r\nS2 OK done\r\n"),
+            Client("S3 ID (\"name\" \"Spoke\")\r\n"),
+            Says("* ID (\"name\" \"server\")\r\nS3 OK accepted\r\n"),
+            Client("S4 LIST \"\" \"*\"\r\n"),
+            Says("* LIST () \"/\" INBOX\r\nS4 OK done\r\n"),
+            Client("S5 STATUS \"INBOX\" (UIDVALIDITY MESSAGES UIDNEXT UNSEEN)\r\n"),
+            Says("* STATUS INBOX (UIDVALIDITY 7 MESSAGES 0 UIDNEXT 1 UNSEEN 0)\r\nS5 OK done\r\n"),
+            Client("S6 LOGOUT\r\n"),
+            Says("* BYE bye\r\nS6 OK done\r\n"),
+        ]);
+        let endpoint = Endpoint::new(Incoming::Implicit(&mut script), host);
+        let (page, coverage) =
+            page(endpoint, "ada@example.test", "pw", "acct", None, 10, false).unwrap();
+        assert!(page.cursor.is_some() && !coverage.limited);
+        assert!(script.steps.is_empty());
+    }
+}
+
+#[test]
+fn id_requires_the_exact_tls_host_and_a_post_login_capability_atom() {
+    let advertised = "S1 OK [CAPABILITY IMAP4rev1 ID] signed in\r\n";
+    for (host, reply) in [
+        ("imap.example.test", advertised),
+        ("imap.163.com.example.test", advertised),
+        ("fakeimap.126.com", advertised),
+        ("other.imap.163.com", advertised),
+        ("imap.126.com.", advertised),
+        (
+            "imap.163.com",
+            "S1 OK [CAPABILITY IMAP4rev1 IDLE X-ID \"ID\"] ID\r\n",
+        ),
+        ("imap.126.com", "S1 OK [CAPABILITY IMAP4rev2] ready\r\n"),
+    ] {
+        let mut script = Script::new([
+            Says("* OK [CAPABILITY IMAP4rev1 ID] imap.163.com ready\r\n"),
+            Client("S1 LOGIN \"ada@163.com\" \"pw\"\r\n"),
+            Says(reply),
+            Client("S2 EXAMINE \"INBOX\"\r\n"),
+            Says("* 0 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\nS2 OK done\r\n"),
+            Client("S3 LOGOUT\r\n"),
+            Says("* BYE bye\r\nS3 OK done\r\n"),
+        ]);
+        let endpoint = Endpoint::new(Incoming::Implicit(&mut script), host);
+        probe(endpoint, "ada@163.com", "pw").unwrap();
+        assert!(script.steps.is_empty());
+    }
+}
+
+#[test]
+fn a_refused_id_does_not_trigger_a_retry_or_block_the_inbox() {
+    for reply in [
+        "S2 BAD unknown\r\n",
+        "S2 NO refused\r\n",
+        "* ID NIL\r\nS2 OK done\r\n",
+    ] {
+        let mut script = Script::new([
+            Says("* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN] ready\r\n"),
+            Client("S1 AUTHENTICATE PLAIN AGFkYQBwdw==\r\n"),
+            Says("S1 OK [CAPABILITY IMAP4rev1 ID] signed in\r\n"),
+            Client("S2 ID (\"name\" \"Spoke\")\r\n"),
+            Says(reply),
+            Client("S3 EXAMINE \"INBOX\"\r\n"),
+            Says("* 0 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\nS3 OK done\r\n"),
+            Client("S4 LOGOUT\r\n"),
+            Says("* BYE bye\r\nS4 OK done\r\n"),
+        ]);
+        let endpoint = Endpoint::new(Incoming::Implicit(&mut script), "imap.126.com");
+        probe(endpoint, "ada", "pw").unwrap();
+        assert!(script.steps.is_empty());
+    }
+}
+
+#[test]
+fn failed_login_or_broken_id_exchange_stops_before_mailbox_access() {
+    for (login, error) in [(false, Error::Unauthorized), (true, Error::Protocol)] {
+        let mut steps = vec![
+            Says("* OK [CAPABILITY IMAP4rev1 ID] ready\r\n"),
+            Client("S1 LOGIN \"ada\" \"pw\"\r\n"),
+        ];
+        if login {
+            steps.extend([
+                Says("S1 OK [CAPABILITY IMAP4rev1 ID] signed in\r\n"),
+                Client("S2 ID (\"name\" \"Spoke\")\r\n"),
+                Says("S9 OK wrong tag\r\n"),
+            ]);
+        } else {
+            steps.push(Says("S1 NO [CAPABILITY IMAP4rev1 ID] denied\r\n"));
+        }
+        let mut script = Script::new(steps);
+        let endpoint = Endpoint::new(Incoming::Implicit(&mut script), "imap.163.com");
+        assert_eq!(probe(endpoint, "ada", "pw"), Err(error));
+        assert!(script.steps.is_empty());
+    }
 }
 
 #[test]

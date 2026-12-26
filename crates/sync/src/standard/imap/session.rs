@@ -30,6 +30,7 @@ struct Caps {
     plain: bool,
     initial_response: bool,
     login_disabled: bool,
+    id: bool,
     condstore: bool,
     esearch: bool,
     special_use: bool,
@@ -48,6 +49,7 @@ impl Caps {
             plain: has("AUTH=PLAIN"),
             initial_response: second || has("SASL-IR"),
             login_disabled: has("LOGINDISABLED"),
+            id: has("ID"),
             condstore: has("CONDSTORE") || has("QRESYNC"),
             esearch: second || has("ESEARCH"),
             special_use: has("SPECIAL-USE") && (second || has("LIST-EXTENDED")),
@@ -161,12 +163,13 @@ pub(super) fn unconfirmed(error: Error) -> Error {
 
 impl<S: Read + Write> Session<S> {
     /// Reads the greeting and signs in. PLAIN is preferred, as RFC 9051 asks.
-    pub fn start(io: impl Into<super::Incoming<S>>, username: &str, secret: &str) -> Result<Self> {
+    pub fn start(io: impl Into<super::Endpoint<S>>, username: &str, secret: &str) -> Result<Self> {
         let unusable = |s: &str| s.is_empty() || s.contains(char::is_control);
         if unusable(username) || unusable(secret) {
             return Err(Error::Invalid);
         }
-        let (io, greeting) = io.into().begin();
+        let endpoint = io.into();
+        let (io, greeting) = endpoint.stream.begin();
         let mut session = Self {
             wire: Wire::new(io),
             tag: 0,
@@ -188,7 +191,15 @@ impl<S: Read + Write> Session<S> {
             }
         }
         session.sign_in(username, secret)?;
-        session.capabilities()?;
+        let caps = session.capabilities()?;
+        if endpoint.netease && caps.id {
+            // NetEase requests identification after login. RFC 2971 permits
+            // just the product name. A refusal leaves the session usable.
+            let status = session.run(&[Text(r#"ID ("name" "Spoke")"#)], |_| Ok(()))?;
+            if !matches!(status.kind, Kind::Ok | Kind::No | Kind::Bad) {
+                return Err(Error::Protocol);
+            }
+        }
         Ok(session)
     }
 

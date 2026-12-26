@@ -130,13 +130,44 @@ pub fn mail_settings(email: &str) -> Result<MailSettingsResult> {
             "smtp.naver.com",
             587,
         ),
+        "t-online.de" | "magenta.de" => (
+            "secureimap.t-online.de",
+            Some("securepop.t-online.de"),
+            "securesmtp.t-online.de",
+            465,
+        ),
+        "orange.fr" | "wanadoo.fr" => (
+            "imap.orange.fr",
+            Some("pop.orange.fr"),
+            "smtp.orange.fr",
+            465,
+        ),
+        "free.fr" => ("imap.free.fr", Some("pop.free.fr"), "smtp.free.fr", 587),
+        "runbox.com" | "runbox.no" | "rbx.run" | "rbx.email" | "offshore.rocks"
+        | "mailhouse.biz" | "runbox.us" | "rbox.me" => (
+            "mail.runbox.com",
+            Some("mail.runbox.com"),
+            "mail.runbox.com",
+            465,
+        ),
+        "daum.net" | "hanmail.net" => ("imap.daum.net", Some("pop.daum.net"), "smtp.daum.net", 465),
+        "netvigator.com" | "hkstar.com" => (
+            "imap.netvigator.com",
+            Some("pop.netvigator.com"),
+            "smtp.netvigator.com",
+            465,
+        ),
+        "163.com" => ("imap.163.com", Some("pop.163.com"), "smtp.163.com", 465),
+        "126.com" => ("imap.126.com", Some("pop.126.com"), "smtp.126.com", 465),
+        name if hinet_mailbox(name) => (name, Some(name), "msr.hinet.net", 465),
         "yandex.com" => ("imap.yandex.com", None, "smtp.yandex.com", 465),
         "yandex.ru" => ("imap.yandex.ru", None, "smtp.yandex.ru", 465),
         _ => ("", None, "", 465),
     };
     let (username, smtp_username) = match domain.as_str() {
         "icloud.com" | "me.com" | "mac.com" => (local, email),
-        "yandex.com" | "yandex.ru" => (local, local),
+        "yandex.com" | "yandex.ru" | "daum.net" | "hanmail.net" => (local, local),
+        name if hinet_mailbox(name) => (local, local),
         _ => (email, email),
     };
     let settings = MailServerSettings {
@@ -163,6 +194,21 @@ pub fn mail_settings(email: &str) -> Result<MailSettingsResult> {
         pop3_settings,
         restriction: None,
     })
+}
+
+/// HiNet's personal mail hosts are MSA and MS1 through MS82. Do not
+/// send a password to any other subdomain, including a zero-padded name.
+fn hinet_mailbox(domain: &str) -> bool {
+    let Some(suffix) = domain
+        .strip_prefix("ms")
+        .and_then(|s| s.strip_suffix(".hinet.net"))
+    else {
+        return false;
+    };
+    matches!(
+        suffix.as_bytes(),
+        b"a" | [b'1'..=b'9'] | [b'1'..=b'7', b'0'..=b'9'] | [b'8', b'0'..=b'2']
+    )
 }
 
 fn valid_dns_name(name: &str) -> bool {
@@ -288,6 +334,55 @@ mod tests {
             ),
             ("web.de", "imap.web.de", "pop3.web.de", "smtp.web.de", 587),
             (
+                "t-online.de magenta.de",
+                "secureimap.t-online.de",
+                "securepop.t-online.de",
+                "securesmtp.t-online.de",
+                465,
+            ),
+            (
+                "orange.fr wanadoo.fr",
+                "imap.orange.fr",
+                "pop.orange.fr",
+                "smtp.orange.fr",
+                465,
+            ),
+            (
+                "free.fr",
+                "imap.free.fr",
+                "pop.free.fr",
+                "smtp.free.fr",
+                587,
+            ),
+            (
+                "runbox.com runbox.no rbx.run rbx.email offshore.rocks mailhouse.biz runbox.us rbox.me",
+                "mail.runbox.com",
+                "mail.runbox.com",
+                "mail.runbox.com",
+                465,
+            ),
+            (
+                "netvigator.com hkstar.com",
+                "imap.netvigator.com",
+                "pop.netvigator.com",
+                "smtp.netvigator.com",
+                465,
+            ),
+            (
+                "163.com",
+                "imap.163.com",
+                "pop.163.com",
+                "smtp.163.com",
+                465,
+            ),
+            (
+                "126.com",
+                "imap.126.com",
+                "pop.126.com",
+                "smtp.126.com",
+                465,
+            ),
+            (
                 "mailbox.org",
                 "imap.mailbox.org",
                 "pop3.mailbox.org",
@@ -380,6 +475,60 @@ mod tests {
                 assert!(unknown.provider.is_none() && unknown.pop3_settings.is_none());
                 assert!(unknown.settings.unwrap().incoming_host.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn local_id_presets_use_the_provider_only_for_documented_domains() {
+        fn check(domain: &str, imap: &str, pop: &str, smtp: &str) {
+            let email = format!("Ada@{}", domain.to_ascii_uppercase());
+            let route = mail_settings(&email).unwrap();
+            assert_eq!(route.provider, Some(Provider::Imap));
+            for (candidate, host, port, provider) in [
+                (route.settings, imap, 993, Provider::Imap),
+                (route.pop3_settings, pop, 995, Provider::Pop3),
+            ] {
+                let s = candidate.unwrap().validated().unwrap();
+                assert_eq!(s.email, email);
+                assert_eq!(s.username, "Ada");
+                assert_eq!(s.smtp_username, "Ada");
+                assert_eq!(s.provider, provider);
+                assert_eq!(s.incoming_host, host);
+                assert_eq!(s.incoming_port, port);
+                assert_eq!(s.smtp_host, smtp);
+                assert_eq!(s.smtp_port, 465);
+                assert!(!s.start_tls && !s.incoming_start_tls);
+            }
+        }
+        for domain in ["hanmail.net", "daum.net"] {
+            check(domain, "imap.daum.net", "pop.daum.net", "smtp.daum.net");
+        }
+        for domain in std::iter::once(String::from("msa.hinet.net"))
+            .chain((1..=82).map(|i| format!("ms{i}.hinet.net")))
+        {
+            check(&domain, &domain, &domain, "msr.hinet.net");
+        }
+        for domain in [
+            "ms.hinet.net",
+            "ms0.hinet.net",
+            "ms01.hinet.net",
+            "ms83.hinet.net",
+            "ms111.hinet.net",
+            "ms1.other.hinet.net",
+            "msr.hinet.net",
+            "ms1.hinet.net.example",
+            "mail.daum.net",
+            "a.hanmail.net",
+            "other.163.com",
+            "126.com.example",
+        ] {
+            let email = format!("Ada@{domain}");
+            let route = mail_settings(&email).unwrap();
+            assert!(route.provider.is_none() && route.pop3_settings.is_none());
+            let s = route.settings.unwrap();
+            assert!(s.incoming_host.is_empty() && s.smtp_host.is_empty());
+            assert_eq!(s.username, email);
+            assert_eq!(s.smtp_username, email);
         }
     }
 

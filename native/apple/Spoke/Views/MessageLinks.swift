@@ -39,6 +39,14 @@ struct LinkDestination: Equatable, Identifiable, Sendable, RedactedLink {
         self.url = url
     }
 
+    /// The whole address, with the checked host standing out.
+    var emphasized: AttributedString {
+        var host = AttributedString(address.dropFirst(8).prefix(self.host.count))
+        host.inlinePresentationIntent = .stronglyEmphasized
+        host.foregroundColor = MailColor.ink
+        return AttributedString("https://") + host + AttributedString(address.dropFirst(8 + self.host.count))
+    }
+
     private static func isPublicName(_ host: String) -> Bool {
         let labels = host.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
         let letters = UInt8(ascii: "a") ... UInt8(ascii: "z")
@@ -95,6 +103,24 @@ struct LinkReview: Identifiable, RedactedLink {
         self.destinations = destinations
     }
 
+    private init(source: Source, destinations: [LinkDestination]) {
+        self.source = source
+        self.destinations = destinations
+    }
+
+    /// A review of one address, for a link chosen in the text.
+    func only(_ destination: LinkDestination) -> LinkReview? {
+        guard destinations.contains(destination) else { return nil }
+        return LinkReview(source: source, destinations: [destination])
+    }
+
+    /// Marks a link in the text. It says nothing about the address, and only this review understands it.
+    func identifier(for destination: LinkDestination) -> String { "\(id.uuidString)/\(destination.start)" }
+
+    func destination(for identifier: String) -> LinkDestination? {
+        destinations.first { self.identifier(for: $0) == identifier }
+    }
+
     /// Check again when an action runs, against the conversation that is open now.
     func confirmed(_ destination: LinkDestination, in messages: [MailMessage], selection: MailKey?) -> LinkDestination? {
         guard selection == MailKey(accountId: source.accountId, threadId: source.threadId),
@@ -103,9 +129,13 @@ struct LinkReview: Identifiable, RedactedLink {
         return LinkDestination.all(in: message).first { $0 == destination }
     }
 
+    func ordinal(_ link: LinkDestination) -> String? {
+        guard destinations.count > 1, let index = destinations.firstIndex(of: link) else { return nil }
+        return "\(index + 1) of \(destinations.count)"
+    }
+
     func spokenTarget(_ link: LinkDestination) -> String {
-        guard destinations.count > 1, let index = destinations.firstIndex(of: link) else { return link.host }
-        return "\(index + 1) of \(destinations.count), \(link.host)"
+        ordinal(link).map { $0 + ", " + link.host } ?? link.host
     }
 
     static func label(for destinations: [LinkDestination]) -> String {
@@ -115,7 +145,6 @@ struct LinkReview: Identifiable, RedactedLink {
 
 /// The quiet action below a message body. It only opens the review.
 struct MessageLinks: View {
-    @Environment(Workspace.self) private var model
     let record: MailMessage
     let destinations: [LinkDestination]
     @State private var review: LinkReview?
@@ -143,16 +172,33 @@ struct MessageLinks: View {
         .accessibilityLabel(Text(verbatim: destinations.count == 1
             ? "Review link to " + destinations[0].host : LinkReview.label(for: destinations)))
         .accessibilityIdentifier("reviewLinks")
-        .sheet(item: $review) { shown in
-            LinkReviewSheet(review: shown, confirm: { destination in
-                guard review?.id == shown.id else { return nil }
-                return shown.confirmed(destination, in: model.messages, selection: model.selection)
-            }, close: {
-                if review?.id == shown.id { review = nil }
-            })
-        }
-        .onChange(of: LinkReview.Source(record)) { review = nil }
-        .onDisappear { review = nil }
+        .linkReview($review, for: record)
+    }
+}
+
+/// Shows a review and closes it when the message changes or leaves the screen.
+private struct LinkReviewPresenter: ViewModifier {
+    @Environment(Workspace.self) private var model
+    let record: MailMessage
+    @Binding var review: LinkReview?
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: $review) { shown in
+                LinkReviewSheet(review: shown, confirm: { destination in
+                    guard review?.id == shown.id else { return nil }
+                    return shown.confirmed(destination, in: model.messages, selection: model.selection)
+                }, close: {
+                    if review?.id == shown.id { review = nil }
+                })
+            }
+            .onChange(of: LinkReview.Source(record)) { review = nil }
+            .onDisappear { review = nil }
+    }
+}
+private extension View {
+    func linkReview(_ review: Binding<LinkReview?>, for record: MailMessage) -> some View {
+        modifier(LinkReviewPresenter(record: record, review: review))
     }
 }
 
@@ -230,10 +276,17 @@ private struct LinkReviewSheet: View {
 
     private func row(_ destination: LinkDestination) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let ordinal = review.ordinal(destination) {
+                Text(verbatim: "Link " + ordinal).font(.callout.weight(.medium).monospacedDigit())
+                    .foregroundStyle(MailColor.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityHidden(true)
+            }
             Text(verbatim: destination.host).font(.title3.weight(.semibold)).mailAddressLayout()
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(Text(verbatim: review.spokenTarget(destination)))
                 .accessibilityAddTraits(.isHeader)
-            Text(verbatim: destination.address).font(.callout.monospaced()).mailAddressLayout()
+            Text(destination.emphasized).font(.callout.monospaced()).mailAddressLayout()
                 .foregroundStyle(MailColor.read)
                 .fixedSize(horizontal: false, vertical: true)
             ViewThatFits(in: .horizontal) {
@@ -305,3 +358,346 @@ private struct LinkReviewSheet: View {
         }
     }
 }
+
+extension NSAttributedString.Key {
+    /// The system never sees a link: the text has no `.link` attribute to open, preview, drag or copy.
+    #if os(macOS)
+    static let reviewedLink = NSAttributedString.Key("org.spoke.mail.reviewedLink")
+    #else
+    static let reviewedLink = NSAttributedString.Key.textItemTag
+    #endif
+}
+
+extension NSAttributedString {
+    func hasReviewedLink(in range: NSRange) -> Bool {
+        let range = NSIntersectionRange(range, NSRange(location: 0, length: length))
+        var found = false
+        enumerateAttribute(.reviewedLink, in: range) { value, _, stop in
+            if value != nil { found = true; stop.pointee = true }
+        }
+        return found
+    }
+}
+
+/// A message body whose checked links open their own review.
+struct LinkedMessageText: View {
+    @Environment(Workspace.self) private var model
+    let record: MailMessage
+    let destinations: [LinkDestination]
+    var searchHit: NSRange? = nil
+    @State private var review: LinkReview?
+    @Environment(\.dynamicTypeSize) private var size
+    @Environment(\.legibilityWeight) private var weight
+
+    var body: some View {
+        let content = LinkedText.Content(source: .init(record), destinations: destinations, runs: record.bodyRuns ?? [],
+                                         searchHit: searchHit, size: size, weight: weight)
+        LinkedText(record: record, content: content) { shown, destination in
+            guard let current = shown.confirmed(destination, in: model.messages, selection: model.selection) else { return }
+            review = shown.only(current)
+        }
+        .linkReview($review, for: record)
+    }
+}
+
+struct LinkedText {
+    struct Content: Equatable {
+        let source: LinkReview.Source
+        let destinations: [LinkDestination]
+        let runs: [BodyRun]
+        var searchHit: NSRange? = nil
+        var size = DynamicTypeSize.large
+        var weight: LegibilityWeight? = nil
+    }
+
+    let record: MailMessage
+    let content: Content
+    let choose: (LinkReview, LinkDestination) -> Void
+
+    /// Holds the review the visible text was marked with. New text gets a new one, so an old mark does nothing.
+    @MainActor
+    final class Coordinator: NSObject {
+        private var content: Content?
+        private(set) var review: LinkReview?
+        private var choose: ((LinkReview, LinkDestination) -> Void)?
+
+        /// Returns the review to mark the text with, or nil when the text on screen is still right.
+        func update(_ text: LinkedText) -> LinkReview? {
+            choose = text.choose
+            guard content != text.content else { return nil }
+            content = text.content
+            review = LinkReview(text.record)
+            return review
+        }
+
+        func reset() {
+            content = nil
+            review = nil
+            choose = nil
+        }
+
+        func activate(_ identifier: String) {
+            guard let review, let destination = review.destination(for: identifier) else { return }
+            choose?(review, destination)
+        }
+    }
+
+    @MainActor func makeCoordinator() -> Coordinator { Coordinator() }
+
+    #if os(macOS)
+    typealias PlatformFont = NSFont
+    private static func native(_ color: Color) -> NSColor { ComposerStyle.native(color) }
+    #else
+    typealias PlatformFont = UIFont
+    private static func native(_ color: Color) -> UIColor { UIColor(color) }
+    #endif
+
+    static func render(_ content: Content, review: LinkReview, regular: PlatformFont,
+                       heading: PlatformFont) -> NSAttributedString {
+        let text = content.source.body
+        let paragraph = NSMutableParagraphStyle()
+        #if os(macOS)
+        // Text rounds each line up, so this matches its spacing of 3 in other messages.
+        paragraph.lineSpacing = 4
+        #else
+        paragraph.lineSpacing = 3
+        #endif
+        let result = NSMutableAttributedString(string: text, attributes: [
+            .font: regular, .paragraphStyle: paragraph, .foregroundColor: native(MailColor.ink),
+        ])
+        // The same check as other messages. Styles that fail it leave plain text.
+        if MessageText.formatted(text, content.runs) != nil {
+            for run in content.runs {
+                result.addAttribute(.font, value: font(run.style, regular: regular, heading: heading),
+                                    range: NSRange(location: run.start, length: run.length))
+            }
+        }
+        if let hit = content.searchHit, hit.location >= 0, hit.location < result.length,
+           hit.length > 0, hit.length <= result.length - hit.location {
+            result.addAttribute(.backgroundColor, value: native(MailColor.searchHighlight), range: hit)
+        }
+        for destination in review.destinations {
+            // The destination was checked against this exact body.
+            let range = NSRange(location: destination.start, length: destination.address.utf16.count)
+            result.addAttributes([.reviewedLink: review.identifier(for: destination),
+                                  .underlineStyle: NSUnderlineStyle.single.rawValue], range: range)
+            #if os(macOS)
+            result.addAttribute(.cursor, value: NSCursor.pointingHand, range: range)
+            #endif
+        }
+        return result
+    }
+
+    private static func font(_ style: Int, regular: PlatformFont, heading: PlatformFont) -> PlatformFont {
+        let base = style & 8 != 0 ? heading : regular
+        var descriptor = base.fontDescriptor
+        if style & 4 != 0 { descriptor = descriptor.withDesign(.monospaced) ?? descriptor }
+        var traits = descriptor.symbolicTraits
+        #if os(macOS)
+        if style & 1 != 0 { traits.insert(.bold) }
+        if style & (2 | 16) != 0 { traits.insert(.italic) }
+        return NSFont(descriptor: descriptor.withSymbolicTraits(traits), size: base.pointSize) ?? base
+        #else
+        if style & 1 != 0 { traits.insert(.traitBold) }
+        if style & (2 | 16) != 0 { traits.insert(.traitItalic) }
+        return UIFont(descriptor: descriptor.withSymbolicTraits(traits) ?? descriptor, size: base.pointSize)
+        #endif
+    }
+}
+
+#if os(macOS)
+extension LinkedText: NSViewRepresentable {
+    func makeNSView(context: Context) -> LinkedTextView {
+        let view = LinkedTextView(usingTextLayoutManager: false)
+        view.isEditable = false
+        view.isSelectable = true
+        view.isAutomaticLinkDetectionEnabled = false
+        view.isAutomaticDataDetectionEnabled = false
+        view.drawsBackground = false
+        view.isVerticallyResizable = false
+        view.isHorizontallyResizable = false
+        view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
+        view.textContainer?.widthTracksTextView = true
+        view.setAccessibilityLabel("Message")
+        view.activate = { [weak coordinator = context.coordinator] in coordinator?.activate($0) }
+        return view
+    }
+
+    func updateNSView(_ view: LinkedTextView, context: Context) {
+        guard let review = context.coordinator.update(self) else { return }
+        view.textStorage?.setAttributedString(Self.render(content, review: review, regular: .systemFont(ofSize: 15),
+                                                          heading: .preferredFont(forTextStyle: .headline)))
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        view.setAccessibilityCustomActions(review.destinations.map { destination in
+            let identifier = review.identifier(for: destination)
+            return NSAccessibilityCustomAction(name: "Review link, " + review.spokenTarget(destination)) { [weak view] in
+                view?.activate?(identifier)
+                return true
+            }
+        })
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView view: LinkedTextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 0,
+              let container = view.textContainer, let layout = view.layoutManager else { return nil }
+        let current = container.size
+        container.size = NSSize(width: width, height: .greatestFiniteMagnitude)
+        layout.ensureLayout(for: container)
+        let height = layout.usedRect(for: container).height
+        container.size = NSSize(width: current.width, height: .greatestFiniteMagnitude)
+        return CGSize(width: width, height: ceil(height))
+    }
+
+    static func dismantleNSView(_ view: LinkedTextView, coordinator: Coordinator) {
+        view.activate = nil
+        coordinator.reset()
+    }
+}
+
+/// Links here are only marks. System actions that read an address from the text are left out around them.
+final class LinkedTextView: NSTextView {
+    var activate: ((String) -> Void)?
+    private var pressed: String?
+
+    // Tab goes on to the Review links button, as it does for other messages.
+    override var canBecomeKeyView: Bool { false }
+
+    private func identifier(at event: NSEvent) -> String? {
+        guard let layoutManager, let textContainer, let textStorage, textStorage.length > 0 else { return nil }
+        let origin = textContainerOrigin
+        var point = convert(event.locationInWindow, from: nil)
+        point.x -= origin.x
+        point.y -= origin.y
+        let glyph = layoutManager.glyphIndex(for: point, in: textContainer)
+        guard glyph < layoutManager.numberOfGlyphs,
+              layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer)
+              .contains(point) else { return nil }
+        let character = layoutManager.characterIndexForGlyph(at: glyph)
+        guard character < textStorage.length else { return nil }
+        return textStorage.attribute(.reviewedLink, at: character, effectiveRange: nil) as? String
+    }
+
+    private var selectsLink: Bool { textStorage?.hasReviewedLink(in: selectedRange()) == true }
+
+    override func mouseDown(with event: NSEvent) {
+        pressed = event.clickCount == 1 && !event.modifierFlags.contains(.control) ? identifier(at: event) : nil
+        super.mouseDown(with: event)
+        // NSTextView usually follows the mouse until it is released.
+        if let up = NSApp.currentEvent, up.type == .leftMouseUp { released(up) }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        released(event)
+    }
+
+    private func released(_ event: NSEvent) {
+        let link = pressed
+        pressed = nil
+        guard selectedRange().length == 0 else { return }
+        // Mail shortcuts wait while text has focus. Keep it only for a selection.
+        if window?.firstResponder === self { window?.makeFirstResponder(nil) }
+        // New text has new marks, so a message that changed during the press does not match.
+        if let link, identifier(at: event) == link { activate?(link) }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let link = identifier(at: event)
+        guard link != nil || selectsLink else { return super.menu(for: event) }
+        let menu = NSMenu()
+        menu.allowsContextMenuPlugIns = false
+        if let link {
+            let item = menu.addItem(withTitle: "Review link", action: #selector(reviewLink(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = link
+        }
+        if selectedRange().length > 0 {
+            menu.addItem(withTitle: "Copy", action: #selector(copy(_:)), keyEquivalent: "").target = self
+        }
+        return menu
+    }
+
+    @objc private func reviewLink(_ item: NSMenuItem) {
+        if let link = item.representedObject as? String { activate?(link) }
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        item.action == #selector(reviewLink(_:)) || super.validateUserInterfaceItem(item)
+    }
+
+    // Look Up can load a preview of an address.
+    override func quickLook(with event: NSEvent) {
+        if identifier(at: event) == nil, !selectsLink { super.quickLook(with: event) }
+    }
+
+    // Services can open a selected address.
+    override func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?,
+                                 returnType: NSPasteboard.PasteboardType?) -> Any? {
+        selectsLink ? nil : super.validRequestor(forSendType: sendType, returnType: returnType)
+    }
+}
+#else
+extension LinkedText: UIViewRepresentable {
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView(usingTextLayoutManager: false)
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = false
+        view.backgroundColor = .clear
+        view.dataDetectorTypes = []
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.delegate = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        guard let review = context.coordinator.update(self) else { return }
+        let traits = view.traitCollection.modifyingTraits { traits in
+            traits.preferredContentSizeCategory = UIContentSizeCategory(content.size)
+            if let weight = content.weight { traits.legibilityWeight = weight == .bold ? .bold : .regular }
+        }
+        view.attributedText = Self.render(content, review: review,
+                                          regular: .preferredFont(forTextStyle: .body, compatibleWith: traits),
+                                          heading: .preferredFont(forTextStyle: .headline, compatibleWith: traits))
+        view.accessibilityCustomActions = review.destinations.map { destination in
+            let identifier = review.identifier(for: destination)
+            return UIAccessibilityCustomAction(name: "Review link, " + review.spokenTarget(destination)) {
+                [weak coordinator = context.coordinator] _ in
+                coordinator?.activate(identifier)
+                return true
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView view: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
+        let size = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: ceil(size.height))
+    }
+
+    static func dismantleUIView(_ view: UITextView, coordinator: Coordinator) {
+        view.delegate = nil
+        coordinator.reset()
+    }
+}
+
+extension LinkedText.Coordinator: UITextViewDelegate {
+    func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
+        guard case .tag(let identifier) = textItem.content else { return nil }
+        return UIAction { [weak self] _ in self?.activate(identifier) }
+    }
+
+    func textView(_ textView: UITextView, menuConfigurationFor textItem: UITextItem,
+                  defaultMenu: UIMenu) -> UITextItem.MenuConfiguration? { nil }
+
+    // Look Up, Share and detected actions can load or open a selected address.
+    func textView(_ textView: UITextView, editMenuForTextIn range: NSRange,
+                  suggestedActions: [UIMenuElement]) -> UIMenu? {
+        guard textView.textStorage.hasReviewedLink(in: range) else { return nil }
+        return UIMenu(children: suggestedActions.filter { ($0 as? UIMenu)?.identifier == .standardEdit })
+    }
+}
+#endif

@@ -853,8 +853,11 @@ struct MessageCard: View {
             .accessibilityAddTraits(.isHeader)
             .accessibilityHint(showDetails ? "Hide message details" : "Show message details")
             if identifyLatest || identifyEarlier {
-                Spacer(minLength: 10)
-                Text(verbatim: positionLabel).font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
+                Text(verbatim: positionLabel).font(.callout.weight(.medium))
+                    .foregroundStyle(identifyLatest ? MailColor.work : MailColor.read)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
+                    .padding(.leading, 12)
             }
         }
         .padding(.leading, columns.time - columns.subject)
@@ -1014,8 +1017,16 @@ struct MessageCard: View {
                 Text("The sender requested a read receipt. No receipt was sent.")
                     .font(.callout).foregroundStyle(MailColor.secondary)
             }
-            MessageText(bodyText: record.body, runs: record.bodyRuns ?? [], searchHit: searchHit)
-                .foregroundStyle(MailColor.ink).textSelection(.enabled).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+            let destinations = reviewsLinks ? LinkDestination.all(in: record) : []
+            Group {
+                if destinations.isEmpty {
+                    MessageText(bodyText: record.body, runs: record.bodyRuns ?? [], searchHit: searchHit)
+                        .foregroundStyle(MailColor.ink).textSelection(.enabled).lineSpacing(3)
+                } else {
+                    LinkedMessageText(record: record, destinations: destinations, searchHit: searchHit)
+                }
+            }
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 #if SPOKE_BENCHMARK
                 .background {
@@ -1024,10 +1035,7 @@ struct MessageCard: View {
                     }
                 }
                 #endif
-            if reviewsLinks {
-                let destinations = LinkDestination.all(in: record)
-                if !destinations.isEmpty { MessageLinks(record: record, destinations: destinations) }
-            }
+            if !destinations.isEmpty { MessageLinks(record: record, destinations: destinations) }
             if showsAttachments, !record.attachments.isEmpty {
                 MessageAttachments(record: record)
             }

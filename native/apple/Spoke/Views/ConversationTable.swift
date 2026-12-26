@@ -574,7 +574,8 @@ private struct TableEntry {
     func line(tools: Bool, checkbox: Bool) -> ConversationLine {
         ConversationLine(content: .init(row: row, clock: clock, time: row.date.formatted(clock.format),
                                         account: label, senderWidth: columns.senderWidth,
-                                        accountWidth: columns.accountWidth, showTools: tools, showCheckbox: checkbox),
+                                        accountWidth: columns.accountWidth, showTools: tools, showCheckbox: checkbox,
+                                        graphAccount: account?.provider == .graph),
                          title: rowTitle, status: rowStatus, help: account?.email ?? row.sender,
                          selected: selected, marked: marked, open: open, mark: mark,
                          run: { $0.run(row, in: model) })

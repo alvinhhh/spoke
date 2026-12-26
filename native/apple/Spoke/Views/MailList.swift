@@ -535,6 +535,7 @@ struct ConversationLabel: View, Equatable {
                     if row.count > 1 {
                         Text("\(row.count)").monospacedDigit().font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
                     }
+                    if !large { identity }
                     Spacer(minLength: 3)
                     if !large { indicators.fixedSize() }
                 }
@@ -547,7 +548,6 @@ struct ConversationLabel: View, Equatable {
                         .font(.subheadline.weight(row.unread ? .medium : .regular))
                         .lineLimit(large ? nil : 1)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    if !large { identity }
                 }
                 if let match = row.searchMatch, match.hasContext {
                     matchPreview(match, font: .subheadline)
@@ -723,9 +723,10 @@ struct ConversationLabel: View, Equatable {
     #else
     @ViewBuilder private var identity: some View {
         if let account, let label = labels[account.id] {
-            Text(verbatim: label).font(.subheadline.weight(.regular)).foregroundStyle(MailColor.muted)
+            Text(verbatim: label).font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(account.provider == .graph ? MailColor.work : MailColor.personal)
                 .lineLimit(large ? nil : 1).truncationMode(.middle)
-                .frame(maxWidth: large || account.sample ? nil : 120, alignment: .trailing)
+                .frame(maxWidth: large || account.sample ? nil : 112, alignment: .leading)
                 .layoutPriority(1)
                 .help(account.email).accessibilityHidden(true)
         }

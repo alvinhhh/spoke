@@ -139,6 +139,7 @@ struct BodyEditor: NSViewRepresentable {
     let leading: CGFloat
     let trailing: CGFloat
     let handle: BodyEditorHandle
+    let verticalInset: CGFloat
     let onEdit: (String) -> Void
 
     static let fontSize = max(15, NSFont.preferredFont(forTextStyle: .body).pointSize)
@@ -161,7 +162,7 @@ struct BodyEditor: NSViewRepresentable {
         view.defaultParagraphStyle = paragraph
         view.textColor = ComposerStyle.native(MailColor.ink)
         view.drawsBackground = false
-        view.textContainerInset = NSSize(width: 0, height: 10)
+        view.textContainerInset = NSSize(width: 0, height: verticalInset)
         view.isVerticallyResizable = true
         view.isHorizontallyResizable = false
         view.autoresizingMask = [.width]
@@ -186,6 +187,9 @@ struct BodyEditor: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let view = scroll.documentView as? MessageTextView else { return }
+        if view.textContainerInset.height != verticalInset {
+            view.textContainerInset = NSSize(width: 0, height: verticalInset)
+        }
         view.setMargins(leading: leading, trailing: trailing)
         context.coordinator.onEdit = onEdit
         context.coordinator.apply(text, to: view)
@@ -267,12 +271,13 @@ struct BodyEditor: UIViewRepresentable {
     let leading: CGFloat
     let trailing: CGFloat
     let handle: BodyEditorHandle
+    let verticalInset: CGFloat
     let onEdit: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(handle: handle, onEdit: onEdit) }
 
     /// The text view adds 5 pt of its own on each side.
-    private var insets: UIEdgeInsets { UIEdgeInsets(top: 10, left: leading - 5, bottom: 10, right: trailing - 5) }
+    private var insets: UIEdgeInsets { UIEdgeInsets(top: verticalInset, left: leading - 5, bottom: verticalInset, right: trailing - 5) }
 
     func makeUIView(context: Context) -> UITextView {
         let view = MessageTextView()

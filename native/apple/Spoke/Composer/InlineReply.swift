@@ -27,6 +27,26 @@ struct InlineReplyLayout {
     let toggle: () -> Void
 }
 
+extension InlineReplyLayout {
+    /// Below this the rows around the text are tighter, so that a whole short reply stays in view.
+    static func isShort(_ height: CGFloat) -> Bool { height < 320 }
+
+    /// `newer` counts the messages after the one being answered. It is nil until that message was
+    /// read, and again when the conversation changes, so that nothing outdated is called the latest.
+    static func title(newer: Int?) -> String {
+        guard let newer else { return "Reply" }
+        return newer == 0 ? "Reply to latest" : "Reply to earlier message"
+    }
+
+    /// Like the time beside the message above, which has no date when it is from today.
+    static func time(_ target: ReplyTarget, _ locale: Locale, now: Date = .now) -> String {
+        guard Calendar.autoupdatingCurrent.isDate(target.date, inSameDayAs: now) else {
+            return target.time(locale, now: now)
+        }
+        return target.date.formatted(Date.FormatStyle(locale: locale).hour().minute())
+    }
+}
+
 extension EnvironmentValues {
     @Entry var inlineReply: InlineReplyLayout?
 }
@@ -47,11 +67,12 @@ extension ComposerColumn {
     }
 }
 
-/// The recipients of a reply on one line, for when its fields are folded away.
+/// The recipients of a reply, one line for each field that has any, for when the fields are folded.
 struct ReplyRecipients: Equatable {
     struct Line: Equatable {
         let title: String
         let addresses: [String]
+        var spoken: String { "\(title) \(addresses.joined(separator: ", "))" }
     }
 
     /// More people than this are only shown in the fields.
@@ -78,10 +99,6 @@ struct ReplyRecipients: Equatable {
         guard !needsFields, lines.count == 1, lines[0].title == "To", lines[0].addresses.count == 1,
               let sender, sender.mailbox == nil else { return false }
         return Recipient(sender.address).isValid
-    }
-
-    var spoken: String {
-        lines.map { "\($0.title) \($0.addresses.joined(separator: ", "))" }.joined(separator: ". ")
     }
 }
 #endif

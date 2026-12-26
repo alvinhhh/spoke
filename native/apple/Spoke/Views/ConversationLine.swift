@@ -107,6 +107,7 @@ struct ConversationLine {
         let account: String?
         let senderWidth, accountWidth: CGFloat
         let showTools, showCheckbox: Bool
+        var graphAccount = false
     }
 
     let content: Content
@@ -196,6 +197,9 @@ struct ConversationLine {
 
         private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         private static let metadataFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+        private static let accountFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+        private static let work = NSColor(MailColor.work)
+        private static let personal = NSColor(MailColor.personal)
         private static let previewFont = NSFont.systemFont(ofSize: 12.5)
         private static let statusFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         private static let subject = NSFont.systemFont(ofSize: 13.5)
@@ -337,7 +341,8 @@ struct ConversationLine {
             // stay at the same edge in both a single mailbox and All accounts.
             let nameEnd = senderX + content.senderWidth
             if let account = content.account, content.accountWidth > 0 {
-                text(account, nameEnd + 8, content.accountWidth - 8, Self.metadataFont, Self.secondary, Self.address)
+                text(account, nameEnd + 8, content.accountWidth - 8, Self.accountFont,
+                     content.graphAccount ? Self.work : Self.personal, Self.address)
             }
             var start = nameEnd + content.accountWidth + InboxColumns.gap
             let slot: CGFloat = 21

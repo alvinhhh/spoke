@@ -1,6 +1,20 @@
 #if os(macOS)
 import SwiftUI
 
+extension EditorSession.ReplySource {
+    /// Reuse only the complete pair still on screen. A resumed draft can come
+    /// from a different conversation or an older version of the same message.
+    func previous(in messages: [MailMessage]) -> MailMessage? {
+        guard newer == 0, earlier == 1, messages.count == 2,
+              messages.last == message, message.reviewable,
+              let first = messages.first, first.reviewable,
+              first.accountId == message.accountId, first.threadId == message.threadId,
+              first.id != message.id, first.at < message.at ||
+                  (first.at == message.at && first.id.utf8.lexicographicallyPrecedes(message.id.utf8)) else { return nil }
+        return first
+    }
+}
+
 /// Keep one editor, text view and undo history as the reply expands. Load the
 /// exact message being answered, including when a draft reopens from Drafts.
 struct ConversationReply: View {
@@ -73,6 +87,7 @@ private struct HistoryLoaded: PreferenceKey {
 }
 
 private struct ReplyOriginal: View {
+    @Environment(Workspace.self) private var model
     let session: EditorSession
     let columns: InboxColumns
     let compact: Bool
@@ -81,9 +96,46 @@ private struct ReplyOriginal: View {
     let retry: () -> Void
     @Binding var visibleHeader: ReplyBoundary?
     @State private var filesBelow = false
+    @State private var hasFileGutter = false
     @State private var fileFocus: UInt = 0
     @State private var overflow: Edge.Set = []
     private let textWidth: CGFloat = 640
+
+    private func earlier(_ source: EditorSession.ReplySource, expanded: Bool, preview: MailMessage?) -> some View {
+        let count = source.earlier == 1 ? "1 earlier message" : "\(source.earlier) earlier messages"
+        return Button {
+            session.expandedHistory = expanded ? nil : ReplyBoundary(source.message)
+        } label: {
+            if let preview {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    EnvelopeClock(message: preview, columns: columns)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).frame(width: 26)
+                    Text(verbatim: preview.sender).font(.body.weight(.medium)).lineLimit(1)
+                        .frame(width: columns.readerSenderWidth, alignment: .leading).padding(.trailing, columns.afterSender)
+                    Text(verbatim: preview.historyExcerpt).font(.callout).lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text("Earlier").font(.callout.weight(.medium)).fixedSize()
+                }
+                .foregroundStyle(MailColor.secondary)
+                .frame(minHeight: 24).padding(.leading, columns.time - columns.subject)
+                .contentShape(Rectangle())
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold)).frame(width: 10)
+                    Text(verbatim: count).font(.callout.weight(.medium))
+                }
+                .foregroundStyle(MailColor.read).frame(minHeight: 24).contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut("y", modifiers: [.command, .option])
+        .help((expanded ? "Hide " : "Show ") + count + "  ⌥⌘Y")
+        .accessibilityLabel(Text(verbatim: count))
+        .accessibilityValue(Text(verbatim: preview.map { $0.sender + ", " + $0.historyDescription }
+            ?? (expanded ? "Expanded" : "Collapsed")))
+        .accessibilityIdentifier("reply.earlier")
+    }
 
     private func messages(_ scroll: ScrollViewProxy) -> some View {
         ScrollView {
@@ -92,39 +144,33 @@ private struct ReplyOriginal: View {
                     let record = source.message
                     let boundary = ReplyBoundary(record)
                     let expanded = session.expandedHistory == boundary
+                    let preview = expanded || compact || model.hasNewMessage ? nil : source.previous(in: model.messages)
+                    let showCount = source.earlier > 0 && preview == nil
                     HStack(alignment: .firstTextBaseline, spacing: 0) {
-                        if source.earlier > 0 {
-                            Button {
-                                session.expandedHistory = expanded ? nil : boundary
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                                        .font(.caption.weight(.semibold)).frame(width: 10)
-                                    Text(source.earlier == 1 ? "1 earlier message" : "\(source.earlier) earlier messages")
-                                        .font(.callout.weight(.medium))
-                                }
-                                .foregroundStyle(MailColor.read)
-                                .frame(minHeight: 24).contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-                            .accessibilityIdentifier("reply.earlier")
-                            .frame(width: columns.subject - columns.time - columns.afterSender, alignment: .trailing)
-                            .padding(.trailing, columns.afterSender)
+                        if showCount {
+                            earlier(source, expanded: expanded, preview: nil)
+                                .frame(width: columns.subject - columns.time - columns.afterSender, alignment: .leading)
+                                .padding(.trailing, columns.afterSender)
                         }
                         Text(verbatim: record.subject.isEmpty ? "(No subject)" : record.subject)
                             .font(.system(size: compact ? 18 : 22, weight: .semibold))
                             .foregroundStyle(MailColor.ink).textSelection(.enabled)
                             .accessibilityAddTraits(.isHeader)
                     }
-                    .padding(.leading, source.earlier > 0 ? columns.time - columns.subject : 0)
+                    .padding(.leading, showCount ? columns.time - columns.subject : 0)
+                    if let preview {
+                        earlier(source, expanded: false, preview: preview)
+                            .padding(.bottom, 5)
+                            .overlay(alignment: .bottom) { Divider() }
+                    }
                     if source.earlier > 0 && expanded {
                         EarlierReplyMessages(session: session, original: record, columns: columns)
                             .id(boundary)
                     }
                     VStack(alignment: .leading, spacing: compact ? 8 : 14) {
                         MessageCard(record: record, showsAttachments: false,
-                                    identifyLatest: expanded && source.newer == 0)
+                                    identifyLatest: (expanded || preview != nil) && source.newer == 0,
+                                    identifyEarlier: source.newer > 0, replyTarget: true)
                             .environment(\.inboxColumns, columns)
                             .accessibilityIdentifier("reply.original")
                             .onGeometryChange(for: ReplyBoundary?.self) { message in
@@ -132,6 +178,11 @@ private struct ReplyOriginal: View {
                                       viewport.minY <= 1, viewport.maxY >= min(26, message.size.height) else { return nil }
                                 return boundary
                             } action: { visibleHeader = $0 }
+                            .onGeometryChange(for: Bool.self) { message in
+                                // A two-line sender and the history control need their own space.
+                                guard let viewport = message.bounds(of: .scrollView) else { return false }
+                                return viewport.maxY >= 88
+                            } action: { hasFileGutter = $0 }
                         if !record.attachments.isEmpty {
                             MessageAttachments(record: record, focusRequest: fileFocus)
                                 .id("reply.files")
@@ -185,8 +236,10 @@ private struct ReplyOriginal: View {
         .scrollIndicatorsFlash(trigger: overflow.contains(.bottom) ? source?.message.id : nil)
         .overlay {
             GeometryReader { area in
+                let edge = min(columns.subject + textWidth + 12, area.size.width - max(30, columns.trailing))
+                let useGutter = hasFileGutter && area.size.width - edge < 144 && columns.readerSenderWidth >= 85
                 VStack(alignment: .leading, spacing: 0) {
-                    if overflow.contains(.top) { cue(above: true) }
+                    if overflow.contains(.top) { cue(above: true).padding(.leading, edge) }
                     Spacer(minLength: 0)
                     if overflow.contains(.bottom) {
                         if let message = source?.message, !message.attachments.isEmpty, filesBelow {
@@ -196,9 +249,20 @@ private struct ReplyOriginal: View {
                                 scroll.scrollTo("reply.files", anchor: .top)
                                 fileFocus &+= 1
                             } label: {
-                                ViewThatFits(in: .horizontal) {
-                                    Label(name, systemImage: "paperclip").fixedSize()
-                                    Image(systemName: "paperclip")
+                                Group {
+                                    if useGutter {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "paperclip")
+                                            Text(verbatim: count == 1 ? message.attachments[0].name : name)
+                                                .lineLimit(1).truncationMode(.middle)
+                                        }
+                                        .frame(maxWidth: columns.readerSenderWidth, alignment: .leading)
+                                    } else {
+                                        ViewThatFits(in: .horizontal) {
+                                            Label(name, systemImage: "paperclip").fixedSize()
+                                            Image(systemName: "paperclip")
+                                        }
+                                    }
                                 }
                                 .font(.callout.weight(.medium)).foregroundStyle(MailColor.read)
                                 .frame(minWidth: 24, minHeight: 28).contentShape(Rectangle())
@@ -206,12 +270,12 @@ private struct ReplyOriginal: View {
                             .buttonStyle(QuietButton())
                             .accessibilityLabel("Show \(name) from \(message.sender)")
                             .help("Show \(name)").accessibilityIdentifier("reply.showFiles")
+                            .padding(.leading, useGutter ? columns.sender : edge)
                         } else {
-                            cue(above: false)
+                            cue(above: false).padding(.leading, edge)
                         }
                     }
                 }
-                .padding(.leading, min(columns.subject + textWidth + 12, area.size.width - max(30, columns.trailing)))
                 .padding(.trailing, 6)
             }
         }
@@ -263,7 +327,7 @@ private struct EarlierReplyMessages: View {
                     if item.subject != original.subject {
                         Text(verbatim: item.subject).font(.headline)
                     }
-                    MessageCard(record: item)
+                    MessageCard(record: item, identifyEarlier: true)
                         .environment(\.inboxColumns, columns)
                         .accessibilityIdentifier("reply.history." + item.id)
                     Divider()

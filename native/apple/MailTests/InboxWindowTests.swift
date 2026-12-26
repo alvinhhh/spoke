@@ -180,6 +180,24 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(reply.message.id, "q2")
         XCTAssertTrue(reply.message.body.contains("USD 650"))
         XCTAssertEqual(editor.sender, "alex@northwind.example")
+        let pair = [earlier, reply.message]
+        XCTAssertEqual(reply.previous(in: mail.messages)?.id, "q1")
+        XCTAssertEqual(reply.previous(in: pair), earlier)
+        XCTAssertNil(reply.previous(in: [earlier]))
+        XCTAssertNil(reply.previous(in: [reply.message, earlier]))
+        XCTAssertNil(reply.previous(in: [reply.message, reply.message]))
+        XCTAssertNil(EditorSession.ReplySource(message: reply.message, newer: 1, earlier: 1).previous(in: pair))
+        XCTAssertNil(EditorSession.ReplySource(message: reply.message, newer: 0, earlier: 2).previous(in: pair))
+        var copy = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(earlier)) as? [String: Any])
+        for (key, value) in [("accountId", "personal"), ("threadId", "another"), ("folder", "drafts")] {
+            var changed = copy
+            changed[key] = value
+            let first = try JSONDecoder().decode(MailMessage.self, from: JSONSerialization.data(withJSONObject: changed))
+            XCTAssertNil(reply.previous(in: [first, reply.message]))
+        }
+        copy["at"] = reply.message.at + 1
+        let newer = try JSONDecoder().decode(MailMessage.self, from: JSONSerialization.data(withJSONObject: copy))
+        XCTAssertNil(reply.previous(in: [newer, reply.message]))
     }
 
     func testInterruptedOnlineSearchKeepsLocalResultsUntilThePersonRetriesOrLeaves() async throws {
@@ -2176,7 +2194,7 @@ final class InboxWindowTests: XCTestCase {
         try await record(window, "reply-compact-dark")
         let visible = try XCTUnwrap(view.enclosingScrollView?.contentSize.height)
         let used = try XCTUnwrap(view.layoutManager?.usedRect(for: XCTUnwrap(view.textContainer)).height)
-        XCTAssertGreaterThanOrEqual(visible, used)
+        XCTAssertGreaterThanOrEqual(visible, used + 2 * view.textContainerOrigin.y)
         XCTAssertTrue(view === message(in: root))
         XCTAssertEqual(view.selectedRange(), caret)
         XCTAssertEqual(session.draft.to, draft.to)
@@ -2387,6 +2405,11 @@ final class InboxWindowTests: XCTestCase {
         try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
         XCTAssertEqual(mail.selectedRow?.searchMatch?.messageId, "q1")
         try await record(window, "earlier-match")
+        mail.search("layouts")
+        try await ready { !mail.fetching && mail.messages.last?.id == "w3" }
+        let page = try XCTUnwrap(mail.messages.last)
+        XCTAssertEqual(LinkDestination.all(in: page).count, 2)
+        try await record(window, "message-links")
         mail.search("")
         try await ready { !mail.fetching && mail.rows.count == 24 && mail.messages.last?.id == "q2" }
 

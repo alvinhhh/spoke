@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import XCTest
 @testable import Spoke
 
@@ -8,11 +8,11 @@ final class MessageLinksTests: XCTestCase {
 
     private func message(_ body: String, links: [MessageLink]?, id: String = "m", account: String = "work",
                          thread: String = "t", revision: String = "1", labels: [String] = [],
-                         folder: String = "inbox") -> MailMessage {
+                         folder: String = "inbox", runs: [BodyRun]? = nil) -> MailMessage {
         MailMessage(id: id, accountId: account, threadId: thread, internetId: "", inReplyTo: "", references: [],
                     from: "maya@example.com", senderName: "Maya", subject: "Proofs", body: body, revision: revision,
                     to: [], cc: [], at: 0, attachments: [], labels: labels, unread: false, starred: false,
-                    webLinks: links, folder: folder)
+                    bodyRuns: runs, webLinks: links, folder: folder)
     }
 
     private func link(_ url: String, host: String = "press.example.com", in body: String) -> MessageLink {
@@ -193,5 +193,263 @@ final class MessageLinksTests: XCTestCase {
                 XCTAssertFalse(text.contains("press"), "An address was printed")
             }
         }
+    }
+
+    // MARK: Links in the text
+
+    private let proof = "https://press.example.com/preview?set=2"
+
+    /// Sam Rivera sends two addresses at the same host.
+    private func twoLinks(revision: String = "1", runs: [BodyRun]? = nil) -> MailMessage {
+        let body = "Hi, Sam Rivera here.\nPrint: \(brief)\nScreen 👩🏽‍🎨: \(proof)\nThanks"
+        return message(body, links: [link(brief, in: body), link(proof, in: body)], revision: revision, runs: runs)
+    }
+
+    private func range(of text: String, in record: MailMessage) -> NSRange {
+        (record.body as NSString).range(of: text, options: .literal)
+    }
+
+    private func content(_ record: MailMessage, hit: NSRange? = nil) -> LinkedText.Content {
+        .init(source: .init(record), destinations: LinkDestination.all(in: record), runs: record.bodyRuns ?? [],
+              searchHit: hit)
+    }
+
+    private func render(_ record: MailMessage, review: LinkReview, hit: NSRange? = nil) -> NSAttributedString {
+        LinkedText.render(content(record, hit: hit), review: review, regular: .systemFont(ofSize: 15),
+                          heading: .preferredFont(forTextStyle: .headline))
+    }
+
+    func testChosenLinkIsReviewedAlone() throws {
+        let record = twoLinks()
+        let all = try XCTUnwrap(LinkReview(record))
+        XCTAssertEqual(all.destinations.map(\.address), [brief, proof])
+        XCTAssertEqual(all.destinations.map { all.ordinal($0) }, ["1 of 2", "2 of 2"])
+        let chosen = try XCTUnwrap(all.destination(for: all.identifier(for: all.destinations[1])))
+        let review = try XCTUnwrap(all.only(chosen))
+        XCTAssertEqual(review.destinations.map(\.address), [proof])
+        XCTAssertNil(review.ordinal(chosen))
+        XCTAssertNotEqual(review.id, all.id)
+
+        let key = MailKey(accountId: "work", threadId: "t")
+        XCTAssertEqual(review.confirmed(chosen, in: [record], selection: key), chosen)
+        XCTAssertNil(review.confirmed(all.destinations[0], in: [record], selection: key))
+        XCTAssertNil(review.confirmed(chosen, in: [twoLinks(revision: "2")], selection: key))
+        XCTAssertNil(review.only(all.destinations[0]))
+        // The overview still lists both.
+        XCTAssertEqual(LinkReview.label(for: all.destinations), "Review 2 links")
+    }
+
+    func testMarksCoverTheExactTextAndNeverCarryTheAddress() throws {
+        let record = twoLinks()
+        let review = try XCTUnwrap(LinkReview(record))
+        let text = render(record, review: review)
+        XCTAssertEqual(text.string, record.body)
+        var marked = [NSRange](), underlined = [NSRange]()
+        let whole = NSRange(location: 0, length: text.length)
+        text.enumerateAttribute(.reviewedLink, in: whole) { value, range, _ in
+            guard let value = value as? String else { return }
+            marked.append(range)
+            XCTAssertNil(URL(string: value)?.scheme)
+            XCTAssertFalse(value.contains("press"))
+        }
+        text.enumerateAttribute(.underlineStyle, in: whole) { value, range, _ in
+            if value != nil { underlined.append(range) }
+        }
+        text.enumerateAttribute(.link, in: whole) { value, _, _ in XCTAssertNil(value) }
+        XCTAssertEqual(marked, [range(of: brief, in: record), range(of: proof, in: record)])
+        XCTAssertEqual(underlined, marked)
+    }
+
+    func testMarksKeepStylesAndTheSearchHighlight() throws {
+        let first = range(of: brief, in: twoLinks())
+        let bold = NSRange(location: first.location - 4, length: 10)
+        let record = twoLinks(runs: [BodyRun(start: bold.location, length: bold.length, style: 1)])
+        let hit = NSRange(location: first.location + 8, length: 5)
+        let text = render(record, review: try XCTUnwrap(LinkReview(record)), hit: hit)
+        for index in [bold.location, first.location] {
+            let font = try XCTUnwrap(text.attribute(.font, at: index, effectiveRange: nil) as? NSFont)
+            XCTAssertTrue(font.fontDescriptor.symbolicTraits.contains(.bold))
+        }
+        let after = try XCTUnwrap(text.attribute(.font, at: NSMaxRange(bold), effectiveRange: nil) as? NSFont)
+        XCTAssertFalse(after.fontDescriptor.symbolicTraits.contains(.bold))
+        XCTAssertNotNil(text.attribute(.backgroundColor, at: hit.location, effectiveRange: nil))
+        XCTAssertNotNil(text.attribute(.reviewedLink, at: hit.location, effectiveRange: nil))
+        XCTAssertNil(text.attribute(.backgroundColor, at: NSMaxRange(hit), effectiveRange: nil))
+    }
+
+    @MainActor func testOldMarksDoNothing() throws {
+        var chosen = [String]()
+        func show(_ record: MailMessage) -> LinkedText {
+            LinkedText(record: record, content: content(record)) { chosen.append($0.source.revision + " " + $1.address) }
+        }
+        let coordinator = LinkedText.Coordinator()
+        let first = try XCTUnwrap(coordinator.update(show(twoLinks())))
+        let old = first.identifier(for: first.destinations[1])
+        // An unrelated refresh keeps the marks, and so the selection.
+        XCTAssertNil(coordinator.update(show(twoLinks())))
+        coordinator.activate(old)
+        XCTAssertEqual(chosen, ["1 " + proof])
+
+        let second = try XCTUnwrap(coordinator.update(show(twoLinks(revision: "2"))))
+        let current = second.identifier(for: second.destinations[0])
+        for identifier in [old, "", proof, second.id.uuidString, current + "0"] { coordinator.activate(identifier) }
+        XCTAssertEqual(chosen.count, 1)
+        coordinator.activate(current)
+        XCTAssertEqual(chosen, ["1 " + proof, "2 " + brief])
+        coordinator.reset()
+        coordinator.activate(current)
+        XCTAssertEqual(chosen.count, 2)
+    }
+
+    /// A message body in a window that stays off the screen.
+    @MainActor private final class Reader {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 300), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        let view = LinkedTextView(usingTextLayoutManager: false)
+        var chosen = [String]()
+
+        init(_ text: NSAttributedString) {
+            window.isReleasedWhenClosed = false
+            view.isEditable = false
+            view.frame = NSRect(x: 0, y: 0, width: 600, height: 300)
+            window.contentView?.addSubview(view)
+            view.textStorage?.setAttributedString(text)
+            view.activate = { [weak self] in self?.chosen.append($0) }
+        }
+
+        /// The middle of the third character.
+        func point(in range: NSRange) throws -> NSPoint {
+            let layout = try XCTUnwrap(view.layoutManager), container = try XCTUnwrap(view.textContainer)
+            layout.ensureLayout(for: container)
+            let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: range.location + 2, length: 1),
+                                           actualCharacterRange: nil)
+            let box = layout.boundingRect(forGlyphRange: glyphs, in: container)
+            return NSPoint(x: box.midX, y: box.midY)
+        }
+
+        func event(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
+            let origin = view.textContainerOrigin
+            let place = view.convert(NSPoint(x: point.x + origin.x, y: point.y + origin.y), to: nil)
+            return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: place, modifierFlags: [], timestamp: 0,
+                                                    windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                    clickCount: 1, pressure: 1))
+        }
+
+        /// NSTextView reads the release from the queue while it follows the mouse.
+        func click(_ point: NSPoint, during change: (() -> Void)? = nil) throws {
+            let up = try event(.leftMouseUp, at: point)
+            if let change {
+                let release: @MainActor @Sendable () -> Void = {
+                    change()
+                    NSApplication.shared.postEvent(up, atStart: true)
+                }
+                RunLoop.main.perform(inModes: [.eventTracking, .default]) {
+                    MainActor.assumeIsolated { release() }
+                }
+            } else {
+                NSApplication.shared.postEvent(up, atStart: true)
+            }
+            window.makeFirstResponder(view)
+            view.mouseDown(with: try event(.leftMouseDown, at: point))
+        }
+    }
+
+    @MainActor func testClickOpensOnlyTheLinkUnderThePointer() throws {
+        let record = twoLinks()
+        let review = try XCTUnwrap(LinkReview(record))
+        let reader = Reader(render(record, review: review))
+        defer { reader.window.close() }
+        let identifier = review.identifier(for: review.destinations[1])
+        try reader.click(try reader.point(in: range(of: proof, in: record)))
+        XCTAssertEqual(reader.chosen, [identifier])
+        // Mail shortcuts work again after a click that selects nothing.
+        XCTAssertFalse(reader.window.firstResponder === reader.view)
+        XCTAssertFalse(reader.view.canBecomeKeyView)
+        try reader.click(try reader.point(in: range(of: "Sam Rivera", in: record)))
+        XCTAssertEqual(reader.chosen.count, 1)
+    }
+
+    @MainActor func testMessageChangedDuringAPressOpensNothing() throws {
+        let record = twoLinks()
+        let review = try XCTUnwrap(LinkReview(record))
+        let reader = Reader(render(record, review: review))
+        defer { reader.window.close() }
+        // The same words in the same place, from a newer version of the message.
+        let newer = twoLinks(revision: "2")
+        let next = render(newer, review: try XCTUnwrap(LinkReview(newer)))
+        var changed = false
+        try reader.click(try reader.point(in: range(of: proof, in: record))) {
+            reader.view.textStorage?.setAttributedString(next)
+            changed = true
+        }
+        XCTAssertTrue(changed)
+        XCTAssertEqual(reader.chosen, [])
+        try reader.click(try reader.point(in: range(of: proof, in: newer)))
+        XCTAssertEqual(reader.chosen.count, 1)
+    }
+
+    @MainActor func testClicksOnBlankLinesAndPastTheEndAreHarmless() throws {
+        for body in [brief, brief + "\n", brief + "\n\n", "\n\n" + brief + "\n\n\n"] {
+            let record = message(body, links: [link(brief, in: body)])
+            let reader = Reader(render(record, review: try XCTUnwrap(LinkReview(record))))
+            defer { reader.window.close() }
+            let layout = try XCTUnwrap(reader.view.layoutManager), container = try XCTUnwrap(reader.view.textContainer)
+            layout.ensureLayout(for: container)
+            let used = layout.usedRect(for: container)
+            let line = try reader.point(in: range(of: brief, in: record)).y
+            for y in stride(from: CGFloat(-20), through: used.maxY + 60, by: 6) {
+                for x in [-10, 5, 590, 900] as [CGFloat] where x != 5 || abs(y - line) > 20 {
+                    XCTAssertNotNil(reader.view.menu(for: try reader.event(.rightMouseDown, at: NSPoint(x: x, y: y))))
+                }
+            }
+            try reader.click(NSPoint(x: 5, y: used.maxY + 30))
+            try reader.click(NSPoint(x: 590, y: line))
+            XCTAssertEqual(reader.chosen, [])
+        }
+    }
+
+    @MainActor func testSystemActionsStayAwayFromLinks() throws {
+        let record = twoLinks()
+        let review = try XCTUnwrap(LinkReview(record))
+        let reader = Reader(render(record, review: review))
+        defer { reader.window.close() }
+        let view = reader.view
+        let link = range(of: proof, in: record), plain = range(of: "Sam Rivera", in: record)
+        let onLink = try reader.event(.rightMouseDown, at: try reader.point(in: link))
+        let onPlain = try reader.event(.rightMouseDown, at: try reader.point(in: plain))
+
+        let menu = try XCTUnwrap(view.menu(for: onLink))
+        XCTAssertEqual(menu.items.map(\.title), ["Review link"])
+        XCTAssertFalse(menu.allowsContextMenuPlugIns)
+        menu.performActionForItem(at: 0)
+        XCTAssertEqual(reader.chosen, [review.identifier(for: review.destinations[1])])
+
+        // Compare with an ordinary text view, which offers any selection to Services.
+        let ordinary = NSTextView(usingTextLayoutManager: false)
+        ordinary.isEditable = false
+        ordinary.string = record.body
+        func offered(_ view: NSTextView, _ range: NSRange) -> [NSPasteboard.PasteboardType] {
+            view.setSelectedRange(range)
+            XCTAssertFalse(view.writablePasteboardTypes.isEmpty)
+            return view.writablePasteboardTypes.filter { view.validRequestor(forSendType: $0, returnType: nil) != nil }
+        }
+        let across = NSRange(location: plain.location, length: link.location + 3 - plain.location)
+        XCTAssertFalse(offered(ordinary, plain).isEmpty)
+        XCTAssertEqual(offered(view, plain), offered(ordinary, plain))
+        for range in [link, across] {
+            XCTAssertFalse(offered(ordinary, range).isEmpty)
+            XCTAssertEqual(offered(view, range), [])
+            XCTAssertEqual(view.menu(for: onPlain)?.items.map(\.title), ["Copy"])
+        }
+    }
+
+    func testReviewEmphasizesOnlyTheCheckedHost() throws {
+        let url = "https://Press.Example.com/press.example.com?x=1"
+        let destination = try XCTUnwrap(LinkDestination.all(in: message(url, links: [link(url, in: url)])).first)
+        let text = destination.emphasized
+        XCTAssertEqual(String(text.characters), url)
+        XCTAssertEqual(text.runs.filter { $0.inlinePresentationIntent == .stronglyEmphasized }
+            .map { String(text[$0.range].characters) }, ["Press.Example.com"])
+        XCTAssertTrue(text.runs.allSatisfy { $0.link == nil })
     }
 }

@@ -926,34 +926,58 @@ struct MessageCard: View {
         }
     }
 
+    private var senderTitle: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(verbatim: record.sender).font(.body.weight(.semibold))
+                .foregroundStyle(MailColor.ink)
+                #if os(macOS)
+                .lineLimit(2).layoutPriority(1)
+                #else
+                .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                #endif
+            #if os(macOS)
+            if record.sender != record.from {
+                Text(verbatim: record.from).mailAddressLayout().font(.callout)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            #endif
+            Image(systemName: showDetails ? "info.circle.fill" : "info.circle")
+                .font(.subheadline)
+        }
+    }
+
     private func narrowHeader(inlineTime: Bool = true) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             #if os(macOS)
             foldMessage
             #endif
             Button { showDetails.toggle() } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(verbatim: record.sender).font(.body.weight(.semibold))
-                        .foregroundStyle(MailColor.ink)
-                        #if os(macOS)
-                        .lineLimit(2).layoutPriority(1)
-                        #else
-                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                        #endif
-                    #if os(macOS)
-                    if record.sender != record.from {
-                        Text(verbatim: record.from).mailAddressLayout().font(.callout)
-                            .lineLimit(1).truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 2) {
+                    senderTitle
+                    #if os(iOS)
+                    if !showDetails, !record.from.isEmpty, record.sender != record.from {
+                        Text(verbatim: record.from).mailAddressLayout()
+                            .font(.footnote).multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     #endif
-                    Image(systemName: showDetails ? "info.circle.fill" : "info.circle")
-                        .font(.subheadline)
-                }.foregroundStyle(MailColor.secondary).touchTarget().contentShape(Rectangle())
+                }
+                .foregroundStyle(MailColor.secondary).touchTarget().contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("From \(record.sender), \(record.from)")
             .accessibilityAddTraits(.isHeader)
             .accessibilityHint(showDetails ? "Hide message details" : "Show message details")
+            #if os(iOS)
+            .contextMenu {
+                if !record.from.isEmpty {
+                    Button("Copy address", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: record.from]],
+                                                       options: [.localOnly: true])
+                    }
+                }
+            }
+            #endif
             Spacer(minLength: 0)
             if inlineTime { timing }
             #if os(iOS)
@@ -981,12 +1005,6 @@ struct MessageCard: View {
                         narrowHeader(inlineTime: false)
                         timing
                     }
-                }
-                if !showDetails, !record.from.isEmpty, record.sender != record.from {
-                    Text(verbatim: record.from).mailAddressLayout()
-                        .font(.footnote).foregroundStyle(MailColor.secondary)
-                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        .accessibilityHidden(true)
                 }
             }
             #endif

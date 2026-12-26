@@ -510,6 +510,27 @@ private extension EnvironmentValues {
 }
 #endif
 
+// Keep a currency and its amount on one line. Apply only to the displayed
+// preview so the message, search offsets and spoken text stay unchanged.
+enum PreviewTypography {
+    private static let currency = try? NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])([A-Z]{3}) (?=[0-9])"#
+    )
+    private static let codes = Set(Locale.Currency.isoCurrencies.map(\.identifier))
+
+    static func groupedAmounts(_ text: String) -> String {
+        guard let currency, text.utf8.contains(where: { (48...57).contains($0) }) else { return text }
+        let source = text as NSString
+        let matches = currency.matches(in: text, range: NSRange(location: 0, length: source.length))
+        guard !matches.isEmpty else { return text }
+        let result = NSMutableString(string: text)
+        for match in matches where codes.contains(source.substring(with: match.range(at: 1))) {
+            result.replaceCharacters(in: NSRange(location: NSMaxRange(match.range) - 1, length: 1), with: "\u{00a0}")
+        }
+        return result as String
+    }
+}
+
 struct ConversationLabel: View, Equatable {
     // Keep action closures on the current row. Only skip unchanged label
     // content when a sync page updates a different conversation.
@@ -525,6 +546,21 @@ struct ConversationLabel: View, Equatable {
     #endif
     @Environment(\.dynamicTypeSize) private var textSize
     private var large: Bool { textSize.isAccessibilitySize }
+    private var showsLatest: Bool { row.searchMatch?.showsLatest(in: row) == true }
+
+    // A search still explains its hit when previews are hidden. Neither the
+    // row nor its accessibility label should add the unrequested message.
+    var latestPreview: String? {
+        #if os(iOS)
+        guard previewLines > 0 else { return nil }
+        #endif
+        return showsLatest ? row.preview : nil
+    }
+
+    func spokenMatch(_ match: SearchMatch) -> String {
+        latestPreview.map { "Latest message, \($0), \(match.spoken)" } ?? match.spoken
+    }
+
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: InboxRowInsets.unreadSpacing) {
             Circle().fill(row.unread ? MailColor.focus : .clear)
@@ -596,6 +632,7 @@ struct ConversationLabel: View, Equatable {
 
     private func matchPreview(_ match: SearchMatch, font: Font) -> some View {
         let context = match.context(latest: row.date)
+        let compare = showsLatest
         var passage = AttributedString(match.text)
         // A status uses the context style so it doesn't read as message text.
         if match.field == .provider {
@@ -613,10 +650,16 @@ struct ConversationLabel: View, Equatable {
         prefix.foregroundColor = MailColor.read
         if !context.isEmpty && !match.text.isEmpty { prefix += AttributedString("  ·  ") }
         return Group {
-            if large && !context.isEmpty {
+            if compare || (large && !context.isEmpty) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: context).fontWeight(.medium).foregroundStyle(MailColor.read)
-                    if !match.text.isEmpty { Text(passage).lineLimit(3) }
+                    if let latestPreview {
+                        Text(verbatim: PreviewTypography.groupedAmounts(latestPreview))
+                            .lineLimit(large ? 3 : min(2, max(1, previewLines)))
+                    }
+                    Text(verbatim: context)
+                        .font(compare ? .caption.weight(.semibold) : font.weight(.medium))
+                        .foregroundStyle(MailColor.read)
+                    if !match.text.isEmpty { Text(passage).lineLimit(large ? 3 : 2) }
                 }
             } else {
                 Text(prefix + passage).lineLimit(large ? 3 : 2)
@@ -624,7 +667,7 @@ struct ConversationLabel: View, Equatable {
         }
         .font(font).foregroundStyle(MailColor.secondary)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: match.spoken))
+        .accessibilityLabel(Text(verbatim: spokenMatch(match)))
     }
 
     #if os(iOS)
@@ -664,7 +707,7 @@ struct ConversationLabel: View, Equatable {
             if let match = row.searchMatch, match.hasContext {
                 matchPreview(match, font: .footnote)
             } else if previewLines > 0, !row.preview.isEmpty {
-                Text(verbatim: row.preview)
+                Text(verbatim: PreviewTypography.groupedAmounts(row.preview))
                     .font(.footnote).foregroundStyle(MailColor.secondary)
                     .lineLimit(min(2, previewLines))
             }
@@ -754,23 +797,24 @@ struct ConversationLabel: View, Equatable {
 
     private var time: some View {
         let date = row.date
+        let stamp = timestamp(date)
+        let spoken = Text(date, format: .dateTime.year().month(.wide).day().hour().minute())
+        let compare = showsLatest
+        return (compare ? Text("Latest \(stamp)") : stamp)
+            .accessibilityLabel(compare ? Text("Latest \(spoken)") : spoken)
+            .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary)
+    }
+
+    private func timestamp(_ date: Date) -> Text {
         #if os(macOS)
         let calendar = Calendar.autoupdatingCurrent
-        #endif
-        return Group {
-            #if os(iOS)
-            Text(date, format: .dateTime.hour().minute())
-            #else
-            if calendar.isDateInToday(date) {
-                Text(date, format: .dateTime.hour().minute())
-            } else if calendar.isDate(date, equalTo: .now, toGranularity: .year) {
-                Text(date, format: .dateTime.month(.abbreviated).day())
-            } else {
-                Text(date, format: .dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits))
+        if !calendar.isDateInToday(date) {
+            if calendar.isDate(date, equalTo: .now, toGranularity: .year) {
+                return Text(date, format: .dateTime.month(.abbreviated).day())
             }
-            #endif
+            return Text(date, format: .dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits))
         }
-        .accessibilityLabel(Text(date, format: .dateTime.year().month(.wide).day().hour().minute()))
-        .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary)
+        #endif
+        return Text(date, format: .dateTime.hour().minute())
     }
 }

@@ -151,6 +151,15 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testPreviewKeepsAmountsTogetherWithoutChangingSourceTextOrOffsets() {
+        let source = "🌿 Use USD 650, not GBP 800. Send PDF 2 and 42USD 10."
+        let display = PreviewTypography.groupedAmounts(source)
+        XCTAssertEqual(display, "🌿 Use USD\u{a0}650, not GBP\u{a0}800. Send PDF 2 and 42USD 10.")
+        XCTAssertEqual(display.utf16.count, source.utf16.count)
+        XCTAssertEqual((display as NSString).range(of: "800"), (source as NSString).range(of: "800"))
+        XCTAssertTrue(source.contains("USD 650"))
+    }
+
     func testEarlierSearchHitSurvivesDynamicTypeAndRepliesToTheLatestMessage() async throws {
         try await withInbox { mail, _ in
             mail.search("800")
@@ -158,6 +167,14 @@ final class InboxFlowTests: XCTestCase {
             let row = try XCTUnwrap(mail.rows.first { $0.id == quote })
             let match = try XCTUnwrap(row.searchMatch)
             XCTAssertTrue(match.spoken.contains("USD 800"))
+            let hidden = ConversationLabel(row: row, account: nil, previewLines: 0)
+            XCTAssertNil(hidden.latestPreview)
+            XCTAssertEqual(hidden.spokenMatch(match), match.spoken)
+            XCTAssertFalse(hidden.spokenMatch(match).contains("USD 650"))
+            let standard = ConversationLabel(row: row, account: nil, previewLines: 2)
+            XCTAssertEqual(standard.latestPreview, row.preview)
+            XCTAssertTrue(standard.spokenMatch(match).contains("USD 650"))
+            XCTAssertTrue(standard.spokenMatch(match).contains("USD 800"))
             for size in [DynamicTypeSize.large, .accessibility3] {
                 let view = ConversationLabel(row: row, account: nil, previewLines: 0)
                     .environment(\.dynamicTypeSize, size)

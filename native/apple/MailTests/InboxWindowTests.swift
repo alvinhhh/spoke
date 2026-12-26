@@ -1796,6 +1796,8 @@ final class InboxWindowTests: XCTestCase {
         }
         XCTAssertEqual(InboxPreview.fit(source, font: font, width: 400), source)
         XCTAssertEqual(InboxPreview.fit("1234567890000", font: font, width: 47), "…")
+        let width = ("Breakdown. …" as NSString).size(withAttributes: [.font: font]).width
+        XCTAssertEqual(InboxPreview.fit("Breakdown. Confirm delivery?", font: font, width: width), "Breakdown…")
     }
 
     func testInboxClockLeavesRoomForTheWholeTimeAndCheckbox() throws {
@@ -1905,10 +1907,11 @@ final class InboxWindowTests: XCTestCase {
                               preview: text, at: 1, unread: false, starred: false, count: 1,
                               hasAttachments: false, category: "", reason: "", folder: "inbox")
             row.searchMatch = match
-            line.frame = NSRect(x: 0, y: 0, width: width, height: 36)
+            let height = 32 + (match?.showsLatest(in: row) == true ? Int(InboxLayout.comparisonHeight) : 0)
+            line.frame = NSRect(x: 0, y: 0, width: width, height: height)
             line.content = .init(row: row, clock: clock, time: "09:41", account: nil, senderWidth: 125,
                                  accountWidth: 0, showTools: tools, showCheckbox: false)
-            let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: 36,
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
                 bytesPerRow: width * 4, bitsPerPixel: 32))
             let graphics = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
@@ -1927,7 +1930,12 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertNotEqual(original, corrected)
         let found = SearchMatch(messageId: "q1", at: 0, folder: "sent", earlier: true, field: .body,
                                 text: first, highlights: [.init(start: 14, length: 3)])
-        XCTAssertNotEqual(try image(second, width: 635, match: found), corrected)
+        let comparison = try image(second, width: 635, match: found)
+        XCTAssertNotEqual(try image(first, width: 635, match: found), comparison)
+        let revised = SearchMatch(messageId: found.messageId, at: found.at, folder: found.folder, earlier: true,
+                                  field: .body, text: "Earlier quote 700.", highlights: found.highlights)
+        XCTAssertNotEqual(try image(second, width: 635, match: revised), comparison)
+        XCTAssertEqual(try image(second, width: 635, match: found), comparison)
         XCTAssertEqual(try image(second, width: 635), corrected)
         XCTAssertNotEqual(try image("", width: 635), corrected)
         let narrow = try image(second, width: 465, tools: true)
@@ -1949,6 +1957,48 @@ final class InboxWindowTests: XCTestCase {
         let groups = InboxDateGroup.group(rows, calendar: calendar)
         XCTAssertEqual(groups.map { $0.rows.count }, [1, 3, 1])
         XCTAssertEqual(groups.flatMap(\.rows), rows)
+    }
+
+    func testComparisonsScrollWithoutCoveringTheirNeighbors() throws {
+        let match = SearchMatch(messageId: "old", at: 50, folder: "inbox", earlier: true,
+                                field: .body, text: "800", highlights: [.init(start: 0, length: 3)])
+        let rows = (0..<7).map { index in
+            MailRow(accountId: "work", threadId: String(index), sender: "Maya", subject: "Estimate",
+                    preview: "650", at: index < 4 ? 172_800 : 86_400, unread: false, starred: false, count: 2,
+                    hasAttachments: false, category: "", reason: "", folder: "inbox",
+                    searchMatch: [1, 3, 4, 6].contains(index) ? match : nil)
+        }
+        let days = InboxDateGroup.group(rows)
+        let normal = InboxLayout(days: days, compact: false, marginDates: true)
+        let small = InboxLayout(days: days, compact: true, marginDates: false)
+        for layout in [normal, small] {
+            var y: CGFloat = 0
+            for (day, group) in days.enumerated() {
+                XCTAssertEqual(layout.start(day), y)
+                y += layout.heading
+                for index in group.rows.indices {
+                    XCTAssertEqual(layout.origin(of: index, day: day), y)
+                    let height = layout.rowHeight + (rows[index].searchMatch == nil ? 0 : InboxLayout.comparisonHeight)
+                    XCTAssertEqual(layout.height(of: index), height)
+                    let rect = CGRect(x: 0, y: y - layout.pinnedHeight, width: 1120,
+                                      height: height + layout.pinnedHeight)
+                    XCTAssertEqual(layout.visibleRows(day: day, in: rect), index..<(index + 1))
+                    let shown = layout.reveal(index, in: CGRect(x: 0, y: 0, width: 1120, height: 146))
+                    XCTAssertGreaterThanOrEqual(y, shown + layout.pinnedHeight)
+                    XCTAssertLessThanOrEqual(y + height, shown + 146)
+                    y += height
+                }
+            }
+            XCTAssertEqual(layout.height, y)
+        }
+        // A row that shrinks on refresh stays partly visible, even if its
+        // original match was almost entirely above the window.
+        var changed = rows
+        changed[1].searchMatch = nil
+        let next = InboxLayout(days: InboxDateGroup.group(changed), compact: true, marginDates: false)
+        let view = CGRect(x: 0, y: normal.origin(of: 1, day: 0) + normal.height(of: 1) - 4, width: 780, height: 110)
+        let top = try XCTUnwrap(next.anchoredTop(from: normal, in: view))
+        XCTAssertLessThan(top + next.pinnedHeight, next.origin(of: 2, day: 0))
     }
 
     func testInboxVisibleRowsAndPinnedHeadingsAcrossDayBoundaries() throws {
@@ -2016,6 +2066,56 @@ final class InboxWindowTests: XCTestCase {
         override var mouseLocationOutsideOfEventStream: NSPoint { NSPoint(x: -1, y: -1) }
     }
 
+    func testVisibleSelectionSurvivesComparisonAndDensityChanges() async throws {
+        let mail = Workspace()
+        let rows = (0..<40).map { index in
+            MailRow(accountId: "work", threadId: String(index), sender: "Maya", subject: "Estimate",
+                    preview: "650", at: 1, unread: false, starred: false, count: 2,
+                    hasAttachments: false, category: "", reason: "", folder: "inbox")
+        }
+        mail.query = "estimate"
+        mail.rows = rows
+        let selected = rows[9].id
+        mail.selection = selected
+        let content = NSHostingView(rootView: ConversationTable(compact: true).environment(mail))
+        let window = InboxTestWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 297),
+                                     styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = content
+        window.orderBack(nil)
+        defer { window.close() }
+        try await ready { self.line(for: selected, in: content) != nil }
+        let original = try XCTUnwrap(line(for: selected, in: content))
+        let scroll = try XCTUnwrap(original.enclosingScrollView)
+        XCTAssertEqual(scroll.contentView.bounds.minY, 0)
+        try assertVisible(selected, in: window)
+
+        let match = SearchMatch(messageId: "old", at: 0, folder: "inbox", earlier: true,
+                                field: .body, text: "800", highlights: [.init(start: 0, length: 3)])
+        mail.rows[4].searchMatch = match
+        try await ready { self.line(for: rows[4].id, in: content)?.content?.row.searchMatch != nil }
+        XCTAssertEqual(scroll.contentView.bounds.minY, 38)
+        try assertVisible(selected, in: window)
+        XCTAssertTrue(line(for: selected, in: content) === original)
+
+        content.rootView = ConversationTable(compact: false).environment(mail)
+        try await ready { self.line(for: rows[5].id, in: content)?.frame.height == 32 }
+        XCTAssertEqual(scroll.contentView.bounds.minY, 38 + 10 * (32 - 27))
+        try assertVisible(selected, in: window)
+        XCTAssertTrue(line(for: selected, in: content) === original)
+
+        // With the last eight points of the selection below the clip, a refresh
+        // should leave the first partially visible row exactly where it was.
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 80))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        XCTAssertNotNil(line(for: selected, in: content))
+        mail.rows[6].searchMatch = match
+        try await ready { self.line(for: rows[6].id, in: content)?.content?.row.searchMatch != nil }
+        XCTAssertEqual(scroll.contentView.bounds.minY, 80)
+        XCTAssertNil(line(for: selected, in: content))
+    }
+
     func testScrollingRecyclesCoveredButtonsAndSearchUpdatesKeepTheirAnchor() async throws {
         let mail = Workspace()
         let rows = (0..<80).map { index in
@@ -2025,6 +2125,7 @@ final class InboxWindowTests: XCTestCase {
         }
         mail.query = "estimate"
         mail.rows = Array(rows.dropFirst())
+        mail.selection = rows[10].id
         let content = NSHostingView(rootView: ConversationTable(compact: true).environment(mail))
         let window = InboxTestWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 297),
                                      styleMask: [.borderless], backing: .buffered, defer: false)
@@ -2036,6 +2137,14 @@ final class InboxWindowTests: XCTestCase {
         try await ready { self.line(for: rows[1].id, in: content) != nil }
         let first = try XCTUnwrap(line(for: rows[1].id, in: content))
         let scroll = try XCTUnwrap(first.enclosingScrollView)
+        // Incoming mail takes precedence over the last visible selection at the top.
+        try assertVisible(rows[10].id, in: window)
+        mail.rows = rows
+        try await ready { self.line(for: rows[0].id, in: content) != nil }
+        XCTAssertEqual(scroll.contentView.bounds.minY, 0)
+        mail.rows = Array(rows.dropFirst())
+        try await ready { self.line(for: rows[0].id, in: content) == nil }
+
         let row = try XCTUnwrap(first.superview?.superview)
         let entered = try XCTUnwrap(NSEvent.enterExitEvent(with: .mouseEntered, location: .zero,
             modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
@@ -2055,6 +2164,7 @@ final class InboxWindowTests: XCTestCase {
         let anchor = try XCTUnwrap(line(for: rows[31].id, in: content))
         mail.rows = rows
         try await ready { scroll.contentView.bounds.minY == 27 * 31 }
+        XCTAssertNil(line(for: rows[10].id, in: content))
         XCTAssertTrue(line(for: rows[31].id, in: content) === anchor)
         mail.rows.remove(at: 31)
         try await ready { scroll.contentView.bounds.minY == 27 * 30 }

@@ -30,12 +30,21 @@ struct SearchMatch: Codable, Hashable, Sendable, CustomStringConvertible {
     let text: String
     let highlights: [Hit]
     var bodyRange: Hit? = nil
+    var quoted: Bool? = nil
     var description: String { "SearchMatch(<redacted>)" }
 
     var hasContext: Bool {
-        earlier || folder != "inbox" || !highlights.isEmpty || (field == .provider && !text.isEmpty)
+        earlier || quoted == true || folder != "inbox" || !highlights.isEmpty || (field == .provider && !text.isEmpty)
     }
+
+    func showsLatest(in row: MailRow) -> Bool {
+        guard row.folder != "drafts", earlier || folder == "drafts" || quoted == true else { return false }
+        let preview = row.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !preview.isEmpty && (field != .provider || preview != text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     private var date: Date { Date(timeIntervalSince1970: Double(at)) }
+    private var quotation: String { quoted == true ? "Quoted text" : "" }
 
     private var place: String {
         switch folder {
@@ -59,9 +68,9 @@ struct SearchMatch: Codable, Hashable, Sendable, CustomStringConvertible {
                 format = format.month(.abbreviated).day()
                 if !calendar.isDate(date, equalTo: latest, toGranularity: .year) { format = format.year() }
             }
-            time = "Earlier, " + date.formatted(format)
+            time = "Earlier match · " + date.formatted(format)
         }
-        return [time, place, field.label].filter { !$0.isEmpty }.joined(separator: " · ")
+        return [time, place, quotation, field.label].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     var spoken: String {
@@ -69,7 +78,7 @@ struct SearchMatch: Codable, Hashable, Sendable, CustomStringConvertible {
             earlier ? "Match in earlier message, " + date.formatted() : "Match in latest message"
         // Pause between the parts of a status instead of reading the separator.
         let passage = field == .provider ? text.replacingOccurrences(of: " · ", with: ", ") : text
-        return [location, folder == "drafts" ? "" : place, field.label, passage]
+        return [location, folder == "drafts" ? "" : place, quotation, field.label, passage]
             .filter { !$0.isEmpty }.joined(separator: ", ")
     }
 

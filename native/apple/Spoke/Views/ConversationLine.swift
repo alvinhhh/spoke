@@ -21,7 +21,9 @@ enum InboxPreview {
         if prefix.last?.isNumber == true, suffix.first?.isNumber == true {
             while prefix.last?.isNumber == true { prefix.removeLast() }
         }
-        return prefix.trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        prefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = prefix.last, last == "." || last == "…" { prefix.removeLast() }
+        return prefix + "…"
     }
 }
 
@@ -310,7 +312,10 @@ struct ConversationLine {
             guard let content, bounds.width > 0 else { return }
             let row = content.row
             let color = row.unread ? Self.ink : Self.read
-            let baseline = (bounds.midY + 4.5).rounded()
+            let compare = row.searchMatch?.showsLatest(in: row) == true
+            let step = compare ? InboxLayout.comparisonHeight / 2 : 0
+            let center = bounds.midY - step
+            let baseline = (center + 4.5).rounded()
             func text(_ value: String, _ x: CGFloat, _ width: CGFloat, _ font: NSFont,
                       _ color: NSColor, _ paragraph: NSParagraphStyle? = nil) {
                 guard width > 0, !value.isEmpty else { return }
@@ -323,7 +328,7 @@ struct ConversationLine {
             text(content.time, ClockColumn.inset, content.clock.width, ClockColumn.timeFont, Self.muted, Self.right)
             if row.unread && !content.showCheckbox {
                 Self.focus.setFill()
-                NSBezierPath(ovalIn: NSRect(x: content.clock.checkbox + 10, y: bounds.midY - 3, width: 6, height: 6)).fill()
+                NSBezierPath(ovalIn: NSRect(x: content.clock.checkbox + 10, y: center - 3, width: 6, height: 6)).fill()
             }
             let senderFont = row.unread ? Self.strong : Self.subject
             let senderX = content.clock.sender
@@ -351,7 +356,7 @@ struct ConversationLine {
                 func accessory(_ image: NSImage?, offset: CGFloat) {
                     guard let image else { return }
                     let rect = NSRect(x: (marksEnd - offset - image.size.width * 0.5).rounded(),
-                                      y: bounds.midY - image.size.height * 0.5,
+                                      y: center - image.size.height * 0.5,
                                       width: image.size.width, height: image.size.height)
                     image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
                 }
@@ -371,9 +376,32 @@ struct ConversationLine {
             let subject = row.subject.isEmpty ? "(No subject)" : row.subject
             let subjectFont = row.unread ? Self.medium : Self.subject
             let searching = row.searchMatch?.hasContext == true
-            let subjectRoom = searching ? min(available, max(72, available * 0.38)) : available
+            let subjectRoom = searching && !compare ? min(available, max(72, available * 0.38)) : available
             text(subject, start, subjectRoom, subjectFont, color)
-            if (searching || !row.preview.isEmpty) && available > 0 {
+            if compare {
+                // The two prices must not compete with the subject or hover actions.
+                // Keep their left edge stable when the mouse crosses the row.
+                let column = nameEnd + content.accountWidth + InboxColumns.gap
+                let x = marksEnd - column >= 570 ? column : senderX
+                let width = marksEnd - x - 6
+                guard width > 0 else { return }
+                let label = "Latest  ·  "
+                let labelWidth = ceil((label as NSString).size(withAttributes: [.font: Self.previewFont]).width)
+                let style: [NSAttributedString.Key: Any] = [
+                    .font: Self.previewFont, .foregroundColor: Self.read, .paragraphStyle: Self.left
+                ]
+                let y = baseline + step - Self.previewFont.ascender
+                let height = ceil(Self.previewFont.ascender - Self.previewFont.descender)
+                (label as NSString).draw(in: NSRect(x: x, y: y, width: min(labelWidth, width), height: height),
+                                         withAttributes: style)
+                if width > labelWidth {
+                    let latest = InboxPreview.fit(row.preview, font: Self.previewFont, width: width - labelWidth)
+                    (latest as NSString).draw(in: NSRect(x: x + labelWidth, y: y, width: width - labelWidth, height: height),
+                                              withAttributes: [.font: Self.previewFont, .foregroundColor: Self.ink,
+                                                               .paragraphStyle: Self.left])
+                }
+                drawPreview(row, x: x, width: width, baseline: baseline + 2 * step)
+            } else if (searching || !row.preview.isEmpty) && available > 0 {
                 let offset = min(subjectRoom, ceil((subject as NSString).size(withAttributes: [.font: subjectFont]).width)) + 8
                 if available - offset >= 18 {
                     drawPreview(row, x: start + offset, width: available - offset, baseline: baseline)

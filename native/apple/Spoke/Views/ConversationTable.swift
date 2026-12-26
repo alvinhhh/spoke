@@ -226,6 +226,10 @@ struct InboxLayout {
     let days: [InboxDateGroup]
     let count: Int
     let rowHeight, heading, pinnedHeight: CGFloat
+    // Ordinary mail keeps its fixed-height path. Only search results that
+    // need a comparison add two lines to the running height.
+    static let comparisonHeight: CGFloat = 38
+    private let extras: [CGFloat]
 
     init(days: [InboxDateGroup], compact: Bool, marginDates: Bool) {
         self.days = days
@@ -233,11 +237,34 @@ struct InboxLayout {
         rowHeight = compact ? 27 : 32
         heading = marginDates ? 14 : ConversationTable.headingHeight
         pinnedHeight = marginDates ? 0 : heading
+        var offsets = [CGFloat]()
+        var total: CGFloat = 0
+        for group in days {
+            for (index, row) in group.rows.enumerated() {
+                if row.searchMatch?.showsLatest(in: row) == true {
+                    if offsets.isEmpty {
+                        offsets = Array(repeating: 0, count: group.rows.startIndex + index + 1)
+                        offsets.reserveCapacity(count + 1)
+                    }
+                    total += Self.comparisonHeight
+                }
+                if !offsets.isEmpty { offsets.append(total) }
+            }
+        }
+        extras = offsets
+    }
+
+    private func distance(to index: Int) -> CGFloat {
+        CGFloat(index) * rowHeight + (extras.isEmpty ? 0 : extras[index])
+    }
+
+    func height(of index: Int) -> CGFloat {
+        extras.isEmpty ? rowHeight : rowHeight + extras[index + 1] - extras[index]
     }
 
     func start(_ day: Int) -> CGFloat {
         let index = day < days.count ? days[day].rows.startIndex : count
-        return CGFloat(index) * rowHeight + CGFloat(day) * heading
+        return distance(to: index) + CGFloat(day) * heading
     }
 
     var height: CGFloat { start(days.count) }
@@ -252,7 +279,7 @@ struct InboxLayout {
     }
 
     func origin(of index: Int, day: Int) -> CGFloat {
-        CGFloat(index) * rowHeight + CGFloat(day + 1) * heading
+        distance(to: index) + CGFloat(day + 1) * heading
     }
 
     func visibleRows(day: Int, in rect: CGRect) -> Range<Int> {
@@ -264,7 +291,21 @@ struct InboxLayout {
         // The full-width heading obscures the rows beneath it. Keep partially
         // visible rows, but leave covered buttons out of the focus and AX trees.
         let visibleTop = min(rect.maxY, rect.minY + pinnedHeight)
-        return clamp(floor((visibleTop - top) / rowHeight))..<clamp(ceil((rect.maxY - top) / rowHeight))
+        if extras.isEmpty {
+            return clamp(floor((visibleTop - top) / rowHeight))..<clamp(ceil((rect.maxY - top) / rowHeight))
+        }
+        func partition(_ before: (Int) -> Bool) -> Int {
+            var lo = range.lowerBound, hi = range.upperBound
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if before(mid) { lo = mid + 1 } else { hi = mid }
+            }
+            return lo
+        }
+        let first = partition { origin(of: $0 + 1, day: day) <= visibleTop }
+        guard visibleTop < rect.maxY else { return first..<first }
+        let end = partition { origin(of: $0, day: day) < rect.maxY }
+        return first..<end
     }
 
     /// Preserve the first surviving conversation's position. A reader at the
@@ -273,6 +314,9 @@ struct InboxLayout {
     func anchoredTop(from old: InboxLayout, in rect: CGRect) -> CGFloat? {
         guard rect.minY > 0 else { return nil }
         var offsets = [MailKey: CGFloat]()
+        func adjusted(_ y: CGFloat, at index: Int) -> CGFloat {
+            pinnedHeight + (y < 0 ? y * height(of: index) : y)
+        }
         var day = old.day(at: rect.minY)
         while day < old.days.count && old.start(day) < rect.maxY {
             for index in old.visibleRows(day: day, in: rect) {
@@ -280,11 +324,11 @@ struct InboxLayout {
                 // Measure from the unobscured edge so repeated width changes
                 // cannot bring another row into view and move the anchor.
                 let y = old.origin(of: index, day: day) - rect.minY - old.pinnedHeight
-                let offset = pinnedHeight + (y < 0 ? y * rowHeight / old.rowHeight : y)
+                let offset = y < 0 ? y / old.height(of: index) : y
                 // Most updates leave the first visible row at the same index.
                 if offsets.isEmpty, days.indices.contains(day), days[day].rows.indices.contains(index),
                    days[day].rows[index].id == key {
-                    return origin(of: index, day: day) - offset
+                    return origin(of: index, day: day) - adjusted(offset, at: index)
                 }
                 offsets[key] = offset
             }
@@ -297,7 +341,7 @@ struct InboxLayout {
         for (day, group) in days.enumerated() {
             for index in group.rows.indices {
                 guard let offset = offsets[group.rows[index].id], offset < (best?.offset ?? .infinity) else { continue }
-                best = (offset, origin(of: index, day: day) - offset)
+                best = (offset, origin(of: index, day: day) - adjusted(offset, at: index))
                 if offset == firstOffset { return best?.top }
             }
         }
@@ -308,10 +352,10 @@ struct InboxLayout {
         guard index > 0, let day = days.firstIndex(where: { $0.rows.indices.contains(index) }) else { return 0 }
         let y = origin(of: index, day: day)
         if y < rect.minY + heading {
-            let preceding = min(rowHeight, max(0, rect.height - heading - rowHeight))
+            let preceding = min(rowHeight, max(0, rect.height - heading - height(of: index)))
             return max(0, y - heading - preceding)
         }
-        return max(rect.minY, y + rowHeight - rect.height)
+        return max(rect.minY, min(y - heading, y + height(of: index) - rect.height))
     }
 }
 
@@ -386,8 +430,14 @@ private final class InboxScroll: NSScrollView {
         }
         guard let columns else { return }
         let rowsChanged = previous?.rows != page.rows
-        let days = rowsChanged ? InboxDateGroup.group(page.rows) : displayedLayout?.days ?? []
-        let layout = InboxLayout(days: days, compact: page.compact, marginDates: columns.marginDates)
+        let layout: InboxLayout
+        if !rowsChanged, previous?.compact == page.compact, let old = displayedLayout,
+           (old.pinnedHeight == 0) == columns.marginDates {
+            layout = old
+        } else {
+            let days = rowsChanged ? InboxDateGroup.group(page.rows) : displayedLayout?.days ?? []
+            layout = InboxLayout(days: days, compact: page.compact, marginDates: columns.marginDates)
+        }
         let priorBounds = renderedBounds ?? contentView.bounds
         let footerHeight: CGFloat = page.more ? 68 : 0
         let size = NSSize(width: width, height: max(contentView.bounds.height, layout.height + footerHeight + 28))
@@ -401,6 +451,17 @@ private final class InboxScroll: NSScrollView {
         } else if let old = displayedLayout, previous?.accountId == page.accountId,
                   rowsChanged || old.heading != layout.heading || old.rowHeight != layout.rowHeight {
             reveal = layout.anchoredTop(from: old, in: priorBounds)
+            // Keep new arrivals in sight at the top. Otherwise move the anchor
+            // only as far as needed to keep a fully visible selection in view.
+            if priorBounds.minY > 0 || previous?.rows.first?.id == page.rows.first?.id,
+               let selection = page.selection, let frame = rows[selection]?.frame,
+               frame.minY >= priorBounds.minY + old.pinnedHeight, frame.maxY <= priorBounds.maxY,
+               let index = page.rows.firstIndex(where: { $0.id == selection }),
+               let day = layout.days.firstIndex(where: { $0.rows.indices.contains(index) }) {
+                let y = layout.origin(of: index, day: day)
+                let bottom = y + layout.height(of: index) - contentView.bounds.height
+                reveal = min(y - layout.pinnedHeight, max(reveal ?? priorBounds.minY, bottom))
+            }
         }
         if let reveal {
             let top = max(0, min(reveal, size.height - contentView.bounds.height))
@@ -455,7 +516,7 @@ private final class InboxScroll: NSScrollView {
             for index in range {
                 let row = page.rows[index]
                 let view = rows[row.id] ?? spare.popLast() ?? InboxRow(frame: .zero)
-                let frame = NSRect(x: 0, y: layout.origin(of: index, day: day), width: width, height: layout.rowHeight)
+                let frame = NSRect(x: 0, y: layout.origin(of: index, day: day), width: width, height: layout.height(of: index))
                 if view.frame != frame { view.frame = frame }
                 view.show(TableEntry(model: page.model, row: row, columns: columns,
                                      account: page.accounts.first { $0.id == row.accountId },
@@ -557,8 +618,10 @@ private struct TableEntry {
 
     private var rowTitle: String {
         let subject = row.subject.isEmpty ? "(No subject)" : row.subject
-        return [row.sender, subject, account?.inboxAccessibilityName ?? "", row.date.formatted()]
-            .filter { !$0.isEmpty }.joined(separator: ", ") + (row.searchMatch.map { ", " + $0.spoken } ?? "")
+        let compare = row.searchMatch?.showsLatest(in: row) == true
+        let latest = compare ? "Latest message, " + row.date.formatted() + ", " + row.preview : row.date.formatted()
+        return [row.sender, subject, account?.inboxAccessibilityName ?? "", latest, row.searchMatch?.spoken ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     private var rowStatus: String {
@@ -653,6 +716,7 @@ private struct InboxControls: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
+        .padding(.bottom, row.searchMatch?.showsLatest(in: row) == true ? InboxLayout.comparisonHeight : 0)
         .disabled(!entry.enabled)
     }
 
@@ -698,7 +762,8 @@ private final class InboxRow: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard frame.contains(point), !isHidden, let entry else { return nil }
         let local = convert(point, from: superview)
-        if let controls {
+        if let controls, entry.row.searchMatch?.showsLatest(in: entry.row) != true ||
+            local.y >= InboxLayout.comparisonHeight {
             let x = local.x - controls.frame.minX
             let check = entry.columns.clock.checkbox
             if (check..<(check + 26)).contains(x) ||

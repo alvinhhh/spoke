@@ -131,7 +131,7 @@ fn a_live_or_uncertain_copy_does_not_block_an_independent_message() {
 
 #[test]
 fn late_sibling_proof_stops_preflight_and_automatic_retry() {
-    for before_submit in [true, false] {
+    for preflight in [Some(141), Some(141 + LEASE), None] {
         let mut m = mailbox();
         let root = draft("root", "Monday");
         compose(&m, &root);
@@ -152,15 +152,17 @@ fn late_sibling_proof_stops_preflight_and_automatic_retry() {
         );
         assert_eq!(job.history_before(&original.internet_id), Some("42"));
         assert!(m.confirm_sent(&original.internet_id).unwrap());
-        if before_submit {
-            assert!(!m.may_submit(&job, 141).unwrap());
+        if let Some(now) = preflight {
+            assert!(!m.may_submit(&job, now).unwrap());
+            assert_eq!(m.send_state(&second.id, &waiting.ticket).unwrap(), "failed");
         } else {
             m.settle(&job, SendOutcome::Retry { at: 150 }).unwrap();
         }
-        assert!(m.claim(150).unwrap().is_none());
+        let now = preflight.unwrap_or(150).max(150);
+        assert!(m.claim(now).unwrap().is_none());
         assert_eq!(m.send_state(&second.id, &waiting.ticket).unwrap(), "failed");
         assert_eq!(m.cancel(&second.id).unwrap(), second);
-        assert_eq!(m.queue(&second, 151), Err(Error::Uncertain));
+        assert_eq!(m.queue(&second, now + 1), Err(Error::Uncertain));
     }
 }
 

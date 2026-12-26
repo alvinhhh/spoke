@@ -1669,6 +1669,48 @@ mod another_client {
     }
 
     #[test]
+    fn a_deferred_reply_preserves_only_a_definite_prior_refusal() {
+        for refused in [true, false] {
+            let (mut m, d, parent, upload) = saved_thread_reply(Provider::Gmail);
+            m.settle_draft(
+                &upload,
+                DraftOutcome::Saved(&reference(Provider::Gmail, 1)),
+                111,
+            )
+            .unwrap();
+            m.queue(&d, 120).unwrap();
+            let first = m.claim(130).unwrap().unwrap();
+            if refused {
+                m.settle(&first, SendOutcome::Failed).unwrap();
+                m.cancel(&d.id).unwrap();
+            } else {
+                m.settle(&first, SendOutcome::Unknown).unwrap();
+                m.abandon(&d.id, &first.internet_id, true).unwrap();
+            }
+            m.queue(&d, 140).unwrap();
+            let next = m.claim(150).unwrap().unwrap();
+            assert_eq!(next.internet_id, first.internet_id);
+            m.continue_preflight(&next, &next.internet_id, &Default::default(), 151)
+                .unwrap();
+            assert!(m.claim(165).unwrap().is_none());
+            let retry = m.claim(166).unwrap().unwrap();
+            assert_eq!(retry.previous_attempt(), Some(130));
+            assert!(m.may_submit(&retry, 167).unwrap());
+            m.settle(&retry, SendOutcome::Failed).unwrap();
+            m.cancel(&d.id).unwrap();
+            let fresh = Draft {
+                id: "new".into(),
+                ..d.clone()
+            };
+            assert_eq!(
+                m.start_reply(&fresh, ME, &parent, false, true, 170)
+                    .unwrap(),
+                refused.then_some(d)
+            );
+        }
+    }
+
+    #[test]
     fn an_interrupted_upload_does_not_block_offline_reply_editing() {
         for p in BOTH {
             let (m, d, parent, _) = saved_thread_reply(p);
@@ -1765,9 +1807,77 @@ mod another_client {
     }
 
     #[test]
+    fn an_older_gmail_lookup_preserves_newer_mail_and_only_settles_verified_content() {
+        for case in [
+            "same",
+            "edited",
+            "draft",
+            "wrong sender",
+            "not sent",
+            "different file",
+        ] {
+            let (mut m, d, mid) = synced(Provider::Gmail);
+            m.queue(&d, 120).unwrap();
+            let missing = m.claim(130).unwrap().unwrap();
+            m.settle(&missing, SendOutcome::Missing).unwrap();
+            m.abandon(&d.id, &missing.internet_id, true).unwrap();
+            m.queue(&d, 140).unwrap();
+            let job = m.claim(150).unwrap().unwrap();
+            let mut proof = sent(Provider::Gmail, "rewritten@paper.example", &d);
+            proof.labels.push("SENT".into());
+            if case == "edited" {
+                proof.body.push_str(" (edited elsewhere)");
+            }
+            if case == "different file" {
+                proof.attachments.push(spoke_model::Attachment {
+                    name: "quote.txt".into(),
+                    mime: "text/plain".into(),
+                    data: "YQ==".into(),
+                });
+            }
+            let mut newer = Message {
+                revision: "1010".into(),
+                folder: "archive".into(),
+                labels: vec!["project".into()],
+                starred: true,
+                ..proof.clone()
+            };
+            match case {
+                "draft" => proof.labels.push("DRAFT".into()),
+                "wrong sender" => newer.from = MAYA.into(),
+                "different file" => newer.attachments[0].data = "Yg==".into(),
+                "not sent" => {
+                    proof.folder = "archive".into();
+                    proof.labels.clear();
+                }
+                _ => {}
+            }
+            receive(&mut m, newer);
+            let cached = m.message(&proof.id).unwrap();
+            assert!(m.settle_found_copy(&job, &mid, &proof).unwrap().is_empty());
+            assert_eq!(m.message(&proof.id).unwrap(), cached);
+            let attempt = evidence::attempt(&m.db, &mid).unwrap().unwrap();
+            assert_eq!(
+                attempt.sent_at,
+                matches!(case, "same" | "edited").then_some(proof.at),
+                "{case}"
+            );
+            reopen(&m);
+            if case == "same" {
+                assert!(waiting(&m).is_empty());
+                assert!(m.draft(&d.id).unwrap().is_none());
+            } else {
+                assert_eq!(waiting(&m), ["uncertain"], "{case}");
+                assert_eq!(m.draft(&d.id).unwrap(), Some(d));
+            }
+            assert!(m.claim(9999).unwrap().is_none(), "{case}");
+        }
+    }
+
+    #[test]
     fn finding_a_sent_child_review_matches_feed_discovery() {
         for p in BOTH {
-            for via_lookup in [true, false] {
+            for discovery in ["lookup", "feed", "feed during preflight"] {
                 let mut m = mailbox();
                 m.account.provider = p;
                 let original = first();
@@ -1782,15 +1892,21 @@ mod another_client {
                 m.settle_draft(&upload, DraftOutcome::Saved(&reference(p, 1)), 111)
                     .unwrap();
                 let message = sent(p, mid, &child);
-                if via_lookup {
+                if discovery == "feed" {
+                    receive(&mut m, message);
+                } else {
                     let job = m.claim(121).unwrap().unwrap();
                     assert_eq!(job.draft.id, original.id);
-                    m.settle_found_copy(&job, mid, &message).unwrap();
-                } else {
-                    receive(&mut m, message);
+                    if discovery == "lookup" {
+                        m.settle_found_copy(&job, mid, &message).unwrap();
+                    } else {
+                        receive(&mut m, message);
+                        assert!(!m.may_submit(&job, 122 + LEASE).unwrap());
+                        assert!(!m.uncertain_sends().unwrap()[0].submitted);
+                    }
                 }
                 reopen(&m);
-                assert_eq!(waiting(&m), ["uncertain"], "{p:?} lookup={via_lookup}");
+                assert_eq!(waiting(&m), ["uncertain"], "{p:?} {discovery}");
                 assert_eq!(m.cancel(&original.id), Err(Error::Uncertain));
                 assert!(m.claim(9999).unwrap().is_none());
             }
@@ -2571,6 +2687,86 @@ mod send_claims {
         compose(m, d);
         m.queue(d, 100).unwrap();
         m.claim(110).unwrap().unwrap()
+    }
+
+    #[test]
+    fn an_expired_preflight_yields_the_schedule_only_to_a_fresh_claim() {
+        for swept in [false, true] {
+            let mut m = mailbox();
+            let mut d = draft("d", "one");
+            d.send_at = Some(110);
+            let slow = queued(&mut m, &d);
+            let now = 111 + LEASE;
+            if swept {
+                assert!(m.claim(now).unwrap().is_none());
+            }
+            assert!(!m.may_submit(&slow, now).unwrap());
+            assert_eq!(m.outbox().unwrap()[0].state, "queued");
+            assert_eq!(m.settle(&slow, SendOutcome::Failed), Err(Error::Conflict));
+            let next = m.claim(now).unwrap().unwrap();
+            assert_eq!(next.internet_id, slow.internet_id);
+            assert_eq!(next.previous_attempt(), None);
+            assert!(!m.may_submit(&slow, now + 1).unwrap());
+            assert!(m.may_submit(&next, now + 1).unwrap());
+            m.settle(&next, SendOutcome::Submitted).unwrap();
+            assert!(m.claim(9999).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_clock_correction_after_a_lease_sweep_keeps_preflight_retryable() {
+        let mut m = mailbox();
+        let slow = queued(&mut m, &draft("d", "one"));
+        assert!(m.claim(111 + LEASE).unwrap().is_none());
+        assert!(!m.may_submit(&slow, 110 + LEASE).unwrap());
+        assert_eq!(m.outbox().unwrap()[0].state, "queued");
+        let fresh = m.claim(111 + LEASE).unwrap().unwrap();
+        assert!(!m.may_submit(&slow, 112 + LEASE).unwrap());
+        assert!(m.may_submit(&fresh, 112 + LEASE).unwrap());
+    }
+
+    #[test]
+    fn a_preflight_page_returning_late_saves_its_progress_with_the_retry() {
+        let mut m = mailbox();
+        let job = queued(&mut m, &draft("d", "one"));
+        let checked = spoke_model::SentProgress {
+            checked: vec!["page-one".into()],
+            unresolved: vec!["look-again".into()],
+        };
+        let now = 111 + LEASE;
+        m.continue_preflight(&job, &job.internet_id, &checked, now)
+            .unwrap();
+        reopen(&m);
+        assert!(m.claim(now + 14).unwrap().is_none());
+        let next = m.claim(now + 15).unwrap().unwrap();
+        assert_eq!(next.checked_for(&job.internet_id), Some(&checked));
+        assert!(!m.may_submit(&job, now + 16).unwrap());
+        assert!(m.may_submit(&next, now + 16).unwrap());
+    }
+
+    #[test]
+    fn expiry_cannot_requeue_a_send_already_cleared_for_submission() {
+        let mut m = mailbox();
+        let job = queued(&mut m, &draft("d", "one"));
+        assert!(m.may_submit(&job, 110 + LEASE).unwrap());
+        assert!(!m.may_submit(&job, 111 + LEASE).unwrap());
+        assert!(m.claim(111 + LEASE).unwrap().is_none());
+        assert!(!m.may_submit(&job, 112 + LEASE).unwrap());
+        assert_eq!(m.uncertain_sends().unwrap()[0].attempted_at, 110);
+        assert!(m.claim(9999).unwrap().is_none());
+        m.settle(&job, SendOutcome::Submitted).unwrap();
+        assert!(m.outbox().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_withdrawn_expired_claim_cannot_revive_its_schedule() {
+        let mut m = mailbox();
+        let job = queued(&mut m, &draft("d", "one"));
+        assert!(m.claim(111 + LEASE).unwrap().is_none());
+        m.abandon("d", &job.internet_id, true).unwrap();
+        assert!(!m.may_submit(&job, 112 + LEASE).unwrap());
+        assert!(m.outbox().unwrap().is_empty());
+        assert!(m.claim(9999).unwrap().is_none());
     }
 
     #[test]

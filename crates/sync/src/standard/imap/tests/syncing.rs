@@ -443,6 +443,215 @@ fn an_unvisited_new_destination_keeps_the_source_visible_across_pages() {
 }
 
 #[test]
+fn a_move_to_a_populated_folder_survives_interrupted_examine_and_retry() {
+    let (server, mut store) = filled(MODERN);
+    let source = id("INBOX", 11, 2);
+    let subject = store.mail[&source].subject.clone();
+    let uid = server.borrow_mut().shift("INBOX", 2, "Archive");
+    let interrupted = || {
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("EXAMINE \"Archive\"");
+        io
+    };
+
+    let (ids, coverage) = store.call(interrupted(), 100, false).unwrap();
+    assert!(ids.is_empty() && coverage.limited && !store.done);
+    assert_eq!(store.mail[&source].subject, subject);
+    let saved = store.cursor.clone();
+    assert!(Inventory::read(saved.as_deref().unwrap()).has_retirements());
+    assert_eq!(
+        store.call(interrupted(), 100, false).unwrap_err(),
+        Error::Offline
+    );
+    assert_eq!(store.cursor, saved);
+    assert_eq!(store.mail[&source].subject, subject);
+
+    // A failed STATUS is not evidence that the destination is unchanged.
+    server.borrow_mut().folder("Archive").status_failure = Some("NO [NOPERM] denied");
+    let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+    assert!(coverage.limited && store.done);
+    assert_eq!(store.mail[&source].subject, subject);
+    server.borrow_mut().folder("Archive").status_failure = None;
+
+    // A tagged refusal leaves the connection usable, but the move unresolved.
+    let mut io = Connection::new(&server);
+    io.replace_reply = Some(("EXAMINE \"Archive\"", "{tag} NO [NOPERM] unavailable"));
+    let (_, coverage) = store.call(io, 100, false).unwrap();
+    assert!(coverage.limited && store.done);
+    assert_eq!(store.mail[&source].subject, subject);
+
+    server.borrow_mut().deliver("Archive", "More recent");
+    store.call(Connection::new(&server), 1, false).unwrap();
+    assert_eq!(store.mail[&source].subject, subject);
+    let (ids, _) = store.call(Connection::new(&server), 1, false).unwrap();
+    assert_eq!(ids, [id("Archive", 13, uid)]);
+    assert_eq!(store.mail[&ids[0]].subject, subject);
+    assert!(store.done && !store.mail.contains_key(&source));
+    assert_same(&store, &server);
+}
+
+#[test]
+fn a_move_into_trash_that_never_answered_status_survives_restart() {
+    for caps in [MODERN, BASIC] {
+        let server = shared(caps);
+        let mut store = Store::default();
+        let source = id("INBOX", 11, 1);
+        server.borrow_mut().deliver("INBOX", "Keep me");
+        server.borrow_mut().folder("Trash").status_failure = Some("NO [NOPERM] denied");
+        let (_, coverage) = store.call(Connection::new(&server), 1, false).unwrap();
+        assert!(store.done && coverage.limited && store.mail.contains_key(&source));
+
+        let uid = server.borrow_mut().shift("INBOX", 1, "Trash");
+        server.borrow_mut().deliver("Trash", "More recent");
+        for round in 1..=3 {
+            // A denied STATUS must neither force endless pages nor block other mail.
+            server.borrow_mut().deliver("Archive", "Other mail");
+            let (ids, coverage) = store.call(Connection::new(&server), 1, false).unwrap();
+            assert_eq!(ids, [id("Archive", 13, round)]);
+            assert!(store.done && coverage.limited && store.mail.contains_key(&source));
+            let saved = Inventory::read(store.cursor.as_deref().unwrap());
+            assert!(saved.has_retirements());
+            assert!(!saved.complete.iter().any(|name| name == "trash"));
+        }
+
+        server.borrow_mut().folder("Trash").status_failure = None;
+        let (ids, _) = store.call(Connection::new(&server), 1, false).unwrap();
+        assert_eq!(ids, [id("Trash", 14, uid + 1)]);
+        assert!(!store.done && store.mail.contains_key(&source));
+        let (ids, coverage) = store.call(Connection::new(&server), 1, false).unwrap();
+        assert_eq!(ids, [id("Trash", 14, uid)]);
+        assert!(store.done && coverage.is_complete());
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn a_move_after_status_keeps_the_source_until_the_destination_is_checked_again() {
+    for (target, clear) in [
+        ("Trash", false),
+        ("Sent", false),
+        ("Sent", true),
+        ("Orders", false),
+    ] {
+        let (server, mut store) = filled(BASIC);
+        let source = id("INBOX", 11, 2);
+        let subject = store.mail[&source].subject.clone();
+        // AUTHENTICATE, CAPABILITY, LIST and all four STATUS replies precede
+        // the scheduled Inbox flag check. Nothing else prompts that EXAMINE.
+        server.borrow_mut().meanwhile = Some((
+            7,
+            Box::new(move |server| {
+                assert_eq!(server.log.last().unwrap(), "EXAMINE \"INBOX\"");
+                assert!(server.log.iter().any(|c| c.starts_with("STATUS \"Trash\"")));
+                if target == "Orders" {
+                    server.folders.push(Folder::new(target, "", 20));
+                }
+                if clear {
+                    for uid in 1..=4 {
+                        server.expunge(target, uid);
+                    }
+                }
+                server.shift("INBOX", 2, target);
+                server.deliver(target, "More recent");
+            }),
+        ));
+        let (ids, _) = store.call(Connection::new(&server), 1, false).unwrap();
+        assert!(ids.is_empty() && !store.done && store.mail.contains_key(&source));
+        let saved = Inventory::read(store.cursor.as_deref().unwrap());
+        assert!(saved.has_retirements());
+        assert!(
+            !saved
+                .complete
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(target))
+        );
+
+        let (ids, _) = store.call(Connection::new(&server), 1, false).unwrap();
+        assert_eq!(store.mail[&ids[0]].subject, "More recent");
+        assert!(!store.done && store.mail.contains_key(&source));
+        let (ids, coverage) = store.call(Connection::new(&server), 1, false).unwrap();
+        assert_eq!(store.mail[&ids[0]].subject, subject);
+        assert!(store.done && coverage.is_complete());
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn a_destination_revealed_after_list_prevents_an_apparent_deletion() {
+    let (server, mut store) = filled(MODERN);
+    let source = id("INBOX", 11, 2);
+    {
+        let mut server = server.borrow_mut();
+        let mut orders = Folder::new("Orders", "", 20);
+        orders.listed = false;
+        server.folders.push(orders);
+        server.shift("INBOX", 2, "Orders");
+        // Both STATUS snapshots agree on every previously listed folder.
+        server.meanwhile = Some((
+            7,
+            Box::new(|server| {
+                assert_eq!(server.log.last().unwrap(), "EXAMINE \"INBOX\"");
+                server.folder("Orders").listed = true;
+            }),
+        ));
+    }
+    let (ids, _) = store.call(Connection::new(&server), 1, false).unwrap();
+    assert!(ids.is_empty() && !store.done && store.mail.contains_key(&source));
+    server.borrow_mut().folder("Orders").listed = false;
+    let (ids, coverage) = store.call(Connection::new(&server), 1, false).unwrap();
+    assert!(ids.is_empty() && store.done && coverage.limited);
+    assert!(store.mail.contains_key(&source));
+    server.borrow_mut().folder("Orders").listed = true;
+    let (ids, _) = store.call(Connection::new(&server), 1, false).unwrap();
+    assert_eq!(ids, [id("Orders", 20, 1)]);
+    assert!(store.done);
+    assert_same(&store, &server);
+}
+
+#[test]
+fn a_real_expunge_finishes_without_reopening_unchanged_destinations() {
+    let (server, mut store) = filled(MODERN);
+    server.borrow_mut().expunge("INBOX", 2);
+    assert_eq!(store.sync(&server, 1), 1);
+    assert_same(&store, &server);
+    assert!(!Inventory::read(store.cursor.as_deref().unwrap()).has_retirements());
+    for _ in 0..3 {
+        server.borrow_mut().log.clear();
+        assert_eq!(store.sync(&server, 1), 1);
+        let server = server.borrow();
+        assert!(!server.log.iter().any(|c| c.starts_with("EXAMINE ")));
+        assert_eq!(
+            server
+                .log
+                .iter()
+                .filter(|c| c.starts_with("STATUS "))
+                .count(),
+            4
+        );
+    }
+}
+
+#[test]
+fn denied_status_on_previously_empty_trash_holds_a_moved_message() {
+    let (server, mut store) = filled(MODERN);
+    let source = id("INBOX", 11, 2);
+    let uid = server.borrow_mut().shift("INBOX", 2, "Trash");
+    server.borrow_mut().folder("Trash").status_failure = Some("NO [NOPERM] denied");
+    let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+    assert!(ids.is_empty() && store.done && coverage.limited);
+    assert!(store.mail.contains_key(&source));
+    let saved = Inventory::read(store.cursor.as_deref().unwrap());
+    assert!(saved.has_retirements());
+    assert!(!saved.complete.iter().any(|name| name == "trash"));
+
+    server.borrow_mut().folder("Trash").status_failure = None;
+    let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+    assert_eq!(ids, [id("Trash", 14, uid)]);
+    assert!(store.done && coverage.is_complete());
+    assert_same(&store, &server);
+}
+
+#[test]
 fn a_move_to_an_empty_folder_keeps_the_source_until_the_older_uid_arrives() {
     for caps in [MODERN, BASIC] {
         let (server, mut store) = filled(caps);

@@ -273,6 +273,149 @@ fn a_session_reads_without_changing_the_maildrop() {
 }
 
 #[test]
+fn exact_lookup_retries_only_the_renumbered_uidl() {
+    let mut server = Maildrop::new("ab");
+    server.sizes.insert("b", LIMITS.message + 1);
+    let (page, _) = server.page(None, 1);
+    let cached = &page.messages[0];
+    assert!(body_unavailable(cached));
+    assert_eq!(server.commands.last().unwrap(), "TOP 2 0");
+
+    server.sizes.clear();
+    server.mail = Maildrop::new("bcc").mail;
+    let mut wire = Wire::new("+OK\r\n", 1, |cmd| server.answer(cmd).into_bytes());
+    let loaded = find(
+        || Ok(Incoming::Implicit(&mut wire)),
+        USER,
+        SECRET,
+        "acct",
+        &cached.id,
+    )
+    .unwrap();
+    assert_eq!(loaded.id, cached.id);
+    assert_eq!(loaded.account_id, "acct");
+    assert_eq!(loaded.subject, "b");
+    assert_eq!(loaded.body, ".b\n..\nEnd\n");
+    assert_eq!(loaded.revision, "1");
+    assert_eq!(
+        wire.commands,
+        [
+            "USER pat",
+            "PASS open sesame",
+            "STAT",
+            "UIDL",
+            "LIST",
+            "RETR 1"
+        ]
+    );
+}
+
+#[test]
+fn exact_lookup_validates_ids_before_connecting() {
+    let connect = || -> Result<Incoming<Untouched>> { panic!("unexpected connection") };
+    for id in [
+        "",
+        "1",
+        "pop:1",
+        "imap:atpjvwCJAeFmunAN",
+        "pop:atpjvwCJAeFmunAN=",
+        "pop:atpjvwCJAeFmunA=",
+        "pop:atpjvwCJAeFmunA/",
+        "pop:atpjvwCJAeFmun\r\n",
+    ] {
+        assert_eq!(
+            find(connect, USER, SECRET, "acct", id),
+            Err(Error::Invalid),
+            "{id:?}"
+        );
+    }
+    assert_eq!(
+        find(connect, USER, SECRET, "", "pop:atpjvwCJAeFmunAN"),
+        Err(Error::AccountMismatch)
+    );
+}
+
+#[test]
+fn exact_lookup_requires_one_matching_uidl_and_a_bounded_body() {
+    let lookup = |account: &str, replies: &[Reply<&str>]| {
+        let start = [
+            ("", "+OK\r\n"),
+            ("USER pat", "+OK\r\n"),
+            ("PASS open sesame", "+OK\r\n"),
+            ("STAT", "+OK 2 320\r\n"),
+        ];
+        play(&[&start[..], replies].concat(), |io| {
+            find(
+                || Ok(Incoming::Implicit(io)),
+                USER,
+                SECRET,
+                account,
+                "pop:atpjvwCJAeFmunAN",
+            )
+        })
+    };
+    let uidl = ("UIDL", "+OK\r\n2 other\r\n1 QhdPYR:00WBw1Ph7x7\r\n.\r\n");
+    assert_eq!(lookup("other", &[uidl]), Err(Error::NotFound));
+    for (reply, error) in [
+        ("-ERR\r\n", Error::Unsupported),
+        ("+OK\r\n1 other\r\n2 new\r\n.\r\n", Error::NotFound),
+        ("+OK\r\n1 QhdPYR:00WBw1Ph7x7\r\n.\r\n", Error::Protocol),
+        (
+            "+OK\r\n1 QhdPYR:00WBw1Ph7x7\r\n2 QhdPYR:00WBw1Ph7x7\r\n.\r\n",
+            Error::Protocol,
+        ),
+        (
+            "+OK\r\n1 bad id\r\n2 QhdPYR:00WBw1Ph7x7\r\n.\r\n",
+            Error::Protocol,
+        ),
+    ] {
+        assert_eq!(lookup("acct", &[("UIDL", reply)]), Err(error));
+    }
+    assert_eq!(
+        lookup("acct", &[uidl, ("LIST", "+OK\r\n2 5\r\n.\r\n")]),
+        Err(Error::Protocol)
+    );
+    assert_eq!(
+        lookup("acct", &[uidl, ("LIST", "+OK\r\n1 99999999\r\n.\r\n")]),
+        Err(Error::TooLarge)
+    );
+    for (reply, error) in [
+        ("-ERR\r\n", Error::NotFound),
+        ("+OK\r\nSubject: short\r\n\r\nHi\r\n.\r\n", Error::Protocol),
+        ("+OK\r\nSubject: truncated\r\n", Error::Offline),
+    ] {
+        assert_eq!(
+            lookup(
+                "acct",
+                &[uidl, ("LIST", "+OK\r\n1 120\r\n.\r\n"), ("RETR 1", reply)]
+            ),
+            Err(error)
+        );
+    }
+}
+
+#[test]
+fn exact_lookup_observes_the_window_and_actual_download_limit() {
+    let limits = Limits {
+        messages: 1,
+        message: 32,
+        ..LIMITS
+    };
+    for (ids, error, last) in [
+        ("ab", Error::TooLarge, "UIDL"),
+        ("aa", Error::Protocol, "UIDL"),
+        ("ba", Error::TooLarge, "RETR 2"),
+    ] {
+        let mut server = Maildrop::new(ids);
+        server.sizes.insert("a", 1);
+        let mut wire = Wire::new("+OK\r\n", 1, |cmd| server.answer(cmd).into_bytes());
+        let session = Session::open(&mut wire, USER, SECRET, limits).unwrap();
+        assert_eq!(session.find("acct", key("acct", b"a").unwrap()), Err(error));
+        assert_eq!(wire.commands.last().unwrap(), last);
+    }
+}
+
+#[test]
 fn stls_consumes_one_greeting_and_authenticates_only_on_the_upgraded_stream() {
     let lines = [
         ("", "+OK ready\r\n"),
@@ -409,6 +552,9 @@ fn unusable_input_never_reaches_the_server() {
         "pop1.AAAA.",
         "pop1..=",
         "pop1.. ",
+        "pop2...",
+        "pop2.AAAA..",
+        "pop2.AAAAAAAAAAAAAAAAAAAA..",
         "17",
     ] {
         let result = page(Untouched, USER, SECRET, "acct", Some(cursor), 10);
@@ -848,31 +994,39 @@ fn failed_messages_take_turns() {
 }
 
 #[test]
-fn a_server_that_fails_for_all_messages_is_reported() {
+fn a_server_that_refuses_all_messages_is_reported() {
     let ids: String = ('a'..='z').collect();
-    for broken in [false, true] {
-        let mut server = Maildrop::new(&ids);
-        if broken {
-            server.broken = server.mail.clone();
-        } else {
-            server.refused = server.mail.clone();
-        }
-        let (mut cursor, mut sessions) = (None, 0);
-        let error = loop {
-            sessions += 1;
-            assert!(sessions < 50, "the error has to show");
-            match server.receive(cursor.as_deref(), 100, LIMITS) {
-                Ok((page, _)) => cursor = page.next,
-                Err(e) => break e,
-            }
-        };
-        let expected = if broken {
-            (Error::Offline, MAX_RETRY + 1)
-        } else {
-            (Error::Server, 2)
-        };
-        assert_eq!((error, sessions), expected);
+    let mut server = Maildrop::new(&ids);
+    server.refused = server.mail.clone();
+    let (first, _) = server.page(None, 100);
+    assert!(first.messages.is_empty() && first.next.is_some());
+    assert_eq!(
+        server.receive(first.next.as_deref(), 100, LIMITS),
+        Err(Error::Server)
+    );
+}
+
+#[test]
+fn disconnects_beyond_the_retry_limit_stop_paging_but_keep_rotating() {
+    let ids: String = ('a'..='z').collect();
+    let mut server = Maildrop::new(&ids);
+    server.broken = server.mail.clone();
+    let mut cursor = None;
+    for (i, number) in (1..=ids.len()).rev().enumerate() {
+        let (page, coverage) = server.page(cursor.as_deref(), 100);
+        assert_eq!(server.commands[5..], [format!("RETR {number}")]);
+        assert!(page.messages.is_empty());
+        assert_eq!(page.next.is_some(), i < MAX_RETRY);
+        assert_eq!(coverage.limited, i >= MAX_RETRY);
+        cursor = page.next.or(page.cursor);
+        let state = State::decode(cursor.as_deref().unwrap()).unwrap();
+        assert_eq!(state.retry.len(), (i + 1).min(MAX_RETRY));
+        assert!(state.done.is_empty());
     }
+    server.broken.clear();
+    let (rest, coverage) = server.page(cursor.as_deref(), 100);
+    assert_eq!(subjects(&rest), ids.chars().rev().collect::<String>());
+    assert!(rest.cursor.is_some() && coverage.is_complete());
 }
 
 #[test]
@@ -1050,6 +1204,200 @@ fn a_full_retry_list_does_not_hide_recovered_or_older_mail() {
         assert_eq!(subjects(&last), "b");
         assert!(last.cursor.is_some() && coverage.is_complete());
     }
+}
+
+#[test]
+fn a_disconnect_with_a_full_retry_list_survives_restart() {
+    for limit in [1, 2, 100] {
+        let mut server = Maildrop::new("abcdefghijklmnopqr");
+        server.refused = server.mail[2..].to_vec();
+        let (first, _) = server.page(None, MAX_RETRY as u16);
+        server.refused.clear();
+        server.broken = vec!["b".into()];
+        let (paused, coverage) = server.page(first.next.as_deref(), limit);
+        assert_eq!(server.commands[5..], ["RETR 2"]);
+        assert!(paused.messages.is_empty() && coverage.limited);
+        let mut cursor = paused.cursor.unwrap();
+        let state = State::decode(&cursor).unwrap();
+        assert_eq!(state.retry.len(), MAX_RETRY);
+        assert!(state.done.is_empty());
+
+        // Each session resumes from the saved cursor. The evicted retry must
+        // still arrive, and the interrupted message must stay outstanding.
+        let mut delivered = String::new();
+        for _ in 0..=MAX_RETRY {
+            let (page, _) = server.page(Some(&cursor), limit);
+            assert!(!page.messages.is_empty());
+            delivered.push_str(&subjects(&page));
+            cursor = page.next.unwrap();
+            if delivered.len() == MAX_RETRY + 1 {
+                break;
+            }
+        }
+        assert_eq!(delivered, "arqponmlkjihgfedc");
+        let state = State::decode(&cursor).unwrap();
+        assert_eq!(state.retry, [key("acct", b"b").unwrap()]);
+        assert_eq!(state.done.len(), MAX_RETRY + 1);
+
+        server.broken.clear();
+        let (last, coverage) = server.page(Some(&cursor), limit);
+        assert_eq!(subjects(&last), "b");
+        assert!(last.cursor.is_some() && coverage.is_complete());
+    }
+}
+
+#[test]
+fn rotating_disconnects_cannot_hide_a_working_uidl() {
+    for last in ['Q', 'Y'] {
+        let mut server = Maildrop::new("PONMLKJIHGFEDCBA");
+        server.broken = server.mail.clone();
+        let mut cursor = None;
+        for _ in 0..MAX_RETRY {
+            let (page, _) = server.page(cursor.as_deref(), 1);
+            cursor = Some(page.next.unwrap());
+        }
+
+        // Descending UIDLs start Z,A..P,Q then Z,B..Q,A. Following the
+        // last failed message number would always hit another disconnect.
+        server.mail = ('A'..=last).rev().map(String::from).collect();
+        server.broken = server.mail.clone();
+        let broken = server.mail.len();
+        server.mail.push("Z".into());
+        let mut round = 0;
+        let arrival = loop {
+            let (page, coverage) = server.page(cursor.as_deref(), 1);
+            assert_eq!(server.commands[5..].len(), 1);
+            if !page.messages.is_empty() {
+                break page;
+            }
+            assert!(round < broken, "Z was never reached");
+            assert!(coverage.limited && page.next.is_none());
+            cursor = Some(page.cursor.unwrap());
+            server.mail[..broken].rotate_right(1);
+            round += 1;
+        };
+        if last == 'Q' {
+            assert_eq!(round, 1);
+        }
+        assert_eq!(subjects(&arrival), "Z");
+        assert_eq!(server.commands[5], format!("RETR {}", broken + 1));
+        assert!(arrival.next.is_some());
+
+        server.broken.clear();
+        let (rest, coverage) = server.page(arrival.next.as_deref(), 100);
+        assert!(rest.cursor.is_some() && coverage.is_complete());
+        let mut delivered: Vec<_> = subjects(&rest).chars().collect();
+        delivered.sort_unstable();
+        assert_eq!(delivered, ('A'..=last).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_full_scan_reaches_new_arrivals_beyond_a_window_of_refusals() {
+    let mut server = Maildrop::new("abcdefghijklmnopABCDEFGHIJKLMNOP");
+    server.refused = server.mail.clone();
+    let (first, _) = server.page(None, MAX_RETRY as u16);
+    server.mail.push("Z".into());
+
+    // The older half and all saved retries refuse. The next refresh must
+    // wrap to Z rather than repeat the same bounded scan.
+    let (paused, coverage) = server.page(first.next.as_deref(), 1);
+    assert!(paused.messages.is_empty() && coverage.limited);
+    assert_eq!(server.commands[5..].len(), 2 * MAX_RETRY);
+    let (arrival, _) = server.page(paused.cursor.as_deref(), 1);
+    assert_eq!(subjects(&arrival), "Z");
+    assert!(arrival.next.is_some());
+}
+
+#[test]
+fn a_disconnecting_retry_cannot_restart_the_same_full_window() {
+    let mut server = Maildrop::new("abcdefghijklmnopABCDEFGHIJKLMNOP");
+    server.refused = server.mail.clone();
+    let (first, _) = server.page(None, MAX_RETRY as u16);
+    server.refused.retain(|id| id != "A");
+    server.broken = vec!["A".into()];
+    server.mail.push("Z".into());
+
+    // A is the last saved retry. Aborting there used to save exactly the
+    // cursor we started with, so the scan never wrapped around to Z.
+    let (paused, coverage) = server.page(first.next.as_deref(), 1);
+    assert!(paused.messages.is_empty() && coverage.limited);
+    assert!(paused.cursor.is_some());
+    let (arrival, _) = server.page(paused.cursor.as_deref(), 1);
+    assert_eq!(subjects(&arrival), "Z");
+    assert!(arrival.next.is_some());
+
+    server.refused.clear();
+    server.broken.clear();
+    let (recovered, _) = server.page(arrival.next.as_deref(), 100);
+    assert_eq!(recovered.messages.len(), 2 * MAX_RETRY);
+    assert!(recovered.cursor.is_some());
+}
+
+#[test]
+fn renumbering_after_a_disconnecting_retry_cannot_hide_the_next_message() {
+    // Fill the retry list in order B through P, then A.
+    let mut server = Maildrop::new("APONMLKJIHGFEDCB");
+    server.refused = server.mail.clone();
+    let (first, _) = server.page(None, MAX_RETRY as u16);
+    let cursor = first.cursor.unwrap();
+    assert!(cursor.starts_with(CURSOR));
+
+    // In descending message order, alternating A and p after B..P used to
+    // put the last retry just before the same sixteen refusals every time.
+    server.refused = Maildrop::new("ABCDEFGHIJKLMNOabcdefghijklmnop").mail;
+    server.broken = vec!["P".into()];
+    server.mail = "ZBCDEFGHIJKLMNOPAabcdefghijklmnop"
+        .chars()
+        .rev()
+        .map(String::from)
+        .collect();
+    let (paused, coverage) = server.page(Some(&cursor), 1);
+    assert!(paused.messages.is_empty() && paused.next.is_none() && coverage.limited);
+    assert_eq!(server.commands[5..].len(), 2 * MAX_RETRY - 1);
+    let cursor = paused.cursor.unwrap();
+    let state = State::decode(&cursor).unwrap();
+    assert_eq!(state.retry.len(), MAX_RETRY);
+    assert_eq!(state.scan, Some(key("acct", b"Z").unwrap()));
+
+    server.mail.swap(0, MAX_RETRY);
+    let (arrival, _) = server.page(Some(&cursor), 1);
+    assert_eq!(subjects(&arrival), "Z");
+    assert_eq!(server.commands[5..], ["RETR 33"]);
+    assert!(arrival.next.as_deref().unwrap().starts_with(CURSOR));
+
+    server.refused.clear();
+    server.broken.clear();
+    let (rest, coverage) = server.page(arrival.next.as_deref(), 100);
+    assert_eq!(rest.messages.len(), 2 * MAX_RETRY);
+    assert!(!subjects(&rest).contains('Z'));
+    assert!(rest.cursor.is_some() && coverage.is_complete());
+}
+
+#[test]
+fn a_stalled_scan_continues_when_its_next_message_disappears() {
+    let mut server = Maildrop::new("abcdefghijklmnopABCDEFGHIJKLMNOP");
+    server.refused = server.mail.clone();
+    let (first, _) = server.page(None, MAX_RETRY as u16);
+    server.mail.push("Z".into());
+    let (paused, coverage) = server.page(first.next.as_deref(), 1);
+    assert!(paused.messages.is_empty() && coverage.limited);
+    let cursor = paused.cursor.unwrap();
+    let anchor = State::decode(&cursor).unwrap().scan.unwrap();
+    assert_eq!(anchor, key("acct", b"Z").unwrap());
+    server.mail.pop();
+
+    // Give the successor of the deleted key the lowest message number.
+    // Restarting at the newest candidate would try number sixteen instead.
+    server.mail[..MAX_RETRY].sort_unstable_by_key(|id| {
+        let digest = key("acct", id.as_bytes()).unwrap();
+        (digest < anchor, digest)
+    });
+    server.refused.clear();
+    let (arrival, _) = server.page(Some(&cursor), 1);
+    assert_eq!(server.commands[5..], ["RETR 1"]);
+    assert_eq!(subjects(&arrival), server.mail[0]);
+    assert!(arrival.next.is_some());
 }
 
 #[test]

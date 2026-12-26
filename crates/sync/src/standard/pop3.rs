@@ -28,11 +28,12 @@ mod tests;
 const MAX_STATUS: usize = 512;
 const MAX_COMMAND: usize = 255;
 const MAX_UNIQUE_ID: usize = 70;
-/// Messages that can wait for another try. If more of them fail, the server has a
-/// problem and not the messages.
+/// Maximum number of failed messages held at the back of the queue.
 const MAX_RETRY: usize = 16;
 /// Changes with the format, so that an unknown cursor starts over.
 const CURSOR: &str = "pop1.";
+/// A stalled scan adds the next key and optionally the UIDL order digest.
+const SCAN_CURSOR: &str = "pop2.";
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -72,8 +73,29 @@ pub(super) fn probe<S: Read + Write>(
     Ok(())
 }
 
-/// Loads mail that no earlier page returned, most recent first. Pass `Page.next`,
-/// or else `Page.cursor`, to the next call. An unknown cursor is `Expired`.
+/// Validate the cached id before connecting. Resolve its account-scoped UIDL
+/// digest to a message number in the same session that will fetch the body.
+pub(super) fn find<S: Read + Write>(
+    connect: impl FnOnce() -> Result<Incoming<S>>,
+    username: &str,
+    secret: &str,
+    account_id: &str,
+    id: &str,
+) -> Result<Message> {
+    if account_id.is_empty() {
+        return Err(Error::AccountMismatch);
+    }
+    let encoded = id.strip_prefix("pop:").ok_or(Error::Invalid)?;
+    let mut wanted = Key::default();
+    if encoded.len() != 16 || BASE64.decode_slice(encoded, &mut wanted).ok() != Some(wanted.len()) {
+        return Err(Error::Invalid);
+    }
+    Session::<S>::open(connect()?, username, secret, LIMITS)?.find(account_id, wanted)
+}
+
+/// Loads mail that no earlier page returned, most recent first unless a full
+/// retry list requires resuming a scan. Pass `Page.next`, or else `Page.cursor`,
+/// to the next call. An unknown cursor is `Expired`.
 ///
 /// A page can be empty and still have a `next`, after one message broke the
 /// connection and was moved behind the others. `Coverage.limited` tells that the
@@ -150,7 +172,9 @@ fn load<S: Read + Write>(
     // stalled page, look past it for a message we can save. Bound the search
     // even for a large maildrop, and give the saved retries a turn as well.
     let (new, retries) = queue.split_at(queue.len() - state.retry.len());
-    for entry in new.iter().take(limit.max(MAX_RETRY)).chain(retries) {
+    state.scan = None;
+    let window = limit.max(MAX_RETRY);
+    for entry in new.iter().take(window).chain(retries) {
         if tried >= limit && (failure.is_none() || !page.messages.is_empty()) {
             break;
         }
@@ -179,7 +203,7 @@ fn load<S: Read + Write>(
         let refused = error == Error::NotFound;
         let room = state.retry.len() < MAX_RETRY && (refused || page.messages.is_empty());
         if known || room {
-            state.retry.push(entry.key);
+            state.defer(entry.key);
             moved |= !known;
         } else if refused {
             // Leave this message new. Even if every retry recovers, we need
@@ -188,12 +212,21 @@ fn load<S: Read + Write>(
             if moved || !page.messages.is_empty() {
                 break;
             }
+        } else if page.messages.is_empty() {
+            // Save the next UIDL on the first overflow too. Otherwise a
+            // renumbered, evicted retry can head every subsequent session.
+            state.defer(entry.key);
+            state.scan = new.get(tried).map(|entry| entry.key);
+            return Ok(moved);
         }
         if !refused {
             // Returning an error would discard the rotation and start every
             // refresh with this same broken message. Save a limited cursor so
             // the other retries get a turn, without paging forever on errors.
             if known && tried < queue.len() && !moved && page.messages.is_empty() {
+                // The retry may already be last. Record the first untried
+                // message independently of how the retries rotated.
+                state.scan = new.get(window).map(|entry| entry.key);
                 return Ok(false);
             }
             failure = Some(error);
@@ -202,6 +235,12 @@ fn load<S: Read + Write>(
     }
     let progress = moved || !page.messages.is_empty();
     match failure {
+        Some(Error::Server) if !progress && new.len() > window => {
+            // Every request was refused. Resume beyond this window so that
+            // even mail on the other side of the wrap gets a turn.
+            state.scan = Some(new[window].key);
+            Ok(false)
+        }
         Some(error) if !progress => Err(error),
         _ => Ok(progress && (failure.is_some() || tried < queue.len())),
     }
@@ -239,19 +278,46 @@ struct State {
     done: HashSet<Key>,
     /// Failed messages, which are tried again after all others.
     retry: Vec<Key>,
+    /// First untried key after a stalled window, independent of message numbers.
+    scan: Option<Key>,
+    /// Keep newest-first scan order only while the listing stays in that order.
+    order: Option<Key>,
 }
 
 impl State {
+    /// When full, return the oldest retry to the scan. It remains absent from done.
+    fn defer(&mut self, key: Key) {
+        if self.retry.len() == MAX_RETRY {
+            self.retry.remove(0);
+        }
+        self.retry.push(key);
+    }
+
     fn decode(cursor: &str) -> Option<Self> {
         let keys = |text: &str| -> Option<Vec<Key>> {
             let bytes = BASE64.decode(text).ok()?;
             let (keys, rest) = bytes.as_chunks();
             rest.is_empty().then(|| keys.to_vec())
         };
-        let (done, retry) = cursor.strip_prefix(CURSOR)?.split_once('.')?;
+        let (scan, order, fields) = if let Some(rest) = cursor.strip_prefix(SCAN_CURSOR) {
+            let (text, fields) = rest.split_once('.')?;
+            let mut resume = [Key::default(); 2];
+            let len = BASE64.decode_slice(text, resume.as_flattened_mut()).ok()?;
+            let order = match len {
+                n if n == size_of::<Key>() => None,
+                n if n == size_of::<[Key; 2]>() => Some(resume[1]),
+                _ => return None,
+            };
+            (Some(resume[0]), order, fields)
+        } else {
+            (None, None, cursor.strip_prefix(CURSOR)?)
+        };
+        let (done, retry) = fields.split_once('.')?;
         Some(Self {
             done: keys(done)?.into_iter().collect(),
             retry: keys(retry)?,
+            scan,
+            order,
         })
     }
 
@@ -259,7 +325,16 @@ impl State {
         let keys = listed.iter().map(|entry| entry.key);
         let done: Vec<Key> = keys.filter(|key| self.done.contains(key)).collect();
         let [done, retry] = [&done, &self.retry].map(|keys| BASE64.encode(keys.as_flattened()));
-        format!("{CURSOR}{done}.{retry}")
+        match self.scan {
+            Some(key) => {
+                let resume = match self.order {
+                    Some(order) => BASE64.encode([key, order].as_flattened()),
+                    None => BASE64.encode(key),
+                };
+                format!("{SCAN_CURSOR}{resume}.{done}.{retry}")
+            }
+            None => format!("{CURSOR}{done}.{retry}"),
+        }
     }
 
     /// Returns what is left to load and forgets failed messages that are gone.
@@ -272,7 +347,42 @@ impl State {
         self.retry = failed.iter().map(|entry| entry.key).collect();
         let new =
             |entry: &&Entry| !self.done.contains(&entry.key) && !self.retry.contains(&entry.key);
-        listed.iter().filter(new).copied().chain(failed).collect()
+        let mut queue: Vec<_> = listed.iter().filter(new).copied().collect();
+        let order = || {
+            let mut hash = Sha256::new();
+            for entry in listed {
+                hash.update(entry.key);
+            }
+            let digest = hash.finalize();
+            std::array::from_fn(|i| digest[i])
+        };
+        if failed.len() < MAX_RETRY {
+            self.scan = None;
+            self.order = None;
+        } else if let Some(anchor) = self.scan {
+            // Once the listing changes, stay in key order for the rest of
+            // this scan. Following even a saved UIDL in a changing order
+            // would let the server keep moving mail behind the scan.
+            self.order = self.order.filter(|saved| *saved == order());
+            let start = if self.order.is_some() {
+                queue
+                    .iter()
+                    .position(|entry| entry.key == anchor)
+                    .unwrap_or(0)
+            } else {
+                queue.sort_unstable_by_key(|entry| entry.key);
+                queue.partition_point(|entry| entry.key < anchor)
+            };
+            queue.rotate_left(start);
+        } else {
+            self.order = Some(order());
+            // Start after the last retry in this session's numbering.
+            let last = failed[MAX_RETRY - 1];
+            let start = queue.partition_point(|entry| entry.number >= last.number);
+            queue.rotate_left(start);
+        }
+        queue.extend(failed);
+        queue
     }
 }
 
@@ -387,6 +497,24 @@ impl<S: Read + Write> Session<S> {
 
     /// Lists the messages, most recent first, and tells whether some are left out.
     fn maildrop(&mut self, account_id: &str) -> Result<(Vec<Entry>, bool)> {
+        let mut known = HashSet::new();
+        let mut listed = Vec::new();
+        self.visit_uidls(account_id, |entry, in_window| {
+            // Identical copies of a message can share a unique-id.
+            if in_window && known.insert(entry.key) {
+                listed.push(entry);
+            }
+            Ok(())
+        })?;
+        Ok((listed, self.count > self.limits.messages))
+    }
+
+    /// Visit every UIDL, including older copies outside the download window.
+    fn visit_uidls(
+        &mut self,
+        account_id: &str,
+        mut visit: impl FnMut(Entry, bool) -> Result<()>,
+    ) -> Result<()> {
         let text = self.ask("STAT", "", Error::Server)?;
         let (count, rest) = word(&text);
         self.count = u32::try_from(digits(count)?).map_err(|_| Error::Protocol)?;
@@ -399,16 +527,36 @@ impl<S: Read + Write> Session<S> {
         if ids.len() != self.count as usize {
             return Err(Error::Protocol);
         }
-        let mut known = HashSet::new();
-        let mut listed = Vec::new();
         for (number, unique_id) in ids {
             let key = key(account_id, unique_id)?;
-            // Identical copies of a message can share a unique-id.
-            if number > oldest && known.insert(key) {
-                listed.push(Entry { number, key });
-            }
+            visit(Entry { number, key }, number > oldest)?;
         }
-        Ok((listed, oldest > 0))
+        Ok(())
+    }
+
+    fn find(mut self, account_id: &str, wanted: Key) -> Result<Message> {
+        let mut found = None;
+        self.visit_uidls(account_id, |entry, in_window| {
+            // Paging folds copies together. An exact lookup cannot choose one.
+            if entry.key == wanted && found.replace((entry, in_window)).is_some() {
+                return Err(Error::Protocol);
+            }
+            Ok(())
+        })?;
+        let (entry, in_window) = found.ok_or(Error::NotFound)?;
+        if !in_window {
+            return Err(Error::TooLarge);
+        }
+        let size = *self.sizes()?.get(&entry.number).ok_or(Error::Protocol)?;
+        // A header alone cannot repair a cached body. Skip TOP and its fallback.
+        if size > self.limits.message {
+            return Err(Error::TooLarge);
+        }
+        let (raw, whole) = self.retrieve(entry.number, size)?;
+        if !whole {
+            return Err(Error::TooLarge);
+        }
+        Ok(message(&raw, whole, account_id, &entry))
     }
 
     fn sizes(&mut self) -> Result<HashMap<u32, usize>> {

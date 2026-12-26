@@ -152,6 +152,76 @@ fn a_temporary_list_omission_limits_coverage_until_it_returns() {
 }
 
 #[test]
+fn denied_examines_yield_to_later_folders_and_end_the_round() {
+    for deny_inbox in [false, true] {
+        let server = shared(MODERN);
+        let mut store = Store::default();
+        {
+            let mut server = server.borrow_mut();
+            server.folders.truncate(1);
+            if deny_inbox {
+                server.deliver("INBOX", "First");
+                server.folder("INBOX").deny_examine = true;
+            }
+            for n in (1 + u32::from(deny_inbox))..=21 {
+                let name = format!("Box {n}");
+                server.folders.push(Folder::new(&name, "", 100 + n));
+                server.deliver(&name, &name);
+                server.folder(&name).deny_examine = n <= 20;
+            }
+        }
+        // Every STATUS succeeds, but the first twenty visits are denied.
+        let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+        assert!(ids.is_empty() && coverage.limited && !store.done);
+        let mut expected = Vec::new();
+        if !deny_inbox {
+            let uid = server.borrow_mut().deliver("INBOX", "Recent");
+            expected.push(id("INBOX", 11, uid));
+        }
+        expected.push(id("Box 21", 121, 1));
+        let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+        assert_eq!(ids, expected);
+        assert!(coverage.limited && store.done);
+        let covered = covered_folders(store.cursor.as_deref().unwrap());
+        assert!(covered.iter().any(|name| name == "Box 21"));
+        assert!(!covered.iter().any(|name| name == "Box 20"));
+
+        // Even a completely unsuccessful round must reach an idle cursor.
+        server.borrow_mut().deliver("Box 21", "Another");
+        server.borrow_mut().folder("Box 21").deny_examine = true;
+        for done in [false, true] {
+            let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+            assert!(ids.is_empty() && coverage.limited);
+            assert_eq!(store.done, done);
+        }
+        for folder in &mut server.borrow_mut().folders {
+            folder.deny_examine = false;
+        }
+        store.sync(&server, 100);
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn an_inbox_denial_without_other_work_and_account_errors_still_surface() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "INBOX", 1);
+    server.borrow_mut().folder("INBOX").deny_examine = true;
+    assert_eq!(
+        store
+            .call(Connection::new(&server), 100, false)
+            .unwrap_err(),
+        Error::Forbidden
+    );
+    seed(&server, "Archive", 1);
+    let mut io = Connection::new(&server);
+    io.replace_reply = Some(("EXAMINE \"INBOX\"", "{tag} NO [AUTHORIZATIONFAILED] denied"));
+    assert_eq!(store.call(io, 100, false).unwrap_err(), Error::Unauthorized);
+    assert!(store.cursor.is_none());
+}
+
+#[test]
 fn a_folder_that_breaks_the_connection_yields_to_other_folders_and_older_mail() {
     for (reply, error) in [
         (None, Error::Offline),
@@ -207,6 +277,67 @@ fn a_broken_status_is_isolated_and_retried_on_the_next_round() {
 }
 
 #[test]
+fn inbox_status_recovers_during_a_long_archive_backfill() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "INBOX", 1);
+    seed(&server, "Archive", 10_000);
+    store.call(Connection::new(&server), 16, false).unwrap();
+    assert!(!store.done);
+
+    // First lose the pipeline, then the individual Inbox probe.
+    for _ in 0..2 {
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("STATUS \"INBOX\"");
+        let (ids, coverage) = store.call(io, 1, false).unwrap();
+        assert!(ids.is_empty() && coverage.limited && !store.done);
+    }
+    let newest = server.borrow_mut().deliver("INBOX", "New arrival");
+    let inbox = id("INBOX", 11, newest);
+    for _ in 0..4 {
+        let (ids, _) = store.call(Connection::new(&server), 1, false).unwrap();
+        assert!(!store.done);
+        if ids.first() == Some(&inbox) {
+            break;
+        }
+    }
+    assert_eq!(store.mail[&inbox].subject, "New arrival");
+    assert_harmless(&server);
+}
+
+#[test]
+fn persistent_status_disconnects_leave_room_for_new_mail_and_backfill() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "Sent", 1);
+    seed(&server, "Archive", 20);
+    let broken = || {
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("STATUS \"Sent\"");
+        io
+    };
+    for _ in 0..2 {
+        let (ids, coverage) = store.call(broken(), 1, false).unwrap();
+        assert!(ids.is_empty() && coverage.limited && !store.done);
+    }
+    // Each call starts from the serialized checkpoint on a fresh connection.
+    for round in 0..2 {
+        let uid = server.borrow_mut().deliver("INBOX", "New arrival");
+        let (ids, _) = store.call(broken(), 1, false).unwrap();
+        assert_eq!(ids, [id("INBOX", 11, uid)]);
+        for offset in 0..2 {
+            let (ids, _) = store.call(broken(), 1, false).unwrap();
+            assert_eq!(ids, [id("Archive", 13, 20 - 2 * round - offset)]);
+        }
+        let (ids, coverage) = store.call(broken(), 1, false).unwrap();
+        assert!(ids.is_empty() && coverage.limited && !store.done);
+    }
+    store.sync(&server, 1);
+    assert_same(&store, &server);
+    assert_harmless(&server);
+}
+
+#[test]
 fn one_refused_message_does_not_block_the_rest_of_the_page() {
     let server = shared(MODERN);
     let mut store = Store::default();
@@ -249,6 +380,50 @@ fn an_interrupted_folder_gets_another_turn_during_a_long_backfill() {
     assert_eq!(ids, [id("Sent", 12, 1)]);
     store.sync(&server, 100);
     assert_same(&store, &server);
+}
+
+#[test]
+fn a_count_change_during_search_invalidates_removals_until_a_stable_scan() {
+    for (arrival, removal) in [(true, false), (false, true), (true, true)] {
+        let server = shared(MODERN);
+        let mut store = Store::default();
+        seed(&server, "INBOX", 2);
+        store.sync(&server, 100);
+        server.borrow_mut().expunge("INBOX", 2);
+        server.borrow_mut().deliver("INBOX", "Third");
+        // AUTHENTICATE, CAPABILITY, LIST, four STATUS commands and EXAMINE.
+        // The mock reports the change after the hits, before the tagged OK.
+        server.borrow_mut().meanwhile = Some((
+            8,
+            Box::new(move |server| {
+                assert!(server.log.last().unwrap().starts_with("UID SEARCH"));
+                if removal {
+                    server.expunge("INBOX", 3);
+                }
+                if arrival {
+                    server.deliver("INBOX", "Fourth");
+                }
+                if !removal {
+                    server.folder("INBOX").search = Some("* SEARCH 3 4");
+                }
+            }),
+        ));
+        let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+        assert!(store.done && coverage.limited);
+        assert!(store.mail.contains_key(&id("INBOX", 11, 1)));
+        assert!(store.mail.contains_key(&id("INBOX", 11, 2)));
+        if arrival {
+            assert!(store.mail.contains_key(&id("INBOX", 11, 4)));
+        }
+        let saved = Inventory::read(store.cursor.as_deref().unwrap());
+        assert!(!saved.has_retirements());
+        assert!(!saved.complete.iter().any(|name| name == "inbox"));
+
+        server.borrow_mut().folder("INBOX").search = None;
+        let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+        assert!(store.done && coverage.is_complete());
+        assert_same(&store, &server);
+    }
 }
 
 #[test]

@@ -47,6 +47,7 @@ pub struct Folder {
     pub permanent: Option<String>,
     pub read_only: bool,
     pub refused: bool,
+    pub deny_examine: bool,
     pub status_failure: Option<&'static str>,
     pub listed: bool,
     /// Tells how many messages it has when it is opened.
@@ -105,6 +106,7 @@ impl Folder {
             permanent: Some(r"\Seen \Flagged \Deleted \*".into()),
             read_only: false,
             refused: false,
+            deny_examine: false,
             status_failure: None,
             listed: true,
             counted: true,
@@ -437,7 +439,7 @@ impl Connection {
                 let Some(folder) = server.find(rest.split('"').nth(1).unwrap()) else {
                     return "NO [NONEXISTENT] no such folder".into();
                 };
-                if folder.refused {
+                if folder.refused || (verb == "EXAMINE" && folder.deny_examine) {
                     return "NO [NOPERM] not yours".into();
                 }
                 self.open = Some(Open {

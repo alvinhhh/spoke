@@ -62,8 +62,6 @@ struct Run<'a, S> {
     page: Page,
     limited: bool,
     failure: Option<Error>,
-    /// No removals may be inferred from a failed folder inventory.
-    inventoried: bool,
     /// There is something to keep, so an error can wait for the next call.
     progress: bool,
 }
@@ -88,7 +86,6 @@ pub(super) fn page<S: Read + Write>(
         page: Page::default(),
         limited: false,
         failure: None,
-        inventoried: false,
         progress: false,
     };
     let result = run.work();
@@ -102,16 +99,18 @@ pub(super) fn page<S: Read + Write>(
 
 impl<S: Read + Write> Run<'_, S> {
     fn work(&mut self) -> Result<()> {
+        let pending = self.state.gone.len();
         self.folders()?;
-        self.inventoried = true;
         let mut starts = STARTS;
-        for _ in 0..VISITS {
+        let mut visits = 0;
+        while visits < VISITS {
             if self.room == 0 || self.bytes == 0 {
                 break;
             }
             let Some(i) = self.choose(starts > 0) else {
                 break;
             };
+            visits += 1;
             let first = self.state.folders[i].mark.is_none();
             if first && i > 0 {
                 starts = starts.saturating_sub(1);
@@ -137,7 +136,68 @@ impl<S: Read + Write> Run<'_, S> {
                 Err(e) => return Err(e),
             }
         }
-        self.failure.map_or(Ok(()), Err)
+        // Only a full visit budget can strand the same folders on every
+        // page. Keep the usual retries on shorter pages and for the Inbox.
+        if visits == VISITS {
+            for (folder, now) in self.state.folders.iter_mut().zip(&self.now).skip(1) {
+                folder.defer_visit |= now.shut && now.mark.is_some();
+            }
+        }
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        if self.state.gone.len() > pending
+            && let Err(error) = self.verify_destinations()
+        {
+            self.limited = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The opening STATUS pipeline can predate a move observed by EXAMINE.
+    /// Check once after the last disappearance. On subsequent pages the
+    /// ordinary LIST and STATUS already follow every loss in the cursor.
+    fn verify_destinations(&mut self) -> Result<()> {
+        let listed = folders::arrange(self.session.list()?);
+        if listed.len() > MAX_FOLDERS {
+            self.limited = true;
+            return Ok(());
+        }
+        // Remember a newly visible mailbox even if the next LIST omits it.
+        // The next page assigns its role and schedules it like any other visit.
+        for mailbox in listed {
+            if !self.state.folders.iter().any(|f| f.name == mailbox.name) {
+                self.state.folders.push(Folder {
+                    new_destination: true,
+                    ..Folder::named(&mailbox.name)
+                });
+                self.now.push(Now {
+                    due: true,
+                    ..Now::default()
+                });
+            }
+        }
+
+        // Leave refused and unfinished visits to their usual retry schedule.
+        let (names, checks): (Vec<_>, Vec<_>) = self
+            .state
+            .folders
+            .iter()
+            .zip(&mut self.now)
+            .filter(|(_, now)| !now.shut && !now.due && now.mark.is_some())
+            .map(|(folder, now)| (folder.name.as_str(), now))
+            .unzip();
+        for (now, mark) in checks.into_iter().zip(self.session.marks(&names)?) {
+            match mark {
+                Ok(mark) => now.due = now.mark != Some(mark),
+                Err(_) => {
+                    now.mark = None;
+                    self.limited = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn replacing(&self, i: usize) -> bool {
@@ -216,13 +276,14 @@ impl<S: Read + Write> Run<'_, S> {
                 continue;
             };
             let empty = folder.have.is_empty() && folder.want.is_empty();
-            // Until the first UID range is drained, news() cannot tell a
-            // newly moved message from older mail in a formerly empty folder.
-            if empty && mark.messages > 0 && folder.mark.is_some_and(|old| old.messages == 0) {
+            // Without a delivered UID, news() cannot tell newly moved
+            // messages from older mail, including after a denied STATUS.
+            if established && folder.have.is_empty() && mark.messages > 0 {
                 folder.new_destination = true;
             }
             if mark.messages == 0 && empty {
                 folder.mark = Some(mark);
+                folder.defer_visit = false;
                 folder.cooldown = 0;
                 continue;
             }
@@ -230,30 +291,38 @@ impl<S: Read + Write> Run<'_, S> {
             // at the inbox and at one other folder in turn.
             folder.check |= round && mark.modseq == 0 && !empty && (i == 0 || i == turn);
             now.due = folder.mark != Some(mark) || folder.check;
+            if folder.defer_visit && !round {
+                now.shut = true;
+                self.limited = true;
+            }
         }
         Ok(())
     }
 
     /// STATUS normally takes one pipeline. If the server closes it, no tag
-    /// identifies the culprit. Probe separately on the next connection, then
-    /// leave just the interrupted folder out for the rest of this round.
+    /// identifies the culprit. Probe separately on the next connection. Retry
+    /// interrupted folders after a few successful pages or at the next round.
     fn marks(&mut self) -> Result<Vec<Result<Mark>>> {
         let folders = &mut self.state.folders;
         let mut marks = vec![Err(Error::Protocol); folders.len()];
         let mut batch = Vec::new();
         for (i, folder) in folders.iter_mut().enumerate() {
-            if folder.defer_status && !self.state.idle {
+            if folder.defer_status && folder.cooldown > 0 && !self.state.idle {
                 continue;
             }
             if self.state.isolate || folder.defer_status {
                 match self.session.marks(&[&folder.name]) {
                     Ok(result) => {
                         marks[i] = result[0];
-                        folder.defer_status = false;
+                        if folder.defer_status {
+                            folder.defer_status = false;
+                            folder.cooldown = 0;
+                        }
                     }
                     Err(e) => {
                         if retryable(e) {
                             folder.defer_status = true;
+                            folder.cooldown = COOLDOWN;
                             self.progress = folders.iter().any(|f| !f.defer_status);
                             self.limited = true;
                         }
@@ -325,14 +394,22 @@ impl<S: Read + Write> Run<'_, S> {
     /// Opens a folder and compares its messages and flags with those in the cursor.
     /// Returns `false` if it cannot be opened.
     fn refresh(&mut self, i: usize) -> Result<bool> {
-        let due = std::mem::take(&mut self.now[i].due);
+        let due = self.now[i].due;
         let name = self.state.folders[i].name.clone();
         self.open = None;
         let now = match self.session.open(&name, false)? {
             Ok(now) => now,
-            // Listed, but not open to this user.
-            Err(Error::NotFound | Error::Forbidden) if i > 0 => {
+            // Keep the Inbox error when there is no other work. A successful
+            // STATUS followed by a permission denial can be local to one folder.
+            Err(e @ (Error::NotFound | Error::Forbidden)) => {
                 self.now[i].shut = true;
+                if i == 0
+                    && (e != Error::Forbidden
+                        || self.now[i].mark.is_none()
+                        || self.choose(true).is_none())
+                {
+                    return Err(e);
+                }
                 self.limited = true;
                 return Ok(false);
             }
@@ -358,9 +435,10 @@ impl<S: Read + Write> Run<'_, S> {
         let moved = now.next != folder.next || now.next == 0;
         let mut whole = true;
         if restored || moved || known != u64::from(self.session.exists) {
-            whole = self.compare(i, restored)?;
+            whole = self.compare(i, restored, now.next)?;
         }
         self.flags(i, now.modseq, due, restored)?;
+        self.now[i].due = false;
         let folder = &mut self.state.folders[i];
         folder.check = false;
         if whole {
@@ -375,20 +453,21 @@ impl<S: Read + Write> Run<'_, S> {
     }
 
     /// Finds messages that are new or gone. Returns whether the list is complete.
-    fn compare(&mut self, i: usize, restored: bool) -> Result<bool> {
+    fn compare(&mut self, i: usize, restored: bool, next: u32) -> Result<bool> {
         let folder = &self.state.folders[i];
         let (validity, name) = (folder.validity, folder.name.clone());
         let known = folder.have.or(&folder.want);
         let mut all = Uids::default();
         let mut whole = true;
-        if self.session.exists > 0 {
+        let count = self.session.exists;
+        if count > 0 {
             let first = folder.next;
             if !restored
                 && folder.mark.is_some()
                 && known.max().is_some_and(|top| top < first)
                 && let Some(mark) = self.now[i].mark
                 && mark.validity == validity
-                && mark.messages == self.session.exists
+                && mark.messages == count
                 && mark.next > first
                 && known.len() < u64::from(mark.messages)
             {
@@ -397,7 +476,9 @@ impl<S: Read + Write> Run<'_, S> {
                 // cross-check just that interval before trusting the old list.
                 let span = u64::from(mark.next - first);
                 let new = self.above(first - 1, span)?;
-                if known.len() + new.len() == u64::from(mark.messages)
+                if self.session.exists != count {
+                    all = new;
+                } else if known.len() + new.len() == u64::from(mark.messages)
                     && new.max().is_some_and(|last| last < mark.next)
                 {
                     let confirmed = new.len() == span
@@ -416,9 +497,14 @@ impl<S: Read + Write> Run<'_, S> {
                     }
                 }
             }
-            if all.len() != u64::from(self.session.exists) {
+            if self.session.exists != count {
+                whole = false;
+            } else if all.len() != u64::from(count) {
                 (all, whole) = self.everything(&known)?;
             }
+            // An arrival and an expunge can cancel in the count. A UID
+            // beyond the EXAMINE snapshot still proves it changed.
+            whole &= next == 0 || all.max().is_none_or(|uid| uid < next);
         }
         if !whole {
             all = all.or(&known);
@@ -426,6 +512,8 @@ impl<S: Read + Write> Run<'_, S> {
         let folder = &mut self.state.folders[i];
         let lost = folder.have.minus(&all);
         folder.have = folder.have.and(&all);
+        // The old lower bound can also disappear in this very SEARCH.
+        folder.new_destination |= folder.have.is_empty() && !lost.is_empty();
         let want = all.minus(&folder.have);
         self.progress |= want != folder.want;
         folder.want = want;
@@ -448,8 +536,10 @@ impl<S: Read + Write> Run<'_, S> {
     /// so, and return the newest part. The rest is asked for until there are `enough`.
     fn above(&mut self, uid: u32, enough: u64) -> Result<Uids> {
         let first = uid.saturating_add(1);
+        let count = self.session.exists;
         let mut found = self.session.search(&format!("UID {first}:*"))?.above(uid);
-        while found.len() < enough
+        while self.session.exists == count
+            && found.len() < enough
             && let Some(low) = found.min().filter(|&low| low > first)
         {
             let older = self.session.search(&format!("UID {first}:{}", low - 1))?;
@@ -466,28 +556,34 @@ impl<S: Read + Write> Run<'_, S> {
     /// not count as removed, so the result is compared with the size of the folder.
     /// Returns `false` with it if they still differ.
     fn everything(&mut self, known: &Uids) -> Result<(Uids, bool)> {
-        // Mail that arrives during a search is not in its result, so the size counts
-        // that the folder had before.
-        let mut size = u64::from(self.session.exists);
+        // EXISTS and EXPUNGE can arrive in the same reply as the hits.
+        // Keep positive evidence, but never infer absence across a change.
+        let count = self.session.exists;
+        let size = u64::from(count);
         let mut all = self.above(0, size)?;
-        if all.len() < size {
+        if self.session.exists == count && all.len() < size {
             // The server may not have reported yet that messages were removed.
             self.session.settle()?;
-            size = self.session.exists.into();
-            all = self.above(0, size)?;
+            if self.session.exists == count {
+                all = self.above(0, size)?;
+            }
         }
         // The size still differs, so ask for the messages that seem to be gone.
         let gone = known.minus(&all);
-        if all.len() < size
+        if self.session.exists == count
+            && all.len() < size
             && let (Some(first), Some(last)) = (gone.min(), gone.max())
         {
             all = all.or(&self.session.existing(first, last, 0)?);
+        }
+        if self.session.exists != count {
+            return Ok((all, false));
         }
         // An empty answer for a folder with messages must not delete all of them.
         if all.is_empty() && size > 0 {
             return Err(Error::Protocol);
         }
-        let whole = all.len() >= size;
+        let whole = all.len() == size;
         Ok((all, whole))
     }
 
@@ -816,15 +912,24 @@ impl<S: Read + Write> Run<'_, S> {
     fn release(&mut self) -> bool {
         // A moved message is gone from one folder and new in another. It is returned
         // before it is removed, so it does not disappear in between.
-        let mut open = self.state.folders.iter().zip(&self.now);
-        if open.any(|(folder, now)| {
-            // SEARCH may return only part of a destination. Even after
-            // every known UID has been fetched, require a confirmed list
-            // before dropping a source that might have moved there.
-            (folder.new_destination
-                && (now.shut || folder.mark.is_none() || !folder.want.is_empty()))
-                || (!now.shut && (now.due || !folder.news().is_empty()))
-        }) {
+        if self.state.gone.is_empty() || self.limited {
+            return false;
+        }
+        if self
+            .state
+            .folders
+            .iter()
+            .zip(&self.now)
+            .any(|(folder, now)| {
+                // Even a folder that has never answered STATUS can receive mail.
+                now.shut
+                    || now.due
+                    || now.mark.is_none()
+                    || folder.mark.is_none()
+                    || !folder.news().is_empty()
+                    || (folder.new_destination && !folder.want.is_empty())
+            })
+        {
             return false;
         }
         let mut more = false;
@@ -834,19 +939,12 @@ impl<S: Read + Write> Run<'_, S> {
             let mut held = Uids::default();
             if let Some(i) = at {
                 let folder = &self.state.folders[i];
-                if folder.mark.is_none() {
-                    // The new UID list has not been confirmed, even if this
-                    // folder is closed for the rest of the round.
-                    self.limited = true;
-                    self.state.gone.push(gone);
-                    continue;
-                }
                 if folder.validity == gone.validity {
                     // A restored mailbox can return to its previous validity.
                     // Keep the old record until its replacement is delivered.
                     held = gone.uids.and(&folder.want);
                     gone.uids = gone.uids.minus(&held);
-                } else if self.now[i].due || !folder.want.is_empty() {
+                } else if !folder.want.is_empty() {
                     self.state.gone.push(gone);
                     continue;
                 }
@@ -870,7 +968,8 @@ impl<S: Read + Write> Run<'_, S> {
     }
 
     fn finish(mut self, healthy: bool) -> Result<(Page, Coverage)> {
-        let removals = self.inventoried && self.release();
+        // An interrupted pass may have seen the expunge but not its destination.
+        let removals = healthy && self.release();
         // The caller may apply both lists in any order.
         let removed: HashSet<&String> = self.page.removed.iter().collect();
         self.page.messages.retain(|m| !removed.contains(&m.id));
@@ -882,14 +981,11 @@ impl<S: Read + Write> Run<'_, S> {
         let more = left || !healthy || removals;
         self.limited |= !more && !self.state.gone.is_empty();
         self.state.idle = !more;
-        if healthy {
-            for folder in &mut self.state.folders {
-                folder.cooldown = folder.cooldown.saturating_sub(1);
-            }
-        }
         self.state.covered.clear();
-        if healthy && self.inventoried {
+        if healthy {
             for (folder, now) in self.state.folders.iter_mut().zip(&self.now) {
+                folder.cooldown = folder.cooldown.saturating_sub(1);
+                folder.defer_visit &= more;
                 if !now.shut
                     && !now.due
                     && !now.title.is_empty()

@@ -83,6 +83,9 @@ pub struct Delivery {
 
 impl Delivery {
     fn hold_before_send(&self, tx: &Connection) -> Result<bool> {
+        if self.checks.submission_authorized() {
+            return Ok(false);
+        }
         let held = tx.execute(
             "UPDATE outbox SET state='failed' WHERE id=?1 AND internet_id=?2 AND owner=?3
              AND state IN ('sending','uncertain') AND EXISTS (
@@ -733,43 +736,70 @@ impl Mailbox {
             prior_refused,
         }))
     }
+    /// A positive result permits one provider request. Further checks
+    /// cannot tell whether that request reached the provider.
+    pub fn may_submit(&mut self, job: &Delivery, now: i64) -> Result<bool> {
+        Ok(self.check_preflight(job, now, None)? && job.checks.authorize_once())
+    }
+
     /// The provider lookup can yield to sync, lease expiry and a user
     /// taking a message back. Check the live claim at the last local step,
     /// without holding the store open over any network operation.
-    pub fn may_submit(&mut self, job: &Delivery, now: i64) -> Result<bool> {
+    fn check_preflight(
+        &mut self,
+        job: &Delivery,
+        now: i64,
+        continuation: Option<(&str, &spoke_model::SentProgress)>,
+    ) -> Result<bool> {
         if job.generation != self.generation || job.draft.account_id != self.account.id {
             return Err(Error::WrongAccount);
         }
-        let tx = self.db.transaction()?;
-        let active = tx.query_row(
-            &format!(
-                "SELECT EXISTS (
-                 SELECT 1 FROM outbox o JOIN attempts a USING(internet_id)
-                 WHERE o.id=?1 AND o.internet_id=?2 AND o.owner=?3 AND a.claim=?4
-                 AND a.draft=o.id AND o.state='sending' AND a.sent_at IS NULL AND a.started>=?5
-                 AND NOT EXISTS (
-                    SELECT 1 FROM attempts proof JOIN attempt_content original USING(internet_id)
-                    JOIN attempt_content pending ON pending.content=original.content
-                    WHERE pending.internet_id=o.internet_id AND proof.sent_at IS NOT NULL
-                    AND proof.draft IN ({})
-                 ))",
-                senders::family("?1")
-            ),
-            params![
-                job.draft.id,
-                job.internet_id,
-                self.generation,
-                job.claim,
-                now.saturating_sub(LEASE)
-            ],
-            |r| r.get::<_, bool>(0),
-        )?;
-        if active && let Some(candidate) = checks::review_needed(&tx, job)? {
-            checks::warn(&tx, job, &candidate, true)?;
-            tx.commit()?;
+        if job.checks.submission_authorized() {
             return Ok(false);
         }
-        if active {
+        let tx = self.db.transaction()?;
+        let claim: Option<(bool, bool, bool)> = tx
+            .query_row(
+                &format!(
+                    "SELECT o.state='sending',a.started<?5,EXISTS (
+                        SELECT 1 FROM attempts proof JOIN attempt_content original USING(internet_id)
+                        JOIN attempt_content pending ON pending.content=original.content
+                        WHERE pending.internet_id=o.internet_id AND proof.sent_at IS NOT NULL
+                        AND proof.draft IN ({})
+                     ) FROM outbox o JOIN attempts a USING(internet_id)
+                     WHERE o.id=?1 AND o.internet_id=?2 AND o.owner=?3 AND a.claim=?4
+                     AND a.draft=o.id AND o.state IN ('sending','uncertain')
+                     AND a.sent_at IS NULL AND a.started IS NOT NULL",
+                    senders::family("?1")
+                ),
+                params![
+                    job.draft.id,
+                    job.internet_id,
+                    self.generation,
+                    job.claim,
+                    now.saturating_sub(LEASE)
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((sending, expired, duplicate)) = claim else {
+            return Ok(false);
+        };
+        if duplicate {
+            job.hold_before_send(&tx)?;
+        } else if let Some(candidate) = checks::review_needed(&tx, job)? {
+            checks::warn(&tx, job, &candidate, true)?;
+        } else if let Some((candidate, progress)) = continuation {
+            // Save the search slice with the retry even if the machine slept
+            // during the lookup. Only the owner of the live claim gets here.
+            job.defer_before_send(&tx, now.saturating_add(15))?;
+            checks::remember(&tx, &job.draft.id, candidate, progress)?;
+        } else if expired || !sending {
+            // A sweep can mark this claim uncertain before a wall-clock
+            // correction makes it look young again. The claim is still in
+            // preflight and has not authorized a send.
+            job.defer_before_send(&tx, now)?;
+        } else {
             // An offline original can acquire a provider identity or another
             // submission while this worker is checking the replacement.
             // Repeat the lookups with a new claim instead of submitting a
@@ -777,23 +807,18 @@ impl Mailbox {
             senders::remember_sources(&tx, &job.draft.id, now)?;
             let copies = drafts::missing_copies(&tx, &self.account, &job.draft.id)?;
             let attempts = senders::matching_sources(&tx, &job.draft, false, None)?;
-            if copies.iter().any(|item| !job.missing_copies.contains(item))
-                || attempts
+            if copies.iter().all(|item| job.missing_copies.contains(item))
+                && attempts
                     .iter()
-                    .any(|item| !job.earlier_submissions.contains(item))
+                    .all(|item| job.earlier_submissions.contains(item))
             {
-                job.defer_before_send(&tx, now)?;
                 tx.commit()?;
-                return Ok(false);
+                return Ok(true);
             }
-        }
-        if !active {
-            // This claim is still ours only on a timeout or a late
-            // confirmation for another copy. Never undo a newer decision.
-            job.hold_before_send(&tx)?;
+            job.defer_before_send(&tx, now)?;
         }
         tx.commit()?;
-        Ok(active)
+        Ok(false)
     }
     /// Another client submitted a missing provider draft. The adapter has
     /// verified the identity of this item, including provider-specific IDs
@@ -849,7 +874,34 @@ impl Mailbox {
             )
             && earlier < later
         {
-            // Do not overwrite newer local history with an older result.
+            // Gmail can rewrite Message-ID. The adapter verified this UID
+            // against the original header, even if sync has since seen it
+            // outside Sent. Keep the newer labels and files intact.
+            let draft = |m: &Message| {
+                m.folder == "drafts" || m.labels.iter().any(|l| l.eq_ignore_ascii_case("DRAFT"))
+            };
+            let verified = !message.id.is_empty()
+                && (message.folder == "sent" || message.labels.iter().any(|l| l == "SENT"))
+                && !draft(message)
+                && !draft(prior)
+                && prior.account_id == message.account_id
+                && prior.id == message.id
+                && prior.internet_id == message.internet_id
+                && address::addresses(&prior.from) == [reference.sender.to_ascii_lowercase()]
+                // copy_sent reads attachment bytes from the cache by position.
+                && prior.attachments.len() == message.attachments.len()
+                && (message.attachments.is_empty()
+                    || evidence::content(&tx, prior)?
+                        .is_some_and(|d| d.attachments == message.attachments));
+            if verified {
+                evidence::copy_sent(&tx, &self.account, &old, message)?;
+            }
+            if let Some(candidate) = checks::review_needed(&tx, job)? {
+                checks::warn_held(&tx, job, &candidate, true)?;
+            } else if !verified || evidence::attempt(&tx, copy)?.is_none_or(|a| a.sent_at.is_none())
+            {
+                checks::warn_held(&tx, job, copy, false)?;
+            }
             tx.commit()?;
             return Ok(Vec::new());
         }

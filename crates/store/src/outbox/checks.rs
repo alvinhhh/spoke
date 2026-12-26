@@ -3,8 +3,29 @@
 use super::*;
 use spoke_model::SentProgress;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(super) type Checks = HashMap<String, SentProgress>;
+#[derive(Default)]
+pub(super) struct Checks {
+    progress: HashMap<String, SentProgress>,
+    // Only the live Delivery can return from preflight. After a restart
+    // an interrupted send stays uncertain, regardless of this flag.
+    submission_authorized: AtomicBool,
+}
+
+impl Checks {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn submission_authorized(&self) -> bool {
+        self.submission_authorized.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn authorize_once(&self) -> bool {
+        !self.submission_authorized.swap(true, Ordering::Relaxed)
+    }
+}
 
 pub(super) fn load(db: &Connection, draft: &str) -> Result<Checks> {
     let mut query =
@@ -12,7 +33,9 @@ pub(super) fn load(db: &Connection, draft: &str) -> Result<Checks> {
     let mut rows = query.query([draft])?;
     let mut checks = Checks::new();
     while let Some(row) = rows.next()? {
-        checks.insert(row.get(0)?, decode(&row.get::<_, String>(1)?)?);
+        checks
+            .progress
+            .insert(row.get(0)?, decode(&row.get::<_, String>(1)?)?);
     }
     Ok(checks)
 }
@@ -39,6 +62,16 @@ impl Delivery {
         if !self.hold_before_send(tx)? {
             return Err(Error::Conflict);
         }
+        // claim() consumed the refusal for the previous pickup. This
+        // pickup never submitted, so restore it with its original time.
+        if self.prior_refused
+            && let Some(started) = self.previous
+        {
+            tx.execute(
+                "INSERT INTO refused_replies(internet_id,started) VALUES(?1,?2)",
+                params![self.internet_id, started],
+            )?;
+        }
         tx.execute(
             "UPDATE attempts SET retry_at=?1 WHERE internet_id=?2",
             params![at, self.internet_id],
@@ -51,7 +84,7 @@ impl Delivery {
     }
 
     pub fn checked_for(&self, id: &str) -> Option<&SentProgress> {
-        self.checks.get(id)
+        self.checks.progress.get(id)
     }
 }
 
@@ -65,7 +98,12 @@ fn decode(raw: &str) -> Result<SentProgress> {
     parse(raw)
 }
 
-fn remember(db: &Connection, draft: &str, candidate: &str, checked: &SentProgress) -> Result<()> {
+pub(super) fn remember(
+    db: &Connection,
+    draft: &str,
+    candidate: &str,
+    checked: &SentProgress,
+) -> Result<()> {
     if checked.is_empty() {
         return Ok(());
     }
@@ -106,13 +144,8 @@ impl Mailbox {
         {
             return Err(Error::Invalid);
         }
-        if !self.may_submit(job, now)? {
-            return Ok(());
-        }
-        let tx = self.db.transaction()?;
-        job.defer_before_send(&tx, now.saturating_add(15))?;
-        remember(&tx, &job.draft.id, candidate, checked)?;
-        Ok(tx.commit()?)
+        self.check_preflight(job, now, Some((candidate, checked)))?;
+        Ok(())
     }
 
     /// Background checks can improve the evidence for an uncertain send,
@@ -272,7 +305,7 @@ impl Mailbox {
         {
             return Err(Error::Conflict);
         }
-        if !self.may_submit(job, now)? {
+        if !self.check_preflight(job, now, None)? {
             return Ok(());
         }
         let tx = self.db.transaction()?;

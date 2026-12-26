@@ -59,6 +59,9 @@ pub(super) struct Folder {
     /// STATUS broke the connection. Retry on the next round.
     #[serde(rename = "q", default, skip_serializing_if = "is_default")]
     pub defer_status: bool,
+    /// A refused visit must not consume another page's budget in this round.
+    #[serde(rename = "defer", default, skip_serializing_if = "is_default")]
+    pub defer_visit: bool,
     /// The date of the oldest message returned so far.
     #[serde(rename = "d", default, skip_serializing_if = "is_default")]
     pub front: Option<i64>,

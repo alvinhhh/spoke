@@ -182,16 +182,20 @@ impl MailProtocol for Server {
     }
 
     fn find(&self, account_id: &str, id: &str) -> Result<Message> {
-        if self.settings.provider != Provider::Imap {
-            return Err(Error::Unsupported);
+        let s = &self.settings;
+        match s.provider {
+            Provider::Imap => {
+                imap::message(self.imap()?, &s.username, &self.secret, account_id, id)
+            }
+            Provider::Pop3 => pop3::find(
+                || self.incoming(),
+                &s.username,
+                &self.secret,
+                account_id,
+                id,
+            ),
+            _ => Err(Error::Unsupported),
         }
-        imap::message(
-            self.imap()?,
-            &self.settings.username,
-            &self.secret,
-            account_id,
-            id,
-        )
     }
 
     fn submit(
@@ -252,6 +256,13 @@ mod tests {
         );
         assert_eq!(
             server.receive("work", None, 1, false),
+            Err(Error::WindowClosed)
+        );
+        let mut pop = server;
+        pop.settings.provider = Provider::Pop3;
+        assert_eq!(pop.find("work", "pop:1"), Err(Error::Invalid));
+        assert_eq!(
+            pop.find("work", "pop:atpjvwCJAeFmunAN"),
             Err(Error::WindowClosed)
         );
     }

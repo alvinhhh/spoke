@@ -157,19 +157,25 @@ function Test-SearchAndReturn {
 
 function Test-ReadingPane {
     # The initial window can be narrower than the two-pane layout.
+    $divider = "List width. Use the left and right arrow keys."
     $script:ui.Maximize()
     Wait-Until 'room for two panes after expanding the window' $StepSeconds {
         $script:ui.Shows($button, 'Show reading pane')
     }
+    Wait-Until 'focus on the Work row with the divider out of the keyboard order' $StepSeconds {
+        $script:ui.Absent([SpokeTestWindow]::Thumb, $divider) -and $script:ui.FocusedQuote($false, $quote)
+    }
     Wait-Until 'P on the restored Work row' $StepSeconds { $script:ui.TogglePane($quote) }
     Wait-Until 'the same selected row beside the corrected price' $StepSeconds {
-        $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote) -and
+        $script:ui.Shows([SpokeTestWindow]::Thumb, $divider) -and
+            $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote) -and
             $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The new quote is USD 650 for all 400 copies, including delivery.'))
     }
     Save-Screenshot 'split'
     Wait-Until 'P to return from the reading pane' $StepSeconds { $script:ui.TogglePane($quote) }
     Wait-Until 'the Work row to keep keyboard focus in the wide list' $StepSeconds {
-        $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote) -and
+        $script:ui.Absent([SpokeTestWindow]::Thumb, $divider) -and
+            $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote) -and
             $script:ui.Absent($text, 'Maya Patel <maya@paper.example>')
     }
 }

@@ -11,7 +11,7 @@ using System.Threading;
 public sealed class SpokeTestWindow
 {
     // UI Automation control types.
-    public const int Button = 50000, Edit = 50004, ListItem = 50007, List = 50008, Text = 50020;
+    public const int Button = 50000, Edit = 50004, ListItem = 50007, List = 50008, Text = 50020, Thumb = 50027;
 
     private const int BoundingRectangle = 30001, ControlType = 30003, Name = 30005, IsEnabled = 30010, IsOffscreen = 30022;
     private const int HasKeyboardFocus = 30008, AutomationId = 30011, HasValue = 30043, Value = 30045, ExpandCollapseState = 30070, IsSelected = 30079;

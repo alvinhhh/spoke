@@ -144,7 +144,7 @@ internal sealed partial class Workspace
         {
             if (list.SelectedItems.Count != 1 || !ReferenceEquals(Selected, row)) results.SelectionChanged();
             Quietly(() => Choose(row));
-            if (!await Read(row)) return;
+            if (!await Read(row, deferStart: true)) return;
         }
         ShowDetail(true);
         if (composer != null) Enter(composer.Body);
@@ -152,9 +152,9 @@ internal sealed partial class Workspace
         {
             if (!open && row.Thread != null)
             {
-                // ShowStart just measured the reader. Only force another layout
-                // if focus could not move there while it was becoming visible.
+                // Measure once after ShowDetail has arranged the reader.
                 ShowStart();
+                // Only force another layout if focus could not move there.
                 if (dialog != null || reading.Focus(FocusState.Programmatic)) return;
             }
             Enter(reading);
@@ -162,7 +162,7 @@ internal sealed partial class Workspace
     }
 
     // False means that an unsaved draft stays open instead, or that a later row took over.
-    private async Task<bool> Read(Entry? entry)
+    private async Task<bool> Read(Entry? entry, bool deferStart = false)
     {
         if (!await Leave())
         {
@@ -206,7 +206,7 @@ internal sealed partial class Workspace
                 if (!same)
                 {
                     if (entry.Match?.Earlier == true) UnfoldMatch();
-                    if (panes || detail) ShowStart();
+                    if (!deferStart && (panes || detail)) ShowStart();
                 }
             }
             return threads.Active(source);
@@ -538,6 +538,12 @@ internal sealed partial class Workspace
         FontFamily? code = null, quote = null;
         foreach (var (text, style) in message.BodyParts())
         {
+            // A plain body (including invalid formatting) is one part. Gaps between styled runs still need inlines.
+            if (style == 0 && text == message.Body)
+            {
+                body.Text = text;
+                return body;
+            }
             var run = new TextRun { Text = text };
             if ((style & BodyRun.Heading) != 0)
             {

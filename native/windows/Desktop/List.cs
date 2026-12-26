@@ -59,7 +59,7 @@ internal sealed partial class Workspace
     private InboxLayout layout;
     private bool lines => layout == InboxLayout.SingleLine;
     private int nextOffset;
-    private long listInput;
+    private long listInput, windowInput;
 
     private IEnumerable<Entry> Rows => days.SelectMany(d => d);
     private Entry? Selected => list.SelectedItem as Entry;
@@ -93,6 +93,8 @@ internal sealed partial class Workspace
         }
 
         AutomationProperties.SetName(list, "Conversations");
+        root.PreviewKeyDown += (_, _) => windowInput++;
+        root.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => windowInput++), true);
         list.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => listInput++), true);
         list.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, _) => listInput++), true);
         list.PreviewKeyDown += (_, _) => listInput++;
@@ -156,6 +158,9 @@ internal sealed partial class Workspace
     private void UseLayout(InboxLayout next)
     {
         if (next == layout && list.ItemTemplate != null) return;
+        // Replacing the template can destroy the focused container. Ctrl+arrow
+        // navigation means that its conversation need not be the selection.
+        var focused = FocusedRow;
         layout = next;
         Reveal(null);
         string template = layout switch
@@ -165,6 +170,18 @@ internal sealed partial class Workspace
             _ => "StackTemplate"
         };
         list.ItemTemplate = (DataTemplate)list.Resources[template];
+        if (focused == null || root.XamlRoot is not XamlRoot host) return;
+        var before = (windowInput, listInput, results.Generation, results.FocusVersion, results.SelectionVersion);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            // A resize can span several layout passes. Never undo a keystroke,
+            // click, new selection, account change or search in the meantime.
+            if (closing || dialog != null || !MailShown || !stage.Children.Contains(desk) ||
+                listPane.Visibility != Visibility.Visible || !Equals(host, root.XamlRoot) ||
+                before != (windowInput, listInput, results.Generation, results.FocusVersion, results.SelectionVersion) ||
+                HasFocus(readerPane) || Typing() || FocusedRow?.Key == focused.Key) return;
+            if (Rows.FirstOrDefault(row => row.Key == focused.Key) is Entry current) FocusList(current);
+        });
     }
 
     // Selection changes made here are not the person's, so they open nothing.
@@ -310,8 +327,9 @@ internal sealed partial class Workspace
             // refresh an open conversation or invalidate a prepared reply.
             int known = append ? Rows.Count() : 0;
             restore = results.RestoreSelection(selection, restore);
-            Merge(append ? [.. Rows, .. entries] : entries, restore,
-                tryRealized: !replaced && !append && !panes && !detail && current == Inbox && query.Length == 0);
+            bool inboxRefresh = !replaced && !append && !panes && !detail && current == Inbox && query.Length == 0;
+            Merge(append ? [.. Rows, .. entries] : entries, restore, tryRealized: inboxRefresh,
+                checkPage: inboxRefresh);
 #if SPOKE_BENCHMARK
             benchmark.Filled(query, page);
 #endif
@@ -449,13 +467,29 @@ internal sealed partial class Workspace
         return string.Join(' ', parts);
     }
 
+    // A refresh can confirm a preview exactly. Compare the full records, including
+    // their sources, before allocating replacement groups and indexing their keys.
+    private bool SamePage(IReadOnlyList<Entry> page)
+    {
+        if (days.Count == 0 || days.Sum(day => day.Count) != page.Count) return false;
+        int index = 0;
+        foreach (var day in days)
+        {
+            if (day.Count == 0) return false;
+            foreach (var row in day)
+                if (row.Heading != day.Name || row != page[index++]) return false;
+        }
+        return true;
+    }
+
     // Changes only the rows that differ, so the selection, scroll position and focus stay put.
     private void Merge(IEnumerable<Entry> entries, ThreadKey[]? restore = null, bool keepFocus = true, bool tryRealized = false,
-        bool followRestore = true)
+        bool followRestore = true, bool checkPage = false)
     {
-        var next = entries.DistinctBy(e => e.Key).GroupBy(e => e.Heading).Select(g => new Day(g.Key, g)).ToArray();
+        var next = checkPage && entries is IReadOnlyList<Entry> page && SamePage(page) ? null
+            : entries.DistinctBy(e => e.Key).GroupBy(e => e.Heading).Select(g => new Day(g.Key, g)).ToArray();
         // A fresh single-pane result has no row to preserve or select.
-        if (days.Count == 0 && restore == null && !panes)
+        if (next != null && days.Count == 0 && restore == null && !panes)
         {
             Quietly(() => days.Update(next, d => d.Name));
             return;
@@ -465,9 +499,12 @@ internal sealed partial class Workspace
         int position = list.SelectedIndex;
         Quietly(() =>
         {
-            days.Update(next, d => d.Name);
-            foreach (var (day, rows) in days.Zip(next))
-                if (day != rows) Listing.Update(day, rows, e => e.Key, (a, b) => a == b);
+            if (next != null)
+            {
+                days.Update(next, d => d.Name);
+                foreach (var (day, rows) in days.Zip(next))
+                    if (day != rows) Listing.Update(day, rows, e => e.Key, (a, b) => a == b);
+            }
             var all = Rows.ToArray();
             var wanted = all.Where(e => restore != null ? e.Thread is ThreadKey key && restore.Contains(key) : keep.Contains(e.Key)).ToArray();
             // The next row takes the place of a selected one that left. A reading pane also starts with the first row. It opens what is

@@ -38,6 +38,7 @@ internal sealed partial class Workspace
     private readonly Grid desk = new(), split = new(), listPane = new(), readerPane = new();
     private readonly Grid toolbar = new() { ColumnSpacing = 4, MinHeight = 48 }, title = new() { ColumnSpacing = 12 };
     private readonly ColumnDefinition listColumn = new(), dividerColumn = new(), readerColumn = new();
+    private readonly Divider readerDivider = new() { Visibility = Visibility.Collapsed };
     private readonly ScrollViewer settings = new() { Visibility = Visibility.Collapsed, IsTabStop = true };
     private readonly TextBlock heading = Theme.Text("Inbox", Theme.Heading), mailboxNote = Theme.Text("", Theme.Secondary);
     private readonly TextBlock searchScope = Theme.Text("", Theme.Secondary);
@@ -64,7 +65,8 @@ internal sealed partial class Workspace
         split.ColumnDefinitions.Add(dividerColumn);
         split.ColumnDefinitions.Add(readerColumn);
         Place(split, listPane, 0);
-        Place(split, BuildDivider(), 0, 1);
+        BuildDivider();
+        Place(split, readerDivider, 0, 1);
         Place(split, readerPane, 0, 2);
         desk.Children.Add(split);
         desk.Children.Add(settings);
@@ -284,7 +286,7 @@ internal sealed partial class Workspace
         return menu;
     }
 
-    private Divider BuildDivider()
+    private void BuildDivider()
     {
         var thumb = new Thumb { Style = Theme.Get<Style>("DividerStyle") };
         AutomationProperties.SetName(thumb, "List width. Use the left and right arrow keys.");
@@ -297,9 +299,7 @@ internal sealed partial class Workspace
             Resize(e.Key == VirtualKey.Left ? -24 : 24);
             await Run(SaveLook);
         };
-        var divider = new Divider();
-        divider.Children.Add(thumb);
-        return divider;
+        readerDivider.Children.Add(thumb);
     }
 
     private void Resize(double by)
@@ -342,6 +342,8 @@ internal sealed partial class Workspace
         listPane.Visibility = Shown(panes || !detail);
         readerPane.Visibility = Shown(panes || detail);
         listColumn.Width = new(panes ? look.ListShare : detail ? 0 : 1, GridUnitType.Star);
+        // A zero-width Thumb is still a keyboard target when a row is recycled.
+        readerDivider.Visibility = Shown(panes);
         dividerColumn.Width = new(panes ? 9 : 0);
         readerColumn.Width = new(panes ? 1 - look.ListShare : detail ? 1 : 0, GridUnitType.Star);
         listColumn.MinWidth = panes ? 280 : 0;

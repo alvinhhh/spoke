@@ -7,7 +7,7 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     // Anything but a change to conversations, such as a message that is about to leave.
-    private sealed record Reversal(Func<Task> Run, long? Until, Func<string>? Completion) : IUndoStep;
+    private sealed record Reversal(Func<Task> Run, long? Until, Func<string>? Completion, Func<bool>? CanRetry) : IUndoStep;
 
     private readonly ChangeQueue changes = new();
     private ArchivedRow<Entry>? archived;
@@ -173,10 +173,11 @@ internal sealed partial class Workspace
     }
 
     // The notice goes away by itself. Undo stays on its key and in the menus until something replaces it or its time is over.
-    private void Offer(string message, Func<Task> run, long? until = null, Func<string>? completion = null)
+    private void Offer(string message, Func<Task> run, long? until = null, Func<string>? completion = null,
+        Func<bool>? canRetry = null)
     {
         lastLabelUndo = null;
-        var step = new Reversal(run, until, completion);
+        var step = new Reversal(run, until, completion, canRetry);
         last = step;
         NotifyUndo(message, step, until);
         UpdateCommands();
@@ -197,19 +198,25 @@ internal sealed partial class Workspace
             return;
         }
         if (acting) return;
-        if (step is not Reversal(var run, var until, var completion) || step != last || until <= Now)
+        if (step is not Reversal(var run, var until, var completion, var canRetry) || step != last || until <= Now)
         {
             if (step == last) last = null;
             UpdateCommands();
             Notify("Nothing to undo.");
             return;
         }
+        var store = mail;
         acting = true;
         try
         {
             last = null;
             await run();
-            Notify(completion?.Invoke() ?? "Undone.");
+            Notify(completion?.Invoke() ?? Undone);
+        }
+        catch (Exception e) when (canRetry?.Invoke() == true && last == null && store == mail && !closing)
+        {
+            last = step;
+            Notify("Couldn’t finish restoring drafts. " + Explain(e), InfoBarSeverity.Error, "Retry", () => Undo(step));
         }
         finally
         {
@@ -266,48 +273,79 @@ internal sealed partial class Workspace
                 }
             }
         });
-        if (undone && undo.Store == mail && !undo.Overshadowed) Notify("Undone.");
+        if (undone && undo.Store == mail && !undo.Overshadowed) Notify(Undone);
     }
 
     // Drafts deleted from the list. Their text and files are kept until Undo is no longer possible.
     private async Task Discard(DraftRow[] rows)
     {
         if (!await Leave()) return;
-        var lost = new List<(Draft Draft, string Sender, TrackingSettings? Asks)>();
+        var store = mail;
+        var lost = new DiscardUndo(store);
+        string? issue = null;
         try
         {
             foreach (var row in rows)
             {
                 // A version that the list didn't show stays.
-                var draft = await mail.OpenDraft(row.AccountId, row.Id, Seen(row.AccountId, row.Id, row.Revision));
-                var sender = await mail.Identity(draft);
-                var asks = await DraftTracking.Read(mail, draft);
-                await mail.Discard(row.AccountId, row.Id, draft.Revision);
-                lost.Add((draft, sender, asks));
+                var draft = await store.OpenDraft(row.AccountId, row.Id, Seen(row.AccountId, row.Id, row.Revision));
+                var sender = await store.Identity(draft);
+                var asks = await DraftTracking.Read(store, draft);
+                if (closing || store != mail) return;
+                var session = new DraftSession(store, draft, sender, stored: true);
+                try { await session.Discard(); }
+                catch (MailException) when (session.DiscardPending)
+                {
+                    lost.Remember(draft, sender, asks, unconfirmed: true);
+                    break;
+                }
+                lost.Remember(draft, sender, asks);
             }
+        }
+        catch (Exception e) when (lost.Count > 0)
+        {
+            issue = "Stopped before finishing the selection. " + Explain(e);
         }
         finally
         {
-            await Load();
-            bool detached = false;
-            if (lost.Count > 0) Offer(lost.Count == 1 ? "Draft discarded." : $"{lost.Count} drafts discarded.", async () =>
-            {
-                bool kept = true;
-                foreach (var (draft, sender, asks) in lost)
-                {
-                    var copy = await DraftSession.Recreate(mail, draft, sender);
-                    detached |= draft.ThreadId != null && copy.ThreadId == null;
-                    kept &= await DraftTracking.Restore(mail, copy, asks);
-                }
-                await Load();
-                if (!kept) throw new MailException("trackingLost");
-            }, completion: () => RestoredDrafts(detached, lost.Any(i => i.Draft.SendAt != null || i.Draft.RemindAt != null)));
+            await AfterDiscard(store, lost, () => Load(), _ => Load(), issue);
         }
     }
 
-    private static string RestoredDrafts(bool detached, bool timing) =>
-        (detached ? "Restored as new mail in Drafts." : "Restored to Drafts.") +
-        (timing ? " Set send times and reminders again." : "");
+    // The engine may have discarded the only stored copy. A failed refresh
+    // must not prevent Undo, even when only part of a selection was removed.
+    private async Task AfterDiscard(Mail store, DiscardUndo lost, Func<Task> refresh,
+        Func<Draft?, Task> show, string? issue = null)
+    {
+        if (closing || store != mail) return;
+        try { await refresh(); }
+        catch (Exception e) when (lost.Count > 0)
+        {
+            issue ??= "Couldn’t refresh the list. " + Explain(e);
+        }
+        if (closing || store != mail || lost.Count == 0) return;
+        var message = lost.Unconfirmed
+            ? "Discard status unknown. Undo checks Drafts before restoring."
+            : lost.Count == 1 ? "Draft discarded." : $"{lost.Count} drafts discarded.";
+        Offer(issue == null ? message : message + " " + issue, async () =>
+        {
+            var copy = await lost.Restore();
+            if (closing || store != mail) return;
+            await show(copy);
+        }, completion: () => RestoredDrafts(lost), canRetry: () => lost.CanRetry);
+    }
+
+    private static string RestoredDrafts(DiscardUndo lost)
+    {
+        var message = lost.Restored == 0 ? "" : lost.Detached ? "Restored as new mail in Drafts. " : "Restored to Drafts. ";
+        if (lost.Refused > 0)
+            message = $"Restored {lost.Restored} of {lost.Count}. Check Drafts and Outbox for changes. ";
+        else if (lost.Unchanged > 0)
+            message += "The unconfirmed draft was still in Drafts. ";
+        if (lost.HadTimes) message += "Set send times and reminders again. ";
+        if (!lost.KeptTracking) message += "Check receipt and image settings before sending.";
+        return message.TrimEnd();
+    }
 
     private async Task Classify(string? category)
     {

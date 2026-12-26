@@ -55,7 +55,9 @@ internal sealed partial class Workspace
     private (ListViewItem Item, Grid Slot, UIElement End, Entry Row)? hover;
     private DateTime today = DateTime.Today;
     private DataTemplate matchTemplate = null!;
-    private bool rebuilding, lines;
+    private bool rebuilding;
+    private InboxLayout layout;
+    private bool lines => layout == InboxLayout.SingleLine;
     private int nextOffset;
     private long listInput;
 
@@ -104,7 +106,7 @@ internal sealed partial class Workspace
         // Its text lines up with the senders above it.
         more.Margin = new(20, 8, 0, 0);
         list.Footer = more;
-        UseLines(true);
+        UseLayout(InboxLayout.SingleLine);
 
         quickStar = Quick("\uE734", "Star", "S", ToggleStar);
         quickRead = Quick("\uE8C3", "Mark as read", "U", ToggleRead);
@@ -151,12 +153,18 @@ internal sealed partial class Workspace
         Place(listPane, BuildShortcutGuide(), 3);
     }
 
-    private void UseLines(bool on)
+    private void UseLayout(InboxLayout next)
     {
-        if (on == lines && list.ItemTemplate != null) return;
-        lines = on;
+        if (next == layout && list.ItemTemplate != null) return;
+        layout = next;
         Reveal(null);
-        list.ItemTemplate = (DataTemplate)list.Resources[on ? "LineTemplate" : "StackTemplate"];
+        string template = layout switch
+        {
+            InboxLayout.SingleLine => "LineTemplate",
+            InboxLayout.PreviewBelow => "PreviewTemplate",
+            _ => "StackTemplate"
+        };
+        list.ItemTemplate = (DataTemplate)list.Resources[template];
     }
 
     // Selection changes made here are not the person's, so they open nothing.
@@ -290,6 +298,7 @@ internal sealed partial class Workspace
             AutomationProperties.SetItemStatus(menu, current.Name + ", " + address);
             ToolTipService.SetToolTip(menu, address);
             mailboxNote.Text = sample ? scope + " · Sample" : address;
+            ShowMailboxNote();
             if (MailShown) Title = current.Name + " - Spoke";
             if (today != DateTime.Today) archived = null;
             today = DateTime.Today;
@@ -491,6 +500,7 @@ internal sealed partial class Workspace
         private readonly TextBlock from, subject, mailbox, time, marks, star;
         private readonly Ellipse unread;
         private readonly TextBlock? preview;
+        private readonly bool below;
         private readonly TextRun? title, detail;
         private TextBlock? match;
         public const string Passage = "SearchPassage";
@@ -512,6 +522,7 @@ internal sealed partial class Workspace
             inset = cell.Padding.Top;
             match = cell.Children.OfType<TextBlock>().FirstOrDefault(line => line.Name == Passage);
             preview = cell.FindName("Preview") as TextBlock;
+            below = preview != null && cell.ColumnDefinitions.Count == 5;
             if (preview == null)
             {
                 title = (TextRun)subject.Inlines[0];
@@ -539,7 +550,7 @@ internal sealed partial class Workspace
                 {
                     // A narrow row needs a second line to reach the hit behind the label.
                     (match.TextWrapping, match.MaxLines) = (TextWrapping.Wrap, 2);
-                    Place(cell, match, 2, 1, 3);
+                    Place(cell, match, below ? 1 : 2, below ? 2 : 1, 3);
                 }
                 else
                 {
@@ -576,9 +587,14 @@ internal sealed partial class Workspace
             time.Text = entry.Time;
             if (preview != null)
             {
+                if (below && scale != textScale)
+                {
+                    cell.ColumnDefinitions[1].Width = new(138 * textScale);
+                    scale = textScale;
+                }
                 if (compact != dense)
                 {
-                    double space = dense ? 6 : 10;
+                    double space = below || dense ? 6 : 10;
                     cell.Padding = new(0, space, 0, space);
                     compact = dense;
                 }

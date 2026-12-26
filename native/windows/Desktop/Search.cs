@@ -118,6 +118,7 @@ internal sealed partial class Workspace
     private async Task<bool> ShowSearch()
     {
         if (!panes && !await Leave()) return false;
+        LeaveConfirmation();
         if (!MailShown) await CloseSettings();
         if (!panes) ShowDetail(false);
         if (!searching) Searching(true);

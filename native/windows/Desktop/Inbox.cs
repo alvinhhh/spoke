@@ -319,6 +319,7 @@ internal sealed partial class Workspace
     private async Task TogglePane()
     {
         if (pane.Visibility != Visibility.Visible) return;
+        LeaveConfirmation();
         var focused = FocusedRow;
         look = look with { ReadingPane = !look.ReadingPane };
         Arrange();
@@ -378,8 +379,15 @@ internal sealed partial class Workspace
         ShowGuideKeys(searching && HasFocus(search));
         notes.Margin = new(side + 32, 0, side + 16, 0);
         list.Padding = new(side, 0, side, 24);
-        UseLines(width - 2 * side >= 720 * scale);
+        UseLayout(look.Layout(units));
+        // Each unified row already names the account. Avoid a clipped “All…”
+        // alongside the folder when the split divider leaves very little room.
+        ShowMailboxNote();
     }
+
+    private void ShowMailboxNote() =>
+        mailboxNote.Visibility = Shown(AccountId != null || accounts.Length < 2 ||
+            listPane.ActualWidth >= 485 * display.TextScaleFactor);
 
     private static Visibility Shown(bool visible) => visible ? Visibility.Visible : Visibility.Collapsed;
 

@@ -198,6 +198,14 @@ internal sealed partial class Workspace : Window
         Say(notice, message, severity, action == null ? null : Action(action, run!, quiet: true));
     }
 
+    private const string Undone = "Undone.";
+
+    private void LeaveConfirmation()
+    {
+        if (notice.IsOpen && notice.Message == Undone && notice.ActionButton == null &&
+            notice.Severity == InfoBarSeverity.Informational && !HasFocus(notice)) notice.IsOpen = false;
+    }
+
     private static void Say(InfoBar bar, string message, InfoBarSeverity severity = InfoBarSeverity.Informational, Button? action = null)
     {
         // Closing first makes Narrator read the new message.
@@ -426,8 +434,11 @@ internal sealed partial class Workspace : Window
 
     private async Task Shut()
     {
-        if (closing || unsavedSnippet?.Invoke() == true) return;
+        if (closing || finishing || unsavedSnippet?.Invoke() == true) return;
         closing = true;
+        var editor = composer;
+        bool editable = editor?.Pane.IsEnabled == true;
+        if (editor != null) editor.Pane.IsEnabled = false;
         timer.Stop();
         dialog?.Hide();
         while (dialog != null) await Task.Delay(15);
@@ -445,6 +456,16 @@ internal sealed partial class Workspace : Window
         if (!leave)
         {
             closing = false;
+            if (editor != null && composer == editor)
+            {
+                if (editor.Session.DiscardPending) RetryDiscard(editor);
+                else if (editable)
+                {
+                    editor.Pane.IsEnabled = true;
+                    editor.Body.Focus(FocusState.Programmatic);
+                    if (editor.Session.RecoveryChanged) OfferSeparateCopy(editor.Session);
+                }
+            }
             if (stage.Children.Contains(desk)) timer.Start();
             return;
         }
@@ -464,11 +485,15 @@ internal sealed partial class Workspace : Window
 
     private async Task<bool> ReadyToClose()
     {
-        if (composer != null)
+        if (composer is Editing open)
             try
             {
-                await composer.Session.Flush();
-                await composer.Session.Tracking.Flush();
+                if (open.Session.DiscardPending)
+                {
+                    if (!await Ask("Close before confirming discard?", "The draft may still appear in Drafts.",
+                        "Close anyway", "Keep open", safe: false)) return false;
+                }
+                else if (!await open.Session.FlushForClose(() => composer == open && !finishing)) return false;
             }
             catch (Exception e) when (e is not ObjectDisposedException)
             {

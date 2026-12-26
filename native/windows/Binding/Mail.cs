@@ -278,9 +278,10 @@ public sealed partial class Mail : IAsyncDisposable
         Call<Draft>(new { op = "save", draft, expectedRevision }, lane: edits);
     // Recovery must stay bound to the exact message that was answered. Starting
     // a normal reply here would silently choose the newest message instead.
-    public async Task<Draft> RecoverDraft(Draft draft, string sender)
+    public async Task<Draft> RecoverDraft(Draft draft, string sender, string? recoveryId = null)
     {
-        var copy = await Call<Draft>(new { op = "recoverDraft", draft, sender }, lane: edits).ConfigureAwait(false);
+        var copy = await Call<Draft>(new { op = "recoverDraft", draft, sender, recoveryId = recoveryId ?? Guid.NewGuid().ToString("N") },
+            lane: edits).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(copy.Id) || copy.Id == draft.Id || copy.AccountId != draft.AccountId ||
             copy.ThreadId != null && copy.ThreadId != draft.ThreadId) throw new MailException("wrongAccount");
         var expected = draft with { Id = copy.Id, ThreadId = copy.ThreadId, Revision = 1, SendAt = null, RemindAt = null };

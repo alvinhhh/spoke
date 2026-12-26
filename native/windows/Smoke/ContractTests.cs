@@ -15,7 +15,7 @@ internal static class ContractTests
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
         ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
-        ("mailbox overview and account boundaries", Overview),
+        ("mailbox overview and account boundaries", Overview), ("inbox preview by usable width", InboxWidths),
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
         ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
@@ -377,6 +377,17 @@ internal static class ContractTests
         await mail.Drafts("w", 20, 40, includePreview: true);
         That(asked is ["""{"op":"draftRows","accountId":"w","limit":20,"offset":40}""",
             """{"op":"draftRows","accountId":"w","limit":20,"offset":40,"includePreview":true}"""], "Text is read only on request");
+    }
+
+    private static Task InboxWidths()
+    {
+        var regular = new Appearance();
+        var compact = regular with { Compact = true };
+        That(regular.Layout(390) == InboxLayout.Stacked && regular.Layout(730) == InboxLayout.PreviewBelow &&
+            regular.Layout(940) == InboxLayout.SingleLine, "Keep the excerpt readable beside the reader and in a small window");
+        That(compact.Layout(690) == InboxLayout.Stacked && compact.Layout(730) == InboxLayout.SingleLine,
+            "A person choosing a dense inbox still gets one line where the columns fit");
+        return Task.CompletedTask;
     }
 
     private static async Task Overview()

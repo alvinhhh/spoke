@@ -23,7 +23,8 @@ internal sealed partial class Workspace
     private readonly RowDefinition composeRow = new() { Height = new(0) }, readingRow = new();
     private readonly QuerySlot threads = new(), previews = new();
     private Button back = null!;
-    private AppBarButton replyButton = null!, star = null!, unread = null!, dismiss = null!, undo = null!;
+    private AppBarButton replyButton = null!, replyAll = null!, star = null!, unread = null!, dismiss = null!, undo = null!;
+    private ThreadKey? replyAllThread;
     private AppBarButton[] conversation = [], single = [];
     private Entry? shown;
     private DateTime readerDate = DateTime.Today;
@@ -32,9 +33,8 @@ internal sealed partial class Workspace
     {
         AutomationProperties.SetName(readerPane, "Message");
         AutomationProperties.SetLandmarkType(readerPane, AutomationLandmarkType.Main);
-        // An arrow back, a letter for everyone and an arrow on. As three envelopes they look the same at this size.
         replyButton = Command("Reply", "\uE97A", "R", () => Compose(ComposeMode.Reply));
-        var replyAll = Command("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
+        replyAll = Command("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
         var forward = Command("Forward", "\uEE35", "F", () => Compose(ComposeMode.Forward));
         var replyFrom = Command("Reply from another address…", "\uE97A", "", () => Compose(ComposeMode.Reply, true));
         var archive = Command("Archive", "\uE7B8", "E", Archive);
@@ -50,16 +50,16 @@ internal sealed partial class Workspace
         var inbox = Command("Move to inbox", "\uE715", "", ToInbox);
         var summarize = Command("Summarize", "\uE8D2", "", Summarize);
         undo = Command("Undo", "\uE7A7", "Z", Undo);
-        // Keep Reply in place when the other two move together into the overflow menu.
+        // Keep Reply in reach even partway through a long conversation.
         commands.IsDynamicOverflowEnabled = true;
-        replyAll.DynamicOverflowOrder = forward.DynamicOverflowOrder = 1;
-        foreach (var button in new[] { replyButton, replyAll, forward })
+        replyAll.DynamicOverflowOrder = 1;
+        foreach (var button in new[] { replyButton, replyAll })
         {
             ToolTipService.SetToolTip(button, Hint(button.Label, button.KeyboardAcceleratorTextOverride));
             commands.PrimaryCommands.Add(button);
         }
-        Fill(commands, [archive, trash, dismiss], [replyFrom, star, unread, snooze, category, label, cleanup, inbox, summarize, undo]);
-        conversation = [replyButton, replyAll, replyFrom, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
+        Fill(commands, [archive, snooze, dismiss], [forward, replyFrom, star, unread, category, label, cleanup, inbox, summarize, trash, undo]);
+        conversation = [replyButton, replyFrom, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
         single = [replyButton, replyAll, replyFrom, forward, cleanup, summarize];
         back = IconButton("\uE72B", "Back to the list", "Esc");
         back.Click += (_, _) => Return();
@@ -72,16 +72,16 @@ internal sealed partial class Workspace
         reading.RegisterPropertyChangedCallback(Control.PaddingProperty, (_, _) => FitPage());
         FitPage();
         readerPane.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        readerPane.RowDefinitions.Add(composeRow);
         readerPane.RowDefinitions.Add(readingRow);
+        readerPane.RowDefinitions.Add(composeRow);
         Place(readerPane, commands, 0);
-        Place(readerPane, reading, 2);
+        Place(readerPane, reading, 1);
         Place(readerPane, edge, 2);
         UpdateCommands();
     }
 
     // Padding below the viewer cuts off scrolled text. The page carries that space instead, so a message is read down to the
-    // edge of the window. Below a draft there is no padding above or below, and the page has none either.
+    // edge of the window. Above a draft there is no padding above or below, and the page has none either.
     private void FitPage()
     {
         var padding = reading.Padding;
@@ -107,7 +107,7 @@ internal sealed partial class Workspace
 
     private static string ReplyLabel(Entry[] rows) => rows is [{ Match.Earlier: true }] ? "Reply to latest" : "Reply";
 
-    private (bool Any, bool One, bool Reminder, bool Undo)? commandState;
+    private (bool Any, bool One, bool Group, bool Reminder, bool Undo)? commandState;
 
     private void UpdateCommands()
     {
@@ -115,13 +115,15 @@ internal sealed partial class Workspace
         // Reading a selection and applying its flags both refresh the commands.
         // Keep unchanged commands out of the overflow menu's layout work.
         bool any = rows.Length > 0, one = rows.Length == 1, reminder = rows is [{ Source: Reminder }], canUndo = last != null;
+        bool group = one && rows[0].Thread == replyAllThread;
         if (commandState?.Any != any)
             foreach (var button in conversation) button.Visibility = Shown(any);
         if (commandState?.One != one)
             foreach (var button in single) button.IsEnabled = one;
+        if (commandState?.Group != group) replyAll.Visibility = Shown(group);
         if (commandState?.Reminder != reminder) dismiss.Visibility = Shown(reminder);
         if (commandState?.Undo != canUndo) undo.IsEnabled = canUndo;
-        commandState = (any, one, reminder, canUndo);
+        commandState = (any, one, group, reminder, canUndo);
         string reply = ReplyLabel(rows);
         if (replyButton.Label != reply)
         {
@@ -136,6 +138,7 @@ internal sealed partial class Workspace
     // The row becomes the selection, its message opens, and the focus moves there.
     private async Task OpenEntry(Entry row)
     {
+        LeaveConfirmation();
         bool open = composer is Editing editing ? row.Source is DraftRow && editing.Session.Current.Id == row.Key.Id : panes && shown?.Key == row.Key;
         if (!open)
         {
@@ -195,8 +198,11 @@ internal sealed partial class Workspace
                 // The result page can finish before the conversation does.
                 if (shown != null && shown.Key == entry.Key && shown.Thread == key) entry = shown;
                 shown = entry with { Unread = messages.Any(m => m.Unread), Starred = messages.Any(m => m.Starred) };
+                // Even when search opens an earlier match, replies go to the latest non-draft.
+                int newest = Newest(messages);
+                replyAllThread = newest >= 0 && messages[newest].To.Length + messages[newest].Cc.Length > 1 ? key : null;
                 UpdateCommands();
-                ShowThread(messages, Note(entry));
+                ShowThread(messages, newest, Note(entry));
                 if (!same)
                 {
                     if (entry.Match?.Earlier == true) UnfoldMatch();
@@ -239,7 +245,7 @@ internal sealed partial class Workspace
         Array.FindLastIndex(messages, m => m.Folder != "drafts") is int at and >= 0 ? at : messages.Length - 1;
 
     // Shown again after a sync, this changes only what differs. What was in full view stays in full view, so new mail folds nothing away.
-    private void ShowThread(Message[] messages, string note = "", bool below = false)
+    private void ShowThread(Message[] messages, int newest, string note = "", bool below = false)
     {
         bool inside = HasFocus(reader);
         var focus = inside ? FocusManager.GetFocusedElement(root.XamlRoot) : null;
@@ -257,7 +263,7 @@ internal sealed partial class Workspace
             // Below a reply, the subject is already in the reply.
             if (!below) next.Add(Header(messages[^1].Subject, Owner(messages[^1].AccountId), note, shown?.Thread));
             var letters = reader.Children.OfType<Letter>().ToDictionary(l => (l.Message.AccountId, l.Message.Id));
-            int newest = Newest(messages), first = Array.FindIndex(messages, m => letters.ContainsKey((m.AccountId, m.Id)));
+            int first = Array.FindIndex(messages, m => letters.ContainsKey((m.AccountId, m.Id)));
             first = first >= 0 ? Math.Min(first, newest) : newest >= LeastFolded ? newest : 0;
             // A sync can remove either end of the link while the result is still selected.
             var match = !below && shown is { Thread: ThreadKey key, Match: { Earlier: true } hit }
@@ -464,7 +470,7 @@ internal sealed partial class Workspace
     {
         foreach (var (file, index) in message.Attachments.Select((a, i) => (a, i)))
         {
-            var row = new Grid { ColumnSpacing = 12, Margin = new(0, 0, 0, 6) };
+            var row = new Grid { ColumnSpacing = 8, Margin = new(0, 6, 0, 0) };
             row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new());
             row.RowDefinitions.Add(new() { Height = GridLength.Auto });
@@ -474,38 +480,51 @@ internal sealed partial class Workspace
             AutomationProperties.SetAccessibilityView(clip, AccessibilityView.Raw);
             Place(row, clip, 0);
 
-            var name = Theme.Text(file.Name);
+            var name = Theme.Text("");
             name.FontWeight = FontWeights.SemiBold;
             name.TextWrapping = TextWrapping.NoWrap;
             name.TextTrimming = TextTrimming.CharacterEllipsis;
-            ToolTipService.SetToolTip(name, file.Name);
             var part = message.FileAt(index);
             var size = Theme.Text(part is { } attachment ? Size(attachment.Bytes) : "Unavailable", Theme.Secondary);
             size.TextWrapping = TextWrapping.Wrap;
-            Place(row, Column(2, name, size), 0, 1);
+            var fileInfo = Column(2, name, size);
+            if (part is { CanPreviewText: true })
+            {
+                var link = new Microsoft.UI.Xaml.Documents.Underline();
+                link.Inlines.Add(new TextRun { Text = file.Name });
+                name.Inlines.Add(link);
+                Button preview = null!;
+                preview = Action(file.Name, "Preview " + file.Name, () => PreviewText(preview, message, index, current));
+                preview.Style = Theme.Get<Style>(Theme.Subtle);
+                preview.Content = fileInfo;
+                preview.Padding = new(4, 2, 4, 2);
+                preview.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+                AutomationProperties.SetHelpText(preview, size.Text);
+                ToolTipService.SetToolTip(preview, "Preview " + file.Name);
+                Place(row, preview, 0, 1);
+            }
+            else
+            {
+                name.Text = file.Name;
+                ToolTipService.SetToolTip(name, file.Name);
+                Place(row, fileInfo, 0, 1);
+            }
             if (part != null)
             {
                 row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                 var save = Action("Save", "Save " + file.Name, () => Download(message, index, current));
-                var actions = Line(save);
-                if (part.CanPreviewText)
+                save.Style = Theme.Get<Style>(Theme.Subtle);
+                save.VerticalAlignment = VerticalAlignment.Center;
+                Place(row, save, 0, 2);
+                // Keep the filename readable at large text sizes in a narrow pane.
+                row.SizeChanged += (_, e) =>
                 {
-                    Button preview = null!;
-                    preview = Action("Preview", "Preview " + file.Name, () => PreviewText(preview, message, index, current));
-                    actions.Children.Insert(0, preview);
-                    // Beside two buttons, a narrow pane or large text would leave no room for the name.
-                    row.SizeChanged += (_, e) =>
-                    {
-                        bool below = e.NewSize.Width < 380 * display.TextScaleFactor;
-                        Grid.SetRow(actions, below ? 1 : 0);
-                        Grid.SetColumn(actions, below ? 1 : 2);
-                        actions.Margin = new(0, below ? 8 : 0, 0, 0);
-                    };
-                }
-                actions.VerticalAlignment = VerticalAlignment.Center;
-                Place(row, actions, 0, 2);
+                    bool below = e.NewSize.Width < 240 * display.TextScaleFactor;
+                    Grid.SetRow(save, below ? 1 : 0);
+                    Grid.SetColumn(save, below ? 1 : 2);
+                };
             }
-            yield return Column(10, new Rectangle { Style = Theme.Get<Style>("LineStyle") }, row);
+            yield return row;
         }
     }
 

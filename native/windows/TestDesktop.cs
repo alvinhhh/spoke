@@ -337,7 +337,7 @@ public sealed class SpokeTestWindow
         });
     }
 
-    // A text with every part, inside the named area only. The conversation below the reply holds the same messages.
+    // A text with every part, inside the named area only. The conversation above the reply holds the same messages.
     public bool AreaHolds(string area, params string[] parts)
     {
         return Try(delegate
@@ -387,6 +387,25 @@ public sealed class SpokeTestWindow
                 if (child != null) return Key(child, 0x1B);
             }
             Problem = "The conversation does not have focus.";
+            return false;
+        });
+    }
+
+    // Both areas must be on screen and separate. A matching string in the
+    // original cannot stand in for a visible address in the editor.
+    public bool ReplyFollowsOriginal()
+    {
+        return Try(delegate
+        {
+            var editor = Editor();
+            if (editor == null) return false;
+            var rect = (double[])editor.GetCurrentPropertyValue(BoundingRectangle);
+            foreach (var area in Areas("Message being answered"))
+            {
+                var original = (double[])area.GetCurrentPropertyValue(BoundingRectangle);
+                if (original[1] + original[3] <= rect[1] + 1) return true;
+            }
+            Problem = "The original does not appear above the editor.";
             return false;
         });
     }

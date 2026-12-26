@@ -90,18 +90,27 @@ internal static class Theme
                             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
           <ResourceDictionary.ThemeDictionaries>
             <ResourceDictionary x:Key="Light">
+              <Thickness x:Key="RowFocusOuter">3,0,0,0</Thickness>
+              <Thickness x:Key="RowFocusInner">0</Thickness>
+              <Thickness x:Key="RowFocusMargin">0,3,0,3</Thickness>
               <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">False</x:Boolean>
               <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#12000000" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#17000000" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#0D000000" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="Dark">
+              <Thickness x:Key="RowFocusOuter">3,0,0,0</Thickness>
+              <Thickness x:Key="RowFocusInner">0</Thickness>
+              <Thickness x:Key="RowFocusMargin">0,3,0,3</Thickness>
               <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">False</x:Boolean>
               <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#18FFFFFF" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#1FFFFFFF" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#14FFFFFF" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="HighContrast">
+              <Thickness x:Key="RowFocusOuter">2</Thickness>
+              <Thickness x:Key="RowFocusInner">1</Thickness>
+              <Thickness x:Key="RowFocusMargin">-3</Thickness>
               <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="{ThemeResource SystemColorWindowColor}" />
@@ -120,6 +129,9 @@ internal static class Theme
           </ResourceDictionary.ThemeDictionaries>
           <Style x:Key="RowStyle" TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
             <Setter Property="Padding" Value="16,0,16,0" />
+            <Setter Property="FocusVisualPrimaryThickness" Value="{ThemeResource RowFocusOuter}" />
+            <Setter Property="FocusVisualSecondaryThickness" Value="{ThemeResource RowFocusInner}" />
+            <Setter Property="FocusVisualMargin" Value="{ThemeResource RowFocusMargin}" />
           </Style>
           <Style x:Key="RowTextStyle" TargetType="TextBlock" BasedOn="{StaticResource BodyTextBlockStyle}">
             <Setter Property="TextWrapping" Value="NoWrap" />
@@ -151,7 +163,7 @@ internal static class Theme
           </DataTemplate>
           <!-- Joins a row that has a match to show. After the context, literal text and hits take turns. -->
           <DataTemplate x:Key="MatchTemplate">
-            <TextBlock x:Name="SearchPassage" Style="{StaticResource RowNoteStyle}"><Run /><Run
+            <TextBlock x:Name="SearchPassage" TextTrimming="WordEllipsis" Style="{StaticResource RowNoteStyle}"><Run /><Run
               /><Run FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" /><Run
               /><Run FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" /><Run
               /><Run FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" /><Run
@@ -171,7 +183,7 @@ internal static class Theme
               </Grid.ColumnDefinitions>
               <Ellipse x:Name="Unread" Width="6" Height="6" VerticalAlignment="Center" Fill="{ThemeResource UnreadBrush}" />
               <TextBlock x:Name="From" Grid.Column="1" Style="{StaticResource RowTextStyle}" />
-              <TextBlock x:Name="Subject" Grid.Column="2" Style="{StaticResource RowTextStyle}"><Run /><Run FontWeight="Normal" Foreground="{ThemeResource TextFillColorSecondaryBrush}" /></TextBlock>
+              <TextBlock x:Name="Subject" TextTrimming="WordEllipsis" Grid.Column="2" Style="{StaticResource RowTextStyle}"><Run /><Run FontWeight="Normal" Foreground="{ThemeResource TextFillColorSecondaryBrush}" /></TextBlock>
               <StackPanel x:Name="End" Grid.Column="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
                 <TextBlock x:Name="Marks" Style="{StaticResource RowMarkStyle}" Text="&#xE723;" />
                 <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
@@ -180,6 +192,33 @@ internal static class Theme
               <TextBlock x:Name="Mailbox" Grid.Column="4" MinWidth="52" MaxWidth="120" TextAlignment="Right"
                          Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
               <Grid x:Name="Slot" Grid.Column="3" HorizontalAlignment="Right" VerticalAlignment="Center" />
+            </Grid>
+          </DataTemplate>
+          <DataTemplate x:Key="PreviewTemplate">
+            <Grid ColumnSpacing="10">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="6" />
+                <ColumnDefinition Width="138" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" MinWidth="100" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+              </Grid.RowDefinitions>
+              <Ellipse x:Name="Unread" Width="6" Height="6" VerticalAlignment="Center" Fill="{ThemeResource UnreadBrush}" />
+              <TextBlock x:Name="From" Grid.Column="1" Style="{StaticResource RowTextStyle}" />
+              <TextBlock x:Name="Subject" TextTrimming="WordEllipsis" Grid.Column="2" Style="{StaticResource RowTextStyle}" />
+              <TextBlock x:Name="Preview" TextTrimming="WordEllipsis" Grid.Column="2" Grid.Row="1" Grid.ColumnSpan="3" Style="{StaticResource RowNoteStyle}" />
+              <StackPanel x:Name="End" Grid.Column="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                <TextBlock x:Name="Marks" Style="{StaticResource RowMarkStyle}" Text="&#xE723;" />
+                <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
+                <TextBlock x:Name="Time" Style="{StaticResource RowNoteStyle}" TextAlignment="Right" Typography.NumeralAlignment="Tabular" />
+              </StackPanel>
+              <TextBlock x:Name="Mailbox" Grid.Column="4" MinWidth="52" MaxWidth="120" TextAlignment="Right"
+                         Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
+              <Grid x:Name="Slot" Grid.Column="3" Margin="0,-5,0,-5" HorizontalAlignment="Right" VerticalAlignment="Center" />
             </Grid>
           </DataTemplate>
           <DataTemplate x:Key="StackTemplate">
@@ -204,8 +243,8 @@ internal static class Theme
               </StackPanel>
               <TextBlock x:Name="Mailbox" Grid.Column="3" MinWidth="52" MaxWidth="96" TextAlignment="Right"
                          Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
-              <TextBlock x:Name="Subject" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowTextStyle}" />
-              <TextBlock x:Name="Preview" Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowNoteStyle}" />
+              <TextBlock x:Name="Subject" TextTrimming="WordEllipsis" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowTextStyle}" />
+              <TextBlock x:Name="Preview" TextTrimming="WordEllipsis" Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowNoteStyle}" />
               <Grid x:Name="Slot" Grid.Column="2" Margin="0,-5,0,-5" HorizontalAlignment="Right" VerticalAlignment="Center" />
             </Grid>
           </DataTemplate>

@@ -17,7 +17,7 @@ internal sealed partial class Workspace
         StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote,
         Border Space, Action<bool> NameOriginal)
     {
-        // The message below the draft, whether the window has room for it, and whether someone hid it.
+        // The message above the draft, whether the window has room for it, and whether someone hid it.
         public Answered? Answered { get; set; }
         public bool Fits { get; set; }
         public bool Hidden { get; set; }
@@ -143,11 +143,11 @@ internal sealed partial class Workspace
         var store = mail;
         var session = await DraftSession.Open(mail, draft, stored, sender);
         // The store can also change while the open draft is being saved. A draft must not open over a store that is gone.
-        bool Current() => store == mail && (source == null || threads.Active(source)) && here?.Invoke() != false;
+        bool Current() => !closing && store == mail && (source == null || threads.Active(source)) && here?.Invoke() != false;
         if (!Current() || !await Leave(Current, copying) || store != mail) return;
         var account = Owner(draft.AccountId);
 
-        // A reply ends at the message it answers, which needs the room more than a margin does.
+        // Leave room for both the message being answered and the new text.
         var form = new Grid { ColumnSpacing = 12, Padding = new(16, 4, 16, draft.ThreadId != null ? 4 : 16) };
         form.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         form.ColumnDefinitions.Add(new());
@@ -181,7 +181,7 @@ internal sealed partial class Workspace
         var trouble = new StackPanel { Spacing = 4, Margin = new(0, 4, 0, 8), Visibility = Visibility.Collapsed };
         var senderNote = DialogNote();
         Place(form, Column(0, senderNote, trouble), 0, 0, 3);
-        Caption("From", 1);
+        var fromName = Caption("From", 1);
         var address = Theme.Text(session.FromLine(account));
         address.TextWrapping = TextWrapping.Wrap;
         var from = Line(address);
@@ -199,34 +199,47 @@ internal sealed partial class Workspace
             AutomationProperties.SetName(mailbox, "Mailbox " + label);
             from.Children.Add(mailbox);
         }
+        var inlineFrom = Theme.Text("From", Theme.Secondary);
+        inlineFrom.Visibility = Visibility.Collapsed;
+        inlineFrom.VerticalAlignment = VerticalAlignment.Center;
+        from.Children.Insert(0, inlineFrom);
         from.Margin = new(0, 8, 0, 8);
         from.VerticalAlignment = VerticalAlignment.Center;
-        // What the reply is about: the message it answers, and everything around it. A row of its own keeps the To field wide.
-        var original = Action("Show original", ToggleOriginal, quiet: true);
-        Name(original, "Show original", "Ctrl+Shift+O");
-        var conversation = Action("Show conversation", ShowConversation, quiet: true);
-        Name(conversation, "Show conversation", "");
-        var sources = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Visibility = Shown(draft.ThreadId != null) };
-        sources.Children.Add(original);
-        sources.Children.Add(conversation);
-        var sending = new Grid { ColumnSpacing = 12 };
-        sending.ColumnDefinitions.Add(new());
-        sending.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        Place(sending, from, 0);
-        Place(sending, sources, 0, 1);
-        Place(form, sending, 1, 1, 2);
+        Place(form, from, 1, 1, 2);
+
         Caption("To", 2);
         var to = Field("To", 2, d => d.To, (d, v) => d with { To = v });
         var copies = new Button { Content = "Cc, Bcc", Style = Theme.Get<Style>(Theme.Subtle) };
         Name(copies, "Add Cc and Bcc", "");
-        Place(form, copies, 2, 2);
+        var recipient = new Grid { ColumnSpacing = 6 };
+        recipient.ColumnDefinitions.Add(new());
+        recipient.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        form.Children.Remove(to);
+        Place(recipient, to, 0);
+        Place(recipient, copies, 0, 1);
+        Place(form, recipient, 2, 1, 2);
         TextBlock ccName = Caption("Cc", 3), bccName = Caption("Bcc", 4);
         var cc = Field("Cc", 3, d => d.Cc, (d, v) => d with { Cc = v });
         var bcc = Field("Bcc", 4, d => d.Bcc, (d, v) => d with { Bcc = v });
-        Caption("Subject", 5);
+        var subjectName = Caption("Subject", 5);
         var subject = Field("Subject", 5, d => d.Subject, (d, v) => d with { Subject = v });
         subject.FontSize = 16;
         subject.FontWeight = FontWeights.SemiBold;
+        var original = Action("Show original", ToggleOriginal, quiet: true);
+        Name(original, "Show original", "Ctrl+Shift+O");
+        original.Content = Theme.Icon("");
+        var conversation = Action("Conversation", ShowConversation, quiet: true);
+        Name(conversation, "Show conversation", "");
+        var sources = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Visibility = Shown(draft.ThreadId != null) };
+        sources.Children.Add(conversation);
+        sources.Children.Add(original);
+        var topic = new Grid { ColumnSpacing = 8 };
+        topic.ColumnDefinitions.Add(new());
+        topic.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        form.Children.Remove(subject);
+        Place(topic, subject, 0);
+        Place(topic, sources, 0, 1);
+        Place(form, topic, 5, 1, 2);
         // Always as tall as the free space, also while the text is limited to less.
         var space = new Border();
         Place(form, space, 6, 0, 3);
@@ -243,30 +256,58 @@ internal sealed partial class Workspace
         body.LostFocus += (_, _) => space.BorderThickness = new(0);
         if (draft.ThreadId != null) ReplyCue(form, body, session, account.Signature);
         foreach (var box in new[] { to, cc, bcc }) box.IsSpellCheckEnabled = false;
-        copies.Click += (_, _) => { Copies(true); cc.Focus(FocusState.Programmatic); };
         foreach (var button in new[] { original, conversation, copies })
         {
             button.HorizontalAlignment = HorizontalAlignment.Right;
             button.Padding = new(8, 4, 8, 4);
             button.FontSize = 13;
         }
+        var sendKeys = new TextBlock { Text = "Ctrl+Enter", FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+        void NameOriginal(bool visible)
+        {
+            var name = visible ? "Hide original" : "Show original";
+            if (AutomationProperties.GetName(original) == name) return;
+            Name(original, name, visible ? "" : "Ctrl+Shift+O");
+            original.Content = Theme.Icon(visible ? "" : "");
+        }
+
+        // A plain reply keeps the editable subject and a single address line.
+        // The same text boxes stay mounted when the window narrows, so their
+        // undo history, caret positions and accessibility names survive.
+        bool copiesShown = false, inline = false;
+        bool plain = draft.ThreadId != null && draft.Subject.StartsWith("Re:", StringComparison.OrdinalIgnoreCase)
+            && draft.To.Length <= 34 && System.Net.Mail.MailAddress.TryCreate(draft.To, out var one) && one.Address == draft.To
+            && session.Sender.Equals(account.Email, StringComparison.OrdinalIgnoreCase)
+            && account.Email.Length + SenderName(session, account).Length + account.Name.Length <= 65;
+        void PlaceAddresses()
+        {
+            bool next = plain && !copiesShown && session.Current.ThreadId != null && to.Text == draft.To
+                && form.ActualWidth / display.TextScaleFactor >= 720;
+            if (next == inline) return;
+            inline = next;
+            fromName.Visibility = subjectName.Visibility = Shown(!inline);
+            inlineFrom.Visibility = Shown(inline);
+            Grid.SetRow(topic, inline ? 1 : 5);
+            Grid.SetColumn(topic, inline ? 0 : 1);
+            Grid.SetColumnSpan(topic, inline ? 3 : 2);
+            Grid.SetRow(from, inline ? 2 : 1);
+            Grid.SetColumn(from, inline ? 2 : 1);
+            Grid.SetColumnSpan(from, inline ? 1 : 2);
+            Grid.SetColumnSpan(recipient, inline ? 1 : 2);
+            to.BorderThickness = subject.BorderThickness = new(0, 0, 0, inline ? 0 : 1);
+            subject.FontSize = inline ? 17 : 16;
+        }
         void Copies(bool show)
         {
+            copiesShown = show;
             foreach (var item in new FrameworkElement[] { ccName, cc, bccName, bcc }) item.Visibility = Shown(show);
             copies.Visibility = Shown(!show);
-            Grid.SetColumnSpan(to, show ? 2 : 1);
+            PlaceAddresses();
         }
+        copies.Click += (_, _) => { Copies(true); cc.Focus(FocusState.Programmatic); };
         Copies(draft.Cc.Length + draft.Bcc.Length > 0);
-        var sendKeys = new TextBlock { Text = "Ctrl+Enter", FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
         bool narrow = false;
-        void NameOriginal(bool below)
-        {
-            var name = below ? "Hide original" : "Show original";
-            if (AutomationProperties.GetName(original) == name) return;
-            Name(original, name, below ? "" : "Ctrl+Shift+O");
-            if (!narrow) original.Content = name;
-        }
-        // Keep room for the addresses when composing in a narrow pane.
+        to.TextChanged += (_, _) => PlaceAddresses();
         form.SizeChanged += (_, e) =>
         {
             double width = e.NewSize.Width / display.TextScaleFactor;
@@ -275,10 +316,10 @@ internal sealed partial class Workspace
             {
                 narrow = !narrow;
                 sendKeys.Visibility = Shown(!narrow);
-                original.Content = narrow ? Theme.Icon("\uE8A1") : AutomationProperties.GetName(original);
-                conversation.Content = narrow ? Theme.Icon("\uE8F2") : "Show conversation";
+                conversation.Content = narrow ? Theme.Icon("") : "Conversation";
             }
-            if (small != (copies.Content is FontIcon)) copies.Content = small ? Theme.Icon("\uE8FA") : "Cc, Bcc";
+            if (small != (copies.Content is FontIcon)) copies.Content = small ? Theme.Icon("") : "Cc, Bcc";
+            PlaceAddresses();
         };
 
         var files = Column(4);
@@ -318,17 +359,24 @@ internal sealed partial class Workspace
             }
             catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
             {
+                if (session.RecoveryChanged)
+                {
+                    state.Text = "Not saved";
+                    if (composer?.Session == session) OfferSeparateCopy(session);
+                    return;
+                }
                 state.Text = "Not saved. Trying again…";
                 autosave.Interval = TimeSpan.FromSeconds(5);
                 // Not for an editor that closed meanwhile, such as one whose mailbox was removed.
-                if (composer?.Autosave == autosave) autosave.Start();
+                if (composer?.Autosave == autosave && !session.DiscardPending && !session.SendUncertain) autosave.Start();
             }
         }
         autosave.Tick += async (_, _) => await Run(Keep);
         session.Changed += () =>
         {
-            state.Text = "Saving…";
             autosave.Stop();
+            if (session.RecoveryChanged) { state.Text = "Not saved"; return; }
+            state.Text = "Saving…";
             // Every save carries the attachments, so large drafts are saved less often.
             autosave.Interval = TimeSpan.FromMilliseconds(Attachments.Size(session.Current) > 1_000_000 ? 3000 : 350);
             autosave.Start();
@@ -358,11 +406,13 @@ internal sealed partial class Workspace
         {
             if (composer?.Session != session) return;
             ShowDetails();
+            state.Text = session.Dirty ? "Saving…" : "Saved";
             bool detached = draft.ThreadId != null && session.Current.ThreadId == null;
             if (detached)
             {
                 body.PlaceholderText = "";
                 sources.Visibility = Visibility.Collapsed;
+                PlaceAddresses();
                 bar.SecondaryCommands.Remove(handoff);
                 ArrangeComposer();
             }
@@ -388,27 +438,27 @@ internal sealed partial class Workspace
         // The message box takes the free height and scrolls itself. The pane scrolls only when the window is too small for the form.
         var layout = new Grid();
         layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new());
-        Place(layout, bar, 0);
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
         var progress = DialogNote();
-        Place(layout, progress, 1);
-        Place(layout, form, 2);
+        Place(layout, progress, 0);
+        Place(layout, form, 1);
+        Place(layout, bar, 2);
         var pane = new ScrollViewer { Content = layout };
         pane.SizeChanged += (_, e) =>
         {
             layout.MinHeight = e.NewSize.Height;
             FitOriginal();
         };
-        // Recipients, files, notices and larger text all take room from the text and from the message below it.
+        // Recipients, files, notices and larger text all take room from the text and the original.
         layout.SizeChanged += (_, _) => FitOriginal();
         space.SizeChanged += (_, _) => FitOriginal();
         AutomationProperties.SetName(pane, "Message editor");
         var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote,
             space, NameOriginal);
-        // Before the message it answers, on screen and for the Tab key.
-        Grid.SetRow(pane, 1);
-        readerPane.Children.Insert(readerPane.Children.IndexOf(reading), pane);
+        // Follow the original in both visual and keyboard order. The editor gets focus on open.
+        Grid.SetRow(pane, 2);
+        readerPane.Children.Insert(readerPane.Children.IndexOf(edge), pane);
         // Writing doesn't wait for this. The row reports a failure, and sending asks again.
         _ = Run(async () => { try { await session.Tracking.Load(); } catch (MailException) { } });
         _ = Run(() => OfferPrepared(editing));
@@ -585,7 +635,7 @@ internal sealed partial class Workspace
         if (composer != null) composer.Layout.MaxWidth = PageWidth * scale + 32;
         commands.Visibility = Shown(!open);
         composeRow.Height = open ? new(1, GridUnitType.Star) : new(0);
-        // The message below a draft takes only the height it needs. FitOriginal sets the most it may have.
+        // The message above a draft takes only the height it needs. FitOriginal sets the most it may have.
         readingRow.Height = open ? GridLength.Auto : new(1, GridUnitType.Star);
         // Padding would cut off scrolled text, and here every line counts.
         reading.Padding = open ? new(16, 0, 16, 0) : new(16, 12, 16, 32);
@@ -595,7 +645,7 @@ internal sealed partial class Workspace
         {
             edge.SetBinding(Shape.FillProperty, new Binding
                 { Source = reading, Path = new(nameof(Control.Foreground)) });
-            edge.Opacity = 0.5;
+            edge.Opacity = 0.16;
         }
         if (open) { FitOriginal(); return; }
         (reading.Visibility, edge.Visibility, reading.MaxHeight) = (Visibility.Visible, Visibility.Collapsed, double.PositiveInfinity);
@@ -605,19 +655,24 @@ internal sealed partial class Workspace
     private async Task<bool> Leave(Func<bool>? current = null, Editing? copying = null)
     {
         if (composer is not Editing open) return true;
-        if (finishing && open != copying) return false;
+        bool Here() => !closing && composer == open && (!finishing || open == copying) && current?.Invoke() != false;
+        if (!Here()) return false;
+        if (open.Session.DiscardPending) { RetryDiscard(open); return false; }
         try
         {
-            await open.Session.Flush();
-            await open.Session.Tracking.Flush();
+            if (!await open.Session.FlushForClose(Here) || !Here()) return false;
         }
         catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
         {
-            Notify("This draft couldn’t be saved, so it stays open. " + Explain(e), InfoBarSeverity.Error);
+            if (Here())
+            {
+                if (open.Session.DiscardPending) RetryDiscard(open);
+                else if (open.Session.RecoveryChanged) OfferSeparateCopy(open.Session);
+                else Notify("This draft couldn’t be saved, so it stays open. " + Explain(e), InfoBarSeverity.Error);
+            }
             return false;
         }
-        if (current?.Invoke() == false || (composer != null && composer != open)) return false;
-        if (composer == open) CloseComposer();
+        CloseComposer();
         return true;
     }
 
@@ -667,13 +722,16 @@ internal sealed partial class Workspace
     private async Task SaveAndClose()
     {
         if (composer is not Editing open) return;
-        bool kept = open.Session.Dirty || open.Session.Stored;
-        if (await Leave()) await Finish(open.Origin, kept && place.Kind != Kind.Drafts ? "Draft saved." : null, reload: kept);
+        if (!await Leave()) return;
+        bool kept = open.Session.Stored;
+        await Finish(open.Origin, kept && place.Kind != Kind.Drafts ? "Draft saved." : null, reload: kept);
     }
 
     private async Task Send()
     {
         if (finishing || composer is not Editing open) return;
+        if (open.Session.DiscardPending) { RetryDiscard(open); return; }
+        if (open.Session.RecoveryChanged) { OfferSeparateCopy(open.Session); return; }
         var issues = await mail.DeliveryIssues(open.Account.Id);
         if (finishing || composer != open) return;
         TrackingSettings? asks;
@@ -697,43 +755,102 @@ internal sealed partial class Workspace
         if (open.Account.Sample) summary.Children.Add(Theme.Text("Sample mail won’t be delivered to recipients.", Theme.Secondary));
         if (AlreadySent(issues, draft.Id) is { Length: > 0 } earlier) summary.Children.Insert(0, Theme.Text(earlier));
         var action = open.Account.Sample ? "Simulate send" : "Send";
-        if (!await Ask(open.Account.Sample ? "Simulate sending this message?" : "Send this message?", summary, action) || composer != open) return;
+        if (!await Ask(open.Account.Sample ? "Simulate sending this message?" : "Send this message?", summary, action) ||
+            closing || finishing || composer != open || open.Session.DiscardPending) return;
         finishing = true;
         open.Pane.IsEnabled = false;
-        Outgoing item;
+        var store = mail;
+        Outgoing? item = null;
         try { item = await open.Session.Queue(draft, asks); }
+        catch (MailException) when (open.Session.SendUncertain) { }
         catch (Exception e)
         {
+            if (composer != open) return;
             open.Pane.IsEnabled = true;
             open.Body.Focus(FocusState.Programmatic);
             if (e is MailException { Code: "senderUnavailable" }) _ = Run(() => ShowSender(open));
             throw;
         }
         finally { finishing = false; }
+        if (composer != open) return;
         CloseComposer();
-        await Finish(open.Origin);
-        Offer(draft.SendAt != null ? $"Sends {When(item.Due)}." : "Sending in a few seconds.", () => Reopen(item), item.Due);
+        if (item == null)
+        {
+            // A lost acknowledgement is not permission to queue another copy.
+            try { await Finish(open.Origin); }
+            finally
+            {
+                Notify("Send status unknown. Check Outbox and Sent before sending again.", InfoBarSeverity.Warning,
+                    "Open Outbox", () => Go(Kind.Outbox));
+            }
+            return;
+        }
+        var message = draft.SendAt != null ? $"Sends {When(item.Due)}." : "Sending in a few seconds.";
+        try { await Finish(open.Origin); }
+        catch (Exception e) { message += " Couldn’t refresh the list. " + Explain(e); }
+        if (closing || store != mail) return;
+        if (item.Due > Now) Offer(message, () => Reopen(item), item.Due);
+        else Notify("Check Outbox and Sent for delivery status.", action: "Open Outbox", run: () => Go(Kind.Outbox));
+    }
+
+    private void OfferSeparateCopy(DraftSession session)
+    {
+        var reason = session.RecoveryFailure == "conflict"
+            ? "The recovered draft changed or is no longer editable."
+            : "Check the addresses, attachments and message size.";
+        Notify(reason + " Saving a new copy leaves existing drafts unchanged.",
+            InfoBarSeverity.Warning, "Save a new copy", async () =>
+            {
+                if (composer?.Session != session || !session.RecoveryChanged || closing || finishing) return;
+                var timer = composer.Autosave;
+                try { await session.SaveSeparateCopy(); }
+                finally { if (composer?.Session == session && session.Dirty) timer.Start(); }
+            });
+    }
+
+    private void RetryDiscard(Editing open)
+    {
+        open.Autosave.Stop();
+        Notify("Couldn’t confirm whether the draft was discarded.", InfoBarSeverity.Warning, "Retry discard",
+            () => composer == open && open.Session.DiscardPending ? Discard() : Task.CompletedTask);
+        notice.ActionButton?.Focus(FocusState.Programmatic);
     }
 
     private async Task Discard()
     {
         if (finishing || composer is not Editing open) return;
         open.Session.Capture();
-        var (lost, sender, asks) = (open.Session.Current, open.Session.Sender, open.Session.Tracking.Current);
-        finishing = true;
-        try { await open.Session.Discard(); }
-        finally { finishing = false; }
-        CloseComposer();
-        await Finish(open.Origin);
-        bool detached = false;
-        Offer("Draft discarded.", async () =>
+        if (open.Session.RecoveryPending)
         {
-            var back = await DraftSession.Recreate(mail, lost, sender);
-            detached = lost.ThreadId != null && back.ThreadId == null;
-            bool kept = await DraftTracking.Restore(mail, back, asks);
-            await Edit(back, Under);
-            if (!kept) throw new MailException("trackingLost");
-        }, completion: () => RestoredDrafts(detached, lost.SendAt != null || lost.RemindAt != null));
+            var local = open.Session.Current;
+            if (!await Ask("Discard unsaved changes?", "This removes only the changes in this editor. Any saved copy stays where it is.",
+                "Discard changes", safe: false) || composer != open || closing || finishing) return;
+            await open.Session.DropLocalEdits(local);
+            if (composer != open) return;
+            CloseComposer();
+            await Finish(open.Origin, "Unsaved changes discarded.", reload: true);
+            return;
+        }
+        var store = mail;
+        var (sender, asks) = (open.Session.Sender, open.Session.Tracking.Current);
+        finishing = true;
+        open.Pane.IsEnabled = false;
+        try { await open.Session.Discard(); }
+        catch
+        {
+            if (composer != open) return;
+            if (open.Session.DiscardPending) { RetryDiscard(open); return; }
+            if (open.Session.Dirty && !open.Session.RecoveryChanged) open.Autosave.Start();
+            open.Pane.IsEnabled = true;
+            open.Body.Focus(FocusState.Programmatic);
+            throw;
+        }
+        finally { finishing = false; }
+        if (composer != open) return;
+        var lost = new DiscardUndo(store);
+        lost.Remember(open.Session.Current, sender, asks);
+        CloseComposer();
+        await AfterDiscard(store, lost, () => Finish(open.Origin), copy => copy == null ? Load() : Edit(copy, Under));
     }
 
     private void ShowFiles(DraftSession session, StackPanel files)

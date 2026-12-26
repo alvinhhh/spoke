@@ -354,10 +354,18 @@ internal static class LibraryTests
         await Fails("conflict", () => mail.Abandon("work", studio.Id, "<nothing@northwind.example>"));
 
         await mail.Discard("work", studio.Id);
-        var again = await DraftSession.Recreate(mail, studio, "studio@northwind.example");
+        var request = Guid.NewGuid().ToString("N");
+        Task<Draft> Restore() => DraftSession.Recreate(mail, studio, "studio@northwind.example", request);
+        var again = await Restore();
+        That((await Restore()).Matches(again), "Repeating Undo restores one draft");
         That(again.Id != studio.Id && again with { Id = studio.Id, Revision = 1, Attachments = studio.Attachments } == studio &&
             again.Attachments.SequenceEqual(studio.Attachments) && await mail.Identity(again) == "studio@northwind.example" &&
             (await mail.Drafts()).Rows.Length == 2, "Undoing a discard restores text, files and sender");
+        await mail.Save(again with { Body = "Newer", Revision = 2 }, 1);
+        await Fails("conflict", Restore);
+        await mail.Discard("work", again.Id, 2);
+        await Fails("conflict", Restore);
+        That((await mail.Drafts()).Rows.Length == 1, "A stale undo cannot revive the removed copy");
     }
 
     private static async Task DraftPreviews()

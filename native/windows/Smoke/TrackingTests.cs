@@ -11,6 +11,7 @@ internal static class TrackingTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("tracking requests of one mailbox", Requests), ("image service confirmed by its exact address", Approval),
+        ("draft close captures edits made during a tracking save", LeaveDuringChoice),
         ("slow tracking choice", Slow), ("tracking choice that cannot be saved", Refused), ("tracking settings that cannot be read", Unreadable),
         ("tracking choice under another draft ID", Moved), ("replaced image service", Replaced),
         ("image results", Results), ("image history in pages", Pages), ("image requests take turns with sync", Turns)
@@ -169,6 +170,40 @@ internal static class TrackingTests
         "https://sam@images.example.org", "https://sam:pw@images.example.org", "https://@images.example.org", "https://images", "https://127.0.0.1", "https://[::1]",
         "https:\\\\images.example.org", "https://images.example.org:99999", "https://bücher.example.org", "https://images.example.org, https://other.example.org", "ftp://images.example.org"
     ];
+
+    private static async Task LeaveDuringChoice()
+    {
+        foreach (bool takenOver in new[] { false, true })
+        {
+            var box = new Mailbox();
+            await using var mail = box.Mail;
+            var session = new DraftSession(mail, Letter, Work.Email);
+            string body = "";
+            session.Bind(() => body, text => body = text, d => d.Body, (d, text) => d with { Body = text }, lines: true);
+            await session.Tracking.Load();
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            box.Before = action =>
+            {
+                if (action != "choose") return;
+                entered.Set();
+                That(release.Wait(TimeSpan.FromSeconds(20)), "Tracking save released");
+            };
+            var choice = session.Tracking.Choose(receipt: true);
+            That(await Task.Run(() => entered.Wait(TimeSpan.FromSeconds(10))), "Tracking save reached the store");
+            bool here = true;
+            var leave = session.FlushForClose(() => here);
+            That(!leave.IsCompleted, "The editor waits for tracking");
+            // TextChanged has not run. Send or Discard may have taken ownership meanwhile.
+            body = "Last edit";
+            here = !takenOver;
+            release.Set();
+            await choice;
+            That(await leave == here, "Only the same editor can close");
+            That(box.Drafts["d1"].Body == (here ? body : Letter.Body), "Save only while still responsible for this draft");
+            That(!session.Dirty && !session.Tracking.Unsaved, "No acknowledged work remains");
+        }
+    }
 
     private static async Task Slow()
     {

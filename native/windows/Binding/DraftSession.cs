@@ -24,6 +24,12 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     private static readonly Attachment[] None = [];
     private readonly SemaphoreSlim writes = new(1);
     private readonly List<Field> fields = [];
+    private sealed record AwaitingSave(Draft Sent, Draft? BeforeReview = null);
+    private AwaitingSave? unconfirmed;
+    private (Draft Source, string Id)? recovering;
+    public string? RecoveryFailure { get; private set; }
+    public bool RecoveryChanged => RecoveryFailure != null;
+    public bool RecoveryPending => recovering.HasValue;
     private bool locked;
 
     // Read once from the engine. A draft removed elsewhere no longer has a sender to ask for.
@@ -35,7 +41,10 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     public long Saved { get; private set; } = draft.Revision;
     // Every write names it, so that a version this editor never showed is neither replaced, discarded nor sent.
     private long Expected => Stored ? Saved : Mail.NotStored;
-    public bool Dirty => Saved < Current.Revision;
+    public bool Dirty => Saved < Current.Revision || unconfirmed != null;
+    // A discard can be retried against the same revision. A send needs review in Outbox or Sent.
+    public bool DiscardPending { get; private set; }
+    public bool SendUncertain { get; private set; }
     public DraftTracking Tracking { get; } = new(mail, draft.AccountId, draft.Id);
 
     // Raised for every edit, however it was noticed. Autosave starts here.
@@ -175,15 +184,64 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         try
         {
             // A save that waited behind Queue or Discard must not bring the draft back.
+            if (DiscardPending) throw new MailException("storage");
             if (!locked) await work();
         }
         finally { writes.Release(); }
     }
 
+    // A save can reach the store without its answer reaching the editor. Don't replay an undone
+    // edit or fork a copy on retry. Only the exact version we sent can advance the expected revision.
+    private async Task<bool> CheckLastSave(bool discarding = false)
+    {
+        if (unconfirmed is not { } attempt) return false;
+        var sent = attempt.Sent;
+        bool confirmed = false;
+        try
+        {
+            var found = await mail.OpenDraft(sent.AccountId, sent.Id);
+            if (found.AccountId != sent.AccountId || found.Id != sent.Id) throw new MailException("wrongAccount");
+            if (found.Matches(sent))
+            {
+                (Stored, Saved) = (true, sent.Revision);
+                confirmed = true;
+                if (attempt.BeforeReview is Draft before)
+                {
+                    Capture();
+                    if (Current == before)
+                    {
+                        Current = sent;
+                        Refresh();
+                    }
+                    else
+                    {
+                        // Typing during a review takes precedence over the committed suggestion.
+                        Current = Current with { Revision = Math.Max(Current.Revision, checked(sent.Revision + 1)) };
+                    }
+                }
+            }
+            else if (discarding && !Stored)
+                throw new MailException("conflict");
+        }
+        // A normal save can recover newer local edits after a conflict. For discard only
+        // a missing item proves that there is nothing to remove, even for a first save.
+        catch (MailException e) when (e.Code == "unavailable" || !discarding && e.Code == "conflict") { }
+        unconfirmed = null;
+        return confirmed;
+    }
+
     private async Task Write()
     {
-        for (bool copied = false; Dirty;)
+        if (RecoveryChanged) throw new MailException("conflict");
+        await CheckLastSave();
+        bool copied = recovering.HasValue;
+        if (recovering is { } pending) await Copy(pending.Source);
+        while (true)
         {
+            // A control may have changed while we waited for another writer, a save or a copy.
+            // Its TextChanged can arrive after the caller has already closed the editor.
+            Capture();
+            if (!Dirty) return;
             var sent = Current;
             try
             {
@@ -193,10 +251,16 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
                 (Stored, Saved) = (true, answer.Revision);
             }
             // Conflict means a newer version is stored. WrongAccount means the draft was removed elsewhere.
-            catch (MailException e) when (!copied && e.Code is "conflict" or "wrongAccount")
+            catch (MailException e) when (e.Code is "conflict" or "wrongAccount")
             {
+                if (copied) throw;
                 copied = true;
                 await Copy(sent);
+            }
+            catch
+            {
+                unconfirmed = new(sent);
+                throw;
             }
         }
     }
@@ -204,7 +268,16 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     // Keep both versions. The other one stays where it is, and these edits get their own encrypted draft.
     private async Task Copy(Draft mine)
     {
-        var fresh = await mail.RecoverDraft(mine, sender);
+        var request = recovering ??= (mine, Guid.NewGuid().ToString("N"));
+        Draft fresh;
+        try { fresh = await mail.RecoverDraft(request.Source, sender, request.Id); }
+        catch (MailException e) when (e.Code is "conflict" or "invalid" or "tooLarge")
+        {
+            // A permanent refusal needs a decision. Never fork another copy on a timer.
+            RecoveryFailure = e.Code;
+            throw;
+        }
+        recovering = null;
         // The editor may still be taking input while the copy is being saved.
         // Retain every later edit and write it against the new first revision.
         Current = Current with
@@ -220,7 +293,17 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         Copied?.Invoke();
     }
 
-    public static Task<Draft> Recreate(Mail mail, Draft lost, string sender) => mail.RecoverDraft(lost, sender);
+    public Task SaveSeparateCopy() => Exclusive(async () =>
+    {
+        if (!RecoveryChanged) throw new MailException("changed");
+        RecoveryFailure = null;
+        recovering = null;
+        await Copy(Current);
+        await Write();
+    });
+
+    public static Task<Draft> Recreate(Mail mail, Draft lost, string sender, string? recoveryId = null) =>
+        mail.RecoverDraft(lost, sender, recoveryId);
 
     // The confirmation named this exact draft, and what it asks for if that was known. Send nothing else.
     public Task<Outgoing> Queue(Draft confirmed, TrackingSettings? asks = null) => Finish(async () =>
@@ -228,39 +311,106 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         if (Current != confirmed) throw new MailException("changed");
         Attachments.Check(Current);
         if (!Stored && Current.Revision == 0) Current = Current with { Revision = 1 };
-        var id = Current.Id;
+        var reviewed = Current;
         await Write();
-        if (Current.Id != id) throw new MailException("changed");
+        if (Current != reviewed) throw new MailException("changed");
         // The engine takes the choices it has stored, so an unsaved one stops here.
         await Tracking.Flush();
         if (asks != null && Tracking.Current != asks) throw new MailException("changed");
-        return await mail.Queue(Current, Sender, Expected);
+        try
+        {
+            var outgoing = await mail.Queue(Current, Sender, Expected);
+            if (outgoing.AccountId != Current.AccountId || outgoing.DraftId != Current.Id)
+                throw new MailException("internal");
+            return outgoing;
+        }
+        catch (Exception e) when (e is not MailException { Code: "invalid" or "conflict" or "wrongAccount" or
+            "senderUnavailable" or "tooLarge" or "originalGone" or "originalChanged" })
+        {
+            // A lost answer may mean the message is already on its way. The outbox has no revision,
+            // and a withdrawn and requeued draft can have another ticket. Never infer our send from its ID.
+            if (await StillEditable()) throw;
+            SendUncertain = true;
+            throw new MailException("uncertain");
+        }
+    });
+
+    private async Task<bool> StillEditable()
+    {
+        try { return (await mail.OpenDraft(Current.AccountId, Current.Id)).Matches(Current); }
+        catch { return false; }
+    }
+
+    // Only the unsaved changes are abandoned. Neither draft is safe to remove by ID.
+    public Task DropLocalEdits(Draft confirmed) => Finish(() =>
+    {
+        if (!RecoveryPending || Current != confirmed) throw new MailException("changed");
+        return Task.FromResult(true);
     });
 
     public Task Discard() => Finish(async () =>
     {
+        if (RecoveryPending) throw new MailException(RecoveryFailure ?? "changed");
+        await CheckLastSave(discarding: true);
         if (!Stored) return true;
+        // A failed save may have left our previous version intact. Discard
+        // names only our acknowledged revision, never the one read by ID.
         try { await mail.Discard(Current.AccountId, Current.Id, Expected); }
-        // A newer version stays. One that was already removed elsewhere needs nothing more.
-        catch (MailException e) when (e.Code == "conflict") { if (!await Gone()) throw; }
+        catch
+        {
+            // A newer version stays. A missing draft also confirms a discard whose reply was lost.
+            // If even the read failed, no save may turn the deletion into a recovery copy.
+            bool gone;
+            try { gone = await Gone(); }
+            catch
+            {
+                DiscardPending = true;
+                throw new MailException("storage");
+            }
+            if (!gone) throw;
+        }
         return true;
-    });
+    }, discard: true);
 
     private async Task<bool> Gone()
     {
-        try { await mail.OpenDraft(Current.AccountId, Current.Id); }
-        catch (MailException e) { return e.Code == "unavailable"; }
+        try
+        {
+            var found = await mail.OpenDraft(Current.AccountId, Current.Id);
+            if (found.AccountId != Current.AccountId || found.Id != Current.Id) throw new MailException("wrongAccount");
+        }
+        catch (MailException e) when (e.Code is "unavailable" or "conflict") { return e.Code == "unavailable"; }
         return false;
     }
 
     // Late control events must not write to a draft that has been queued or discarded.
-    private async Task<T> Finish<T>(Func<Task<T>> work)
+    private async Task<T> Finish<T>(Func<Task<T>> work, bool discard = false)
     {
         Capture();
-        await writes.WaitAsync();
+        if (locked && !(discard && DiscardPending)) throw new MailException("changed");
+        DiscardPending = false;
+        // The pane is disabled at confirmation. Freeze its current contents
+        // before waiting behind an autosave, including any pending TextChanged.
+        var original = Current;
         locked = Tracking.Locked = true;
-        try { return await work(); }
-        catch { locked = Tracking.Locked = false; throw; }
+        await writes.WaitAsync();
+        try
+        {
+            // An in-flight Apply can commit a new revision of this draft. Discard follows our own
+            // acknowledged revision, never a recovery copy. Send still requires the full confirmation.
+            if (discard ? Current.Id != original.Id || Current.AccountId != original.AccountId : Current != original)
+                throw new MailException("changed");
+            return await work();
+        }
+        catch
+        {
+            if (!DiscardPending && !SendUncertain)
+            {
+                locked = Tracking.Locked = false;
+                Capture();
+            }
+            throw;
+        }
         finally { writes.Release(); }
     }
 
@@ -307,8 +457,9 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         await writes.WaitAsync(ct);
         try
         {
+            if (locked) return false;
             await Write();
-            if (locked || !await IsCurrent(proposal, ct)) return false;
+            if (locked || !await IsCurrent(proposal, ct) || locked) return false;
             var original = proposal.Original;
             var retained = proposal.Retained;
             var body = editedBody == null ? proposal.Result.Text : editedBody + retained;
@@ -317,6 +468,23 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
                 Draft applied;
                 try { applied = await mail.ApplySuggestion(original, id, editedBody, Expected); }
                 catch (MailException e) when (e.Code is "conflict" or "invalid" or "suggestionsOff" or "unavailable") { return false; }
+                catch (Exception e) when (e is not (ObjectDisposedException or OperationCanceledException or MailException { Code: "wrongAccount" }))
+                {
+                    // Applying a suggestion is a write. Never submit it again after a lost
+                    // acknowledgment, and never adopt a different revision or message.
+                    var expected = original with { Revision = checked(original.Revision + 1), Body = body };
+                    unconfirmed = new(expected, original);
+                    try
+                    {
+                        if (!await CheckLastSave()) throw;
+                        if (!locked && Current != expected) await Write();
+                        return !locked && Current == expected;
+                    }
+                    finally
+                    {
+                        if (!locked && unconfirmed != null) Changed?.Invoke();
+                    }
+                }
                 if (applied.Id != original.Id || applied.AccountId != original.AccountId) throw new MailException("wrongAccount");
                 if (applied.Revision <= original.Revision ||
                     !applied.Matches(original with { Body = applied.Body, Revision = applied.Revision })) throw new MailException("internal");
@@ -327,10 +495,15 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
                 {
                     // Typed while the engine worked. Save these edits over its result.
                     Current = Current with { Revision = Math.Max(Current.Revision, applied.Revision + 1) };
-                    await Write();
+                    if (!locked) await Write();
                     return false;
                 }
                 Current = original with { Body = applied.Body, Revision = applied.Revision };
+                if (locked)
+                {
+                    Refresh();
+                    return false;
+                }
                 // The engine placed this edit above the original signature and history. A second save of the edit alone would erase them.
                 if (proposal.Result.Message != null) body = applied.Body;
             }
@@ -372,7 +545,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
             var expected = message == null ? text : message + text[suggested.Length..];
             var result = await check();
             Capture();
-            if (ct.IsCancellationRequested || Current != original || result.Body != expected ||
+            if (locked || ct.IsCancellationRequested || Current != original || result.Body != expected ||
                 result.Revision != checked(original.Revision + 1) || result with { Body = original.Body,
                     Revision = original.Revision, Attachments = original.Attachments } != original ||
                 !result.Attachments.SequenceEqual(original.Attachments)) return false;

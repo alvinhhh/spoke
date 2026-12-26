@@ -66,6 +66,8 @@ internal sealed partial class Workspace
 
     private Func<Task>? Shortcut(VirtualKey key, bool ctrl, bool shift, bool alt)
     {
+        if (composer is { Session.DiscardPending: true } pending)
+            return key == VirtualKey.Escape ? Do(() => RetryDiscard(pending)) : null;
         if (alt) return key == VirtualKey.Left ? StepBack() : null;
         if (ctrl) return (key, shift) switch
         {

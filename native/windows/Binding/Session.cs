@@ -203,8 +203,19 @@ public sealed class Vault(string root, Func<byte[], byte[], byte[]> protect, Fun
     }
 }
 
-// One list is the default. The reading pane beside it is a choice.
-public sealed record Appearance(bool ReadingPane = false, double ListShare = 0.36, bool Compact = false, bool ShowShortcuts = true);
+public enum InboxLayout { SingleLine, PreviewBelow, Stacked }
+
+// Use the width available for mail after margins and Windows text scaling.
+public sealed record Appearance(bool ReadingPane = false, double ListShare = 0.36, bool Compact = false, bool ShowShortcuts = true)
+{
+    public InboxLayout Layout(double width) => width switch
+    {
+        < 640 => InboxLayout.Stacked,
+        < 720 when Compact => InboxLayout.Stacked,
+        < 900 when !Compact => InboxLayout.PreviewBelow,
+        _ => InboxLayout.SingleLine
+    };
+}
 
 public sealed record Session(Mail Mail, Account[] Accounts, bool Sample)
 {

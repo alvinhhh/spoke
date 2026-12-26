@@ -267,7 +267,7 @@ function Open-Reply([switch] $Keyboard) {
     Wait-Until 'a reply from the work address to Maya' $StepSeconds { $script:ui.Writes($from, 'maya@paper.example', "Re: $subject") }
 
     # The message being answered is there without a click, with its sender, price and question. The focus stays in the draft.
-    Wait-Until 'the corrected quote below the reply' $StepSeconds {
+    Wait-Until 'the corrected quote above the reply' $StepSeconds {
         $script:ui.AreaHolds('Message being answered', [string[]] ('Hi Alex,',
             'The new quote is USD 650 for all 400 copies, including delivery.',
             'Could you confirm whether you want to go ahead by Friday?'))
@@ -275,7 +275,7 @@ function Open-Reply([switch] $Keyboard) {
     Wait-Until 'the sender of the message being answered' $StepSeconds {
         $script:ui.AreaHolds('Message being answered', [string[]] ('Maya Patel <maya@paper.example>'))
     }
-    if ($script:ui.AreaHolds('Message being answered', [string[]] ('USD 800'))) { throw 'The first estimate also shows below the reply.' }
+    if ($script:ui.AreaHolds('Message being answered', [string[]] ('USD 800'))) { throw 'The first estimate also shows above the reply.' }
     Wait-Until 'the reply header actions' $StepSeconds {
         $script:ui.Shows($button, 'Hide original') -and $script:ui.Shows($button, 'Show conversation') -and
             $script:ui.Shows($button, 'Add Cc and Bcc')
@@ -297,6 +297,7 @@ function Open-Reply([switch] $Keyboard) {
         }
         return $still.Clock.Elapsed.TotalSeconds -ge 2
     }
+    Wait-Until 'the original above the editor, with no overlap' $StepSeconds { $script:ui.ReplyFollowsOriginal() }
     if (-not $Keyboard) { Save-Screenshot 'reply' }
     Wait-Until 'the reply to stay addressed to Maya from the work address' $StepSeconds {
         $script:ui.Writes($from, 'maya@paper.example', "Re: $subject")
@@ -318,7 +319,7 @@ function Test-ReplySources {
     # Hiding the message being answered gives its room to the draft, and showing it takes back no more than that.
     $answered = 'Message being answered'
     $script:both = [double[]] (0, 0)
-    Wait-Until 'usable room for the draft above the original' $StepSeconds {
+    Wait-Until 'usable room for the draft below the original' $StepSeconds {
         $script:both = Get-Heights
         $script:both[0] -gt 0 -and $script:both[1] -ge 3 * $script:both[0]
     }
@@ -328,7 +329,7 @@ function Test-ReplySources {
     }
     if ($script:ui.AreaHolds($answered, $corrected)) { throw 'The hidden original is still on screen.' }
     Wait-Until 'the button that brings back the original' $StepSeconds { $script:ui.Press('Show original') }
-    Wait-Until 'the original below the draft as before' $StepSeconds {
+    Wait-Until 'the original above the draft as before' $StepSeconds {
         $script:ui.Shows($button, 'Hide original') -and $script:ui.AreaHolds($answered, $corrected) -and
             [Math]::Abs((Get-Heights)[1] - $script:both[1]) -le 2
     }
@@ -341,7 +342,7 @@ function Test-ReplySources {
     Save-Screenshot 'conversation'
     Assert-BackInReply $conversation
 
-    # The original is the corrected quote alone. With it already below the draft, the keys open it in full.
+    # The original is the corrected quote alone. With it already above the draft, the keys open it in full.
     Wait-Until 'Ctrl+Shift+O in the reply' $StepSeconds { $script:ui.ShowOriginal() }
     Wait-Until 'the corrected quote as the original' $StepSeconds { $script:ui.AreaHolds($original, $corrected) }
     if ($script:ui.AreaHolds($original, $estimate)) { throw 'The original also shows the first estimate.' }

@@ -6,16 +6,16 @@ using Microsoft.UI.Xaml.Input;
 
 namespace Spoke.Desktop;
 
-// The message a reply answers, below the draft and in full in a dialog with the conversation around it.
+// The message a reply answers, above the draft and in full in a dialog with the conversation around it.
 // File contents are fetched only on Save and stay out of the draft.
 internal sealed partial class Workspace
 {
     private readonly QuerySlot originals = new();
 
-    // What stands below a draft. Without the message, the notice says why.
+    // What stands above a draft. Without the message, the notice says why.
     private sealed record Answered(Message? Message, TextBlock Notice);
 
-    // Brings back what was hidden below the draft. If it is there already, or has no room, it opens in full.
+    // Brings back what was hidden above the draft. If it is there already, or has no room, it opens in full.
     private Task ShowOriginal()
     {
         if (composer is not Editing { Hidden: true, Fits: true, Answered: not null } open) return ShowSources(false);

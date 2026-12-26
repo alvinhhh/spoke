@@ -58,6 +58,13 @@ struct ConversationReply: View {
     }
 }
 
+private struct HistoryLoaded: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 private struct ReplyOriginal: View {
     let session: EditorSession
     let columns: InboxColumns
@@ -66,8 +73,10 @@ private struct ReplyOriginal: View {
     let failure: ReplyReadFailure?
     let retry: () -> Void
     @State private var filesOpen = false
+    @State private var overflow: Edge.Set = []
+    private let textWidth: CGFloat = 640
 
-    var body: some View {
+    private func messages(_ scroll: ScrollViewProxy) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: compact ? 6 : (session.expandedHistory == nil ? 17 : 10)) {
                 if let source {
@@ -118,21 +127,74 @@ private struct ReplyOriginal: View {
                     MailProgress()
                 }
             }
-            .frame(maxWidth: 640, alignment: .leading)
+            .frame(maxWidth: textWidth, alignment: .leading)
             .padding(.leading, columns.subject).padding(.trailing, columns.trailing)
-            .padding(.top, compact ? 8 : 18).padding(.bottom, 26)
+            .onGeometryChange(for: Edge.Set.self) { content in
+                guard let viewport = content.bounds(of: .scrollView) else { return [] }
+                var edges: Edge.Set = []
+                if viewport.minY > 1 { edges.insert(.top) }
+                if content.size.height > viewport.maxY + 1 { edges.insert(.bottom) }
+                return edges
+            } action: { overflow = $0 }
+            // Reveal a short tail once when history arrives. Keep the start of
+            // longer exchanges in view and never follow subsequent scrolling.
+            .overlayPreferenceValue(HistoryLoaded.self) { loaded in
+                if loaded {
+                    GeometryReader { content in
+                        Color.clear.onAppear {
+                            guard let viewport = content.bounds(of: .scrollView), viewport.minY <= 0 else { return }
+                            let remaining = content.size.height - viewport.maxY
+                            if remaining > 0 && remaining < viewport.height / 3 {
+                                scroll.scrollTo("reply.end", anchor: .bottom)
+                            }
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .padding(.top, compact ? 8 : 18)
+            .padding(.bottom, session.expandedHistory == nil ? 26 : 8)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .id("reply.end")
         }
-        .scrollIndicatorsFlash(trigger: source?.message.id)
-        .safeAreaInset(edge: .top, spacing: 0) {
+        .scrollIndicatorsFlash(trigger: overflow.contains(.bottom) ? source?.message.id : nil)
+        .overlay {
+            GeometryReader { area in
+                VStack(alignment: .leading, spacing: 0) {
+                    if overflow.contains(.top) { cue(above: true) }
+                    Spacer(minLength: 0)
+                    if overflow.contains(.bottom) { cue(above: false) }
+                }
+                .padding(.leading, min(columns.subject + textWidth + 12, area.size.width - columns.trailing))
+                .padding(.trailing, 12)
+            }
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+
+    private func cue(above: Bool) -> some View {
+        let arrow = Image(systemName: above ? "chevron.up" : "chevron.down")
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                arrow
+                Text(above ? "More above" : "More below")
+            }.fixedSize()
+            arrow
+        }
+        .font(.callout.weight(.medium)).foregroundStyle(MailColor.read)
+        .frame(height: 24)
+    }
+
+    var body: some View {
+        // Keep pinned items outside the measured scroll viewport.
+        VStack(spacing: 0) {
             if let source, source.newer > 0 {
                 NewerMail(count: source.newer) { session.reading = .conversation }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.leading, columns.subject).padding(.vertical, 6)
                     .background(MailColor.paper)
             }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+            ScrollViewReader { scroll in messages(scroll) }
             if let record = source?.message, !record.attachments.isEmpty {
                 // A long original must not hide the file the writer is answering.
                 Group {
@@ -205,6 +267,7 @@ private struct EarlierReplyMessages: View {
                 MailProgress()
             }
         }
+        .preference(key: HistoryLoaded.self, value: page != nil)
         .task(id: session.replyVersion) {
             let version = session.replyVersion
             page = nil

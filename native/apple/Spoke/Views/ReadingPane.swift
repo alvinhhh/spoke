@@ -502,6 +502,16 @@ struct ReplyTools: View {
     @Environment(Workspace.self) private var model
     let row: MailRow
 
+    private func directReplyOnly(_ message: MailMessage?, account: MailAccount?) -> Bool {
+        guard let message, let account, message.folder != "sent",
+              message.to.count == 1, message.cc.isEmpty, message.bcc?.isEmpty != false,
+              message.to[0].caseInsensitiveCompare(account.email) == .orderedSame,
+              message.from.contains("@"), account.email.contains("@") else { return false }
+        return !([account.email] + account.aliases).contains {
+            $0.caseInsensitiveCompare(message.from) == .orderedSame
+        }
+    }
+
     #if os(iOS)
     var body: some View {
         let account = model.accounts.first { $0.id == row.accountId }
@@ -517,16 +527,6 @@ struct ReplyTools: View {
         .font(.callout.weight(.medium))
         .foregroundStyle(MailColor.read).buttonStyle(.plain)
         .disabled(disabled).opacity(disabled ? 0.45 : 1)
-    }
-
-    private func directReplyOnly(_ message: MailMessage?, account: MailAccount?) -> Bool {
-        guard let message, let account, message.folder != "sent",
-              message.to.count == 1, message.cc.isEmpty, message.bcc?.isEmpty != false,
-              message.to[0].caseInsensitiveCompare(account.email) == .orderedSame,
-              message.from.contains("@"), account.email.contains("@") else { return false }
-        return !([account.email] + account.aliases).contains {
-            $0.caseInsensitiveCompare(message.from) == .orderedSame
-        }
     }
 
     private func actions(_ account: MailAccount?, showAll: Bool) -> some View {
@@ -585,9 +585,17 @@ struct ReplyTools: View {
 
     private var actions: some View {
         HStack(spacing: 0) {
-            action(row.replyLabel, icon: "arrowshape.turn.up.left", id: "reply") { model.compose(.reply) }
-            action("Reply all", icon: "arrowshape.turn.up.left.2", id: "replyAll") { model.compose(.replyAll) }
-            action("Forward", icon: "arrowshape.turn.up.right", id: "forward") { model.compose(.forward) }
+            let account = model.accounts.first { $0.id == row.accountId }
+            let label = model.accounts.count > 1 ? MailAccount.inboxLabels(model.accounts)[row.accountId] : nil
+            let latest = model.messages.last { $0.folder != "drafts" }
+            action(row.replyLabel + (label.map { " · " + $0 } ?? ""), icon: "arrowshape.turn.up.left", id: "reply") {
+                model.compose(.reply)
+            }
+            if !directReplyOnly(latest, account: account) {
+                action("Reply all", icon: "arrowshape.turn.up.left.2", id: "replyAll") { model.compose(.replyAll) }
+            }
+            action(row.searchMatch?.earlier == true ? "Forward latest" : "Forward",
+                   icon: "arrowshape.turn.up.right", id: "forward") { model.compose(.forward) }
         }
     }
     #endif

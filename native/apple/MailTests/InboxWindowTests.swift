@@ -1034,6 +1034,18 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(reply.draft.accountId, original?.accountId)
     }
 
+    func testInboxPreviewKeepsTheWholeQuantityOrStopsBeforeIt() {
+        let font = NSFont.preferredFont(forTextStyle: .subheadline)
+        let source = "The new quote is USD 650 for all 400 copies"
+        for width in stride(from: CGFloat(56), through: 380, by: 2) {
+            let result = InboxPreview.fit(source, font: font, width: width)
+            XCTAssertFalse([" 4…", " 40…", " 6…", " 65…"].contains(where: result.hasSuffix), result)
+            XCTAssertLessThanOrEqual((result as NSString).size(withAttributes: [.font: font]).width, width + 1, result)
+        }
+        XCTAssertEqual(InboxPreview.fit(source, font: font, width: 400), source)
+        XCTAssertEqual(InboxPreview.fit("1234567890000", font: font, width: 47), "…")
+    }
+
     func testInboxClockLeavesRoomForTheWholeTimeAndCheckbox() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
@@ -1407,7 +1419,10 @@ final class InboxWindowTests: XCTestCase {
         let target = try await session.original()
         XCTAssertEqual(target.earlier, 1)
         session.expandedHistory = ReplyBoundary(target.message)
+        try await record(window, "reply-history-short")
+        window.setContentSize(NSSize(width: 1216, height: 876))
         try await record(window, "reply-history")
+        window.setContentSize(NSSize(width: 1216, height: 772))
         XCTAssertTrue(view === message(in: root))
         XCTAssertTrue(window.firstResponder === view)
         XCTAssertEqual(view.selectedRange(), caret)
@@ -1577,10 +1592,11 @@ final class InboxWindowTests: XCTestCase {
         settings.set(true, forKey: "readerBesideList")
         window.contentViewController = NSHostingController(rootView:
             RootView().environment(mail).defaultAppStorage(settings))
-        window.setContentSize(NSSize(width: 1216, height: 772))
+        window.setContentSize(NSSize(width: 1024, height: 604))
         try await record(window, "split")
         window.appearance = NSAppearance(named: .darkAqua)
         try await record(window, "split-dark")
+        window.setContentSize(NSSize(width: 1216, height: 772))
         window.appearance = NSAppearance(named: .aqua)
         mail.search("filing renewal")
         try await ready { !mail.fetching && mail.rows.count == 1 && mail.messages.last?.threadId == "renewal" }

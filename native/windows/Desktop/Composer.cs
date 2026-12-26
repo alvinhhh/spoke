@@ -4,7 +4,9 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 using Windows.Storage.Pickers;
 
 namespace Spoke.Desktop;
@@ -233,6 +235,13 @@ internal sealed partial class Workspace
         body.FontSize = 16;
         body.Padding = new(0, 12, 0, 4);
         body.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
+        // Keep the focus mark in the margin so the caret and the text never move.
+        space.Margin = new(-8, 0, 0, 0);
+        space.SetBinding(Border.BorderBrushProperty, new Binding
+            { Source = body, Path = new(nameof(Control.Foreground)) });
+        body.GotFocus += (_, _) => space.BorderThickness = new(2, 0, 0, 0);
+        body.LostFocus += (_, _) => space.BorderThickness = new(0);
+        if (draft.ThreadId != null) ReplyCue(form, body, session, account.Signature);
         foreach (var box in new[] { to, cc, bcc }) box.IsSpellCheckEnabled = false;
         copies.Click += (_, _) => { Copies(true); cc.Focus(FocusState.Programmatic); };
         foreach (var button in new[] { original, conversation, copies })
@@ -352,6 +361,7 @@ internal sealed partial class Workspace
             bool detached = draft.ThreadId != null && session.Current.ThreadId == null;
             if (detached)
             {
+                body.PlaceholderText = "";
                 sources.Visibility = Visibility.Collapsed;
                 bar.SecondaryCommands.Remove(handoff);
                 ArrangeComposer();
@@ -409,6 +419,43 @@ internal sealed partial class Workspace
         }
         else ArrangeComposer();
         await ShowTrouble(editing);
+    }
+
+    private static void ReplyCue(Grid form, TextBox body, DraftSession session, string signature)
+    {
+        body.PlaceholderText = "Write a reply";
+        // A signature occupies the same text box. Only the exact initial body has two lines
+        // reserved above it. Keep the hint out of the text, selection and accessibility tree.
+        if (signature.Length == 0) return;
+        var initial = "\n\n-- \n" + signature.ReplaceLineEndings("\n");
+        if (session.Current.Body.ReplaceLineEndings("\n") != initial) return;
+
+        var cue = Theme.Text(body.PlaceholderText, Theme.Secondary);
+        cue.FontSize = body.FontSize;
+        cue.IsHitTestVisible = false;
+        cue.VerticalAlignment = VerticalAlignment.Top;
+        cue.Margin = new(2, body.Padding.Top, 20, 0);
+        cue.TextWrapping = TextWrapping.NoWrap;
+        cue.Visibility = Visibility.Collapsed;
+        AutomationProperties.SetAccessibilityView(cue, AccessibilityView.Raw);
+        Place(form, cue, 6, 0, 3);
+
+        void Ready(object sender, RoutedEventArgs args)
+        {
+            body.Loaded -= Ready;
+            if (body.PlaceholderText.Length == 0 || body.SelectionStart != 0 || body.SelectionLength != 0 ||
+                body.Text.ReplaceLineEndings("\n") != initial || ListScroller(body) is not { VerticalOffset: 0 } scroll) return;
+
+            // A scroll can bring the signature up under the first line even without an edit.
+            cue.Visibility = Visibility.Visible;
+            void Hide() => cue.Visibility = Visibility.Collapsed;
+            body.TextChanging += (_, _) => Hide();
+            body.TextCompositionStarted += (_, _) => Hide();
+            body.SelectionChanged += (_, _) => { if (body.SelectionStart != 0 || body.SelectionLength != 0) Hide(); };
+            scroll.ViewChanging += (_, e) => { if (e.NextView.VerticalOffset > 0) Hide(); };
+            session.Copied += Hide;
+        }
+        body.Loaded += Ready;
     }
 
     // The name that goes out with the message. Only the mailbox's own address has one. Any other address is sent without a name,
@@ -544,6 +591,12 @@ internal sealed partial class Workspace
         reading.Padding = open ? new(16, 0, 16, 0) : new(16, 12, 16, 32);
         // With two areas to write and read in, the frame shows which one the keys move.
         reading.UseSystemFocusVisuals = open || panes;
+        if (open && edge.GetBindingExpression(Shape.FillProperty) == null)
+        {
+            edge.SetBinding(Shape.FillProperty, new Binding
+                { Source = reading, Path = new(nameof(Control.Foreground)) });
+            edge.Opacity = 0.5;
+        }
         if (open) { FitOriginal(); return; }
         (reading.Visibility, edge.Visibility, reading.MaxHeight) = (Visibility.Visible, Visibility.Collapsed, double.PositiveInfinity);
     }

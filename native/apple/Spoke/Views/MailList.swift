@@ -467,8 +467,9 @@ struct ConversationLabel: View, Equatable {
                     if row.count > 1 {
                         Text("\(row.count)").monospacedDigit().font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
                     }
+                    if !large { identity.padding(.leading, 3) }
                     Spacer(minLength: 3)
-                    if !large { identity; indicators }
+                    if !large { indicators.fixedSize() }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     if row.hasDraft == true {
@@ -482,9 +483,23 @@ struct ConversationLabel: View, Equatable {
                 if let match = row.searchMatch, match.hasContext {
                     matchPreview(match, font: .subheadline)
                 } else if previewLines > 0, !row.preview.isEmpty {
-                    Text(verbatim: row.preview)
-                        .lineLimit(min(2, previewLines))
-                        .font(.subheadline).foregroundStyle(MailColor.secondary)
+                    if previewLines == 1 && !large {
+                        let font = NSFont.preferredFont(forTextStyle: .subheadline)
+                        Text(" ").font(Font(font))
+                            .frame(maxWidth: .infinity)
+                            .overlay(alignment: .leading) {
+                                GeometryReader { area in
+                                    Text(verbatim: InboxPreview.fit(row.preview, font: font, width: area.size.width))
+                                        .font(Font(font)).lineLimit(1).foregroundStyle(MailColor.secondary)
+                                }
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(Text(verbatim: row.preview))
+                    } else {
+                        Text(verbatim: row.preview)
+                            .lineLimit(min(2, previewLines))
+                            .font(.subheadline).foregroundStyle(MailColor.secondary)
+                    }
                 }
                 if large { HStack { identity; indicators } }
             }
@@ -603,7 +618,7 @@ struct ConversationLabel: View, Equatable {
 
     @ViewBuilder private var accountName: some View {
         if let account {
-            Text(account.shortName).font(.caption).foregroundStyle(MailColor.secondary)
+            Text(verbatim: account.shortName).font(.caption.weight(.medium)).foregroundStyle(MailColor.read)
                 .lineLimit(large ? nil : 1).truncationMode(.middle)
                 .frame(maxWidth: account.sample || textSize >= .xxLarge ? nil : 105, alignment: .trailing)
         }
@@ -611,9 +626,9 @@ struct ConversationLabel: View, Equatable {
     #else
     @ViewBuilder private var identity: some View {
         if let account {
-            Text(account.shortName).font(.caption).foregroundStyle(MailColor.secondary)
-                .lineLimit(1).truncationMode(.middle).frame(maxWidth: account.sample ? nil : 105, alignment: .leading)
-                .layoutPriority(1)
+            Text(verbatim: account.shortName).font(.system(size: 12, weight: .medium)).foregroundStyle(MailColor.read)
+                .lineLimit(1).truncationMode(.middle).frame(maxWidth: account.sample ? nil : 100, alignment: .leading)
+                .layoutPriority(1).help(account.email)
         }
     }
     #endif

@@ -2,6 +2,29 @@
 import CoreText
 import SwiftUI
 
+/// Fit the excerpt at a natural break. Tail clipping can make an amount
+/// like “400 copies” appear to be “40…” in a narrow reading pane.
+enum InboxPreview {
+    static func fit(_ value: String, font: NSFont, width: CGFloat) -> String {
+        guard !value.isEmpty, width > 0 else { return "" }
+        let style: [NSAttributedString.Key: Any] = [.font: font]
+        let text = NSAttributedString(string: value, attributes: style)
+        if text.size().width <= width { return value }
+        let available = width - ("…" as NSString).size(withAttributes: style).width
+        guard available > 0 else { return "…" }
+        let typesetter = CTTypesetterCreateWithAttributedString(text)
+        let end = CTTypesetterSuggestLineBreak(typesetter, 0, Double(available))
+        let source = value as NSString
+        let suffix = source.substring(from: end)
+        var prefix = source.substring(to: end)
+        // Core Text can fall back to a character break for a long first word.
+        if prefix.last?.isNumber == true, suffix.first?.isNumber == true {
+            while prefix.last?.isNumber == true { prefix.removeLast() }
+        }
+        return prefix.trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+}
+
 /// The list and the full-width reader share their time, sender and subject
 /// positions. Leave more room for the message on small windows.
 struct InboxColumns: Equatable {
@@ -170,7 +193,7 @@ struct ConversationLine {
         }
 
         private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        private static let metadataFont = NSFont.systemFont(ofSize: 11.5)
+        private static let metadataFont = NSFont.systemFont(ofSize: 12, weight: .medium)
         private static let previewFont = NSFont.systemFont(ofSize: 12.5)
         private static let subject = NSFont.systemFont(ofSize: 13.5)
         private static let medium = NSFont.systemFont(ofSize: 13.5, weight: .medium)
@@ -250,7 +273,8 @@ struct ConversationLine {
                 if let result = row.searchMatch, result.hasContext {
                     text = matchedPreview(result, latest: row.date, width: width)
                 } else {
-                    text = NSAttributedString(string: row.preview, attributes: Self.previewStyle)
+                    let value = InboxPreview.fit(row.preview, font: Self.previewFont, width: width)
+                    text = NSAttributedString(string: value, attributes: Self.previewStyle)
                 }
                 let line = CTLineCreateWithAttributedString(text)
                 let fitted = CTLineCreateTruncatedLine(line, Double(width), .end, Self.ellipsis)
@@ -309,7 +333,7 @@ struct ConversationLine {
             let slot: CGFloat = 21
             let marksEnd = bounds.maxX - content.accountWidth
             if let account = content.account, content.accountWidth > 0 {
-                text(account, marksEnd + 8, content.accountWidth - 8, Self.metadataFont, Self.secondary, Self.address)
+                text(account, marksEnd + 8, content.accountWidth - 8, Self.metadataFont, Self.read, Self.address)
             }
             if !content.showTools {
                 func accessory(_ image: NSImage?, offset: CGFloat) {

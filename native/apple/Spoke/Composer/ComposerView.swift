@@ -513,7 +513,8 @@ private struct ComposerContent: View {
                 if let show = host.showOriginal {
                     Button(action: show) { originalLabel.contentShape(Rectangle()) }
                         .buttonStyle(.plain)
-                        .foregroundStyle(MailColor.secondary)
+                        .padding(.leading, host.sample ? 6 : 0)
+                        .foregroundStyle(MailColor.read)
                         .keyboardShortcut("o", modifiers: [.command, .shift])
                         .help(host.replyTarget.map { "Show original from \($0.details(locale)) (⇧⌘O)" }
                               ?? "Show the message this draft replies to (⇧⌘O)")
@@ -593,7 +594,7 @@ private struct ComposerContent: View {
     ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
             Image(systemName: "text.quote").padding(.trailing, 2)
-            if isTitled { Text("Original from").fixedSize() }
+            if isTitled { Text("Replying to").fixedSize() }
             Text(verbatim: target.sender).lineLimit(1).truncationMode(.tail).frame(idealWidth: senderWidth)
             Text(verbatim: "· " + target.time(locale)).fixedSize()
             if showsKeys { originalKeys.fixedSize().padding(.leading, 2) }
@@ -948,8 +949,8 @@ private struct ComposerContent: View {
         let parts = Group {
             Text(verbatim: title ?? "Account not available").textSelection(.enabled)
             if let current, current.label != current.address {
-                Text(verbatim: current.mailbox.map { "through " + $0 } ?? current.label).font(ComposerStyle.detail)
-                    .foregroundStyle(MailColor.secondary)
+                Text(verbatim: current.mailbox.map { "through " + $0 } ?? current.label).font(ComposerStyle.detail.weight(.medium))
+                    .foregroundStyle(MailColor.read)
                     .lineLimit(1).truncationMode(.middle)
             }
         }

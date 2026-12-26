@@ -84,7 +84,8 @@ function Save-Screenshot([string] $Name) {
         'preview'       { Join-Path $ScreenshotFolder 'quote.png' }
         'reply'         { Join-Path $ScreenshotFolder 'quote.png' }
         'earlier-match' { Join-Path $ScreenshotFolder 'matched-price.png' }
-        'matched-price' { Join-Path $ScreenshotFolder 'inbox.png' }
+        'wide-inbox'    { Join-Path $ScreenshotFolder 'split.png' }
+        'matched-price' { Join-Path $ScreenshotFolder 'wide-inbox.png' }
         default         { '' }
     }
     $tries = if ($previous) { 12 } else { 3 }
@@ -95,7 +96,7 @@ function Save-Screenshot([string] $Name) {
             return
         } catch {
             if ($attempt -lt $tries) { Start-Sleep -Milliseconds 250; continue }
-            if ($Name -in 'first-connect','inbox','quote','preview','reply','matched-price','earlier-match') { throw }
+            if ($Name -in 'first-connect','inbox','quote','preview','reply','split','wide-inbox','matched-price','earlier-match') { throw }
             Write-Warning "No screenshot of $Name. $($_.Exception.Message)"
         }
     }
@@ -174,6 +175,9 @@ function Test-ReadingPane {
 }
 
 function Test-EarlierSearchResult {
+    # The reading-pane test maximizes the window. Keep comparing real frames
+    # at identical dimensions, including when the initial window was narrow.
+    Save-Screenshot 'wide-inbox'
     Wait-Until 'the Search control after Undo' $StepSeconds { $script:ui.Press('Search') }
     Wait-Until 'the price of the earlier estimate in search' $StepSeconds {
         $script:ui.SearchQuote($false, $false, $true)
@@ -408,6 +412,9 @@ try {
     Wait-Until 'the sample inbox button' $StepSeconds { $script:ui.Press('Try sample inbox') }
     Assert-SampleInbox $StepSeconds
     Wait-Until 'inbox keyboard shortcuts' $StepSeconds { $script:ui.Shows($button, 'Hide keyboard shortcuts') }
+    Wait-Until 'the command palette outside the overflow menu' $StepSeconds {
+        $script:ui.Shows($button, 'Commands and shortcuts')
+    }
     Wait-Until 'the combined account scope' $StepSeconds {
         $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample'))
     }

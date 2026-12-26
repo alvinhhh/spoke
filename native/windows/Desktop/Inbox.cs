@@ -190,6 +190,7 @@ internal sealed partial class Workspace
     private readonly TextBlock replyHint = Theme.Text("Reply", Theme.Secondary);
     private readonly TextBlock submitLabel = Theme.Text("Results", Theme.Secondary);
     private StackPanel openKey = null!;
+    private Button paletteKey = null!;
 
     private static StackPanel KeyGroup() => new() { Orientation = Orientation.Horizontal, Spacing = 20 };
 
@@ -231,6 +232,12 @@ internal sealed partial class Workspace
         moreKeys.Children.Add(KeyHint("H", "Snooze"));
         moreKeys.Children.Add(KeyHint("Z", "Undo"));
         listKeys.Children.Add(moreKeys);
+        // Keep the command list discoverable when it no longer fits beside the folder.
+        paletteKey = Action("", Palette, quiet: true);
+        paletteKey.Content = KeyHint("Ctrl+K", "Commands");
+        paletteKey.Padding = new(4, 0, 4, 0);
+        Name(paletteKey, "Commands and shortcuts", "Ctrl+K");
+        listKeys.Children.Add(paletteKey);
         editKeys.Children.Add(KeyHint("Enter", "", submitLabel));
         editKeys.Children.Add(KeyHint("Esc", "Close search"));
         resultKeys.Children.Add(KeyHint("Esc", "Close search"));
@@ -365,8 +372,9 @@ internal sealed partial class Workspace
         tools.Visibility = Shown(!searching || units >= 545);
         guide.Margin = new(side, 0, side, 0);
         guide.Visibility = Shown(look.ShowShortcuts && (searching || place == Inbox) && units >= 480);
-        moreKeys.Visibility = Shown(!searching && units >= 650);
-        openKey.Visibility = Shown(!panes && (!searching || units >= 650));
+        moreKeys.Visibility = Shown(!searching && units >= 760);
+        paletteKey.Visibility = Shown(!searching && units < 760);
+        openKey.Visibility = Shown(!panes && units >= (searching ? 650 : 600));
         ShowGuideKeys(searching && HasFocus(search));
         notes.Margin = new(side + 32, 0, side + 16, 0);
         list.Padding = new(side, 0, side, 24);

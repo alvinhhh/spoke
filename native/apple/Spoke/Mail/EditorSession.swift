@@ -6,10 +6,19 @@ struct ReplyTarget: Equatable, Sendable, CustomStringConvertible {
     var description: String { "ReplyTarget(<redacted>)" }
     let key: MailKey
     let newer: Int
+    private let messageId: String
+    private let revision: String
+
+    func matches(_ message: MailMessage) -> Bool {
+        key.accountId == message.accountId && key.threadId == message.threadId &&
+            message.id == messageId && message.revision == revision
+    }
+
     #if os(iOS)
     let earlier: Int
     let boundary: ReplyBoundary
     let excerpt: String
+    let partial: Bool
     let attachmentCount: Int
     let attachmentName: String?
     let preview: ReceivedPreview?
@@ -22,7 +31,10 @@ struct ReplyTarget: Equatable, Sendable, CustomStringConvertible {
     init?(_ message: MailMessage, newer: Int = 0, earlier: Int = 0) {
         self.key = MailKey(accountId: message.accountId, threadId: message.threadId)
         self.newer = newer
+        messageId = message.id
+        revision = message.revision
         #if os(iOS)
+        partial = message.labels.contains("spoke:body-unavailable")
         self.earlier = earlier
         boundary = ReplyBoundary(message)
         attachmentCount = message.attachments.count
@@ -32,9 +44,14 @@ struct ReplyTarget: Equatable, Sendable, CustomStringConvertible {
         } else {
             preview = nil
         }
-        let part = String(message.body.unicodeScalars.prefix(512))
-        let quote = part.visibleText.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        excerpt = String(quote.prefix(240))
+        // Only a preview. Preserve paragraph boundaries without letting
+        // blank lines or a long salutation push all the detail out of view.
+        let prefix = String(message.body.unicodeScalars.prefix(512))
+        let quote = prefix.visibleText.split(whereSeparator: \.isNewline)
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+        let short = String(quote.prefix(240))
+        excerpt = short + (!short.isEmpty && (short != quote || prefix.utf8.count < message.body.utf8.count) ? "…" : "")
         #endif
         let name = Self.line(message.senderName), from = Self.line(message.from)
         guard let sender = name ?? from, message.at > 0 else { return nil }
@@ -126,13 +143,17 @@ final class EditorSession: Identifiable {
 
     func observeReplyChanges(_ changes: MailChange) {
         guard let replyThread, draft.threadId == replyThread,
-              changes.reset || changes.keys.contains(MailKey(accountId: account.id, threadId: replyThread)) else { return }
+              changes.affectsMessages(in: MailKey(accountId: account.id, threadId: replyThread)) else { return }
         replyVersion &+= 1
+        // Do not describe a previously loaded message as the latest, or
+        // offer its attachment, until the parent has been checked again.
+        showTarget(nil)
     }
 
     #if os(macOS)
     var expandedReply = false
     #endif
+    let input = ComposerInput()
     let deviceWriter: DeviceWriting
     /// Only for sample accounts.
     private(set) var endpointWriter: EndpointWriter?
@@ -167,7 +188,8 @@ final class EditorSession: Identifiable {
         do {
             let result = try await readOriginal()
             // A read that began before a change must not replace a later one.
-            if version == replyVersion { showTarget(ReplyTarget(result.message, newer: result.newer, earlier: result.earlier)) }
+            guard version == replyVersion else { throw CancellationError() }
+            showTarget(ReplyTarget(result.message, newer: result.newer, earlier: result.earlier))
             return result
         } catch {
             if version == replyVersion, !Task.isCancelled, !(error is CancellationError) { showTarget(nil) }
@@ -217,6 +239,8 @@ final class EditorSession: Identifiable {
         var rejected = false
     }
     private var recovery: RecoveryWrite?
+    // A picker or text composition may start after the copy has been written.
+    private var primaryCopy: ComposeDraft?
     fileprivate private(set) var recoveryIssue: String?
     fileprivate var canRetryCopy: Bool { recovery != nil }
     private(set) var submitted = false
@@ -413,10 +437,12 @@ final class EditorSession: Identifiable {
         guard !senderUnavailable else { throw MailFailure(code: "senderUnavailable") }
         guard !busy, !inOutbox, snapshot.id == id, snapshot.accountId == account.id,
               snapshot.threadId == replyThread, snapshot.matchesWrite(draft) else { throw MailFailure(code: "conflict") }
+        if let hold = input.hold(for: draft.body) { throw hold }
         guard !snapshot.emptyReply(signature: account.signature) else { throw MailFailure(code: "emptyReply") }
         busy = true
         defer { busy = false }
         try await flush()
+        if let hold = input.hold(for: draft.body) { throw hold }
         guard draft.matchesWrite(snapshot), lastSaved?.matchesWrite(snapshot) == true else {
             throw MailFailure(code: "conflict")
         }
@@ -511,6 +537,7 @@ final class EditorSession: Identifiable {
             failure = recoveryIssue
             return
         }
+        guard discard || readyToLeave() else { return }
         if discard && inOutbox {
             failure = deliveryNotice ?? "Cancel the send before discarding the draft."
             return
@@ -561,6 +588,7 @@ final class EditorSession: Identifiable {
                 } else if !inOutbox && (draft.revision > 0 || lastSaved != nil || unconfirmedSave != nil) {
                     try await flush()
                 }
+                guard discard || readyToLeave() else { return }
                 leave(workspace)
             } catch {
                 if needsRecovery || (discard && (error as? MailFailure)?.code == "conflict") {
@@ -576,36 +604,59 @@ final class EditorSession: Identifiable {
         }
     }
 
+    private func readyToLeave() -> Bool {
+        guard let hold = input.hold(for: draft.body) else { return true }
+        failure = hold.rawValue
+        return false
+    }
+
     private func leave(_ workspace: Workspace) {
+        input.imports.cancel()
         endpointWriter?.close()
         pairedWriter?.close()
         if workspace.editor === self { workspace.closeEditor(id) }
     }
 
     func copyFromPrimary(in workspace: Workspace) {
-        guard senderUnavailable, workspace.editor === self, !busy, !needsRecovery, !inOutbox else { return }
+        guard senderUnavailable, workspace.editor === self, !busy, !needsRecovery, !inOutbox, readyToLeave() else { return }
         let snapshot = draft
+        failure = nil
         busy = true
         cancelSuggestion()
         Task {
             defer { busy = false }
             do {
                 try await flush()
-                guard let revision = lastSaved?.revision, draft.matchesWrite(snapshot), workspace.editor === self else {
-                    throw MailFailure(code: "conflict")
+                guard workspace.editor === self, readyToLeave() else { return }
+                guard let revision = lastSaved?.revision, draft.matchesWrite(snapshot),
+                      snapshot.id == id, snapshot.accountId == account.id, snapshot.threadId == replyThread,
+                      senderUnavailable, !needsRecovery, !inOutbox else {
+                    failure = "The draft changed. Try copying it again."
+                    return
                 }
-                let request = MailRequest(op: "copyFromPrimary", accountId: account.id, draftId: id,
-                                          sender: sender, expectedRevision: revision)
-                let copy: ComposeDraft = try await engine.call(request, lane: .write)
-                let expected = ComposeDraft(id: copy.id, accountId: account.id, threadId: snapshot.threadId,
-                    to: snapshot.to, cc: snapshot.cc, bcc: snapshot.bcc, subject: snapshot.subject,
-                    body: snapshot.body, attachments: snapshot.attachments, revision: 1)
-                guard !copy.id.isEmpty, copy.id != id, copy.matchesWrite(expected) else { throw MailFailure(code: "wrongAccount") }
+                var copy: ComposeDraft
+                if let previous = primaryCopy {
+                    copy = try await draftCall(.init(op: "openDraft", accountId: account.id, draftId: previous.id))
+                    guard copy.matchesWrite(previous) else { throw MailFailure(code: "conflict") }
+                } else {
+                    copy = try await draftCall(.init(op: "copyFromPrimary", accountId: account.id, draftId: id,
+                                                     sender: sender, expectedRevision: revision))
+                    guard !copy.id.isEmpty, copy.id != id, copy.threadId == snapshot.threadId,
+                          copy.matchesWrite(snapshot.recoveredContent(for: copy, revision: 1)) else {
+                        throw MailFailure(code: "wrongAccount")
+                    }
+                    primaryCopy = copy
+                }
+                guard canOpenCopy(of: snapshot, in: workspace) else { return }
                 let from: String = try await engine.call(.init(op: "identity", accountId: account.id, draft: copy))
                 guard from.caseInsensitiveCompare(account.email) == .orderedSame else { throw MailFailure(code: "wrongAccount") }
-                guard workspace.editor === self, snapshot.matchesWrite(draft) else {
-                    failure = "A copy was saved. Your latest edits are still open."
-                    return
+                guard canOpenCopy(of: snapshot, in: workspace) else { return }
+                if !copy.matchesWrite(snapshot.recoveredContent(for: copy, revision: copy.revision)) {
+                    let update = snapshot.recoveredContent(for: copy, revision: copy.revision + 1)
+                    copy = try await draftCall(.init(op: "save", draft: update, expectedRevision: copy.revision))
+                    guard copy.matchesWrite(update) else { throw MailFailure(code: "conflict") }
+                    primaryCopy = copy
+                    guard canOpenCopy(of: snapshot, in: workspace) else { return }
                 }
                 try workspace.replaceEditor(self, copy: copy)
                 endpointWriter?.close()
@@ -614,6 +665,19 @@ final class EditorSession: Identifiable {
                 failure = "Couldn’t open the copy. Check Drafts before trying again."
             }
         }
+    }
+
+    private func canOpenCopy(of snapshot: ComposeDraft, in workspace: Workspace) -> Bool {
+        guard workspace.editor === self else { return false }
+        if let hold = input.hold(for: draft.body) {
+            failure = "A copy was saved. \(hold.rawValue) Retry to update the same copy."
+            return false
+        }
+        guard snapshot.matchesWrite(draft), !needsRecovery, !inOutbox, senderUnavailable else {
+            failure = "A copy was saved. Your latest edits are still open."
+            return false
+        }
+        return true
     }
 
     func saveRecoveryCopy(
@@ -643,8 +707,9 @@ final class EditorSession: Identifiable {
                 } else {
                     guard step.request.draft?.matchesWrite(copy) == true else { throw MailFailure(code: "conflict") }
                 }
-                if draft.matchesWrite(step.source) {
-                    recovery = nil
+                // Keep the idempotent request until the editor can actually close.
+                // A retry must verify this copy before applying any later edits.
+                if draft.matchesWrite(step.source) || input.hold(for: draft.body) != nil {
                     recoveryIssue = nil
                     return copy
                 }
@@ -677,21 +742,30 @@ final class EditorSession: Identifiable {
     }
 
     func resolveConflict(keepCopy: Bool, startNew: Bool = false, in workspace: Workspace) {
-        guard workspace.editor === self, needsRecovery, !busy, !inOutbox else { return }
+        guard workspace.editor === self, needsRecovery, !busy, !inOutbox, readyToLeave() else { return }
         failure = nil
         guard keepCopy else { leave(workspace); return }
-        if startNew { recovery = nil }
         busy = true
         Task {
             defer { busy = false }
             await writer?.value
-            guard workspace.editor === self, needsRecovery, !inOutbox else { return }
+            guard workspace.editor === self, needsRecovery, !inOutbox, readyToLeave() else { return }
+            if startNew, recoveryIssue != nil { recovery = nil }
             do {
                 let copy = try await saveRecoveryCopy { request in
                     guard workspace.editor === self else { throw CancellationError() }
-                    return try await engine.call(request, lane: .write)
+                    return try await draftCall(request)
                 }
-                guard workspace.editor === self else { return }
+                guard workspace.editor === self, needsRecovery, !inOutbox else { return }
+                if let hold = input.hold(for: draft.body) {
+                    failure = "A copy was saved. \(hold.rawValue) Retry to update the same copy."
+                    return
+                }
+                guard recovery?.source.matchesWrite(draft) == true else {
+                    failure = "A copy was saved. Retry to include your latest edits."
+                    return
+                }
+                recovery = nil
                 leave(workspace)
                 workspace.announce(copy.threadId == nil && replyThread != nil
                     ? "Saved as a new message in Drafts. Check Sent before sending." : "Saved a copy in Drafts.")
@@ -904,7 +978,7 @@ struct ComposeHost: View {
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 Divider()
             }
-            ComposerView(draft: $session.draft, identities: [identity], snippets: snippets, signatures: signatures,
+            ComposerView(draft: $session.draft, input: session.input, identities: [identity], snippets: snippets, signatures: signatures,
                          status: session.status, assistance: tools.isEmpty ? .off : assistance,
                          sample: account.sample, configureAssistance: { setup = true }, handoff: offerHandoff,
                          showOriginal: showOriginal, replyTarget: session.replyTarget, reviewConversation: reviewConversation,
@@ -1015,8 +1089,10 @@ struct ComposeHost: View {
                 if session.canRetryCopy {
                     Button("Retry saving the copy") { session.resolveConflict(keepCopy: true, in: workspace) }
                 }
-                Button(session.recoveryIssue == nil ? "Save a copy" : "Save a new copy") {
-                    session.resolveConflict(keepCopy: true, startNew: true, in: workspace)
+                if !session.canRetryCopy || session.recoveryIssue != nil {
+                    Button(session.recoveryIssue == nil ? "Save a copy" : "Save a new copy") {
+                        session.resolveConflict(keepCopy: true, startNew: true, in: workspace)
+                    }
                 }
                 Button("Discard my changes", role: .destructive) { session.resolveConflict(keepCopy: false, in: workspace) }
                 Button("Keep editing", role: .cancel) { session.failure = nil }

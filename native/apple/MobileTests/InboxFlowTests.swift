@@ -175,7 +175,8 @@ final class InboxFlowTests: XCTestCase {
             XCTAssertEqual(source.key, quote)
             XCTAssertTrue(source.excerpt.contains("USD 650"))
             XCTAssertFalse(source.excerpt.contains("USD 800"))
-            XCTAssertFalse(source.excerpt.contains("\n"))
+            XCTAssertTrue(source.excerpt.hasPrefix("Hi Alex,\nA correction"))
+            XCTAssertFalse(source.excerpt.contains("\n\n"))
             XCTAssertFalse(editor.draft.body.contains(source.excerpt))
             XCTAssertFalse(String(describing: source).contains("650"))
             XCTAssertEqual(editor.draft.accountId, "work")
@@ -237,10 +238,19 @@ final class InboxFlowTests: XCTestCase {
             XCTAssertEqual(source.earlier, 1)
             XCTAssertEqual(source.newer, 0)
             XCTAssertEqual(source.boundary, ReplyBoundary(original.message))
+            XCTAssertTrue(source.matches(original.message))
+            XCTAssertFalse(source.partial)
             let route = ReplyReading.earlier(source.boundary)
-            let page = try await editor.conversation(before: route.before)
-            XCTAssertEqual(page.messages.map(\.id), ["q1"])
-            XCTAssertTrue(page.messages[0].body.contains("USD 800"))
+            let page = try await editor.conversation()
+            XCTAssertEqual(page.messages.map(\.id), ["q2", "q1"])
+            XCTAssertTrue(page.messages[0].body.contains("USD 650"))
+            XCTAssertTrue(page.messages[1].body.contains("USD 800"))
+            XCTAssertFalse(source.matches(page.messages[1]))
+            XCTAssertTrue(source.excerpt.contains("Friday?\nMaya"))
+            var position = ReplyPosition()
+            position.start(page, earlierThan: route.earlierThan)
+            XCTAssertEqual(position.visible, "q1")
+            XCTAssertNil(position.before)
             let file = try XCTUnwrap(source.preview)
             XCTAssertEqual(file.name, "print-quote.txt")
             XCTAssertFalse(String(describing: file).contains("print-quote"))
@@ -258,6 +268,20 @@ final class InboxFlowTests: XCTestCase {
                     XCTAssertEqual(error.code, "conflict")
                 }
             }
+            editor.observeReplyChanges(MailChange(keys: [weekend], version: 1, reset: false))
+            XCTAssertEqual(editor.replyTarget, source)
+            editor.observeReplyChanges(MailChange(keys: [quote], version: 2, reset: false, draftMarkersOnly: true))
+            XCTAssertEqual(editor.replyTarget, source)
+            editor.observeReplyChanges(MailChange(keys: [quote], version: 3, reset: false))
+            XCTAssertNil(editor.replyTarget)
+            do {
+                _ = try await editor.previewReceived(file)
+                XCTFail("An unverified reference offered a received file")
+            } catch let error as MailFailure {
+                XCTAssertEqual(error.code, "conflict")
+            }
+            _ = try await editor.original()
+            XCTAssertEqual(editor.replyTarget, source)
             XCTAssertEqual(editor.draft, saved)
             for size in [DynamicTypeSize.large, .accessibility3] {
                 let passage = ReplyExcerpt(target: source, open: {}, review: {}, availableHeight: 610)
@@ -269,6 +293,62 @@ final class InboxFlowTests: XCTestCase {
                 XCTAssertGreaterThan(fit.height, 88)
             }
         }
+    }
+
+    func testHistoryPagingAndReturningToTheDraftUseDifferentAnchors() async throws {
+        try await withInbox { mail, _ in
+            let editor = try await reply(to: quote, in: mail)
+            let page = try await editor.conversation()
+            let current = try XCTUnwrap(page.messages.first)
+            let old = try XCTUnwrap(page.messages.last)
+            var history = ReplyPosition()
+            history.start(page, earlierThan: ReplyBoundary(old))
+            XCTAssertNil(history.visible, "New mail arrived above the target. Start at the latest.")
+            history.visible = old.id
+            history.start(page, earlierThan: nil)
+            XCTAssertEqual(history.visible, old.id, "Returning from the original should preserve the scroll position.")
+            history.older(page)
+            XCTAssertNil(history.before, "There is no further page.")
+
+            let first = ReplyPage(messages: [current], more: true)
+            history.older(first)
+            XCTAssertNil(history.visible)
+            XCTAssertEqual(history.before, ReplyBoundary(current))
+            let second = try await editor.conversation(before: history.before)
+            XCTAssertEqual(second.messages.map(\.id), [old.id])
+            history.newer()
+            XCTAssertEqual(history.visible, current.id)
+            XCTAssertNil(history.before)
+            history.visible = "retired"
+            history.start(page, earlierThan: nil)
+            XCTAssertNil(history.visible)
+        }
+    }
+
+    func testSignatureColorFollowsEditsWithoutChangingTextOrSelection() {
+        let body = "Hello 👋\n\n-- \nKind regards,\nAlex"
+        let view = UITextView()
+        view.font = .preferredFont(forTextStyle: .body)
+        view.text = body
+        let caret = NSRange(location: 2, length: 2)
+        view.selectedRange = caret
+        var edits: [String] = []
+        let coordinator = BodyEditor.Coordinator(handle: BodyEditorHandle()) { edits.append($0) }
+        coordinator.markSignature(in: view)
+        let color: (Int) -> UIColor? = { view.textStorage.attribute(.foregroundColor, at: $0, effectiveRange: nil) as? UIColor }
+        let split = (body as NSString).range(of: "-- ").location
+        XCTAssertNotEqual(color(split - 1), BodySignature.color)
+        XCTAssertEqual(color(split), BodySignature.color)
+        XCTAssertEqual(view.text, body)
+        XCTAssertEqual(view.selectedRange, caret)
+        view.textStorage.replaceCharacters(in: NSRange(location: split, length: 2), with: "P.S.")
+        coordinator.textViewDidChange(view)
+        XCTAssertNotEqual(color(split + 5), BodySignature.color)
+        XCTAssertEqual(edits, [body.replacingOccurrences(of: "--", with: "P.S.")])
+        coordinator.apply(body, to: view)
+        XCTAssertEqual(color(split), BodySignature.color)
+        XCTAssertEqual(view.text, body)
+        XCTAssertEqual(edits.count, 1)
     }
 
     func testOnlyTheLastLocallyCheckedEditCanReplaceAReply() async throws {

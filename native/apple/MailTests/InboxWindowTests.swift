@@ -150,6 +150,10 @@ final class InboxWindowTests: XCTestCase {
         var ordinary = row
         ordinary.searchMatch = nil
         XCTAssertEqual(ordinary.replyLabel, "Reply")
+        ordinary.hasDraft = true
+        XCTAssertEqual(ordinary.replyLabel, "Reply or resume draft")
+        ordinary.searchMatch = match
+        XCTAssertEqual(ordinary.replyLabel, "Reply to latest")
         XCTAssertTrue(match.spoken.contains("earlier message"))
         XCTAssertTrue(match.text.contains("USD 800"))
         XCTAssertTrue(match.context(latest: row.date).hasPrefix("Earlier"))
@@ -623,6 +627,117 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(from, editor.sender)
         try await ready { mail.drafts.count == 2 }
         XCTAssertTrue(mail.outbox.isEmpty)
+        await engine.shutdown()
+    }
+
+    private func seedDraftPages(_ engine: MailEngine) async throws -> [String] {
+        var ids: [String] = []
+        for index in 0...202 {
+            let box = index == 202 ? "personal" : "work"
+            var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: box, mode: .new), lane: .write)
+            draft.body = "Text \(index)"
+            draft.revision = 1
+            try await engine.perform(.init(op: "save", draft: draft))
+            ids.append(draft.id)
+        }
+        return ids
+    }
+
+    func testDraftRefreshKeepsLoadedPagesInEngineOrderAfterEditsAndRemoval() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let ids = try await seedDraftPages(engine)
+        mail.sheet = .drafts
+        try await mail.loadSideLists()
+        XCTAssertEqual(mail.drafts.count, 100)
+        try await mail.nextDrafts()
+        XCTAssertEqual(mail.drafts.count, 200)
+        let second = try XCTUnwrap(mail.drafts.last)
+        let edited = ComposeDraft(id: second.id, accountId: second.accountId, body: "Revised", revision: 2)
+        try await engine.perform(.init(op: "save", draft: edited, expectedRevision: 1))
+        try await mail.loadSideLists { _, _ in
+            XCTFail("Two pages fit in the overview")
+            throw MailFailure(code: "invalid")
+        }
+        let first: DraftPage = try await engine.call(.init(op: "draftRows", limit: 200, includePreview: true))
+        XCTAssertEqual(mail.drafts, first.rows)
+        XCTAssertTrue(mail.moreDrafts)
+        try await mail.nextDrafts()
+        XCTAssertEqual(mail.drafts.count, 203)
+        XCTAssertFalse(mail.moreDrafts)
+        XCTAssertEqual(Set(mail.drafts.map(\.accountId)), ["work", "personal"])
+        XCTAssertEqual(Set(mail.drafts.map(\.id)), Set(ids))
+        let current = try XCTUnwrap(mail.drafts.first { $0.key == second.key })
+        XCTAssertEqual(current.revision, 2)
+        XCTAssertEqual(current.preview, "Revised")
+
+        try await engine.perform(.init(op: "discard", accountId: "work", draftId: ids[0]))
+        try await mail.loadSideLists()
+        let head: DraftPage = try await engine.call(.init(op: "draftRows", limit: 200, includePreview: true))
+        let tail: DraftPage = try await engine.call(.init(op: "draftRows", offset: 200, includePreview: true))
+        XCTAssertEqual(mail.drafts, head.rows + tail.rows)
+        XCTAssertEqual(mail.drafts.count, 202)
+        XCTAssertFalse(mail.drafts.contains { $0.id == ids[0] })
+        XCTAssertEqual(mail.drafts.filter { $0.accountId == "personal" }.map(\.id), [ids[202]])
+        XCTAssertFalse(mail.moreDrafts)
+        try await mail.loadSideLists { engine, request in
+            let page: DraftPage = try await engine.call(request)
+            mail.sheet = nil
+            return page
+        }
+        XCTAssertNil(mail.sheet)
+        XCTAssertTrue(mail.drafts.allSatisfy { $0.preview == nil })
+        try await mail.loadSideLists()
+        XCTAssertEqual(mail.drafts.count, 100)
+        XCTAssertTrue(mail.drafts.allSatisfy { $0.preview == nil })
+        await engine.shutdown()
+    }
+
+    func testDraftRefreshRejectsFailedForeignAndSupersededPages() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let ids = try await seedDraftPages(engine)
+        mail.accountId = "work"
+        mail.sheet = .drafts
+        try await mail.loadSideLists()
+        try await mail.nextDrafts()
+        try await mail.nextDrafts()
+        let original = mail.drafts
+        XCTAssertEqual(original.count, 202)
+        try await engine.perform(.init(op: "discard", accountId: "work", draftId: ids[0]))
+        do {
+            try await mail.loadSideLists { _, request in
+                XCTAssertEqual(request.accountId, "work")
+                XCTAssertEqual(request.offset, 200)
+                XCTAssertEqual(request.limit, 2)
+                XCTAssertEqual(request.includePreview, true)
+                XCTAssertEqual(mail.drafts, original)
+                throw MailFailure(code: "storage")
+            }
+            XCTFail("Expected a failed page")
+        } catch let error as MailFailure { XCTAssertEqual(error.code, "storage") }
+        XCTAssertEqual(mail.drafts, original)
+        XCTAssertFalse(mail.moreDrafts)
+        do {
+            try await mail.loadSideLists { engine, _ in
+                try await engine.call(.init(op: "draftRows", accountId: "personal", includePreview: true))
+            }
+            XCTFail("Expected a scope mismatch")
+        } catch let error as MailFailure { XCTAssertEqual(error.code, "wrongAccount") }
+        XCTAssertEqual(mail.drafts, original)
+        try await mail.loadSideLists { engine, request in
+            let stale: DraftPage = try await engine.call(request)
+            try await engine.perform(.init(op: "discard", accountId: "work", draftId: ids[1]))
+            try await mail.loadSideLists()
+            return stale
+        }
+        let latest: DraftPage = try await engine.call(.init(op: "draftRows", accountId: "work", limit: 200, includePreview: true))
+        XCTAssertEqual(mail.drafts, latest.rows)
+        XCTAssertFalse(mail.moreDrafts)
         await engine.shutdown()
     }
 

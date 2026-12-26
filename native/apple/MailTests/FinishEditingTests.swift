@@ -1,5 +1,6 @@
 #if os(macOS)
 import XCTest
+import SwiftUI
 import Observation
 @testable import Spoke
 
@@ -120,6 +121,49 @@ final class FinishEditingTests: XCTestCase {
             XCTAssertFalse(session.submitted)
             let queued: [MailQueue] = try await engine.call(.init(op: "outbox", accountId: "work"))
             XCTAssertFalse(queued.contains { $0.draftId == session.id })
+        }
+    }
+
+    func testCloseAndQuitKeepTheReplyOpenUntilTheSelectedFileIsSaved() async throws {
+        try await withMail { mail, engine in
+            let session = try await reply(in: mail, engine)
+            let input = session.input
+            let editor = DraftEditor(identity: DraftIdentity(session.draft),
+                                     draft: Binding(get: { session.draft }, set: { session.draft = $0 }),
+                                     autosave: session.autosave)
+            let (permission, release) = AsyncStream<Void>.makeStream()
+            defer { release.finish() }
+            input.imports.start([URL(fileURLWithPath: "/proof.txt")], into: editor, limit: 100) { _, _, _ in
+                for await _ in permission { break }
+                return ComposeAttachment(name: "proof.txt", mime: "text/plain", data: "aGk=")
+            } onFailure: { XCTFail($0) }
+            editor.apply { $0.body = "Please check the attached proof." }
+            session.finish(discard: false, in: mail)
+            XCTAssertEqual(session.failure, ComposerInput.Hold.files.rawValue)
+            let blocked = await mail.finishEditing()
+            XCTAssertEqual(blocked, .pendingInput(.files))
+            do {
+                try await session.queue(session.draft) { _ in
+                    XCTFail("A draft with a pending attachment reached the send queue")
+                    throw MailFailure(code: "invalid")
+                }
+                XCTFail("A draft with a pending attachment was queued")
+            } catch let hold as ComposerInput.Hold {
+                XCTAssertEqual(hold, .files)
+            }
+            XCTAssertTrue(mail.editor === session)
+            XCTAssertFalse(session.busy)
+            release.yield()
+            await wait { !input.imports.isLoading }
+            XCTAssertNil(input.hold(for: session.draft.body))
+            session.finish(discard: false, in: mail)
+            await wait { mail.editor == nil }
+            let saved = await stored(session)
+            XCTAssertEqual(saved?.accountId, "work")
+            XCTAssertEqual(saved?.body, "Please check the attached proof.")
+            XCTAssertEqual(saved?.attachments.first?.name, "proof.txt")
+            XCTAssertEqual(saved?.attachments.first?.data, "aGk=")
+            XCTAssertFalse(session.inOutbox)
         }
     }
 

@@ -752,6 +752,12 @@ struct MessageCard: View {
     var showsAttachments = true
     var latestInReader = false
     var identifyLatest = false
+    var identifyEarlier = false
+    var replyTarget = false
+    private var positionLabel: String {
+        if replyTarget && identifyEarlier { return "Replying to this message" }
+        return identifyLatest ? "Latest" : "Earlier"
+    }
     var searchHit: NSRange? = nil
     var onward: SearchJump? = nil
     var collapse: (() -> Void)? = nil
@@ -790,10 +796,11 @@ struct MessageCard: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("From \(record.sender), \(record.from)")
+            .accessibilityAddTraits(.isHeader)
             .accessibilityHint(showDetails ? "Hide message details" : "Show message details")
-            if identifyLatest {
+            if identifyLatest || identifyEarlier {
                 Spacer(minLength: 10)
-                Text("Latest").font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
+                Text(verbatim: positionLabel).font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
             }
         }
         .padding(.leading, columns.time - columns.subject)
@@ -826,8 +833,8 @@ struct MessageCard: View {
 
     @ViewBuilder private var timing: some View {
         let time = MessageTime(date: record.date)
-        if identifyLatest {
-            let title = Text("Latest").font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
+        if identifyLatest || identifyEarlier {
+            let title = Text(verbatim: positionLabel).font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
             #if os(iOS)
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) { title; time }
@@ -888,6 +895,7 @@ struct MessageCard: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("From \(record.sender), \(record.from)")
+            .accessibilityAddTraits(.isHeader)
             .accessibilityHint(showDetails ? "Hide message details" : "Show message details")
             Spacer(minLength: 0)
             if inlineTime { timing }

@@ -120,6 +120,8 @@ final class Workspace {
     var moreDrafts = false
     var delivery: [String: DeliveryIssues] = [:]
     @ObservationIgnored private var sideGeneration = 0
+    @ObservationIgnored private var draftLoadGeneration: Int?
+    private static let maxDraftOffset = 10_000
     var outbox: [MailQueue] = []
     var notice: Notice?
     var failure: String?
@@ -1116,7 +1118,9 @@ final class Workspace {
 }
 
 extension Workspace {
-    func loadSideLists() async throws {
+    func loadSideLists(
+        readPage: @MainActor (MailEngine, MailRequest) async throws -> DraftPage = { try await $0.call($1) }
+    ) async throws {
         guard let engine else { return }
         let scope = accountId
         let mailbox = listAccount
@@ -1124,14 +1128,40 @@ extension Workspace {
         let all = accounts.map(\.id)
         sideGeneration += 1
         let generation = sideGeneration
+        draftLoadGeneration = generation
+        defer { if draftLoadGeneration == generation { draftLoadGeneration = nil } }
+        func current() -> Bool {
+            engine === self.engine && scope == accountId && mailbox == listAccount && previews == showingExcerpts
+                && accounts.map(\.id) == all && generation == sideGeneration
+        }
+
+        // The overview and draftRows both default to 100 and accept at most 200.
+        let target = previews ? max(100, drafts.count) : 100
         let overview: MailboxOverview = try await engine.call(.init(
-            op: "mailboxOverview", accountId: mailbox, includePreview: previews
+            op: "mailboxOverview", accountId: mailbox, limit: min(target, 200), includePreview: previews
         ))
-        guard engine === self.engine, scope == accountId, mailbox == listAccount, previews == showingExcerpts,
-              accounts.map(\.id) == all, generation == sideGeneration else { return }
+        guard current() else { return }
         try overview.validate(scope: mailbox, accounts: all, previews: previews)
-        if overview.drafts.rows != drafts { drafts = overview.drafts.rows }
-        moreDrafts = overview.drafts.more
+        var rows = overview.drafts.rows
+        var more = overview.drafts.more
+        // Keep the previous window intact until every page has arrived.
+        while previews && more && rows.count < target {
+            let page = try await readPage(engine, .init(
+                op: "draftRows", accountId: mailbox, limit: min(target - rows.count, 200),
+                offset: rows.count, includePreview: true
+            ))
+            guard current() else { return }
+            guard page.rows.allSatisfy({ overview.delivery[$0.accountId] != nil }) else {
+                throw MailFailure(code: "wrongAccount")
+            }
+            guard !page.rows.isEmpty || !page.more else { throw MailFailure(code: "conflict") }
+            rows.append(contentsOf: page.rows)
+            more = page.more
+        }
+        guard Set(rows.map(\.key)).count == rows.count else { throw MailFailure(code: "conflict") }
+        if rows != drafts { drafts = rows }
+        let canLoadMore = more && rows.count <= Self.maxDraftOffset
+        if moreDrafts != canLoadMore { moreDrafts = canLoadMore }
         if delivery != overview.delivery { delivery = overview.delivery }
         let queued = overview.outbox.sorted { $0.due < $1.due }
         if queued != outbox { outbox = queued }
@@ -1139,16 +1169,22 @@ extension Workspace {
     }
 
     func nextDrafts() async throws {
-        guard let engine, showingExcerpts, moreDrafts else { return }
+        guard let engine, showingExcerpts, moreDrafts, draftLoadGeneration != sideGeneration else { return }
         let generation = sideGeneration
+        draftLoadGeneration = generation
+        defer { if draftLoadGeneration == generation { draftLoadGeneration = nil } }
         let offset = drafts.count
         let mailbox = listAccount
+        let all = accounts.map(\.id)
         let page: DraftPage = try await engine.call(.init(op: "draftRows", accountId: mailbox, offset: offset, includePreview: true))
         guard engine === self.engine, showingExcerpts, mailbox == listAccount,
-              generation == sideGeneration, offset == drafts.count else { return }
-        let existing = Set(drafts.map(\.key))
-        drafts.append(contentsOf: page.rows.filter { !existing.contains($0.key) })
-        moreDrafts = page.more && drafts.count > offset
+              accounts.map(\.id) == all, generation == sideGeneration, offset == drafts.count else { return }
+        guard page.rows.allSatisfy({ all.contains($0.accountId) && (mailbox == nil || mailbox == $0.accountId) }) else {
+            throw MailFailure(code: "wrongAccount")
+        }
+        var existing = Set(drafts.map(\.key))
+        drafts.append(contentsOf: page.rows.filter { existing.insert($0.key).inserted })
+        moreDrafts = page.more && drafts.count > offset && drafts.count <= Self.maxDraftOffset
     }
 
     func present(_ row: MailDraftRow) async throws {
@@ -1176,7 +1212,7 @@ extension Workspace {
         editor?.observeReplyChanges(delta)
         if delta.reset || accountId == nil || delta.keys.contains(where: { $0.accountId == accountId }) {
             refreshVisiblePage()
-            if let key = selection, delta.reset || delta.keys.contains(key) {
+            if let key = selection, delta.affectsMessages(in: key) {
                 // A page that arrived during the first read still counts.
                 // Coalesce updates without repeatedly cancelling an open.
                 if pendingRead == key { refreshAfterRead = key }

@@ -84,7 +84,10 @@ struct MailRow: Codable, Hashable, Identifiable, Sendable {
     var category, reason, folder: String
     var hasDraft: Bool? = nil
     var searchMatch: SearchMatch? = nil
-    var replyLabel: String { searchMatch?.earlier == true ? "Reply to latest" : "Reply" }
+    var replyLabel: String {
+        if searchMatch?.earlier == true { return "Reply to latest" }
+        return hasDraft == true ? "Reply or resume draft" : "Reply"
+    }
     var id: MailKey { MailKey(accountId: accountId, threadId: threadId) }
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
 }
@@ -159,7 +162,16 @@ struct MailPage: Decodable, Sendable {
     let version: UInt64
 }
 struct MailReceipt: Decodable, Sendable { let receipt: String; let changed: Int }
-struct MailChange: Decodable, Sendable { let keys: [MailKey]; let version: UInt64; let reset: Bool }
+struct MailChange: Decodable, Sendable {
+    let keys: [MailKey]
+    let version: UInt64
+    let reset: Bool
+    var draftMarkersOnly: Bool? = nil
+
+    func affectsMessages(in key: MailKey) -> Bool {
+        reset || (draftMarkersOnly != true && keys.contains(key))
+    }
+}
 struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
     let draftId, accountId, subject, state, ticket: String
     let due: Int64

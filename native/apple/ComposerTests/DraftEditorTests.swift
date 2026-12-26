@@ -146,6 +146,25 @@ final class AttachmentImportTests: XCTestCase {
         XCTAssertEqual(host.saved.map(\.revision), [1, 2, 3])
     }
 
+    func testConcurrentBatchesCannotSpendTheSameRemainingBytesTwice() async {
+        for name in ["one.txt", "two.txt"] {
+            let gate = gate
+            imports.start([URL(fileURLWithPath: "/" + name)], into: host.editor, limit: 3) { url, room, _ in
+                XCTAssertEqual(room, 3)
+                await gate.pass()
+                return ComposeAttachment(name: url.lastPathComponent, mime: "text/plain", data: "aGk=")
+            } onFailure: { self.failures.append($0) }
+        }
+        await waitForStart(2)
+        await gate.open()
+        await gate.open()
+        await wait { !imports.isLoading }
+        XCTAssertEqual(host.saved.count, 1)
+        XCTAssertEqual(host.draft.attachments.count, 1)
+        XCTAssertEqual(failures.count, 1)
+        XCTAssertTrue(failures.first?.contains("limit") == true)
+    }
+
     func testAFileNeverLandsInAnotherDraftOrAccount() async {
         for other in [
             ComposeDraft(id: "personal", accountId: "personal"), ComposeDraft(id: "d", accountId: "personal"),
@@ -175,6 +194,31 @@ final class AttachmentImportTests: XCTestCase {
         XCTAssertTrue(host.saved.isEmpty, "A save here would bring a discarded draft back")
         let started = await gate.started
         XCTAssertEqual(started, 1)
+    }
+
+    func testCancelReportsEarlierFailuresBeforeTheCurrentReadReturns() async {
+        start(["missing.txt", "denied.txt", "pending.txt"], failing: true)
+        for count in 1...2 {
+            await waitForStart(count)
+            await gate.open()
+        }
+        await waitForStart(3)
+        imports.cancel()
+        imports.cancel()
+        XCTAssertEqual(failures, ["“missing.txt” could not be read. “denied.txt” could not be read."])
+        XCTAssertFalse(imports.isLoading)
+        await gate.open()
+    }
+
+    func testCancelDoesNotReportEarlierFailuresToAnotherDraft() async {
+        start(["missing.txt", "pending.txt"], failing: true)
+        await waitForStart(1)
+        await gate.open()
+        await waitForStart(2)
+        host.draft = ComposeDraft(id: "other", accountId: "work")
+        imports.cancel()
+        XCTAssertTrue(failures.isEmpty)
+        await gate.open()
     }
 
     func testFailuresAreReportedOnlyForTheOpenDraft() async {

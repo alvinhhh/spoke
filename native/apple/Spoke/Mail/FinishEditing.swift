@@ -6,6 +6,7 @@ enum EditingOutcome: Equatable {
     case editFailed
     /// The open draft isn't in the local store.
     case draftFailed
+    case pendingInput(ComposerInput.Hold)
     /// The store hasn't answered yet.
     case slow
 }
@@ -23,14 +24,37 @@ extension Workspace {
                 do { try await Task.sleep(for: .milliseconds(20)) } catch { return .slow }
                 continue
             }
-            guard !session.submitted, !session.inOutbox, session.draft.revision > 0 else { return outcome }
+            guard !session.submitted, !session.inOutbox else { return outcome }
+            #if os(macOS)
+            if let hold = session.input.hold(for: session.draft.body) { return .pendingInput(hold) }
+            #else
+            // Retain the background task while a chosen file is being read.
+            // Flush any autosaved edits before waiting for the next revision.
+            if session.input.imports.isLoading {
+                let revision = session.draft.revision
+                if revision > 0 { try? await session.flush() }
+                while editor === session, !session.busy, session.input.imports.isLoading,
+                      session.draft.revision == revision {
+                    do { try await Task.sleep(for: .milliseconds(100)) } catch { return .slow }
+                }
+                continue
+            }
+            #endif
+            guard session.draft.revision > 0 else { return outcome }
             let revision = session.draft.revision
             do {
                 try await session.flush()
                 // Saving yields to the main actor. An edit, send or replacement
                 // composer accepted meanwhile needs its own chance to finish.
                 if editor === session, !session.busy, !hasPendingEdits,
-                   session.draft.revision == revision { return outcome }
+                   session.draft.revision == revision {
+                    #if os(macOS)
+                    if let hold = session.input.hold(for: session.draft.body) { return .pendingInput(hold) }
+                    #else
+                    if session.input.imports.isLoading { continue }
+                    #endif
+                    return outcome
+                }
             } catch {
                 if editor !== session || session.busy { continue }
                 guard !session.needsRecovery, session.draft.revision != revision else { return .draftFailed }
@@ -135,6 +159,8 @@ private extension Workspace {
             let text = "An inbox change couldn’t be saved. Check the conversation and try again."
             if let editor { editor.failure = text }
             else if failure == nil { failure = text }
+        case .pendingInput(let hold):
+            editor?.failure = hold.rawValue
         case .draftFailed:
             editor?.failure = editor?.needsRecovery == true
                 ? "The draft changed elsewhere. Save a copy to keep your version, then quit again."

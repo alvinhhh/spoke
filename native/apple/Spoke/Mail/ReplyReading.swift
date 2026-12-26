@@ -4,7 +4,7 @@ enum ReplyReading: Hashable, Identifiable {
     case original, conversation, earlier(ReplyBoundary)
     var id: Self { self }
 
-    var before: ReplyBoundary? {
+    var earlierThan: ReplyBoundary? {
         if case let .earlier(boundary) = self { return boundary }
         return nil
     }
@@ -93,29 +93,32 @@ struct ReplyReader: View {
     let session: EditorSession
     @State var mode: ReplyReading
     @Environment(\.dismiss) private var dismiss
-    @State private var source: EditorSession.ReplySource?
+    @State private var source: (version: UInt64, value: EditorSession.ReplySource)?
+    @State private var returning = false
     @State private var failure: ReplyReadFailure?
     @State private var retry = 0
+    @State private var position = ReplyPosition()
 
     var body: some View {
-        SheetFrame(mode == .original ? "Original message" : "Conversation", done: { dismiss() }) {
+        SheetFrame(mode == .original ? "Original message" : "Conversation",
+                   doneTitle: "Back to draft", done: { dismiss() }) {
             switch mode {
-            case .original: original
-            case .conversation, .earlier:
-                ReplyConversation(session: session, before: mode.before)
-                    .safeAreaInset(edge: .top, spacing: 0) {
-                        HStack {
-                            Button("Show original") { mode = .original }
-                                .buttonStyle(.borderless).touchTarget()
-                                .accessibilityHint("The message being answered")
-                            Spacer()
-                            Text("Newest first").foregroundStyle(MailColor.secondary)
-                        }
-                        .font(.callout)
-                        .padding(.horizontal, 18).padding(.vertical, 6)
-                        .background(MailColor.paper)
-                        .overlay(alignment: .bottom) { Divider() }
+            case .original:
+                VStack(spacing: 0) {
+                    if returning {
+                        Button("Back to conversation") { mode = .conversation }
+                            .buttonStyle(.borderless).touchTarget()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18).padding(.vertical, 4)
+                        Divider()
                     }
+                    original.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            case .conversation, .earlier:
+                ReplyConversation(session: session, earlierThan: mode.earlierThan, position: $position) {
+                    returning = true
+                    mode = .original
+                }
             }
         }
         .background(MailColor.paper)
@@ -123,17 +126,21 @@ struct ReplyReader: View {
 
     private var original: some View {
         Group {
-            if let source {
+            if let snapshot = source, snapshot.version == session.replyVersion {
+                let source = snapshot.value
                 let message = source.message
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         if source.newer > 0 {
-                            NewerMail(count: source.newer) { mode = .conversation }
+                            NewerMail(count: source.newer) {
+                                position = ReplyPosition()
+                                mode = .conversation
+                            }
                         }
                         Text(verbatim: message.subject.isEmpty ? "(No subject)" : message.subject)
                             .font(.title3.weight(.semibold))
-                        MessageCard(record: message)
-                        if source.newer == 0 {
+                        MessageCard(record: message, identifyLatest: source.newer == 0, identifyEarlier: source.newer > 0)
+                        if source.newer == 0 && !returning {
                             Button("Review conversation") { mode = .conversation }
                                 .buttonStyle(.borderless).padding(.top, 8)
                         }
@@ -146,9 +153,9 @@ struct ReplyReader: View {
             } else if let failure {
                 VStack(spacing: 15) {
                     Text(failure.message).foregroundStyle(MailColor.secondary)
-                    if failure.canReview {
+                    if failure.canReview && !returning {
                         Button("Review conversation") { mode = .conversation }
-                    } else {
+                    } else if !failure.canReview {
                         Button("Try again") { retry += 1 }
                     }
                 }.padding()
@@ -157,13 +164,17 @@ struct ReplyReader: View {
             }
         }
         .task(id: [session.replyVersion, UInt64(retry)]) {
+            let version = session.replyVersion
             failure = nil
             do {
-                source = try await session.original()
+                let result = try await session.original()
+                try Task.checkCancellation()
+                guard version == session.replyVersion else { return }
+                source = (version, result)
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, version == session.replyVersion else { return }
                 source = nil
                 failure = ReplyReadFailure(error)
             }
@@ -185,21 +196,65 @@ struct NewerMail: View {
     }
 }
 
+/// A page cursor is the last message on the preceding page. Keep only these
+/// keys and the last visible message, so switching to the original needs no
+/// second in-memory copy of the conversation.
+struct ReplyPosition {
+    private(set) var cursors: [ReplyBoundary] = []
+    var visible: String?
+    var before: ReplyBoundary? { cursors.last }
+
+    mutating func older(_ page: ReplyPage) {
+        guard page.more, let last = page.messages.last else { return }
+        cursors.append(ReplyBoundary(last))
+        visible = nil
+    }
+
+    mutating func newer() {
+        guard let previous = cursors.popLast() else { return }
+        visible = previous.id
+    }
+
+    mutating func start(_ page: ReplyPage, earlierThan target: ReplyBoundary?) {
+        if let visible, page.messages.contains(where: { $0.id == visible }) { return }
+        visible = nil
+        // Keep the original in this page so a short exchange fits on one
+        // screen. Never use an earlier-message shortcut after a new arrival.
+        if before == nil, let target, let first = page.messages.first, ReplyBoundary(first) == target {
+            visible = page.messages.dropFirst().first?.id
+        }
+    }
+}
+
 private struct ReplyConversation: View {
     let session: EditorSession
+    let earlierThan: ReplyBoundary?
+    @Binding var position: ReplyPosition
+    let showOriginal: () -> Void
     @State private var page: ReplyPage?
     @State private var failure: String?
     @State private var version: UInt64?
-    @State private var path: [ReplyBoundary] = []
     @State private var attempt = 0
-
-    init(session: EditorSession, before: ReplyBoundary?) {
-        self.session = session
-        _path = State(initialValue: before.map { [$0] } ?? [])
-    }
+    @State private var restart = false
 
     var body: some View {
         VStack(spacing: 0) {
+            HStack {
+                Button("Show original", action: showOriginal)
+                    .accessibilityHint("The message being answered")
+                    .touchTarget()
+                Spacer()
+                if version == session.replyVersion, position.before != nil {
+                    Button("Newer messages") {
+                        position.newer()
+                        load()
+                    }.touchTarget()
+                }
+            }
+            .buttonStyle(.borderless)
+            .font(.callout)
+            .padding(.horizontal, 18).padding(.vertical, 4)
+            Divider()
             if let version, version != session.replyVersion {
                 Button("Conversation changed. Show latest messages", action: reload)
                     .buttonStyle(.borderless).padding(10)
@@ -210,25 +265,34 @@ private struct ReplyConversation: View {
             } else if let failure {
                 VStack(spacing: 15) {
                     Text(failure).foregroundStyle(MailColor.secondary)
-                    Button("Try again", action: reload)
-                }.padding()
+                    Button(restart ? "Show latest messages" : "Try again") {
+                        if restart { reload() } else { load() }
+                    }.touchTarget()
+                }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ProgressView("Opening conversation…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .task(id: attempt) {
             let start = session.replyVersion
             do {
-                let result = try await session.conversation(before: path.last)
+                let result = try await session.conversation(before: position.before)
+                try Task.checkCancellation()
                 version = start
+                position.start(result, earlierThan: attempt == 0 ? earlierThan : nil)
                 page = result
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
                 switch (error as? MailFailure)?.code {
-                case "unavailable": failure = "No messages are available on this device."
-                case "conflict": failure = "The conversation changed. Reload to see the latest messages."
+                case "unavailable":
+                    restart = position.before != nil
+                    failure = "No messages are available on this device."
+                case "conflict":
+                    restart = true
+                    failure = "The conversation changed."
                 default: failure = "Couldn’t open the conversation."
                 }
             }
@@ -239,39 +303,49 @@ private struct ReplyConversation: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
                 ForEach(Array(page.messages.enumerated()), id: \.element.id) { index, message in
-                    if index != 0 { Divider() }
-                    if index == 0 || page.messages[index - 1].subject != message.subject {
-                        Text(verbatim: message.subject.isEmpty ? "(No subject)" : message.subject)
-                            .font(.headline).accessibilityAddTraits(.isHeader)
+                    VStack(alignment: .leading, spacing: 10) {
+                        if index != 0 { Divider() }
+                        if index == 0 || page.messages[index - 1].subject != message.subject {
+                            Text(verbatim: message.subject.isEmpty ? "(No subject)" : message.subject)
+                                .font(.headline).accessibilityAddTraits(.isHeader)
+                        }
+                        let first = index == 0 && position.before == nil
+                        let parent = version == session.replyVersion && session.replyTarget?.matches(message) == true
+                        MessageCard(record: message, identifyLatest: first && version == session.replyVersion,
+                                    identifyEarlier: !first, replyTarget: parent)
                     }
-                    MessageCard(record: message)
+                    // Keep insets inside each scroll target. Jumping to an earlier
+                    // message can scroll past padding on the surrounding stack.
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.top, index == 0 ? 20 : 0)
+                    .padding(.bottom, index == page.messages.count - 1 ? 20 : 0)
+                    .id(message.id)
                 }
             }
+            .scrollTargetLayout()
             .textSelection(.enabled)
-            .frame(maxWidth: 620, alignment: .leading)
+            .frame(maxWidth: 660, alignment: .leading)
             .frame(maxWidth: .infinity)
-            .padding(20)
         }
+        .scrollPosition(id: $position.visible, anchor: .top)
         .id(attempt)
+        .onAppear {
+            if attempt > 0, let first = page.messages.first, let last = page.messages.last {
+                let range = first.id == last.id ? first.date.formatted() :
+                    first.date.formatted() + " to " + last.date.formatted()
+                AccessibilityNotification.Announcement("Conversation, " + range).post()
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if version == session.replyVersion, !path.isEmpty || page.more {
-                HStack {
-                    if !path.isEmpty {
-                        Button("Newer messages") {
-                            path.removeLast()
-                            load()
-                        }
-                    }
-                    Spacer()
-                    if page.more, let last = page.messages.last {
-                        Button("Older messages") {
-                            path.append(ReplyBoundary(last))
-                            load()
-                        }
-                    }
+            if version == session.replyVersion && page.more {
+                Button("Older messages") {
+                    position.older(page)
+                    load()
                 }
-                .buttonStyle(.borderless)
-                .padding(14)
+                .buttonStyle(.borderless).touchTarget()
+                .frame(maxWidth: .infinity)
+                .padding(8)
                 .background(MailColor.paper)
                 .overlay(alignment: .top) { Divider() }
             }
@@ -279,13 +353,14 @@ private struct ReplyConversation: View {
     }
 
     private func reload() {
-        path = []
+        position = ReplyPosition()
         load()
     }
 
     private func load() {
         page = nil
         failure = nil
+        restart = false
         version = nil
         attempt += 1
     }
@@ -311,28 +386,42 @@ struct ReplyExcerpt: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.locale) private var locale
     @State private var preview: ReceivedPreview?
+    @State private var openAfterPreview = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: open) {
                 VStack(alignment: .leading, spacing: 5) {
-                    let layout = typeSize.isAccessibilitySize
-                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
-                        : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
-                    layout {
-                        Text(verbatim: "Message from \u{2068}\(target.sender)\u{2069}")
-                            .fontWeight(.medium).foregroundStyle(MailColor.ink)
+                    let lead = target.newer == 0 ? "Latest from " : "Replying to "
+                    let sender = Text(verbatim: lead + "\u{2068}\(target.sender)\u{2069}")
+                        .fontWeight(.medium).foregroundStyle(MailColor.ink)
+                    let time = HStack(spacing: 6) {
+                        Text(verbatim: target.time(locale)).monospacedDigit()
+                        Image(systemName: "chevron.forward").imageScale(.small).accessibilityHidden(true)
+                    }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            sender.fixedSize(horizontal: true, vertical: false)
+                            Spacer(minLength: 0)
+                            time.fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            sender.lineLimit(typeSize.isAccessibilitySize ? 3 : 2)
+                            time
+                        }
+                    }
+                    if let address = target.address {
+                        Text(verbatim: "\u{2068}\(address)\u{2069}")
                             .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        HStack(spacing: 6) {
-                            Text(verbatim: target.time(locale)).monospacedDigit()
-                            Image(systemName: "chevron.forward").imageScale(.small).accessibilityHidden(true)
-                        }.layoutPriority(1)
+                            .truncationMode(.middle)
+                    }
+                    if target.partial {
+                        Text("Part of this message is unavailable.").font(.subheadline.weight(.medium))
                     }
                     if !target.excerpt.isEmpty {
                         Text(verbatim: target.excerpt)
                             .font(.subheadline)
-                            .lineLimit(typeSize.isAccessibilitySize ? 2 : (availableHeight < 540 ? 3 : 6))
+                            .lineLimit(typeSize.isAccessibilitySize ? 2 : (availableHeight < 540 ? 3 : 8))
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
@@ -358,8 +447,18 @@ struct ReplyExcerpt: View {
         .padding(.leading, 12)
         .overlay(alignment: .leading) { Rectangle().fill(MailColor.secondary.opacity(0.5)).frame(width: 2) }
         .fixedSize(horizontal: false, vertical: true)
-        .sheet(item: $preview) { file in
-            if let session { ReceivedPreviewSheet(file: file, session: session) }
+        .sheet(item: $preview, onDismiss: {
+            if openAfterPreview {
+                openAfterPreview = false
+                open()
+            }
+        }) { file in
+            if let session {
+                ReceivedPreviewSheet(file: file, session: session) {
+                    openAfterPreview = true
+                    preview = nil
+                }
+            }
         }
     }
 
@@ -377,6 +476,7 @@ struct ReplyExcerpt: View {
                 .frame(minHeight: 44).contentShape(Rectangle())
             }
             .accessibilityLabel(Text(verbatim: (file == nil ? "Show " : "Preview ") + name))
+            .accessibilityHint(file == nil ? "Show attachments in the original message" : "Preview the received file")
             .accessibilityIdentifier("compose.receivedFile")
         }
         if let review, target.newer > 0 || target.earlier > 0 {
@@ -403,6 +503,7 @@ struct ReplyExcerpt: View {
 private struct ReceivedPreviewSheet: View {
     let file: ReceivedPreview
     let session: EditorSession
+    let showOriginal: () -> Void
     @State private var text: String?
     @State private var failed = false
     @Environment(\.dismiss) private var dismiss
@@ -414,8 +515,10 @@ private struct ReceivedPreviewSheet: View {
             } else {
                 SheetFrame(file.name, done: { dismiss() }) {
                     if failed || session.replyTarget?.preview != file {
-                        Text("Can’t preview this file. Open the original message to check the attachment.")
-                            .padding()
+                        VStack(spacing: 12) {
+                            Text("Can’t preview this file.").foregroundStyle(MailColor.secondary)
+                            Button("Show original", action: showOriginal).touchTarget()
+                        }.padding()
                     } else {
                         ProgressView("Opening attachment…")
                     }

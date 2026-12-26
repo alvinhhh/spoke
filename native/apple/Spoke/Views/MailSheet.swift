@@ -2,10 +2,12 @@ import SwiftUI
 
 struct SheetFrame<Content: View>: View {
     let title: String
+    let doneTitle: String
     let done: () -> Void
     let content: Content
-    init(_ title: String, done: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+    init(_ title: String, doneTitle: String = "Done", done: @escaping () -> Void, @ViewBuilder content: () -> Content) {
         self.title = title
+        self.doneTitle = doneTitle
         self.done = done
         self.content = content()
     }
@@ -14,7 +16,7 @@ struct SheetFrame<Content: View>: View {
             HStack {
                 Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button("Done", action: done)
+                Button(doneTitle, action: done)
                     .buttonStyle(.borderless).foregroundStyle(MailColor.ink)
                     .keyboardShortcut(.cancelAction).touchTarget()
             }.padding(17)

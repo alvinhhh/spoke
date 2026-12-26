@@ -1,10 +1,30 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Kept by the editing session so a window close, keyboard shortcut and
+/// application quit can all check the same input before saving.
+@MainActor
+final class ComposerInput {
+    enum Hold: String, LocalizedError {
+        case files = "Wait for files to finish or cancel the import."
+        case text = "Finish entering text in the message, then try again."
+        var errorDescription: String? { rawValue }
+    }
+
+    let imports = AttachmentImport()
+    let body = BodyEditorHandle()
+
+    func hold(for text: String) -> Hold? {
+        if imports.isLoading { return .files }
+        return body.isReady(for: text) ? nil : .text
+    }
+}
+
 /// Writes one message. The host owns the draft, storage and the outbox.
 ///
 ///     ComposerView(
 ///         draft: $draft,
+///         input: session.input,
 ///         identities: identities,
 ///         snippets: snippets,
 ///         signatures: signatures,
@@ -30,6 +50,7 @@ import UniformTypeIdentifiers
 ///   caret, undo history and focus survive.
 struct ComposerView: View {
     @Binding var draft: ComposeDraft
+    let input: ComposerInput
     let identities: [ComposerIdentity]
     let snippets: [ComposerSnippet]
     let signatures: [ComposerSignature]
@@ -52,6 +73,7 @@ struct ComposerView: View {
 
     init(
         draft: Binding<ComposeDraft>,
+        input: ComposerInput,
         identities: [ComposerIdentity],
         snippets: [ComposerSnippet] = [],
         signatures: [ComposerSignature] = [],
@@ -70,6 +92,7 @@ struct ComposerView: View {
         actions: ComposerActions
     ) {
         _draft = draft
+        self.input = input
         self.identities = identities
         self.snippets = snippets
         self.signatures = signatures
@@ -148,7 +171,7 @@ private struct ComposerContent: View {
     @State private var showsIssues = false
     @State private var sheet: ComposerSheet?
     @State private var isPickingFiles = false
-    @State private var imports = AttachmentImport()
+    private var imports: AttachmentImport { host.input.imports }
     @State private var isSubmitting = false
     @State private var checking: Task<Void, Never>?
     @State private var isCanceling = false
@@ -156,7 +179,7 @@ private struct ComposerContent: View {
     @State private var hasUnclearSignature = false
     @State private var asksAboutSubject = false
     @State private var asksToDiscard = false
-    @State private var bodyHandle = BodyEditorHandle()
+    private var bodyHandle: BodyEditorHandle { host.input.body }
     @FocusState private var focus: ComposerField?
     @FocusState private var isInstructing: Bool
 
@@ -322,12 +345,12 @@ private struct ComposerContent: View {
             host.assistance.dismiss?()
             closeWriters()
             suggestion.stop()
-            imports.cancel()
+            bodyHandle.onBacktab = nil
         }
         .onChange(of: canEdit) {
             guard !canEdit, imports.isLoading else { return }
+            reportImportProblem("Files that were still being added were not attached.")
             imports.cancel()
-            problem = "Files that were still being added were not attached."
         }
         .onChange(of: host.assistance.threadVersion) { suggestion.stop() }
         .onChange(of: host.assistance.access) {
@@ -456,8 +479,19 @@ private struct ComposerContent: View {
         editor.apply(change)
     }
 
+    private func bodyReady() -> Bool {
+        guard bodyHandle.isReady(for: draft.body) else {
+            problem = ComposerInput.Hold.text.rawValue
+            return false
+        }
+        return true
+    }
+
     private func close() {
-        imports.cancel()
+        if let hold = host.input.hold(for: draft.body) {
+            problem = hold.rawValue
+            return
+        }
         host.actions.close()
     }
 
@@ -997,6 +1031,7 @@ private struct ComposerContent: View {
             if suggestion.canUndoAcceptance(in: draft), canEdit {
                 ComposerNotice(symbol: "checkmark", text: "Suggestion added to your message.") {
                     Button("Undo") {
+                        guard bodyReady() else { return }
                         if let body = suggestion.undoAcceptance(in: draft) { edit { $0.body = body } }
                     }
                 }
@@ -1105,6 +1140,8 @@ private struct ComposerContent: View {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text("Adding files…")
+                        Button("Cancel import") { imports.cancel() }
+                            .buttonStyle(.borderless)
                     }
                     .padding(6)
                 }
@@ -1141,13 +1178,17 @@ private struct ComposerContent: View {
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
     }
 
+    private func reportImportProblem(_ message: String) {
+        problem = [problem, message].compactMap { $0 }.joined(separator: " ")
+    }
+
     private func attach(_ result: Result<[URL], Error>) {
         switch result {
         case .failure(let error):
-            problem = "No files were attached. \(error.localizedDescription)"
+            reportImportProblem("No files were attached. \(error.localizedDescription)")
         case .success(let urls):
             guard canEdit else { return }
-            imports.start(urls, into: editor, limit: host.attachmentLimit) { problem = $0 }
+            imports.start(urls, into: editor, limit: host.attachmentLimit, onFailure: reportImportProblem)
         }
     }
 
@@ -1212,7 +1253,16 @@ private struct ComposerContent: View {
     }
 
     private func route(to target: String) -> AttributedString {
-        let address = host.identities.first { $0.accountId == draft.accountId }?.senderDescription
+        let sender = host.identities.first { $0.accountId == draft.accountId }
+        #if os(iOS)
+        if let sender, sender.senderWithLabel != sender.senderDescription {
+            var account = strong(sender.label)
+            account.inlinePresentationIntent = .stronglyEmphasized
+            return account + AttributedString(" · ") + strong(sender.address)
+                + AttributedString(" to ") + strong(target)
+        }
+        #endif
+        let address = sender?.senderDescription
         return AttributedString("From ") + strong(address ?? "an account that is not available")
             + AttributedString(" to ") + strong(target)
     }
@@ -1405,6 +1455,7 @@ private struct ComposerContent: View {
     }
 
     private func changeSignature(to text: String?) {
+        guard bodyReady() else { return }
         let known = host.signatures.map(\.text)
         edit {
             let body = MessageBody($0.body)
@@ -1488,6 +1539,7 @@ private struct ComposerContent: View {
     }
 
     private func insert(_ snippet: ComposerSnippet) {
+        guard canEdit, bodyReady() else { return }
         if !bodyHandle.insert(snippet.text) {
             edit { $0.body = MessageBody($0.body).appendingToMessage(snippet.text) }
         }
@@ -1503,6 +1555,7 @@ private struct ComposerContent: View {
     private func send(_ action: ComposerSendAction) {
         action.perform(canEdit: canEdit, importing: imports.isLoading, hold: hold, isInstructing: isInstructing,
                        announce: { AccessibilityNotification.Announcement($0).post() }, problem: { problem = $0 }) {
+            guard bodyReady() else { return }
             if emptyReply {
                 bodyHandle.focus()
                 announceProblem("Write a reply or attach a file.")
@@ -1583,7 +1636,7 @@ private struct ComposerContent: View {
 
     /// Puts in a body that was just checked against this draft.
     private func add(_ body: String) {
-        guard canEdit else { return }
+        guard canEdit, bodyReady() else { return }
         suggestion.accepted(body, into: draft)
         edit { $0.body = body }
         bodyHandle.focus()
@@ -1651,7 +1704,7 @@ private struct ComposerContent: View {
 
     private func acceptSuggestion(_ placement: SuggestionPlacement, _ reviewedMessage: String) {
         guard canEdit, checking == nil, host.assistance.access.isAllowed,
-              let requestId = suggestion.request?.id else { return }
+              let requestId = suggestion.request?.id, bodyReady() else { return }
         let snapshot = draft
         let version = host.assistance.threadVersion
         guard let body = suggestion.preview(placement, into: snapshot, reviewedMessage: reviewedMessage, threadVersion: version) else {
@@ -1663,6 +1716,7 @@ private struct ComposerContent: View {
             do {
                 try await host.assistance.check?(requestId, snapshot, body)
                 try Task.checkCancellation()
+                guard bodyReady() else { return }
                 guard canEdit, let current = editor.current, current == snapshot,
                       current.body.utf8.elementsEqual(snapshot.body.utf8), suggestion.request?.id == requestId,
                       host.assistance.threadVersion == version,

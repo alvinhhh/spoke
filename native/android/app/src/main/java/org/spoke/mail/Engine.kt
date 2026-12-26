@@ -190,7 +190,7 @@ internal class Engine internal constructor(
         thread(key); put("draftId", draftId)
     }.also {
         if (it.message.accountId != key.accountId || it.message.threadId != key.threadId) throw MailError("wrongAccount")
-        if (!it.message.reviewable || it.newer < 0) throw MailError("internal")
+        if (!it.message.reviewable || it.newer < 0 || it.earlier < 0) throw MailError("internal")
     }
     suspend fun replyConversation(key: ThreadKey, draftId: String, before: ReplyCursor? = null) =
         request<ReplyConversation>("replyConversation") {

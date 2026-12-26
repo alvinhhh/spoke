@@ -64,6 +64,18 @@ class ConversationTest {
         ShadowLooper.idleMainLooper(6_000, TimeUnit.MILLISECONDS); rule.waitForIdle()
     }
 
+    @Test fun threadDraftOffersResumeWithoutPromisingAMatch() {
+        open { drafts["held"] = Draft("held", key.accountId, key.threadId, to = "other@example.org") }
+        rule.onNode(hasText("Reply or resume draft") and hasClickAction()).assertIsDisplayed()
+        reply.assertDoesNotExist()
+    }
+
+    @Test fun aDraftInAnotherMailboxDoesNotChangeTheReplyAction() {
+        open { drafts["held"] = Draft("held", "personal", key.threadId) }
+        reply.assertIsDisplayed()
+        rule.onNodeWithText("Reply or resume draft").assertDoesNotExist()
+    }
+
     @Test fun replyAllDependsOnCompleteAddresses() {
         val message = fake.install().thread(key).first()
         val account = fake.accounts.first { it.id == key.accountId }

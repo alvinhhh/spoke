@@ -245,7 +245,8 @@ class RulesTest {
             assertTrue(contrast(onSurface, surface.matchBackground()) >= least)
             // Pages, sheets, menus and dialogs. The last one marks selected rows.
             for (surface in listOf(surface, surfaceContainerLow, surfaceContainer, surfaceContainerHigh, secondaryContainer)) {
-                for (text in listOf(onSurface, onSurfaceVariant, primary, error, palette.unread)) assertTrue(contrast(text, surface) >= least)
+                for (text in listOf(onSurface, onSurfaceVariant, primary, error, palette.unread,
+                        palette.accountInk("work"), palette.accountInk("personal"))) assertTrue(contrast(text, surface) >= least)
                 assertTrue(contrast(palette.star, surface) >= 3f)
                 assertTrue(contrast(outline, surface) >= 3f)
             }

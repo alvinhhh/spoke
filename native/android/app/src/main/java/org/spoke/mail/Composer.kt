@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
@@ -83,6 +84,10 @@ internal fun bodyStyle(quiet: Color?, marks: WordMarks? = null, emphasis: SpanSt
     }
 }
 
+/** Never use a keyboard completion with the revision that preceded it. */
+internal fun TextFieldValue.matchesDraft(shown: Draft, current: Draft): Boolean =
+    current === shown && composition == null && text == current.body
+
 internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldValue {
     val start = value.selection.min
     val text = value.text.replaceRange(start, value.selection.max, snippet)
@@ -113,6 +118,16 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     var reminding by remember { mutableStateOf(false) }
     var inserting by remember(editor) { mutableStateOf(false) }
     var reading by remember(editor, draft.key, draft.id, draft.revision) { mutableStateOf<ReplyView?>(null) }
+    // Both views use one validated parent. Opening the conversation must
+    // not issue another parent read or guess which message the reply answers.
+    val version = editor.replyVersion
+    var reference by remember(editor, draft.key, draft.id, version) { mutableStateOf<ReplyReference?>(null) }
+    LaunchedEffect(editor, draft.key, draft.id, version) {
+        if (draft.key != null && vm.editor === editor) {
+            val result = editor.replyReference(version)
+            if (vm.editor === editor && version == editor.replyVersion) reference = result
+        }
+    }
     // The encrypted draft owns the text. Keep only this editor's selection and IME session in memory.
     var input by remember(editor) { mutableStateOf(bodyValue(draft.body)) }
     val body = if (input.text == draft.body) input else bodyValue(draft.body)
@@ -122,16 +137,40 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         if (value.text != editor.draft.body) editor.edit { copy(body = value.text) }
         input = value
     }
+    val focus = LocalFocusManager.current
+    var settling by remember(editor) { mutableStateOf(false) }
+    fun withSettledText(action: () -> Unit) {
+        if (settling || vm.editor !== editor || editor.busy) return
+        fun applyIfCurrent() {
+            if (vm.editor !== editor || editor.busy) return
+            if (input.matchesDraft(draft, editor.draft)) action()
+            else scope.launch { messages.showSnackbar("Draft changed. Review the text and try again.") }
+        }
+        if (input.composition == null) {
+            applyIfCurrent()
+            return
+        }
+        // Accept the displayed word and leave its IME session. An edit arriving
+        // on focus loss invalidates this tap instead of changing what goes out.
+        settling = true
+        input = input.copy(composition = null)
+        focus.clearFocus()
+        scope.launch {
+            withFrameNanos { }
+            settling = false
+            applyIfCurrent()
+        }
+    }
     var discarding by remember(editor, draft.revision) { mutableStateOf(false) }
     var cautions by remember(editor, draft.revision) { mutableStateOf<List<String>?>(null) }
     val enabled = !editor.busy
-    val mailbox = vm.listAccountName(editor.account.id).takeUnless { it.isBlank() || '@' in it }
-    val senderDetail = listOfNotNull(mailbox, if (vm.sample) SAMPLE else null,
+    val mailbox = vm.listAccountName(editor.account.id).takeIf { vm.accounts.size > 1 && it.isNotBlank() && '@' !in it }
+    val senderDetail = listOfNotNull(if (vm.sample) SAMPLE else null,
         if (editor.saved && editor.from.isNotEmpty() && vm.trouble(draft.accountId, draft.id) == null) "Draft saved" else null)
         .joinToString(" · ")
     if (inserting) {
         Snippets(editor.engine, draft.accountId, Modifier, { inserting = false }) { text ->
-            if (vm.editor === editor && editor.draft.body == body.text) update(insertSnippet(body, text))
+            if (vm.editor === editor && body.matchesDraft(draft, editor.draft)) update(insertSnippet(body, text))
         }
         return
     }
@@ -148,30 +187,33 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
                 Action(Icons.Outlined.Close, if (editor.recoveryPending) "Close" else "Save and close",
                     Modifier.padding(start = 4.dp), enabled) { vm.closeEditor() }
             }, title = {
-                Sender(editor, senderDetail)
+                Sender(editor, mailbox, senderDetail)
             }, actions = {
                 if (!attachBelow) Attach()
                 Overflow(listOfNotNull(
                     if (draft.threadId != null) Item("Review conversation") { reading = ReplyView.Conversation } else null,
                     if (draft.threadId != null) Item("Show original") { reading = ReplyView.Original } else null,
                     if (editor.canWriteOnDevice && editor.canStartWriting)
-                        Item("Write on this device") { editor.startDeviceWriting() } else null,
+                        Item("Write on this device") { withSettledText(editor::startDeviceWriting) } else null,
                     if (editor.canAskComputer && editor.canStartWriting)
-                        Item("Write with paired computer") { editor.askComputer() } else null,
+                        Item("Write with paired computer") { withSettledText(editor::askComputer) } else null,
                     if (editor.canUseEndpoint && editor.canStartWriting)
-                        Item("Write with endpoint") { editor.startWriting() } else null,
+                        Item("Write with endpoint") { withSettledText(editor::startWriting) } else null,
                     if (!editor.recoveryPending) Item(if (draft.sendAt == null) "Send later" else "Change send time") { scheduling = true } else null,
                     if (!editor.recoveryPending) Item(if (draft.remindAt == null) "Remind me if no one replies" else "Change reminder") { reminding = true } else null,
-                    Item("Insert snippet") { inserting = true },
+                    Item("Insert snippet") { withSettledText { inserting = true } },
                     *(if (editor.recoveryPending) emptyArray() else trackingItems(editor.tracking)),
                     if (!editor.recoveryPending) Item("Discard draft") {
-                        if (editor.untouched) vm.discardDraft(editor, draft.revision) else discarding = true
+                        if (editor.untouched && editor.importing == 0) vm.discardDraft(editor, draft.revision) else discarding = true
                     } else null,
                 ), enabled = enabled)
             })
         }
     }, bottomBar = {
-        ComposerActions(vm, editor, suggestion, delivery, { if (attachBelow) Attach() }) {
+        // A callable reference to a local function can compare equal even
+        // when it captures an older draft. Bind each action to this revision.
+        val settle = remember(editor, draft) { { action: () -> Unit -> withSettledText(action) } }
+        ComposerActions(vm, editor, suggestion, delivery, { if (attachBelow) Attach() }, settle) {
             val missing = vm.trouble(draft.accountId, draft.id) == "missing"
             val found = draft.cautions() + listOfNotNull(vm.earlier(draft)?.let {
                 "${if (it.unchanged) "This message" else "An earlier version"} was already sent ${clock.full(it.sentAt)}."
@@ -199,14 +241,18 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             if (!editor.recoveryPending) draft.sendAt?.let { Extra("Sends ${clock.full(it)}", "Send without waiting", enabled) { editor.edit { copy(sendAt = null) } } }
             if (!editor.recoveryPending) draft.remindAt?.let { Extra("Reminds you ${clock.full(it)} if no one replies", "Remove reminder", enabled) { editor.edit { copy(remindAt = null) } } }
             if (!editor.recoveryPending) TrackingRows(editor.tracking, enabled)
+            if (editor.importing > 0) HStack(Modifier.fillMaxWidth().padding(start = Edge, end = Edge - 12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(if (editor.importing == 1) "Adding a file…" else "Adding ${editor.importing} files…",
+                    Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                TextButton(onClick = editor::cancelImport) { Text("Cancel import") }
+            }
             val context = LocalContext.current
             draft.attachments.forEachIndexed { index, file ->
                 Extra(file.name, "Remove ${file.name}", enabled, Formatter.formatShortFileSize(context, file.bytes)) {
                     editor.edit { copy(attachments = attachments.filterIndexed { i, _ -> i != index }) }
                 }
             }
-            if (editor.importing > 0) Text(if (editor.importing == 1) "Adding a file…" else "Adding ${editor.importing} files…",
-                Modifier.padding(horizontal = Edge, vertical = 16.dp), style = MaterialTheme.typography.bodyMedium)
             val review = editor.review
             var comparing by remember(review) { mutableStateOf(false) }
             val comparison = if (comparing && review != null && review.stale == null) {
@@ -216,15 +262,15 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             if (comparison != null) Text("Current draft", Modifier.padding(start = Edge, top = 12.dp),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Body(editor, body, enabled, comparison?.draft, ::update)
-            if (draft.threadId != null) Latest(editor.latest, editor.conversationAction, clock, vm.minute, enabled) {
-                reading = ReplyView.Conversation
+            if (draft.threadId != null && vm.editor === editor) key(editor, draft.key, draft.id) {
+                ReplyCard(vm, editor, clock, vm.minute, enabled, reference) { reading = it }
             }
         }
     }
 
     val view = reading
     if (view != null && vm.editor === editor) key(editor, draft.key, draft.id, draft.revision) {
-        ReplyReader(vm, editor, clock, view, { reading = it }) { reading = null }
+        ReplyReader(vm, editor, clock, view, reference?.message, { reading = it }) { reading = null }
     }
     editor.deviceWriter?.let { DeviceComposer(editor, it, clock) }
     editor.writer?.let { EndpointComposer(editor, it, clock) }
@@ -240,7 +286,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     }
     cautions?.let { found ->
         Confirm("Check before sending", found.joinToString("\n"), "Send anyway", { cautions = null }, "Keep editing") {
-            vm.send(editor, draft.revision)
+            withSettledText { vm.send(editor, draft.revision) }
         }
     }
     if (editor.unsaved && editor.recoveryPending) Confirm("Discard local edits?",
@@ -251,7 +297,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     } else if (editor.unsaved) Confirm(if (editor.problem == null) "Delivery options not saved" else "Draft not saved",
         editor.problem?.let { MailError(it).description } ?: editor.tracking.trouble.orEmpty(), "Close without saving",
         { editor.unsaved = false }, "Keep editing") {
-        if (vm.editor === editor && editor.draft === draft && !editor.recoveryPending) vm.closeEditor(save = false)
+        if (vm.editor === editor && editor.draft === draft && editor.importing == 0 && !editor.recoveryPending) vm.closeEditor(save = false)
     }
 }
 
@@ -281,7 +327,7 @@ private object AddressSize : TextAutoSize {
 }
 
 /** The sending address stays in view, in full, while the message scrolls. */
-@Composable private fun Sender(editor: Editor, detail: String) {
+@Composable private fun Sender(editor: Editor, mailbox: String?, detail: String) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val style = MaterialTheme.typography.titleMedium.copy(lineHeight = 1.3.em)
     val status = when {
@@ -303,8 +349,15 @@ private object AddressSize : TextAutoSize {
     val spoken = status ?: "From $address"
     // As tall as the bar. The address gets what the line above it leaves.
     Column(Modifier.heightIn(max = 64.dp)) {
-        if (detail.isNotEmpty()) Text(detail, Modifier.padding(start = column - BarText), quiet, style = MaterialTheme.typography.bodySmall,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (mailbox != null || detail.isNotEmpty()) {
+            HStack(Modifier.fillMaxWidth().padding(start = column - BarText), Arrangement.spacedBy(10.dp)) {
+                if (mailbox != null) Text(mailbox, Modifier.alignByBaseline().maxShare(if (detail.isEmpty()) 1f else 0.46f),
+                    LocalPalette.current.accountInk(editor.account.id), style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (detail.isNotEmpty()) Text(detail, Modifier.alignByBaseline().weight(1f), quiet, style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
         // Two texts on screen, one heading for a screen reader.
         HStack(Modifier.clearAndSetSemantics { heading(); text = AnnotatedString(spoken) }) {
             Text("From", Modifier.alignByBaseline().widthIn(min = column - BarText).padding(end = 8.dp), quiet,
@@ -415,16 +468,29 @@ private object AddressSize : TextAutoSize {
     val focus = remember { FocusRequester() }
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     var focused by rememberSaveable { mutableStateOf(false) }
+    val hint = when {
+        !enabled -> null
+        value.text.isEmpty() -> if (editor.draft.threadId != null) "Write a reply" else "Write a message"
+        editor.emptyReply && value.text.startsWith("\n\n") -> "Write a reply"
+        else -> null
+    }
     LaunchedEffect(Unit) { if (!focused && editor.draft.to.isNotBlank()) focus.requestFocus(); focused = true }
     BasicTextField(value, change,
         Modifier.fillMaxWidth().padding(horizontal = Edge).focusRequester(focus)
-            .semantics { contentDescription = "Message" }, enabled,
+            .semantics {
+                contentDescription = "Message"
+                if (hint != null) stateDescription = hint
+            }, enabled,
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
         cursorBrush = SolidColor(LocalPalette.current.unread),
         visualTransformation = markedText(quiet, marks),
         keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),
         decorationBox = { text ->
-            Box(Modifier.heightIn(min = 200.dp).padding(vertical = 12.dp), propagateMinConstraints = true) { text() }
+            Box(Modifier.heightIn(min = 200.dp).padding(vertical = 12.dp), propagateMinConstraints = true) {
+                if (hint != null) Text(hint, Modifier.clearAndSetSemantics {}, color = quiet,
+                    style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                text()
+            }
         })
 }
 
@@ -432,13 +498,13 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
 
 /** Keep the draft and its selection mounted. Only the current sheet page owns a read or file picker. */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun ReplyReader(vm: Mailbox, editor: Editor, clock: Clock, view: ReplyView,
+@Composable private fun ReplyReader(vm: Mailbox, editor: Editor, clock: Clock, view: ReplyView, parent: Message?,
                                     switch: (ReplyView) -> Unit, dismiss: () -> Unit) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = state, containerColor = MaterialTheme.colorScheme.surface) {
         Column(Modifier.fillMaxHeight(0.94f).fillMaxWidth().semantics { paneTitle = view.title }) {
-            Box(Modifier.weight(1f)) { ReplyPage(vm, editor, clock, view) }
+            Box(Modifier.weight(1f)) { ReplyPage(vm, editor, clock, view, parent) }
             HorizontalDivider(Modifier.padding(horizontal = Edge))
             FlowRow(CellInset, horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
                 if (view == ReplyView.Original) {
@@ -453,14 +519,19 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
     }
 }
 
-@Composable private fun ReplyPage(vm: Mailbox, editor: Editor, clock: Clock, view: ReplyView) {
+@Composable private fun ReplyPage(vm: Mailbox, editor: Editor, clock: Clock, view: ReplyView, parent: Message?) {
     val conversation = view == ReplyView.Conversation
-    var cursors by remember(view) { mutableStateOf(emptyList<ReplyCursor>()) }
+    // Keep the return position while the original is open. Drop all anchors
+    // on a change to the thread instead of reusing one for another version.
+    var cursors by remember(editor.replyVersion) { mutableStateOf(emptyList<ReplyCursor>()) }
     var attempt by remember { mutableIntStateOf(0) }
-    val path = cursors
+    val path = if (conversation) cursors else emptyList()
     val before = path.lastOrNull()
+    val historyScroll = remember(editor.replyVersion, cursors.lastOrNull()) { LazyListState() }
+    val originalScroll = remember(editor.replyVersion) { LazyListState() }
+    val pendingScroll = remember { LazyListState() }
     // A fresh composition drops the previous page, its file pickers and its scroll position.
-    key(conversation, before, attempt) {
+    key(conversation, before, attempt, editor.replyVersion) {
         var source by remember { mutableStateOf<ReplySource?>(null) }
         var page by remember { mutableStateOf<ReplyConversation?>(null) }
         var problem by remember { mutableStateOf<String?>(null) }
@@ -480,9 +551,11 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
         val error = problem
         val exact = source
         val cached = page
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = Edge, end = Edge, bottom = 16.dp),
+        val scroll = if (cached != null) historyScroll else if (exact != null) originalScroll else pendingScroll
+        LazyColumn(Modifier.fillMaxSize(), state = scroll,
+            contentPadding = PaddingValues(start = Edge, end = Edge, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            item { Heading(view.title) }
+            item { Heading(if (before == null) view.title else "Earlier messages") }
             if (before != null) item {
                 TextButton(onClick = { cursors = path.dropLast(1) }) { Text("Newer messages") }
             }
@@ -507,11 +580,14 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
                     Text(if (restart) "Show newest messages" else "Retry")
                 }
             }
-            if (exact != null) item { ReplyMessage(vm, exact.message, clock) }
+            if (exact != null) item { ReplyMessage(vm, exact.message, clock, latest = exact.newer == 0, replying = true) }
             if (cached != null) {
                 itemsIndexed(cached.messages) { index, message ->
                     if (index > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                    ReplyMessage(vm, message, clock, showSubject = cached.messages.getOrNull(index - 1)?.subject != message.subject)
+                    val replying = parent != null && parent.accountId == message.accountId &&
+                        parent.threadId == message.threadId && parent.id == message.id && parent.revision == message.revision
+                    ReplyMessage(vm, message, clock, latest = before == null && index == 0, replying = replying,
+                        showSubject = cached.messages.getOrNull(index - 1)?.subject != message.subject)
                 }
                 cached.next?.let { next -> item {
                     TextButton(onClick = { cursors = path + next }) { Text("Older messages") }
@@ -521,7 +597,8 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
     }
 }
 
-@Composable private fun ReplyMessage(vm: Mailbox, message: Message, clock: Clock, showSubject: Boolean = true) {
+@Composable private fun ReplyMessage(vm: Mailbox, message: Message, clock: Clock, latest: Boolean,
+                                      replying: Boolean = false, showSubject: Boolean = true) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     SelectionContainer {
@@ -529,50 +606,88 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
             if (showSubject) Text(message.subject.ifBlank { "No subject" }, Modifier.padding(bottom = 12.dp).semantics { heading() },
                 style = type.titleLarge)
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
-                Text(message.sender, Modifier.padding(end = 8.dp).semantics { heading() }, style = type.titleSmall)
-                Text(clock.full(message.at), color = quiet, style = type.bodySmall)
+                val date = clock.full(message.at)
+                val position = when {
+                    replying && !latest -> "Replying to this message"
+                    latest -> "Latest"
+                    else -> "Earlier"
+                }
+                Text(message.sender, Modifier.padding(end = 8.dp).semantics {
+                    heading()
+                    contentDescription = "$position, $date, " + message.sender
+                    liveRegion = LiveRegionMode.Polite
+                }, style = type.titleSmall)
+                Text("$position · $date", Modifier.clearAndSetSemantics {}, color = quiet, style = type.bodySmall)
             }
             if (message.sender != message.from) Text(message.from, color = quiet, style = type.bodySmall)
             Spacer(Modifier.height(8.dp))
             if ("spoke:body-unavailable" in message.labels) Text("Part of this message is unavailable.")
-            Text(message.body.ifBlank { "No message text" }, color = MaterialTheme.colorScheme.onSurface, style = type.bodyLarge)
+            // Keep the earlier price visible, with emphasis on the latest
+            // message and on the one the reply actually addresses.
+            val emphasis = latest || replying
+            Text(message.body.ifBlank { "No message text" },
+                color = if (emphasis) MaterialTheme.colorScheme.onSurface else quiet, style = type.bodyLarge)
         }
     }
     MessageFiles(vm, message, inset = 0.dp)
 }
 
-/**
- * What the thread says now, to read while writing. It is not sent along, so it stays outside the message field.
- * The line beside it sets it apart from the signature above.
- */
-@Composable private fun Latest(message: Message?, action: String, clock: Clock, now: Long, enabled: Boolean, open: () -> Unit) {
-    if (message == null) {
-        TextButton(onClick = open, enabled = enabled, modifier = Modifier.padding(start = Edge - 12.dp)) { Text(action) }
+/** This reference stays outside the editable message and its outgoing attachments. */
+@Composable private fun ReplyCard(vm: Mailbox, editor: Editor, clock: Clock, now: Long, enabled: Boolean,
+                                   reply: ReplyReference?, open: (ReplyView) -> Unit) {
+    if (reply == null) {
+        HStack(Modifier.fillMaxWidth().padding(horizontal = Edge - 12.dp)) {
+            TextButton(onClick = { open(ReplyView.Conversation) }, enabled = enabled,
+                modifier = Modifier.weight(1f, fill = false).heightIn(min = 48.dp)) { Text("View conversation") }
+            TextButton(onClick = { open(ReplyView.Original) }, enabled = enabled,
+                modifier = Modifier.weight(1f, fill = false).heightIn(min = 48.dp)) { Text("Show original") }
+        }
         return
     }
-    val text = remember(message.body) { splitQuote(message.body).first }
+    val message = reply.message
+    val byline = message.byline(clock, now)
     val line = MaterialTheme.colorScheme.outline
-    Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 12.dp, bottom = 24.dp).drawBehind {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 8.dp, bottom = 12.dp).drawBehind {
         val width = 2.dp.toPx()
         drawRect(line, Offset(if (layoutDirection == LayoutDirection.Ltr) 0f else size.width - width, 0f), Size(width, size.height))
     }.padding(start = 16.dp)) {
         HStack(
             Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                .clickable(enabled = enabled, role = Role.Button, onClickLabel = "View conversation", onClick = open)
-                .padding(vertical = 8.dp),
+                .clickable(enabled = enabled, role = Role.Button, onClickLabel = "View conversation") { open(ReplyView.Conversation) }
+                .padding(vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Heading("Latest message: ${message.byline(clock, now)}")
-                Text(action, style = MaterialTheme.typography.labelLarge,
+                Heading(if (reply.newer == 0) "Latest from $byline" else "Replying to $byline")
+                Text(reply.conversationAction(editor.conversationAction), style = MaterialTheme.typography.labelLarge,
                     color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null,
                 tint = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
         }
-        SelectionContainer {
-            Text(text, Modifier.fillMaxWidth(), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
+        val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        Column(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Show original") { open(ReplyView.Original) }
+            .padding(vertical = 4.dp), verticalArrangement = Arrangement.Center) {
+            reply.bodyWarning?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            Text(reply.excerpt, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium, maxLines = if (typing) 5 else 8, overflow = TextOverflow.Ellipsis)
+        }
+        val count = message.attachments.size
+        if (count == 1) MessageFiles(vm, message, inset = 0.dp)
+        else if (count > 1) {
+            var expanded by remember(message.id, message.revision) { mutableStateOf(false) }
+            val label = if (expanded) "Hide received files" else "Show $count received files"
+            HStack(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .clickable(enabled = enabled, role = Role.Button, onClickLabel = label) { expanded = !expanded },
+                Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                Icon(Symbols.Attach, null, Modifier.size(20.dp))
+                Text(if (expanded) label else safeFileName(message.attachments.first().name), Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!expanded) Text("+${count - 1}", style = MaterialTheme.typography.labelLarge)
+            }
+            if (expanded) MessageFiles(vm, message, inset = 0.dp)
         }
     }
 }
@@ -609,7 +724,7 @@ internal fun attachmentFits(available: Dp, suggestion: Dp, delivery: Dp): Boolea
 
 /** One filled button at a time: whatever moves this message forward. */
 @Composable private fun ComposerActions(vm: Mailbox, editor: Editor, suggestion: String, delivery: String,
-                                        attach: @Composable () -> Unit, send: () -> Unit) {
+                                        attach: @Composable () -> Unit, settle: (() -> Unit) -> Unit, send: () -> Unit) {
     editor.pairedWriter?.let {
         PairingBar(it, editor::stopWriting)
         return
@@ -624,7 +739,7 @@ internal fun attachmentFits(available: Dp, suggestion: Dp, delivery: Dp): Boolea
     var allow by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val account = editor.account
-    fun suggest() { focus.clearFocus(); editor.suggest() }
+    fun suggest() = settle { focus.clearFocus(); editor.suggest() }
     // Large text puts the button on a line of its own, where its edge meets the text edge.
     val edge = Modifier.padding(horizontal = Edge - 12.dp)
     ActionBar(Arrangement.SpaceBetween) {
@@ -633,12 +748,17 @@ internal fun attachmentFits(available: Dp, suggestion: Dp, delivery: Dp): Boolea
                 HStack(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     attach()
                     TextButton(enabled = editor.canStartWriting, onClick = {
-                        if (account.id in vm.assisted) editor.ask() else allow = true
+                        settle { if (account.id in vm.assisted) editor.ask() else allow = true }
                     }) { Text(suggestion) }
                 }
                 val emptyReply = editor.emptyReply
-                MainButton(delivery, edge.semantics { if (emptyReply) stateDescription = EMPTY_REPLY },
-                    editor.canStartWriting && !editor.tracking.loading && !emptyReply, send)
+                val identity = listOf(vm.listAccountName(account.id), editor.from)
+                    .filter(String::isNotBlank).distinct().joinToString(", ")
+                MainButton(delivery, edge.semantics {
+                    if (emptyReply) stateDescription = EMPTY_REPLY
+                    else if (identity.isNotEmpty()) stateDescription = "From $identity"
+                },
+                    editor.canStartWriting && !editor.tracking.loading && !emptyReply) { settle(send) }
             }
             Assist.Asking -> {
                 TextButton(onClick = editor::dismiss) { Text("Cancel") }
@@ -651,7 +771,7 @@ internal fun attachmentFits(available: Dp, suggestion: Dp, delivery: Dp): Boolea
             }
             Assist.Reviewing -> {
                 TextButton(enabled = !editor.busy, onClick = editor::dismiss) { Text("Dismiss") }
-                if (editor.review?.stale == null) MainButton("Use this text", edge, !editor.busy && editor.review?.canUse == true, editor::accept)
+                if (editor.review?.stale == null) MainButton("Use this text", edge, !editor.busy && editor.review?.canUse == true) { settle(editor::accept) }
                 else MainButton("Ask again", edge, onClick = editor::ask)
             }
         }

@@ -72,6 +72,7 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
 
 private enum class ReplyLabels(val reply: String, val replyAll: String, val forward: String) {
     Standard("Reply", "Reply all", "Forward"),
+    Draft("Reply or resume draft", "Reply all", "Forward"),
     Latest("Reply to latest", "Reply all to latest", "Forward latest"),
 }
 
@@ -162,7 +163,11 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                 ))
             })
         }
-    }, bottomBar = { if (draftOnly == null) ReplyBar(vm, account, delivered, replyLabels) }, snackbarHost = { messages?.let { SnackbarHost(it) } }) { padding ->
+    }, bottomBar = {
+        // A marker is thread-wide. Only the engine can tell whether this particular reply will resume.
+        val footer = if (!earlier && row?.hasDraft == true) ReplyLabels.Draft else replyLabels
+        if (draftOnly == null) ReplyBar(vm, account, delivered, footer)
+    }, snackbarHost = { messages?.let { SnackbarHost(it) } }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), list, PaddingValues(bottom = 24.dp)) {
             item("subject") {
                 Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 8.dp, bottom = 8.dp)) {

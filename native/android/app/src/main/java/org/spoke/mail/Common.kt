@@ -102,7 +102,7 @@ internal fun Mailbox.listAccountName(id: String): String {
     Box(modifier.weight(1f)) { Text(text, color = color, style = style, maxLines = lines, overflow = TextOverflow.Ellipsis) }
 
 /** A short label takes only the space it needs. A long one leaves room for the message in this pane. */
-private fun Modifier.maxShare(share: Float) = layout { measurable, constraints ->
+internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints ->
     val width = (constraints.maxWidth * share).toInt().coerceAtLeast(constraints.minWidth)
     val child = measurable.measure(constraints.copy(maxWidth = width))
     layout(child.width, child.height) { child.placeRelative(0, 0) }
@@ -146,8 +146,8 @@ private fun Modifier.maxShare(share: Float) = layout { measurable, constraints -
             Rest(detail, if (unread) type.titleSmall else type.bodyMedium, lines = lines)
             if (files) Icon(Symbols.Attach, null, Modifier.size(15.dp), tint = quiet)
             if (starred) Icon(Icons.Default.Star, null, Modifier.size(16.dp), tint = LocalPalette.current.star)
-            if (account.isNotBlank()) Text(account, Modifier.maxShare(0.28f), quiet,
-                style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (account.isNotBlank()) Text(account, Modifier.maxShare(0.28f), LocalPalette.current.accountInk(accountId),
+                style = type.bodySmall.copy(fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (searchPreview != null) Text(searchPreview, color = quiet, style = type.bodyMedium, maxLines = lines + 1, overflow = TextOverflow.Ellipsis)
         else if (!preview.isNullOrBlank()) Text(preview, color = quiet, style = type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)

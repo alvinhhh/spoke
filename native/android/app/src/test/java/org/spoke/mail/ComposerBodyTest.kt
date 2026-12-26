@@ -2,6 +2,8 @@ package org.spoke.mail
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextDecoration
@@ -9,6 +11,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ComposerBodyTest {
+    @Test fun an_action_uses_only_the_settled_word_on_the_screen() {
+        val draft = Draft("reply", "work", body = "金曜日", revision = 7)
+        val input = TextFieldValue(draft.body, TextRange(3), TextRange(0, 3))
+        assertFalse(input.matchesDraft(draft, draft))
+        val committed = input.copy(composition = null)
+        assertTrue(committed.matchesDraft(draft, draft))
+        assertEquals(input.selection, committed.selection)
+        assertFalse(committed.copy(text = "金曜日に").matchesDraft(draft, draft))
+        assertFalse(committed.matchesDraft(draft, draft.copy(revision = 8)))
+        assertFalse(committed.matchesDraft(draft, draft.copy(accountId = "personal")))
+        assertFalse(committed.matchesDraft(draft, draft.copy(to = "other@example.test")))
+    }
+
     private val quiet = Color.Gray
     private val style = bodyStyle(quiet)
 

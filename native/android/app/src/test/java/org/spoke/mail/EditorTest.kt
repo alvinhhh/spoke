@@ -5,12 +5,14 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -791,12 +793,106 @@ class EditorTest {
         var closed = false
         it.editor.close { closed = true }
         first.complete(file); runCurrent()
-        assertTrue(closed)
+        assertFalse(closed)
+        assertFalse(it.editor.unsaved)
+        assertEquals(1, it.editor.importing)
+        assertEquals("With the plan", it.stored?.body)
+        assertEquals("Files are loading. Wait or cancel the import.", it.notices.single().text)
         second.completeExceptionally(MailError("attachment"))
         advanceTimeBy(300); runCurrent()
         assertEquals(0, it.editor.importing)
         assertEquals("With the plan" to listOf(file), it.stored?.run { body to attachments })
-        assertEquals("Cannot open file. Choose a readable file.", it.notices.single().text)
+        assertEquals("Cannot open file. Choose a readable file.", it.notices.last().text)
+        assertFalse(closed)
+        it.editor.close { closed = true }; runCurrent()
+        assertTrue(closed)
+    }
+
+    @Test fun cancelledReadsCannotAffectANewImportInTheSameEditor() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        val (slow, broken, fresh) = List(3) { CompletableDeferred<Attachment>() }
+        editor.add(listOf({ file }, { withContext(NonCancellable) { slow.await() } },
+            { error("Cancelled batch started another file") }))
+        editor.add(listOf({ withContext(NonCancellable) { broken.await() } }))
+        runCurrent()
+        assertEquals(3, editor.importing)
+        editor.cancelImport()
+        assertEquals(0, editor.importing)
+        editor.add(listOf({ fresh.await() }))
+        slow.complete(file.copy(name = "old.txt"))
+        broken.completeExceptionally(MailError("attachment"))
+        runCurrent()
+        assertEquals(1, editor.importing)
+        assertEquals(listOf(file), editor.draft.attachments)
+        assertTrue(fixture.notices.isEmpty())
+        editor.send { fail("New import still pending") }; runCurrent()
+        assertTrue(fixture.fake.operations("queue").isEmpty())
+        val replacement = file.copy(name = "new.txt")
+        fresh.complete(replacement); runCurrent()
+        assertEquals(0, editor.importing)
+        editor.close {}; runCurrent()
+        assertEquals(listOf(file, replacement), fixture.stored?.attachments)
+    }
+
+    @Test fun overlappingImportsShareTheEncodedByteLimitAtCompletion() = runTest {
+        val host = testHost()
+        host.fake.install(sample = false)
+        val account = host.fake.accounts.first().copy(provider = Provider.graph)
+        val full = file.copy(data = "AAAA".repeat(((account.fileBudget - file.data.length) / 4).toInt()))
+        val draft = Draft("d", account.id)
+        val notices = mutableListOf<Notice>()
+        val editor = Editor(host, host.engine, backgroundScope, account, draft) { notices += it }
+        runCurrent()
+        editor.edit { copy(attachments = listOf(full)) }
+        val slow = CompletableDeferred<Attachment>()
+        val winner = file.copy(name = "first.txt")
+        editor.add(listOf({ room -> assertEquals(6L, room); slow.await() }))
+        editor.add(listOf({ room -> assertEquals(6L, room); winner }))
+        runCurrent()
+        slow.complete(file); runCurrent()
+        assertEquals(0, editor.importing)
+        assertEquals(listOf(full, winner), editor.draft.attachments)
+        assertEquals(account.fileLimit.description, notices.single().text)
+        editor.finish()
+    }
+
+    @Test fun discardStopsALateReadFromRecreatingTheDraft() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        val slow = CompletableDeferred<Attachment>()
+        editor.edit { copy(body = "Discard this") }
+        editor.flush(); runCurrent()
+        editor.add(listOf({ withContext(NonCancellable) { slow.await() } })); runCurrent()
+        var closed = false
+        editor.discard { closed = true }; runCurrent()
+        assertTrue(closed)
+        assertEquals(0, editor.importing)
+        slow.complete(file); advanceTimeBy(500); runCurrent()
+        assertNull(fixture.stored)
+        assertTrue(editor.draft.attachments.isEmpty())
+        assertEquals(1, fixture.saves().size)
+    }
+
+    @Test fun blockedCloseFlushesOnlyThePendingRecoveryCopy() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        editor.edit { copy(body = "First") }
+        fixture.fake.loseReply += "recoverDraft"
+        editor.recover { fail() }; runCurrent()
+        val copy = fixture.fake.drafts.values.single()
+        val slow = CompletableDeferred<Attachment>()
+        editor.edit { copy(body = "Second") }
+        editor.add(listOf({ slow.await() }))
+        editor.close { fail() }; runCurrent()
+        assertTrue(editor.recoveryPending)
+        assertFalse(editor.unsaved)
+        assertNull(fixture.stored)
+        assertEquals("Second", fixture.fake.drafts.getValue(copy.id).body)
+        editor.cancelImport()
+        editor.close { fail() }; runCurrent()
+        assertTrue(editor.unsaved)
+        assertTrue(editor.recoveryPending)
     }
 
     // Suggestions

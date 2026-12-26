@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.text.format.DateFormat
 import android.view.FrameMetrics
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -15,6 +16,7 @@ import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import androidx.annotation.RequiresApi
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -26,6 +28,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleCallback
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import java.time.ZoneId
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -80,6 +83,14 @@ internal class PerformanceWatch(val ready: () -> Boolean, val find: () -> Rect?)
     var last: CountDownLatch? = null
 }
 
+/** An older message can supply the search excerpt instead of the latest preview. */
+internal fun Row.matchesVisibleRow(texts: List<String>, terms: String, now: Long, clock: () -> Clock): Boolean {
+    if (sender !in texts || subject.ifBlank { "No subject" } !in texts) return false
+    val match = matchFor(terms)
+    val expected = if (match == null) preview else match.preview(clock(), at, now, Color.Black).text
+    return expected.isBlank() || expected in texts
+}
+
 /** The app's window as a person has it: what is on it, where to touch it and when a frame reached it. */
 @RequiresApi(29)
 internal class PerformanceScreen {
@@ -96,6 +107,10 @@ internal class PerformanceScreen {
     private val helper = Handler(HandlerThread("performance").apply { start() }.looper)
     lateinit var activity: MainActivity; private set
     private val decor get() = activity.window.decorView
+    private val previewClock by lazy(LazyThreadSafetyMode.NONE) {
+        val locale = activity.resources.configuration.locales[0]
+        Clock(ZoneId.systemDefault(), locale, DateFormat.is24HourFormat(activity)) { DateFormat.getBestDateTimePattern(locale, it) }
+    }
     val shell get() = ViewModelProvider(activity, Shell.Factory)[Shell::class.java]
     val mail get() = checkNotNull(shell.mailbox) { "The mailbox is not open." }
 
@@ -253,8 +268,10 @@ internal class PerformanceScreen {
     fun rows(expected: List<Row>): Map<ThreadKey, Rect>? {
         val shown = nodes().filter { SemanticsActions.CustomActions in it.config }
             .mapNotNull { node -> node.place()?.let { it to node.texts() } }.sortedBy { it.first.top }.toList()
-        fun matches(row: Row, texts: List<String>) = row.sender in texts && row.subject.ifBlank { "No subject" } in texts &&
-            (row.preview.isBlank() || row.preview in texts)
+        val mailbox = mail
+        val terms = mailbox.terms
+        val now = mailbox.minute
+        fun matches(row: Row, texts: List<String>) = row.matchesVisibleRow(texts, terms, now) { previewClock }
         val start = (0..expected.size - shown.size).firstOrNull { start -> shown.indices.all { matches(expected[start + it], shown[it].second) } }
         if (start == null || shown.isEmpty()) return null
         return shown.withIndex().associate { (index, row) -> expected[start + index].key to row.first }

@@ -201,8 +201,13 @@ internal class Mailbox(
                 val changes = engine.changes(checkNotNull(watchedVersion))
                 if (changes.version != watchedVersion) {
                     alerts?.refresh()
-                    if (opened != null && (changes.reset || opened in changes.keys)) loadThread()
-                    editor?.threadChanged()
+                    if (opened?.let(changes::affectsMessages) == true) loadThread()
+                    // Keep the comparison page and any active file picker
+                    // mounted when sync changed a different conversation.
+                    editor?.let { current ->
+                        val key = current.draft.key
+                        if (key != null && changes.affectsMessages(key)) current.threadChanged()
+                    }
                     loadBoxes()
                     watchedVersion = changes.version
                 } else if (outbox.isNotEmpty()) {

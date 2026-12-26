@@ -53,6 +53,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     var editWarnings = emptyList<DraftWarning>()
     private val proposals = mutableMapOf<String, Made>()
     private val history = mutableListOf<List<ThreadKey>>()
+    private var lastMessageChange = 1
     private var ids = 0
     private var tickets = 0
 
@@ -63,7 +64,10 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     fun readerThread(key: ThreadKey) = thread(key).map { mail ->
         mail.copy(attachments = mail.attachments.map { it.copy(data = "") })
     }
-    fun changed(keys: List<ThreadKey>) { history += keys }
+    fun changed(keys: List<ThreadKey>) {
+        history += keys
+        lastMessageChange = history.size + 1
+    }
 
     fun install(sample: Boolean = true) = apply {
         val blank = Json.parseToJsonElement("""{"senderName":"","to":[],"cc":[],"subject":"","body":"","unread":false,
@@ -114,6 +118,14 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         "sample" -> { if (accounts.isEmpty()) install(); json(accounts) }
         "list" -> list(request)
         "thread" -> json(readerThread(request.thread()).ifEmpty { throw MailError("unavailable") })
+        "replySource" -> {
+            val key = request.thread()
+            val parent = replyParents[key.accountId to request.text("draftId")] ?: throw MailError("unavailable")
+            val mail = readerThread(key).filter { it.folder != "drafts" }
+            val index = mail.indexOfFirst { it.id == parent }
+            if (index < 0) throw MailError("conflict")
+            json(ReplySource(mail[index], newer = mail.lastIndex - index, earlier = index))
+        }
         "attachment" -> json(messages.first { it.id == request.text("messageId") }.attachments[request.long("index").toInt()])
         "mutate" -> mutate(request.keys(), request.getValue("action").jsonObject)
         "snooze" -> {
@@ -191,8 +203,11 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         }
         "save" -> {
             val draft = request.draft()
+            val first = draft.id !in drafts
             if (drafts[draft.id] != draft) request.checkRevision(draft.id)
-            json(save(draft))
+            val saved = save(draft)
+            if (first) draft.key?.let { history += listOf(it) }
+            json(saved)
         }
         "mailboxOverview" -> {
             val scope = request.maybe("accountId")
@@ -245,7 +260,8 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             val version = history.size + 1
             val recent = history.drop((since - 1).coerceAtLeast(0))
             // A change without keys can concern any thread.
-            json(Changes(version.toLong(), recent.flatten().distinct(), reset = since > version || recent.any { it.isEmpty() }))
+            json(Changes(version.toLong(), recent.flatten().distinct(), reset = since > version || recent.any { it.isEmpty() },
+                draftMarkersOnly = since in lastMessageChange until version))
         }
         "remove" -> {
             val id = account(request.text("accountId")).id
@@ -376,7 +392,8 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             if (!shown || request.maybe("accountId").let { it != null && it != key.accountId }) null
             else Row(key.accountId, key.threadId, last.sender, last.subject, last.body.take(260).replace(Regex("\\s+"), " "), last.at,
                 thread.any { it.unread }, thread.any { it.starred }, thread.size, thread.any { it.attachments.isNotEmpty() },
-                category, if (key in groups) "You chose this group" else "The latest message contains a question", last.folder)
+                category, if (key in groups) "You chose this group" else "The latest message contains a question", last.folder,
+                hasDraft = drafts.values.any { it.key == key && it.id !in outbox })
         }.sortedByDescending { it.at }
         return json(Page(rows.drop(offset).take(limit), rows.size > offset + limit, incomplete, offline = false, version = history.size + 1L))
     }

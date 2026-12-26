@@ -20,8 +20,16 @@ import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.sp
 
-/** Unread mail and stars have their own colors. All accounts use the same quiet text. */
-internal class Palette(val colors: ColorScheme, val unread: Color, val star: Color)
+internal class Palette(
+    val colors: ColorScheme,
+    val unread: Color,
+    val star: Color,
+    private val accountA: Color = colors.onSurfaceVariant,
+    private val accountB: Color = colors.onSurfaceVariant,
+) {
+    /** The label always names the account. Its ink stays consistent when the order changes. */
+    fun accountInk(id: String): Color = if (id.hashCode() and 1 == 0) accountA else accountB
+}
 
 private val light = lightColorScheme(
     primary = Color(0xff242321), onPrimary = Color.White, primaryContainer = Color(0xffebe8e2), onPrimaryContainer = Color(0xff262421),
@@ -50,8 +58,10 @@ private val dark = darkColorScheme(
     surfaceContainerHigh = Color(0xff2a2b2f), surfaceContainerHighest = Color(0xff35373b),
 )
 
-internal val LightPalette = Palette(light, unread = Color(0xffb8402c), star = Color(0xffac6700))
-internal val DarkPalette = Palette(dark, unread = Color(0xffff9984), star = Color(0xffffc165))
+internal val LightPalette = Palette(light, unread = Color(0xffb8402c), star = Color(0xffac6700),
+    accountA = Color(0xff326059), accountB = Color(0xff604f71))
+internal val DarkPalette = Palette(dark, unread = Color(0xffff9984), star = Color(0xffffc165),
+    accountA = Color(0xffa2c9bc), accountB = Color(0xffcbb9db))
 /** Used when the system contrast setting is raised. Text reaches 7:1 and dividers become visible lines. */
 internal val LightContrastPalette = Palette(light.copy(
     primary = Color(0xff0e0f10), onPrimaryContainer = Color(0xff0e0f10),

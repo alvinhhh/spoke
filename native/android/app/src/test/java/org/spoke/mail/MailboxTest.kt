@@ -626,6 +626,34 @@ class MailboxTest {
         assertEquals(Place.Outbox to 2, vm.place to vm.shownOutbox.size)
     }
 
+    @Test fun unrelatedMailKeepsTheOpenReplyPageAndNewMailRefreshesIt() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val visible = launch { vm.foreground() }
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        val editor = checkNotNull(vm.editor)
+        advanceTimeBy(3000); runCurrent()
+        val first = editor.replyVersion
+        editor.edit { copy(body = "Checking the corrected price.") }
+        advanceTimeBy(3000); runCurrent()
+        assertTrue(host.fake.operations("save").isNotEmpty())
+        assertEquals(first, editor.replyVersion)
+        val from = checkNotNull(editor.latest)
+        host.fake.deliver(host.fake.thread(weekend).single().copy(folder = "archive"))
+        advanceTimeBy(3000); runCurrent()
+        assertEquals(first, editor.replyVersion)
+        host.fake.deliver(from.copy(id = "q3", at = NOW, body = "Please confirm today."))
+        advanceTimeBy(3000); runCurrent()
+        assertTrue(editor.replyVersion > first)
+        assertEquals("q3", editor.latest?.id)
+        val fresh = editor.replyVersion
+        host.fake.changed(emptyList())
+        advanceTimeBy(3000); runCurrent()
+        assertTrue(editor.replyVersion > fresh)
+        visible.cancelAndJoin()
+    }
+
     @Test fun aLostQueueResponseNeverQueuesAgainOrInventsAnUndoTicket() = runTest {
         val host = testHost()
         val vm = open(host)
@@ -777,6 +805,38 @@ class MailboxTest {
         assertEquals(saved.copy(body = "Latest", revision = 2), host.fake.drafts[saved.id])
         assertEquals("Already queued", host.fake.drafts["d"]?.subject)
         assertEquals(1, host.fake.operations("openDraft").size)
+    }
+
+    @Test fun backCannotReopenAndQueueADraftWithoutItsPendingFile() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        host.fake.drafts["d"] = Draft("d", "work", to = "maya@paper.example", subject = "Proofs", revision = 1)
+        vm.show(Place.Drafts); runCurrent()
+        val row = vm.drafts.single()
+        vm.edit(row); runCurrent()
+        val original = vm.editor!!
+        val read = CompletableDeferred<Attachment>()
+        original.edit { copy(body = "See the plan.") }
+        original.add(listOf({ read.await() }))
+        vm.back(); runCurrent()
+        assertSame(original, vm.editor)
+        assertEquals("See the plan.", host.fake.drafts.getValue("d").body)
+        assertFalse(original.saved)
+        vm.edit(row); vm.send(); runCurrent()
+        assertSame(original, vm.editor)
+        assertEquals(1, host.fake.operations("openDraft").size)
+        assertTrue(host.fake.operations("queue").isEmpty())
+        val file = Attachment("plan.txt", "text/plain", "cGxhbg==")
+        read.complete(file); runCurrent()
+        assertSame(original, vm.editor)
+        vm.closeEditor(); runCurrent()
+        assertNull(vm.editor)
+        vm.edit(vm.drafts.single()); runCurrent()
+        assertNotSame(original, vm.editor)
+        assertEquals(listOf(file), vm.editor!!.draft.attachments)
+        vm.send(); runCurrent()
+        val queued = host.fake.operations("queue").single().getValue("draft")
+        assertEquals(listOf(file), Json.decodeFromJsonElement<Draft>(queued).attachments)
     }
 
     @Test fun draftChangedOnAnotherDeviceWaitsForADecision() = runTest {

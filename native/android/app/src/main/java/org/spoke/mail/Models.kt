@@ -105,7 +105,7 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
 @Serializable internal class ReplyStart(
     val draft: Draft, val resumed: Boolean, val recipientsChanged: Boolean, val otherReply: OtherReply? = null,
 )
-@Serializable internal data class ReplySource(val message: Message, val newer: Int) {
+@Serializable internal data class ReplySource(val message: Message, val newer: Int, val earlier: Int = 0) {
     val notice get() = when (newer) {
         0 -> null
         1 -> "1 newer message in this conversation"
@@ -159,7 +159,11 @@ enum class Group(val title: String) {
 ) {
     override fun toString() = "Outbox(<redacted>)"
 }
-@Serializable data class Changes(val version: Long, val keys: List<ThreadKey>, val reset: Boolean)
+@Serializable data class Changes(
+    val version: Long, val keys: List<ThreadKey>, val reset: Boolean, val draftMarkersOnly: Boolean = false
+) {
+    fun affectsMessages(key: ThreadKey) = reset || (!draftMarkersOnly && key in keys)
+}
 @Serializable data class SyncResult(val more: Boolean, val changed: Int)
 /** [failed] counts changes the provider refused. [retryAfter] is when the provider accepts requests again. */
 @Serializable data class Status(

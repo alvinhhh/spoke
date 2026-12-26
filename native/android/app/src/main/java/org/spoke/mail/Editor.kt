@@ -3,6 +3,7 @@ package org.spoke.mail
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.util.UUID
@@ -83,7 +84,8 @@ internal class Editor(
     fun retrySender() { if (senderUnavailable && !finished && !busy) resolveSender() }
 
     var busy by mutableStateOf(false); private set
-    var importing by mutableIntStateOf(0); private set
+    private val imports = mutableStateMapOf<Job, Int>()
+    val importing get() = imports.values.sum()
     /** The error code of the last failed save. */
     var problem by mutableStateOf<String?>(null); private set
     /** Set once a send was tried, so half-typed addresses are not reported while typing. */
@@ -115,6 +117,18 @@ internal class Editor(
     /** The newest mail in the draft's thread, to read while writing. A reply can answer an earlier one. */
     var latest by mutableStateOf<Message?>(null); private set
     var conversationAction by mutableStateOf("Review conversation"); private set
+    var replyVersion by mutableIntStateOf(0); private set
+
+    /** Typing doesn't change the parent. A thread refresh invalidates even an in-flight read. */
+    suspend fun replyReference(version: Int): ReplyReference? {
+        val key = draft.key ?: return null
+        val id = draft.id
+        fun current() = !finished && scope.isActive && key.accountId == account.id &&
+            draft.key == key && draft.id == id && replyVersion == version
+        if (!current()) return null
+        val source = try { engine.replySource(key, id) } catch (_: MailError) { return null }
+        return if (current()) ReplyReference(source) else null
+    }
 
     private suspend fun <T> readReply(read: suspend (ThreadKey, String) -> T): T {
         val basis = draft
@@ -243,17 +257,20 @@ internal class Editor(
 
     /** Set when closing failed because the draft could not be saved. */
     var unsaved by mutableStateOf(false)
-    fun close(closed: () -> Unit) = work {
-        if (recoveryPending && importing > 0) {
-            notify(Notice("Wait for files to finish loading before closing."))
-            return@work
+    fun close(closed: () -> Unit) {
+        if (busy || finished) return
+        if (importing > 0) {
+            flush()
+            notify(Notice("Files are loading. Wait or cancel the import."))
+            return
         }
-        val closing = draft
-        if (store() && draft === closing && tracking.settle()) {
-            // Files already being read may still finish and be saved to this draft.
-            if (importing == 0) finish() else dismiss()
-            closed()
-        } else if (draft === closing) unsaved = true
+        work {
+            val closing = draft
+            if (store() && draft === closing && tracking.settle()) {
+                finish()
+                closed()
+            } else if (draft === closing) unsaved = true
+        }
     }
     fun discard(closed: () -> Unit) = work {
         writing.withLock {
@@ -278,7 +295,7 @@ internal class Editor(
         closed()
     }
 
-    fun finish() { finished = true; timer?.cancel(); dismiss() }
+    fun finish() { finished = true; cancelImport(); timer?.cancel(); dismiss() }
 
     /** A lost reply can leave either the initial copy or a later save in Drafts. */
     private class Recovery(val original: Draft, val sender: String) {
@@ -440,23 +457,44 @@ internal class Editor(
     }
 
     fun attach(files: List<Uri>) = add(files.map { uri -> { room -> host.resolver.pick(uri, room) } })
+
+    fun cancelImport() {
+        // A provider can keep reading after cancellation. Release the UI immediately.
+        val pending = imports.keys.toList()
+        imports.clear()
+        pending.forEach { it.cancel() }
+    }
+
     /** Each entry reads one file of at most the given number of bytes. */
     fun add(files: List<suspend (Long) -> Attachment>) {
         if (files.isEmpty() || finished) return
         if (recovering) { notify(Notice("Add the files again after the draft is copied.")); return }
-        importing += files.size
+        if (busy) { notify(Notice("Draft busy. Try adding the files again.")); return }
+        unsaved = false
         val limit = account.fileBudget
-        scope.launch {
-            for (read in files) try {
-                val file = read(draft.attachments.room(limit))
-                // Edits are refused while the draft is being stored or replaced, and the file would be lost.
-                working?.join()
-                // The draft can have changed while the file was read.
-                if (!(draft.attachments + file).fits(limit)) throw account.fileLimit
-                edit { copy(attachments = attachments + file) }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { notify(Notice((if (e.code == "attachmentLimit") account.fileLimit else e).description())) }
-            finally { importing-- }
+        // Register before add returns so a close or send on the same turn sees the files.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val batch = coroutineContext.job
+            try {
+                for ((index, read) in files.withIndex()) {
+                    ensureActive()
+                    imports[batch] = files.size - index
+                    try {
+                        val file = read(draft.attachments.room(limit))
+                        // A discard or suggestion may have started during the read.
+                        while (busy) checkNotNull(working).join()
+                        ensureActive()
+                        // Other batches may have consumed the remaining space.
+                        val updated = draft.attachments + file
+                        if (!updated.fits(limit)) throw account.fileLimit
+                        edit { copy(attachments = updated) }
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) {
+                        ensureActive()
+                        notify(Notice((if (e.code == "attachmentLimit") account.fileLimit else e).description()))
+                    }
+                }
+            } finally { imports.remove(batch) }
         }
     }
 
@@ -565,9 +603,11 @@ internal class Editor(
     private var threadRevisions: List<Pair<String, String>>? = null
     suspend fun threadChanged() {
         val key = draft.key ?: return
+        val version = ++replyVersion
         fun received(messages: List<Message>) = messages.filter { it.folder != "drafts" }
         fun content(messages: List<Message>) = messages.map { listOf(it.id, it.from, it.subject, it.body) }
         val now = try { received(engine.thread(key)) } catch (_: MailError) { emptyList() }
+        if (finished || version != replyVersion) return
         val revisions = now.map { it.id to it.revision }
         if (threadRevisions != null && revisions != threadRevisions) {
             writer?.changed()

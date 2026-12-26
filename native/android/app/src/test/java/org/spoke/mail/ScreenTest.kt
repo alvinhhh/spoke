@@ -13,9 +13,11 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.serialization.json.*
 import org.junit.After
 import org.junit.Assert.*
@@ -230,7 +232,7 @@ class ScreenTest {
         assertEquals(ResolvedTextDirection.Rtl, direction(body))
         assertEquals(ResolvedTextDirection.Ltr, direction("maya@paper.example to alex@harbor.example"))
         tap("Reply")
-        val heading = part("Latest message", whole = false).layout()
+        val heading = part("Latest from", whole = false).layout()
         val text = heading.layoutInput.text.text
         // From left to right: the name, then the whole time.
         val places = listOf(text.indexOf(name), text.lastIndexOf(", ") + 2, text.lastIndex).map { heading.getBoundingBox(it).left }
@@ -320,8 +322,13 @@ class ScreenTest {
         assertTrue(fake.outbox.isEmpty())
     }
 
+    // The inline excerpt stays mounted behind the reader's modal window.
+    private fun inReader(title: String, text: String) = rule.onNode(
+        hasText(text, substring = true) and hasAnyAncestor(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, title)),
+    )
+
     private fun latestHeader(sender: String): SemanticsNodeInteraction {
-        val header = rule.onNode(hasText("Latest message", substring = true) and hasText(sender, substring = true))
+        val header = rule.onNode(hasText("Latest from", substring = true) and hasText(sender, substring = true))
             .performScrollTo().assertIsDisplayed().assert(isHeading()).assertHasClickAction()
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
             .assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
@@ -329,20 +336,45 @@ class ScreenTest {
         return header
     }
 
+    @Test fun signatureOnlyReplyHintStaysOutOfTheDraft() {
+        start()
+        quote.performClick(); tap("Reply")
+        val body = field("Message").assert(hasStateDescription("Write a reply"))
+        val send = rule.onNodeWithText("Simulate send")
+        send.assertIsNotEnabled().assert(hasStateDescription(EMPTY_REPLY))
+        body.assert(hasText("Write a reply", substring = true).not())
+        body.performTextInput("Hold it until noon.")
+        idle(500)
+        body.assert(hasStateDescription("Write a reply").not())
+        send.assertIsEnabled().assert(hasStateDescription("From Work, alex@northwind.example"))
+        val saved = fake.drafts.values.single()
+        assertTrue(saved.body.startsWith("Hold it until noon."))
+        assertFalse(saved.body.contains("Write a reply"))
+        assertTrue(saved.attachments.isEmpty())
+    }
+
     @Test fun latestMessageStaysReadableWhileReplying() {
         start()
         quote.performClick(); tap("Reply")
-        shown("Work · Sample mail")
+        shown("Work"); shown("Sample mail")
         shown("From alex@northwind.example")
         rule.onNodeWithText("Draft saved", substring = true).assertDoesNotExist()
         field("Message").performTextInput("Hold this quote")
         idle(500)
-        shown("Work · Sample mail · Draft saved")
+        shown("Work"); shown("Sample mail · Draft saved")
         val header = latestHeader("Maya Patel").getUnclippedBoundsInRoot()
-        val body = rule.onNode(hasText("The new quote is USD 650", substring = true)).assertHasNoClickAction()
+        val body = rule.onNode(hasText("The new quote is USD 650", substring = true)).assertHasClickAction()
+        assertEquals("Show original", body.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        body.assertHeightIsAtLeast(48.dp)
         body.getUnclippedBoundsInRoot().left.assertIsEqualTo(header.left, "latest message left edge", 1.dp)
         body.performScrollTo().assertIsDisplayed()
         field("Message").assert(hasText("The new quote is USD 650", substring = true).not())
+        body.performClick()
+        shown("Original message")
+        inReader("Original message", "The new quote is USD 650").assertIsDisplayed()
+        tap("Back to draft")
+        field("Message").assertTextContains("Hold this quote", substring = true)
+        assertTrue(fake.operations("attachment").isEmpty())
     }
 
     @Test fun latestHeaderWrapsAndOpensTheConversationAtTheLargestTextSize() {
@@ -357,7 +389,7 @@ class ScreenTest {
         weekend.performClick(); tap("Reply")
         val header = latestHeader(sender)
         val layouts = mutableListOf<TextLayoutResult>()
-        rule.onNodeWithText("Latest message", substring = true, useUnmergedTree = true)
+        rule.onNodeWithText("Latest from", substring = true, useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
         assertTrue(layouts.single().lineCount > 1)
         assertFalse(layouts.single().hasVisualOverflow)
@@ -376,16 +408,26 @@ class ScreenTest {
         body.performTextReplacement("Hold the quote until Friday?")
         val selection = androidx.compose.ui.text.TextRange(5)
         body.performTextInputSelection(selection)
-        latestHeader("Maya Patel").performSemanticsAction(SemanticsActions.OnClick)
+        val reference = rule.onNode(hasText("Replying to", substring = true) and hasText("Maya Patel", substring = true) and
+            hasText("View 1 newer message"))
+        reference.performScrollTo().assertIsDisplayed().assertHasClickAction()
+        rule.onNode(hasText("USD 800", substring = true) and hasClickAction()).assertExists()
+        rule.onNodeWithText("USD 650", substring = true).assertDoesNotExist()
+        val reads = fake.operations("replySource")
+        assertTrue(reads.isNotEmpty())
+        assertTrue(reads.all { it.getValue("accountId").jsonPrimitive.content == "work" &&
+            it.getValue("threadId").jsonPrimitive.content == "quote" })
+        reference.performSemanticsAction(SemanticsActions.OnClick)
         shown("Conversation on this device")
-        assertTrue(fake.operations("replySource").isEmpty())
+        assertEquals(reads, fake.operations("replySource"))
         assertEquals("work", fake.operations("replyConversation").single().getValue("accountId").jsonPrimitive.content)
         rule.onNode(hasText(thread.first().subject) and isHeading()).assertIsDisplayed()
-        rule.onNode(hasText("USD 800", substring = true)).performScrollTo().assertIsDisplayed()
+        inReader("Conversation on this device", "USD 800").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithContentDescription("Replying to this message", substring = true).assertIsDisplayed()
         tap("Show original")
         shown("Original message")
         shown("1 newer message in this conversation")
-        shown("USD 800")
+        inReader("Original message", "USD 800").assertIsDisplayed()
         tap("Review conversation")
         shown("Conversation on this device")
         tap("Back to draft")
@@ -411,7 +453,7 @@ class ScreenTest {
     @Test fun doubtfulMessageIsQuestionedBeforeSending() {
         start()
         touch("Compose"); tap("alex@harbor.example")
-        shown("Personal · Sample mail")
+        shown("Personal"); shown("Sample mail")
         shown("From alex@harbor.example")
         tap("Simulate send")
         shown("Add a recipient in To.")
@@ -438,6 +480,31 @@ class ScreenTest {
         rule.onNode(hasText("private@paper.example", substring = true)).assertDoesNotExist()
         row("Work, maya@paper.example, Bcc, Proofs, Please confirm delivery.").assertIsDisplayed().performClick()
         field("Message").assertTextContains("Please confirm delivery.")
+    }
+
+    @Test fun pendingFileBlocksCloseAndBackUntilImportIsCancelled() {
+        start()
+        touch("Compose"); tap("alex@northwind.example")
+        field("Subject").performTextInput("Proofs")
+        val read = CompletableDeferred<Attachment>()
+        activity.onActivity {
+            val shell = ViewModelProvider(it, Shell.Factory)[Shell::class.java]
+            shell.mailbox!!.editor!!.add(listOf({ read.await() }))
+        }
+        rule.onNodeWithText("Simulate send").assertIsNotEnabled()
+        touch("Save and close")
+        shown("Files are loading. Wait or cancel the import.")
+        assertEquals("Proofs", fake.drafts.values.single().subject)
+        back()
+        field("Subject").assertTextContains("Proofs")
+        rule.onNodeWithText("Cancel import").performScrollTo().performClick()
+        rule.onNodeWithText("Cancel import").assertDoesNotExist()
+        rule.onNodeWithText("Simulate send").assertIsEnabled()
+        touch("Save and close")
+        field("Subject").assertDoesNotExist()
+        read.complete(Attachment("late.txt", "text/plain", "MQ=="))
+        rule.waitForIdle()
+        assertTrue(fake.drafts.values.single().attachments.isEmpty())
     }
 
     @Test fun draftSurvivesRotationAndClosing() {

@@ -157,8 +157,12 @@ struct DesktopMail: View {
                 }
             } else {
                 VSplitView {
-                    MailList().frame(minHeight: 134, idealHeight: 227)
-                    ReadingPane().frame(maxWidth: .infinity, minHeight: 279, maxHeight: .infinity)
+                    // This pane has the full column width. Single-line rows leave
+                    // room for the message even at the smallest window height.
+                    DesktopInbox(model: model, compact: compact, covered: model.editor?.replyThread != nil)
+                        .frame(minHeight: 105, idealHeight: 180)
+                    ReadingPane(stacked: true)
+                        .frame(maxWidth: .infinity, minHeight: 366, maxHeight: .infinity)
                 }
             }
         } else {

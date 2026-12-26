@@ -110,20 +110,48 @@ class InboxCountsScreenTest {
     @Test fun phoneReadsOnlyForTheSheetAndReusesCountsAfterChoosingAFolder() {
         val fake = (RuntimeEnvironment.getApplication() as TestApp).host.fake
         fake.answers["inboxCounts"] = response
+        // The heading and account switch also show the current choice and are clickable.
+        fun choice(title: String) = rule.onNode(hasText(title) and hasClickAction() and
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.Selected))
+        fun openSheet() = rule.onNodeWithContentDescription("Mailboxes").performClick()
+        fun chooseFolder(title: String, view: String, account: String?) {
+            choice(title).performScrollTo().assertIsDisplayed().assertIsNotSelected().performClick()
+            rule.onNode(hasText(title) and isHeading()).assertIsDisplayed()
+            val request = fake.operations("list").last()
+            assertEquals(JsonPrimitive(view), request["view"])
+            assertEquals(account?.let { JsonPrimitive(it) }, request["accountId"])
+            openSheet()
+            choice(title).performScrollTo().assertIsDisplayed().assertIsSelected()
+        }
         ActivityScenario.launch(MainActivity::class.java).use {
             rule.waitForIdle()
             assertTrue(fake.operations("inboxCounts").isEmpty())
-            rule.onNodeWithContentDescription("Mailboxes").performClick()
-            rule.onNode(hasText("Needs reply") and hasClickAction())
+            openSheet()
+            choice("Needs reply")
                 .assert(hasStateDescription("3 unread conversations, count incomplete"))
-            rule.onNode(hasText("Waiting") and hasClickAction())
+            choice("Waiting")
                 .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
             rule.onNodeWithText("* Unread counts include downloaded mail only.").assertExists()
-            rule.onNode(hasText("Important") and hasClickAction()).performScrollTo().performClick()
-            rule.waitForIdle()
-            rule.onNodeWithContentDescription("Mailboxes").performClick()
-            rule.onNode(hasText("Important") and hasClickAction()).assertIsSelected()
+            chooseFolder("Important", "important", null)
+            choice("Important").assert(hasStateDescription("1 unread conversation, count incomplete"))
+            choice("All accounts").assertIsSelected()
             assertEquals(1, fake.operations("inboxCounts").size)
+
+            fake.answers["inboxCounts"] = Json.parseToJsonElement(
+                """{"inbox":2,"important":0,"needsReply":2,"waiting":0,"newsletters":0,"incomplete":false}"""
+            )
+            choice("Work").performScrollTo().performClick()
+            rule.waitForIdle()
+            openSheet()
+            choice("Work").assertIsSelected()
+            choice("Needs reply").assert(hasStateDescription("2 unread conversations"))
+            chooseFolder("Needs reply", "needsReply", "work")
+            choice("Work").assertIsSelected()
+            choice("Needs reply").assert(hasStateDescription("2 unread conversations"))
+            assertEquals(listOf(
+                Json.parseToJsonElement("""{"op":"inboxCounts"}"""),
+                Json.parseToJsonElement("""{"op":"inboxCounts","accountId":"work"}"""),
+            ), fake.operations("inboxCounts"))
         }
     }
 }

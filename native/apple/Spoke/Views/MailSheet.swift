@@ -46,7 +46,7 @@ struct MailSheet: View {
         case .connect: SheetFrame("Add account", done: close) { ConnectionPane() }
         case .drafts: SheetFrame("Drafts", done: close) { DraftList() }
         case .threadDrafts: ThreadDraftSheet()
-        case .related: SheetFrame("Conversation", done: close) { RelatedConversation() }
+        case .related: SheetFrame("Conversation", done: close) { RelatedConversation().id(model.relatedRefresh) }
         case .outbox: queue
         case .snooze: snooze
         case .followUp: FollowUpTime()
@@ -231,8 +231,7 @@ private struct RelatedConversation: View {
 
     var body: some View {
         Group {
-            if let thread = model.relatedThread, let visit = thread.visit,
-               visit == model.contactVisit(for: visit.key) {
+            if let thread = model.relatedThread, let visit = thread.visit, model.canReadRelated(thread) {
                 Group {
                     if let messages, let latest = messages.first {
                         ScrollView {

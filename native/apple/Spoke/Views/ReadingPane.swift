@@ -62,6 +62,7 @@ struct ReadingPane: View {
 
     @Environment(Workspace.self) private var model
     #if os(macOS)
+    var stacked = false
     @AppStorage("readerBesideList") private var split = false
     @AppStorage("showMailShortcuts") private var showShortcuts = true
     @Environment(\.inboxColumns) private var columns
@@ -84,7 +85,7 @@ struct ReadingPane: View {
                             Spacer()
                             ReaderControls(row: row, besideList: true)
                         }
-                        .padding(.horizontal, 22).frame(height: 40)
+                        .padding(.horizontal, 22).frame(height: stacked ? 34 : 40)
                     }
                     #endif
                     conversation(row)
@@ -147,7 +148,7 @@ struct ReadingPane: View {
                     let visible = delivered.isEmpty ? model.messages : delivered
                     let subject = Text(verbatim: row.subject.isEmpty ? "(No subject)" : row.subject)
                         #if os(macOS)
-                        .font(.system(size: 22, weight: .semibold))
+                        .font(.system(size: stacked ? 19 : 22, weight: .semibold))
                         #else
                         .font(.title2.weight(.semibold))
                         #endif
@@ -297,7 +298,7 @@ struct ReadingPane: View {
                     #endif
                 }
                 #if os(macOS)
-                .padding(.top, split ? 10 : 22).padding(.bottom, split ? 24 : 60)
+                .padding(.top, stacked ? 3 : split ? 10 : 22).padding(.bottom, split ? 24 : 60)
                 .frame(maxWidth: 640, alignment: .leading)
                 .padding(.leading, columns?.subject ?? 24)
                 .padding(.trailing, columns?.trailing ?? 24)
@@ -420,7 +421,7 @@ struct ReadingPane: View {
                 }
                 .buttonStyle(.plain)
                 #if os(macOS)
-                .padding(.leading, columns == nil ? -26 : 0)
+                .padding(.leading, columns == nil ? -10 : 0)
                 #endif
                 .accessibilityLabel("Expand message from " + message.sender)
                 .accessibilityValue(message.historyDescription)

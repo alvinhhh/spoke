@@ -112,6 +112,17 @@ struct MailKey: Codable, Hashable, Sendable, Identifiable {
     var id: Self { self }
 }
 
+/// One active follow-up. The Follow-ups view adds the earliest to its row. The reader asks for all of them.
+struct FollowUp: Codable, Hashable, Sendable {
+    let draftId, revision: String
+    let due: Int64
+    var recipient: String? = nil
+    let count: Int
+
+    var date: Date { Date(timeIntervalSince1970: TimeInterval(due)) }
+    func isDue(at now: Date) -> Bool { date <= now }
+}
+
 struct MailRow: Codable, Hashable, Identifiable, Sendable {
     var accountId, threadId, sender, subject, preview: String
     var at: Int64

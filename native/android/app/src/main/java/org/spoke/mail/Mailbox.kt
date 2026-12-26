@@ -666,10 +666,19 @@ internal class Mailbox(
         open(ThreadVisit(row.key, terms.isNotBlank(), row.matchFor(terms)))
     }
     fun open(key: ThreadKey) = open(ThreadVisit(key, false, null))
+    fun contactSource(): ContactSource? {
+        val source = visit ?: return null
+        val owner = account(source.key.accountId) ?: return null
+        if (!scope.isActive || threadProblem != null || place != Place.Mail || editor != null || setup != null ||
+            labeling != null || removing || filter != null && filter != owner.id) return null
+        return messages.contactSource(source, owner, page?.version)
+    }
+
     suspend fun readContact(source: ContactSource): ContactSelection? {
         if (contactSource() != source) return null
         val info = engine.contactContext(source.visit.key) ?: return null
-        return if (contactSource() == source) ContactSelection(source, info) else null
+        if (contactSource() != source || !info.email.equals(source.email, ignoreCase = true)) return null
+        return ContactSelection(source, info)
     }
 
     fun composeContact(contact: ContactSelection) {

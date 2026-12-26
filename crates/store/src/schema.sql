@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS threads (
 );
 CREATE INDEX IF NOT EXISTS chronological ON threads(sent_at DESC,tid);
 CREATE INDEX IF NOT EXISTS inbox_time ON threads(inbox,sent_at DESC,tid);
+-- The sidebar asks for every group at once. Keep only unread rows here
+-- so a count never needs to load the message or the rest of the thread.
+CREATE INDEX IF NOT EXISTS unread_groups ON threads(inbox,snooze,category,corrected) WHERE unread=1;
 CREATE TABLE IF NOT EXISTS drafts (
     id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL, updated INTEGER NOT NULL,
     remote TEXT, synced INTEGER DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0

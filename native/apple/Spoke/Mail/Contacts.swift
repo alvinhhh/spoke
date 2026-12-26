@@ -8,6 +8,7 @@ struct ContactVisit: Equatable, Sendable {
     let sender: String
     let at: Int64
     let count: Int
+    let messageID: String?
 }
 
 struct ContactThread: Decodable, Equatable, Sendable, Identifiable {
@@ -25,6 +26,39 @@ struct MailContact: Decodable, Equatable, Sendable {
     let followUps: [FollowUp]
     var visit: ContactVisit?
     private enum CodingKeys: String, CodingKey { case name, email, recent, followUps }
+
+    // A read from the cache can see a new sender before the window gets
+    // its sync update. Only expose actions for a person in the open thread.
+    func matchesReader(_ messages: [MailMessage], account: MailAccount, key: MailKey) -> Bool {
+        guard account.id == key.accountId else { return false }
+        let own = [account.email] + account.aliases
+        func external(_ recipient: Recipient) -> Bool {
+            recipient.isValid && !own.contains { $0.caseInsensitiveCompare(recipient.address) == .orderedSame }
+        }
+        var outgoing: String?
+        var sentOnly = true
+        for message in messages.reversed() {
+            guard message.accountId == key.accountId, message.threadId == key.threadId else { return false }
+            let gmail = account.provider == .gmail
+            if ["drafts", "spam", "trash"].contains(message.folder) ||
+                (gmail && message.labels.contains { $0.caseInsensitiveCompare("DRAFT") == .orderedSame }) { continue }
+            if message.folder == "sent" || (gmail && message.labels.contains("SENT")) {
+                if sentOnly && outgoing == nil {
+                    for field in message.to {
+                        if let recipient = RecipientFieldState(field).recipients.first(where: external) {
+                            outgoing = recipient.address
+                            break
+                        }
+                    }
+                }
+            } else {
+                sentOnly = false
+                let sender = Recipient(message.from)
+                if external(sender) { return sender.address.caseInsensitiveCompare(email) == .orderedSame }
+            }
+        }
+        return sentOnly && outgoing?.caseInsensitiveCompare(email) == .orderedSame
+    }
 }
 
 extension Workspace {
@@ -32,7 +66,8 @@ extension Workspace {
         guard let engine, let visit = contactVisit(for: key), !Task.isCancelled else { return nil }
         let request = MailRequest(op: "contactContext", accountId: key.accountId, threadId: key.threadId)
         guard var contact: MailContact = try await engine.extensionOptionalCall(request),
-              !Task.isCancelled, visit == contactVisit(for: key) else { return nil }
+              !Task.isCancelled, visit == contactVisit(for: key),
+              !readerVisible || contact.matchesReader(messages, account: visit.account, key: key) else { return nil }
         // The wire format scopes related IDs to the request. Keep that scope
         // even if a button outlives the selection that supplied its label.
         contact.visit = visit
@@ -50,12 +85,12 @@ extension Workspace {
     // A contact may have last written thousands of messages ago. Fetch only
     // that conversation and leave the active query and scroll position alone.
     func relatedMessages(_ thread: ContactThread) async throws -> [MailMessage] {
-        guard let engine, let visit = thread.visit, sheet == .related, relatedThread == thread,
-              contactVisit(for: visit.key) == visit else { return [] }
+        guard let engine, let visit = thread.visit, canReadRelated(thread) else { return [] }
+        let refresh = relatedRefresh
         let rows: [MailMessage] = try await engine.call(.init(op: "thread", accountId: visit.key.accountId,
                                                               threadId: thread.threadId))
         try Task.checkCancellation()
-        guard sheet == .related, relatedThread == thread, contactVisit(for: visit.key) == visit,
+        guard canReadRelated(thread), relatedRefresh == refresh,
               rows.allSatisfy({ $0.accountId == visit.key.accountId && $0.threadId == thread.threadId })
         else { return [] }
         return rows.reversed().filter { $0.folder != "drafts" }

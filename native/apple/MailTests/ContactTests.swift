@@ -100,6 +100,71 @@ final class ContactTests: XCTestCase {
         XCTAssertNil(absent)
     }
 
+    func testContactLookupCannotReplaceTheReaderSenderBeforeTheSyncNotice() async throws {
+        let (mail, engine) = try await sample()
+        let rows: [MailMessage] = try await engine.call(.init(op: "thread", accountId: quote.accountId,
+                                                               threadId: quote.threadId))
+        let original = try XCTUnwrap(rows.first)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        object["from"] = "same-name@paper.example"
+        let held = try JSONDecoder().decode(MailMessage.self, from: JSONSerialization.data(withJSONObject: object))
+        mail.readerPresented = true
+        mail.messages = [held]
+        XCTAssertFalse(mail.hasNewMessage)
+        let stale = try await mail.contactContext(quote)
+        XCTAssertNil(stale)
+        mail.messages = rows
+        let current = try await mail.contactContext(quote)
+        XCTAssertEqual(current?.email, "maya@paper.example")
+    }
+
+    func testNewMessageMustBeRevealedBeforeContactActionsResume() async throws {
+        let (mail, engine) = try await sample()
+        let rows: [MailMessage] = try await engine.call(.init(op: "thread", accountId: quote.accountId,
+                                                               threadId: quote.threadId))
+        XCTAssertEqual(rows.count, 2)
+        mail.readerPresented = true
+        mail.messages = Array(rows.prefix(1))
+        let result = try await mail.contactContext(quote)
+        let old = try XCTUnwrap(result)
+        let generation = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+        XCTAssertNil(mail.contactVisit(for: quote))
+        mail.finishThreadRead(.success(rows), for: quote, generation: generation)
+        XCTAssertTrue(mail.hasNewMessage)
+        XCTAssertEqual(mail.messages.count, 1)
+        XCTAssertNil(mail.contactVisit(for: quote))
+        mail.writeTo(old, for: quote)
+        XCTAssertFalse(mail.working)
+        mail.revealLatest()
+        XCTAssertEqual(mail.messages.count, 2)
+        XCTAssertNotNil(mail.contactVisit(for: quote))
+        mail.writeTo(old, for: quote)
+        XCTAssertFalse(mail.working)
+        XCTAssertNil(mail.editor)
+    }
+
+    func testReviewIsScopedToTheSelectionAndRefreshesForTheRelatedThread() async throws {
+        let (mail, engine) = try await sample()
+        let result = try await mail.contactContext(quote)
+        let thread = try XCTUnwrap(result?.recent.first)
+        let key = MailKey(accountId: quote.accountId, threadId: thread.threadId)
+        mail.openRelated(thread, for: quote)
+        var origin = try XCTUnwrap(mail.selectedRow)
+        origin.count += 1
+        origin.sender = "Another participant"
+        mail.rows = [origin]
+        XCTAssertTrue(mail.canReadRelated(thread))
+        let messages = try await mail.relatedMessages(thread)
+        XCTAssertFalse(messages.isEmpty)
+        let before = mail.relatedRefresh
+        let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: [key], action: .archive), lane: .write)
+        _ = try await mail.applyChanges()
+        XCTAssertGreaterThan(mail.relatedRefresh, before)
+        mail.selection = nil
+        mail.selection = quote
+        XCTAssertFalse(mail.canReadRelated(thread))
+    }
+
     func testRelatedOpensAnArchivedThreadByExactKeyFromSearch() async throws {
         let (mail, engine) = try await sample()
         mail.rows = [try XCTUnwrap(mail.selectedRow)]

@@ -254,6 +254,7 @@ final class Workspace {
     private var listAccount: String? { replyListAccount ?? accountId }
     @ObservationIgnored private var sheetGeneration: UInt64 = 0
     var relatedThread: ContactThread?
+    private(set) var relatedRefresh: UInt64 = 0
     var sheet: Screen? {
         didSet {
             guard oldValue != sheet else { return }
@@ -437,7 +438,7 @@ final class Workspace {
     private var navigableRows: [MailRow] { departing.isEmpty ? rows : rows.filter { !departing.contains($0.id) } }
     @ObservationIgnored private var needsReload = false
     @ObservationIgnored private var pendingEnd: MailKey?
-    @ObservationIgnored private var pendingRead: MailKey?
+    private var pendingRead: MailKey?
     @ObservationIgnored private var refreshAfterRead: MailKey?
     @ObservationIgnored private var scopeGeneration: UInt64 = 0 {
         didSet {
@@ -728,28 +729,46 @@ final class Workspace {
         return tap
     }
 
-    func openReminderTap(_ tap: ReminderTap, store: ReminderAlerts.Store, alerts: ReminderAlerts) async {
+    // Previews, link review and file panels can present outside Workspace.sheet.
+    private static func presentingPanel() -> Bool {
+        #if os(macOS)
+        return NSApp.modalWindow != nil || NSApp.windows.contains { $0.isVisible && $0.attachedSheet != nil }
+        #else
+        return UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .contains { $0.keyWindow?.rootViewController?.presentedViewController != nil }
+        #endif
+    }
+
+    func openReminderTap(_ tap: ReminderTap, store: ReminderAlerts.Store, alerts: ReminderAlerts,
+                         presenting: @MainActor () -> Bool = Workspace.presentingPanel) async {
         guard !Task.isCancelled, readyReminderTap == tap, let session = engine else { return }
         guard tap.store == store else { pendingReminderTap = nil; return }
         let scope = scopeGeneration, mailboxes = accounts
         let saved = await waitForEdits()
         guard !Task.isCancelled, readyReminderTap == tap else { return }
-        let target = saved ? await alerts.mailbox(for: tap, accounts: mailboxes) : nil
-        guard !Task.isCancelled, readyReminderTap == tap else { return }
-        pendingReminderTap = nil
-        guard let target, engine === session, accounts == mailboxes, scopeGeneration == scope,
-              !hasPendingEdits else { return }
-        // Reader previews, link review and file panels can present outside Workspace.sheet.
-        #if os(macOS)
-        guard NSApp.modalWindow == nil, !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
-        #else
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        guard !scenes.contains(where: { $0.keyWindow?.rootViewController?.presentedViewController != nil }) else { return }
-        #endif
-        navigate(.reminders, account: target, dueOnly: true)
-        #if os(macOS)
-        showReminderWindow?()
-        #endif
+        guard saved else { pendingReminderTap = nil; return }
+
+        // A panel may still be dismissing when the app becomes active. Never
+        // consume a tap behind it or use a lookup from before the dismissal.
+        while !Task.isCancelled, readyReminderTap == tap {
+            guard engine === session, accounts == mailboxes, scopeGeneration == scope,
+                  !hasPendingEdits else { pendingReminderTap = nil; return }
+            if presenting() {
+                try? await Task.sleep(for: .milliseconds(150))
+                continue
+            }
+            let target = await alerts.mailbox(for: tap, accounts: mailboxes)
+            guard !Task.isCancelled, readyReminderTap == tap else { return }
+            guard let target, engine === session, accounts == mailboxes, scopeGeneration == scope,
+                  !hasPendingEdits else { pendingReminderTap = nil; return }
+            if presenting() { continue }
+            pendingReminderTap = nil
+            navigate(.reminders, account: target, dueOnly: true)
+            #if os(macOS)
+            showReminderWindow?()
+            #endif
+            return
+        }
     }
 
     private(set) var dueOnly = false
@@ -1628,6 +1647,10 @@ extension Workspace {
         if delta.reset || (delta.draftMarkersOnly != true && !delta.keys.isEmpty) { countsVersion &+= 1 }
         // A reply reopened from Drafts can belong to a different thread than the selection.
         editor?.observeReplyChanges(delta)
+        if let thread = relatedThread, let visit = thread.visit,
+           delta.affectsMessages(in: MailKey(accountId: visit.key.accountId, threadId: thread.id)) {
+            relatedRefresh &+= 1
+        }
         if delta.reset || accountId == nil || delta.keys.contains(where: { $0.accountId == accountId }) {
             refreshVisiblePage()
             if let key = selection, delta.reset || delta.keys.contains(where: { $0.accountId == key.accountId }) {
@@ -1952,12 +1975,26 @@ extension Workspace {
     }
 
     func contactVisit(for key: MailKey) -> ContactVisit? {
-        guard let engine, let row = selectedRow, row.id == key, !departing.contains(key),
+        // The reader holds its position until the user reveals new mail.
+        // A new participant must not become the compose target in the meantime.
+        guard !hasNewMessage, !readerVisible || (pendingRead != key && threadFailure == nil),
+              let engine, let row = selectedRow, row.id == key, !departing.contains(key),
               accountId == nil || accountId == key.accountId,
               let account = currentAccount, account.id == key.accountId,
               !removingAccount, !changingAddress else { return nil }
         return ContactVisit(store: ObjectIdentifier(engine), account: account, key: key,
-                            selection: selectionVersion, sender: row.sender, at: row.at, count: row.count)
+                            selection: selectionVersion, sender: row.sender, at: row.at, count: row.count,
+                            messageID: messages.last(where: { $0.folder != "drafts" })?.id)
+    }
+
+    // Once opened, a related thread has its own lifetime. Changes to the
+    // origin's sender or date should not close it or change the mailbox.
+    func canReadRelated(_ thread: ContactThread) -> Bool {
+        guard sheet == .related, relatedThread == thread, let visit = thread.visit, let engine else { return false }
+        return ObjectIdentifier(engine) == visit.store && selectionVersion == visit.selection &&
+            selectedRow?.id == visit.key && !departing.contains(visit.key) &&
+            (accountId == nil || accountId == visit.key.accountId) && currentAccount == visit.account &&
+            !removingAccount && !changingAddress
     }
 
     func canActOnContact(_ visit: ContactVisit) -> Bool {

@@ -15,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
@@ -43,16 +44,41 @@ internal suspend fun Engine.contactContext(key: ThreadKey): ContactContext? {
 }
 
 // Thread IDs are local to a mailbox. Even a second visit to the same key retires old actions.
-internal data class ContactSource(val visit: ThreadVisit, val owner: Account, val version: Long?) {
+internal data class ContactSource(
+    val visit: ThreadVisit, val owner: Account, val version: Long?, val messageId: String, val email: String,
+) {
     override fun toString() = "ContactSource(<redacted>)"
 }
 
-internal fun Mailbox.contactSource(): ContactSource? {
-    val source = visit ?: return null
-    val owner = account(source.key.accountId) ?: return null
-    if (place != Place.Mail || editor != null || setup != null || labeling != null || removing ||
-        filter != null && filter != owner.id) return null
-    return ContactSource(source, owner, page?.version)
+// The list and contact lookup can see a sync before the reader does. Match the store's
+// newest incoming correspondent, falling back to To only for a sent-only conversation.
+internal fun List<Message>.contactSource(visit: ThreadVisit, owner: Account, version: Long?): ContactSource? {
+    val gmail = owner.provider == Provider.gmail
+    val own = owner.addresses
+    fun externalAddress(entry: String): String? {
+        if (!validRecipient(entry)) return null
+        val email = entry.substringAfter('<').removeSuffix(">").trim()
+        if (!validAddress(email) || email.startsWith('.') || ".." in email || ".@" in email) return null
+        return email.takeUnless { own.any { address -> address.equals(email, ignoreCase = true) } }
+    }
+    var sentOnly = true
+    var outgoing: ContactSource? = null
+    for (message in asReversed()) {
+        when (message.folder) { "drafts", "spam", "trash" -> continue }
+        if (gmail && message.labels.any { it.equals("DRAFT", ignoreCase = true) }) continue
+        if (message.folder == "sent" || gmail && "SENT" in message.labels) {
+            if (sentOnly && outgoing == null) {
+                val email = message.to.asSequence().flatMap { recipients(it) }.firstNotNullOfOrNull(::externalAddress)
+                if (email != null) outgoing = ContactSource(visit, owner, version, message.id, email)
+            }
+        } else {
+            sentOnly = false
+            val sender = recipients(message.from).singleOrNull() ?: continue
+            val email = externalAddress(sender) ?: continue
+            return ContactSource(visit, owner, version, message.id, email)
+        }
+    }
+    return if (sentOnly) outgoing else null
 }
 
 internal class ContactSelection(val source: ContactSource, val info: ContactContext) {
@@ -115,6 +141,7 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
         contact == null -> Text("No contact in this conversation", inset, quiet, style = type.bodyMedium)
         else -> {
             val info = contact.info
+            val account = vm.listAccountName(source.owner.id)
             val clock = rememberClock()
             val now = vm.minute
             Column(inset.fillMaxWidth()) {
@@ -130,7 +157,7 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
                         modifier = Modifier.padding(top = 12.dp), shape = MaterialTheme.shapes.small) {
                         Icon(Icons.Outlined.Edit, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Compose")
+                        Text("Compose from $account", Modifier.weight(1f, fill = false))
                     }
                 }
                 if (info.followUps.isNotEmpty()) {
@@ -151,20 +178,20 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
                     }
                 }
                 HorizontalDivider(Modifier.padding(vertical = 16.dp))
-                Heading("Recent conversations", Modifier.padding(bottom = 4.dp))
+                Heading("Recent conversations in $account", Modifier.padding(bottom = 4.dp))
                 if (contact.recent.isEmpty()) Text("No other conversations", Modifier.padding(top = 8.dp), quiet, style = type.bodyMedium)
             }
             for (message in contact.recent) {
-                ContactRow(message, clock, now) { leave { contact.open(vm, message) } }
+                ContactRow(message, account, clock, now) { leave { contact.open(vm, message) } }
             }
         }
     }
 }
 
-@Composable private fun ContactRow(message: ContactMessage, clock: Clock, now: Long, open: () -> Unit) {
+@Composable private fun ContactRow(message: ContactMessage, account: String, clock: Clock, now: Long, open: () -> Unit) {
     val subject = message.subject.ifBlank { "No subject" }
-    HStack(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Open conversation", onClick = open)
-        .semantics {
+    HStack(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Open conversation in $account", onClick = open)
+        .clearAndSetSemantics {
             contentDescription = "$subject, ${clock.full(message.at)}"
             if (message.unread) stateDescription = "Unread"
         }.heightIn(min = 48.dp).padding(start = 9.dp, end = Edge, top = 8.dp, bottom = 8.dp)) {

@@ -18,7 +18,7 @@ struct ContactSidebar: View {
             switch self {
             case .contact: "person.crop.circle"
             case .files: "paperclip"
-            case .actions: "bolt.horizontal"
+            case .actions: "bolt"
             }
         }
     }
@@ -135,6 +135,13 @@ struct ContactSidebar: View {
                 command(.archive)
                 command(.snooze)
                 command(.move)
+            } else if model.hasNewMessage {
+                Button("Show new message") { model.revealLatest() }
+                    .buttonStyle(QuietButton())
+            } else if model.selectedRow != nil {
+                if model.threadFailure != nil {
+                    Text("Contact unavailable").foregroundStyle(MailColor.secondary)
+                }
             } else {
                 Text("Select a conversation").foregroundStyle(MailColor.secondary)
             }

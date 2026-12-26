@@ -79,12 +79,13 @@ struct MailboxSidebar: View {
 
     @ViewBuilder private var accounts: some View {
         let names = MailAccount.inboxLabels(model.accounts)
+        let marks = MailAccount.inboxMarks(model.accounts)
         if model.accounts.count > Self.visibleAccounts {
             Menu {
                 AccountChoices(model: model)
             } label: {
                 line(model.selectedAccount.map { names[$0.id] ?? $0.shortName } ?? "All accounts") {
-                    if let account = model.selectedAccount { mark(account, included: true) }
+                    if let account = model.selectedAccount { mark(account, marks: marks, included: true) }
                     else { symbol("square.stack") }
                 } trailing: {
                     Image(systemName: "chevron.up.chevron.down")
@@ -105,14 +106,14 @@ struct MailboxSidebar: View {
                 ForEach(Array(model.accounts.enumerated()), id: \.element.id) { offset, item in
                     account(names[item.id] ?? item.shortName, spoken: item.inboxAccessibilityName,
                             id: item.id, digit: offset + 1) {
-                        mark(item, included: model.accountId == nil || model.accountId == item.id)
+                        mark(item, marks: marks, included: model.accountId == nil || model.accountId == item.id)
                     }
                 }
             }
         }
     }
 
-    // The mailbox carries the filled selection. Weight and a filled mark show which accounts it covers.
+    // Selection uses the same weight as the active mailbox.
     private func account<Mark: View>(_ name: String, spoken: String, id: String?, digit: Int,
                                      @ViewBuilder mark: () -> Mark) -> some View {
         let selected = model.accountId == id
@@ -130,12 +131,16 @@ struct MailboxSidebar: View {
         .accessibilityIdentifier("sidebar.account.\(digit)")
     }
 
-    /// These are the account colors in the inbox list, where the accent already means unread.
-    private func mark(_ account: MailAccount, included: Bool) -> some View {
-        let color = account.provider == .graph ? MailColor.work : MailColor.personal
-        return Circle().strokeBorder(color, lineWidth: 1.25)
-            .background(Circle().fill(included ? color : .clear))
-            .frame(width: 8, height: 8)
+    /// Match the inbox initials, including its numeric fallback for shared initials.
+    @ViewBuilder private func mark(_ account: MailAccount, marks: [String: String], included: Bool) -> some View {
+        if let mark = marks[account.id] {
+            let color = account.provider == .graph ? MailColor.work : MailColor.personal
+            Text(verbatim: mark).font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(included ? color : MailColor.secondary)
+                .accessibilityHidden(true)
+        } else {
+            symbol("person.crop.circle", active: included)
+        }
     }
 
     // MARK: Mailboxes

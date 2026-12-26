@@ -102,6 +102,12 @@ struct MobileContact: View {
                         } else {
                             Text("No contact for this conversation.").foregroundStyle(MailColor.secondary)
                         }
+                    } else if model.hasNewMessage {
+                        Button("Show new message") { model.revealLatest() }.touchTarget()
+                    } else if row != nil {
+                        if model.threadFailure != nil {
+                            Text("Contact unavailable").foregroundStyle(MailColor.secondary)
+                        }
                     } else {
                         Text("No conversation selected").foregroundStyle(MailColor.secondary)
                     }

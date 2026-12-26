@@ -81,6 +81,25 @@ final class ReminderTapTests: XCTestCase {
         XCTAssertEqual(lookup.calls, 1)
     }
 
+    func testNativePanelDuringLookupRequiresFreshReminderBeforeOpening() async throws {
+        let mail = Workspace(), first = try tap(id)
+        let lookup = try await start(mail)
+        mail.receiveReminderTap(first)
+        var panel = false
+        lookup.onList = {
+            lookup.onList = nil
+            panel = true
+            lookup.id = self.other
+        }
+        await mail.openReminderTap(first, store: store, alerts: lookup.alerts) {
+            defer { panel = false }
+            return panel
+        }
+        XCTAssertEqual(lookup.calls, 2)
+        XCTAssertNil(mail.readyReminderTap)
+        XCTAssertEqual(mail.folder, .inbox)
+    }
+
     func testExpiredWrongStoreAndReplacedTapsNeverLookUpMail() async throws {
         let mail = Workspace(), first = try tap(id), last = try tap(other)
         let lookup = try await start(mail)

@@ -2579,7 +2579,18 @@ final class InboxWindowTests: XCTestCase {
         let page = try XCTUnwrap(mail.messages.last)
         XCTAssertEqual(LinkDestination.all(in: page).count, 2)
         try await record(window, "message-links")
-        mail.search("")
+        mail.navigate(.reminders, account: nil)
+        try await ready { !mail.fetching && mail.rows.count == 2 && mail.messages.last?.id == "w4" }
+        XCTAssertEqual(mail.rows.map(\.threadId), ["delivery", "cake"])
+        XCTAssertEqual(mail.currentAccount?.id, "work")
+        try await record(window, "follow-ups")
+        mail.step(1)
+        try await ready { mail.currentAccount?.id == "personal" && mail.messages.last?.id == "ex3" }
+        let cake = try XCTUnwrap(mail.selection)
+        let contact = try await mail.contactContext(cake)
+        XCTAssertEqual(contact?.email, "maya@paper.example")
+        XCTAssertFalse(contact?.recent.contains(where: { $0.threadId == "quote" }) ?? true)
+        mail.navigate(.inbox, account: nil)
         try await ready { !mail.fetching && mail.rows.count == 24 && mail.messages.last?.id == "q2" }
 
         window.contentViewController = nil

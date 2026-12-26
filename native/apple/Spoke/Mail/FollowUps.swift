@@ -1,12 +1,6 @@
 import SwiftUI
 
-/// One active follow-up. The Follow-ups view adds the earliest to its row. The reader asks for all of them.
-struct FollowUp: Codable, Hashable, Sendable {
-    let draftId, revision: String
-    let due: Int64
-    var recipient: String? = nil
-    let count: Int
-
+extension FollowUp {
     enum Action: String, Encodable, Sendable { case list, dismiss, reschedule, undo }
     struct Request: Encodable, Equatable, Sendable {
         let op = "followUp"
@@ -38,9 +32,6 @@ struct FollowUp: Codable, Hashable, Sendable {
             }
         }
     }
-
-    var date: Date { Date(unixSeconds: due) }
-    func isDue(at now: Date) -> Bool { date <= now }
 
     func status(due: Bool) -> String {
         (due ? "Due " : "Upcoming, ") + date.composerText

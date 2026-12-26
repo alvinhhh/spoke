@@ -1,9 +1,15 @@
 package org.spoke.mail
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.*
@@ -24,7 +30,7 @@ class ContactsTest {
          "followUps":[{"draftId":"d1","revision":"r1","due":${reminder.due},"recipient":"jo@example.org"}]}
     """)
 
-    private fun TestScope.mailbox(host: TestHost, gmail: Boolean = false): Mailbox {
+    private fun TestScope.mailbox(host: TestHost, gmail: Boolean = false, scope: CoroutineScope = host.scope): Mailbox {
         val fake = host.fake.install(sample = !gmail)
         if (gmail) {
             val index = fake.accounts.indexOfFirst { it.id == work.accountId }
@@ -32,13 +38,14 @@ class ContactsTest {
             fake.gmailAlternates[work.accountId] = listOf(alternate)
         }
         val seed = fake.thread(work).first()
+        fake.deliver(fake.thread(work).last().copy(from = "Jo <$recipient>", senderName = "Jo"))
         fake.messages += seed.copy(id = "same-id", accountId = other.accountId)
         fake.messages += seed.copy(id = "old-work", threadId = "older", folder = "archive")
         fake.messages += seed.copy(id = "old-personal", threadId = "older", accountId = other.accountId)
         fake.answers["contactContext"] = context
         fake.followUps[work] = listOf(reminder)
         fake.followUps[other] = listOf(reminder)
-        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = !gmail), fake.accounts.toList()) { _, _ -> }
+        val vm = Mailbox(host, host.engine, scope, Settings(sample = !gmail), fake.accounts.toList()) { _, _ -> }
         runCurrent()
         assertNull(vm.contactSource())
         vm.open(work)
@@ -122,6 +129,121 @@ class ContactsTest {
         assertTrue(vm.followUps.isEmpty())
         assertEquals(listOf(reminder), host.fake.followUps[other])
         assertEquals(JsonPrimitive("work"), host.fake.operations("followUp").single { it["action"] == JsonPrimitive("dismiss") }["accountId"])
+    }
+
+    @Test fun newSenderWaitsForReaderEvenWhenListAlreadyRefreshed() = runTest {
+        val host = testHost()
+        val vm = mailbox(host)
+        val old = vm.readContact(vm.contactSource()!!)!!
+        val visible = launch { vm.foreground() }
+        runCurrent()
+        val reply = vm.messages.last().copy(id = "reply", from = alternate, senderName = "Press", at = NOW + 1)
+        host.fake.deliver(reply)
+        vm.afterSync()
+        visible.cancelAndJoin()
+        advanceTimeBy(350); runCurrent()
+        val between = vm.contactSource()!!
+        assertNotEquals(old.source.version, between.version)
+        assertNotEquals(reply.id, vm.messages.last().id)
+        val held = vm.readContact(between)!!
+        val refreshed = JsonObject(context.jsonObject + ("email" to JsonPrimitive(alternate)))
+        host.fake.answers["contactContext"] = refreshed
+        assertNull(vm.readContact(between))
+
+        val resumed = launch { vm.foreground() }
+        advanceTimeBy(2500); runCurrent()
+        resumed.cancelAndJoin()
+        assertEquals(reply.id, vm.messages.last().id)
+        val current = vm.contactSource()!!
+        assertEquals(between.version, current.version)
+        assertNull(vm.readContact(between))
+        host.fake.answers["contactContext"] = context
+        assertNull(vm.readContact(current))
+        held.open(vm, held.recent.single())
+        held.done(vm, reminder)
+        vm.composeContact(held)
+        runCurrent()
+        assertEquals(work, vm.opened)
+        assertEquals(listOf(reminder), vm.followUps)
+        assertNull(vm.editor)
+        host.fake.answers["contactContext"] = refreshed
+        vm.composeContact(vm.readContact(current)!!)
+        runCurrent()
+        assertEquals(alternate, vm.editor!!.draft.to)
+    }
+
+    @Test fun olderSearchMatchDoesNotChooseTheContact() = runTest {
+        val host = testHost()
+        val vm = mailbox(host)
+        val first = vm.messages.first()
+        val hit = SearchMatch(first.id, first.at, first.folder, true, "subject", first.subject)
+        val page = vm.page!!
+        val row = page.rows.single { it.key == work }.copy(searchMatch = hit)
+        host.fake.answers["list"] = Json.encodeToJsonElement(page.copy(rows = listOf(row)))
+        vm.openSearch(); vm.search("quote", 0); runCurrent()
+        vm.open(vm.page!!.rows.single()); runCurrent()
+        assertEquals(first.id, vm.visit!!.matchId)
+        val source = vm.contactSource()!!
+        assertEquals(recipient, vm.readContact(source)!!.info.email)
+        host.fake.answers["contactContext"] = JsonObject(context.jsonObject + ("email" to JsonPrimitive(first.from)))
+        assertNull(vm.readContact(source))
+    }
+
+    @Test fun sentFallbackIgnoresOwnAddressesAndDraftsAndYieldsToIncomingMail() = runTest {
+        val host = testHost()
+        val vm = mailbox(host, gmail = true)
+        val owner = vm.account(work.accountId)!!
+        val incoming = vm.messages.last()
+        val sent = incoming.copy(id = "sent", labels = listOf("SENT"), from = owner.email,
+            to = listOf(owner.aliases.first(), "\"Press, Shop\" <$alternate>"))
+        val draft = incoming.copy(id = "draft", labels = listOf("Draft"))
+        fun contact(vararg messages: Message) = messages.toList().contactSource(vm.visit!!, owner, vm.page?.version)
+        assertEquals(alternate, contact(sent, draft)!!.email)
+        assertEquals(recipient, contact(incoming, sent, draft)!!.email)
+        assertNull(contact(incoming.copy(from = owner.email), sent))
+        assertNull(contact(draft, incoming.copy(folder = "trash"), incoming.copy(folder = "spam")))
+    }
+
+    @Test fun switchingFromWorkToPersonalRejectsTheWorkContextForTheSameThreadId() = runTest {
+        val host = testHost()
+        val vm = mailbox(host)
+        vm.narrow(work.accountId); vm.open(work); runCurrent()
+        val workContact = vm.readContact(vm.contactSource()!!)!!
+        vm.narrow(other.accountId); vm.open(other)
+        assertNull(vm.contactSource())
+        runCurrent()
+        val personal = vm.contactSource()!!
+        assertNull(vm.readContact(personal))
+        val sender = vm.messages.single().from
+        host.fake.answers["contactContext"] = JsonObject(context.jsonObject + ("email" to JsonPrimitive(sender)))
+        workContact.done(vm, reminder)
+        vm.composeContact(workContact)
+        runCurrent()
+        assertNull(vm.editor)
+        assertEquals(listOf(reminder), vm.followUps)
+        vm.composeContact(vm.readContact(personal)!!)
+        runCurrent()
+        assertEquals(other.accountId, vm.editor!!.draft.accountId)
+        assertEquals(sender, vm.editor!!.draft.to)
+    }
+
+    @Test fun cancelledSessionRetiresLateReadsAndDelayedSheetActions() = runTest {
+        val host = testHost()
+        val session = Job(host.scope.coroutineContext.job)
+        val vm = mailbox(host, scope = CoroutineScope(host.scope.coroutineContext + session))
+        val source = vm.contactSource()!!
+        val old = vm.readContact(source)!!
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { vm.readContact(source) }
+        session.cancel()
+        assertNull(pending.await())
+        assertNull(vm.contactSource())
+        old.open(vm, old.recent.single())
+        old.done(vm, reminder)
+        vm.composeContact(old)
+        runCurrent()
+        assertEquals(work, vm.opened)
+        assertTrue(host.fake.operations("compose").isEmpty())
+        assertTrue(host.fake.operations("followUp").all { it["action"] == JsonPrimitive("list") })
     }
 
     @Test fun composeRetainsRecipientThroughVerifiedSenderChoice() = runTest {

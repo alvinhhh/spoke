@@ -21,31 +21,19 @@ impl Mailbox {
     /// NOOP observes frame counts without asking SQLite to write a checkpoint.
     pub fn take_page_timing(&self) -> Option<serde_json::Value> {
         let (prepare, transaction) = PAGE.take()?;
-        // Older SQLite versions treat an unrecognized mode as PASSIVE.
-        let frames: Option<(u32, u32)> = if rusqlite::version_number() >= 3_051_003 {
-            self.db
-                .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
-                    Ok((
-                        row.get::<_, u32>(0)?,
-                        row.get::<_, u32>(1)?,
-                        row.get::<_, u32>(2)?,
-                    ))
-                })
-                .ok()
-                .and_then(|(busy, log, copied)| {
-                    (busy == 0 && copied <= log).then_some((log, copied))
-                })
-        } else {
-            None
-        };
+        let frames = crate::wal_progress(&self.db);
         let threshold: Option<u32> = self
             .db
             .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
             .ok();
+        #[cfg(any(windows, test))]
+        let maintenance = self.checkpoints.as_ref().and_then(|worker| worker.take());
+        #[cfg(not(any(windows, test)))]
+        let maintenance = None::<()>;
         Some(serde_json::json!({
             "prepareNs": prepare, "transactionNs": transaction,
             "walFrames": frames.map(|(n, _)| n), "walCopied": frames.map(|(_, n)| n),
-            "automaticAt": threshold
+            "automaticAt": threshold, "maintenance": maintenance
         }))
     }
 }

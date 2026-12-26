@@ -2,6 +2,23 @@
 
 How to measure Spoke for Windows on 50,000 synthetic messages, and what the numbers mean. The mailbox, the names and the sync are those of the [core benchmark](benchmark.md).
 
+## Where the writer paused
+
+A [Windows profile of 9769357](https://github.com/alvinhhh/spoke/actions/runs/51942164707/job/160594930252) separated preparing a page from committing it. This was one launch per workload on a Windows Server 2025 VM with four logical EPYC 7763 processors, 16 GB RAM and Hyper-V Video, at 960 × 670, 100% and 64 Hz. The 50,000-message mailbox used fixture `6569a08f` and build `49cc2207`. Animations were off.
+
+| During backfill, in ms | Pages | Median | p95 | Maximum |
+|---|---:|---:|---:|---:|
+| Prepare the page | 2,836 | 3.3 | 7.4 | 41.3 |
+| Commit the transaction | 2,836 | 12.6 | 229.5 | 825.5 |
+| Commit when the log reached the threshold and all frames were copied | 270 | 234.7 | 662.1 | 825.5 |
+| Commit on other pages | 2,566 | 12.3 | 24.8 | 94.7 |
+
+With 200 rows loaded, Archive took 107.5 ms idle and 109.0 ms during sync to reach the first matching screen copy at p95. Its durable write took 19.3 ms and 228.4 ms respectively. Cached thread opens reached 125.7 ms idle and 120.6 ms during sync in the slowest group. Search reached 170.3 and 188.9 ms, including the typed update. First inbox times were 1,183.4 and 1,235.3 ms. Peak memory was 229 and 264 MB. The VM missed the 100 ms gate for some actions and opens.
+
+This profile predates the background checkpoint worker. The Windows writer now signals a separate connection after page commits. It requests a [passive checkpoint](https://www.sqlite.org/wal.html#checkpointing) once 384 frames remain to copy. Readers can keep an older snapshot, so the log can grow past the automatic checkpoint threshold. A later page can retry. Both connections use full synchronization. The ordinary automatic checkpoint stays enabled.
+
+Timing builds report worker outcomes collected between successive samples for the same mailbox. An attempt that finishes after the last sample is outside the report. A worker may finish during a later page, so its elapsed time cannot be subtracted from that page’s commit time.
+
 ## Input to screen with background writes
 
 The [26 December run](https://github.com/alvinhhh/spoke/actions/runs/51936382588/job/160576772120) used source `9de8194`, build `4ec6e583` and fixture `21ed34a3`. The Windows Server 2025 VM reported an AMD EPYC 7763, four logical processors, 16 GB RAM and Hyper-V Video. Each workload had one launch in a 960 × 670 window at 100% scaling and 64 Hz, with animations off. Both used local copies of the encrypted fixture. This is a development profile. Qualification still requires a Windows PC.

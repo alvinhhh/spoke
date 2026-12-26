@@ -17,6 +17,7 @@ fn reopen(m: &Mailbox) {
 }
 fn over(db: Connection, sample: bool) -> Mailbox {
     let m = Mailbox {
+        checkpoints: None,
         account: Account {
             id: "work".into(),
             provider: Provider::Gmail,

@@ -68,12 +68,22 @@ public sealed class BenchmarkCall
 }
 
 public sealed record BenchmarkSeed(int Messages, int PageSize, long Anchor, bool DebugAssertions);
+// PASSIVE worker outcomes since the previous timing read for this mailbox.
+public sealed record BenchmarkMaintenance(
+    [property: JsonRequired] ulong Complete,
+    [property: JsonRequired] ulong Partial,
+    [property: JsonRequired] ulong Busy,
+    [property: JsonRequired] ulong Failed,
+    [property: JsonRequired] ulong ElapsedNs,
+    [property: JsonRequired] ulong MaxNs);
+
 public sealed record BenchmarkPageTiming(
     [property: JsonRequired] ulong PrepareNs,
     [property: JsonRequired] ulong TransactionNs,
     [property: JsonRequired] uint? WalFrames,
     [property: JsonRequired] uint? WalCopied,
-    [property: JsonRequired] uint? AutomaticAt);
+    [property: JsonRequired] uint? AutomaticAt,
+    BenchmarkMaintenance? Maintenance = null);
 
 // A page of older mail. The commit times are 0 from an engine that cannot read the performance counter.
 public sealed record BenchmarkFill(string AccountId, int Next, int Messages, bool DebugAssertions, long CommitStartNs, long CommitEndNs,

@@ -159,6 +159,7 @@ mod tests {
     }
     fn mailbox(provider: Provider) -> Mailbox {
         let mut m = Mailbox {
+            checkpoints: None,
             account: Account {
                 id: "work".into(),
                 provider,

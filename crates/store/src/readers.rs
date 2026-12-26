@@ -82,6 +82,8 @@ pub(super) fn read_pair(
             aliases: vec![],
         };
         Ok(Mailbox {
+            #[cfg(any(windows, test))]
+            checkpoints: None,
             db,
             account,
             generation: generation.to_owned(),

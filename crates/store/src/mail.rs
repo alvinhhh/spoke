@@ -531,6 +531,10 @@ impl Mailbox {
         tx.commit()?;
         #[cfg(feature = "benchmark")]
         crate::benchmark::record(start, commit);
+        #[cfg(any(windows, test))]
+        if let Some(worker) = &self.checkpoints {
+            worker.page_committed();
+        }
         Ok(touched.into_iter().collect())
     }
     pub fn thread(&self, tid: &str) -> Result<Vec<Message>> {

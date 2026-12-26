@@ -4,6 +4,8 @@ pub mod achievements;
 pub mod alerts;
 #[cfg(feature = "benchmark")]
 mod benchmark;
+#[cfg(any(windows, test))]
+mod checkpoint;
 mod mail;
 mod operations;
 mod outbox;
@@ -93,7 +95,7 @@ fn open_db(path: &Path, key: &[u8]) -> Result<Connection> {
     connect(path, key, false)
 }
 
-fn connect(path: &Path, key: &[u8], read_only: bool) -> Result<Connection> {
+fn keyed(path: &Path, key: &[u8], flags: rusqlite::OpenFlags) -> Result<Connection> {
     if key.len() != 32 {
         return Err(Error::Invalid);
     }
@@ -108,13 +110,7 @@ fn connect(path: &Path, key: &[u8], read_only: bool) -> Result<Connection> {
             return Err(Error::Storage);
         }
     }
-    use rusqlite::OpenFlags as Flags;
-    let flags = if read_only {
-        Flags::SQLITE_OPEN_READ_ONLY | Flags::SQLITE_OPEN_NO_MUTEX
-    } else {
-        Flags::default()
-    };
-    let db = Connection::open_with_flags(path, flags | Flags::SQLITE_OPEN_NOFOLLOW)?;
+    let db = Connection::open_with_flags(path, flags | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     let raw = Zeroizing::new(format!(
         "PRAGMA key=\"x'{}'\";",
         Zeroizing::new(hex(key)).as_str()
@@ -125,6 +121,17 @@ fn connect(path: &Path, key: &[u8], read_only: bool) -> Result<Connection> {
     if version > 1 {
         return Err(Error::Unavailable);
     }
+    Ok(db)
+}
+
+fn connect(path: &Path, key: &[u8], read_only: bool) -> Result<Connection> {
+    use rusqlite::OpenFlags as Flags;
+    let flags = if read_only {
+        Flags::SQLITE_OPEN_READ_ONLY | Flags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        Flags::default()
+    };
+    let db = keyed(path, key, flags)?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     if read_only {
         // Keep transient FTS results in memory. Never run migrations, change
@@ -139,6 +146,24 @@ fn connect(path: &Path, key: &[u8], read_only: bool) -> Result<Connection> {
     db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;
         PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-8192; PRAGMA trusted_schema=OFF;")?;
     Ok(db)
+}
+
+#[cfg(any(windows, test, feature = "benchmark"))]
+fn wal_progress(db: &Connection) -> Option<(u32, u32)> {
+    // Older SQLite versions treat an unrecognized mode as PASSIVE.
+    if rusqlite::version_number() >= 3_051_003 {
+        db.query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+            Ok((
+                row.get::<_, u32>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, u32>(2)?,
+            ))
+        })
+        .ok()
+        .and_then(|(busy, log, copied)| (busy == 0 && copied <= log).then_some((log, copied)))
+    } else {
+        None
+    }
 }
 
 fn apply_schema(db: &Connection) -> Result<()> {
@@ -177,6 +202,9 @@ pub struct Store {
 pub struct Mailbox {
     pub account: Account,
     pub generation: String,
+    // Join maintenance before closing the writer or unlinking the database.
+    #[cfg(any(windows, test))]
+    checkpoints: Option<checkpoint::Worker>,
     db: Connection,
 }
 
@@ -274,6 +302,8 @@ impl Store {
                     Mailbox {
                         account,
                         generation,
+                        #[cfg(any(windows, test))]
+                        checkpoints: checkpoint::Worker::start(&path, &key),
                         db,
                     },
                 );
@@ -310,16 +340,12 @@ impl Store {
             .map_err(|_| Error::Storage)?;
         self.catalog
             .execute("INSERT INTO cleanup VALUES(?1)", [&generation])?;
-        let db = open_db(&self.path(&generation)?, key.as_slice())?;
+        let path = self.path(&generation)?;
+        let db = open_db(&path, key.as_slice())?;
         apply_schema(&db)?;
         outbox::migrate_and_recover(&db, &account)?;
         let pending = if let Some(readers) = &self.readers {
-            let pair = readers::read_pair(
-                &self.path(&generation)?,
-                key.as_slice(),
-                &account,
-                &generation,
-            )?;
+            let pair = readers::read_pair(&path, key.as_slice(), &account, &generation)?;
             Some((readers.update()?, pair))
         } else {
             None
@@ -339,6 +365,8 @@ impl Store {
             Mailbox {
                 account,
                 generation,
+                #[cfg(any(windows, test))]
+                checkpoints: checkpoint::Worker::start(&path, key.as_slice()),
                 db,
             },
         );

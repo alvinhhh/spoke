@@ -11,6 +11,7 @@ fn mailbox() -> Mailbox {
         .unwrap();
     apply_schema(&db).unwrap();
     Mailbox {
+        checkpoints: None,
         account: Account {
             id: "work".into(),
             provider: Provider::Graph,

@@ -236,14 +236,28 @@ class ScreenTest {
         shown("Archived")
     }
 
-    @Test fun mailboxIsNamedOnEveryRowInBothDensities() {
+    @Test fun restoresPreviewPreferenceWithoutExposingHiddenSnippetsOnUpgrade() {
+        assertEquals(InboxPreview.Two, InboxPreview.restored(null, null))
+        assertEquals(InboxPreview.One, InboxPreview.restored(null, false))
+        assertEquals(InboxPreview.None, InboxPreview.restored(null, true))
+        assertEquals(InboxPreview.None, InboxPreview.restored("unknown", true))
+        for (option in InboxPreview.entries) assertEquals(option, InboxPreview.restored(option.name, false))
+    }
+
+    @Test fun mailboxIsNamedOnEveryRowAtEachPreviewLength() {
         start()
         val preview = hasText("The new quote is USD 650", substring = true)
         fun named() { quote.assert(hasText("Work")); weekend.assert(hasText("Personal")) }
         named(); quote.assert(preview)
-        touch("More"); tap("Settings"); tap("Compact rows"); touch("Back")
-        assertTrue(host.settings.compact)
+        touch("More"); tap("Message preview"); tap("1 line")
+        assertEquals(InboxPreview.One, host.settings.preview)
+        named(); quote.assert(preview)
+        touch("More"); tap("Settings"); tap("Message preview"); tap("None"); touch("Back")
+        assertEquals(InboxPreview.None, host.settings.preview)
         named(); quote.assert(preview.not())
+        touch("More"); tap("Message preview"); tap("2 lines")
+        assertEquals(InboxPreview.Two, host.settings.preview)
+        named(); quote.assert(preview)
     }
 
     @Test fun openThreadCanBeMarkedReadAndUnread() {

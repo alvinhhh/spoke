@@ -354,7 +354,10 @@ class ConversationTest {
             false, false, fake.thread(key).size, true, "other", "", latest.folder, hasDraft = hasDraft, searchMatch = hit)
         fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(row), false, false, false, 1))
         activity = ActivityScenario.launch(MainActivity::class.java); rule.waitForIdle()
-        rule.onNodeWithText("Latest preview").assertIsDisplayed()
+        val preview = rule.onNodeWithText("Latest preview")
+        if ((RuntimeEnvironment.getApplication() as TestApp).host.settings.preview == InboxPreview.None) {
+            preview.assertDoesNotExist()
+        } else preview.assertIsDisplayed()
         rule.onNodeWithContentDescription("Search").performClick()
         rule.onNode(hasSetTextAction()).performTextInput("800")
         ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS); rule.waitForIdle()
@@ -370,6 +373,16 @@ class ConversationTest {
         assertEquals(body.indexOf("800"), highlight.start)
         assertEquals("800", text.text.substring(highlight.start, highlight.end))
         assertTrue(text.getLinkAnnotations(0, text.length).isEmpty())
+    }
+
+    @Test fun searchStillIdentifiesTheMatchingMessageWithInboxPreviewsHidden() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        host.settings = host.settings.copy(preview = InboxPreview.None)
+        val earlier = fake.install().thread(key).first().copy(body = "Estimate USD 800")
+        openResult(earlier, earlier.body, "Earlier")
+        header(earlier.sender, "Expanded").assertIsDisplayed().assert(hasText("Earlier match"))
+        assertHighlighted(earlier.body)
+        replyToLatest.assertIsDisplayed().assert(hasText("Work"))
     }
 
     @Test fun jumpsKeepTheOriginalHitAndOnlyFollowNewMailOnRequest() {

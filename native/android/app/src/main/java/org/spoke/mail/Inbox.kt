@@ -158,6 +158,8 @@ private fun LazyListScope.end(vm: Mailbox) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun ListTitle(vm: Mailbox, choose: () -> Unit) {
     val mail = vm.place == Place.Mail
+    var preview by remember { mutableStateOf(false) }
+    if (mail && preview) PreviewChoice(vm) { preview = false }
     TopAppBar(expandedHeight = 56.dp, title = {
         HStack(Modifier.clip(MaterialTheme.shapes.small).clickable(onClickLabel = "Choose an account or mailbox", role = Role.Button, onClick = choose)
             .semantics { heading() }.heightIn(min = 48.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -169,6 +171,7 @@ private fun LazyListScope.end(vm: Mailbox) {
     }, actions = {
         if (mail) Action(Icons.Outlined.Search, "Search", onClick = vm::openSearch)
         Overflow(listOfNotNull(if (mail) Item("Select", action = vm::startSelecting) else null, Item("Refresh", action = vm::refresh),
+            if (mail) Item("Message preview") { preview = true } else null,
             Item("Settings") { vm.show(Place.Settings) }))
     })
 }
@@ -381,10 +384,10 @@ internal fun SearchMatch.preview(clock: Clock, latest: Long, now: Long, ink: Col
             // The box itself has a 2dp margin, so its edge meets the text edge.
             if (selecting) Checkbox(chosen, onCheckedChange = null, Modifier.padding(start = Edge - 2.dp, top = 6.dp))
             Entry(vm, row.accountId, row.sender, row.subject.ifBlank { "No subject" }, Modifier.padding(start = start, end = Edge),
-                row.preview.takeUnless { settings.compact }, clock.place(row.at, now).second, clock.full(row.at),
+                row.preview.takeUnless { settings.preview == InboxPreview.None }, clock.place(row.at, now).second, clock.full(row.at),
                 row.unread, row.count, row.hasAttachments, row.starred, dot = !selecting,
                 hasDraft = (row.hasDraft || row.folder == "drafts" && vm.terms.isNotBlank()) && match?.folder != "drafts",
-                searchPreview = searchPreview)
+                searchPreview = searchPreview, previewLines = settings.preview.lines)
         }
     }
 }

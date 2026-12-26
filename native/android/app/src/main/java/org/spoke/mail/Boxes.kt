@@ -134,11 +134,18 @@ private fun LazyListScope.problem(vm: Mailbox) {
 
 // Settings
 
+@Composable internal fun PreviewChoice(vm: Mailbox, dismiss: () -> Unit) {
+    Choice("Message preview", InboxPreview.entries.map { it to it.title }, vm.settings.preview, dismiss = dismiss) {
+        vm.change(vm.settings.copy(preview = it))
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun SettingsPage(vm: Mailbox, messages: SnackbarHostState, modifier: Modifier = Modifier) {
     val activity = LocalActivity.current
     val settings = vm.settings
     val scroll = rememberScrollState()
+    var preview by rememberSaveable { mutableStateOf(false) }
     var left by remember { mutableStateOf(false) }
     var right by remember { mutableStateOf(false) }
     var licenses by rememberSaveable { mutableStateOf(false) }
@@ -182,7 +189,7 @@ private fun LazyListScope.problem(vm: Mailbox) {
             vm.accounts.forEach { TrackingLine(vm, it) { tracked = it.id } }
             vm.alerts?.let { ReminderAlertSettings(vm, it) }
             Section("Mail list")
-            Toggle("Compact rows", settings.compact) { vm.change(settings.copy(compact = it)) }
+            Line("Message preview", detail = settings.preview.title) { preview = true }
             Line("Swipe right", detail = settings.right.title) { right = true }
             Line("Swipe left", detail = settings.left.title) { left = true }
             Section(ORGANIZE)
@@ -199,6 +206,7 @@ private fun LazyListScope.problem(vm: Mailbox) {
             Line("Open-source licenses") { licenses = true }
         }
     }
+    if (preview) PreviewChoice(vm) { preview = false }
     val swipes = Swipe.entries.map { it to it.title }
     if (left) Choice("Swipe left", swipes, settings.left, dismiss = { left = false }) { vm.change(settings.copy(left = it)) }
     if (right) Choice("Swipe right", swipes, settings.right, dismiss = { right = false }) { vm.change(settings.copy(right = it)) }

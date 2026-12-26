@@ -111,7 +111,8 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
 @Composable internal fun Entry(vm: Mailbox, accountId: String, title: String, detail: String, modifier: Modifier = Modifier,
                                preview: String? = null, time: String = "", fullTime: String = time, unread: Boolean = false,
                                count: Int = 1, files: Boolean = false, starred: Boolean = false, dot: Boolean = true,
-                               hasDraft: Boolean = false, copies: String? = null, searchPreview: AnnotatedString? = null) {
+                               hasDraft: Boolean = false, copies: String? = null, searchPreview: AnnotatedString? = null,
+                               previewLines: Int? = null) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val fontScale = LocalDensity.current.fontScale
@@ -149,7 +150,8 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
             }
             val snippet = @Composable {
                 if (searchPreview != null) Text(searchPreview, color = quiet, style = type.bodyMedium, maxLines = lines + 1, overflow = TextOverflow.Ellipsis)
-                else if (!preview.isNullOrBlank()) Text(preview, color = quiet, style = type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
+                else if (!preview.isNullOrBlank()) Text(preview, color = quiet, style = type.bodyMedium,
+                    maxLines = previewLines?.coerceAtLeast(1) ?: lines, overflow = TextOverflow.Ellipsis)
             }
             if (stack) {
                 Text(detail, style = subjectStyle, maxLines = 3, overflow = TextOverflow.Ellipsis)

@@ -14,8 +14,21 @@ import kotlinx.coroutines.sync.withLock
 internal enum class Swipe(val title: String) {
     Archive("Archive"), Trash("Trash"), Read("Mark read or unread"), Star("Star"), Off("Off")
 }
+internal enum class InboxPreview(val lines: Int, val title: String) {
+    None(0, "None"), One(1, "1 line"), Two(2, "2 lines");
+
+    companion object {
+        fun restored(value: String?, compact: Boolean?): InboxPreview =
+            entries.find { it.name == value } ?: when (compact) {
+                true -> None
+                false -> One
+                null -> Two
+            }
+    }
+}
+
 internal data class Settings(
-    val sample: Boolean = false, val compact: Boolean = false,
+    val sample: Boolean = false, val preview: InboxPreview = InboxPreview.Two,
     val left: Swipe = Swipe.Archive, val right: Swipe = Swipe.Read,
 )
 
@@ -89,11 +102,15 @@ internal class Spoke : Application(), Host {
     override suspend fun settings() = withContext(Dispatchers.IO) {
         fun swipe(key: String, default: Swipe) = Swipe.entries.find { it.name == prefs.getString(key, null) } ?: default
         val standard = Settings()
-        Settings(prefs.getBoolean("sample", false), prefs.getBoolean("compact", false),
+        val preview = InboxPreview.restored(prefs.getString("inboxPreview", null),
+            if (prefs.contains("compact")) prefs.getBoolean("compact", false) else null)
+        Settings(prefs.getBoolean("sample", false), preview,
             swipe("left", standard.left), swipe("right", standard.right))
     }
     override fun save(settings: Settings) = prefs.edit {
-        putBoolean("sample", settings.sample); putBoolean("compact", settings.compact)
+        putBoolean("sample", settings.sample)
+        putString("inboxPreview", settings.preview.name)
+        putBoolean("compact", settings.preview == InboxPreview.None)
         putString("left", settings.left.name); putString("right", settings.right.name)
     }
 

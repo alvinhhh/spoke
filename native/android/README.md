@@ -77,7 +77,8 @@ By hand, check what these tests cannot see: TalkBack order, scrolling, swipes wi
 
 - The heading opens every account, with its full address, and every mailbox. Large windows show the list beside the thread from 840 dp.
 - Mail, drafts and the outbox share one row (`Entry` in `Common.kt`). Text starts 24 dp from the edge, and the unread dot hangs in the margin before it. From 1.5 times text size, the time and mailbox move to a line of their own.
-- Teal marks unread mail and actions, and never fills a large area. The one filled button on a screen (`MainButton`) is graphite. Mailboxes are told apart by name. The color of the name only repeats it.
+- Choose **More → Message preview** from the inbox or **Settings → Message preview**. New installs show two lines. Existing installs keep their one-line or hidden previews. Search results still show the matching excerpt.
+- A red dot and heavier type mark unread mail. The mailbox name identifies the account even with color turned off.
 - Text runs in the direction of its own script, whatever the device language is. `Rest` still places it at the start of the line, so a Hebrew subject begins under an English sender.
 - Every gesture has a visible control and an accessibility action. Swipes can be changed or turned off in Settings.
 - Screen code takes colors, text styles and shapes from `Theme.kt`. `RulesTest` checks that new colors stay readable, also at the system's high contrast setting.

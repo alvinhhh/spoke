@@ -1396,10 +1396,6 @@ impl World {
             return;
         };
         assert_eq!(reminder.thread_id, newest.tid);
-        if newest.theirs.as_ref().is_some_and(|t| t.renamed) {
-            // An answer names a message that we do not know.
-            return;
-        }
         if sent().any(|s| s.mid == newest.mid && s.answered) {
             assert_eq!(reminder.state, "answered");
         } else if sent().all(|s| !s.answered) {

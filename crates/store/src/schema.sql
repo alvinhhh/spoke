@@ -260,3 +260,64 @@ INSERT OR IGNORE INTO draft_copy_refs(internet_id,sender,created,remote)
     SELECT a.internet_id,r.sender,0,NULL
     FROM attempts a JOIN retired_senders r ON r.draft=a.draft
     WHERE a.revision<0 AND a.sent_at IS NULL;
+
+-- The Sent copy of a verified provider draft can have a different
+-- Message-ID. Use that ID only to match replies, never to approve a send.
+CREATE TABLE IF NOT EXISTS reply_aliases (
+    wire TEXT NOT NULL,
+    internet_id TEXT NOT NULL REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    PRIMARY KEY (wire, internet_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS reply_alias_attempt ON reply_aliases(internet_id);
+
+-- A reply can precede its parent in sync, even under a different conversation ID.
+CREATE TABLE IF NOT EXISTS reply_headers (
+    wire TEXT NOT NULL,
+    message_row INTEGER NOT NULL REFERENCES messages(rowid) ON DELETE CASCADE,
+    PRIMARY KEY(wire, message_row)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS reply_header_message ON reply_headers(message_row);
+
+-- Older clients also write messages. Keep their replies in the same index.
+-- Long References chains get one fallback entry, then are checked in full
+-- only when a reminder needs to be reconsidered.
+CREATE VIEW IF NOT EXISTS cached_reply_headers AS
+    SELECT m.rowid AS message_row, h.value AS wire FROM messages m CROSS JOIN json_tree(
+        CASE WHEN json_valid(m.payload) THEN CASE
+            WHEN json_array_length(m.payload,'$.references')>128 THEN '["*"]'
+            ELSE json_extract(m.payload,'$.inReplyTo','$.references') END END
+    ) h WHERE m.folder NOT IN ('drafts','sent','spam','trash') AND h.type='text'
+        AND (h.value='*' OR (instr(h.value,'@')>1 AND length(CAST(h.value AS BLOB))<=998));
+CREATE TRIGGER IF NOT EXISTS index_reply_header AFTER INSERT ON messages
+BEGIN
+    INSERT INTO reply_headers(message_row,wire)
+        SELECT message_row,wire FROM cached_reply_headers WHERE message_row=NEW.rowid
+        ON CONFLICT DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS replace_reply_header AFTER UPDATE OF payload,folder ON messages
+BEGIN
+    DELETE FROM reply_headers WHERE message_row=OLD.rowid;
+    INSERT INTO reply_headers(message_row,wire)
+        SELECT message_row,wire FROM cached_reply_headers WHERE message_row=NEW.rowid
+        ON CONFLICT DO NOTHING;
+END;
+
+-- Returned by a successful submission or a provider lookup for this mailbox.
+-- These identifiers are provider item keys, never untrusted MIME headers.
+CREATE TABLE IF NOT EXISTS submission_items (
+    uid TEXT NOT NULL,
+    internet_id TEXT NOT NULL REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    PRIMARY KEY(uid, internet_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS submission_attempt ON submission_items(internet_id);
+
+-- A pre-upgrade Gmail draft and its Sent item have different provider
+-- keys. Candidates here require a metadata read before they can answer
+-- an existing reminder. There is no write or submission attached.
+CREATE TABLE IF NOT EXISTS reply_header_checks (
+    internet_id TEXT NOT NULL REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    uid TEXT NOT NULL REFERENCES messages(uid) ON DELETE CASCADE ON UPDATE CASCADE,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(internet_id,uid)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS header_check_item ON reply_header_checks(uid);

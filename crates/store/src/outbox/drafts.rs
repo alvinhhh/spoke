@@ -40,6 +40,13 @@ struct Reference {
     id: String,
     revision: String,
 }
+pub(super) fn graph_item(remote: &str) -> Option<String> {
+    parse::<Reference>(remote)
+        .ok()
+        .map(|item| item.id)
+        .filter(|id| !id.is_empty())
+}
+
 impl Reference {
     /// Graph keeps the ID of a draft when it is changed, moved or sent. At Gmail every edit makes
     /// another message, and the revision is the ID of that.

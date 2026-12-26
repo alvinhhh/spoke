@@ -8,7 +8,8 @@ use spoke_model::{
     Provider::{Gmail, Graph},
 };
 use spoke_sync::{
-    Client, Error, Method, RemoteDraft, Request, Response, Result, Transport, parse_mime,
+    Client, Error, Method, RemoteDraft, Request, Response, Result, Submission, Transport,
+    parse_mime,
 };
 use std::{
     collections::VecDeque,
@@ -640,6 +641,49 @@ fn graph_send_ambiguous_5xx_reconciles_without_resubmitting() {
         get_query(&r[2], "$filter"),
         "internetMessageId eq '<client@example.test>'"
     );
+}
+
+#[test]
+fn submission_only_retains_a_usable_gmail_message_id_without_another_request() {
+    let identity = json!({"id":"sent-123","threadId":"thread","historyId":"301"});
+    for (provider, response, expected) in [
+        (Gmail, ok(identity.clone()), Some("sent-123")),
+        (Graph, ok(identity), None),
+        (Gmail, raw(202, b""), None),
+        (Gmail, raw(200, b"{"), None),
+        (Gmail, raw(200, br#"{"id":"one","id":"two"}"#), None),
+        (Gmail, ok(json!(["sent-123"])), None),
+        (Gmail, ok(json!({"id":""})), None),
+        (Gmail, ok(json!({"id":42})), None),
+        (Gmail, ok(json!({"id":"bad/path"})), None),
+        (Gmail, ok(json!({"id":"a".repeat(2049)})), None),
+        (
+            Gmail,
+            ok(json!({"threadId":"thread","historyId":"301","message":{"id":"nested"}})),
+            None,
+        ),
+    ] {
+        let (c, f) = client(provider, vec![response]);
+        let sender = "me@example.test";
+        let options = Default::default();
+        assert_eq!(
+            c.submit_from_checked(sender, &draft(), None, MID, &options, || Ok(Some("hold"))),
+            Ok(Submission::Held("hold"))
+        );
+        assert_eq!(
+            c.send_from_checked(sender, &draft(), None, MID, &options, || Ok(Some("hold"))),
+            Ok(Some("hold"))
+        );
+        assert_eq!(
+            c.submit_from_checked(sender, &draft(), None, MID, &options, || Ok(None::<()>)),
+            Ok(Submission::Accepted {
+                provider_id: expected.map(str::to_owned),
+            })
+        );
+        let requests = f.done();
+        assert_eq!(requests.len(), 2); // Profile check and submission.
+        assert_eq!(requests[1].method(), Method::POST);
+    }
 }
 
 #[test]

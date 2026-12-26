@@ -176,6 +176,9 @@ pub(super) fn observe(db: &Connection, account: &Account, m: &Message) -> Result
         return answer(db, m);
     }
     let Some(a) = attempt(db, copy.as_deref().unwrap_or(&m.internet_id))? else {
+        if sent && copy.is_none() {
+            match_item(db, account, m)?;
+        }
         return Ok(());
     };
     if a.revision >= 0 {
@@ -188,6 +191,63 @@ pub(super) fn observe(db: &Connection, account: &Account, m: &Message) -> Result
     }
     Ok(())
 }
+/// The feed and the submission result can arrive in either order. These
+/// matches can only refine a successful send, never settle a pending one.
+pub(super) fn bind_item(
+    db: &Connection,
+    account: &Account,
+    internet_id: &str,
+    provider_id: Option<&str>,
+) -> Result<()> {
+    let Some(uid) = provider_id.filter(|id| !id.is_empty() && id.len() <= 4096) else {
+        return Ok(());
+    };
+    if account.provider.is_standard() {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO submission_items(uid,internet_id) VALUES(?1,?2)",
+        params![uid, internet_id],
+    )?;
+    let cached: Option<String> = db
+        .query_row("SELECT payload FROM messages WHERE uid=?1", [uid], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if let Some(m) = cached.and_then(|p| parse::<Message>(&p).ok())
+        && m.account_id == account.id
+        && m.id == uid
+    {
+        match_item(db, account, &m)?;
+    }
+    Ok(())
+}
+
+fn match_item(db: &Connection, account: &Account, m: &Message) -> Result<()> {
+    if account.provider.is_standard()
+        || m.internet_id.ends_with(DOMAIN)
+        || matches!(m.folder.as_str(), "drafts" | "spam" | "trash")
+        || !(m.folder == "sent"
+            || account.provider == Provider::Gmail && m.labels.iter().any(|l| l == "SENT"))
+    {
+        return Ok(());
+    }
+    let matched: Option<String> = db
+        .prepare_cached(
+            "SELECT min(internet_id) FROM submission_items WHERE uid=?1 HAVING count(*)=1",
+        )?
+        .query_row([&m.id], |r| r.get(0))
+        .optional()?;
+    if let Some(id) = matched
+        && let Some(a) = attempt(db, &id)?
+        && a.revision >= 0
+        && a.sent_at.is_some()
+    {
+        sent_copy(db, account, &a, m)?;
+    }
+    Ok(())
+}
+
 fn is_draft(m: &Message) -> bool {
     m.labels.iter().any(|l| l.eq_ignore_ascii_case("draft"))
 }
@@ -216,6 +276,7 @@ pub(super) fn sent_copy(
     let filed = m.folder == "sent"
         || (account.provider == Provider::Gmail && m.labels.iter().any(|l| l == "SENT"));
     if bound && (own || filed) {
+        remember_wire_id(db, a, &m.internet_id)?;
         deliver(db, account.provider, a, Some((&m.thread_id, m.at)))?;
     }
     Ok(())
@@ -238,6 +299,7 @@ pub(super) fn copy_sent(
     if bound.is_none_or(|sender| address::addresses(&m.from) != [sender.to_ascii_lowercase()]) {
         return Ok(());
     }
+    remember_wire_id(db, a, &m.internet_id)?;
     let copy = Some((m.thread_id.as_str(), m.at));
     let actual = content(db, m)?;
     // A sender may have lost its grant and the old draft may have been
@@ -391,7 +453,8 @@ pub(super) fn deliver(
     revisit(db, provider, tid)
 }
 
-/// Offers the cached messages of a thread to its reminders again.
+/// Include replies filed elsewhere when the provider split a conversation.
+/// An explicit reference still has to match the participants in answer().
 pub(super) fn revisit(db: &Connection, provider: Provider, tid: &str) -> Result<()> {
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM reminders WHERE tid=?1 AND state='active')",
@@ -400,8 +463,16 @@ pub(super) fn revisit(db: &Connection, provider: Provider, tid: &str) -> Result<
     )? {
         return Ok(());
     }
+    // When the parent changes, an older copy may have the very same sender
+    // and content. Replay its replies too. Only answer() decides equivalence.
     let mut stmt = db.prepare_cached(
-        "SELECT payload FROM messages WHERE tid=?1 AND folder NOT IN ('sent','drafts','spam','trash')",
+        "WITH parents(id) AS (SELECT a.internet_id FROM reminders r
+            JOIN attempts a ON a.draft=r.draft WHERE r.tid=?1 AND r.state='active'),
+         wires(id) AS (SELECT id FROM parents UNION ALL SELECT wire FROM reply_aliases
+             WHERE internet_id IN parents UNION ALL SELECT '*')
+         SELECT payload FROM messages
+         WHERE (tid=?1 OR rowid IN (SELECT message_row FROM reply_headers WHERE wire IN wires))
+             AND folder NOT IN ('sent','drafts','spam','trash')",
     )?;
     let mut rows = stmt.query([tid])?;
     while let Some(row) = rows.next()? {
@@ -412,6 +483,47 @@ pub(super) fn revisit(db: &Connection, provider: Provider, tid: &str) -> Result<
         answer(db, &mail)?;
     }
     Ok(())
+}
+
+// Only the verified Sent paths may add a mapping. Never infer it from an
+// incoming message's headers, and keep Spoke's own IDs unambiguous.
+pub(super) fn remember_wire_id(db: &Connection, a: &Attempt, wire: &str) -> Result<()> {
+    if wire != a.internet_id && external_message_id(wire) {
+        db.execute(
+            "INSERT OR IGNORE INTO reply_aliases(wire,internet_id) VALUES(?1,?2)",
+            params![wire, a.internet_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn external_message_id(id: &str) -> bool {
+    id.len() <= 998
+        && !id.ends_with(DOMAIN)
+        && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+        && id.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
+}
+
+fn reply_parent(db: &Connection, id: &str) -> Result<Option<Attempt>> {
+    if id.ends_with(DOMAIN) {
+        return attempt(db, id);
+    }
+    if !external_message_id(id) {
+        return Ok(None);
+    }
+    // If the provider reused the same ID, neither reminder is safe to dismiss.
+    let parent: Option<String> = db
+        .prepare_cached(
+            "SELECT min(internet_id) FROM reply_aliases WHERE wire=?1 HAVING count(*)=1",
+        )?
+        .query_row([id], |row| row.get(0))
+        .optional()?;
+    match parent {
+        Some(key) => Ok(attempt(db, &key)?.filter(|a| a.confirmed)),
+        None => Ok(None),
+    }
 }
 
 /// A reply comes from someone the message was sent to. Its headers name the message whatever the
@@ -425,13 +537,23 @@ fn answer(db: &Connection, m: &Message) -> Result<()> {
     let mut bare = true;
     for id in headers {
         bare = false;
-        let Some(a) = attempt(db, id)?.filter(|a| intended(&a.participants)) else {
+        let Some(a) = reply_parent(db, id)?.filter(|a| intended(&a.participants)) else {
             continue;
         };
-        db.execute("UPDATE attempts SET replied=1 WHERE internet_id=?1", [id])?;
         db.execute(
-            "UPDATE reminders SET state='answered' WHERE draft=?1 AND state='active' AND (parent=?2 OR sent_at<=?3)",
-            params![a.draft, id, m.at],
+            "UPDATE attempts SET replied=1 WHERE internet_id=?1",
+            [&a.internet_id],
+        )?;
+        // A recovered draft can be edited and sent again to different people.
+        // Only equivalent copies from the same sender share one reminder.
+        db.execute(
+            "UPDATE reminders SET state='answered' WHERE draft=?1 AND state='active'
+             AND (parent=?2 OR (sent_at<=?3 AND EXISTS (
+                 SELECT 1 FROM attempt_content original JOIN attempt_content current
+                 ON current.content=original.content AND current.sender=original.sender COLLATE NOCASE
+                 WHERE original.internet_id=?2 AND current.internet_id=reminders.parent
+             )))",
+            params![a.draft, a.internet_id, m.at],
         )?;
     }
     if bare {

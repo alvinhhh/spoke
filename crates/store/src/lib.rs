@@ -17,7 +17,7 @@ pub use mail::{AttachmentInfo, ReaderMessage, Row};
 pub use operations::Pending;
 pub use outbox::{
     Delivery, DraftOutcome, DraftSync, DraftTrouble, EarlierSend, MissingCopy, Outbox, Reminder,
-    SendOutcome, SenderOptions, UncertainSend,
+    ReplyHeaderCheck, SendOutcome, SenderOptions, UncertainSend,
 };
 pub use overview::{DraftRow, OtherReply};
 pub use query::{Filter, MatchField, MatchRange, SearchField, SearchMatch, View};

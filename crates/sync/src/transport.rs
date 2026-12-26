@@ -46,6 +46,13 @@ impl fmt::Debug for Request {
     }
 }
 
+pub(super) fn valid_path_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 2048
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_=$".contains(&b))
+}
+
 impl Request {
     pub fn method(&self) -> &Method {
         &self.method
@@ -84,12 +91,7 @@ impl Request {
     pub(crate) fn endpoint(p: Provider, method: Method, path: &[&str]) -> Result<Self> {
         let mut url = Url::parse(origin(p)?).map_err(|_| Error::Invalid)?;
         for &s in path {
-            if s.is_empty()
-                || s.len() > 2048
-                || !s
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_=$".contains(&b))
-            {
+            if !valid_path_segment(s) {
                 return Err(Error::Invalid);
             }
             url.path_segments_mut().map_err(|_| Error::Invalid)?.push(s);

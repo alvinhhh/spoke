@@ -1164,3 +1164,56 @@ fn original_gmail_identifier_finds_the_renamed_copy_without_rewriting_its_header
     assert_eq!(f.mailbox(|m| m.drafts()), Ok(vec![]));
     assert_eq!(f.server().items[0].internet_id(), "<renamed@paper.example>");
 }
+
+#[test]
+fn gmail_acceptance_links_a_reply_even_if_the_provider_changes_the_message_id() {
+    let mut f = Fixture::new(Provider::Gmail);
+    let mut draft = f.draft();
+    draft.remind_at = Some(now() + 86_400);
+    draft.revision += 1;
+    f.mailbox(|m| m.save(&draft, now() - 45)).unwrap();
+    f.queue(&draft);
+    f.push().unwrap();
+    assert_eq!(f.server().sends(), 1);
+    f.restart();
+    let reminder = || f.mailbox(|m| m.reminders().unwrap()[0].state.clone());
+    assert_eq!(reminder(), "active");
+    let parent = "replacement@mail.gmail.com";
+    let incoming = Message {
+        account_id: f.account.id.clone(),
+        id: "reply".into(),
+        thread_id: "separate".into(),
+        internet_id: "answer@filings.example".into(),
+        in_reply_to: parent.into(),
+        from: draft.to.clone(),
+        folder: "inbox".into(),
+        at: now(),
+        ..Message::default()
+    };
+    let copy = Message {
+        account_id: f.account.id.clone(),
+        // This exact item key came back from messages.send.
+        id: "sent".into(),
+        thread_id: "original".into(),
+        internet_id: parent.into(),
+        from: ME.into(),
+        folder: "sent".into(),
+        at: now(),
+        ..Message::default()
+    };
+    for (message, expected) in [(incoming, "active"), (copy, "answered")] {
+        f.mailbox(|m| {
+            m.apply(
+                &Page {
+                    messages: vec![message],
+                    ..Page::default()
+                },
+                None,
+            )
+        })
+        .unwrap();
+        assert_eq!(reminder(), expected);
+    }
+    f.push().unwrap();
+    assert_eq!((f.state(), f.server().sends()), (None, 1));
+}

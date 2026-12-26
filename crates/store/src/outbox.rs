@@ -13,6 +13,7 @@ mod parents;
 mod recover;
 mod replies;
 mod senders;
+pub use recover::ReplyHeaderCheck;
 pub use senders::SenderOptions;
 #[cfg(test)]
 mod tests;
@@ -865,6 +866,17 @@ impl Mailbox {
         outcome: SendOutcome,
         included_image: bool,
     ) -> Result<()> {
+        self.settle_delivery_with_item(job, outcome, included_image, None)
+    }
+
+    /// Record a provider item returned by successful submission or Sent lookup.
+    pub fn settle_delivery_with_item(
+        &mut self,
+        job: &Delivery,
+        outcome: SendOutcome,
+        included_image: bool,
+        provider_id: Option<&str>,
+    ) -> Result<()> {
         if job.generation != self.generation {
             return Err(Error::WrongAccount);
         }
@@ -891,11 +903,12 @@ impl Mailbox {
             SendOutcome::Submitted => {
                 // A provider copy may already have settled the same lease. Its
                 // time and thread are authoritative, even after a late response.
-                if attempt.sent_at.is_some() {
-                    return Ok(());
-                }
                 if attempt.draft != job.draft.id {
                     return Err(Error::WrongAccount);
+                }
+                if attempt.sent_at.is_some() {
+                    evidence::bind_item(&tx, &self.account, &job.internet_id, provider_id)?;
+                    return Ok(tx.commit()?);
                 }
                 if self.account.provider.is_standard() && !self.account.sample {
                     local_sent::save(
@@ -907,6 +920,7 @@ impl Mailbox {
                     parents::cite(&tx, job)?;
                 }
                 evidence::deliver(&tx, self.account.provider, &attempt, None)?;
+                evidence::bind_item(&tx, &self.account, &job.internet_id, provider_id)?;
                 return Ok(tx.commit()?);
             }
             // The Sent copy arrived while the request was still open.
@@ -970,11 +984,21 @@ impl Mailbox {
     /// Records that a lookup, or a person, found a message at the provider. False if it was never
     /// handed over from here.
     pub fn confirm_sent(&mut self, internet_id: &str) -> Result<bool> {
+        self.confirm_sent_item(internet_id, None)
+    }
+
+    /// Record a provider item returned by successful submission or Sent lookup.
+    pub fn confirm_sent_item(
+        &mut self,
+        internet_id: &str,
+        provider_id: Option<&str>,
+    ) -> Result<bool> {
         let tx = self.db.transaction()?;
         let Some(a) = evidence::attempt(&tx, internet_id)?.filter(|a| a.started.is_some()) else {
             return Ok(false);
         };
         evidence::deliver(&tx, self.account.provider, &a, None)?;
+        evidence::bind_item(&tx, &self.account, internet_id, provider_id)?;
         tx.commit()?;
         Ok(true)
     }

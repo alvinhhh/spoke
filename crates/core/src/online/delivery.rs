@@ -3,7 +3,7 @@
 use super::*;
 use spoke_model::{Draft, Message, SentProgress};
 use spoke_store::{Delivery, DraftOutcome, DraftSync, SendOutcome};
-use spoke_sync::{SentLookup, SentSearch};
+use spoke_sync::{SentLookup, SentSearch, Submission};
 
 fn retry_at(e: Remote) -> i64 {
     now()
@@ -101,7 +101,7 @@ fn inspect<T: Transport>(
 enum Decision<'a> {
     Send,
     Stop(SendOutcome),
-    Earlier(&'a str),
+    Found(&'a str, String),
     Continue(&'a str, SentProgress),
     SentCopy(&'a str, Box<Message>),
     ReviewCopy(&'a str),
@@ -131,10 +131,7 @@ fn preflight<'a, T: Transport>(
         match client.reconcile_attempt(id, from, search(id))? {
             SentLookup::Missing(_) => {}
             SentLookup::Inconclusive(_) => return Err(Remote::Ambiguous),
-            SentLookup::Found(_) if id == &job.internet_id => {
-                return Ok(Decision::Stop(SendOutcome::Submitted));
-            }
-            SentLookup::Found(_) => return Ok(Decision::Earlier(id)),
+            SentLookup::Found(uid) => return Ok(Decision::Found(id, uid)),
             SentLookup::Continue(checked) => return Ok(Decision::Continue(id, checked)),
         }
     }
@@ -271,11 +268,11 @@ impl Engine {
                         .mailbox_mut(id)?
                         .continue_uncertain(pending, &checked)?;
                 }
-                Ok(SentLookup::Found(_)) => {
+                Ok(SentLookup::Found(uid)) => {
                     self.lock()?
                         .store
                         .mailbox_mut(id)?
-                        .confirm_sent(&pending.internet_id)?;
+                        .confirm_sent_item(&pending.internet_id, Some(&uid))?;
                 }
                 // A single damaged provider item can keep returning 5xx.
                 // End this batch and rotate it behind other pending reads.
@@ -365,10 +362,15 @@ impl Engine {
         // Only a failed preflight, local connection failure or definite
         // provider refusal permits retry. A lost response stays ambiguous.
         let mut earlier = None;
+        let mut provider_id = None;
         let result = match preflight(client, &job, cancel) {
             Ok(Decision::Stop(outcome)) => Ok(outcome),
-            Ok(Decision::Earlier(id)) => {
-                earlier = Some(id);
+            Ok(Decision::Found(id, uid)) if id == job.internet_id => {
+                provider_id = Some(uid);
+                Ok(SendOutcome::Submitted)
+            }
+            Ok(Decision::Found(id, uid)) => {
+                earlier = Some((id, uid));
                 Ok(SendOutcome::Failed)
             }
             Ok(Decision::Continue(candidate, checked)) => {
@@ -405,7 +407,7 @@ impl Engine {
                 return Ok(());
             }
             Ok(Decision::Send) => client
-                .send_from_checked(
+                .submit_from_checked(
                     &job.sender,
                     &job.draft,
                     parent.as_ref(),
@@ -456,7 +458,13 @@ impl Engine {
                         Ok(None)
                     },
                 )
-                .map(|hold| hold.unwrap_or(SendOutcome::Submitted)),
+                .map(|submission| match submission {
+                    Submission::Held(reason) => reason,
+                    Submission::Accepted { provider_id: item } => {
+                        provider_id = item;
+                        SendOutcome::Submitted
+                    }
+                }),
             Err(e) => Err(e),
         };
         let outcome = match result {
@@ -477,9 +485,14 @@ impl Engine {
         {
             let mut state = self.lock()?;
             let mailbox = state.store.mailbox_mut(id)?;
-            settle(mailbox.settle_delivery(&job, outcome, included_image))?;
-            if let Some(id) = earlier {
-                mailbox.confirm_sent(id)?;
+            settle(mailbox.settle_delivery_with_item(
+                &job,
+                outcome,
+                included_image,
+                provider_id.as_deref(),
+            ))?;
+            if let Some((id, uid)) = earlier {
+                mailbox.confirm_sent_item(id, Some(&uid))?;
             }
             if matches!(result, Err(Remote::SenderUnavailable)) {
                 mailbox.revoke_gmail_sender(&job)?;
@@ -513,7 +526,33 @@ impl Engine {
     ) -> Result<()> {
         self.reconcile_outbox(id, client, cancel)?;
         self.send_next(id, client, cancel)?;
-        self.push_changes(id, client, cancel)
+        self.push_changes(id, client, cancel)?;
+        check(cancel)?;
+        let pending = self
+            .lock()?
+            .store
+            .mailbox_mut(id)?
+            .next_reply_check(now())?;
+        if let Some(item) = pending {
+            let verified = match client.verify_sent_headers(
+                &item.uid,
+                &item.original,
+                &item.wire,
+                &item.sender,
+            ) {
+                Ok(matches) => matches,
+                Err(Remote::NotFound) => false,
+                Err(Remote::Server) => return Ok(()),
+                Err(e) if temporary(e) => return Err(self.network_error(id, e)),
+                Err(_) => false,
+            };
+            check(cancel)?;
+            self.lock()?
+                .store
+                .mailbox_mut(id)?
+                .resolve_reply_check(&item, verified)?;
+        }
+        Ok(())
     }
 
     pub(super) fn push_changes<T: Transport>(

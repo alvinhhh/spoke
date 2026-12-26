@@ -1248,6 +1248,106 @@ mod evidence_of_sending {
     }
 
     #[test]
+    fn late_reply_only_answers_the_version_that_was_sent() {
+        for (recipient, thread) in [(MAYA, "same"), ("lee@paper.example", "second")] {
+            let mut m = mailbox();
+            let first = reminding("d");
+            compose(&m, &first);
+            let old = pick_up(&mut m, &first, 100);
+            m.settle(&old, SendOutcome::Unknown).unwrap();
+            m.abandon("d", &old.internet_id, true).unwrap();
+            let mut second = edited(&first, "changed");
+            second.to = recipient.into();
+            m.save(&second, 200).unwrap();
+            receive(&mut m, copy(&old.internet_id, "same", 111));
+            let new = pick_up(&mut m, &second, 300);
+            m.settle(&new, SendOutcome::Submitted).unwrap();
+            receive(&mut m, copy(&new.internet_id, thread, 311));
+            reopen(&m);
+            let mut late = message("late", "same", MAYA, "archive", 320);
+            late.in_reply_to = old.internet_id;
+            receive(&mut m, late);
+            assert_eq!(state(&m, "d").as_deref(), Some("active"), "{recipient}");
+            let mut reply = message("new", thread, recipient, "inbox", 321);
+            reply.references.push(new.internet_id);
+            receive(&mut m, reply);
+            assert_eq!(state(&m, "d").as_deref(), Some("answered"));
+        }
+    }
+
+    #[test]
+    fn only_the_accepted_gmail_item_can_supply_a_rewritten_message_id() {
+        for (cached, lookup) in [(false, false), (true, false), (true, true), (false, true)] {
+            let mut m = mailbox();
+            let d = reminding("d");
+            compose(&m, &d);
+            let job = pick_up(&mut m, &d, 100);
+            let wire = "replaced@mail.gmail.com";
+            let mut item = copy(wire, "original", 115);
+            item.id = "provider-1".into();
+            let mut reply = message("answer", "other", MAYA, "inbox", 113);
+            reply.in_reply_to = wire.into();
+            receive(&mut m, reply);
+            receive(
+                &mut m,
+                Message {
+                    id: "different".into(),
+                    ..item.clone()
+                },
+            );
+            // The claimed item, but not a Sent copy from the approved address.
+            receive(
+                &mut m,
+                Message {
+                    from: "outside@example.com".into(),
+                    ..item.clone()
+                },
+            );
+            if cached {
+                receive(&mut m, item.clone());
+            }
+            if lookup {
+                m.settle(&job, SendOutcome::Unknown).unwrap();
+                reopen(&m);
+                assert!(
+                    m.confirm_sent_item(&job.internet_id, Some(&item.id))
+                        .unwrap()
+                );
+            } else {
+                m.settle_delivery_with_item(&job, SendOutcome::Submitted, false, Some(&item.id))
+                    .unwrap();
+            }
+            reopen(&m);
+            if !cached {
+                assert_eq!(state(&m, "d").as_deref(), Some("active"));
+                receive(
+                    &mut m,
+                    Message {
+                        folder: "archive".into(),
+                        ..item.clone()
+                    },
+                );
+                assert_eq!(state(&m, "d").as_deref(), Some("active"));
+                receive(
+                    &mut m,
+                    Message {
+                        folder: "inbox".into(),
+                        labels: vec!["SENT".into()],
+                        ..item
+                    },
+                );
+            }
+            assert_eq!(
+                state(&m, "d").as_deref(),
+                Some("answered"),
+                "cached {cached}, lookup {lookup}"
+            );
+            assert!(m.claim(100_000).unwrap().is_none());
+            assert!(m.outbox().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn keeps_the_same_message_from_going_out_twice() {
         let mut m = mailbox();
         let first = reminding("d");
@@ -1549,6 +1649,218 @@ mod another_client {
     }
 
     #[test]
+    fn a_reply_written_by_an_older_build_still_matches_across_threads() {
+        for long_chain in [false, true] {
+            let (mut m, draft, _) = synced(Provider::Graph);
+            m.queue(&draft, 200).unwrap();
+            let wire = "different@provider.example";
+            let mut reply = Message {
+                account_id: "work".into(),
+                id: "received".into(),
+                thread_id: "another".into(),
+                internet_id: "received@paper.example".into(),
+                from: MAYA.into(),
+                folder: "inbox".into(),
+                at: 6060,
+                ..Message::default()
+            };
+            if long_chain {
+                reply.references = vec!["other@provider.example".into(); 200];
+            }
+            reply.references.push(wire.into());
+            // A previous writer puts the headers in the payload but knows
+            // nothing about the reply index. Start with a partial envelope.
+            m.db.execute("INSERT INTO messages(uid,tid,sent_at,internet_id,sender,subject,preview,folder,unread,starred,has_files,labels,payload)
+                VALUES(?1,?2,?3,?4,?5,'','','inbox',1,0,0,'[]','{}')",
+                params![reply.id,reply.thread_id,reply.at,reply.internet_id,reply.from]).unwrap();
+            m.db.execute(
+                "UPDATE messages SET payload=?1 WHERE uid=?2",
+                params![json(&reply).unwrap(), reply.id],
+            )
+            .unwrap();
+            let rows: i64 =
+                m.db.query_row("SELECT count(*) FROM reply_headers", [], |r| r.get(0))
+                    .unwrap();
+            assert_eq!(rows, 1);
+            reopen(&m);
+            receive(&mut m, sent(Provider::Graph, wire, &draft));
+            assert_eq!(state(&m, "d").as_deref(), Some("answered"));
+        }
+    }
+
+    #[test]
+    fn old_gmail_copies_need_fresh_provider_proof_and_never_a_new_send() {
+        for verified in [false, true] {
+            let p = Provider::Gmail;
+            let (mut m, d, mid) = synced(p);
+            m.queue(&d, 200).unwrap();
+            let mut copy = sent(p, &mid, &d);
+            receive(&mut m, copy.clone());
+            // Before upgrade a Sent lookup had confirmed this draft, but the
+            // cache stored the wire ID without its original-header evidence.
+            copy.internet_id = "different@google.example".into();
+            receive(&mut m, copy.clone());
+            m.db.execute_batch(
+                "DELETE FROM reply_aliases; DELETE FROM settings WHERE k='reply-headers-v1';",
+            )
+            .unwrap();
+            receive(
+                &mut m,
+                Message {
+                    account_id: "work".into(),
+                    id: "incoming".into(),
+                    thread_id: "other".into(),
+                    in_reply_to: copy.internet_id.clone(),
+                    from: MAYA.into(),
+                    folder: "inbox".into(),
+                    at: 5040,
+                    ..Message::default()
+                },
+            );
+            reopen(&m);
+            assert_eq!(state(&m, "d").as_deref(), Some("active"));
+            let first = m.next_reply_check(6000).unwrap().unwrap();
+            assert_eq!(first.uid, copy.id);
+            assert_eq!(first.original, mid);
+            assert_eq!(first.wire, copy.internet_id);
+            assert_eq!(first.sender, ME);
+            reopen(&m);
+            assert!(m.next_reply_check(6001).unwrap().is_none());
+            let mut other_mailbox = mailbox();
+            other_mailbox.generation = "unrelated".into();
+            assert_eq!(
+                other_mailbox.resolve_reply_check(&first, true),
+                Err(Error::WrongAccount)
+            );
+            let second = m.next_reply_check(6300).unwrap().unwrap();
+            m.resolve_reply_check(&second, verified).unwrap();
+            reopen(&m);
+            assert_eq!(
+                state(&m, "d").as_deref(),
+                Some(if verified { "answered" } else { "active" })
+            );
+            assert!(m.next_reply_check(90000).unwrap().is_none());
+            assert!(m.claim(90000).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn the_same_answer_counts_when_an_identical_sent_copy_is_confirmed_later() {
+        for answer_at in [117, 125] {
+            let (mut m, draft, _) = synced(Provider::Graph);
+            m.queue(&draft, 100).unwrap();
+            let job = m.claim(110).unwrap().unwrap();
+            let wire = "other-client@paper.example";
+            let mut other = sent(Provider::Graph, wire, &draft);
+            other.at = 111;
+            receive(&mut m, other);
+            let reply = Message {
+                account_id: "work".into(),
+                id: "answer".into(),
+                thread_id: "other".into(),
+                in_reply_to: wire.into(),
+                from: MAYA.into(),
+                folder: "inbox".into(),
+                at: answer_at,
+                ..Message::default()
+            };
+            receive(&mut m, reply);
+            assert_eq!(state(&m, "d").as_deref(), Some("answered"));
+            m.settle(&job, SendOutcome::Submitted).unwrap();
+            let own_copy = Message {
+                id: "submitted".into(),
+                thread_id: "second".into(),
+                at: 120,
+                ..sent(Provider::Graph, &job.internet_id, &draft)
+            };
+            receive(&mut m, own_copy);
+            reopen(&m);
+            let expected = if answer_at >= 120 {
+                "answered"
+            } else {
+                "active"
+            };
+            assert_eq!(
+                state(&m, "d").as_deref(),
+                Some(expected),
+                "reply at {answer_at}"
+            );
+        }
+    }
+
+    #[test]
+    fn follow_up_recognizes_a_verified_graph_message_id_after_restart() {
+        for (reply_first, other_thread, upgrade, via_references) in [
+            (true, false, false, false),
+            (false, true, false, true),
+            (true, true, false, false),
+            (true, true, false, true),
+            (false, true, true, false),
+            (true, true, true, true),
+        ] {
+            let (mut m, d, _) = synced(Provider::Graph);
+            m.queue(&d, 200).unwrap();
+            let wire = "provider-123@paper.example";
+            let reply = Message {
+                account_id: "work".into(),
+                id: "reply".into(),
+                thread_id: if other_thread { "other" } else { "t" }.into(),
+                internet_id: "reply@paper.example".into(),
+                in_reply_to: if via_references { "" } else { wire }.into(),
+                references: if via_references {
+                    vec!["topic@example.com".into(), wire.into()]
+                } else {
+                    vec![]
+                },
+                from: MAYA.into(),
+                folder: "archive".into(),
+                at: 4000, // Headers take precedence over clock skew.
+                ..Message::default()
+            };
+            if reply_first {
+                receive(&mut m, reply.clone());
+            }
+            receive(&mut m, sent(Provider::Graph, wire, &d));
+            if upgrade {
+                if !reply_first {
+                    let mut archived = sent(Provider::Graph, wire, &d);
+                    archived.folder = "archive".into();
+                    receive(&mut m, archived);
+                }
+                // Earlier versions had the provider reference and cached mail, but no
+                // wire aliases or index of replies that arrived in another thread.
+                m.db.execute_batch(
+                    "DROP TABLE reply_aliases; DROP TABLE IF EXISTS reply_headers;
+                    DELETE FROM settings WHERE k='reply-headers-v1';
+                    UPDATE reminders SET state='active'; UPDATE attempts SET replied=0;",
+                )
+                .unwrap();
+            }
+            reopen(&m);
+            reopen(&m);
+            if !reply_first {
+                assert_eq!(state(&m, "d").as_deref(), Some("active"));
+                receive(
+                    &mut m,
+                    Message {
+                        from: "stranger@paper.example".into(),
+                        id: "unrelated".into(),
+                        ..reply.clone()
+                    },
+                );
+                assert_eq!(state(&m, "d").as_deref(), Some("active"));
+                receive(&mut m, reply);
+            }
+            assert_eq!(
+                state(&m, "d").as_deref(),
+                Some("answered"),
+                "reply first: {reply_first}, other thread: {other_thread}, upgrade: {upgrade}, references: {via_references}"
+            );
+            assert!(m.outbox().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn what_it_has_sent_does_not_go_out_again() {
         for p in BOTH {
             for state in ["editor", "queued", "uncertain", "failed"] {
@@ -1610,7 +1922,7 @@ mod another_client {
                                     id: "reply".into(),
                                     thread_id: "t".into(),
                                     internet_id: "reply@paper.example".into(),
-                                    in_reply_to: if renamed { "" } else { wire }.into(),
+                                    in_reply_to: wire.into(),
                                     from: MAYA.into(),
                                     folder: "inbox".into(),
                                     at: 6000,

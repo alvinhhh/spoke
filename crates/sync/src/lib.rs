@@ -24,6 +24,14 @@ use spoke_model::{Account, Draft, Message, Mutation, Page, Provider, SentProgres
 use std::{collections::HashMap, sync::Mutex};
 use thiserror::Error;
 
+/// A provider may accept a message without returning its mailbox item ID.
+/// Missing identity never authorizes a second submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Submission<R> {
+    Held(R),
+    Accepted { provider_id: Option<String> },
+}
+
 /// Evidence for one earlier submission or provider copy in this mailbox.
 /// The history ID must precede its first write. Without one, Gmail walks
 /// Sent without relying on the device clock or the search index.
@@ -140,6 +148,20 @@ fn required<'a>(item: &'a Value, name: &str) -> Result<&'a str> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or(Error::Protocol)
+}
+
+fn gmail_submission_id(reply: &[u8]) -> Option<String> {
+    // A typed response rejects duplicate IDs. Require an object because
+    // serde also accepts a positional array for a struct.
+    #[derive(Deserialize)]
+    struct SentItem {
+        id: String,
+    }
+    if !reply.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let item: SentItem = serde_json::from_slice(reply).ok()?;
+    transport::valid_path_segment(&item.id).then_some(item.id)
 }
 
 fn strings(value: &Value) -> Result<Vec<String>> {
@@ -680,6 +702,24 @@ impl<T: Transport> Client<T> {
         options: &DeliveryOptions,
         before_submit: impl FnOnce() -> Result<Option<R>>,
     ) -> Result<Option<R>> {
+        self.submit_from_checked(sender, draft, parent, internet_id, options, before_submit)
+            .map(|outcome| match outcome {
+                Submission::Held(reason) => Some(reason),
+                Submission::Accepted { .. } => None,
+            })
+    }
+
+    /// Like [`Self::send_from_checked`], retaining Gmail's message ID when
+    /// supplied. The ID alone does not verify the contents of a Sent copy.
+    pub fn submit_from_checked<R>(
+        &self,
+        sender: &str,
+        draft: &Draft,
+        parent: Option<&Message>,
+        internet_id: &str,
+        options: &DeliveryOptions,
+        before_submit: impl FnOnce() -> Result<Option<R>>,
+    ) -> Result<Submission<R>> {
         if [&draft.to, &draft.cc, &draft.bcc]
             .iter()
             .all(|s| s.trim().is_empty())
@@ -695,10 +735,10 @@ impl<T: Transport> Client<T> {
             }
             let protocol = self.protocol()?;
             if let Some(reason) = before_submit()? {
-                return Ok(Some(reason));
+                return Ok(Submission::Held(reason));
             }
             protocol.submit(&self.account, draft, parent, internet_id, options)?;
-            return Ok(None);
+            return Ok(Submission::Accepted { provider_id: None });
         }
         let raw = outgoing_from(&self.account, sender, draft, parent, internet_id, options)?;
         self.check_sender(sender)?;
@@ -708,9 +748,15 @@ impl<T: Transport> Client<T> {
             Provider::Graph => self.graph_send_request(raw)?,
         };
         if let Some(reason) = before_submit()? {
-            return Ok(Some(reason));
+            return Ok(Submission::Held(reason));
         }
-        self.submit(req).map(|_| None).map_err(undecided)
+        let reply = self.submit(req).map_err(undecided)?;
+        let provider_id = if self.account.provider == Provider::Gmail {
+            gmail_submission_id(&reply)
+        } else {
+            None
+        };
+        Ok(Submission::Accepted { provider_id })
     }
 
     /// Check what became of a missing draft, including a copy already moved

@@ -4,6 +4,12 @@ Spoke checks mail directly with each provider. Local follow-up alerts work witho
 
 The relay below is an optional design for deployments that need shorter delays. The provider requirements and estimates were checked on 24 December 2026. No relay has been deployed or measured.
 
+## When a reply cancels a follow-up
+
+Spoke looks for an answer from someone on the original recipient list. A reply can arrive in another conversation or before the Sent copy. If the provider changes the message ID, Spoke checks the ID against the confirmed copy in that mailbox. A reply to an earlier edit leaves the newer reminder alone. Without reply headers, the sender, conversation and send time have to match.
+
+An older Gmail cache can lack the link between the original ID and the ID in Sent. During sync, Spoke can check the saved item's headers with Gmail. This lookup cannot send a message. If the evidence is incomplete, the reminder stays active.
+
 ## Recommendation
 
 Do not build a relay for the first release. Keep syncing directly with Gmail and Microsoft, and say in the app that mail can arrive late while Spoke is in the background.

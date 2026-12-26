@@ -166,6 +166,59 @@ enum End {
 }
 
 impl<T: Transport> Client<T> {
+    /// Verify a Gmail Message-ID rewrite on one known Sent item. A match
+    /// against either identifier alone would not establish the link.
+    pub fn verify_sent_headers(
+        &self,
+        uid: &str,
+        expected_original: &str,
+        expected_wire: &str,
+        sender: &str,
+    ) -> Result<bool> {
+        if self.account.provider != Provider::Gmail {
+            return Err(Error::Unsupported);
+        }
+        mime::address(sender)?;
+        let original = mime::message_id(expected_original)?;
+        let wire = mime::message_id(expected_wire)?;
+        if original == wire
+            || uid.is_empty()
+            || uid.len() > 256
+            || !uid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        {
+            return Err(Error::Invalid);
+        }
+
+        let item = self.gmail_summary("messages", uid, "metadata")?;
+        if sent_identity(&item, original)? != Some(true) {
+            return Ok(false);
+        }
+        // headers() skips non-string values. A malformed duplicate must
+        // never turn a repeated From field into a unique one.
+        for field in array(&item["payload"], "headers")? {
+            let name = required(field, "name")?;
+            if name.trim() != name || !field["value"].is_string() {
+                return Err(Error::Protocol);
+            }
+        }
+        for (name, expected) in IDENTIFIERS.into_iter().zip([wire, original]) {
+            let values = headers(&item, name)?;
+            if !matches!(values.as_slice(), [value] if mime::message_id(value.trim_matches([' ', '\t'])) == Ok(expected))
+            {
+                return Ok(false);
+            }
+        }
+        let from = headers(&item, "From")?;
+        let [value] = from.as_slice() else {
+            return Ok(false);
+        };
+        Ok(
+            matches!(mime::recipients(value)?.as_slice(), [address] if address.eq_ignore_ascii_case(sender)),
+        )
+    }
+
     fn sent_cursor(&self) -> Result<u64> {
         let profile = self.json(self.request(Method::GET, &["profile"])?)?;
         required(&profile, "historyId")?
@@ -325,5 +378,144 @@ impl<T: Transport> Client<T> {
             }
         }
         scan.finish(End::Complete)
+    }
+}
+
+#[cfg(test)]
+mod verify_sent_headers {
+    use super::*;
+
+    const UID: &str = "123abc";
+    const FROM: &str = "alias@example.test";
+    const ORIGINAL: &str = "<original@example.test>";
+    const WIRE: &str = "wire@example.test";
+
+    struct Metadata(Mutex<Option<Value>>);
+
+    impl Transport for Metadata {
+        fn execute(&self, req: Request) -> Result<Response> {
+            assert_eq!(req.method(), Method::GET);
+            assert!(req.body().is_empty());
+            let url = req.url();
+            assert_eq!(url.host_str(), Some("gmail.googleapis.com"));
+            assert_eq!(url.path(), "/gmail/v1/users/me/messages/123abc");
+            let mut pairs = url.query_pairs();
+            assert!(matches!(pairs.next(), Some((k, v)) if k == "format" && v == "metadata"));
+            let mut names = HashSet::new();
+            for (k, v) in pairs {
+                assert_eq!(k, "metadataHeaders");
+                names.insert(v.into_owned());
+            }
+            for name in ["From", "Message-ID", "X-Google-Original-Message-ID"] {
+                assert!(names.contains(name));
+            }
+            let item = self.0.lock().unwrap().take().expect("unexpected request");
+            Ok(Response {
+                status: 200,
+                body: item.to_string().into_bytes(),
+                retry_after: None,
+            })
+        }
+    }
+
+    fn client(provider: Provider, item: Option<Value>) -> Client<Metadata> {
+        Client {
+            account: Account {
+                id: "work".into(),
+                provider,
+                email: "me@example.test".into(),
+                name: "Test".into(),
+                aliases: vec![FROM.into()],
+                signature: String::new(),
+                sample: false,
+            },
+            transport: Metadata(Mutex::new(item)),
+            folder_ids: Mutex::default(),
+            skip_failing: false,
+        }
+    }
+
+    fn sent() -> Value {
+        json!({"id": UID, "labelIds": ["SENT"], "payload": {"headers": [
+            {"name":"From", "value":"Test User <Alias@example.test>"},
+            {"name":"Message-Id", "value":"<wire@example.test>"},
+            {"name":"x-google-original-message-id", "value":"original@example.test"}
+        ]}})
+    }
+
+    fn verify(item: Value) -> Result<bool> {
+        let client = client(Provider::Gmail, Some(item));
+        let result = client.verify_sent_headers(UID, ORIGINAL, WIRE, FROM);
+        assert!(client.transport.0.lock().unwrap().is_none());
+        result
+    }
+
+    #[test]
+    fn reads_one_sent_item_and_binds_each_header_to_its_role() {
+        assert_eq!(verify(sent()), Ok(true));
+        let mut swapped = sent();
+        swapped["payload"]["headers"][1]["value"] = json!(ORIGINAL);
+        swapped["payload"]["headers"][2]["value"] = json!(WIRE);
+        assert_eq!(verify(swapped), Ok(false));
+        for labels in [json!([]), json!(["INBOX"]), json!(["SENT", "DRAFT"])] {
+            let mut item = sent();
+            item["labelIds"] = labels;
+            assert_eq!(verify(item), Ok(false));
+        }
+        let mut unrelated = sent();
+        unrelated["id"] = json!("other");
+        assert_eq!(verify(unrelated), Err(Error::Protocol));
+    }
+
+    #[test]
+    fn each_header_must_be_unique_valid_and_match() {
+        for i in 0..3 {
+            let mut item = sent();
+            let fields = item["payload"]["headers"].as_array_mut().unwrap();
+            let mut field = fields.remove(i);
+            assert_ne!(verify(item), Ok(true));
+
+            let mut item = sent();
+            let fields = item["payload"]["headers"].as_array_mut().unwrap();
+            field["name"] = json!(field["name"].as_str().unwrap().to_ascii_uppercase());
+            fields.push(field);
+            assert_ne!(verify(item.clone()), Ok(true));
+            item["payload"]["headers"][3]["value"] = Value::Null;
+            assert_ne!(verify(item), Ok(true));
+
+            for bad in [
+                "malformed",
+                "other@example.test",
+                "alias@example.test, other@example.test",
+            ] {
+                let mut item = sent();
+                item["payload"]["headers"][i]["value"] = json!(bad);
+                assert_ne!(verify(item), Ok(true));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_arguments_and_other_providers_do_not_read() {
+        for provider in [Provider::Graph, Provider::Pop3, Provider::Imap] {
+            assert_eq!(
+                client(provider, None).verify_sent_headers(UID, ORIGINAL, WIRE, FROM),
+                Err(Error::Unsupported)
+            );
+        }
+        let gmail = client(Provider::Gmail, None);
+        for (uid, original, wire, from) in [
+            ("", ORIGINAL, WIRE, FROM),
+            ("../messages", ORIGINAL, WIRE, FROM),
+            (UID, "invalid", WIRE, FROM),
+            (UID, ORIGINAL, "invalid", FROM),
+            (UID, ORIGINAL, "original@example.test", FROM),
+            (UID, ORIGINAL, WIRE, "Name <alias@example.test>"),
+        ] {
+            assert_eq!(
+                gmail.verify_sent_headers(uid, original, wire, from),
+                Err(Error::Invalid)
+            );
+        }
     }
 }

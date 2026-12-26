@@ -38,8 +38,8 @@ use std::{
 const MAX_REQUESTS: u32 = 100;
 /// How long signing out waits for OpenAI. The tokens are erased here either way.
 const REVOKE_LIMIT: Duration = Duration::from_secs(10);
-const COST: &str = "One request on your ChatGPT plan. It counts toward your plan's limits, and \
-    ChatGPT may use credits if you turned that on there. Spoke never uses an API key.";
+const COST: &str = "One ChatGPT plan request. It may use credits if your personal or workspace settings allow it. \
+    No API key is used.";
 
 /// `{"op":"chatgpt","accountId":…,"action":…}`
 #[derive(Deserialize)]

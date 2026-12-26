@@ -156,7 +156,15 @@ The [Microsoft API terms](https://learn.microsoft.com/en-us/legal/microsoft-apis
 
 - **Training is ruled out.** Google [prohibits](https://developers.google.com/workspace/workspace-api-user-data-developer-policy) training any model on Gmail data beyond that person's own. Microsoft's terms do not mention AI. They allow only what the customer has expressly permitted, so treat training the same way.
 - **Answering a request with Gmail data is unclear.** The same policy allows sending data out for a visible feature with consent, and names AI summaries as an approved use. Google's [FAQ](https://support.google.com/cloud/answer/13463817) allows only "personalized" models, which run on the device or are tailored to one person or organization. A general cloud model may not qualify.
-- **Answering a request with Microsoft data** needs the customer's specific permission.
+- **Answering a request with Microsoft data** needs the customer's specific permission. [Microsoft API terms, sections 3(c) and 5](https://learn.microsoft.com/en-us/legal/microsoft-apis/terms-of-use) cover Outlook access and data use. Treat model processing as a separate choice from mail synchronization. Ask again if the processing changes.
+
+### Workspace access and optional writing tools
+
+As of 26 December 2026, [Google lists a 1 February 2027 effective date](https://developers.google.com/workspace/terms) for its [Workspace AI Tools Addendum](https://workspace.google.com/terms/ai-tools/). The addendum addresses tools driven by models or agents and systematic retrieval for model indexing or queries. It specifies a Google MCP access path for covered tools, with a certified internal-use exception.
+
+Spoke fetches mail for a local inbox and search index. Models cannot issue provider requests or choose new mail to retrieve. Before enabling Gmail in a release, give Google separate descriptions of ordinary sync, user-selected on-device drafting, automatic preparation and any proposed external processing. Confirm which paths fall under the addendum, including its storage, deletion and access restrictions. Do not assume that a user-owned desktop, a personal API key or direct requests from a phone remove the need for review.
+
+### Enabling an external model
 
 Before enabling a cloud model for real mail:
 

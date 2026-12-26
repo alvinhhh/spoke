@@ -6,6 +6,15 @@ Spoke talks to OpenAI directly with the user's own plan. It never uses an API ke
 
 The op exists on macOS, Windows and Linux. Linux answers `unavailable`, because Spoke has no protected credential store there. iOS and Android have no such op. The separate [mobile browser test](mobile-authorization.md) checks local redirects without requesting a grant.
 
+## What the plan grant covers
+
+Checked 26 December 2026 against the [open-source plan flow](https://developers.openai.com/siwc/token-sharing-open-source) and [usage controls](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites).
+
+- Sign-in and permission to use a plan are separate. Check the returned scope before making a request. A connection without the usage grant cannot run a model.
+- Both the content-free model check and drafting use plan allowance or permitted credits. Personal credit use depends on the user’s setting. Business credit use depends on workspace permissions. The local request counter measures neither tokens nor remaining credit.
+- The [request requirements](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) specify streaming with `store: false`. This alone establishes neither a deletion deadline for service logs nor limits on human review or training. A separate API agreement cannot establish those promises for a consumer plan.
+- The [sign-in terms](https://openai.com/policies/sign-in-with-chatgpt-terms/) require express permission for background use. Spoke does not use the plan for automatic pre-drafting. The [mail provider review](registration.md#cloud-ai) is a separate requirement.
+
 ## Commands
 
 Every request is `{"op":"chatgpt","accountId":…,"action":…}` with the fields below. `?` marks optional fields.

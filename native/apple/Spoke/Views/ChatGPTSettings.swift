@@ -788,7 +788,7 @@ private struct ModelSection: View {
                 if choice.verified {
                     note("Works with your plan." + (choice.servedModel.map { $0 == choice.slug ? "" : " OpenAI answered with \($0)." } ?? ""))
                 } else {
-                    note("Before its first use, Spoke checks a model with one short test message. It contains none of your mail and counts toward your plan.")
+                    note("The test sends no mail content. It uses one ChatGPT plan request and may use credits if your personal or workspace settings allow it.")
                     Button("Send test message", action: page.check).disabled(!page.canSpend(at: .model))
                 }
             }

@@ -292,8 +292,8 @@ internal sealed partial class Workspace
             {
                 { Verified: true, ServedModel: string served } when served != choice.Slug => $"Works with your plan. OpenAI answered with {served}.",
                 { Verified: true } => "Works with your plan.",
-                _ => "Before its first use, Spoke checks a model with one short test message. " +
-                    "It contains none of your mail and counts toward your plan."
+                _ => "The test sends no mail content. It uses one ChatGPT plan request and may use credits " +
+                    "if your personal or workspace settings allow it."
             };
             list.Content = state?.Models == null ? "Show models" : "Refresh list";
             Fill(modelLine, (choice?.Verified == false, verify), (true, list));

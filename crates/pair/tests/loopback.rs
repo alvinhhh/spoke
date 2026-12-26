@@ -392,11 +392,14 @@ fn a_desktop_that_cannot_draft_says_so() {
 
 #[test]
 fn a_proposal_fits_only_the_state_it_was_approved_for() {
-    let (store, clock) = (Memory::new(), Shifted::new(0));
+    // Keep the phone clock behind real time to catch mixed time sources.
+    let (store, clock) = (Memory::new(), Shifted::new(-5));
     let phone = Phone::open_with_clock(store.clone(), store, "Pixel", clock.clone()).unwrap();
     let host = Host::start(desktop(&Memory::new()));
     let (to, _) = pair(&phone, &host);
-    let waiting = phone.send(request().approve(&to), &go()).unwrap();
+    let waiting = phone
+        .send(request_at(clock.now()).approve(&to), &go())
+        .unwrap();
     let proposal = answer(waiting, host.draft(), "Yes");
     assert_eq!(proposal.text(&target()), Ok("Yes"));
     let changed = |change: fn(&mut Target)| {
@@ -407,7 +410,9 @@ fn a_proposal_fits_only_the_state_it_was_approved_for() {
     assert_eq!(changed(|t| t.revision = "8".into()), Error::Stale);
     assert_eq!(changed(|t| t.thread_id = "other".into()), Error::Scope);
     assert_eq!(changed(|t| t.account_id = "home".into()), Error::Scope);
-    clock.advance(120);
+    clock.advance(119);
+    assert_eq!(proposal.text(&target()), Ok("Yes"));
+    clock.advance(1);
     assert_eq!(proposal.text(&target()), Err(Error::Expired));
 }
 
@@ -443,6 +448,8 @@ fn approvals_run_out_everywhere() {
     let waiting = phone.send(ask(), &go()).unwrap();
     let mut draft = host.draft();
     desktop_clock.advance(120);
+    assert_eq!(draft.check(), Err(Error::Expired));
+    desktop_clock.advance(-120);
     assert_eq!(draft.check(), Err(Error::Expired));
     let result = draft.approve(&go(), |_, _| panic!("must not run"));
     assert_eq!(result, Err(Error::Expired));

@@ -29,6 +29,35 @@ impl Clock for SystemClock {
     }
 }
 
+/// Read both clocks at the start of an operation. On the desktop a
+/// request can spend part of its remaining lifetime in transit.
+pub(crate) struct Start {
+    clock: Arc<dyn Clock>,
+    wall: i64,
+    steady: Instant,
+}
+
+impl Start {
+    pub(crate) fn now(clock: &Arc<dyn Clock>) -> Self {
+        let steady = Instant::now();
+        Self {
+            clock: Arc::clone(clock),
+            wall: clock.now(),
+            steady,
+        }
+    }
+
+    pub(crate) fn after(self, length: Duration) -> Expiry {
+        let seconds = i64::try_from(length.as_secs()).unwrap_or(i64::MAX);
+        Expiry {
+            clock: self.clock,
+            until: self.wall.saturating_add(seconds),
+            at: self.steady + length,
+            expired: Arc::default(),
+        }
+    }
+}
+
 /// Ends on whichever clock gets there first. Monotonic time can pause while a
 /// laptop sleeps, and wall time can be set back.
 #[derive(Clone)]
@@ -36,27 +65,58 @@ pub(crate) struct Expiry {
     clock: Arc<dyn Clock>,
     until: i64,
     at: Instant,
+    expired: Arc<AtomicBool>,
 }
 
 impl Expiry {
     pub(crate) fn after(clock: &Arc<dyn Clock>, length: Duration) -> Self {
-        let seconds = i64::try_from(length.as_secs()).unwrap_or(i64::MAX);
-        Self {
-            clock: Arc::clone(clock),
-            until: clock.now().saturating_add(seconds),
-            at: Instant::now() + length,
+        Start::now(clock).after(length)
+    }
+
+    /// Use the exact wall deadline the user approved. Converting it to a
+    /// duration and adding it to a second clock reading can extend consent.
+    pub(crate) fn until(clock: &Arc<dyn Clock>, until: i64, max: Duration) -> Result<Self> {
+        let start = Start::now(clock);
+        let seconds = until.saturating_sub(start.wall);
+        if seconds <= 0 {
+            return Err(Error::Expired);
+        }
+        let length = Duration::from_secs(seconds as u64);
+        if length > max {
+            return Err(Error::Invalid);
+        }
+        Ok(start.after(length))
+    }
+
+    pub(crate) fn deadline(&self) -> i64 {
+        self.until
+    }
+
+    fn remaining(&self) -> Duration {
+        if self.expired.load(Ordering::Acquire) {
+            return Duration::ZERO;
+        }
+        let seconds = self.until.saturating_sub(self.clock.now());
+        let steady = self.at.saturating_duration_since(Instant::now());
+        if seconds <= 0 || steady.is_zero() {
+            // The watcher, request handler and approval screen share an
+            // expiration. A clock correction cannot reopen one of them.
+            self.expired.store(true, Ordering::Release);
+            Duration::ZERO
+        } else if self.expired.load(Ordering::Acquire) {
+            Duration::ZERO
+        } else {
+            steady.min(Duration::from_secs(seconds as u64))
         }
     }
 
     pub(crate) fn passed(&self) -> bool {
-        self.clock.now() >= self.until || Instant::now() >= self.at
+        self.remaining().is_zero()
     }
 
     /// Whole seconds left.
     pub(crate) fn left(&self) -> u64 {
-        let wall = self.until.saturating_sub(self.clock.now());
-        let steady = self.at.saturating_duration_since(Instant::now());
-        u64::try_from(wall).unwrap_or(0).min(steady.as_secs())
+        self.remaining().as_secs()
     }
 }
 
@@ -137,5 +197,43 @@ impl<'a> Wait<'a> {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicI64;
+
+    struct Ticking(AtomicI64);
+
+    impl Clock for Ticking {
+        fn now(&self) -> i64 {
+            self.0.fetch_add(1, Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn crossing_a_second_never_extends_an_absolute_deadline() {
+        let clock: Arc<dyn Clock> = Arc::new(Ticking(AtomicI64::new(1000)));
+        let approval = Expiry::until(&clock, 1120, Duration::from_secs(120)).unwrap();
+        assert_eq!(approval.deadline(), 1120);
+        assert_eq!(clock.now(), 1001);
+    }
+
+    #[test]
+    fn transit_counts_and_expiration_survives_clock_rollback() {
+        let source = Arc::new(Ticking(AtomicI64::new(1000)));
+        let clock: Arc<dyn Clock> = source.clone();
+        let start = Start::now(&clock);
+        source.0.store(1003, Ordering::SeqCst);
+        let approval = start.after(Duration::from_secs(119));
+        assert_eq!(approval.deadline(), 1119);
+        let watcher = approval.clone();
+        source.0.store(1119, Ordering::SeqCst);
+        assert_eq!(watcher.left(), 0);
+        source.0.store(1000, Ordering::SeqCst);
+        assert!(approval.passed());
+        assert_eq!(watcher.left(), 0);
     }
 }

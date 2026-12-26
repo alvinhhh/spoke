@@ -7,7 +7,7 @@ use crate::{
     invite::{Invitation, MAX_INVITATION},
     lock, net, opaque,
     store::{Journal, SecretStore},
-    time::{Clock, Expiry, SystemClock, Wait},
+    time::{Clock, Expiry, Start, SystemClock, Wait},
     tls::{self, DRAFT, Key, PAIR},
     trust::{Device, Keeper, MAX_DEVICES, Peer, Side, is_tidy},
     wire::{
@@ -161,16 +161,13 @@ impl Desktop {
         }
         let keeper = &self.shared.keeper;
         let secret = Zeroizing::new(tls::random()?);
+        let expiry = Expiry::after(&keeper.clock, lifetime);
         let invitation = Invitation {
             address: net::local(address)?,
             desktop: keeper.identity()?.public,
             secret: secret.clone(),
-            expires_at: keeper
-                .clock
-                .now()
-                .saturating_add_unsigned(lifetime.as_secs()),
+            expires_at: expiry.deadline(),
         };
-        let expiry = Expiry::after(&keeper.clock, lifetime);
         lock(&self.shared.invitation).replace(Some(Open { secret, expiry }));
         Ok(invitation)
     }
@@ -219,6 +216,9 @@ impl Desktop {
                 return Err(Error::Protocol);
             }
         };
+        // The phone computes the time left after its handshake. Start
+        // counting here so a slow request cannot give the desktop extra time.
+        let started = Start::now(&shared.keeper.clock);
         let mut channel = Channel::new(socket, tls);
         if let Err(error) = channel.handshake(protocol, &wait) {
             channel.close(cancel);
@@ -228,7 +228,7 @@ impl Desktop {
         if pairing {
             Shared::join(shared, channel, key, identity.public, cancel, &wait)
         } else {
-            Shared::serve(shared, channel, key, cancel, &wait)
+            Shared::serve(shared, channel, key, started, cancel, &wait)
         }
     }
 
@@ -333,6 +333,7 @@ impl Shared {
         this: &Arc<Self>,
         mut channel: Channel,
         key: Key,
+        started: Start,
         cancel: &AtomicBool,
         wait: &Wait<'_>,
     ) -> Result<Incoming> {
@@ -361,7 +362,10 @@ impl Shared {
         if left.is_zero() || left > MAX_APPROVAL {
             return Err(channel.refuse(Reason::Expired, cancel));
         }
-        let expiry = Expiry::after(&this.keeper.clock, left);
+        let expiry = started.after(left);
+        if expiry.passed() {
+            return Err(channel.refuse(Reason::Expired, cancel));
+        }
         if let Err(reason) = this.remember(key, order.id, &expiry) {
             return Err(channel.refuse(reason, cancel));
         }
@@ -379,7 +383,9 @@ impl Shared {
             expiry,
             stop,
         };
-        pending.channel.send(&Reply::Ok(()), wait)?;
+        pending
+            .channel
+            .send(&Reply::Ok(()), &wait.until(&pending.expiry))?;
         Ok(Incoming::Draft(pending))
     }
 

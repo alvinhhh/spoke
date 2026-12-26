@@ -428,9 +428,13 @@ pub fn target() -> Target {
 }
 
 pub fn request() -> DraftRequest {
+    request_at(now())
+}
+
+pub fn request_at(start: i64) -> DraftRequest {
     let scope = Scope {
         target: target(),
-        expires_at: now() + 120,
+        expires_at: start + 120,
     };
     let excerpts = vec![
         excerpt(true, "How much is the venue?"),

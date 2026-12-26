@@ -208,15 +208,7 @@ impl Phone {
             });
         }
         let (scope, brief) = approved.request.into_parts();
-        let left = scope.expires_at.saturating_sub(shared.keeper.clock.now());
-        let left = Duration::from_secs(u64::try_from(left).unwrap_or(0));
-        if left.is_zero() {
-            return Err(Error::Expired);
-        }
-        if left > MAX_APPROVAL {
-            return Err(Error::Invalid);
-        }
-        let expiry = Expiry::after(&shared.keeper.clock, left);
+        let expiry = Expiry::until(&shared.keeper.clock, scope.expires_at, MAX_APPROVAL)?;
         let stop = Arc::new(AtomicBool::new(false));
         let wait = Wait::new(cancel)
             .or(&stop)

@@ -46,7 +46,7 @@ An excerpt is plain text and a mark that says whether the phone's user wrote it.
 - **Restarts.** A removal is noted in the app's own storage before the secret store is changed. If the secret store is locked or the app is killed, the next start finishes the removal first. Until that works, nothing can be opened, so the desktop cannot listen.
 - **Changed data.** Each TLS record carries its own proof. A changed one ends the connection. A complete message that came before it is genuine and still counts.
 - **Strangers on the network.** One address gets at most four of the eight places for connections that have not said what they want. Request IDs are counted for each phone, so one phone cannot use up another's.
-- **Clocks.** The two devices' clocks need not agree. An approval ends on the wall clock or the monotonic clock, whichever comes first.
+- **Clocks.** The two devices' clocks need not agree. An approval ends on the wall clock or the monotonic clock, whichever comes first. A clock correction cannot restore an expired approval. The desktop counts from the start of its handshake, so time spent receiving the request comes out of the approval window.
 
 What it does not protect against:
 

@@ -138,7 +138,27 @@ impl Mailbox {
     /// Keep the editor's version after a conflict. A newer message in the
     /// thread must not become the parent of the copy. A deleted or
     /// submitted draft is detached. A parent can move or disappear from cache.
-    pub fn recover_draft(&self, mut draft: Draft, sender: &str, now: i64) -> Result<Draft> {
+    pub fn recover_draft(&self, draft: Draft, sender: &str, now: i64) -> Result<Draft> {
+        self.recover_draft_once(draft, sender, now, None)
+    }
+
+    /// Use one random ID for all attempts at the same recovery. A receipt
+    /// never authorizes a write to an existing copy or a change of sender.
+    pub fn recover_draft_once(
+        &self,
+        mut draft: Draft,
+        sender: &str,
+        now: i64,
+        recovery_id: Option<&str>,
+    ) -> Result<Draft> {
+        if recovery_id.is_some_and(|id| {
+            id.len() != 32
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        }) {
+            return Err(Error::Invalid);
+        }
         if draft.account_id != self.account.id {
             return Err(Error::WrongAccount);
         }
@@ -184,14 +204,56 @@ impl Mailbox {
         } else {
             self.canonical_sender(sender)?
         };
-        draft.id = random_id();
-        draft.revision = 1;
-        draft.send_at = None;
-        draft.remind_at = None;
+        let prepare = |draft: &mut Draft, id: String, keep_thread: bool| {
+            draft.id = id;
+            draft.revision = 1;
+            draft.send_at = None;
+            draft.remind_at = None;
+            if !keep_thread {
+                draft.thread_id = None;
+            }
+        };
+        let receipt = if let Some(id) = recovery_id {
+            // Include the original id, revision, addresses, schedule and
+            // attachment bytes. Do not make another in-memory copy of the files.
+            let mut hash = Sha256::new();
+            serde_json::to_writer(&mut hash, &(&draft, &sender))?;
+            let stamp: [u8; 32] = hash.finalize().into();
+            let found: Option<(String, Option<Vec<u8>>)> = tx
+                .query_row(
+                    "SELECT copy,stamp FROM draft_recoveries WHERE request=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((copy, prior)) = found {
+                if prior.as_deref() != Some(&stamp)
+                    || !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM drafts WHERE id=?1 AND revision=1 AND conflict=0
+                         AND NOT EXISTS(SELECT 1 FROM outbox WHERE id=?1)
+                         AND NOT EXISTS(SELECT 1 FROM retired WHERE draft=?1))",
+                        [&copy], |r| r.get::<_,bool>(0),
+                    )? {
+                    return Err(Error::Conflict);
+                }
+                let saved = self.draft(&copy)?.ok_or(Error::Conflict)?;
+                // The source may since have been sent or removed. The receipt
+                // binds the original thread, and the copy has its own immutable
+                // origin. It can only be detached or belong to that same thread.
+                prepare(&mut draft, copy, saved.thread_id.is_some());
+                if saved != draft || !self.sender(&saved)?.eq_ignore_ascii_case(&sender) {
+                    return Err(Error::Conflict);
+                }
+                return Ok(saved);
+            }
+            Some((id, stamp))
+        } else {
+            None
+        };
+        prepare(&mut draft, random_id(), linked);
         if linked {
             copy_origin(&tx, &previous, &draft.id, &sender, now)?;
         } else {
-            draft.thread_id = None;
             tx.execute(
                 "INSERT INTO origins(id,tid,sender,parent,created) VALUES(?1,NULL,?2,NULL,?3)",
                 params![draft.id, sender, now],
@@ -212,6 +274,12 @@ impl Mailbox {
         };
         self.choose_tracking(&draft.id, &choices)?;
         store(&tx, &self.account, &draft, now)?;
+        if let Some((id, stamp)) = receipt {
+            tx.execute(
+                "INSERT INTO draft_recoveries(request,copy,stamp) VALUES(?1,?2,?3)",
+                params![id, draft.id, stamp.as_slice()],
+            )?;
+        }
         tx.commit()?;
         Ok(draft)
     }

@@ -83,6 +83,7 @@ fn dump(db: &Connection) -> Vec<String> {
         "attempts",
         "attempt_content",
         "sender_copies",
+        "draft_recoveries",
         "draft_sources",
         "retired_senders",
         "draft_copies",
@@ -2436,5 +2437,72 @@ mod atomicity {
             m.settle_draft(&lookup, DraftOutcome::Missing, 9011)
         });
         assert!(m.drafts().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn interrupted_recovery_rolls_back_and_a_discard_forgets_the_stamp() {
+    let mut m = mailbox();
+    let original = draft("local-source", "Hello");
+    compose(&m, &original);
+    let intent = "1c88f9582a1844c394f7ffe690d72eb5";
+    let recover = |m: &Mailbox| m.recover_draft_once(original.clone(), ME, 107, Some(intent));
+    let before = dump(&m.db);
+    m.db.execute_batch(
+        "CREATE TEMP TRIGGER reject_recovery BEFORE INSERT ON draft_recoveries
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    assert!(recover(&m).is_err());
+    assert_eq!(before, dump(&m.db));
+    m.db.execute_batch("DROP TRIGGER reject_recovery;").unwrap();
+    let copy = recover(&m).unwrap();
+    assert_eq!(recover(&m).unwrap(), copy);
+    m.discard(&copy.id).unwrap();
+    let scrubbed: bool =
+        m.db.query_row(
+            "SELECT stamp IS NULL FROM draft_recoveries WHERE request=?1",
+            [intent],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(scrubbed);
+    assert!(matches!(recover(&m), Err(Error::Conflict)));
+}
+
+#[test]
+fn a_pending_provider_deletion_or_edit_scrubs_the_recovery_receipt() {
+    for discard in [true, false] {
+        let mut m = mailbox();
+        let original = draft("source", "My original");
+        compose(&m, &original);
+        let intent = "0123456789abcdef0123456789abcdef";
+        let recover = |m: &Mailbox| m.recover_draft_once(original.clone(), ME, 107, Some(intent));
+        let mut copy = recover(&m).unwrap();
+        let receipt = |m: &Mailbox| {
+            m.db.query_row(
+                "SELECT d.conflict,r.stamp IS NULL FROM draft_recoveries r
+                 JOIN drafts d ON d.id=r.copy WHERE request=?1",
+                [intent],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(receipt(&m), (0, false));
+        if discard {
+            m.db.execute(
+                "UPDATE drafts SET remote=?1,synced=revision WHERE id=?2",
+                params![r#"{"id":"server-copy","revision":"2"}"#, copy.id],
+            )
+            .unwrap();
+            m.discard(&copy.id).unwrap();
+            assert_eq!(receipt(&m), (3, true));
+        } else {
+            copy.revision += 1;
+            copy.body = "A new edit".into();
+            m.save(&copy, 108).unwrap();
+            assert_eq!(receipt(&m), (0, true));
+        }
+        assert!(matches!(recover(&m), Err(Error::Conflict)));
     }
 }

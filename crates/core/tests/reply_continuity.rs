@@ -805,3 +805,158 @@ fn recovering_an_edit_after_submission_never_revives_the_sent_reply() {
     assert_eq!(next["body"], draft["body"]);
     assert_eq!(run(&app, json!({"op":"outbox"})), json!([]));
 }
+
+#[test]
+fn recovery_retry_across_a_restart_returns_one_exact_editable_copy() {
+    const KEY1: &str = "a01b23cd456e78f910abcdef23456789";
+    let (dir, app) = sample();
+    let mut draft = fresh(&app, &begin("quote", "reply"));
+    draft["revision"] = json!(7);
+    draft["body"] = json!("Keep this exact reply.");
+    draft["sendAt"] = json!(1900000000);
+    draft["attachments"] = json!([{"name":"proof.txt","mime":"text/plain","data":"a2VlcA=="}]);
+    let request = json!({"op":"recoverDraft","recoveryId":KEY1,"draft":draft,"sender":"alex@northwind.example"});
+    // The process ends before the first result reaches the editor.
+    let first = run(&app, request.clone());
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_eq!(run(&app, request.clone()), first);
+    assert!(first["sendAt"].is_null());
+    for (field, value) in [
+        ("body", json!("A different version")),
+        ("to", json!("pat@sample.example")),
+        ("bcc", json!("secret@sample.example")),
+        ("sendAt", json!(2000000000)),
+        ("attachments", json!([])),
+        ("revision", json!(8)),
+    ] {
+        let mut changed = request.clone();
+        changed["draft"][field] = value;
+        assert!(
+            matches!(
+                call(&app, changed),
+                Err(Error::Store(spoke_store::Error::Conflict))
+            ),
+            "{field}"
+        );
+    }
+    for (field, value) in [
+        ("sender", json!("studio@northwind.example")),
+        ("recoveryId", json!("invalid")),
+    ] {
+        let mut changed = request.clone();
+        changed[field] = value;
+        assert!(call(&app, changed).is_err());
+    }
+    let mut later = first.clone();
+    later["body"] = json!("My next edit");
+    later["revision"] = json!(2);
+    run(
+        &app,
+        json!({"op":"save","draft":later,"expectedRevision":1}),
+    );
+    assert!(matches!(
+        call(&app, request),
+        Err(Error::Store(spoke_store::Error::Conflict))
+    ));
+    drop(app);
+    let store = Store::open(dir.path(), &KEY).unwrap();
+    let saved = store.mailbox("work").unwrap().drafts().unwrap();
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|d| d.subject == later["subject"])
+            .count(),
+        1
+    );
+    assert!(
+        saved
+            .iter()
+            .any(|d| d.id == later["id"] && d.body == "My next edit")
+    );
+}
+
+#[test]
+fn replay_never_revives_a_queued_or_discarded_recovery() {
+    for queued in [true, false] {
+        let (dir, app) = sample();
+        let mut draft = fresh(&app, &begin("quote", "reply"));
+        draft["body"] = json!("The original is already gone");
+        draft["revision"] = json!(1);
+        run(&app, json!({"op":"save","draft":draft}));
+        let discard = |d: &Value| json!({"op":"discard","accountId":"work","draftId":d["id"]});
+        run(&app, discard(&draft));
+        let request = json!({"op":"recoverDraft","recoveryId":"bb402ef7fc6d4514810345e59d5f9712",
+            "draft":draft,"sender":"alex@northwind.example"});
+        let copy = run(&app, request.clone());
+        assert!(copy["threadId"].is_null());
+        assert_eq!(run(&app, request.clone()), copy);
+        if queued {
+            run(
+                &app,
+                json!({"op":"queue","draft":copy,"expectedRevision":1}),
+            );
+        } else {
+            run(&app, discard(&copy));
+        }
+        drop(app);
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        assert!(matches!(
+            call(&app, request),
+            Err(Error::Store(spoke_store::Error::Conflict))
+        ));
+        let outbox = run(&app, json!({"op":"outbox"}));
+        assert_eq!(outbox.as_array().unwrap().len(), usize::from(queued));
+        drop(app);
+        let store = Store::open(dir.path(), &KEY).unwrap();
+        let drafts = store.mailbox("work").unwrap().drafts().unwrap();
+        assert!(
+            !drafts
+                .iter()
+                .any(|d| d.body == draft["body"] && d.id != copy["id"])
+        );
+    }
+}
+
+#[test]
+fn an_unchanged_recovery_keeps_its_own_parent_after_the_source_retires() {
+    for submitted in [false, true] {
+        let (dir, app) = sample();
+        let mut draft = fresh(&app, &begin("quote", "reply"));
+        draft["revision"] = json!(1);
+        draft["body"] = json!("Send this reply");
+        run(&app, json!({"op":"save","draft":draft}));
+        let mut request = json!({"op":"recoverDraft","recoveryId":"0001234567890123456789abcdef1234",
+            "draft":draft,"sender":"alex@northwind.example"});
+        request["draft"]["body"] = json!("Separate edit in another window");
+        request["draft"]["revision"] = json!(2);
+        let saved = run(&app, request.clone());
+        assert_eq!(saved["threadId"], "quote");
+        if submitted {
+            let outgoing = run(
+                &app,
+                json!({"op":"queue","draft":draft,"expectedRevision":1}),
+            );
+            drop(app);
+            let mut store = Store::open(dir.path(), &KEY).unwrap();
+            let m = store.mailbox_mut("work").unwrap();
+            let sent = m.claim(outgoing["due"].as_i64().unwrap()).unwrap().unwrap();
+            m.settle(&sent, SendOutcome::Submitted).unwrap();
+        } else {
+            run(
+                &app,
+                json!({"op":"discard","accountId":"work","draftId":draft["id"]}),
+            );
+            drop(app);
+        }
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        assert_eq!(run(&app, request.clone()), saved);
+        request["draft"]["threadId"] = Value::Null;
+        assert!(call(&app, request).is_err());
+        drop(app);
+        let store = Store::open(dir.path(), &KEY).unwrap();
+        let drafts = store.mailbox("work").unwrap().drafts().unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].id, saved["id"]);
+    }
+}

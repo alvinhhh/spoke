@@ -772,11 +772,17 @@ impl Engine {
                 state.save_draft(&draft, clock, expected_revision, true)?;
                 return value(&draft);
             }
-            RecoverDraft { draft, sender } => {
-                let recovered = state
-                    .store
-                    .mailbox(&draft.account_id)?
-                    .recover_draft(draft, &sender, clock)?;
+            RecoverDraft {
+                draft,
+                sender,
+                recovery_id,
+            } => {
+                let recovered = state.store.mailbox(&draft.account_id)?.recover_draft_once(
+                    draft,
+                    &sender,
+                    clock,
+                    recovery_id.as_deref(),
+                )?;
                 state.draft_changed(&recovered);
                 return value(&recovered);
             }

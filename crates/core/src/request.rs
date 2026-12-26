@@ -139,6 +139,7 @@ pub enum Request {
     RecoverDraft {
         draft: Draft,
         sender: String,
+        recovery_id: Option<String>,
     },
     MailboxOverview {
         account_id: Option<String>,

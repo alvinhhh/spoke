@@ -321,3 +321,20 @@ CREATE TABLE IF NOT EXISTS reply_header_checks (
     PRIMARY KEY(internet_id,uid)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS header_check_item ON reply_header_checks(uid);
+
+-- A copy and its receipt commit together. An interrupted editor can ask
+-- again, even after a restart. Once the draft is gone only opaque IDs remain.
+CREATE TABLE IF NOT EXISTS draft_recoveries (
+    request TEXT PRIMARY KEY, copy TEXT NOT NULL UNIQUE, stamp BLOB
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS forget_recovery_content AFTER DELETE ON drafts
+BEGIN
+    UPDATE draft_recoveries SET stamp=NULL WHERE copy=OLD.id;
+END;
+-- A pending provider deletion retains a blank draft until it is acknowledged.
+-- Later edits also make a recovery receipt unusable, even if undone.
+CREATE TRIGGER IF NOT EXISTS forget_superseded_recovery AFTER UPDATE OF revision,conflict ON drafts
+WHEN NEW.conflict=3 OR NEW.revision<>1
+BEGIN
+    UPDATE draft_recoveries SET stamp=NULL WHERE copy=OLD.id AND stamp IS NOT NULL;
+END;

@@ -16,6 +16,7 @@ internal static class DraftSessionTests
         ("another editor queued an unconfirmed save", QueuedElsewhere),
         ("discard after a lost first save response", DiscardAfterSave),
         ("discard refuses a queued or changed first save", ChangedFirstSave),
+        ("discard undo follows the recovered reply's thread", UndoReply),
         ("discard undo retries only an unconfirmed copy", RetryUndo),
         ("discard undo keeps unrelated drafts after one refusal", MixedUndo),
         ("discard undo checks an unknown deletion before restoring", UnknownDeletion),
@@ -130,7 +131,8 @@ internal static class DraftSessionTests
             }).On("recoverDraft", r =>
             {
                 var id = r.GetProperty("recoveryId").GetString();
-                That(!r.TryGetProperty("restoreDelivery", out _), "A conflict copy is not a discard Undo");
+                That(!r.TryGetProperty("undoDiscard", out _) && !r.TryGetProperty("restoreDelivery", out _),
+                    "A conflict copy omits discard Undo options");
                 That(Guid.TryParseExact(id, "N", out var parsed) && parsed.ToString("N") == id &&
                     Sent(r).Matches(Letter with { Body = "Mine", Revision = 4 }), "Retry the original payload and a valid ID");
                 if (key == null)
@@ -261,6 +263,29 @@ internal static class DraftSessionTests
                 await Fails(issue == "account" ? "wrongAccount" : "conflict", session.Discard);
             That(!session.Stored && session.Dirty && engine.Count("discard") == 0 &&
                 engine.Count("openDraft") == 2, "An unknown first save cannot be silently abandoned");
+        }
+    }
+
+    private static async Task UndoReply()
+    {
+        var reply = Letter with { ThreadId = "original", SendAt = 123, RemindAt = 456 };
+        foreach (bool detached in new[] { false, true })
+        {
+            var expected = reply with { Id = "copy", ThreadId = detached ? null : reply.ThreadId,
+                Revision = 1, SendAt = null, RemindAt = null };
+            var engine = new Recorder(new Script().On("recoverDraft", _ => expected));
+            await using var mail = new Mail(engine);
+            var undo = new DiscardUndo(mail);
+            undo.Remember(reply, Sender, null);
+            var copy = await undo.Restore();
+            That(copy != null && copy.Matches(expected) && undo.Detached == detached && undo.HadTimes,
+                "Undo reports whether the engine kept the reply attached and clears both times");
+            var call = engine.Calls.Single();
+            That(call.Op == "recoverDraft" && call.Request.GetProperty("undoDiscard").GetBoolean() &&
+                Guid.TryParseExact(call.Request.GetProperty("recoveryId").GetString(), "N", out _) &&
+                !call.Request.TryGetProperty("restoreDelivery", out _) &&
+                call.Request.GetProperty("sender").GetString() == Sender && Sent(call.Request).Matches(reply),
+                "Undo without delivery choices recovers the original reply once without queuing it");
         }
     }
 

@@ -895,17 +895,60 @@ class MailboxTest {
         retry.perform(); retry.perform(); runCurrent()
         val back = vm.editor!!
         assertEquals(sender, back.from)
-        assertEquals(original.copy(id = back.draft.id, threadId = null, sendAt = null, remindAt = null, revision = 1), back.draft)
+        assertEquals(quote.threadId, back.draft.threadId)
+        assertEquals(original.copy(id = back.draft.id, sendAt = null, remindAt = null, revision = 1), back.draft)
+        assertEquals("Draft restored. Set send times and reminders again.", vm.notice?.text)
         assertEquals(true, back.tracking.shown?.receipt)
         val attempts = host.fake.operations("recoverDraft")
         assertEquals(2, attempts.size)
         assertEquals(attempts[0], attempts[1])
         assertNotNull(attempts[0]["recoveryId"])
+        assertEquals(JsonPrimitive(true), attempts[0]["undoDiscard"])
+        assertEquals(JsonPrimitive(quote.threadId), attempts[0].getValue("draft").jsonObject["threadId"])
         assertEquals(Json.parseToJsonElement("""{"accountId":"work","sample":true,"origin":null,"pixel":false,"receipt":true}"""),
             attempts[0]["restoreDelivery"])
         assertTrue(host.fake.operations("queue").isEmpty())
         old.flush(); retry.perform(); runCurrent()
         assertEquals(2, host.fake.operations("recoverDraft").size)
+    }
+
+    @Test fun discardUndoKeepsTheReplyWithoutDeliveryOptions() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        host.fake.tracking.failures["status"] = "storage"
+        vm.compose("work", Mode.reply); runCurrent()
+        val old = vm.editor!!
+        old.edit { copy(body = "Keep this reply") }
+        old.flush(); runCurrent()
+        assertNull(old.tracking.shown)
+        vm.discardDraft(); runCurrent()
+        vm.notice!!.perform(); runCurrent()
+        val request = host.fake.operations("recoverDraft").single()
+        assertEquals(JsonPrimitive(true), request["undoDiscard"])
+        assertTrue(request.getValue("recoveryId").jsonPrimitive.content.isNotBlank())
+        assertFalse("restoreDelivery" in request)
+        assertEquals(JsonPrimitive(quote.threadId), request.getValue("draft").jsonObject["threadId"])
+        assertEquals(quote, vm.editor!!.draft.key)
+        assertEquals("Draft restored. Check image tracking and read receipts.", vm.notice?.text)
+    }
+
+    @Test fun discardUndoDetachesWhenOnlyAnotherParentIsAvailable() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        val old = vm.editor!!
+        old.edit { copy(body = "Keep this reply", sendAt = NOW + 900) }
+        old.flush(); runCurrent()
+        vm.discardDraft(); runCurrent()
+        val parent = host.fake.thread(quote).last()
+        host.fake.messages.remove(parent)
+        host.fake.deliver(parent.copy(id = "newest", at = NOW))
+        vm.notice!!.perform(); runCurrent()
+        val copy = vm.editor!!.draft
+        assertEquals(old.draft.copy(id = copy.id, threadId = null, sendAt = null, revision = 1), copy)
+        assertEquals("Restored as a new message in Drafts. Set send times and reminders again.", vm.notice?.text)
     }
 
     @Test fun discardRetryKeepsTheChoiceMadeAfterTheFirstRestore() = runTest {
@@ -977,7 +1020,7 @@ class MailboxTest {
         val vm = open(host)
         vm.open(quote); runCurrent()
         vm.compose("work", Mode.reply); runCurrent()
-        vm.editor!!.edit { copy(body = "Earlier response") }
+        vm.editor!!.edit { copy(body = "Earlier response", remindAt = NOW + 1800) }
         vm.discardDraft(); runCurrent()
         val undo = vm.notice!!
         vm.open(weekend); runCurrent()
@@ -988,6 +1031,27 @@ class MailboxTest {
         assertSame(current, vm.editor)
         assertEquals("Keep typing", current.draft.body)
         assertEquals(1, host.fake.drafts.values.count { it.body == "Earlier response" && it.accountId == "work" })
+        assertEquals("Northwind · Draft restored. Set send times and reminders again in that draft.", vm.notice?.text)
+    }
+
+    @Test fun lateDiscardUndoPreservesANewerAction() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.compose("work", Mode.new); runCurrent()
+        vm.editor!!.edit { copy(body = "Earlier response") }
+        vm.discardDraft(); runCurrent()
+        val undo = vm.notice!!
+        vm.compose("personal", Mode.new); runCurrent()
+        vm.editor!!.edit { copy(body = "Newer response") }
+        vm.discardDraft(); runCurrent()
+        val latest = vm.notice!!
+        undo.perform(); runCurrent()
+        assertSame(latest, vm.notice)
+        assertNull(vm.editor)
+        latest.perform(); runCurrent()
+        assertEquals("Newer response", vm.editor?.draft?.body)
+        assertEquals("personal", vm.editor?.draft?.accountId)
+        assertEquals(setOf("personal", "work"), host.fake.drafts.values.map { it.accountId }.toSet())
     }
 
     @Test fun recoveryUsesTheOriginalReplyAndSenderAndIgnoresLateWorkFromTheOldEditor() = runTest {
@@ -1014,7 +1078,9 @@ class MailboxTest {
         assertEquals(local.copy(id = copy.draft.id, sendAt = null, remindAt = null, revision = 1), copy.draft)
         assertEquals(other, host.fake.drafts[local.id])
         assertEquals(copy.draft, host.fake.drafts[copy.draft.id])
-        assertEquals(JsonPrimitive(sender), host.fake.operations("recoverDraft").single()["sender"])
+        val recovery = host.fake.operations("recoverDraft").single()
+        assertEquals(JsonPrimitive(sender), recovery["sender"])
+        assertFalse("undoDiscard" in recovery)
         assertTrue(host.fake.operations("compose").isEmpty())
         vm.send(old, local.revision); vm.discardDraft(old, local.revision); vm.copyDraft(old, local.revision)
         old.flush(); advanceTimeBy(1000); runCurrent()
@@ -1057,7 +1123,7 @@ class MailboxTest {
         val copy = vm.editor!!.draft
         assertEquals(local.copy(id = copy.id, threadId = null, revision = 1), copy)
         assertEquals(copy, host.fake.drafts.values.single())
-        assertTrue(host.fake.operations("recoverDraft").all { "restoreDelivery" !in it })
+        assertTrue(host.fake.operations("recoverDraft").all { "restoreDelivery" !in it && "undoDiscard" !in it })
         assertEquals(false, vm.editor?.tracking?.shown?.pixel)
         assertEquals(false, vm.editor?.tracking?.shown?.receipt)
         assertEquals("Saved as a new message outside the original conversation. Check Sent before sending.", vm.notice?.text)

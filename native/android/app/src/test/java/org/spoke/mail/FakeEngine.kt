@@ -25,6 +25,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     private val recoveries = mutableMapOf<String, Pair<JsonObject, Draft>>()
     private val retired = mutableSetOf<String>()
     private val discarded = mutableMapOf<Pair<String, String>, Pair<String?, Boolean>>()
+    private val replyParents = mutableMapOf<Pair<String, String>, String>()
     val gmailAlternates = mutableMapOf<String, List<String>>()
     val draftSenders = mutableMapOf<String, String>()
     val outbox = linkedMapOf<String, Outbox>()
@@ -165,13 +166,18 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
                 val owner = account(old.accountId)
                 if (sender !in owner.addresses && sender != draftSenders[old.id]) throw MailError("wrongAccount")
                 val restore = request["restoreDelivery"]?.let { codec.decodeFromJsonElement<TrackingSettings>(it) }
-                val deleted = discarded[owner.id to old.id]
+                val key = owner.id to old.id
+                val deleted = discarded[key]
                 if (restore != null) {
                     if (restore.accountId != owner.id || restore.sample != owner.sample) throw MailError("wrongAccount")
                     if (recoveryId == null || deleted == null) throw MailError("invalid")
                 }
-                val saved = save(old.copy(id = "copy-${++ids}", threadId = old.threadId.takeUnless { old.id in retired },
+                val parent = replyParents[key]
+                val undo = request["undoDiscard"] == JsonPrimitive(true) && !recoveryId.isNullOrBlank() && deleted != null
+                val keepThread = old.id !in retired || undo && messages.any { it.key == old.key && it.id == parent }
+                val saved = save(old.copy(id = "copy-${++ids}", threadId = old.threadId.takeIf { keepThread },
                     sendAt = null, remindAt = null, revision = 1))
+                if (saved.threadId != null && parent != null) replyParents[owner.id to saved.id] = parent
                 draftSenders[saved.id] = sender
                 if (old.id in retired) {
                     val origin = restore?.origin?.takeIf {
@@ -434,6 +440,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             "forward" -> draft.copy(subject = "Fwd: ${last.subject}", body = "$signature\n\n---------- Forwarded message ----------\n${last.body}", attachments = last.attachments)
             else -> draft.copy(threadId = last.threadId, to = last.from, subject = "Re: ${last.subject}",
                 cc = if (request.text("mode") == "replyAll") (last.to + last.cc - addresses.toSet()).joinToString(", ") else "")
+                .also { replyParents[account.id to draft.id] = last.id }
         })
     }
     private fun JsonObject.checkRevision(id: String) {

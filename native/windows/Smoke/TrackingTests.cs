@@ -685,14 +685,19 @@ internal static class TrackingTests
         That(form.Copies == 1 && form.Session.Current.Id != draft.Id && await tracking.Settle() == quiet &&
             await store.Mail.TrackingStatus("work", form.Session.Current.Id) == quiet, "A copy keeps the choice");
         var (lost, asks) = (form.Session.Current, tracking.Current);
+        var parent = await store.Mail.ReplySource(new("work", "quote"), lost.Id);
         await form.Session.Discard();
         var undo = new DiscardUndo(store.Mail);
         undo.Remember(lost, form.Session.Sender, asks);
         var back = await undo.Restore() ?? throw new InvalidOperationException("Missing draft");
+        That(!undo.Detached && back is { ThreadId: "quote", Revision: 1, SendAt: null, RemindAt: null } &&
+            (await store.Mail.ReplySource(new("work", "quote"), back.Id)).Message.Id == parent.Message.Id,
+            "Undo restores an unscheduled reply to the same message");
         That(undo.KeptTracking && await DraftTracking.Read(store.Mail, back) == quiet,
             "Undo restores the original choice");
         var request = store.Engine.Calls.Last(c => c.Op == "recoverDraft").Request;
-        That(Field<TrackingSettings>(request, "restoreDelivery") == quiet, "Undo includes the original delivery choices");
+        That(request.GetProperty("undoDiscard").GetBoolean() && Field<TrackingSettings>(request, "restoreDelivery") == quiet,
+            "Undo includes the original delivery choices");
 
         var own = new DraftTracking(store.Mail, "work", back.Id);
         await own.Load();

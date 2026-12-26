@@ -384,6 +384,7 @@ struct MailRequest: Encodable, Sendable {
     var ticket: String?
     var recoveryId: String?
     var restoreDelivery: DeliveryTracking.Selection?
+    var undoDiscard: Bool? = nil
 }
 struct MailFailure: LocalizedError, Equatable, Sendable {
     let code: String

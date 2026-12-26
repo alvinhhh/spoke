@@ -246,12 +246,17 @@ internal class Engine internal constructor(
             throw MailError("wrongAccount")
         if (it.revision != draft.revision) throw MailError("conflict")
     }
-    /** The store detaches retired drafts. Only discard Undo supplies delivery options for the new copy. */
+    /** Only explicit discard Undo may restore a retired reply's parent, even without delivery options. */
     suspend fun recoverDraft(
         draft: Draft, sender: String, recoveryId: String? = null, restoreDelivery: TrackingSettings? = null,
+        undoDiscard: Boolean = false,
     ) = request<Draft>("recoverDraft", edits) {
         put("draft", codec.encodeToJsonElement(draft)); put("sender", sender)
         if (recoveryId != null) put("recoveryId", recoveryId)
+        if (undoDiscard) {
+            if (recoveryId.isNullOrBlank()) throw MailError("invalid")
+            put("undoDiscard", true)
+        }
         if (restoreDelivery != null) {
             if (restoreDelivery.accountId != draft.accountId) throw MailError("wrongAccount")
             if (recoveryId.isNullOrBlank()) throw MailError("invalid")

@@ -28,6 +28,7 @@ internal static class LibraryTests
         ("mail providers by address", "mailSettings", Providers),
         ("search matches in sample mail", "searchMatch", Matches),
         ("saved reply in sample mail", "beginReply", SavedReply),
+        ("undo discard and resume a reply in sample mail", "undoDiscard", UndoReply),
         // The field that arrived together with previews.
         ("draft previews in sample mail", "hasBcc", DraftPreviews),
         ("mailbox overview in sample mail", "mailboxOverview", Overview),
@@ -328,6 +329,32 @@ internal static class LibraryTests
         session.Edit(d => d with { Body = "After zero" });
         await session.Flush();
         That(session.Current.Id == zero.Id && (await mail.OpenDraft("work", zero.Id, 1)).Body == "After zero", "An edit follows a stored revision 0");
+    }
+
+    private static async Task UndoReply()
+    {
+        await using var store = await Store.Sample();
+        var draft = (await store.Mail.BeginReply("work", ComposeMode.Reply, "quote")).Draft;
+        var original = await store.Mail.ReplySource(Quote, draft.Id);
+        var saved = await store.Mail.Save(draft with { Body = "Hold this quote through Friday.", Revision = 1,
+            SendAt = Now + 3600, RemindAt = Now + 7200 });
+        var sender = await store.Mail.Identity(saved);
+        var settings = await DraftTracking.Read(store.Mail, saved);
+        await store.Mail.Discard("work", saved.Id, saved.Revision);
+        await store.Restart();
+        var undo = new DiscardUndo(store.Mail);
+        undo.Remember(saved, sender, settings);
+        var copy = await undo.Restore() ?? throw new InvalidOperationException("Undo lost the reply");
+        That(copy.Id != saved.Id && copy.ThreadId == "quote" && copy.Body == saved.Body && !undo.Detached &&
+            undo.HadTimes && undo.KeptTracking && copy.SendAt == null && copy.RemindAt == null, "Undo clears times and keeps the reply");
+        await store.Restart();
+        var resumed = await store.Mail.BeginReply("work", ComposeMode.Reply, "quote");
+        That(resumed.Resumed && resumed.Draft.Matches(copy) && await store.Mail.Identity(copy) == sender &&
+            (await store.Mail.ReplySource(Quote, copy.Id)).Message.Id == original.Message.Id, "Reply opens the recovered draft and original");
+        That(!(await store.Mail.BeginReply("personal", ComposeMode.Reply, "weekend")).Resumed &&
+            !(await store.Mail.BeginReply("work", ComposeMode.ReplyAll, "quote")).Resumed, "Other mailboxes and reply modes stay separate");
+        That((await store.Mail.Outbox()).Length == 0 && (await Drafts(store.Mail)).Single().Id == copy.Id,
+            "The restored reply stays in Drafts");
     }
 
     private static async Task DraftRows()

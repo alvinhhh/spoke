@@ -804,22 +804,29 @@ internal class Mailbox(
         val key = UUID.randomUUID().toString().replace("-", "")
         val version = composeVersion
         var active = false
+        var offered: Notice? = null
         fun current() = scope.isActive && account(owner.id) == owner
+        fun report(result: Notice) {
+            // A later action in a different editor owns its own Undo or Retry.
+            if (notice !== offered && notice?.action != null) return
+            offered = result
+            notice = result
+        }
         fun restore() {
             if (active || !current()) return
             active = true
             work {
                 if (!current()) return@work
                 val copy = try {
-                    engine.recoverDraft(original, sender, key, restoreDelivery = choice)
+                    engine.recoverDraft(original, sender, key, restoreDelivery = choice, undoDiscard = true)
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     if (!current()) return@work
                     if (e.code in setOf("conflict", "wrongAccount", "senderUnavailable", "invalid", "tooLarge")) {
-                        notice = Notice("Couldn’t restore this version. Check Drafts and Outbox.")
+                        report(Notice("Couldn’t restore this version. Check Drafts and Outbox."))
                     } else {
                         active = false
-                        notice = Notice("Couldn’t confirm the restore.", "Retry", ::restore)
+                        report(Notice("Couldn’t confirm the restore.", "Retry", ::restore))
                     }
                     return@work
                 }
@@ -832,16 +839,21 @@ internal class Mailbox(
                 if (!current()) return@work
                 refreshBoxes()
                 if (editor == null && version == composeVersion) edit(owner, copy, expectedSender = sender)
-                val message = when {
-                    !restored -> "Draft restored. Check image tracking and read receipts."
-                    original.sendAt != null || original.remindAt != null -> "Draft restored. Set send times and reminders again."
-                    original.threadId != null && copy.threadId == null -> "Restored as a new message in Drafts."
-                    else -> "Draft restored."
+                val inEditor = editor?.draft?.let { it.accountId == owner.id && it.id == copy.id } == true
+                val message = buildString {
+                    if (!inEditor) append("${labels[owner.id] ?: owner.email} · ")
+                    if (original.threadId != null && copy.threadId == null) append("Restored as a new message in Drafts.")
+                    else append("Draft restored.")
+                    if (!restored) append(" Check image tracking and read receipts.")
+                    if (original.sendAt != null || original.remindAt != null) {
+                        append(if (inEditor) " Set send times and reminders again." else " Set send times and reminders again in that draft.")
+                    }
                 }
-                notice = Notice(message)
+                report(Notice(message))
             }
         }
-        notice = Notice("Draft discarded", "Undo", ::restore)
+        offered = Notice("Draft discarded", "Undo", ::restore)
+        notice = offered
     }
     /** For a draft that was changed, sent or deleted in another window. That version stays as it is. */
     fun copyDraft(current: Editor? = editor, revision: Long? = current?.draft?.revision) {

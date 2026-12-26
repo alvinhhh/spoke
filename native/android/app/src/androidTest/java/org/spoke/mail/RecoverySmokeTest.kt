@@ -93,6 +93,33 @@ class RecoverySmokeTest {
         assertEquals("ceramics", engine.searches("personal")["Maya"])
     }
 
+    @Test fun undoDiscardReopensOnlyTheOriginalReplyFromTheSameMailbox() = runBlocking {
+        val thread = ThreadKey("work", "quote")
+        val started = engine.beginReply(thread, Mode.reply)
+        val original = engine.save(started.draft.copy(body = "Hold this quote through Friday.", revision = 1,
+            sendAt = System.currentTimeMillis() / 1000 + 86400))
+        val sender = engine.identity(original)
+        val parent = engine.replySource(thread, original.id)
+        engine.discard("work", original.id, original.revision)
+        reopen()
+        val recoveryId = UUID.randomUUID().toString().replace("-", "")
+        val copy = engine.recoverDraft(original, sender, recoveryId, undoDiscard = true)
+        assertNotEquals(original.id, copy.id)
+        assertNull(copy.sendAt)
+        assertEquals(thread, copy.key)
+        reopen()
+        val resumed = engine.beginReply(thread, Mode.reply)
+        assertTrue(resumed.resumed)
+        assertEquals(copy, resumed.draft)
+        assertEquals(sender, engine.identity(copy))
+        assertEquals(parent.message.id, engine.replySource(thread, copy.id).message.id)
+        assertEquals(copy, engine.recoverDraft(original, sender, recoveryId, undoDiscard = true))
+        assertFalse(engine.beginReply(ThreadKey("personal", "weekend"), Mode.reply).resumed)
+        assertFalse(engine.beginReply(thread, Mode.replyAll).resumed)
+        assertEquals(listOf(copy.id), engine.draftRows().map { it.id })
+        assertTrue(engine.outbox().isEmpty())
+    }
+
     @Test fun sameRecipientKeepsSeparateSendersAndRecoverableDrafts() = runBlocking {
         val work = engine.compose("work", Mode.reply, "quote")
         val personal = engine.compose("personal", Mode.reply, "weekend")

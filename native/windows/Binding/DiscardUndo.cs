@@ -57,7 +57,7 @@ public sealed class DiscardUndo(Mail mail)
                     pending.Dequeue();
                     continue;
                 }
-                last = await mail.RecoverDraft(item.Draft, item.Sender, item.Key, item.Settings);
+                last = await mail.RecoverDraft(item.Draft, item.Sender, item.Key, item.Settings, undoDiscard: true);
             }
             catch (MailException e) when (e.Code is "wrongAccount" or "senderUnavailable" or "conflict" or "invalid" or "tooLarge")
             {

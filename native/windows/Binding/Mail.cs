@@ -279,12 +279,14 @@ public sealed partial class Mail : IAsyncDisposable
     // Recovery must stay bound to the exact message that was answered. Starting
     // a normal reply here would silently choose the newest message instead.
     public Task<Draft> RecoverDraft(Draft draft, string sender, string? recoveryId = null) =>
-        RecoverDraft(draft, sender, recoveryId ?? Guid.NewGuid().ToString("N"), null);
+        RecoverDraft(draft, sender, recoveryId ?? Guid.NewGuid().ToString("N"), null, undoDiscard: false);
 
-    // Only discard Undo supplies delivery choices, bound to the original recovery ID.
-    internal async Task<Draft> RecoverDraft(Draft draft, string sender, string recoveryId, TrackingSettings? restoreDelivery)
+    // Undo can restore a reply even when its delivery choices couldn't be read.
+    internal async Task<Draft> RecoverDraft(Draft draft, string sender, string recoveryId, TrackingSettings? restoreDelivery,
+        bool undoDiscard)
     {
-        var copy = await Call<Draft>(new { op = "recoverDraft", draft, sender, recoveryId, restoreDelivery },
+        var copy = await Call<Draft>(new { op = "recoverDraft", draft, sender, recoveryId, restoreDelivery,
+            undoDiscard = undoDiscard ? true : (bool?)null },
             lane: edits).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(copy.Id) || copy.Id == draft.Id || copy.AccountId != draft.AccountId ||
             copy.ThreadId != null && copy.ThreadId != draft.ThreadId) throw new MailException("wrongAccount");

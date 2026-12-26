@@ -81,7 +81,8 @@ struct DiscardedDraft {
     let recoveryId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
 
     var request: MailRequest {
-        MailRequest(op: "recoverDraft", draft: draft, sender: sender, recoveryId: recoveryId, restoreDelivery: delivery)
+        MailRequest(op: "recoverDraft", draft: draft, sender: sender, recoveryId: recoveryId,
+                    restoreDelivery: delivery, undoDiscard: true)
     }
 
     func accepts(_ copy: ComposeDraft) -> Bool {

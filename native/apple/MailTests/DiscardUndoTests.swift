@@ -21,7 +21,7 @@ final class DiscardUndoTests: XCTestCase {
         let account = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
         var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: account.id,
             threadId: reply ? "quote" : nil, mode: reply ? .reply : .new, sender: sender), lane: .write)
-        draft.to = "recipient@example.test"
+        if !reply { draft.to = "recipient@example.test" }
         draft.body = "Initial draft"
         draft.revision += 1
         let editor = EditorSession(engine: engine, draft: draft, account: account,
@@ -98,6 +98,7 @@ final class DiscardUndoTests: XCTestCase {
         XCTAssertTrue(id.allSatisfy { "0123456789abcdef".contains($0) })
         for request in writes {
             XCTAssertEqual(request.recoveryId, id)
+            XCTAssertEqual(request.undoDiscard, true)
             XCTAssertEqual(request.draft, snapshot)
             XCTAssertTrue(request.draft?.body.utf8.elementsEqual(snapshot.body.utf8) == true)
             XCTAssertEqual(request.sender, alias)
@@ -376,9 +377,10 @@ final class DiscardUndoTests: XCTestCase {
         XCTAssertNil(mail.notice)
     }
 
-    func testReplyRestoresDeliveryChoicesAndWarnsWhenDetached() async throws {
+    func testReplyUndoRestoresOriginalAndDeliveryChoicesAndResumes() async throws {
         let (mail, engine) = try await sample()
         let editor = try await compose(mail, reply: true)
+        let original = try await editor.original()
         let origin = "https://images.example.org"
         _ = try await DeliveryTracking.save(engine, account: editor.account, draft: nil,
             origin: origin, pixel: false, receipt: false, confirmed: true)
@@ -390,10 +392,52 @@ final class DiscardUndoTests: XCTestCase {
         await mail.waitForEdits()
         let drafts: [ComposeDraft] = try await engine.call(.init(op: "drafts", accountId: "work"))
         let copy = try XCTUnwrap(drafts.first { $0.body == editor.draft.body && $0.id != editor.id })
-        XCTAssertNil(copy.threadId)
-        XCTAssertTrue(mail.notice?.message.contains("new message") == true)
+        XCTAssertEqual(copy.threadId, "quote")
+        let source: EditorSession.ReplySource = try await engine.call(.init(op: "replySource",
+            accountId: "work", threadId: "quote", draftId: copy.id), lane: .read)
+        XCTAssertEqual(source.message.id, original.message.id)
+        XCTAssertEqual(mail.notice?.message, "Restored to Drafts.")
         let restored = try await DeliveryTracking.status(engine, account: editor.account, draft: copy.id)
         XCTAssertEqual(restored, choice)
+        XCTAssertFalse(mail.canUndo)
+        let start: MailReplyStart = try await engine.call(.init(op: "beginReply", accountId: "work",
+            threadId: "quote", mode: .reply), lane: .write)
+        XCTAssertTrue(start.resumed)
+        XCTAssertFalse(start.recipientsChanged)
+        XCTAssertEqual(start.draft, copy)
+    }
+
+    func testReplyUndoWithoutDeliveryChoicesStillRestoresOriginal() async throws {
+        let (mail, engine) = try await sample()
+        let editor = try await compose(mail, reply: true)
+        let original = try await editor.original()
+        let saved = DiscardedDraft(account: editor.account, sender: editor.sender, draft: editor.draft, delivery: nil)
+        _ = try await discard(mail, editor)
+        XCTAssertNil(saved.request.restoreDelivery)
+        XCTAssertEqual(saved.request.undoDiscard, true)
+        let copy: ComposeDraft = try await engine.call(saved.request, lane: .write)
+        XCTAssertEqual(copy.threadId, "quote")
+        let source: EditorSession.ReplySource = try await engine.call(.init(op: "replySource",
+            accountId: "work", threadId: "quote", draftId: copy.id), lane: .read)
+        XCTAssertEqual(source.message.id, original.message.id)
+    }
+
+    func testReplyUndoWarnsWhenRecoveryReturnsDetachedCopy() async throws {
+        let (mail, engine) = try await sample()
+        let editor = try await compose(mail, reply: true)
+        let receipt = try await discard(mail, editor)
+        mail.undoLast(receipt) { request in
+            XCTAssertEqual(request.undoDiscard, true)
+            // Ordinary recovery supplies a real detached copy for the fallback path.
+            let ordinary = MailRequest(op: "recoverDraft", draft: request.draft,
+                sender: request.sender, recoveryId: request.recoveryId)
+            XCTAssertNil(ordinary.undoDiscard)
+            let copy: ComposeDraft = try await engine.call(ordinary, lane: .write)
+            XCTAssertNil(copy.threadId)
+            return copy
+        }
+        await mail.waitForEdits()
+        XCTAssertTrue(mail.notice?.message.contains("new message") == true)
         XCTAssertFalse(mail.canUndo)
     }
 

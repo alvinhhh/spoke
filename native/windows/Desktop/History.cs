@@ -11,12 +11,14 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     // One message of the open conversation. An older one has a button on top that opens and closes it.
+    private enum ReadingLink { None, Earlier, Latest }
+
     private sealed partial class Letter(Message message, Disclosure? fold = null) : StackPanel
     {
         public Message Message { get; set; } = message;
         public Disclosure? Fold { get; } = fold;
-        // Only in the one that a search led to. It goes on to the newest message.
-        public Button? Onward { get; set; }
+        // A search links the matching disclosure and the latest message in both directions.
+        public (ReadingLink Kind, Flow Line, Button Jump)? Navigation { get; set; }
     }
 
     // Stands for all messages above those shown in full. All state is here, so it goes when the reader is cleared.
@@ -28,6 +30,7 @@ internal sealed partial class Workspace
 
         // Oldest first, with or without a row.
         public Message[] Earlier { get; private set; } = [];
+        private Message? match;
         public Disclosure Toggle { get; } = new();
         // The newest of them that were asked for, oldest first. Empty while the history is closed.
         public Letter[] Rows => [.. Children.OfType<Letter>()];
@@ -50,22 +53,24 @@ internal sealed partial class Workspace
         }
 
         // Rows that are out stay out, also when older mail arrives above them.
-        public void Update(Message[] earlier)
+        public void Update(Message[] earlier, Message? found)
         {
+            match = found;
             var known = Rows.Select(r => r.Message.Id).ToHashSet();
             Earlier = earlier;
             int first = Array.FindIndex(earlier, m => known.Contains(m.Id));
             Reveal(first < 0 ? Batch : earlier.Length - first);
         }
 
-        // Brings out one message, and with it all that came after.
-        public Letter? Reach(Message message)
+        // The group may have closed since the search opened this message.
+        public Letter? ReachMatch()
         {
-            int at = Array.FindIndex(Earlier, m => m.Id == message.Id);
+            if (match == null) return null;
+            int at = Array.IndexOf(Earlier, match);
             if (at < 0) return null;
             Toggle.Expanded = true;
             Reveal(Math.Max(Batch, Earlier.Length - at));
-            return Rows.FirstOrDefault(r => r.Message.Id == message.Id);
+            return Rows.FirstOrDefault(r => r.Navigation != null);
         }
 
         private void Reveal(int count)
@@ -94,6 +99,7 @@ internal sealed partial class Workspace
                     row.Message = message;
                     app.Draw(row);
                 }
+                app.LinkMessages(row, message == match ? ReadingLink.Earlier : ReadingLink.None);
                 next.Add(row);
             }
             Put(this, next);
@@ -196,7 +202,9 @@ internal sealed partial class Workspace
     {
         if (row.Fold is not Disclosure fold) return;
         var message = row.Message;
-        while (row.Children.Count > 1) row.Children.RemoveAt(row.Children.Count - 1);
+        // Leave the navigation beside the heading even when the message folds away.
+        int keep = row.Navigation == null ? 1 : 2;
+        while (row.Children.Count > keep) row.Children.RemoveAt(row.Children.Count - 1);
         var time = (message.Unread ? "Unread · " : "") + Soon(message.At);
         var spoken = new List<string> { fold.Expanded ? Sender(message) : Flat(message.SenderName) is { Length: > 0 } name ? name : message.From };
         if (message.Unread) spoken.Add("Unread");
@@ -208,7 +216,6 @@ internal sealed partial class Workspace
             // The button is the heading already.
             AutomationProperties.SetHeadingLevel(head.Children[0], AutomationHeadingLevel.None);
             fold.Show(head, string.Join(", ", spoken));
-            if (row.Onward is Button onward) row.Children.Add(onward);
             foreach (var part in Details(message)) row.Children.Add(part);
             return;
         }

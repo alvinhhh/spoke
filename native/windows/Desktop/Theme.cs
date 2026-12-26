@@ -151,7 +151,7 @@ internal static class Theme
           </DataTemplate>
           <!-- Joins a row that has a match to show. After the context, literal text and hits take turns. -->
           <DataTemplate x:Key="MatchTemplate">
-            <TextBlock Style="{StaticResource RowNoteStyle}"><Run /><Run
+            <TextBlock x:Name="SearchPassage" Style="{StaticResource RowNoteStyle}"><Run /><Run
               /><Run FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" /><Run
               /><Run FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" /><Run
               /><Run FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" /><Run

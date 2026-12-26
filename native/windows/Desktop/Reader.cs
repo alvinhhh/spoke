@@ -193,7 +193,7 @@ internal sealed partial class Workspace
                 ShowThread(messages, Note(entry));
                 if (!same)
                 {
-                    if (entry.Match?.Source(key, messages) is Message match) Unfold(match);
+                    if (entry.Match?.Earlier == true) UnfoldMatch();
                     if (panes || detail) ShowStart();
                 }
             }
@@ -253,11 +253,15 @@ internal sealed partial class Workspace
             var letters = reader.Children.OfType<Letter>().ToDictionary(l => (l.Message.AccountId, l.Message.Id));
             int newest = Newest(messages), first = Array.FindIndex(messages, m => letters.ContainsKey((m.AccountId, m.Id)));
             first = first >= 0 ? Math.Min(first, newest) : newest >= LeastFolded ? newest : 0;
+            // A sync can remove either end of the link while the result is still selected.
+            var match = !below && shown is { Thread: ThreadKey key, Match: { Earlier: true } hit }
+                ? hit.Source(key, messages) : null;
+            if (match == messages[newest]) match = null;
             if (first > 0)
             {
                 var ids = messages.Select(m => (m.AccountId, m.Id)).ToHashSet();
                 var history = reader.Children.OfType<History>().FirstOrDefault(h => h.Earlier.Any(m => ids.Contains((m.AccountId, m.Id)))) ?? new(this);
-                history.Update(messages[..first]);
+                history.Update(messages[..first], match);
                 if (previous != readerDate)
                     foreach (var row in history.Rows)
                         if (TimeChanged(row.Message)) Draw(row);
@@ -273,11 +277,10 @@ internal sealed partial class Workspace
                         letter.Message = message;
                         Draw(letter);
                     }
-                    next.Add(letter);
                 }
                 else if (letter == null && i < newest)
                 {
-                    next.Add(Folded(message));
+                    letter = Folded(message);
                 }
                 else
                 {
@@ -290,10 +293,14 @@ internal sealed partial class Workspace
                     {
                         letter.Message = message;
                         if (TimeChanged(message)) letter.Children[0] = Head(message, Soon(message.At));
-                        next.Add(letter);
                     }
-                    else next.Add(MessagePanel(message));
+                    else letter = MessagePanel(message);
                 }
+                // A previous latest message can still be open in full after
+                // a sync. Its lack of a disclosure says nothing about its date.
+                LinkMessages(letter, message == match ? ReadingLink.Earlier :
+                    match != null && i == newest ? ReadingLink.Latest : ReadingLink.None);
+                next.Add(letter);
             }
         }
         Put(reader, next);
@@ -312,37 +319,72 @@ internal sealed partial class Workspace
         reading.ChangeView(null, top <= allowance ? 0 : top, null, true);
     }
 
-    // The older message that a search led to, as long as this visit lasts.
     private Letter? Found => reader.Children.OfType<Letter>().Concat(reader.Children.OfType<History>().SelectMany(h => h.Rows))
-        .FirstOrDefault(l => l.Onward != null);
+        .FirstOrDefault(l => l.Navigation?.Kind == ReadingLink.Earlier);
 
-    // Opens an older message that a search found. The newest one stays in full below it, and is still what a reply answers.
-    private void Unfold(Message message)
+    // The heading stays first on both messages. Keep the action in place across folds and flag refreshes.
+    private void LinkMessages(Letter row, ReadingLink kind)
     {
-        var row = reader.Children.OfType<Letter>().FirstOrDefault(l => l.Message.Id == message.Id)
-            ?? reader.Children.OfType<History>().FirstOrDefault()?.Reach(message);
-        if (row?.Fold is not Disclosure fold) return;
-        row.Onward = Action("Go to latest message", Do(() => { ShowNewest(); Enter(reading); }), quiet: true);
-        row.Onward.Margin = new(-12, 0, 0, 0);
-        fold.Expanded = true;
-        Draw(row);
+        if (row.Navigation is { } old)
+        {
+            if (old.Kind == kind) return;
+            row.Children.Remove(old.Line);
+            row.Navigation = null;
+        }
+        if (kind == ReadingLink.None) return;
+        bool earlier = kind == ReadingLink.Earlier;
+        var label = Theme.Text(earlier ? "Earlier match" : "Latest", Theme.Secondary);
+        label.FontWeight = FontWeights.SemiBold;
+        label.VerticalAlignment = VerticalAlignment.Center;
+        var jump = Action(earlier ? "Go to latest" : "Back to match", Do(() => JumpFrom(row, kind)), quiet: true);
+        var line = Line(label, jump);
+        row.Navigation = (kind, line, jump);
+        row.Children.Insert(1, line);
+    }
+
+    private Letter? UnfoldMatch()
+    {
+        var row = Found ?? reader.Children.OfType<History>().FirstOrDefault()?.ReachMatch();
+        if (row?.Fold is { Expanded: false } fold)
+        {
+            fold.Expanded = true;
+            Draw(row);
+        }
+        return row;
+    }
+
+    private void JumpFrom(Letter origin, ReadingLink kind)
+    {
+        if (origin.Navigation?.Kind != kind || dialog != null || composer != null || !MailShown || !(panes || detail) ||
+            (panes && (list.SelectedItems.Count != 1 || Selected?.Key != shown?.Key)) ||
+            !results.Matches(mail, accounts, AccountId, Query)) return;
+        var latest = reader.Children.OfType<Letter>().FirstOrDefault(l => l.Navigation?.Kind == ReadingLink.Latest);
+        if (latest?.Navigation is not { } link) return;
+        // A queued invocation from a previous selection must not move this reader.
+        if (origin == latest)
+        {
+            if (UnfoldMatch() is not { Navigation: { } earlier } match) return;
+            Enter(match.Fold ?? earlier.Jump);
+            ShowMatch(match);
+        }
+        else if (origin == Found)
+        {
+            Enter(link.Jump);
+            ShowNewest();
+        }
     }
 
     private void ShowStart()
     {
-        if (Found is not Letter found)
-        {
-            ShowNewest();
-            return;
-        }
+        if (Found is Letter found) ShowMatch(found);
+        else ShowNewest();
+    }
+
+    private void ShowMatch(Letter found)
+    {
         reading.UpdateLayout();
-        double Top(UIElement item) => item.TransformToVisual(reader).TransformPoint(default).Y;
-        double top = Top(found), start = top <= reading.ViewportHeight * 0.33 ? 0 : Math.Min(top, reading.ScrollableHeight);
-        // The first without a fold. Only drafts can follow it.
-        var newest = reader.Children.OfType<Letter>().FirstOrDefault(l => l.Fold == null);
-        // The button is of no use while the newest message is in view as well.
-        found.Onward!.Visibility = Shown(newest != null && Top(newest) - start > reading.ViewportHeight * 0.75);
-        reading.ChangeView(null, start, null, true);
+        double top = found.TransformToVisual(reader).TransformPoint(default).Y;
+        reading.ChangeView(null, top <= reading.ViewportHeight * 0.33 ? 0 : Math.Min(top, reading.ScrollableHeight), null, true);
     }
 
     private StackPanel Header(string subject, Account owner, string note = "")

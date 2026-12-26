@@ -460,7 +460,13 @@ internal sealed partial class Workspace
             list.SelectedItems.Clear();
             foreach (var entry in wanted) list.SelectedItems.Add(entry);
         });
-        if (focus != null && FocusedRow?.Key != focus.Key) FocusList(Rows.FirstOrDefault(r => r.Key == focus.Key), tryRealized);
+        if (focus != null)
+        {
+            // Undo can finish from a store refresh instead of the in-memory
+            // preview. Follow the restored selection in either case.
+            var target = restore != null ? Selected : Rows.FirstOrDefault(r => r.Key == focus.Key);
+            if (target == null || FocusedRow?.Key != target.Key) FocusList(target, tryRealized);
+        }
     }
 
     // A recycled container can switch between the wide and stacked templates.
@@ -473,9 +479,7 @@ internal sealed partial class Workspace
         private readonly TextBlock? preview;
         private readonly TextRun? title, detail;
         private TextBlock? match;
-#if SPOKE_BENCHMARK
-        public TextBlock? MatchLine => match;
-#endif
+        public const string Passage = "SearchPassage";
         private double scale, inset;
         private bool? compact, bold, files, starred, showMailbox, showPreview;
 
@@ -489,6 +493,10 @@ internal sealed partial class Workspace
             marks = Text("Marks");
             star = Text("Star");
             unread = (Ellipse)cell.FindName("Unread");
+            // The native cell can outlive its managed cache entry. Reuse its
+            // passage and padding even when it comes back for ordinary mail.
+            inset = cell.Padding.Top;
+            match = cell.Children.OfType<TextBlock>().FirstOrDefault(line => line.Name == Passage);
             preview = cell.FindName("Preview") as TextBlock;
             if (preview == null)
             {
@@ -503,7 +511,11 @@ internal sealed partial class Workspace
         {
             if (entry.Match is not SearchMatch found)
             {
-                if (match != null) match.Visibility = Visibility.Collapsed;
+                if (match is { Visibility: Visibility.Visible })
+                {
+                    match.Visibility = Visibility.Collapsed;
+                    foreach (var run in match.Inlines.OfType<TextRun>()) run.Text = "";
+                }
                 return false;
             }
             if (match == null)

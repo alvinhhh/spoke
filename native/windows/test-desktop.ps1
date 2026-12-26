@@ -189,6 +189,23 @@ function Test-EarlierSearchResult {
             $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The first estimate for 400 copies of Field Notes is USD 800.'))
     }
     Save-Screenshot 'earlier-match'
+    Wait-Until 'Go to latest beside the earlier match' $StepSeconds {
+        $script:ui.Shows($text, 'Earlier match') -and $script:ui.Press('Go to latest')
+    }
+    Wait-Until 'Back to match beside the corrected price' $StepSeconds {
+        $script:ui.Shows($text, 'Latest') -and $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The new quote is USD 650')) -and
+            $script:ui.Press('Back to match')
+    }
+    Wait-Until 'Space to fold the focused match' $StepSeconds {
+        $script:ui.EarlierKey('Maya Patel <maya@paper.example>', $true, 'Space')
+    }
+    Wait-Until 'Go to latest on the folded estimate' $StepSeconds {
+        $script:ui.ReachEarlier($subject, 'USD 800') -and $script:ui.Press('Go to latest')
+    }
+    Wait-Until 'Back to match after folding the estimate' $StepSeconds { $script:ui.Press('Back to match') }
+    Wait-Until 'the estimate to reopen with its original price' $StepSeconds {
+        $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The first estimate for 400 copies of Field Notes is USD 800.'))
+    }
     Wait-Until 'the reply button after opening the estimate' $StepSeconds { $script:ui.Press('Reply to latest') }
     Wait-Until 'a Work reply that answers the correction' $StepSeconds {
         $script:ui.Writes('alex@northwind.example', 'maya@paper.example', "Re: $subject") -and
@@ -365,11 +382,11 @@ function Test-ArchiveAndUndo([switch] $Twice) {
     if ($Twice) {
         # Only the second archive is undone. Dropping either E would bring back the work quote.
         Wait-Until 'the work quote to stay archived and the personal message to return selected' $StepSeconds {
-            $script:ui.RowSelected($weekend) -and $script:ui.RowAbsent($quote)
+            $script:ui.RowSelected($weekend) -and $script:ui.RowAbsent($quote) -and $script:ui.FocusedQuote($false, $weekend)
         }
     } else {
         Wait-Until 'the work quote to return selected beside the personal message' $StepSeconds {
-            $script:ui.RowSelected($quote) -and $script:ui.ShowsParts($row, $weekend)
+            $script:ui.RowSelected($quote) -and $script:ui.ShowsParts($row, $weekend) -and $script:ui.FocusedQuote($false, $quote)
         }
     }
 }

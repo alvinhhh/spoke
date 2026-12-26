@@ -334,7 +334,42 @@ internal sealed partial class Workspace
                     _ = app.Run(() => app.Find(page.Query));
                 })) throw new BenchmarkStop("Windows did not queue the search.");
             });
+            if (round < 0 && page.Name == "rare") await RecyclePassage();
             await MeasureList("list.inbox", BenchmarkFixture.Inbox, t => screen.Press(t, VirtualKey.Escape));
+            CheckPassages();
+        }
+
+        // Exercise one specific native template through both transitions.
+        // Escaping to the inbox alone can replace all the containers.
+        private async Task RecyclePassage()
+        {
+            var hit = app.Rows.First();
+            if (hit.Match == null || app.list.ContainerFromItem(hit) is not ListViewItem { ContentTemplateRoot: Grid cell } item)
+                throw new BenchmarkStop("Missing realized passage for recycling.");
+            var ordinary = hit with { Match = null, Context = "" };
+            app.rowParts.Clear();
+            app.Fill(item, ordinary);
+            if (PassageProblem(ordinary, cell, out var hidden) is string reason)
+                throw new BenchmarkStop($"Recycled inbox row: {reason}.");
+            if (hidden == null || app.lines && cell.Padding.Top != 0)
+                throw new BenchmarkStop("Recycling lost the passage or retained its padding.");
+            app.rowParts.Clear();
+            app.Fill(item, hit);
+            app.list.UpdateLayout();
+            if (PassageProblem(hit, cell, out _) is string problem)
+                throw new BenchmarkStop($"Recycled search row: {problem}.");
+            await Settle();
+            CheckPassages();
+        }
+
+        private void CheckPassages()
+        {
+            foreach (var row in app.Rows)
+            {
+                if (app.list.ContainerFromItem(row) is ListViewItem { ContentTemplateRoot: Grid cell } &&
+                    PassageProblem(row, cell, out _) is string problem)
+                    throw new BenchmarkStop($"Realized row: {problem}.");
+            }
         }
 
         private async Task TypeSearch()
@@ -346,6 +381,7 @@ internal sealed partial class Workspace
             await MeasureList("typed.update", page, t => screen.Type(t, page.Query));
             await Do(app.CloseSearch);
             Expect(BenchmarkFixture.Inbox);
+            CheckPassages();
         }
 
         // Archives a conversation and takes that back. The caller has checked the list.
@@ -514,6 +550,10 @@ internal sealed partial class Workspace
             if (rows.Length != page.Rows) return "row count";
             if (!page.Fits(rows.Select(r => r.Key.Id).ToArray(), reply.More)) return "row order";
             if (!look) return null;
+            if (ListScroller(app.list)?.VerticalOffset > 0.5) return "scroll offset";
+            // Both reference terms occur only in bodies. A missing passage
+            // must fail even when the result has the correct thread ID.
+            if (page.Name is "rare" or "unique" && rows.Any(row => row.Match == null)) return "missing body match";
             if (trial is { Expected.Query.Length: > 0 } current) current.Lines = [];
             return Placement(rows, 0, 4).Problem;
         }
@@ -566,6 +606,28 @@ internal sealed partial class Workspace
         private Rect Bounds(ListViewItem item) =>
             item.TransformToVisual(app.list).TransformBounds(new Rect(0, 0, item.ActualWidth, item.ActualHeight));
 
+        // Verify the actual native children, independently of the binding cache.
+        private static string? PassageProblem(Entry row, Grid cell, out TextBlock? passage)
+        {
+            passage = null;
+            foreach (var candidate in cell.Children.OfType<TextBlock>())
+            {
+                if (candidate.Name != RowParts.Passage) continue;
+                if (passage != null) return "duplicate match";
+                passage = candidate;
+            }
+            if (row.Match is not SearchMatch match)
+            {
+                if (passage == null) return null;
+                return passage.Visibility != Visibility.Collapsed || passage.Inlines.OfType<TextRun>().Any(r => r.Text.Length != 0)
+                    ? "stale match" : null;
+            }
+            if (passage is not { Visibility: Visibility.Visible, ActualWidth: > 0, ActualHeight: > 0 }) return "hidden match";
+            var prefix = row.Context.Length == 0 ? "" : row.Context + "  ";
+            var runs = passage.Inlines.OfType<TextRun>().Select(r => r.Text);
+            return runs.SequenceEqual(new[] { prefix }.Concat(match.Pieces(passage.Inlines.Count / 2 - 1))) ? null : "match text";
+        }
+
         private string? RowProblem(Entry row)
         {
             if (app.list.ContainerFromItem(row) is not ListViewItem { ContentTemplateRoot: Grid cell } item) return "container";
@@ -589,17 +651,8 @@ internal sealed partial class Workspace
                         lines.Add(new(area.Y - crop.Y, area.Y + area.Height - crop.Y));
                 }
                 Capture(subject);
-                if (!app.rowParts.TryGetValue(cell, out var parts)) return "unbound row";
-                if (row.Match is SearchMatch match)
-                {
-                    if (parts.MatchLine is not { Visibility: Visibility.Visible, ActualWidth: > 0, ActualHeight: > 0 } line)
-                        return "hidden match";
-                    var prefix = row.Context.Length == 0 ? "" : row.Context + "  ";
-                    var runs = line.Inlines.OfType<TextRun>().Select(r => r.Text);
-                    if (!runs.SequenceEqual(new[] { prefix }.Concat(match.Pieces(line.Inlines.Count / 2 - 1)))) return "match text";
-                    Capture(line);
-                }
-                else if (parts.MatchLine?.Visibility == Visibility.Visible) return "stale match";
+                if (PassageProblem(row, cell, out var passage) is string problem) return problem;
+                if (passage is { Visibility: Visibility.Visible }) Capture(passage);
                 if (lines.Count == 0) return "text outside capture";
             }
             var place = Bounds(item);

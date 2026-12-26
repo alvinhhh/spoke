@@ -11,6 +11,12 @@ Run the blocking client on a worker thread. The caller owns login, token refresh
 - HTTP uses rustls, fixed HTTPS origins, no proxy, redirects or automatic retry, a 10-second connect timeout and a 90-second timeout for each response and each read of its body. Authorization is sensitive. Avoid logging URLs, headers, bodies, stored cursors, drafts and provider objects.
 - `Client::with_transport(account, transport)` and `Client::with_transport_bound(account, transport, expected_profile_id)` support synthetic fixtures implementing `Transport::execute(Request) -> Result<Response>`. They do the same profile checks. The production HTTP implementation adds its own bearer header after destination validation.
 
+## IMAP, POP3 and SMTP
+
+[Mail server settings](../../docs/mail-servers.md) lists the sources for the offline domain table. An unknown domain produces a blank IMAP form. A separate optional POP3 offer contains only documented destinations. Native clients display both servers, their login names, ports and encryption modes before sending the app password to the engine.
+
+The default is [implicit TLS](https://www.rfc-editor.org/rfc/rfc8314.html). The optional `incomingStartTls` flag requires [IMAP STARTTLS](https://www.rfc-editor.org/rfc/rfc9051.html#section-6.2.1) or [POP3 STLS](https://www.rfc-editor.org/rfc/rfc2595.html#section-4). SMTP uses the independent `startTls` flag. No setting permits plaintext authentication. The engine drops pre-upgrade capabilities, verifies the certificate and hostname, then requests fresh IMAP capabilities. A refused upgrade ends the connection. Omitting the false incoming flag preserves existing mailbox IDs. Changing the mode changes the credential binding.
+
 ## Read and checkpoint
 
 ```rust,ignore

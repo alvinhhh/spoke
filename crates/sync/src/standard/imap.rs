@@ -19,6 +19,7 @@ mod tests;
 mod uids;
 mod wire;
 
+use super::incoming::Incoming;
 use crate::{Coverage, Error, Result};
 use content::{Place, Source};
 use session::{Session, accept};
@@ -32,7 +33,11 @@ use std::{
 const NAME_BYTES: usize = 64 * 1024;
 
 /// Checks that these credentials open the inbox. Nothing on the server changes.
-pub(super) fn probe<S: Read + Write>(io: S, username: &str, secret: &str) -> Result<()> {
+pub(super) fn probe<S: Read + Write>(
+    io: impl Into<Incoming<S>>,
+    username: &str,
+    secret: &str,
+) -> Result<()> {
     let mut session = Session::start(io, username, secret)?;
     session.open(folders::INBOX, false)??;
     session.close();
@@ -51,7 +56,7 @@ pub(super) fn probe<S: Read + Write>(io: S, username: &str, secret: &str) -> Res
 /// `Expired` means that the cursor cannot be read. Start again without one, and drop
 /// messages that did not come back once `cursor` is returned.
 pub(super) fn page<S: Read + Write>(
-    io: S,
+    io: impl Into<Incoming<S>>,
     username: &str,
     secret: &str,
     account_id: &str,
@@ -66,7 +71,7 @@ pub(super) fn page<S: Read + Write>(
 
 /// Loads one message. A placeholder means that its content is still unavailable.
 pub(super) fn message<S: Read + Write>(
-    io: S,
+    io: impl Into<Incoming<S>>,
     username: &str,
     secret: &str,
     account_id: &str,
@@ -118,7 +123,7 @@ pub(super) fn message<S: Read + Write>(
 /// Checks one UID in a read-only session. Only affirmative evidence of disappearance
 /// or deletion counts as absence. A refusal or incomplete reply propagates as an error.
 pub(super) fn present<S: Read + Write>(
-    io: S,
+    io: impl Into<Incoming<S>>,
     username: &str,
     secret: &str,
     id: &str,
@@ -141,7 +146,7 @@ pub(super) fn present<S: Read + Write>(
 /// After `Ambiguous` the change may have been made. A `Conflict` can mean a copy
 /// was made but the source survived. Do not retry that move automatically.
 pub(super) fn mutate<S: Read + Write>(
-    io: S,
+    io: impl Into<Incoming<S>>,
     username: &str,
     secret: &str,
     id: &str,
@@ -153,7 +158,7 @@ pub(super) fn mutate<S: Read + Write>(
 /// Some("") means the original message had no Message-ID. Only a successful
 /// header fetch confirming that absence permits a UID-only write in this case.
 pub(super) fn mutate_checked<S: Read + Write>(
-    io: S,
+    io: impl Into<Incoming<S>>,
     username: &str,
     secret: &str,
     id: &str,

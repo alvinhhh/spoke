@@ -273,6 +273,51 @@ fn a_session_reads_without_changing_the_maildrop() {
 }
 
 #[test]
+fn stls_consumes_one_greeting_and_authenticates_only_on_the_upgraded_stream() {
+    let lines = [
+        ("", "+OK ready\r\n"),
+        ("STLS", "+OK begin TLS\r\n"),
+        ("USER pat", "+OK\r\n"),
+        ("PASS open sesame", "+OK 1 message\r\n"),
+        ("STAT", "+OK 1 120\r\n"),
+        ("UIDL", "+OK\r\n1 a\r\n.\r\n"),
+        ("QUIT", "+OK bye\r\n"),
+    ];
+    play(&lines, |io| {
+        io.step = 1;
+        crate::standard::incoming::pop3(io)?;
+        probe(Incoming::Upgraded(io), USER, SECRET)
+    })
+    .unwrap();
+}
+
+#[test]
+fn stls_rejects_refusal_injection_and_oversized_replies_without_sending_a_username() {
+    for greeting in [
+        "+OKAY\r\n",
+        "+OK\n",
+        "-ERR unavailable\r\n",
+        "+OK ready\r\n+OK injected\r\n",
+    ] {
+        assert!(play(&[("", greeting)], |io| crate::standard::incoming::pop3(io)).is_err());
+    }
+    let long = format!("+OK {}\r\n", "a".repeat(507));
+    for response in [
+        "-ERR try USER\r\n",
+        "+OKAY\r\n",
+        "+ok\r\n",
+        "+OK \rtext\r\n",
+        "+OK\r\n+OK injected\r\n",
+        "+OK",
+        "",
+        &long,
+    ] {
+        let lines = [("", "+OK ready\r\n"), ("STLS", response)];
+        assert!(play(&lines, |io| crate::standard::incoming::pop3(io)).is_err());
+    }
+}
+
+#[test]
 fn a_probe_signs_in_and_lists_the_maildrop() {
     let session = |uidl| {
         [

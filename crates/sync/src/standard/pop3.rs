@@ -4,6 +4,7 @@
 //! QUIT lets a server delete what was loaded, or mark it as read, before the caller
 //! has stored it. Without QUIT the server must keep everything (sections 6 and 8).
 //! Message numbers belong to one session, so pages are tracked by unique-id.
+use super::incoming::Incoming;
 use crate::{
     Coverage, Error, Result, body_unavailable,
     coverage::{Budget, placeholder},
@@ -60,7 +61,11 @@ const LIMITS: Limits = Limits {
 };
 
 /// Signs in and checks that the server can list its mail. Loads no message.
-pub(super) fn probe<S: Read + Write>(io: S, username: &str, secret: &str) -> Result<()> {
+pub(super) fn probe<S: Read + Write>(
+    io: impl Into<Incoming<S>>,
+    username: &str,
+    secret: &str,
+) -> Result<()> {
     let mut session = Session::open(io, username, secret, LIMITS)?;
     session.maildrop("")?;
     session.quit();
@@ -77,7 +82,7 @@ pub(super) fn probe<S: Read + Write>(io: S, username: &str, secret: &str) -> Res
 /// `Page.removed` is always empty. Servers and other clients clear a maildrop on
 /// their own, so mail that is gone from it can still be wanted here.
 pub(super) fn page<S: Read + Write>(
-    io: S,
+    io: impl Into<Incoming<S>>,
     username: &str,
     secret: &str,
     account_id: &str,
@@ -88,7 +93,7 @@ pub(super) fn page<S: Read + Write>(
 }
 
 fn receive<S: Read + Write>(
-    io: S,
+    io: impl Into<Incoming<S>>,
     username: &str,
     secret: &str,
     account_id: &str,
@@ -352,7 +357,12 @@ impl<S: Read + Write> Session<S> {
         }
     }
 
-    fn open(io: S, username: &str, secret: &str, limits: Limits) -> Result<Self> {
+    fn open(
+        io: impl Into<Incoming<S>>,
+        username: &str,
+        secret: &str,
+        limits: Limits,
+    ) -> Result<Self> {
         for text in [username, secret] {
             // A line break would end the command and start another one.
             let fits = text.len() <= MAX_COMMAND - "USER \r\n".len();
@@ -360,8 +370,11 @@ impl<S: Read + Write> Session<S> {
                 return Err(Error::Invalid);
             }
         }
+        let (io, greeting) = io.into().begin();
         let mut session = Self::new(io, limits);
-        session.status(Error::Server)?;
+        if greeting {
+            session.status(Error::Server)?;
+        }
         session.ask("USER", username, Error::Unauthorized)?;
         session.ask("PASS", secret, Error::Unauthorized)?;
         Ok(session)

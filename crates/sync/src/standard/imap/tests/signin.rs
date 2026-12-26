@@ -76,6 +76,60 @@ fn start(user: &str, secret: &str, steps: impl IntoIterator<Item = Step>) -> Res
 }
 
 #[test]
+fn starttls_forgets_the_greeting_and_requests_protected_capabilities() {
+    let mut script = Script::new([
+        Says("* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN] ready\r\n"),
+        Client("T1 STARTTLS\r\n"),
+        Says("* CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN\r\n* OK waiting\r\nT1 ok Begin TLS\r\n"),
+        // The verified stream has a different capability set and no second greeting.
+        Client("S1 CAPABILITY\r\n"),
+        Says("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\nS1 OK done\r\n"),
+        Client("S2 AUTHENTICATE PLAIN\r\n"),
+        Says("+ \r\n"),
+        Client("AGFkYQBwdw==\r\n"),
+        Says("S2 OK [CAPABILITY IMAP4rev1] signed in\r\n"),
+    ]);
+    crate::standard::incoming::imap(&mut &mut script).unwrap();
+    Session::start(Incoming::Upgraded(&mut script), "ada", "pw").unwrap();
+    assert!(script.steps.is_empty());
+}
+
+#[test]
+fn starttls_requires_a_valid_greeting_and_the_matching_tagged_success() {
+    for greeting in [
+        "* PREAUTH done\r\n",
+        "* BYE\r\n",
+        "* OKAY\r\n",
+        "* OK\n",
+        "* OK \0\r\n",
+        "",
+    ] {
+        let mut script = Script::new([Says(greeting)]);
+        assert!(crate::standard::incoming::imap(&mut &mut script).is_err());
+    }
+    for reply in [
+        "T1 NO try LOGIN instead\r\n",
+        "T1 BAD unavailable\r\n",
+        "S1 OK ready\r\n",
+        "t1 OK ready\r\n",
+        "T1 OKAY\r\n",
+        "T1 OK\n",
+        "+ continue\r\n",
+        "* BYE bye\r\nT1 OK ready\r\n",
+        "* OK ready\r\n",
+        "T1 OK\r\n* PREAUTH injected\r\n",
+    ] {
+        let mut script = Script::new([
+            Says("* OK server\r\n"),
+            Client("T1 STARTTLS\r\n"),
+            Says(reply),
+        ]);
+        script.chunk = usize::MAX;
+        assert!(crate::standard::incoming::imap(&mut &mut script).is_err());
+    }
+}
+
+#[test]
 fn a_probe_opens_the_inbox_read_only_and_signs_out() {
     let mut script = Script::new([
         Says("* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN] ready\r\n"),

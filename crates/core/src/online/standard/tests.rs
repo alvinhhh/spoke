@@ -156,6 +156,44 @@ impl Fake {
 }
 
 #[test]
+fn incoming_encryption_is_bound_to_the_stored_account_before_sign_in() {
+    for provider in [Provider::Imap, Provider::Pop3] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [84; 32];
+        let mut server = fake(provider);
+        server.settings.incoming_port = 8110;
+        server.settings.incoming_start_tls = true;
+        let id = {
+            let app = Engine::open(dir.path(), &key).unwrap();
+            server.register(&app)
+        };
+        let app = Engine::open(dir.path(), &key).unwrap();
+        assert!(app.server_settings(&id).unwrap() == server.settings);
+        let mut changed = server.clone();
+        changed.settings.incoming_start_tls = false;
+        changed.refused = true;
+        // A probe would return Unauthorized. A changed destination or mode must
+        // fail earlier, without testing the stored password against the server.
+        for expected in [Some(id.as_str()), None] {
+            assert_eq!(
+                app.connect_servers(&changed, expected, &Arc::default()),
+                Err(Error::WrongAccount)
+            );
+        }
+        assert_eq!(
+            app.refresh_servers(&id, SyncMode::Foreground, &Arc::default(), |_, _| Ok(
+                changed
+            )),
+            Err(Error::WrongAccount)
+        );
+        assert_eq!(server.pages.load(Ordering::Relaxed), 0);
+        assert_eq!(id, server.register(&app));
+        server.refresh(&app, &id).unwrap();
+        assert_eq!(server.pages.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
 fn refusal_creates_no_account_and_suspends_refresh_until_explicit_sign_in() {
     let dir = tempfile::tempdir().unwrap();
     let key = [48; 32];

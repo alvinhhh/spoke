@@ -1,5 +1,5 @@
-//! Implicit TLS on receipt. Submission can require a STARTTLS upgrade before
-//! any authentication. The client cannot disable name or chain validation.
+//! The only path to a usable mail socket is a verified TLS handshake.
+//! An explicit upgrade, when configured, runs before any authentication.
 use crate::{Error, Result};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
 use std::{
@@ -7,7 +7,7 @@ use std::{
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -16,6 +16,7 @@ use std::{
 const MAX_SESSION_BYTES: usize = 160 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const IO_TIMEOUT: Duration = Duration::from_secs(25);
+const CANCEL_INTERVAL: Duration = Duration::from_millis(500);
 
 fn config() -> Arc<ClientConfig> {
     static TLS: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -40,20 +41,20 @@ fn config() -> Arc<ClientConfig> {
     .clone()
 }
 
-fn remaining(until: Instant) -> Result<Duration> {
+fn remaining(until: Instant, stop: &AtomicBool) -> Result<Duration> {
     let left = until.saturating_duration_since(Instant::now());
-    if left.is_zero() {
+    if left.is_zero() || stop.load(Ordering::Acquire) {
         Err(Error::WindowClosed)
     } else {
         Ok(left)
     }
 }
 
-fn resolve(host: &str, port: u16, until: Instant) -> Result<Vec<SocketAddr>> {
+fn resolve(host: &str, port: u16, until: Instant, stop: &AtomicBool) -> Result<Vec<SocketAddr>> {
     // The OS resolver has no deadline on several targets. Bound the number
     // of outstanding lookups if a broken resolver outlives its caller.
     static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-    let timeout = remaining(until)?.min(CONNECT_TIMEOUT);
+    let deadline = Instant::now() + remaining(until, stop)?.min(CONNECT_TIMEOUT);
     if IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= 8 {
         IN_FLIGHT.fetch_sub(1, Ordering::Release);
         return Err(Error::Offline);
@@ -79,23 +80,26 @@ fn resolve(host: &str, port: u16, until: Instant) -> Result<Vec<SocketAddr>> {
             IN_FLIGHT.fetch_sub(1, Ordering::Release);
             Error::Offline
         })?;
-    receiver
-        .recv_timeout(timeout)
-        .map_err(|_| Error::Offline)?
-        .map_err(|_| Error::Offline)
+    loop {
+        let wait = remaining(deadline, stop)?.min(CANCEL_INTERVAL);
+        match receiver.recv_timeout(wait) {
+            Ok(resolved) => return resolved.map_err(|_| Error::Offline),
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            Err(_) => return Err(Error::Offline),
+        }
+    }
 }
 
 pub(super) struct Socket {
     stream: TcpStream,
     deadline: Instant,
     budget: usize,
+    stop: Arc<AtomicBool>,
 }
 
 impl Socket {
-    fn timeout(&self) -> io::Result<Duration> {
-        remaining(self.deadline)
-            .map(|d| d.min(IO_TIMEOUT))
-            .map_err(io::Error::other)
+    fn timeout(&self, until: Instant) -> io::Result<Duration> {
+        remaining(until, &self.stop).map_err(io::Error::other)
     }
 }
 
@@ -104,63 +108,99 @@ impl Read for Socket {
         if self.budget == 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.stream.set_read_timeout(Some(self.timeout()?))?;
         let n = buf.len().min(self.budget);
-        let read = self.stream.read(&mut buf[..n])?;
-        self.budget -= read;
-        Ok(read)
+        let until = self.deadline.min(Instant::now() + IO_TIMEOUT);
+        loop {
+            let wait = self.timeout(until)?.min(CANCEL_INTERVAL);
+            self.stream.set_read_timeout(Some(wait))?;
+            match self.stream.read(&mut buf[..n]) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) && Instant::now() < until =>
+                {
+                    continue;
+                }
+                result => {
+                    let read = result?;
+                    self.budget -= read;
+                    // Cancellation may have arrived while the reply was in flight.
+                    self.timeout(until)?;
+                    return Ok(read);
+                }
+            }
+        }
     }
 }
 
 impl Write for Socket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.timeout()?))?;
+        self.stream
+            .set_write_timeout(Some(self.timeout(self.deadline)?.min(IO_TIMEOUT)))?;
         self.stream.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
+        self.timeout(self.deadline)?;
         self.stream.flush()
     }
 }
 
 pub(super) type Secure = StreamOwned<ClientConnection, Socket>;
-type Upgrade = fn(&mut Socket) -> Result<()>;
+pub(super) type Upgrade = fn(&mut Socket) -> Result<()>;
 
 pub(super) fn open(
     host: &str,
     port: u16,
     deadline: Instant,
     upgrade: Option<Upgrade>,
+    stop: Arc<AtomicBool>,
 ) -> Result<Secure> {
     let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::Invalid)?;
     let mut stream = None;
-    for addr in resolve(host, port, deadline)? {
+    for addr in resolve(host, port, deadline, &stop)? {
         if let Ok(socket) =
-            TcpStream::connect_timeout(&addr, remaining(deadline)?.min(CONNECT_TIMEOUT))
+            TcpStream::connect_timeout(&addr, remaining(deadline, &stop)?.min(CONNECT_TIMEOUT))
         {
             stream = Some(socket);
             break;
         }
     }
-    let mut socket = Socket {
+    let socket = Socket {
         stream: stream.ok_or(Error::Offline)?,
         deadline,
+        stop,
         budget: MAX_SESSION_BYTES,
     };
+    secure(name, socket, upgrade, config())
+}
+
+fn secure(
+    name: ServerName<'static>,
+    mut socket: Socket,
+    upgrade: Option<Upgrade>,
+    tls: Arc<ClientConfig>,
+) -> Result<Secure> {
     if let Some(start) = upgrade {
         start(&mut socket)?;
     }
-    handshake(name, socket)
-}
-
-fn handshake(name: ServerName<'static>, mut socket: Socket) -> Result<Secure> {
-    let mut connection = ClientConnection::new(config(), name).map_err(|_| Error::Invalid)?;
+    let mut connection = ClientConnection::new(tls, name).map_err(|_| Error::Invalid)?;
     // Complete certificate and hostname verification before giving the
     // protocol implementation a writer that can see credentials.
     while connection.is_handshaking() {
         connection
             .complete_io(&mut socket)
             .map_err(|e| match e.kind() {
-                io::ErrorKind::InvalidData => Error::Certificate,
+                io::ErrorKind::InvalidData => {
+                    match e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
+                        Some(
+                            rustls::Error::InvalidCertificate(_)
+                            | rustls::Error::NoCertificatesPresented,
+                        ) => Error::Certificate,
+                        // For example, a plaintext greeting on a port configured for implicit TLS.
+                        _ => Error::Protocol,
+                    }
+                }
                 _ => Error::Offline,
             })?;
     }
@@ -173,7 +213,7 @@ mod tests {
     #[test]
     fn an_expired_background_window_never_opens_a_socket() {
         assert!(matches!(
-            open("invalid.example", 993, Instant::now(), None),
+            open("invalid.example", 993, Instant::now(), None, Arc::default()),
             Err(Error::WindowClosed)
         ));
         assert!(!config().enable_early_data);
@@ -199,6 +239,7 @@ mod tests {
             stream,
             deadline: Instant::now() + Duration::from_secs(5),
             budget: MAX_SESSION_BYTES,
+            stop: Arc::default(),
         };
         wire.budget = 0;
         assert_eq!(
@@ -206,7 +247,18 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         wire.budget = MAX_SESSION_BYTES;
-        assert!(handshake(ServerName::try_from("mail.example.test").unwrap(), wire).is_err());
+        assert!(matches!(
+            secure(
+                ServerName::try_from("mail.example.test").unwrap(),
+                wire,
+                None,
+                config()
+            ),
+            Err(Error::Protocol)
+        ));
         fake.join().unwrap();
     }
 }
+
+#[cfg(test)]
+mod upgrade_tests;

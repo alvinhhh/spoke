@@ -15,7 +15,12 @@ pub struct MailServerSettings {
     pub smtp_username: String,
     pub smtp_host: String,
     pub smtp_port: u16,
+    /// SMTP only. Older account records already include this field.
     pub start_tls: bool,
+    /// IMAP STARTTLS or POP3 STLS. Preserve the serialized identity of
+    /// existing implicit-TLS mailboxes, including their credential lookup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incoming_start_tls: bool,
 }
 
 #[derive(Serialize)]
@@ -23,6 +28,8 @@ pub struct MailServerSettings {
 pub struct MailSettingsResult {
     pub provider: Option<Provider>,
     pub settings: Option<MailServerSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pop3_settings: Option<MailServerSettings>,
     pub restriction: Option<Restriction>,
 }
 
@@ -39,6 +46,7 @@ impl MailSettingsResult {
         Self {
             provider,
             settings: None,
+            pop3_settings: None,
             restriction: Some(restriction),
         }
     }
@@ -55,7 +63,7 @@ pub fn mail_settings(email: &str) -> Result<MailSettingsResult> {
         return Err(Error::Invalid);
     }
     let domain = domain.to_ascii_lowercase();
-    let (incoming, smtp, port) = match domain.as_str() {
+    let (incoming, pop, smtp, port) = match domain.as_str() {
         "gmail.com" | "googlemail.com" => {
             return Ok(Route::without_servers(
                 Some(Provider::Gmail),
@@ -81,34 +89,78 @@ pub fn mail_settings(email: &str) -> Result<MailSettingsResult> {
         "tutanota.com" | "tutanota.de" | "tutamail.com" | "tuta.io" | "keemail.me" | "tuta.com" => {
             return Ok(Route::without_servers(None, Restriction::Closed));
         }
-        "icloud.com" | "me.com" | "mac.com" => ("imap.mail.me.com", "smtp.mail.me.com", 587),
+        // Hostnames come from provider documentation. Never derive a
+        // credential destination by replacing a prefix on a user-entered host.
+        "icloud.com" | "me.com" | "mac.com" => ("imap.mail.me.com", None, "smtp.mail.me.com", 587),
         "yahoo.com" | "ymail.com" | "rocketmail.com" | "yahoo.co.uk" | "yahoo.ca" | "yahoo.fr"
-        | "yahoo.de" => ("imap.mail.yahoo.com", "smtp.mail.yahoo.com", 465),
-        "aol.com" => ("imap.aol.com", "smtp.aol.com", 465),
-        "fastmail.com" | "fastmail.fm" => ("imap.fastmail.com", "smtp.fastmail.com", 465),
-        "zoho.com" | "zohomail.com" => ("imap.zoho.com", "smtp.zoho.com", 465),
-        "gmx.com" => ("imap.gmx.com", "mail.gmx.com", 465),
-        "mail.com" => ("imap.mail.com", "smtp.mail.com", 465),
-        _ => ("", "", 465),
+        | "yahoo.de" => (
+            "imap.mail.yahoo.com",
+            Some("pop.mail.yahoo.com"),
+            "smtp.mail.yahoo.com",
+            465,
+        ),
+        "aol.com" => ("imap.aol.com", Some("pop.aol.com"), "smtp.aol.com", 465),
+        "fastmail.com" | "fastmail.fm" => (
+            "imap.fastmail.com",
+            Some("pop.fastmail.com"),
+            "smtp.fastmail.com",
+            465,
+        ),
+        "zoho.com" | "zohomail.com" => {
+            ("imap.zoho.com", Some("pop.zoho.com"), "smtp.zoho.com", 465)
+        }
+        "gmx.com" => ("imap.gmx.com", Some("pop.gmx.com"), "mail.gmx.com", 465),
+        "mail.com" => ("imap.mail.com", Some("pop.mail.com"), "smtp.mail.com", 465),
+        "gmx.de" | "gmx.net" | "mein.gmx" => {
+            ("imap.gmx.net", Some("pop.gmx.net"), "mail.gmx.net", 587)
+        }
+        "web.de" => ("imap.web.de", Some("pop3.web.de"), "smtp.web.de", 587),
+        "mailbox.org" => (
+            "imap.mailbox.org",
+            Some("pop3.mailbox.org"),
+            "smtp.mailbox.org",
+            465,
+        ),
+        "mail.ru" | "list.ru" | "bk.ru" | "internet.ru" | "inbox.ru" => {
+            ("imap.mail.ru", Some("pop.mail.ru"), "smtp.mail.ru", 465)
+        }
+        "naver.com" => (
+            "imap.naver.com",
+            Some("pop.naver.com"),
+            "smtp.naver.com",
+            587,
+        ),
+        "yandex.com" => ("imap.yandex.com", None, "smtp.yandex.com", 465),
+        "yandex.ru" => ("imap.yandex.ru", None, "smtp.yandex.ru", 465),
+        _ => ("", None, "", 465),
     };
-    let username = if incoming == "imap.mail.me.com" {
-        local
-    } else {
-        email
+    let (username, smtp_username) = match domain.as_str() {
+        "icloud.com" | "me.com" | "mac.com" => (local, email),
+        "yandex.com" | "yandex.ru" => (local, local),
+        _ => (email, email),
     };
+    let settings = MailServerSettings {
+        provider: Provider::Imap,
+        email: email.to_owned(),
+        username: username.to_owned(),
+        incoming_host: incoming.into(),
+        incoming_port: 993,
+        smtp_username: smtp_username.to_owned(),
+        smtp_host: smtp.into(),
+        smtp_port: port,
+        start_tls: port == 587,
+        incoming_start_tls: false,
+    };
+    let pop3_settings = pop.map(|host| MailServerSettings {
+        provider: Provider::Pop3,
+        incoming_host: host.into(),
+        incoming_port: 995,
+        ..settings.clone()
+    });
     Ok(Route {
         provider: (!incoming.is_empty()).then_some(Provider::Imap),
-        settings: Some(MailServerSettings {
-            provider: Provider::Imap,
-            email: email.to_owned(),
-            username: username.to_owned(),
-            incoming_host: incoming.into(),
-            incoming_port: 993,
-            smtp_username: email.to_owned(),
-            smtp_host: smtp.into(),
-            smtp_port: port,
-            start_tls: port == 587,
-        }),
+        settings: Some(settings),
+        pop3_settings,
         restriction: None,
     })
 }
@@ -164,6 +216,9 @@ impl MailServerSettings {
         self.smtp_host.make_ascii_lowercase();
         validate_endpoint(&self.incoming_host, self.incoming_port)?;
         validate_endpoint(&self.smtp_host, self.smtp_port)?;
+        if self.incoming_start_tls && matches!(self.incoming_port, 993 | 995) {
+            return Err(Error::Invalid);
+        }
         if self.smtp_port == 465 && self.start_tls || self.smtp_port == 587 && !self.start_tls {
             return Err(Error::Invalid);
         }
@@ -187,6 +242,181 @@ impl MailServerSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_implicit_tls_accounts_keep_their_exact_credential_identity() {
+        let old = r#"{"provider":"imap","email":"ada@example.org","username":"ada","incomingHost":"imap.example.org","incomingPort":1993,"smtpUsername":"ada","smtpHost":"smtp.example.org","smtpPort":587,"startTls":true}"#;
+        let settings: MailServerSettings = serde_json::from_str(old).unwrap();
+        let mut settings = settings.validated().unwrap();
+        assert!(!settings.incoming_start_tls && settings.start_tls);
+        assert_eq!(serde_json::to_string(&settings).unwrap(), old);
+        let identity = settings.subject().unwrap();
+        settings.incoming_start_tls = true;
+        let encoded = serde_json::to_string(&settings).unwrap();
+        assert!(encoded.contains(r#""incomingStartTls":true"#));
+        let reopened: MailServerSettings = serde_json::from_str(&encoded).unwrap();
+        assert!(reopened.incoming_start_tls && reopened.start_tls);
+        assert_ne!(identity, reopened.subject().unwrap());
+        assert!(reopened.validated().is_ok());
+    }
+
+    #[test]
+    fn required_incoming_upgrade_is_independent_of_smtp_and_rejects_implicit_ports() {
+        for (provider, port) in [(Provider::Imap, 143), (Provider::Pop3, 110)] {
+            let mut settings = mail_settings("ada@fastmail.com").unwrap().settings.unwrap();
+            settings.provider = provider;
+            settings.incoming_start_tls = true;
+            settings.incoming_port = port;
+            assert!(!settings.start_tls);
+            assert!(settings.clone().validated().is_ok());
+            for invalid in [0, 993, 995] {
+                settings.incoming_port = invalid;
+                assert!(matches!(settings.clone().validated(), Err(Error::Invalid)));
+            }
+        }
+    }
+
+    #[test]
+    fn setup_suggests_only_documented_servers_for_exact_domains() {
+        for (aliases, imap, pop, smtp, port) in [
+            (
+                "gmx.de gmx.net mein.gmx",
+                "imap.gmx.net",
+                "pop.gmx.net",
+                "mail.gmx.net",
+                587,
+            ),
+            ("web.de", "imap.web.de", "pop3.web.de", "smtp.web.de", 587),
+            (
+                "mailbox.org",
+                "imap.mailbox.org",
+                "pop3.mailbox.org",
+                "smtp.mailbox.org",
+                465,
+            ),
+            (
+                "mail.ru list.ru bk.ru internet.ru inbox.ru",
+                "imap.mail.ru",
+                "pop.mail.ru",
+                "smtp.mail.ru",
+                465,
+            ),
+            (
+                "naver.com",
+                "imap.naver.com",
+                "pop.naver.com",
+                "smtp.naver.com",
+                587,
+            ),
+            (
+                "fastmail.com fastmail.fm",
+                "imap.fastmail.com",
+                "pop.fastmail.com",
+                "smtp.fastmail.com",
+                465,
+            ),
+            (
+                "yahoo.com ymail.com rocketmail.com yahoo.co.uk yahoo.ca yahoo.fr yahoo.de",
+                "imap.mail.yahoo.com",
+                "pop.mail.yahoo.com",
+                "smtp.mail.yahoo.com",
+                465,
+            ),
+            (
+                "aol.com",
+                "imap.aol.com",
+                "pop.aol.com",
+                "smtp.aol.com",
+                465,
+            ),
+            (
+                "zoho.com zohomail.com",
+                "imap.zoho.com",
+                "pop.zoho.com",
+                "smtp.zoho.com",
+                465,
+            ),
+            (
+                "gmx.com",
+                "imap.gmx.com",
+                "pop.gmx.com",
+                "mail.gmx.com",
+                465,
+            ),
+            (
+                "mail.com",
+                "imap.mail.com",
+                "pop.mail.com",
+                "smtp.mail.com",
+                465,
+            ),
+        ] {
+            for domain in aliases.split_whitespace() {
+                let email = format!("Ada@{}", domain.to_ascii_uppercase());
+                let route = mail_settings(&email).unwrap();
+                let json = serde_json::to_value(&route).unwrap();
+                assert_eq!(json["pop3Settings"]["incomingHost"], pop);
+                assert!(json["pop3Settings"].get("incomingStartTls").is_none());
+                assert_eq!(route.provider, Some(Provider::Imap));
+                let default = route.settings.unwrap().validated().unwrap();
+                let alternative = route.pop3_settings.unwrap().validated().unwrap();
+                for (settings, provider, host, incoming) in [
+                    (&default, Provider::Imap, imap, 993),
+                    (&alternative, Provider::Pop3, pop, 995),
+                ] {
+                    assert_eq!(settings.email, email);
+                    assert_eq!(settings.provider, provider);
+                    assert_eq!(settings.username, email);
+                    assert_eq!(settings.smtp_username, email);
+                    assert_eq!(settings.incoming_host, host);
+                    assert_eq!(settings.incoming_port, incoming);
+                    assert!(!settings.incoming_start_tls);
+                    assert_eq!(settings.smtp_host, smtp);
+                    assert_eq!(settings.smtp_port, port);
+                    assert_eq!(settings.start_tls, port == 587);
+                }
+                assert_ne!(default.subject().unwrap(), alternative.subject().unwrap());
+                let unknown = mail_settings(&format!("ada@other.{domain}")).unwrap();
+                assert!(unknown.provider.is_none() && unknown.pop3_settings.is_none());
+                assert!(unknown.settings.unwrap().incoming_host.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn sign_in_only_routes_and_imap_only_offers_do_not_guess_pop_hosts() {
+        for email in [
+            "ada@gmail.com",
+            "ada@outlook.com",
+            "ada@pm.me",
+            "ada@tuta.com",
+            "ada@icloud.com",
+            "ada@unknown.example",
+            "ada@yandex.ru",
+            "ada@yandex.com",
+        ] {
+            let route = mail_settings(email).unwrap();
+            assert!(route.pop3_settings.is_none());
+            assert!(
+                serde_json::to_value(route)
+                    .unwrap()
+                    .get("pop3Settings")
+                    .is_none()
+            );
+        }
+        for domain in ["yandex.com", "yandex.ru"] {
+            let settings = mail_settings(&format!("Ada@{domain}"))
+                .unwrap()
+                .settings
+                .unwrap()
+                .validated()
+                .unwrap();
+            assert_eq!(settings.username, "Ada");
+            assert_eq!(settings.smtp_username, "Ada");
+            assert_eq!(settings.incoming_host, format!("imap.{domain}"));
+            assert_eq!(settings.smtp_host, format!("smtp.{domain}"));
+        }
+    }
 
     #[test]
     fn routes_providers_without_contacting_them() {

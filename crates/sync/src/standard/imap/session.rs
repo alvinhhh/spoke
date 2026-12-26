@@ -161,11 +161,12 @@ pub(super) fn unconfirmed(error: Error) -> Error {
 
 impl<S: Read + Write> Session<S> {
     /// Reads the greeting and signs in. PLAIN is preferred, as RFC 9051 asks.
-    pub fn start(io: S, username: &str, secret: &str) -> Result<Self> {
+    pub fn start(io: impl Into<super::Incoming<S>>, username: &str, secret: &str) -> Result<Self> {
         let unusable = |s: &str| s.is_empty() || s.contains(char::is_control);
         if unusable(username) || unusable(secret) {
             return Err(Error::Invalid);
         }
+        let (io, greeting) = io.into().begin();
         let mut session = Self {
             wire: Wire::new(io),
             tag: 0,
@@ -174,13 +175,17 @@ impl<S: Read + Write> Session<S> {
             rest: None,
             lost: false,
         };
-        match session.receive()? {
-            Response::Status(s) if s.kind == Kind::Ok => {}
-            Response::Status(s) if s.kind == Kind::Bye => {
-                return Err(refusal(&s, Error::Server));
+        // After STARTTLS there is no second greeting. Start with empty
+        // capabilities so sign-in uses only the encrypted server response.
+        if greeting {
+            match session.receive()? {
+                Response::Status(s) if s.kind == Kind::Ok => {}
+                Response::Status(s) if s.kind == Kind::Bye => {
+                    return Err(refusal(&s, Error::Server));
+                }
+                // PREAUTH would open a mailbox without checking whose it is.
+                _ => return Err(Error::Protocol),
             }
-            // PREAUTH would open a mailbox without checking whose it is.
-            _ => return Err(Error::Protocol),
         }
         session.sign_in(username, secret)?;
         session.capabilities()?;

@@ -60,6 +60,10 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | reminderAlerts | action, action-specific fields | [Per-mailbox notification decisions](#follow-up-alerts) |
 | changes | since:Long | {version:Long,keys:ThreadKey[],reset:Bool,draftMarkersOnly:Bool}. Refresh lists but keep the open conversation in place when only a reply draft badge changed. A reset, a mixed batch or an absent flag requires the usual refresh. |
 | remove | accountId, discardUnsent?:Bool | null, error unsent requires explicit confirmation. Then remove tokens. |
+| mailSettings | email | Local [server suggestions](mail-servers.md). Returns provider, settings, optional pop3Settings and restriction. No network requests. |
+| serverSettings | accountId | Saved incoming and outgoing settings for a standard account, without a password. |
+| connectStandard | settings, appPassword, expectedId? | Account after both sign-in checks. Reauthorization requires the existing identity. |
+| syncStandard | accountId, appPassword, background?:Bool | Sync the account using its stored IMAP or POP3 and SMTP settings. |
 | connect | provider (gmail or graph), token:String, expectedId?:String | Account verified by profile. Token lives only in memory. |
 | sync | accountId, token:String | {more:Bool,changed:Int,incomplete?:Bool,partial?:Bool} for one page. Graph checks overdue inbox mail first, then continues the saved folder rotation. A partial result means one folder failed while other folders can still load. |
 | checkReplies | accountId and exactly one of token or appPassword | Read incoming mail using the mailbox’s own provider. Uses the background page and time limits, with no submission, draft upload or remote mailbox edits. The response has the same shape as sync. Never fall back to sync if this operation fails. |

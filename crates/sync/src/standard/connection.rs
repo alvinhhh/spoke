@@ -1,5 +1,6 @@
-use super::{MailProtocol, MailServerSettings, imap, pop3, smtp, tls};
+use super::{MailProtocol, MailServerSettings, imap, incoming, pop3, smtp, tls};
 use crate::{Coverage, DeliveryOptions, Error, Result};
+use incoming::Incoming;
 use spoke_model::{Account, Draft, Message, Mutation, Page, Provider};
 use std::sync::{
     Arc,
@@ -44,25 +45,48 @@ impl Server {
         }
     }
 
-    fn incoming(&self) -> Result<tls::Secure> {
+    fn incoming(&self) -> Result<Incoming<tls::Secure>> {
         self.check()?;
         let s = &self.settings;
-        let socket = tls::open(&s.incoming_host, s.incoming_port, self.deadline, None)?;
+        let upgrade: Option<tls::Upgrade> = match (s.incoming_start_tls, s.provider) {
+            (false, _) => None,
+            (true, Provider::Imap) => Some(incoming::imap),
+            (true, Provider::Pop3) => Some(incoming::pop3),
+            _ => return Err(Error::Invalid),
+        };
+        let socket = tls::open(
+            &s.incoming_host,
+            s.incoming_port,
+            self.deadline,
+            upgrade,
+            self.stop.clone(),
+        )?;
         self.check()?;
-        Ok(socket)
+        // Both branches require a completed and verified TLS handshake.
+        Ok(if upgrade.is_some() {
+            Incoming::Upgraded(socket)
+        } else {
+            Incoming::Implicit(socket)
+        })
     }
 
     fn outgoing(&self) -> Result<tls::Secure> {
         self.check()?;
         let s = &self.settings;
-        let start = if s.start_tls {
-            Some(smtp::start_tls::<tls::Socket> as fn(&mut tls::Socket) -> Result<()>)
+        let start: Option<tls::Upgrade> = if s.start_tls {
+            Some(smtp::start_tls)
         } else {
             None
         };
         // Keep time for receiving even if the outgoing port never answers.
         let reserve = self.deadline.saturating_duration_since(Instant::now()) / 3;
-        let socket = tls::open(&s.smtp_host, s.smtp_port, self.deadline - reserve, start)?;
+        let socket = tls::open(
+            &s.smtp_host,
+            s.smtp_port,
+            self.deadline - reserve,
+            start,
+            self.stop.clone(),
+        )?;
         self.check()?;
         Ok(socket)
     }

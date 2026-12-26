@@ -236,6 +236,31 @@ internal sealed partial class Workspace
         var conversationText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13 };
         conversation.Content = conversationText;
         bool showingHistory = false;
+        var close = IconButton("\uE72B", "Back", "Esc");
+        var backFace = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var backText = Theme.Text("Back");
+        var backKey = Theme.Text("Esc", Theme.Secondary);
+        backText.VerticalAlignment = backKey.VerticalAlignment = VerticalAlignment.Center;
+        backFace.Children.Add(Theme.Icon("\uE72B"));
+        backFace.Children.Add(backText);
+        backFace.Children.Add(backKey);
+        close.Content = backFace;
+        close.Width = double.NaN;
+        close.MinWidth = 40;
+        close.Padding = new(8, 0, 8, 0);
+        close.Click += async (_, _) => await Run(showingHistory ? ShowConversation : SaveAndClose);
+        // Back follows Esc. While reading the conversation, return to the
+        // open draft first. Untouched new messages leave no draft behind.
+        string? backHint = null;
+        void HintClose()
+        {
+            string hint = showingHistory ? "Return to the draft" :
+                !session.Stored && !session.Dirty ? "Close without saving an empty draft" : "Save and close";
+            if (backHint == hint) return;
+            backHint = hint;
+            ToolTipService.SetToolTip(close, Hint(hint, "Esc"));
+            AutomationProperties.SetHelpText(close, hint);
+        }
         ReplySource? sourceInfo = null;
         void NameConversation(ReplySource? source)
         {
@@ -251,6 +276,7 @@ internal sealed partial class Workspace
         void ShowHistory(bool show)
         {
             showingHistory = show;
+            HintClose();
             original.Visibility = Shown(!show);
             NameConversation(sourceInfo);
         }
@@ -329,7 +355,8 @@ internal sealed partial class Workspace
         form.SizeChanged += (_, e) =>
         {
             double width = e.NewSize.Width / display.TextScaleFactor;
-            sendKeys.Visibility = Shown(width >= 620);
+            sendKeys.Visibility = backKey.Visibility = Shown(width >= 620);
+            backText.Visibility = Shown(width >= 440);
             bool small = width < 500;
             if (small != (copies.Content is FontIcon)) copies.Content = small ? Theme.Icon("") : "Cc, Bcc";
         };
@@ -394,18 +421,6 @@ internal sealed partial class Workspace
             autosave.Start();
         };
         var bar = Toolbar();
-        var close = IconButton("\uE72B", "Save and close", "Esc");
-        close.Click += async (_, _) => await Run(SaveAndClose);
-        // Closing a new draft that was never edited keeps nothing, so the hint promises no save yet.
-        bool? wasNew = null;
-        void HintClose()
-        {
-            bool unwritten = !session.Stored && !session.Dirty;
-            if (wasNew == unwritten) return;
-            wasNew = unwritten;
-            ToolTipService.SetToolTip(close, Hint(unwritten ? "Close" : "Save and close", "Esc"));
-            AutomationProperties.SetHelpText(close, unwritten ? "There’s no draft to save yet." : "");
-        }
         // Let longer failure messages wrap beside the close button.
         var status = new Grid { ColumnSpacing = 8 };
         status.ColumnDefinitions.Add(new() { Width = GridLength.Auto });

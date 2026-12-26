@@ -15,7 +15,11 @@ public sealed class SearchSession
     // An in-flight Undo may update the page, but cannot take the selection
     // back from a person who has moved within it or chosen another mailbox.
     public long SelectionVersion { get; private set; }
-    public void SelectionChanged() => SelectionVersion++;
+    public void SelectionChanged()
+    {
+        SelectionVersion++;
+        if (focusWhileSearching != null) CancelFocus();
+    }
     public ThreadKey[]? RestoreSelection(long origin, ThreadKey[]? selection) =>
         origin == SelectionVersion ? selection : null;
 
@@ -34,28 +38,44 @@ public sealed class SearchSession
         return true;
     }
 
+    // Explicit keyboard moves (Ctrl+arrow) can focus an unselected row.
+    public bool ShouldSelectFirst(bool searching, bool inbox, bool explicitRow, int selectedCount) =>
+        !explicitRow && selectedCount == 0 && (searching ? text.Length != 0 : inbox);
+
     // A same-query refresh can replace the page that was supposed to focus
     // the results. Carry that request until the first matching page arrives.
     private bool? focusWhileSearching;
+    private long focusInput;
+    public bool WaitingForRows { get; private set; }
     public long FocusVersion { get; private set; }
 
     public void CancelFocus()
     {
         focusWhileSearching = null;
+        WaitingForRows = false;
         FocusVersion++;
     }
 
-    public void RequestFocus(bool searching)
+    public void RequestFocus(bool searching, long input = 0)
     {
         CancelFocus();
         focusWhileSearching = searching;
+        focusInput = input;
     }
 
-    public bool TakeFocus(bool searching)
+    public bool TakeFocus(bool searching, bool waitForRows = false, long input = 0)
     {
-        bool requested = focusWhileSearching == searching;
+        if (focusWhileSearching == null) return false;
+        if (focusWhileSearching != searching || focusInput != input)
+        {
+            CancelFocus();
+            return false;
+        }
+        // An empty cache can precede both first sync and provider results.
+        WaitingForRows = waitForRows;
+        if (WaitingForRows) return false;
         focusWhileSearching = null;
-        return requested;
+        return true;
     }
 
     // AccountId alone is null for both a single mailbox and all mailboxes.
@@ -97,7 +117,7 @@ public sealed class SearchSession
     {
         if (!reset && Matches(store, accounts, accountId, query)) return false;
         Generation++;
-        SelectionChanged();
+        SelectionVersion++;
         startAtTop = true;
         CancelFocus();
         if (!InMailbox(store, accounts, accountId)) Saved.Cancel();

@@ -70,33 +70,101 @@ internal sealed partial class Workspace
         }
     }
 
+    private static TextBlock ServerText(string text, string style = Theme.Body)
+    {
+        var block = Theme.Text(text, style);
+        block.TextWrapping = TextWrapping.Wrap;
+        return block;
+    }
+
+    // Scroll the address with the fields so even a long title leaves room for the buttons.
+    private async Task<ContentDialogResult> ShowServerDialog(ContentDialog form, string title, FrameworkElement content, InfoBar note)
+    {
+        AutomationProperties.SetName(form, title);
+        var view = new ScrollViewer
+        {
+            Content = Column(12, ServerText(title, Theme.Heading), content),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new(0, 0, 12, 0), IsTabStop = false
+        };
+        // A validation error or a failed sign-in must remain visible even
+        // if the password field regains focus and scrolls back into view.
+        form.Content = Column(0, view, note);
+        void Fit()
+        {
+            view.MinWidth = DialogWidth;
+            // The dialog is centered. Reserve the caption buttons' height on both sides, plus padding and the command row.
+            double margins = 2 * (titleBar.Height + 8);
+            double chrome = 132 + 32 * (display.TextScaleFactor - 1);
+            double feedback = note.IsOpen ? note.ActualHeight : 0;
+            view.MaxHeight = Math.Max(96, root.ActualHeight - margins - chrome - feedback);
+        }
+        void Resized(object sender, SizeChangedEventArgs e) => Fit();
+        Fit();
+        root.SizeChanged += Resized;
+        note.SizeChanged += Resized;
+        try { return await Show(form); }
+        finally
+        {
+            root.SizeChanged -= Resized;
+            note.SizeChanged -= Resized;
+        }
+    }
+
+    // Keep the same controls and tab order when a pair needs two rows.
+    private Grid ServerPair(FrameworkElement first, FrameworkElement second, double gap, double minimum, double ratio = 1)
+    {
+        var grid = new Grid { ColumnSpacing = gap, RowSpacing = gap };
+        grid.ColumnDefinitions.Add(new() { Width = new(ratio, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
+        grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        Place(grid, first, 0, 0, 2);
+        Place(grid, second, 1, 0, 2);
+        grid.SizeChanged += (_, e) =>
+        {
+            bool across = e.NewSize.Width >= minimum * display.TextScaleFactor;
+            if (across == (Grid.GetColumn(second) == 1)) return;
+            Grid.SetColumnSpan(first, across ? 1 : 2);
+            Grid.SetColumnSpan(second, across ? 1 : 2);
+            Grid.SetColumn(second, across ? 1 : 0);
+            Grid.SetRow(second, across ? 0 : 1);
+            grid.RowSpacing = across ? 0 : gap;
+        };
+        return grid;
+    }
+
     private async Task<MailServerSettings?> EditServers(ServerForm servers)
     {
-        static ComboBox Options(string name, bool second, params string[] choices) => new()
+        static ComboBox Options(string name, string? label, bool second, params string[] choices)
         {
-            Header = name, ItemsSource = choices, SelectedIndex = second ? 1 : 0
-        };
-        static TextBox Field(string name, string text)
+            var box = new ComboBox
+            {
+                Header = label, ItemsSource = choices, SelectedIndex = second ? 1 : 0, HorizontalAlignment = HorizontalAlignment.Stretch
+            };
+            AutomationProperties.SetName(box, name);
+            return box;
+        }
+        static TextBox Field(string name, string label, string text)
         {
-            var box = Input(name);
+            var box = Input(label);
             (box.Text, box.IsSpellCheckEnabled) = (text, false);
             AutomationProperties.SetName(box, name);
             return box;
         }
         static TextBox Port(string name, string text)
         {
-            var box = Field(name, text);
+            var box = Field(name, "Port", text);
             box.InputScope = new() { Names = { new InputScopeName(InputScopeNameValue.Number) } };
             return box;
         }
         ServerEntry receive = servers.Incoming, send = servers.Outgoing;
-        ComboBox type = Options("Incoming mail", servers.Provider == Provider.Pop3, "IMAP", "POP3"),
-            security = Options("Incoming encryption", receive.StartTls, "TLS", "STARTTLS"),
-            sendSecurity = Options("Outgoing encryption", send.StartTls, "TLS", "STARTTLS");
-        TextBox host = Field("Incoming server", receive.Host), port = Port("Incoming port", receive.Port),
-            user = Field("User name for incoming mail", receive.Username),
-            sendHost = Field("Outgoing server", send.Host), sendPort = Port("Outgoing port", send.Port),
-            sendUser = Field("User name for outgoing mail", send.Username);
+        ComboBox type = Options("Incoming mail", null, servers.Provider == Provider.Pop3, "IMAP", "POP3"),
+            security = Options("Incoming encryption", "Encryption", receive.StartTls, "TLS", "STARTTLS"),
+            sendSecurity = Options("Outgoing encryption", "Encryption", send.StartTls, "TLS", "STARTTLS");
+        TextBox host = Field("Incoming server", "Server", receive.Host), port = Port("Incoming port", receive.Port),
+            user = Field("User name for incoming mail", "User name", receive.Username),
+            sendHost = Field("Outgoing server", "Server", send.Host), sendPort = Port("Outgoing port", send.Port),
+            sendUser = Field("User name for outgoing mail", "User name", send.Username);
         // Encryption changes on its own, together with a usual port. Everything else is taken over from the fields here.
         void Keep()
         {
@@ -127,13 +195,22 @@ internal sealed partial class Workspace
             servers.EncryptOutgoing(sendSecurity.SelectedIndex == 1);
             sendPort.Text = servers.Outgoing.Port;
         };
+        StackPanel Section(string name, FrameworkElement protocol, TextBox server, ComboBox encryption, TextBox number, TextBox username)
+        {
+            var heading = Theme.Text(name, Theme.Strong);
+            heading.VerticalAlignment = protocol.VerticalAlignment = VerticalAlignment.Center;
+            var line = Line(heading, protocol);
+            line.VerticalAlignment = VerticalAlignment.Center;
+            var header = new Grid { MinHeight = 32, Children = { line } };
+            return Column(8, header, server, ServerPair(encryption, number, 10, 224, 1.4), username);
+        }
+        var incoming = Section("Incoming mail", type, host, security, port, user);
+        var outgoing = Section("Outgoing mail", Theme.Text("SMTP", Theme.Secondary), sendHost, sendSecurity, sendPort, sendUser);
         var note = DialogNote();
-        var content = Column(12, Line(type, security, port), host, user, Line(sendSecurity, sendPort), sendHost, sendUser, note);
-        content.MinWidth = DialogWidth;
+        var content = ServerPair(incoming, outgoing, 24, 472);
         var form = new ContentDialog
         {
-            Title = "Servers for " + servers.Settings.Email, Content = content, PrimaryButtonText = "Continue", CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Primary
+            PrimaryButtonText = "Continue", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
         };
         MailServerSettings? edited = null;
         Accept(form, () =>
@@ -146,9 +223,9 @@ internal sealed partial class Workspace
         }, problem =>
         {
             Say(note, servers.Settings.PortProblem ?? Explain(problem), InfoBarSeverity.Error);
-            note.StartBringIntoView();
         });
-        return await Show(form) == ContentDialogResult.Primary ? edited : null;
+        var result = await ShowServerDialog(form, "Servers for " + servers.Settings.Email, content, note);
+        return result == ContentDialogResult.Primary ? edited : null;
     }
 
     // Shows where the app password goes and connects only when told to. Problems leave the dialog open, with the password still in it.
@@ -156,20 +233,19 @@ internal sealed partial class Workspace
     private async Task<(Account? Account, bool Edit)> ConfirmServers(Mail owner, MailServerSettings settings, Account? expected)
     {
         var servers = settings.Destinations;
-        var places = Column(8, servers.Select(s => Column(0, Theme.Text(s.Server), Theme.Text(s.User, Theme.Secondary))).ToArray());
+        var places = Column(8, servers.Select(s => Column(0, ServerText(s.Server), ServerText(s.User, Theme.Secondary))).ToArray());
         var password = new PasswordBox { Header = "App password" };
         // The focus starts in this field, so a screen reader names both servers and user names there.
         AutomationProperties.SetHelpText(password, string.Join(" ", servers.Select(s => $"{s.Server}. {s.User}.")));
         var note = DialogNote();
-        var content = Column(12, Theme.Text("Check both server names. Each receives the same app password."), places, password,
-            Theme.Text("Create an app password in your provider’s security settings.", Theme.Secondary),
-            Theme.Text(settings.Provider == Provider.Pop3 ? "Drafts and changes such as archiving stay on this device."
-                : "Changes such as archiving also reach the provider. Drafts stay on this device.", Theme.Secondary), note);
-        content.MinWidth = DialogWidth;
+        var content = Column(12, ServerText("Check both server names. Each receives the same app password."), places, password,
+            ServerText("Create an app password in your provider’s security settings.", Theme.Secondary),
+            ServerText(settings.Provider == Provider.Pop3 ? "Drafts and changes such as archiving stay on this device."
+                : "Changes such as archiving also reach the provider. Drafts stay on this device.", Theme.Secondary));
+        var title = (expected == null ? "Connect " : "Sign in to ") + settings.Email;
         var window = new ContentDialog
         {
-            Title = (expected == null ? "Connect " : "Sign in to ") + settings.Email, Content = content, PrimaryButtonText = "Connect",
-            IsPrimaryButtonEnabled = false,
+            PrimaryButtonText = "Connect", IsPrimaryButtonEnabled = false,
             // A mailbox belongs to its servers, so signing in again keeps them.
             SecondaryButtonText = expected == null ? "Edit servers" : "", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
         };
@@ -232,7 +308,7 @@ internal sealed partial class Workspace
         }
 
         ContentDialogResult result;
-        try { result = await Show(window); }
+        try { result = await ShowServerDialog(window, title, content, note); }
         finally
         {
             Dismiss();

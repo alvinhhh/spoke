@@ -66,7 +66,7 @@ internal sealed partial class Workspace
     {
         if (composer is { HistoryRead: not null } open && (!panes || HasFocus(reading) || HasFocus(open.Pane)))
             return ShowConversation;
-        if (Writing) return SaveAndClose;
+        if (Writing || (composer != null && HasFocus(reading))) return SaveAndClose;
         if (!MailShown) return CloseSettings;
         if (detail && !panes) return Do(Return);
         return searching ? CloseSearch : null;
@@ -174,7 +174,7 @@ internal sealed partial class Workspace
         var commands = new List<(string Name, string Keys, Func<Task> Run)>
         {
             ("New message", "C", () => Compose(ComposeMode.New)), ("New message from another address", "", () => Compose(ComposeMode.New, true)),
-            (ReplyLabel(rows), "R", () => Compose(ComposeMode.Reply)), ("Reply all", "A", () => Compose(ComposeMode.ReplyAll)),
+            (ReplyLabel(rows, compact: false), "R", () => Compose(ComposeMode.Reply)), (ReplyLabel(rows, all: true, compact: false), "A", () => Compose(ComposeMode.ReplyAll)),
             ("Forward", "F", () => Compose(ComposeMode.Forward)),
             ("Reply from another address…", "", () => Compose(ComposeMode.Reply, true)),
             ("Reply all from another address…", "", () => Compose(ComposeMode.ReplyAll, true)),

@@ -736,7 +736,7 @@ internal sealed partial class Workspace : Window
         if (Gone(shown?.Key.Account)) { shown = null; reader.Children.Clear(); }
         if (Gone(chosen)) chosen = null;
         if (detail && composer == null && shown == null) ShowDetail(false);
-        labels = Mailboxes.Labels(accounts);
+        RefreshLabels();
         FillFolders();
         await LoadSearches();
         if (owner != mail || closed) return;

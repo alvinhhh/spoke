@@ -96,6 +96,42 @@ public static class Mailboxes
                 return accounts.ToDictionary(a => a.Id, a => part(a.Email));
         return accounts.ToDictionary(a => a.Id, a => a.Email);
     }
+
+    // Keep both ends of a long name. If two mailboxes would then look
+    // identical, show the part where they differ. Never cut a text element.
+    public static Dictionary<string, string> CompactLabels(IReadOnlyDictionary<string, string> labels)
+    {
+        static string Shorten(string value)
+        {
+            var starts = StringInfo.ParseCombiningCharacters(value);
+            return starts.Length <= 12 ? value : value[..starts[6]] + "…" + value[starts[^5]..];
+        }
+        var result = labels.ToDictionary(p => p.Key, p => Shorten(p.Value));
+        var comparer = StringComparer.OrdinalIgnoreCase;
+        foreach (var group in result.GroupBy(p => p.Value, comparer).Where(g => g.Count() > 1).ToArray())
+        {
+            // Prefer the entire distinguishing word (e.g. accounts or
+            // billing), rather than one different letter at the very end.
+            var names = group.Select(p => (p.Key, Name: new StringInfo(labels[p.Key]))).ToArray();
+            int shortest = names.Min(p => p.Name.LengthInTextElements);
+            bool Same(int offset, bool tail) => names.Select(p => p.Name.SubstringByTextElements(
+                tail ? p.Name.LengthInTextElements - offset - 1 : offset, 1)).Distinct(comparer).Count() == 1;
+            int prefix = 0, suffix = 0;
+            while (prefix < shortest && Same(prefix, false)) prefix++;
+            while (suffix < shortest - prefix && Same(suffix, true)) suffix++;
+            string Middle(StringInfo name)
+            {
+                int length = name.LengthInTextElements - prefix - suffix;
+                if (length <= 0) return Shorten(name.String);
+                int start = length <= 10 ? prefix : Math.Max(0, prefix - 3);
+                int width = Math.Min(10, length);
+                return (start > 0 ? "…" : "") + name.SubstringByTextElements(start, width) +
+                    (start + width < name.LengthInTextElements ? "…" : "");
+            }
+            foreach (var (id, name) in names) result[id] = Middle(name);
+        }
+        return result.Values.Distinct(comparer).Count() == result.Count ? result : new(labels);
+    }
 }
 
 // Publish all headings of the first page together. Once rows are on screen,

@@ -331,7 +331,7 @@ internal sealed partial class Workspace
                 throw new BenchmarkStop("A reader with no selection retained the previous reply command.");
             await Settle(() => app.Selected?.Thread != null && app.shown?.Thread == app.Selected.Thread);
             if (app.Targets is not [{ Thread: not null }] || !app.replyButton.IsEnabled ||
-                app.replyButton.Visibility != Visibility.Visible || app.replyButton.Label != ReplyLabel(app.Targets))
+                app.replyButton.Visibility != Visibility.Visible || app.replyButton.Label != app.ReplyLabel(app.Targets))
                 throw new BenchmarkStop("A hidden reader did not refresh its commands after changing panes.");
             await CheckFlags(app.Rows.First(row => row.Key != app.shown?.Key));
         }

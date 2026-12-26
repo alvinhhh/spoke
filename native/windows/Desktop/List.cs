@@ -51,6 +51,27 @@ internal sealed partial class Workspace
     private CollectionViewSource grouped = null!;
     private ResultGroups<Day> days = [];
     private Dictionary<string, string> labels = [];
+    private Dictionary<string, string> compactLabels = [];
+    private double labelWidth;
+
+    // Measure once per set of accounts. Adjacent subjects stay aligned even
+    // when the labels are different lengths or use different scripts.
+    private void RefreshLabels()
+    {
+        labels = Mailboxes.Labels(accounts);
+        compactLabels = Mailboxes.CompactLabels(labels);
+        var measure = Theme.Text("", Theme.Secondary);
+        measure.FontWeight = FontWeights.SemiBold;
+        measure.IsTextScaleFactorEnabled = false;
+        measure.TextWrapping = TextWrapping.NoWrap;
+        labelWidth = 56;
+        foreach (string label in compactLabels.Values)
+        {
+            measure.Text = label;
+            measure.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+            labelWidth = Math.Min(120, Math.Max(labelWidth, Math.Ceiling(measure.DesiredSize.Width) + 2));
+        }
+    }
     private Button more = null!, quickStar = null!, quickRead = null!, quickTrash = null!;
     private (ListViewItem Item, Grid Slot, UIElement End, Entry Row)? hover;
     private DateTime today = DateTime.Today;
@@ -342,7 +363,7 @@ internal sealed partial class Workspace
         bool replaced = PrepareResults(reset);
         if (replaced) restore = null;
         long selection = results.SelectionVersion;
-        if (focus) results.RequestFocus(searching);
+        if (focus) results.RequestFocus(searching, windowInput);
         if (reset) _ = Run(LoadSearches);
         var source = pages.Start();
         var query = Query;
@@ -391,8 +412,16 @@ internal sealed partial class Workspace
             more.Visibility = Shown(older);
             SetNote(coverage, Coverage(current.Kind, page));
             if (!append && query == "" && current == Inbox) _ = RecordInbox(mail, Scope.ToArray());
-            bool requested = results.TakeFocus(searching);
-            if ((append || requested) && dialog == null && composer == null && MailShown && listPane.Visibility == Visibility.Visible)
+            bool visible = dialog == null && composer == null && MailShown && listPane.Visibility == Visibility.Visible;
+            bool waiting = results.WaitingForRows;
+            if (waiting && (!visible || !(searching ? HasFocus(search) : HasFocus(menu))))
+                results.CancelFocus();
+            bool waitForRows = visible && days.Count == 0 && (current == Inbox || query != "");
+            bool requested = results.TakeFocus(searching, waitForRows, windowInput);
+            // Leave an empty search editable. An empty inbox uses the folder
+            // menu as its keyboard stop until the first sync supplies rows.
+            if (!waiting && results.WaitingForRows && !searching) menu.Focus(FocusState.Programmatic);
+            if ((append || requested) && visible)
                 FocusList(append ? Rows.ElementAtOrDefault(known) : null);
             if (results.TakeInitialPosition(days.Count != 0) && !append && restore == null)
                 StartResults();
@@ -400,7 +429,8 @@ internal sealed partial class Workspace
             // An open message stays open when its row leaves the list. A delivery state moves on by itself.
             if (shown is Entry before && Rows.FirstOrDefault(r => r.Key == before.Key) is Entry now)
             {
-                reread |= now.Match != before.Match || now.Source is Outgoing && now != before;
+                reread |= now.Match != before.Match || now.Source is Outgoing && now != before ||
+                    (now.Source is Row && Note(now) != Note(before));
                 shown = now;
             }
             UpdateCommands();
@@ -662,7 +692,7 @@ internal sealed partial class Workspace
                 {
                     // A narrow row needs a second line to reach the hit behind the label.
                     (match.TextWrapping, match.MaxLines) = (TextWrapping.Wrap, 2);
-                    Place(cell, match, below ? 1 : 2, below ? 2 : 1, 3);
+                    Place(cell, match, Grid.GetRow(preview), Grid.GetColumn(preview), Grid.GetColumnSpan(preview));
                 }
                 else
                 {
@@ -672,7 +702,7 @@ internal sealed partial class Workspace
                     // As in the stacked row, the buttons that appear on hover must not make it taller.
                     ((Grid)cell.FindName("Slot")).Margin = new(0, -5, 0, -5);
                     match.Margin = new(0, 2, 0, 0);
-                    Place(cell, match, 1, 2, 3);
+                    Place(cell, match, 1, Grid.GetColumn(subject), cell.ColumnDefinitions.Count - Grid.GetColumn(subject));
                 }
             }
             match.Visibility = Visibility.Visible;
@@ -682,7 +712,7 @@ internal sealed partial class Workspace
             return true;
         }
 
-        public void Bind(Grid cell, Entry entry, string label, bool multiple, bool dense, double textScale, DataTemplate template)
+        public void Bind(Grid cell, Entry entry, string label, double labelWidth, bool multiple, bool dense, double textScale, DataTemplate template)
         {
             bool matched = ShowMatch(cell, entry, template);
             if (bold != entry.Unread)
@@ -696,6 +726,8 @@ internal sealed partial class Workspace
             if (showMailbox != multiple) { mailbox.Visibility = Shown(multiple); showMailbox = multiple; }
             from.Text = entry.From;
             mailbox.Text = label;
+            if (multiple && (below || preview == null) && mailbox.Width != labelWidth * textScale)
+                mailbox.Width = labelWidth * textScale;
             time.Text = entry.Time;
             if (preview != null)
             {
@@ -750,7 +782,7 @@ internal sealed partial class Workspace
         if (item.ContentTemplateRoot is not Grid cell) return;
 
         var parts = rowParts.GetValue(cell, static root => new RowParts(root));
-        parts.Bind(cell, entry, owner == null ? "" : labels.GetValueOrDefault(owner.Id, owner.Email),
+        parts.Bind(cell, entry, owner == null ? "" : compactLabels.GetValueOrDefault(owner.Id, owner.Email), labelWidth,
             accounts.Length > 1 && AccountId == null, look.Compact, display.TextScaleFactor, matchTemplate);
     }
 
@@ -835,7 +867,7 @@ internal sealed partial class Workspace
         if (rows.All(r => r.Source is DraftRow)) Add(item(rows.Length == 1 ? "Discard draft" : "Discard drafts", Trash, "Delete"));
         if (rows is [{ Source: Reminder }]) Add(item("Dismiss reminder", DismissReminder));
         if (rows.All(r => r.Thread == null)) return flyout;
-        if (rows.Length == 1) Add(item(ReplyLabel(rows), () => Compose(ComposeMode.Reply), "R"), item("Reply all", () => Compose(ComposeMode.ReplyAll), "A"),
+        if (rows.Length == 1) Add(item(ReplyLabel(rows, compact: false), () => Compose(ComposeMode.Reply), "R"), item(ReplyLabel(rows, all: true, compact: false), () => Compose(ComposeMode.ReplyAll), "A"),
             item("Forward", () => Compose(ComposeMode.Forward), "F"));
         Add(item("Archive", Archive, "E"), item(StarLabel(rows), ToggleStar, "S"), item(ReadLabel(rows), ToggleRead, "U"),
             Submenu("Snooze", SnoozeChoices(item)), Submenu("Category", CategoryChoices(item)), Submenu("Label", LabelChoices(item)));

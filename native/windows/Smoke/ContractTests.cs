@@ -99,10 +99,50 @@ internal static class ContractTests
         return Task.CompletedTask;
     }
 
+    private static void SearchFocus(Mail store, Account[] accounts)
+    {
+        var session = new SearchSession();
+        session.Select(store, accounts, Work.Id, "");
+        session.RequestFocus(searching: false, input: 10);
+        That(!session.TakeFocus(false, waitForRows: true, input: 10) && session.WaitingForRows &&
+            !session.Select(store, accounts, Work.Id, "") && !session.TakeFocus(false, waitForRows: true, input: 10),
+            "Repeated empty inbox pages preserve the initial focus request");
+        That(session.TakeFocus(false, input: 10) && !session.WaitingForRows && !session.TakeFocus(false, input: 10) &&
+            session.ShouldSelectFirst(searching: false, inbox: true, explicitRow: false, selectedCount: 0),
+            "First sync gives the inbox an actionable row exactly once");
+        That(!session.ShouldSelectFirst(false, false, false, 0) && !session.ShouldSelectFirst(true, true, false, 0),
+            "Other folders and an empty search field do not select a conversation");
+
+        session.Select(store, accounts, Work.Id, "quote");
+        That(!session.TakeFocus(true), "Typing alone does not move focus to results");
+        session.RequestFocus(true, 11);
+        var provider = session.Provider.Start();
+        That(!session.TakeFocus(true, waitForRows: true, input: 11) && session.Provider.Active(provider) &&
+            session.TakeFocus(true, input: 11) && session.ShouldSelectFirst(true, false, false, 0),
+            "Enter can select the first provider match when local search was empty");
+        session.Provider.Finish(provider);
+        That(!session.ShouldSelectFirst(true, true, true, 0) && !session.ShouldSelectFirst(true, true, false, 1) &&
+            !session.ShouldSelectFirst(true, true, false, 2),
+            "Explicit row focus and existing single or Ctrl selections remain independent");
+
+        session.RequestFocus(true, 12);
+        That(!session.TakeFocus(true, waitForRows: true, input: 12) && !session.TakeFocus(true, input: 13) &&
+            !session.WaitingForRows && !session.TakeFocus(true, input: 12),
+            "Later input cancels deferred focus even if the person returns to the same field");
+        session.RequestFocus(true, 13);
+        session.SelectionChanged();
+        That(!session.TakeFocus(true, input: 13), "A manual selection wins while the submitted page loads");
+        session.RequestFocus(true, 14);
+        That(!session.TakeFocus(true, waitForRows: true, input: 14), "Wait for the first matching conversation");
+        session.Select(store, accounts, Home.Id, "quote");
+        That(!session.WaitingForRows && !session.TakeFocus(true, input: 14), "Deferred focus belongs to one mailbox");
+    }
+
     private static async Task SearchTyping()
     {
         await using var store = new Mail(new Script());
         Account[] accounts = [Work, Home];
+        SearchFocus(store, accounts);
         var search = new SearchSession();
         List<string> loaded = [];
         Task Type(string text, TimeSpan delay) => search.Select(store, accounts, Work.Id, text.Trim())
@@ -528,6 +568,20 @@ internal static class ContractTests
         That(Mailboxes.Labels([]).Count == 0, "No mailboxes");
         var sample = Mailboxes.Labels([Work with { Sample = true, Id = "work" }, Home with { Sample = true, Id = "personal" }]);
         That(sample["work"] == "Work" && sample["personal"] == "Personal", "Sample mailboxes have the same labels on each device");
+        var compact = Mailboxes.CompactLabels(new Dictionary<string, string>
+        {
+            ["a"] = "brightwater-accounts-team", ["b"] = "brightwater-billing-team",
+            ["c"] = "Work", ["d"] = "a1234e\u0301abcdefghi"
+        });
+        That(compact["a"] == "…accounts…" && compact["b"] == "…billing…",
+            "A long common prefix and suffix keep the part that distinguishes the two accounts");
+        var prefix = Mailboxes.CompactLabels(new Dictionary<string, string>
+        {
+            ["a"] = "accounts-central-studio", ["b"] = "accounts-central-studio-studio"
+        });
+        That(prefix["a"] != prefix["b"], "One mailbox name may contain the entire other name");
+        That(compact["c"] == "Work" && compact["d"].StartsWith("a1234e\u0301…", StringComparison.Ordinal),
+            "Short labels and combining characters stay intact");
         return Task.CompletedTask;
     }
 

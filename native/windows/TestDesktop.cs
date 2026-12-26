@@ -83,11 +83,13 @@ public sealed class SpokeTestWindow
     // Only the disposable runner's sample settings. Never set a password or invoke Connect.
     public bool EnterSetupAddress() { return SetSetupField("Email address", "", "sample@web.de"); }
 
+    public bool MismatchSetupPort() { return SetSetupField("Outgoing port", "587", "465"); }
+
     public bool EditSetupServers()
     {
         return SetSetupField("User name for incoming mail", "sample@web.de", "sample-in") &&
             SetSetupField("User name for outgoing mail", "sample@web.de", "sample-out") &&
-            SetSetupField("Outgoing port", "587", "2525");
+            SetSetupField("Outgoing port", "465", "2525");
     }
 
     private bool SetSetupField(string field, string initial, string replacement)

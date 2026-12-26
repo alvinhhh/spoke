@@ -452,6 +452,14 @@ internal sealed partial class Workspace
 
     private void FocusList(Entry? row = null, bool tryRealized = false)
     {
+        // A simple move into the inbox or search results needs a target for
+        // R and E. Explicit focus moves and Ctrl selections stay independent.
+        if (!panes && !detail && composer == null && dialog == null && MailShown &&
+            listPane.Visibility == Visibility.Visible &&
+            results.ShouldSelectFirst(searching, place == Inbox, row != null, list.SelectedItems.Count) &&
+            Rows.FirstOrDefault() is Entry { Source: Row } first)
+            Choose(first);
+
         // Triage leaves the pane in place. The next message may already be
         // visible. Check both directions in case WinUI recycled its container.
         if (tryRealized && (row ?? Selected ?? Rows.FirstOrDefault()) is Entry current &&
@@ -479,11 +487,11 @@ internal sealed partial class Workspace
         // Don't take focus back from a control the user has moved to since then.
         if (root.XamlRoot is not XamlRoot host) return;
         var oldFocus = FocusManager.GetFocusedElement(host);
-        var position = results.Position(listInput);
+        var position = (windowInput, results.Position(listInput));
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (closing || position != results.Position(listInput) || dialog != null || !MailShown || listPane.Visibility != Visibility.Visible ||
-                !Equals(root.XamlRoot, host) ||
+            if (closing || position != (windowInput, results.Position(listInput)) || dialog != null || !MailShown ||
+                listPane.Visibility != Visibility.Visible || !Equals(root.XamlRoot, host) ||
                 !Equals(oldFocus, FocusManager.GetFocusedElement(host)) || FocusedRow != null) return;
             if (Rows.FirstOrDefault(r => r.Key == entry.Key) is not Entry rowToFocus) return;
             list.ScrollIntoView(rowToFocus);
@@ -503,7 +511,7 @@ internal sealed partial class Workspace
     {
         chosen = null;
         shown = null;
-        labels = Mailboxes.Labels(accounts);
+        RefreshLabels();
         reader.Children.Clear();
         Select(Inbox);
         FillFolders();

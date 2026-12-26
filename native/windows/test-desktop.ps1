@@ -79,6 +79,8 @@ function Save-Screenshot([string] $Name) {
     if (-not $ScreenshotFolder -or -not $script:ui) { return }
     # UI Automation can see a new page before its first frame is on screen.
     $previous = switch ($Name) {
+        'server-settings' { Join-Path $ScreenshotFolder 'server-review.png' }
+        'server-port-error' { Join-Path $ScreenshotFolder 'server-settings.png' }
         'original'      { Join-Path $ScreenshotFolder 'reply.png' }
         'conversation'  { Join-Path $ScreenshotFolder 'reply.png' }
         'preview'       { Join-Path $ScreenshotFolder 'quote.png' }
@@ -141,7 +143,9 @@ function Test-SearchAndReturn {
     }
     Save-Screenshot 'search'
     Wait-Until 'Enter in the search field' $StepSeconds { $script:ui.SearchQuote($true, $false) }
-    Wait-Until 'the work result to receive Esc' $StepSeconds { $script:ui.FocusedQuote($true, $quote) }
+    Wait-Until 'the work result to receive Esc' $StepSeconds {
+        $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($true, $quote)
+    }
     Assert-SampleInbox $StepSeconds
     Wait-Until 'the inbox to regain focus' $StepSeconds {
         $script:ui.Absent($button, 'Close search') -and $script:ui.FocusedQuote($false, $quote)
@@ -216,7 +220,7 @@ function Test-EarlierSearchResult {
     Wait-Until 'the estimate to reopen with its original price' $StepSeconds {
         $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The first estimate for 400 copies of Field Notes is USD 800.'))
     }
-    Wait-Until 'the reply button after opening the estimate' $StepSeconds { $script:ui.Press('Reply to latest') }
+    Wait-Until 'the reply button after opening the estimate' $StepSeconds { $script:ui.Press(('Reply to latest ' + [char]0xB7 + ' Work')) }
     Wait-Until 'a Work reply that answers the correction' $StepSeconds {
         $script:ui.Writes('alex@northwind.example', 'maya@paper.example', "Re: $subject") -and
             $script:ui.AreaHolds('Message being answered', [string[]] ('The new quote is USD 650'))
@@ -269,7 +273,7 @@ function Open-Reply([switch] $Keyboard) {
     # The personal mailbox knows Maya too, so the sender is what tells a right reply from a wrong one.
     $from = 'alex@northwind.example'
     if ($Keyboard) { Test-EarlierQuote }
-    else { Wait-Until 'the reply button' $StepSeconds { $script:ui.Press('Reply') } }
+    else { Wait-Until 'the reply button' $StepSeconds { $script:ui.Press(('Reply ' + [char]0xB7 + ' Work')) } }
     Wait-Until 'a reply from the work address to Maya' $StepSeconds { $script:ui.Writes($from, 'maya@paper.example', "Re: $subject") }
 
     # The message being answered is there without a click, with its sender, price and question. The focus stays in the draft.
@@ -399,7 +403,7 @@ function Assert-BackInReply([string] $Area) {
 
 # Nothing was written, so this leaves no draft behind.
 function Close-Reply {
-    Wait-Until 'the button that closes the reply' $StepSeconds { $script:ui.Press('Save and close') }
+    Wait-Until 'the button that closes the reply' $StepSeconds { $script:ui.Press('Back') }
     Wait-Until 'the reply to close' $StepSeconds { $script:ui.Absent($edit, 'Message') }
     Wait-Until 'the quote to come back' $StepSeconds {
         $script:ui.Shows($button, 'Back to the list') -and $script:ui.Shows($text, 'Maya Patel <maya@paper.example>')
@@ -444,6 +448,12 @@ function Test-ServerReview {
         $script:ui.PreviewHolds('Incoming port', '993') -and $script:ui.PreviewHolds('Outgoing port', '587')
     }
     Save-Screenshot 'server-settings'
+    Wait-Until 'a port that does not match STARTTLS' $StepSeconds { $script:ui.MismatchSetupPort() }
+    Wait-Until 'validation before any password prompt' $StepSeconds { $script:ui.Press('Continue') }
+    Wait-Until 'the port error in view with the server editor still open' $StepSeconds {
+        $script:ui.ShowsParts($text, 'Outgoing port 465 needs TLS') -and $script:ui.Shows($button, 'Continue')
+    }
+    Save-Screenshot 'server-port-error'
     Wait-Until 'separate user names and a custom SMTP port' $StepSeconds { $script:ui.EditSetupServers() }
     Wait-Until 'Continue after editing servers' $StepSeconds { $script:ui.Press('Continue') }
     Wait-Until 'the edited destinations with no password' $StepSeconds {
@@ -481,6 +491,9 @@ try {
     }
     Wait-Until 'the combined account scope' $StepSeconds {
         $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample'))
+    }
+    Wait-Until 'the focused work quote to be the keyboard target' $StepSeconds {
+        $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote)
     }
     Save-Screenshot 'inbox'
     Write-Output 'Passed: the sample inbox lists work and personal mail.'

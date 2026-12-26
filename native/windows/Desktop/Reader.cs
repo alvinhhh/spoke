@@ -105,12 +105,45 @@ internal sealed partial class Workspace
         return new() { Label = label, Icon = Theme.Icon(glyph), Flyout = flyout };
     }
 
-    private static string ReplyLabel(Entry[] rows) => rows switch
+    private static string ReplyAction(Entry[] rows, bool all = false)
     {
-        [{ Match.Earlier: true }] => "Reply to latest",
-        [{ Source: Row { HasDraft: true } }] => "Reply or resume draft",
-        _ => "Reply"
-    };
+        string action = all ? "Reply all" : "Reply";
+        return rows is [{ Match.Earlier: true }] ? action + " to latest" : action;
+    }
+
+    private string ReplyLabel(Entry[] rows, bool all = false, bool compact = true)
+    {
+        string action = ReplyAction(rows, all);
+        if (accounts.Length < 2 || rows is not [{ Thread: ThreadKey thread }] ||
+            !labels.TryGetValue(thread.AccountId, out var mailbox) || string.IsNullOrWhiteSpace(mailbox)) return action;
+
+        if (compact) mailbox = compactLabels.GetValueOrDefault(thread.AccountId, mailbox);
+        return $"{action} · {mailbox}";
+    }
+
+    private void UpdateReplies(Entry[] rows)
+    {
+        // The conversation's mailbox is known before composing. The sender may be an alias.
+        string help = rows is [{ Thread: ThreadKey thread }] && accounts.Length > 1 &&
+            accounts.FirstOrDefault(a => a.Id == thread.AccountId) is Account owner ? $"Mailbox {owner.Email}" : "";
+        if (rows is [{ Source: Row { HasDraft: true } }])
+            help = help.Length == 0 ? DraftNote : $"{help}\n{DraftNote}";
+
+        void Update(AppBarButton button, bool all)
+        {
+            string label = ReplyLabel(rows, all);
+            if (button.Label == label && AutomationProperties.GetHelpText(button) == help) return;
+            button.Label = label;
+            AutomationProperties.SetName(button, ReplyLabel(rows, all, compact: false));
+            AutomationProperties.SetHelpText(button, help);
+            string hint = Hint(label, button.KeyboardAcceleratorTextOverride);
+            ToolTipService.SetToolTip(button, help.Length == 0 ? hint : $"{hint}\n{help}");
+        }
+        Update(replyButton, all: false);
+        Update(replyAll, all: true);
+        string action = ReplyAction(rows);
+        if (replyHint.Text != action) replyHint.Text = action;
+    }
 
     private (bool Any, bool One, bool Group, bool Reminder, bool Undo)? commandState;
 
@@ -133,13 +166,7 @@ internal sealed partial class Workspace
         if (commandState?.Reminder != reminder) dismiss.Visibility = Shown(reminder);
         if (commandState?.Undo != canUndo) undo.IsEnabled = canUndo;
         commandState = (any, one, group, reminder, canUndo);
-        string reply = ReplyLabel(rows);
-        if (replyButton.Label != reply)
-        {
-            replyButton.Label = reply;
-            ToolTipService.SetToolTip(replyButton, Hint(reply, replyButton.KeyboardAcceleratorTextOverride));
-            replyHint.Text = reply;
-        }
+        UpdateReplies(rows);
         Relabel(star, StarLabel(rows));
         Relabel(unread, ReadLabel(rows));
     }
@@ -244,13 +271,20 @@ internal sealed partial class Workspace
         catch (MailException e) when (e.Code == "unavailable") { return []; }
     }
 
-    // Why a conversation is listed here, where the view alone does not say it.
-    private string Note(Entry entry) => entry.Source switch
+    // A draft in this thread need not be a reply to the latest message.
+    private const string DraftNote = "Draft in this conversation";
+
+    private string Note(Entry entry)
     {
-        Reminder reminder => "Reminder for " + When(reminder.Due),
-        Row row when Categories.Contains(place) && Query == "" => row.Reason,
-        _ => ""
-    };
+        string note = entry.Source switch
+        {
+            Reminder reminder => "Reminder for " + When(reminder.Due),
+            Row row when Categories.Contains(place) && Query == "" => row.Reason,
+            _ => ""
+        };
+        if (entry.Source is not Row { HasDraft: true }) return note;
+        return note.Length == 0 ? DraftNote : $"{note}  ·  {DraftNote}";
+    }
 
     // Fold a short history one message at a time. Group longer histories behind a single disclosure.
     private const int LeastFolded = 3;

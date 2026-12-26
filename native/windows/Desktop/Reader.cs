@@ -590,6 +590,9 @@ internal sealed partial class Workspace
     private void ShowNewest()
     {
         reading.UpdateLayout();
+        // Short conversations already fit. Avoid queuing a scroll back to
+        // zero, but always reset a nonzero offset left by the prior thread.
+        if (reading.ViewportHeight > 0 && reading.ScrollableHeight == 0 && reading.VerticalOffset == 0) return;
         var letters = reader.Children.OfType<Letter>().ToArray();
         int latest = Newest([.. letters.Select(l => l.Message)]);
         double top = latest < 0 ? 0 : letters[latest].TransformToVisual(reader).TransformPoint(default).Y;
@@ -656,7 +659,7 @@ internal sealed partial class Workspace
 
     private void ShowStart()
     {
-        if (Found is Letter found) ShowMatch(found);
+        if (shown?.Match?.Earlier == true && Found is Letter found) ShowMatch(found);
         else ShowNewest();
     }
 

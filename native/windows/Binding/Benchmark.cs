@@ -150,6 +150,18 @@ public static class BenchmarkFixture
     }
 }
 
+// The two rows expected at the original screen position. Only the first
+// top is fixed. The next row can move when the first changes height.
+public readonly record struct BenchmarkAnchor((string Account, string Id) First, (string Account, string Id) Second, int Top)
+{
+    public string? Problem((string Account, string Id) first, (string Account, string Id) second, int top)
+    {
+        if (first != First || second != Second) return $"expected {First}, {Second}, found {first}, {second}";
+        long delta = (long)top - Top;
+        return Math.Abs(delta) <= 1 ? null : $"expected top {Top}px, found {top}px, displacement {delta}px";
+    }
+}
+
 // Which copy of the screen is the first to show the result. Pictures are shades of gray, row by row.
 public sealed class BenchmarkSight
 {
@@ -269,6 +281,17 @@ public static class BenchmarkChecks
     public static void Run()
     {
         static void Check(bool holds, string what) { if (!holds) throw new InvalidOperationException("Benchmark self-check: " + what); }
+        var target = ("personal", "a");
+        var next = ("work", "b");
+        var after = ("personal", "c");
+        var archive = new BenchmarkAnchor(next, after, 217);
+        var undo = new BenchmarkAnchor(target, next, archive.Top);
+        Check(archive.Problem(next, after, 217) == null && undo.Problem(target, next, 217) == null, "original top");
+        Check(archive.Problem(next, after, 218) == null && undo.Problem(target, next, 216) == null, "one pixel of rounding");
+        Check(archive.Problem(("personal", "b"), after, 217) != null && archive.Problem(("work", "c"), after, 217) != null &&
+            archive.Problem(next, target, 217) != null, "wrong account, thread or following row");
+        Check(undo.Problem(next, after, 217) != null, "successor still in place after undo");
+        Check(archive.Problem(next, after, 215) != null && undo.Problem(target, next, 219) != null, "displaced rows");
         byte[] old = Paint(1), result = Paint(2), blank = Paint(2, strength: 0);
         (int, int)? Find(byte[]? before, params byte[][] copies) =>
             new BenchmarkSight().Find(before, [.. copies], Width, Height, 12) is { } found ? (found.Visible, found.Settled) : null;

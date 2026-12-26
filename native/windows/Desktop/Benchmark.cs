@@ -257,6 +257,8 @@ internal sealed partial class Workspace
                     : failed ?? BenchmarkRun.Describe(e);
                 if (trial is { Expected: not null } current && !app.opening.IsFaulted)
                     failure += ListFailure(current);
+                else if (trial is { Expected: null, Drawn: 0, LastFrame: not "none" } action)
+                    failure += $" Last placement failure: {action.LastFrame}.";
             }
             ended = true;
             trial = null;
@@ -493,7 +495,7 @@ internal sealed partial class Workspace
             var rows = app.Rows.ToArray();
             var all = rows.Select(r => r.Key).ToArray();
             int at = Array.IndexOf(all, key);
-            if (at < 2) throw new BenchmarkStop("The conversation to archive is not in its place.");
+            if (at < 2 || at + 2 >= all.Length) throw new BenchmarkStop("The conversation to archive is not in its place.");
             app.Choose(rows[at]);
             // Two rows stay above it, so the list has no reason to scroll when it leaves and returns.
             app.list.ScrollIntoView(rows[at - 2], ScrollIntoViewAlignment.Leading);
@@ -503,19 +505,47 @@ internal sealed partial class Workspace
             if (app.FocusedRow is not Entry focus || focus.Key != key || app.list.ContainerFromItem(focus) is not ListViewItem row)
                 throw new BenchmarkStop("The row did not take the focus.");
             var place = Beside(row, 4 * row.ActualHeight);
+            var successor = new BenchmarkAnchor(all[at + 1], all[at + 2], place.Y);
+            var original = new BenchmarkAnchor(key, all[at + 1], place.Y);
+
+            string? Position(Entry[] current, BenchmarkAnchor anchor)
+            {
+                if (current.Length <= at + 1) return "missing rows";
+                if (app.list.ContainerFromItem(current[at]) is not ListViewItem { Visibility: Visibility.Visible } item ||
+                    app.list.ItemFromContainer(item) is not Entry bound || bound.Key != current[at].Key)
+                    return "missing or stale row container";
+                var origin = item.TransformToVisual(null).TransformPoint(default);
+                int top = screen.OnScreen(origin.X, origin.Y, item.ActualWidth, item.ActualHeight).Y;
+                return anchor.Problem(bound.Key, current[at + 1].Key, top) ?? Placement(current, at, 2).Problem;
+            }
+
+            bool Placed(Entry[] current, BenchmarkAnchor anchor)
+            {
+                var problem = Position(current, anchor);
+                if (trial != null && problem != null) trial.LastFrame = problem;
+                return problem == null;
+            }
+
+            var before = app.Rows.ToArray();
+            if (!before.Select(r => r.Key).SequenceEqual(all)) throw new BenchmarkStop("The rows moved before archive.");
+            if (Position(before, original) is string initial) throw new BenchmarkStop($"Before archive: {initial}.");
             gone = key;
             var archive = await Measure("archive" + suffix, key.Item2,
-                () => app.Rows.ToArray() is var left && left.All(r => r.Key != key) && InPlace(left, at, 2), place, t => screen.Press(t, VirtualKey.E));
+                () => app.Rows.ToArray() is var left && left.All(r => r.Key != key) && Placed(left, successor), place, t => screen.Press(t, VirtualKey.E));
             gone = null;
             if (archive[0].Data is not Receipt { Changed: 1 } || app.last == null || app.Rows.Any(r => r.Key == key))
                 throw new BenchmarkStop("The conversation was not archived.");
-            if (at + 1 >= all.Length || app.Selected?.Key != all[at + 1] || app.FocusedRow?.Key != all[at + 1])
+            if (app.Selected?.Key != successor.First || app.FocusedRow?.Key != successor.First)
                 throw new BenchmarkStop("Archive did not leave the next conversation selected and focused.");
+            if (Position(app.Rows.ToArray(), successor) is string moved)
+                throw new BenchmarkStop($"Archive settled out of place: {moved}.");
             undoMatches = () => app.Selected?.Key == key && app.Rows.Select(r => r.Key).SequenceEqual(all);
-            await Measure("undo" + suffix, key.Item2, () => undoMatches() && InPlace(app.Rows.ToArray(), at, 2),
+            await Measure("undo" + suffix, key.Item2, () => undoMatches() && Placed(app.Rows.ToArray(), original),
                 place, t => screen.Press(t, VirtualKey.Z));
             if (app.last != null || !undoMatches()) throw new BenchmarkStop("The conversation did not come back.");
             if (app.FocusedRow?.Key != key) throw new BenchmarkStop("Undo did not return focus to the restored conversation.");
+            if (Position(app.Rows.ToArray(), original) is string shifted)
+                throw new BenchmarkStop($"Undo settled out of place: {shifted}.");
             undoMatches = null;
         }
 

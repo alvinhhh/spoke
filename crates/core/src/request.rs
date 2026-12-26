@@ -65,6 +65,12 @@ pub enum Request {
         account_id: String,
         thread_id: String,
     },
+    ContactMessages {
+        account_id: String,
+        source_thread_id: String,
+        thread_id: String,
+        email: String,
+    },
     Thread {
         account_id: String,
         thread_id: String,

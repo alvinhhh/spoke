@@ -17,6 +17,7 @@ struct ContactThread: Decodable, Equatable, Sendable, Identifiable {
     let unread: Bool
     var id: String { threadId }
     var visit: ContactVisit?
+    var correspondent: String?
     private enum CodingKeys: String, CodingKey { case threadId, subject, at, unread }
 }
 
@@ -71,7 +72,10 @@ extension Workspace {
         // The wire format scopes related IDs to the request. Keep that scope
         // even if a button outlives the selection that supplied its label.
         contact.visit = visit
-        for index in contact.recent.indices { contact.recent[index].visit = visit }
+        for index in contact.recent.indices {
+            contact.recent[index].visit = visit
+            contact.recent[index].correspondent = contact.email
+        }
         return contact
     }
 
@@ -85,15 +89,17 @@ extension Workspace {
     // A contact may have last written thousands of messages ago. Fetch only
     // that conversation and leave the active query and scroll position alone.
     func relatedMessages(_ thread: ContactThread) async throws -> [MailMessage] {
-        guard let engine, let visit = thread.visit, canReadRelated(thread) else { return [] }
+        guard let engine, let visit = thread.visit, let address = thread.correspondent,
+              canReadRelated(thread) else { return [] }
         let refresh = relatedRefresh
-        let rows: [MailMessage] = try await engine.call(.init(op: "thread", accountId: visit.key.accountId,
-                                                              threadId: thread.threadId))
+        let rows: [MailMessage] = try await engine.call(.init(op: "contactMessages", accountId: visit.key.accountId,
+                                                              threadId: thread.threadId, sourceThreadId: visit.key.threadId,
+                                                              email: address))
         try Task.checkCancellation()
         guard canReadRelated(thread), relatedRefresh == refresh,
               rows.allSatisfy({ $0.accountId == visit.key.accountId && $0.threadId == thread.threadId })
         else { return [] }
-        return rows.reversed().filter { $0.folder != "drafts" }
+        return Array(rows.reversed())
     }
 
     func writeTo(_ contact: MailContact, for key: MailKey) {

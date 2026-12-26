@@ -224,9 +224,49 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     }
     MoreDialogs(vm, target, more)
     if (contact && !docked && visit?.key == key) ContactSheet(vm) { contact = false }
+    vm.contactPreview?.let { preview -> key(preview) { ContactPreviewSheet(vm, preview, clock) } }
     if (more.grouping && row != null) Choice("Group", listOf<Pair<Group?, String>>(null to "Automatic") + Group.entries.map { it to it.title },
         Group.entries.find { it.name == row.category }, row.reason.ifBlank { null }?.let { "Now: $it" }, { more.grouping = false }) { vm.classify(key, it) }
     if (allow) AllowSuggestions(vm, account, { allow = false }) { vm.summarize() }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun ContactPreviewSheet(vm: Mailbox, preview: ContactPreview, clock: Clock) {
+    val close = { vm.closeContactPreview(preview) }
+    if (preview.source != vm.contactSource()) {
+        LaunchedEffect(preview) { close() }
+        return
+    }
+    var result by remember { mutableStateOf<List<Message>?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    LaunchedEffect(preview) {
+        try { result = vm.readContactPreview(preview) ?: return@LaunchedEffect close() }
+        catch (_: MailError) { failed = true }
+    }
+    val thread = result
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = close, sheetState = state, containerColor = MaterialTheme.colorScheme.surface) {
+        HStack(Modifier.padding(start = Edge, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Heading(vm.listAccountName(preview.source.owner.id))
+                Text(preview.message.subject.ifBlank { "No subject" }, Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            TextButton(onClick = close) { Text("Close") }
+        }
+        when {
+            failed -> Problem("Couldn’t load conversation.", Modifier.padding(Edge))
+            thread == null -> Waiting("Loading conversation")
+            thread.isEmpty() -> Empty("Conversation unavailable")
+            else -> LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 16.dp)) {
+                itemsIndexed(thread) { index, message ->
+                    HorizontalDivider(Modifier.padding(horizontal = Edge))
+                    MessageView(vm, null, message, clock, open = index == thread.lastIndex, label = null,
+                        hit = null, reveal = false, onRevealed = {})
+                }
+            }
+        }
+    }
 }
 
 @Composable private fun JumpToMessage(backToMatch: Boolean, jump: () -> Unit) {
@@ -559,7 +599,7 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
                 Disclosure(quoted)
             }
             if (review != null) MessageLinks(vm, review)
-            MessageFiles(vm, message)
+            if (visit != null) MessageFiles(vm, message)
         }
     }
 }

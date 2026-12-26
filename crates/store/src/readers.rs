@@ -201,6 +201,21 @@ impl InboxRead<'_> {
         Ok(messages)
     }
 
+    pub fn contact_messages(
+        &self,
+        id: &str,
+        source_thread: &str,
+        thread: &str,
+        email: &str,
+    ) -> Result<Vec<ReaderMessage>> {
+        let m = self.mailbox(id)?;
+        // Validate both conversations and read file versions in one snapshot.
+        let tx = m.db.unchecked_transaction()?;
+        let messages = m.contact_messages(source_thread, thread, email)?;
+        tx.commit()?;
+        Ok(messages)
+    }
+
     pub fn reply_source(
         &self,
         id: &str,

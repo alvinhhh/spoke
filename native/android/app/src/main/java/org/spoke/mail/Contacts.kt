@@ -50,6 +50,10 @@ internal data class ContactSource(
     override fun toString() = "ContactSource(<redacted>)"
 }
 
+internal fun Message.inContactHistory(gmail: Boolean) =
+    folder != "drafts" && folder != "spam" && folder != "trash" &&
+        !(gmail && labels.any { it.equals("DRAFT", ignoreCase = true) })
+
 // The list and contact lookup can see a sync before the reader does. Match the store's
 // newest incoming correspondent, falling back to To only for a sent-only conversation.
 internal fun List<Message>.contactSource(visit: ThreadVisit, owner: Account, version: Long?): ContactSource? {
@@ -64,8 +68,7 @@ internal fun List<Message>.contactSource(visit: ThreadVisit, owner: Account, ver
     var sentOnly = true
     var outgoing: ContactSource? = null
     for (message in asReversed()) {
-        when (message.folder) { "drafts", "spam", "trash" -> continue }
-        if (gmail && message.labels.any { it.equals("DRAFT", ignoreCase = true) }) continue
+        if (!message.inContactHistory(gmail)) continue
         if (message.folder == "sent" || gmail && "SENT" in message.labels) {
             if (sentOnly && outgoing == null) {
                 val email = message.to.asSequence().flatMap { recipients(it) }.firstNotNullOfOrNull(::externalAddress)
@@ -81,16 +84,19 @@ internal fun List<Message>.contactSource(visit: ThreadVisit, owner: Account, ver
     return if (sentOnly) outgoing else null
 }
 
+internal class ContactPreview(contact: ContactSelection, val message: ContactMessage) {
+    val source = contact.source
+    // The displayed sender may keep mixed case. Reuse the address returned by the store.
+    val email = contact.info.email
+}
+
 internal class ContactSelection(val source: ContactSource, val info: ContactContext) {
     val canCompose = validAddress(info.email) && validRecipient(info.email) &&
         source.owner.addresses.none { it.equals(info.email, ignoreCase = true) }
     val recent = info.recent.filter { it.threadId.isNotBlank() && it.threadId != source.visit.key.threadId }
         .distinctBy { it.threadId }
 
-    fun open(vm: Mailbox, message: ContactMessage) {
-        if (source != vm.contactSource() || message !in recent) return
-        vm.open(ThreadKey(source.owner.id, message.threadId))
-    }
+    fun open(vm: Mailbox, message: ContactMessage) = vm.openContactPreview(this, message)
 
     fun done(vm: Mailbox, item: FollowUp) {
         if (source != vm.contactSource() || item !in info.followUps || item !in vm.followUps) return
@@ -110,12 +116,12 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
 
 @Composable internal fun ContactSheet(vm: Mailbox, dismiss: () -> Unit) {
     Sheet(dismiss, "Contact") { leave ->
-        ContactContent(vm, leave)
+        ContactContent(vm, leave, dismiss)
         TextButton(onClick = dismiss, modifier = Modifier.align(Alignment.End).padding(end = 12.dp)) { Text("Close") }
     }
 }
 
-@Composable private fun ContactContent(vm: Mailbox, leave: (() -> Unit) -> Unit = { it() }) {
+@Composable private fun ContactContent(vm: Mailbox, leave: (() -> Unit) -> Unit = { it() }, dismiss: () -> Unit = {}) {
     val source = vm.contactSource()
     val inset = Modifier.padding(horizontal = Edge)
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
@@ -182,7 +188,9 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
                 if (contact.recent.isEmpty()) Text("No other conversations", Modifier.padding(top = 8.dp), quiet, style = type.bodyMedium)
             }
             for (message in contact.recent) {
-                ContactRow(message, account, clock, now) { leave { contact.open(vm, message) } }
+                ContactRow(message, account, clock, now) {
+                    if (contact.open(vm, message)) dismiss()
+                }
             }
         }
     }

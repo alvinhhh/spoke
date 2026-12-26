@@ -475,6 +475,7 @@ struct MailAction: Encodable, Sendable {
 struct MailRequest: Encodable, Sendable {
     let op: String
     var accountId, threadId, messageId, draftId: String?
+    var sourceThreadId: String?
     var messageRevision: String?
     var view: MailView?
     var query: String?

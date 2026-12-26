@@ -77,6 +77,20 @@ public readonly record struct ContactSpeaker(string? Email, string? Name)
 
 public sealed partial class Mail
 {
+    public async Task<Message[]> RelatedMessages(ThreadKey source, ContactProfile profile, ContactThread item,
+        CancellationToken ct = default)
+    {
+        if (!profile.Owns(item) || item.ThreadId == source.ThreadId) throw new MailException("wrongAccount");
+        var messages = await Call<Message[]>(new
+        {
+            op = "contactMessages", source.AccountId, sourceThreadId = source.ThreadId, item.ThreadId, profile.Email
+        }, ct).ConfigureAwait(false);
+        if (messages.Any(m => m is not { Id.Length: > 0 } || m.AccountId != source.AccountId || m.ThreadId != item.ThreadId))
+            throw new MailException("wrongAccount");
+        Array.Reverse(messages);
+        return messages;
+    }
+
     public async Task<ContactProfile?> ContactContext(ThreadKey key, CancellationToken ct = default)
     {
         // A conversation without a single identifiable contact is a successful null result.

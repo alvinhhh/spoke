@@ -40,9 +40,11 @@ class ContactsTest {
         val seed = fake.thread(work).first()
         fake.deliver(fake.thread(work).last().copy(from = "Jo <$recipient>", senderName = "Jo"))
         fake.messages += seed.copy(id = "same-id", accountId = other.accountId)
-        fake.messages += seed.copy(id = "old-work", threadId = "older", folder = "archive")
+        val older = seed.copy(id = "old-work", threadId = "older", folder = "archive", from = recipient, unread = true)
+        fake.messages += older
         fake.messages += seed.copy(id = "old-personal", threadId = "older", accountId = other.accountId)
         fake.answers["contactContext"] = context
+        fake.answers["contactMessages"] = Json.encodeToJsonElement(listOf(older))
         fake.followUps[work] = listOf(reminder)
         fake.followUps[other] = listOf(reminder)
         val vm = Mailbox(host, host.engine, scope, Settings(sample = !gmail), fake.accounts.toList()) { _, _ -> }
@@ -66,13 +68,107 @@ class ContactsTest {
         assertEquals("Proof", message.subject)
         assertEquals(1700000000L, message.at)
         assertTrue(message.unread)
-        contact.open(vm, message)
+        val visit = vm.visit
+        val messages = vm.messages
+        calls.clear()
+        assertTrue(contact.open(vm, message))
+        val preview = vm.contactPreview!!
+        val older = vm.readContactPreview(preview)!!.single()
+        assertEquals("old-work", older.id)
+        assertTrue(older.unread)
+        assertEquals(work, vm.opened)
+        vm.closeContactPreview(preview)
         runCurrent()
-        assertEquals(ThreadKey("work", "older"), vm.opened)
-        assertEquals("old-work", vm.messages.single().id)
-        assertEquals(1, host.fake.operations("thread").size)
-        assertTrue(host.fake.operations("list").isEmpty())
-        assertTrue(host.fake.operations("loadMessage").isEmpty())
+        assertNull(vm.contactPreview)
+        assertSame(visit, vm.visit)
+        assertSame(messages, vm.messages)
+        assertNull(vm.editor)
+        assertEquals(Json.parseToJsonElement("""
+            {"op":"contactMessages","accountId":"work","sourceThreadId":"quote","threadId":"older","email":"jo@example.org"}
+        """), calls.single())
+    }
+
+    @Test fun previewUsesTheStoreAddressForAMixedCaseSender() = runTest {
+        val host = testHost()
+        val vm = mailbox(host)
+        host.fake.deliver(host.fake.thread(work).last().copy(from = "Jo <Jo@Example.org>"))
+        vm.open(other); runCurrent()
+        vm.open(work); runCurrent()
+        val source = checkNotNull(vm.contactSource())
+        assertEquals("Jo@Example.org", source.email)
+        val contact = checkNotNull(vm.readContact(source))
+        assertTrue(contact.open(vm, contact.recent.single()))
+        assertEquals("old-work", vm.readContactPreview(vm.contactPreview!!)!!.single().id)
+        assertEquals(JsonPrimitive(recipient), host.fake.operations("contactMessages").single()["email"])
+    }
+
+    @Test fun previewChecksEveryMessageAndNeverFallsBackToTheFullThread() = runTest {
+        val host = testHost()
+        val vm = mailbox(host, gmail = true)
+        val contact = vm.readContact(vm.contactSource()!!)!!
+        val recent = contact.recent.single()
+        assertTrue(contact.open(vm, recent))
+        val preview = vm.contactPreview!!
+        val prior = host.fake.thread(ThreadKey(work.accountId, recent.threadId)).single()
+        host.fake.calls.clear()
+        for (foreign in listOf(prior.copy(accountId = other.accountId), vm.messages.first())) {
+            host.fake.answers["contactMessages"] = Json.encodeToJsonElement(listOf(prior, foreign))
+            val error = runCatching { vm.readContactPreview(preview) }.exceptionOrNull()
+            assertEquals("wrongAccount", (error as MailError).code)
+        }
+        host.fake.answers["contactMessages"] = JsonArray(emptyList())
+        assertTrue(vm.readContactPreview(preview)!!.isEmpty())
+        assertEquals(List(3) { "contactMessages" }, host.fake.calls.map { it.getValue("op").jsonPrimitive.content })
+        assertNull(vm.threadProblem)
+    }
+
+    @Test fun previewKeepsDeliveredMessagesInOrderAndExcludesDraftsAndHiddenFolders() = runTest {
+        val host = testHost()
+        val vm = mailbox(host, gmail = true)
+        val contact = vm.readContact(vm.contactSource()!!)!!
+        val recent = contact.recent.single()
+        assertTrue(contact.open(vm, recent))
+        val prior = host.fake.thread(ThreadKey(work.accountId, recent.threadId)).single()
+        host.fake.answers["contactMessages"] = Json.encodeToJsonElement(listOf(
+            prior, prior.copy(id = "unsent", folder = "drafts"), prior.copy(id = "draft", labels = listOf("DRAFT")),
+            prior.copy(id = "spam", folder = "spam"), prior.copy(id = "deleted", folder = "trash"),
+            prior.copy(id = "reply", at = prior.at + 1),
+        ))
+        assertEquals(listOf("old-work", "reply"), vm.readContactPreview(vm.contactPreview!!)!!.map { it.id })
+    }
+
+    private fun TestScope.openEarlierMatch(host: TestHost, vm: Mailbox): Message {
+        val first = vm.messages.first()
+        val hit = SearchMatch(first.id, first.at, first.folder, true, "subject", first.subject)
+        val page = vm.page!!
+        val row = page.rows.single { it.key == work }.copy(searchMatch = hit)
+        host.fake.answers["list"] = Json.encodeToJsonElement(page.copy(rows = listOf(row)))
+        vm.openSearch(); vm.search("quote", 0); runCurrent()
+        vm.open(vm.page!!.rows.single()); runCurrent()
+        assertEquals(first.id, vm.visit!!.matchId)
+        return first
+    }
+
+    @Test fun backFromRecentKeepsEarlierSearchMatchAndRejectsLatePreview() = runTest {
+        val host = testHost()
+        val vm = mailbox(host)
+        val first = openEarlierMatch(host, vm)
+        val visit = vm.visit!!
+        val messages = vm.messages
+        val contact = vm.readContact(vm.contactSource()!!)!!
+        assertTrue(contact.open(vm, contact.recent.single()))
+        val preview = vm.contactPreview!!
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { vm.readContactPreview(preview) }
+        vm.back()
+        assertNull(pending.await())
+        assertNull(vm.contactPreview)
+        assertSame(visit, vm.visit)
+        assertSame(messages, vm.messages)
+        assertEquals(first.id, vm.visit!!.matchId)
+        vm.back()
+        assertNull(vm.opened)
+        assertTrue(vm.searching)
+        assertEquals("quote", vm.query)
     }
 
     @Test fun noContactAndBrokenRepliesAreDistinct() = runTest {
@@ -98,7 +194,7 @@ class ContactsTest {
         runCurrent()
         for (key in listOf(other, work)) {
             if (key != vm.opened) { vm.open(key); runCurrent() }
-            old.open(vm, old.recent.single())
+            assertFalse(old.open(vm, old.recent.single()))
             old.done(vm, reminder)
             vm.composeContact(old)
             runCurrent()
@@ -116,7 +212,7 @@ class ContactsTest {
         val old = vm.readContact(vm.contactSource()!!)!!
         host.fake.changed(listOf(work))
         vm.reload(); runCurrent()
-        old.open(vm, old.recent.single())
+        assertFalse(old.open(vm, old.recent.single()))
         vm.composeContact(old)
         old.done(vm, reminder)
         runCurrent()
@@ -159,7 +255,7 @@ class ContactsTest {
         assertNull(vm.readContact(between))
         host.fake.answers["contactContext"] = context
         assertNull(vm.readContact(current))
-        held.open(vm, held.recent.single())
+        assertFalse(held.open(vm, held.recent.single()))
         held.done(vm, reminder)
         vm.composeContact(held)
         runCurrent()
@@ -175,14 +271,7 @@ class ContactsTest {
     @Test fun olderSearchMatchDoesNotChooseTheContact() = runTest {
         val host = testHost()
         val vm = mailbox(host)
-        val first = vm.messages.first()
-        val hit = SearchMatch(first.id, first.at, first.folder, true, "subject", first.subject)
-        val page = vm.page!!
-        val row = page.rows.single { it.key == work }.copy(searchMatch = hit)
-        host.fake.answers["list"] = Json.encodeToJsonElement(page.copy(rows = listOf(row)))
-        vm.openSearch(); vm.search("quote", 0); runCurrent()
-        vm.open(vm.page!!.rows.single()); runCurrent()
-        assertEquals(first.id, vm.visit!!.matchId)
+        val first = openEarlierMatch(host, vm)
         val source = vm.contactSource()!!
         assertEquals(recipient, vm.readContact(source)!!.info.email)
         host.fake.answers["contactContext"] = JsonObject(context.jsonObject + ("email" to JsonPrimitive(first.from)))
@@ -237,7 +326,7 @@ class ContactsTest {
         session.cancel()
         assertNull(pending.await())
         assertNull(vm.contactSource())
-        old.open(vm, old.recent.single())
+        assertFalse(old.open(vm, old.recent.single()))
         old.done(vm, reminder)
         vm.composeContact(old)
         runCurrent()

@@ -67,6 +67,12 @@ class SampleSmokeTest {
         val next = engine.list(limit = 2, offset = 2)
         assertTrue(next.rows.isNotEmpty() && next.rows.none { it.key in inbox.rows.map { row -> row.key } })
         val messages = engine.thread(quote)
+        val contact = checkNotNull(engine.contactContext(quote))
+        val proof = contact.recent.first { it.threadId == "proof-times" }
+        val related = engine.contactMessages(quote, proof.threadId, contact.email)
+        assertTrue(related.isNotEmpty() && related.all { it.accountId == "work" && it.threadId == proof.threadId })
+        assertTrue(engine.contactMessages(quote, proof.threadId, "other@paper.example").isEmpty())
+        assertTrue(engine.contactMessages(ThreadKey("personal", "quote"), proof.threadId, contact.email).isEmpty())
         assertTrue(messages.zipWithNext().all { (a, b) -> a.at <= b.at })
         assertTrue(messages.any { it.body.contains("650") })
         assertTrue(engine.list(query = "renewal").rows.any { it.key == ThreadKey("personal", "renewal") })

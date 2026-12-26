@@ -508,6 +508,9 @@ internal sealed partial class Workspace : Window
             var changes = await open.Changes(version);
             if (open != mail) return;
             RenewPrepared(changes);
+            // A history preview is outside the reader. A move to Trash or
+            // a new revision must retire even a preview that's still loading.
+            if (contactPreview is { } preview && changes.AffectsMessages(preview.Key)) CloseContactPreview();
             // At midnight the date headings move on.
             if ((changes.Reset || changes.Keys.Length > 0 || place.Kind == Kind.Outbox || FollowUpBecameDue || today != DateTime.Today)
                 && !await ReloadAfterSync(changes)) return;

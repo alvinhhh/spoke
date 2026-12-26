@@ -128,15 +128,22 @@ public sealed class SpokeTestWindow
         });
     }
 
-    public bool Press(string button, string id = null) { return Activate(Button, button, id); }
+    public bool Press(string button, string id = null) { return Activate(Button, n => n == button, id); }
 
-    public bool ReviewLink(string label) { return Activate(Hyperlink, label, null); }
+    public bool ReviewLink(string label) { return Activate(Hyperlink, n => n == label, null); }
 
-    private bool Activate(int type, string label, string id)
+    // A history button's accessible name includes a localized date and an optional unread prefix.
+    public bool PressHistory(string subject)
+    {
+        return Activate(Button, n => n.StartsWith(subject + " \u00b7 ", StringComparison.Ordinal) ||
+            n.StartsWith("Unread \u00b7 " + subject + " \u00b7 ", StringComparison.Ordinal), null);
+    }
+
+    private bool Activate(int type, Predicate<string> matches, string id)
     {
         return Try(delegate
         {
-            var element = Find(automation.ElementFromHandle(window), type, n => n == label, true, id);
+            var element = Find(automation.ElementFromHandle(window), type, matches, true, id);
             if (element == null || !(bool)element.GetCurrentPropertyValue(IsEnabled)) return false;
             if (Invoke(element)) return true;
             Problem = "The control cannot be invoked through UI Automation.";

@@ -1,6 +1,7 @@
 use super::{Mailbox, RECENT, Result, params};
-use crate::{FollowUp, outbox::address::strict};
+use crate::{FollowUp, ReaderMessage, outbox::address::strict, parse};
 use serde::Serialize;
+use spoke_model::Message;
 use std::fmt;
 
 #[derive(Serialize)]
@@ -70,6 +71,13 @@ fn sender(field: &str) -> Option<String> {
     valid(&email).then_some(email)
 }
 
+fn sent_to(to: &[String], email: &str) -> bool {
+    to.iter()
+        .filter_map(|field| strict(field))
+        .flatten()
+        .any(|address| address == email)
+}
+
 fn display_name(field: &str, name: &str, email: &str) -> String {
     let mut name = name.trim();
     if name.is_empty() {
@@ -86,9 +94,6 @@ fn display_name(field: &str, name: &str, email: &str) -> String {
 
 impl Mailbox {
     pub fn contact_context(&self, thread_id: &str) -> Result<Option<ContactContext>> {
-        if self.account.email.is_empty() {
-            return Ok(None);
-        }
         let tx = self.db.unchecked_transaction()?;
         let context = if let Some((name, email)) = self.correspondent(thread_id)? {
             let recent = self.contact_history(thread_id, &email)?;
@@ -106,6 +111,9 @@ impl Mailbox {
     }
 
     fn correspondent(&self, thread: &str) -> Result<Option<(String, String)>> {
+        if self.account.email.is_empty() {
+            return Ok(None);
+        }
         let mut statement = self.db.prepare_cached(&format!(
             "{VISIBLE} SELECT sent,json_extract(payload,CASE WHEN sent THEN '$.to' ELSE '$.from' END),
                     json_extract(payload,'$.senderName')
@@ -144,6 +152,51 @@ impl Mailbox {
             }
         }
         Ok(if sent_only { outgoing } else { None })
+    }
+
+    pub(crate) fn contact_messages(
+        &self,
+        source_thread: &str,
+        thread: &str,
+        email: &str,
+    ) -> Result<Vec<ReaderMessage>> {
+        if source_thread == thread
+            || self
+                .correspondent(source_thread)?
+                .is_none_or(|(_, address)| address != email)
+        {
+            return Ok(vec![]);
+        }
+
+        // History requires a visible newest message and at least one exact
+        // match, which can be an earlier message in a group conversation.
+        let mut statement = self.db.prepare_cached(&format!(
+            "{VISIBLE} SELECT m.sent,m.payload FROM threads t
+             JOIN visible n ON n.rid=t.newest JOIN visible m ON m.tid=t.tid
+             WHERE t.tid=?2 AND t.trash=0 ORDER BY m.sent_at,m.uid"
+        ))?;
+        let gmail = self.account.provider == spoke_model::Provider::Gmail;
+        let mut rows = statement.query(params![gmail, thread])?;
+        let mut related = false;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            let message: Message = parse(&row.get::<_, String>(1)?)?;
+            if !related {
+                related = if row.get::<_, bool>(0)? {
+                    sent_to(&message.to, email)
+                } else {
+                    sender(&message.from).as_deref() == Some(email)
+                };
+            }
+            messages.push(message);
+        }
+        if !related {
+            return Ok(vec![]);
+        }
+        messages
+            .into_iter()
+            .map(|message| self.reader_message(message))
+            .collect()
     }
 
     fn contact_history(&self, thread: &str, email: &str) -> Result<Vec<ContactThread>> {
@@ -210,12 +263,10 @@ impl Mailbox {
             };
             let field = detail.get::<_, Option<String>>(1)?.unwrap_or_default();
             let exact = if detail.get::<_, bool>(0)? {
-                serde_json::from_str::<Vec<String>>(&field)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|to| strict(to))
-                    .flatten()
-                    .any(|a| a == email)
+                sent_to(
+                    &serde_json::from_str::<Vec<String>>(&field).unwrap_or_default(),
+                    email,
+                )
             } else {
                 sender(&field).as_deref() == Some(email)
             };

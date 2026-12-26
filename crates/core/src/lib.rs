@@ -613,6 +613,19 @@ impl Engine {
                 check(&cancel)?;
                 return value(&contact);
             }
+            ContactMessages {
+                account_id,
+                source_thread_id,
+                thread_id,
+                email,
+            } => {
+                let reader = self.readers.threads()?;
+                check(&cancel)?;
+                let messages =
+                    reader.contact_messages(&account_id, &source_thread_id, &thread_id, &email)?;
+                check(&cancel)?;
+                return value(&messages);
+            }
             FollowUp {
                 account_id,
                 command: request::FollowUpCommand::List { thread_id },

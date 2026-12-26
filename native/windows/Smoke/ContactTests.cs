@@ -51,6 +51,27 @@ internal static class ContactTests
             """{"op":"contactContext","accountId":"home","threadId":"current"}"""
         ]), "Contact lookup is mailbox scoped and never fetches or changes a message");
 
+        var older = open with { ThreadId = other.ThreadId, Folder = "archive" };
+        var newer = older with { Id = "reply", At = 11, Folder = "inbox", Unread = true };
+        script.On("contactMessages", _ => new[] { older, newer });
+        engine.Clear();
+        await Fails("wrongAccount", () => mail.RelatedMessages(key, changed, other));
+        That(await mail.RelatedMessages(key, profile, other) is [{ Id: "reply", Unread: true }, { Id: "m" }] &&
+            engine.Calls.Single().Request.GetRawText() ==
+                """{"op":"contactMessages","accountId":"work","sourceThreadId":"current","threadId":"previous","email":"sam@example.org"}""",
+            "Only the displayed contact's history is requested, newest first in the viewer, without read-state changes");
+        script.On("contactMessages", _ => Array.Empty<Message>());
+        That(await mail.RelatedMessages(key, profile, other) is [], "Stale contact history leaves the viewer empty");
+        foreach (var invalid in new[]
+        {
+            older with { AccountId = "home" }, older with { ThreadId = key.ThreadId }, older with { Id = "" }
+        })
+        {
+            script.On("contactMessages", _ => new[] { newer, invalid });
+            await Fails("wrongAccount", () => mail.RelatedMessages(key, profile, other));
+        }
+        await Canceled(mail.RelatedMessages(key, profile, other, new CancellationToken(true)));
+
         script.On("contactContext", _ => profile with { FollowUps = null });
         That(await mail.ContactContext(key) is { FollowUps: null }, "Older responses omit reminders");
         script.On("contactContext", _ => profile with { FollowUps = [] });

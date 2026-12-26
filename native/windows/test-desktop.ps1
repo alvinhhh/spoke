@@ -202,6 +202,18 @@ function Test-InboxSidebars {
         Hide-InboxMailboxes
         Assert-ContactHistory
     }
+    Wait-Until 'the previous work conversation in the context sidebar' $StepSeconds {
+        $script:ui.PressHistory('Press proof timing')
+    }
+    Wait-Until 'the earlier work message, with its body' $StepSeconds {
+        $script:ui.AreaHolds('Conversation, newest message first', [string[]] ('both proofs together on Tuesday')) -and
+            $script:ui.Shows($button, 'Close')
+    }
+    Wait-Until 'the conversation close button' $StepSeconds { $script:ui.Press('Close') }
+    Wait-Until 'the original inbox selection after the preview' $StepSeconds {
+        $script:ui.Absent($button, 'Close') -and $script:ui.RowSelected($quote)
+    }
+    Assert-ContactHistory
     Send-SpokeKeys '^.' -OnRow $quote
     Wait-Until 'Ctrl+period to hide contact details' $StepSeconds {
         $script:ui.Shows($button, 'Show context sidebar') -and $script:ui.Absent($button, 'Compose to maya@paper.example')

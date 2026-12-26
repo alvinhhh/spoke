@@ -152,9 +152,17 @@ internal class Engine internal constructor(
     }.also { page ->
         if (accountId != null && page.rows.any { it.accountId != accountId }) throw MailError("wrongAccount")
     }
-    suspend fun thread(key: ThreadKey) = request<List<Message>>("thread") { thread(key) }.also { messages ->
-        if (messages.any { it.accountId != key.accountId || it.threadId != key.threadId }) throw MailError("wrongAccount")
+    private fun List<Message>.checkedThread(key: ThreadKey): List<Message> {
+        if (any { it.accountId != key.accountId || it.threadId != key.threadId }) throw MailError("wrongAccount")
+        return this
     }
+    suspend fun thread(key: ThreadKey) = request<List<Message>>("thread") { thread(key) }.checkedThread(key)
+    suspend fun contactMessages(source: ThreadKey, threadId: String, email: String) = request<List<Message>>("contactMessages") {
+        account(source.accountId)
+        put("sourceThreadId", source.threadId)
+        put("threadId", threadId)
+        put("email", email)
+    }.checkedThread(ThreadKey(source.accountId, threadId))
     private fun JsonObjectBuilder.file(message: Message, index: Int, info: AttachmentInfo) {
         account(message.accountId); put("messageId", message.id); put("index", index); put("fileVersion", info.version)
     }

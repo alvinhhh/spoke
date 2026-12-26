@@ -34,6 +34,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | thread | accountId, threadId | Message[] oldest first. Files have empty data and matching `attachmentInfo` entries. |
 | inboxCounts | accountId (optional) | Unread conversation totals for the inbox and four groups, plus coverage |
 | contactContext | accountId, threadId | [Contact and thread follow-ups](#contact-and-thread-follow-ups) or null |
+| contactMessages | accountId, sourceThreadId, threadId, email | Visible messages in a related conversation, oldest first |
 | attachment | accountId, messageId, index, fileVersion | The selected version of one file with base64 data |
 | mutate | keys:ThreadKey[], action:Mutation | Receipt below |
 | snooze | keys:ThreadKey[], until | Receipt |
@@ -168,6 +169,8 @@ Once the provider might have accepted a send, never offer undo. A negative Sent 
 `{"op":"inboxCounts"}` returns `{inbox,important,needsReply,waiting,newsletters,incomplete}`. Omit `accountId` to combine mailboxes. Each number counts unread conversations visible in that view without a search. Snoozed mail stays out of the Inbox until it wakes. The group views span folders and honor manual corrections. When `incomplete` is true, counts include only mail already cached on this device.
 
 `{"op":"contactContext","accountId":"work","threadId":"delivery"}` reads cached mail in one account. It returns `{name,email,recent,followUps}` or null if no correspondent qualifies. Spoke uses the latest identifiable sender outside the account, falling back to a To address only in a Sent-only thread. `recent` lists up to five other threads matching that address in From or sent To, newest first, as `{threadId,subject,at,unread}`. `followUps` covers the requested thread only.
+
+To preview a recent conversation, pass the original thread as `sourceThreadId`, its correspondent as `email`, and the selected history entry as `threadId`. `contactMessages` checks both conversations in the same mailbox snapshot. A changed correspondent, unrelated conversation or unavailable history returns an empty array. Drafts, spam and trash stay out of the preview. This read leaves selection and unread state intact.
 
 With an empty query, `list` view `followUps` shows active threads in due order, including upcoming items. View `reminders` shows only due threads, newest message first. Each row carries the earliest active `followUp` as `{draftId,revision,due,recipient,count}`. `count` includes all active follow-ups in the thread. `recipient` is the first To entry from a single matching Sent copy, or null if missing or ambiguous.
 

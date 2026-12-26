@@ -433,6 +433,7 @@ internal class Mailbox(
             editor != null -> closeEditor()
             labeling != null -> if (labeling?.back() == false) labeling = null
             place == Place.Settings -> { place = beneath; updateDraftView() }
+            contactPreview != null -> contactPreview = null
             selected != null -> stopSelecting()
             opened != null -> closeThread()
             searching -> closeSearch()
@@ -681,6 +682,28 @@ internal class Mailbox(
         return ContactSelection(source, info)
     }
 
+    // Leave the reader visit in place so its list selection, search hit and disclosures survive Back.
+    var contactPreview by mutableStateOf<ContactPreview?>(null); private set
+
+    fun openContactPreview(contact: ContactSelection, message: ContactMessage): Boolean {
+        if (contactPreview != null || contact.source != contactSource() || message !in contact.recent) return false
+        contactPreview = ContactPreview(contact, message)
+        return true
+    }
+
+    fun closeContactPreview(preview: ContactPreview) {
+        if (contactPreview === preview) contactPreview = null
+    }
+
+    suspend fun readContactPreview(preview: ContactPreview): List<Message>? {
+        fun current() = contactPreview === preview && preview.source == contactSource()
+        if (!current()) return null
+        val source = preview.source
+        val thread = engine.contactMessages(source.visit.key, preview.message.threadId, preview.email)
+        if (!current()) return null
+        return thread.filter { it.inContactHistory(source.owner.provider == Provider.gmail) }
+    }
+
     fun composeContact(contact: ContactSelection) {
         if (!contact.canCompose || contact.source != contactSource()) return
         startEditor(contact.source.owner.id, Mode.new, null, contact = contact)
@@ -688,6 +711,7 @@ internal class Mailbox(
 
     private fun open(next: ThreadVisit) { closeThread(); visit = next; loadThread() }
     fun closeThread() {
+        contactPreview = null
         clearCompose()
         messageLoader?.cancel(); messageLoad = null
         reader?.cancel(); closeSummary()

@@ -68,6 +68,24 @@ fn thread_inbox_and_search_read_committed_mail_while_writer_holds_state() {
                 thread_id: "quote".into(),
             })
             .unwrap();
+        let history = |account: &str, email: &str| {
+            let request = serde_json::from_value(json!({
+                "op": "contactMessages",
+                "accountId": account,
+                "sourceThreadId": "quote",
+                "threadId": "proof-times",
+                "email": email,
+            }))
+            .unwrap();
+            app.execute(request).unwrap()
+        };
+        let proof = history("work", "maya@paper.example");
+        assert!(!proof.as_array().unwrap().is_empty());
+        assert!(proof.as_array().unwrap().iter().all(|message| {
+            message["accountId"] == "work" && message["threadId"] == "proof-times"
+        }));
+        assert_eq!(history("personal", "maya@paper.example"), json!([]));
+        assert_eq!(history("work", "other@paper.example"), json!([]));
         let reminders = app
             .execute(Request::FollowUp {
                 account_id: "personal".into(),

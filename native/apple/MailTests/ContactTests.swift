@@ -183,6 +183,10 @@ final class ContactTests: XCTestCase {
         XCTAssertNil(mail.accountId)
         XCTAssertEqual(mail.query, "800")
         XCTAssertTrue(mail.messages.isEmpty)
+        let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: [target], action: .trash), lane: .write)
+        let afterTrash = try await mail.relatedMessages(thread)
+        XCTAssertTrue(afterTrash.isEmpty)
+        XCTAssertEqual(mail.selection, quote)
         mail.sheet = nil
         XCTAssertNil(mail.relatedThread)
         mail.accountId = "personal"

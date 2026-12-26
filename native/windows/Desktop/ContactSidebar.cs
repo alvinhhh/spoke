@@ -13,6 +13,7 @@ internal sealed partial class Workspace
 {
     private readonly ScrollViewer contactScroll = new() { HorizontalScrollMode = ScrollMode.Disabled };
     private readonly QuerySlot contactReads = new(), contactOpens = new();
+    private (ThreadKey Key, ContentDialog? Viewer)? contactPreview;
     private bool contactVisible;
     private ContactVisit? contactVisit;
     private (long Generation, long Selection, ThreadKey Key)? contactFocus;
@@ -27,7 +28,7 @@ internal sealed partial class Workspace
         public string? PresentedEmail;
         public ContactProfile? Profile;
         public FollowUp[]? Reminders;
-        public bool Editable;
+        public bool Editable, ShowReply;
     }
 
     private FrameworkElement MakeContextSidebar(Action collapse)
@@ -117,7 +118,8 @@ internal sealed partial class Workspace
         {
             if (ReferenceEquals(current.Row, row))
             {
-                if (current.Reminders != null && current.Editable != (Conversation == row.Key)) DrawContact(current);
+                if (current.Reminders != null && (current.Editable != (Conversation == row.Key) ||
+                    current.ShowReply != (!panes && !detail))) DrawContact(current);
                 return;
             }
             // Replacing a name-only list row (e.g. a flag change) is not
@@ -126,7 +128,7 @@ internal sealed partial class Workspace
         }
 
         contactReads.Cancel();
-        contactOpens.Cancel();
+        CloseContactPreview();
         contactVisit = null;
         if (contactScroll.VerticalOffset > 0) contactScroll.ChangeView(null, 0, null, true);
         if (row == null)
@@ -166,12 +168,14 @@ internal sealed partial class Workspace
             if (visit.Reminders != null && visit.Reminders.SequenceEqual(reminders) &&
                 visit.Profile?.Email == profile?.Email && visit.Profile?.Name == profile?.Name &&
                 (visit.Profile == null || visit.Profile.Recent.SequenceEqual(profile!.Recent))) return;
+            if (visit.Profile?.Email != profile?.Email) CloseContactPreview();
             (visit.Profile, visit.Reminders) = (profile, reminders);
             DrawContact(visit);
         }
         catch (Exception) when (!Current()) { }
         catch (Exception)
         {
+            CloseContactPreview();
             visit.Profile = null;
             visit.Reminders = null;
             var retry = Action("Try again", Do(() => { if (OnContact(visit)) InvalidateContactContext(); }), quiet: true);
@@ -203,16 +207,11 @@ internal sealed partial class Workspace
     private void DrawContact(ContactVisit visit)
     {
         var content = Column(18);
-        content.Margin = new(10, 20, 10, 24);
+        content.Margin = new(10, 18, 10, 24);
+        var mailbox = compactLabels.GetValueOrDefault(visit.Row.AccountId, Owner(visit.Row.AccountId).Email);
         if (visit.Profile is { } profile)
         {
-            content.Children.Add(ContactIdentity(visit, profile));
-            string mailbox = compactLabels.GetValueOrDefault(visit.Row.AccountId, Owner(visit.Row.AccountId).Email);
-            var history = ContactSection("Recent in " + mailbox);
-            if (profile.Recent.Length == 0)
-                history.Children.Add(new TextBlock { Text = "No other conversations", Style = Theme.Get<Style>(Theme.Secondary), Margin = new(8, 0, 8, 0) });
-            foreach (var item in profile.Recent) history.Children.Add(ContactHistoryRow(visit, item));
-            content.Children.Add(history);
+            content.Children.Add(ContactIdentity(visit, profile, mailbox));
         }
         else
         {
@@ -222,7 +221,9 @@ internal sealed partial class Workspace
             content.Children.Add(empty);
         }
 
-        visit.Editable = Conversation == visit.Row.Key;
+        var rows = Targets;
+        visit.Editable = rows is [{ Thread: ThreadKey key }] && key == visit.Row.Key;
+        visit.ShowReply = !panes && !detail;
         if (visit.Reminders is { Length: > 0 } reminders)
         {
             content.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle"), Margin = new(8, 0, 8, 0) });
@@ -237,10 +238,58 @@ internal sealed partial class Workspace
                 }, quiet: true));
             content.Children.Add(section);
         }
+        if (visit.Profile is { Recent.Length: > 0 } sender)
+        {
+            var history = ContactSection("Recent in " + mailbox);
+            foreach (var item in sender.Recent) history.Children.Add(ContactHistoryRow(visit, item));
+            content.Children.Add(history);
+        }
+        if (visit.Editable && visit.Profile != null)
+        {
+            var actions = Column(0);
+            if (visit.ShowReply)
+                actions.Children.Add(Shortcut(ReplyLabel(rows), "\uE97A", "R", () => Compose(ComposeMode.Reply)));
+            actions.Children.Add(Shortcut("Summarize", "\uE8D2", "", Summarize));
+            content.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle"), Margin = new(8, 0, 8, -7) });
+            content.Children.Add(actions);
+        }
         contactScroll.Content = content;
+
+        Button Shortcut(string label, string glyph, string keyHint, Func<Task> invoke)
+        {
+            var button = Action(label, () =>
+            {
+                // Ctrl+arrow may have moved focus without changing the selected conversation.
+                if (!OnContact(visit) || Conversation != visit.Row.Key || visit.Profile == null) return Task.CompletedTask;
+                CloseSidebarOverlays();
+                return invoke();
+            }, quiet: true);
+            var line = new Grid { ColumnSpacing = 9 };
+            line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            line.ColumnDefinitions.Add(new());
+            line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            var icon = Theme.Icon(glyph);
+            icon.FontSize = 15;
+            Place(line, icon, 0);
+            var text = Theme.Text(label);
+            text.TextTrimming = TextTrimming.CharacterEllipsis;
+            text.TextWrapping = TextWrapping.NoWrap;
+            Place(line, text, 0, 1);
+            if (keyHint.Length != 0)
+            {
+                var hint = Theme.Text(keyHint, Theme.Secondary);
+                hint.VerticalAlignment = VerticalAlignment.Center;
+                Place(line, hint, 0, 2);
+            }
+            button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            button.Padding = new(7, 4, 7, 4);
+            button.Content = line;
+            Name(button, label, keyHint);
+            return button;
+        }
     }
 
-    private FrameworkElement ContactIdentity(ContactVisit visit, ContactProfile profile)
+    private FrameworkElement ContactIdentity(ContactVisit visit, ContactProfile profile, string mailbox)
     {
         string name = Flat(profile.Name);
         bool hasName = name.Length > 0 && !name.Equals(profile.Email, StringComparison.OrdinalIgnoreCase);
@@ -269,10 +318,22 @@ internal sealed partial class Workspace
         person.ColumnDefinitions.Add(new());
         Place(person, avatar, 0);
         Place(person, identity, 0, 1);
-        var compose = Action("Compose", () => ComposeContact(visit, profile));
-        compose.Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7,
-            Children = { Theme.Icon("\uE70F"), Theme.Text("Compose") } };
+        var compose = Action("Compose", () => ComposeContact(visit, profile), quiet: true);
+        compose.HorizontalAlignment = compose.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        compose.Padding = new(7, 4, 4, 4);
+        var write = Theme.Text("Write from " + mailbox);
+        write.TextWrapping = TextWrapping.NoWrap;
+        write.TextTrimming = TextTrimming.CharacterEllipsis;
+        var action = new Grid { ColumnSpacing = 7 };
+        action.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        action.ColumnDefinitions.Add(new());
+        Place(action, Theme.Icon("\uE70F"), 0);
+        Place(action, write, 0, 1);
+        compose.Content = action;
         Name(compose, "Compose to " + profile.Email, "");
+        string from = "Write from " + Owner(visit.Row.AccountId).Email;
+        AutomationProperties.SetHelpText(compose, from);
+        ToolTipService.SetToolTip(compose, from + " to " + profile.Email);
         var copy = IconButton("\uE8C8", "Copy email address");
         copy.Click += (_, _) =>
         {
@@ -290,9 +351,12 @@ internal sealed partial class Workspace
             catch (Exception) { }
             Notify("Couldn’t copy the email address.", InfoBarSeverity.Error);
         };
-        var actions = Line(compose, copy);
-        actions.Margin = new(8, 0, 0, 0);
-        return Column(12, person, actions);
+        var actions = new Grid { Margin = new(0, 0, 6, 0) };
+        actions.ColumnDefinitions.Add(new());
+        actions.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        Place(actions, compose, 0);
+        Place(actions, copy, 0, 1);
+        return Column(7, person, actions);
     }
 
     private async Task ComposeContact(ContactVisit visit, ContactProfile profile)
@@ -347,39 +411,52 @@ internal sealed partial class Workspace
         return button;
     }
 
+    private void CloseContactPreview()
+    {
+        if (contactPreview is not { } preview) return;
+        contactPreview = null;
+        contactOpens.Cancel();
+        if (preview.Viewer is { } viewer && dialog == viewer) viewer.Hide();
+    }
+
     private async Task OpenContactThread(ContactVisit visit, ContactThread item)
     {
-        bool Here() => OnContact(visit) && visit.Profile?.Owns(item) == true;
-        if (!Here()) return;
-        var key = new ThreadKey(visit.Row.AccountId, item.ThreadId);
-        if (Rows.FirstOrDefault(row => row.Thread == key) is { } listed)
-        {
-            contactFocus = null;
-            CloseSidebarOverlays();
-            await OpenEntry(listed);
-            RefreshVisibleContext();
-            return;
-        }
-
-        // An archived thread need not be in this folder. Use the conversation
-        // viewer so list commands still target the actual selection.
+        if (visit.Profile is not { } profile) return;
+        bool Here() => OnContact(visit) && ReferenceEquals(visit.Profile, profile) && profile.Owns(item);
+        if (!Here() || dialog != null) return;
+        var owner = Owner(visit.Row.AccountId);
+        if (owner.Email.Equals(profile.Email, StringComparison.OrdinalIgnoreCase) ||
+            owner.Aliases.Contains(profile.Email, StringComparer.OrdinalIgnoreCase)) return;
+        // Even a listed conversation is a preview. Keep the reader and selection in place.
         var source = contactOpens.Start();
+        var target = new ThreadKey(visit.Row.AccountId, item.ThreadId);
+        contactPreview = (target, null);
         using var read = CancellationTokenSource.CreateLinkedTokenSource(source.Token, visit.Lifetime);
-        bool Current() => contactOpens.Active(source) && Here();
+        bool Current() => contactOpens.Active(source) && OnContact(visit) && visit.Profile?.Email == profile.Email;
         try
         {
-            var messages = await visit.Store.Thread(key, read.Token);
+            var messages = await visit.Store.RelatedMessages(visit.Row.Key, profile, item, read.Token);
             if (!Current() || dialog != null) return;
-            if (messages.Any(m => m.AccountId != key.AccountId || m.ThreadId != key.ThreadId)) throw new MailException("wrongAccount");
             var content = Column(8);
-            for (int i = messages.Length - 1; i >= 0; i--)
-                content.Children.Add(ConversationRow(messages[i], i == messages.Length - 1, Current));
-            if (messages.Length == 0) content.Children.Add(Theme.Text("This conversation is no longer on this device.", Theme.Secondary));
-            await Show(new() { Title = Named(item.Subject), Content = SourcePage(content, "Conversation, newest message first"),
-                CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close });
+            for (int i = 0; i < messages.Length; i++)
+                content.Children.Add(ConversationRow(messages[i], i == 0, Current));
+            if (messages.Length == 0) content.Children.Add(Theme.Text("No messages to show on this device.", Theme.Secondary));
+            var viewer = new ContentDialog { Title = Named(item.Subject), Content = SourcePage(content, "Conversation, newest message first"),
+                CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close };
+            viewer.Opened += (_, _) => { if (!Current()) viewer.Hide(); };
+            viewer.Closing += (_, _) =>
+            {
+                if (contactPreview?.Viewer == viewer) contactPreview = null;
+            };
+            contactPreview = (target, viewer);
+            await Show(viewer);
         }
         catch (Exception) when (!Current()) { }
-        finally { contactOpens.Finish(source); }
+        finally
+        {
+            if (contactOpens.Active(source)) contactPreview = null;
+            contactOpens.Finish(source);
+        }
     }
 
     private FrameworkElement ContactReminder(ContactVisit visit, FollowUp reminder)

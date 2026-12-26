@@ -1,4 +1,4 @@
-use spoke_model::{Account, Draft, Message, Page};
+use spoke_model::{Account, Attachment, Draft, Message, Page};
 use spoke_store::{Mailbox, Result, SendOutcome, Store};
 
 const MAYA: &str = "maya+ops@paper.example";
@@ -267,5 +267,126 @@ fn gmail_sent_and_draft_labels_follow_the_mailbox_even_in_another_folder() -> Re
     assert_eq!(context.recent.len(), 1);
     assert_eq!(context.recent[0].thread_id, "other");
     assert!(m.contact_context("draft-from")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn contact_messages_preserve_reader_payload_order_and_unread_state() -> Result<()> {
+    let (_dir, mut store) = setup()?;
+    let mut first = mail("history", 10, MAYA);
+    first.unread = true;
+    first.body = "See https://paper.example/report".into();
+    first.attachments.push(Attachment {
+        name: "note.txt".into(),
+        mime: "text/plain".into(),
+        data: "YWJj".into(),
+    });
+    let mut last = mail("last", 20, "other@paper.example");
+    last.thread_id = "history".into();
+    apply(
+        store.mailbox_mut("work")?,
+        vec![mail("source", 30, MAYA), last, first],
+    )?;
+    let readers = store.inbox_readers()?;
+    let reader = readers.threads()?;
+    let expected = reader.thread("work", "history")?;
+    let messages = reader.contact_messages("work", "source", "history", MAYA)?;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].message.id, "history");
+    assert_eq!(
+        serde_json::to_value(messages)?,
+        serde_json::to_value(expected)?
+    );
+    assert!(reader.thread("work", "history")?[0].message.unread);
+    Ok(())
+}
+
+#[test]
+fn contact_messages_recheck_source_identity_and_history_membership() -> Result<()> {
+    let (_dir, mut store) = setup()?;
+    let other = "other@paper.example";
+    let mut reply = mail("reply", 20, other);
+    reply.thread_id = "history".into();
+    reply.to.push(MAYA.into());
+    let mut copy = sent("copy", 5, &[other]);
+    copy.cc.push(MAYA.into());
+    apply(
+        store.mailbox_mut("work")?,
+        vec![
+            mail("source", 30, MAYA),
+            mail("history", 10, MAYA),
+            reply,
+            copy,
+            mail("unrelated", 15, "maya.ops@paper.example"),
+        ],
+    )?;
+    let readers = store.inbox_readers()?;
+    let reader = readers.threads()?;
+    let read = |source, thread, email| reader.contact_messages("work", source, thread, email);
+    assert!(read("source", "history", other)?.is_empty());
+    assert!(read("missing", "history", MAYA)?.is_empty());
+    for id in ["source", "missing", "unrelated", "copy"] {
+        assert!(read("source", id, MAYA)?.is_empty());
+    }
+    assert_eq!(read("source", "history", MAYA)?.len(), 2);
+    let m = store.mailbox_mut("work")?;
+    m.apply(
+        &Page {
+            removed: vec!["history".into()],
+            ..Default::default()
+        },
+        None,
+    )?;
+    assert!(read("source", "history", MAYA)?.is_empty());
+    let mut changed = mail("changed", 40, other);
+    changed.thread_id = "source".into();
+    apply(m, vec![changed, mail("related", 25, MAYA)])?;
+    assert!(read("source", "related", MAYA)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn contact_messages_require_visible_matches_and_exclude_hidden_mail() -> Result<()> {
+    let (_dir, mut store) = setup()?;
+    let m = store.mailbox_mut("personal")?;
+    let mut outgoing = sent("outgoing", 20, &["other@paper.example", MAYA]);
+    outgoing.folder = "archive".into();
+    outgoing.labels.push("SENT".into());
+    let mut messages = vec![mail("source", 30, MAYA), outgoing];
+    for (id, folder, at) in [
+        ("spam", "spam", 10),
+        ("drafts", "drafts", 11),
+        ("label", "inbox", 12),
+    ] {
+        let mut hidden = mail(id, at, MAYA);
+        hidden.folder = folder.into();
+        hidden.thread_id = "outgoing".into();
+        if id == "label" {
+            hidden.labels.push("dRaFt".into());
+        }
+        messages.push(hidden);
+    }
+    for message in &mut messages {
+        message.account_id = "personal".into();
+    }
+    apply(m, messages)?;
+    let readers = store.inbox_readers()?;
+    let reader = readers.threads()?;
+    let read = || reader.contact_messages("personal", "source", "outgoing", MAYA);
+    let visible = read()?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].message.id, "outgoing");
+    let mut newest = mail("newest", 40, MAYA);
+    newest.account_id = "personal".into();
+    newest.thread_id = "outgoing".into();
+    newest.labels.push("DRAFT".into());
+    let m = store.mailbox_mut("personal")?;
+    apply(m, vec![newest.clone()])?;
+    assert!(read()?.is_empty());
+    newest.labels.clear();
+    newest.folder = "trash".into();
+    newest.at = 1;
+    apply(m, vec![newest])?;
+    assert!(read()?.is_empty());
     Ok(())
 }

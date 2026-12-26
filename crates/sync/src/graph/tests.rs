@@ -138,6 +138,7 @@ fn search_item(id: &str, subject: &str) -> Value {
 fn assert_collection_fields(url: &Url) {
     let (_, select) = url.query_pairs().find(|(key, _)| key == "$select").unwrap();
     let fields: HashSet<_> = select.split(',').collect();
+    assert!(fields.contains("internetMessageHeaders"));
     for key in FIELDS.split(',').chain(ENVELOPE.split(',')) {
         assert!(fields.contains(key), "missing {key}");
     }
@@ -146,11 +147,15 @@ fn assert_collection_fields(url: &Url) {
 #[test]
 fn search_and_filter_spend_the_body_window_in_first_listed_order() {
     for filtered in [false, true] {
-        let first = search_item("m", "First");
+        let mut first = search_item("m", "First");
+        first["internetMessageHeaders"] = json!([{"name":"In-Reply-To","value":"<stale@test>"}]);
         let mut second = search_item("n", "Second");
         second["sender"] = json!({"emailAddress":{"address":"sender@example.test"}});
-        second["internetMessageHeaders"] =
-            json!([{"name":"Auto-Submitted","value":"auto-replied"}]);
+        second["internetMessageHeaders"] = json!([
+            {"name":"Auto-Submitted","value":"auto-replied"},
+            {"name":"in-reply-to","value":"<earlier@test> <parent@test>"},
+            {"name":"REFERENCES","value":"<root@test>\r\n\t<parent@test>"}
+        ]);
         let entries = json!([first, second, first, search_item("p", "Third")]);
         let mut client = mailbox(entries, None, false);
         client.transport.failure = Some(("/v1.0/me/messages/n/$value", Err(Error::Offline)));
@@ -173,10 +178,16 @@ fn search_and_filter_spend_the_body_window_in_first_listed_order() {
             ["m", "n", "p"]
         );
         assert_eq!(messages[0].subject, "Receipt");
+        assert!(messages[0].in_reply_to.is_empty());
         assert_eq!(messages[1].subject, "Second");
         assert_eq!(messages[1].from, "sender@example.test");
         assert!(messages[1].auto_submitted);
+        assert_eq!(messages[1].in_reply_to, "parent@test");
+        assert_eq!(messages[1].references, ["root@test", "parent@test"]);
         assert_eq!(messages[2].subject, "Third");
+        assert!(messages[2].in_reply_to.is_empty());
+        assert!(messages[2].references.is_empty());
+        assert!(!messages[2].auto_submitted);
         let requests = client.transport.requests.lock().unwrap();
         assert_collection_fields(&requests[0]);
         assert_eq!(requests.len(), 3);
@@ -257,7 +268,13 @@ fn state_only_search_and_delta_still_load_missing_headers() {
         } else {
             item("In", "listed")
         };
-        let lookup = Ok(json!({"id":"m","subject":"Fetched"}));
+        let lookup = Ok(
+            json!({"id":"m","subject":"Fetched","internetMessageHeaders":[
+                {"name":"In-Reply-To","value":"<parent@test>"},
+                {"name":"References","value":"<root@test> <parent@test>"},
+                {"name":"Auto-Submitted","value":"no"}
+            ]}),
+        );
         let mut client = mailbox(json!([entry]), Some(lookup), false);
         client.transport.failure = Some(("/v1.0/me/messages/m/$value", Ok(413)));
         let page = if delta {
@@ -265,8 +282,30 @@ fn state_only_search_and_delta_still_load_missing_headers() {
         } else {
             client.search("receipt", None, 50).unwrap()
         };
-        assert_eq!(page.messages[0].subject, "Fetched");
+        let message = &page.messages[0];
+        assert_eq!(message.subject, "Fetched");
+        assert_eq!(message.in_reply_to, "parent@test");
+        assert_eq!(message.references, ["root@test", "parent@test"]);
+        assert!(!message.auto_submitted);
+        let requests = client.transport.requests.lock().unwrap();
+        assert!(requests.last().unwrap().query_pairs().any(|(key, fields)| {
+            key == "$select"
+                && fields
+                    .split(',')
+                    .any(|field| field == "internetMessageHeaders")
+        }));
     }
+}
+
+#[test]
+fn envelope_header_values_cannot_add_other_fields() {
+    let message = Client::<Mailbox>::envelope(&json!({"internetMessageHeaders":[
+        {"name":"In-Reply-To","value":null},
+        {"name":"References","value":"<root@test>\r\nIn-Reply-To: forged@test\r\nAuto-Submitted: auto-replied"}
+    ]}));
+    assert_eq!(message.references, ["root@test"]);
+    assert!(message.in_reply_to.is_empty());
+    assert!(!message.auto_submitted);
 }
 
 #[test]

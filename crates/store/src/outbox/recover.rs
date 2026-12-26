@@ -70,6 +70,7 @@ pub(super) fn adopt(db: &Connection, account: &Account) -> Result<()> {
         evidence::revisit(db, account.provider, &tid)?;
     }
     restore_reply_headers(db, account)?;
+    evidence::restore_reply_times(db, account)?;
     // Sent copies that were cached but not recognised.
     let copies = db
         .prepare(

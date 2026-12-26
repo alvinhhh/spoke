@@ -8,6 +8,10 @@ The relay below is an optional design for deployments that need shorter delays. 
 
 Spoke looks for an answer from someone on the original recipient list. A reply can arrive in another conversation or before the Sent copy. If the provider changes the message ID, Spoke checks the ID against the confirmed copy in that mailbox. A reply to an earlier edit leaves the newer reminder alone. Without reply headers, the sender, conversation and send time have to match.
 
+If Sent arrives late, Spoke checks the provider's send time against replies it already saw. Moving a reply to Trash does not undo that observation. A later copy in the inbox cannot change a confirmed send time. A corrected time in Sent can restore a follow-up, but the same acknowledged alert won't post again.
+
+For replies without headers, the encrypted mailbox keeps a timestamp and conversation ID for up to 32 recent candidate conversations per send. Once the Sent folder identifies the conversation, Spoke discards the other candidates. Dismissing or replacing the reminder clears its candidates. Spoke can still check an older reply if it is cached. A reply that was never synced, or whose evidence is no longer available, can leave the reminder active.
+
 An older Gmail cache can lack the link between the original ID and the ID in Sent. During sync, Spoke can check the saved item's headers with Gmail. This lookup cannot send a message. If the evidence is incomplete, the reminder stays active.
 
 ## Recommendation

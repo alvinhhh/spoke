@@ -186,7 +186,7 @@ pub(super) fn observe(db: &Connection, account: &Account, m: &Message) -> Result
     }
     // A later edit may have retired the live copy. Sent filing still
     // supplies evidence, but copy_sent must verify its original sender.
-    if sent || ((primary || copy.is_some()) && a.sent_at.is_some()) {
+    if sent || (!a.confirmed && (primary || copy.is_some()) && a.sent_at.is_some()) {
         copy_sent(db, account, &a, m)?;
     }
     Ok(())
@@ -248,6 +248,10 @@ fn match_item(db: &Connection, account: &Account, m: &Message) -> Result<()> {
     Ok(())
 }
 
+fn filed_in_sent(provider: Provider, m: &Message) -> bool {
+    m.folder == "sent" || (provider == Provider::Gmail && m.labels.iter().any(|l| l == "SENT"))
+}
+
 fn is_draft(m: &Message) -> bool {
     m.labels.iter().any(|l| l.eq_ignore_ascii_case("draft"))
 }
@@ -273,11 +277,12 @@ pub(super) fn sent_copy(
     };
     // A shared address can send mail to this mailbox as well.
     // Its From and a matching Message-ID alone prove nothing.
-    let filed = m.folder == "sent"
-        || (account.provider == Provider::Gmail && m.labels.iter().any(|l| l == "SENT"));
-    if bound && (own || filed) {
+    let filed = filed_in_sent(account.provider, m);
+    // Once we have evidence from the server, a later delivery to our
+    // inbox (for example a list echo) cannot revise the send time.
+    if bound && (filed || (own && !a.confirmed)) {
         remember_wire_id(db, a, &m.internet_id)?;
-        deliver(db, account.provider, a, Some((&m.thread_id, m.at)))?;
+        deliver(db, account.provider, a, Some(m))?;
     }
     Ok(())
 }
@@ -300,7 +305,7 @@ pub(super) fn copy_sent(
         return Ok(());
     }
     remember_wire_id(db, a, &m.internet_id)?;
-    let copy = Some((m.thread_id.as_str(), m.at));
+    let copy = Some(m);
     let actual = content(db, m)?;
     // A sender may have lost its grant and the old draft may have been
     // discarded. Record what actually went out, never what we last uploaded.
@@ -407,9 +412,9 @@ pub(super) fn deliver(
     db: &Connection,
     provider: Provider,
     a: &Attempt,
-    copy: Option<(&str, i64)>,
+    copy: Option<&Message>,
 ) -> Result<()> {
-    let (tid, at) = copy.unwrap_or((
+    let (tid, at) = copy.map(|m| (m.thread_id.as_str(), m.at)).unwrap_or((
         a.tid.as_deref().unwrap_or(&a.internet_id),
         a.sent_at.or(a.started).unwrap_or(0),
     ));
@@ -417,6 +422,14 @@ pub(super) fn deliver(
         "UPDATE attempts SET tid=?1,sent_at=?2,confirmed=?3,claim=NULL WHERE internet_id=?4",
         params![tid, at, copy.is_some() || a.confirmed, a.internet_id],
     )?;
+    if copy.is_some_and(|m| filed_in_sent(provider, m)) {
+        // A list echo can confirm delivery in another conversation.
+        // Only Sent filing lets us discard the other candidates.
+        db.execute(
+            "DELETE FROM thread_reply_times WHERE parent=?1 AND tid<>?2",
+            params![a.internet_id, tid],
+        )?;
+    }
     hold_copies(db, &a.draft, &a.internet_id)?;
     // No row matches when the user has taken the message back or queued a newer version.
     if db.execute(
@@ -439,21 +452,71 @@ pub(super) fn deliver(
         db.execute("DELETE FROM reminders WHERE draft=?1", [&a.draft])?;
         return Ok(());
     };
-    // Without headers a reply is matched by time. Decide again once the provider's clock is known.
-    let recheck = copy.is_some() && !a.confirmed && !a.replied;
+    // Compare with the time of the send, not the order in which messages
+    // arrived here. Sent metadata can change when a placeholder is filled.
+    let recheck = copy.is_some()
+        && !a.replied
+        && (!a.confirmed || a.sent_at != Some(at) || a.tid.as_deref() != Some(tid));
+    let answered = a.replied
+        || db
+            .prepare_cached(
+                "SELECT 1 FROM thread_reply_times WHERE parent=?1 AND tid=?2 AND answered_at>=?3",
+            )?
+            .exists(params![a.internet_id, tid, at])?;
     db.execute(
         "INSERT INTO reminders(draft,tid,parent,sent_at,due,participants,state) VALUES(?1,?2,?3,?4,?5,?6,'active')
         ON CONFLICT(draft) DO UPDATE SET tid=excluded.tid,parent=excluded.parent,sent_at=excluded.sent_at,due=excluded.due,participants=excluded.participants,
         state=CASE WHEN reminders.parent<>excluded.parent OR (reminders.state='answered' AND ?7) THEN 'active' ELSE reminders.state END",
         params![a.draft, tid, a.internet_id, at, due, json(&a.participants)?, recheck],
     )?;
-    if a.replied {
+    if answered {
         db.execute(
             "UPDATE reminders SET state='answered' WHERE draft=?1 AND state='active'",
             [&a.draft],
         )?;
     }
     revisit(db, provider, tid)
+}
+
+/// Older mailboxes have the answer state but no timestamp. Recover what
+/// the cache still knows before a folder move or a provider deletion.
+pub(super) fn restore_reply_times(db: &Connection, account: &Account) -> Result<()> {
+    if db.execute(
+        "INSERT OR IGNORE INTO settings(k,v) VALUES('thread-reply-times-v1','true')",
+        [],
+    )? == 0
+    {
+        return Ok(());
+    }
+    let mut stmt = db.prepare(
+        "SELECT payload FROM messages WHERE tid IN (
+            SELECT r.tid FROM reminders r JOIN attempts a ON a.internet_id=r.parent
+            WHERE r.state IN ('active','answered') AND a.replied=0
+         ) AND folder NOT IN ('sent','drafts','spam')
+         ORDER BY folder='trash',sent_at ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let m: Message = parse(&row.get::<_, String>(0)?)?;
+        if address::own(account, &m.from).is_none()
+            && !(account.provider == Provider::Gmail && m.labels.iter().any(|l| l == "SENT"))
+        {
+            if m.folder == "trash" {
+                // Only recover evidence for a previously answered reminder.
+                // Prefer visible replies, then the earliest qualifying time
+                // in Trash. Never move a known answer forward from Trash.
+                if !m.auto_submitted
+                    && m.in_reply_to.is_empty()
+                    && m.references.iter().all(String::is_empty)
+                {
+                    record_thread_reply(db, &m, &address::addresses(&m.from))?;
+                }
+            } else {
+                answer(db, &m)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Include replies filed elsewhere when the provider split a conversation.
@@ -532,9 +595,9 @@ fn reply_parent(db: &Connection, id: &str) -> Result<Option<Attempt>> {
 /// A reply comes from someone the message was sent to. Its headers name the message whatever the
 /// clocks say. Only a reply without any headers is matched by thread and time.
 fn answer(db: &Connection, m: &Message) -> Result<()> {
-    // Vacation notices often reference the original and use the recipient's
-    // address. Exclude them during both live ingest and out-of-order replay.
-    if m.auto_submitted {
+    // A Sent item from an unconfigured address is not an incoming reply,
+    // even when its filing alone cannot prove we sent it.
+    if m.folder == "sent" || m.auto_submitted {
         return Ok(());
     }
     let senders = address::addresses(&m.from);
@@ -552,6 +615,10 @@ fn answer(db: &Connection, m: &Message) -> Result<()> {
             "UPDATE attempts SET replied=1 WHERE internet_id=?1",
             [&a.internet_id],
         )?;
+        db.execute(
+            "DELETE FROM thread_reply_times WHERE parent=?1",
+            [&a.internet_id],
+        )?;
         // A recovered draft can be edited and sent again to different people.
         // Only equivalent copies from the same sender share one reminder.
         db.execute(
@@ -565,21 +632,72 @@ fn answer(db: &Connection, m: &Message) -> Result<()> {
         )?;
     }
     if bare {
-        let mut stmt = db.prepare_cached(
-            "SELECT draft,participants FROM reminders WHERE tid=?1 AND state='active' AND sent_at<=?2",
+        record_thread_reply(db, m, &senders)?;
+    }
+    Ok(())
+}
+
+fn record_thread_reply(db: &Connection, m: &Message, senders: &[String]) -> Result<()> {
+    // A metadata refresh can retain a previously complete message. For a
+    // new placeholder the reply headers may simply not have arrived yet.
+    if m.labels.iter().any(|l| l == "spoke:body-unavailable")
+        && !db
+            .prepare_cached("SELECT 1 FROM retained_content WHERE uid=?1")?
+            .exists([&m.id])?
+    {
+        return Ok(());
+    }
+    // A new conversation has no provider thread ID until Sent arrives.
+    // A lost delivery response leaves no reminder row at all. Keep the
+    // recipient's latest reply time per candidate thread in either case.
+    // No such candidate is proof that the message went out.
+    let mut stmt = db.prepare_cached(
+        "SELECT r.parent,r.participants FROM reminders r JOIN attempts a ON a.internet_id=r.parent
+         WHERE r.tid=?1 AND r.state IN ('active','answered') AND a.replied=0
+           AND (?2=0 OR (r.state='answered' AND r.sent_at<=?3 AND NOT EXISTS (
+               SELECT 1 FROM thread_reply_times t WHERE t.parent=r.parent AND t.tid=r.tid
+               AND t.answered_at>=r.sent_at)))
+         UNION ALL
+         SELECT a.internet_id,a.participants FROM attempts a JOIN outbox o USING(internet_id)
+         WHERE ?2=0 AND a.started IS NOT NULL AND a.remind_at IS NOT NULL AND a.confirmed=0 AND a.replied=0
+           AND ((a.sent_at IS NULL AND o.state IN ('sending','uncertain') AND (a.tid IS NULL OR a.tid=?1))
+             OR (a.tid=a.internet_id AND a.tid<>?1 AND o.state='submitted' AND EXISTS (
+                  SELECT 1 FROM reminders r WHERE r.draft=a.draft AND r.parent=a.internet_id AND r.state IN ('active','answered')
+             )))",
+    )?;
+    let historical = m.folder == "trash";
+    let waiting = stmt
+        .query_map(params![m.thread_id, historical, m.at], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (parent, people) in waiting {
+        let people: Vec<String> = parse(&people)?;
+        if !senders.iter().any(|s| people.contains(s)) {
+            continue;
+        }
+        // Even a reply earlier than our pickup can turn out to be later
+        // than the provider's timestamp for the send.
+        db.execute(
+            "INSERT INTO thread_reply_times(parent,tid,answered_at) VALUES(?1,?2,?3)
+             ON CONFLICT(parent,tid) DO UPDATE SET answered_at=excluded.answered_at
+             WHERE answered_at<excluded.answered_at",
+            params![parent, m.thread_id, m.at],
         )?;
-        let waiting = stmt
-            .query_map(params![m.thread_id, m.at], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (draft, people) in waiting {
-            if intended(&parse::<Vec<String>>(&people)?) {
-                db.execute(
-                    "UPDATE reminders SET state='answered' WHERE draft=?1",
-                    [draft],
-                )?;
-            }
+        // Some SMTP servers never file a Sent copy. Keep at most the
+        // 32 most recent candidate conversations per unanswered send.
+        // A cached reply can still be checked later by revisit().
+        db.execute(
+            "DELETE FROM thread_reply_times WHERE parent=?1 AND tid IN (
+                 SELECT tid FROM thread_reply_times WHERE parent=?1
+                 ORDER BY answered_at DESC,tid LIMIT -1 OFFSET 32)",
+            [&parent],
+        )?;
+        if !historical {
+            db.execute(
+                "UPDATE reminders SET state='answered' WHERE tid=?1 AND parent=?2 AND state='active' AND sent_at<=?3",
+                params![m.thread_id, parent, m.at],
+            )?;
         }
     }
     Ok(())

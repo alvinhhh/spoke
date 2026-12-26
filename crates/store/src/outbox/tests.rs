@@ -913,6 +913,37 @@ mod evidence_of_sending {
     }
 
     #[test]
+    fn imap_sent_from_a_recipient_is_neither_delivery_nor_an_answer() {
+        for early in [false, true] {
+            let mut m = mailbox();
+            m.account.provider = Provider::Imap;
+            let d = reminding("d");
+            compose(&m, &d);
+            let job = pick_up(&mut m, &d, 100);
+            m.settle(&job, SendOutcome::Unknown).unwrap();
+            let mut foreign = copy(&job.internet_id, "t", 111);
+            foreign.from = MAYA.into();
+            foreign.id = "foreign".into();
+            receive(&mut m, foreign);
+            assert_eq!(m.uncertain_sends().unwrap().len(), 1);
+
+            if !early {
+                receive(&mut m, copy(&job.internet_id, "t", 111));
+            }
+            receive(&mut m, message("filed", "t", MAYA, "sent", 120));
+            let mut filed = message("referencing", "t", MAYA, "sent", 125);
+            filed.in_reply_to = job.internet_id.clone();
+            receive(&mut m, filed);
+            if early {
+                receive(&mut m, copy(&job.internet_id, "t", 111));
+            }
+            assert_eq!(state(&m, "d").as_deref(), Some("active"));
+            receive(&mut m, message("incoming", "t", MAYA, "inbox", 130));
+            assert_eq!(state(&m, "d").as_deref(), Some("answered"));
+        }
+    }
+
+    #[test]
     fn leads_to_the_same_result_in_every_order() {
         let mut m = mailbox();
         let mut case = 0;
@@ -1110,7 +1141,7 @@ mod evidence_of_sending {
     #[test]
     fn counts_only_replies_from_people_it_was_sent_to() {
         type Change = fn(&mut Message, &str);
-        let cases: [(&str, bool, Change); 15] = [
+        let cases: [(&str, bool, Change); 18] = [
             ("header", true, |c, mid| c.in_reply_to = mid.into()),
             ("references", true, |c, mid| {
                 c.references = vec!["old@paper.example".into(), mid.into()]
@@ -1128,6 +1159,17 @@ mod evidence_of_sending {
                 c.folder = "archive".into()
             }),
             ("no headers", true, |_, _| {}),
+            ("placeholder", false, |c, _| {
+                c.labels.push("spoke:body-unavailable".into())
+            }),
+            ("placeholder with parent", true, |c, mid| {
+                c.labels.push("spoke:body-unavailable".into());
+                c.in_reply_to = mid.into()
+            }),
+            ("placeholder with reference", true, |c, mid| {
+                c.labels.push("spoke:body-unavailable".into());
+                c.references.push(mid.into())
+            }),
             ("no headers, earlier", false, |c, _| c.at = 90),
             ("no headers, elsewhere", false, |c, _| c.thread_id.push('x')),
             ("another message", false, |c, _| {

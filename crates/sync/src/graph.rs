@@ -453,6 +453,29 @@ impl<T: Transport> Client<T> {
             &v["from"]
         };
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let mut auto_submitted = false;
+        let mut reply = String::new();
+        for header in v["internetMessageHeaders"].as_array().into_iter().flatten() {
+            let (Some(name), Some(value)) = (header["name"].as_str(), header["value"].as_str())
+            else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("Auto-Submitted") {
+                auto_submitted |= crate::mime::automatic(value.as_bytes());
+            } else if name.eq_ignore_ascii_case("In-Reply-To")
+                || name.eq_ignore_ascii_case("References")
+            {
+                // Use the same ID parsing as MIME without letting a value start another field.
+                let value = value.replace(char::is_control, " ");
+                reply.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
+        let ids = if reply.is_empty() {
+            Message::default()
+        } else {
+            reply.push_str("\r\n");
+            parse_mime(reply.as_bytes()).unwrap_or_default()
+        };
         Message {
             from: text(&from["emailAddress"]["address"]),
             sender_name: text(&from["emailAddress"]["name"]),
@@ -463,18 +486,9 @@ impl<T: Transport> Client<T> {
                 .next()
                 .unwrap_or_default(),
             subject: text(&v["subject"]),
-            auto_submitted: v["internetMessageHeaders"]
-                .as_array()
-                .is_some_and(|headers| {
-                    headers.iter().any(|h| {
-                        h["name"]
-                            .as_str()
-                            .is_some_and(|name| name.eq_ignore_ascii_case("Auto-Submitted"))
-                            && h["value"]
-                                .as_str()
-                                .is_some_and(|value| crate::mime::automatic(value.as_bytes()))
-                    })
-                }),
+            auto_submitted,
+            in_reply_to: ids.in_reply_to,
+            references: ids.references,
             ..Default::default()
         }
     }

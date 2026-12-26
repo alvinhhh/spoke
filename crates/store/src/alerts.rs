@@ -80,12 +80,14 @@ impl Mailbox {
             }
             retained.insert(key);
         }
-        // The first Sent copy can show that a headerless message preceded
-        // the send. Keep the reminder's receipt while the answer is tentative.
+        // A corrected Sent time can rearm a headerless answer. Retain an
+        // existing receipt for that send so it cannot post the same alert twice.
         let mut provisional = self.db.prepare_cached(
             "SELECT 1 FROM reminders r JOIN attempts a ON a.internet_id=r.parent
              WHERE r.draft=?1 AND r.parent=?2 AND r.due=?3 AND r.state='answered'
-             AND a.confirmed=0 AND a.replied=0",
+             AND a.replied=0 AND (a.confirmed=0 OR EXISTS (
+                SELECT 1 FROM thread_reply_times p WHERE p.parent=r.parent AND p.tid=r.tid
+             ))",
         )?;
         for key in &delivery.delivered {
             if !retained.contains(key)

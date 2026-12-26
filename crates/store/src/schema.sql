@@ -68,6 +68,25 @@ CREATE TABLE IF NOT EXISTS attempts (
     sent_at INTEGER, confirmed INTEGER NOT NULL DEFAULT 0, replied INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS draft_attempts ON attempts(draft,revision);
+-- The user can delete a reply before Sent syncs or its timestamp is corrected.
+-- For a reply without a parent header we only need the thread and latest time.
+CREATE TABLE IF NOT EXISTS thread_reply_times (
+    parent TEXT NOT NULL REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    tid TEXT NOT NULL, answered_at INTEGER NOT NULL,
+    PRIMARY KEY(parent,tid)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pending_follow_ups ON attempts(tid, internet_id)
+    WHERE started IS NOT NULL AND remind_at IS NOT NULL AND confirmed=0 AND replied=0;
+-- A dismissed or superseded reminder no longer needs provisional matches.
+CREATE TRIGGER IF NOT EXISTS retire_thread_reply_times AFTER UPDATE OF parent,state ON reminders
+WHEN old.parent<>new.parent OR new.state='dismissed'
+BEGIN
+    DELETE FROM thread_reply_times WHERE parent=old.parent;
+END;
+CREATE TRIGGER IF NOT EXISTS clear_thread_reply_times AFTER DELETE ON reminders
+BEGIN
+    DELETE FROM thread_reply_times WHERE parent=old.parent;
+END;
 -- A grant can disappear while the response to a submission is in flight.
 -- Keep the approved From and content fingerprint after deleting the draft.
 -- A recovered copy may use a new Message-ID or a different From.

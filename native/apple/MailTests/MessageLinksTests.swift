@@ -227,7 +227,10 @@ final class MessageLinksTests: XCTestCase {
         let chosen = try XCTUnwrap(all.destination(for: all.identifier(for: all.destinations[1])))
         let review = try XCTUnwrap(all.only(chosen))
         XCTAssertEqual(review.destinations.map(\.address), [proof])
-        XCTAssertNil(review.ordinal(chosen))
+        XCTAssertEqual(review.ordinal(chosen), "2 of 2")
+        XCTAssertEqual(review.spokenTarget(chosen), "2 of 2, " + chosen.host)
+        XCTAssertNil(review.ordinal(all.destinations[0]))
+        XCTAssertEqual(review.only(chosen)?.ordinal(chosen), "2 of 2")
         XCTAssertNotEqual(review.id, all.id)
 
         let key = MailKey(accountId: "work", threadId: "t")
@@ -335,23 +338,58 @@ final class MessageLinksTests: XCTestCase {
                                                     clickCount: 1, pressure: 1))
         }
 
-        /// NSTextView reads the release from the queue while it follows the mouse.
-        func click(_ point: NSPoint, during change: (() -> Void)? = nil) throws {
-            let up = try event(.leftMouseUp, at: point)
-            if let change {
-                let release: @MainActor @Sendable () -> Void = {
-                    change()
-                    NSApplication.shared.postEvent(up, atStart: true)
-                }
-                RunLoop.main.perform(inModes: [.eventTracking, .default]) {
-                    MainActor.assumeIsolated { release() }
-                }
-            } else {
-                NSApplication.shared.postEvent(up, atStart: true)
-            }
+        func pressLink(_ point: NSPoint, release end: NSPoint? = nil, during change: (() -> Void)? = nil) throws {
+            window.makeFirstResponder(view)
+            view.mouseDown(with: try event(.leftMouseDown, at: point))
+            change?()
+            view.mouseUp(with: try event(.leftMouseUp, at: end ?? point))
+        }
+
+        // Non-link clicks still use NSTextView's native selection loop.
+        func click(_ point: NSPoint) throws {
+            NSApplication.shared.postEvent(try event(.leftMouseUp, at: point), atStart: true)
             window.makeFirstResponder(view)
             view.mouseDown(with: try event(.leftMouseDown, at: point))
         }
+    }
+
+    @MainActor func testReleaseOnAnotherLinkAndDragDoNotActivate() throws {
+        let record = twoLinks()
+        let review = try XCTUnwrap(LinkReview(record))
+        let reader = Reader(render(record, review: review))
+        defer { reader.window.close() }
+        let first = try reader.point(in: range(of: brief, in: record))
+        let last = try reader.point(in: range(of: proof, in: record))
+        try reader.pressLink(first, release: last)
+        XCTAssertTrue(reader.chosen.isEmpty)
+        let drag = try reader.event(.leftMouseDragged, at: last)
+        try reader.pressLink(first, release: last) { reader.view.mouseDragged(with: drag) }
+        XCTAssertTrue(reader.chosen.isEmpty)
+        XCTAssertGreaterThan(reader.view.selectedRange().length, 0)
+        XCTAssertTrue(reader.window.firstResponder === reader.view)
+        try reader.pressLink(last)
+        XCTAssertEqual(reader.chosen, [review.identifier(for: review.destinations[1])])
+        XCTAssertFalse(reader.window.firstResponder === reader.view)
+    }
+
+    @MainActor func testSmallPointerMovementClicksButDraggingBackDoesNot() throws {
+        let record = twoLinks()
+        let review = try XCTUnwrap(LinkReview(record))
+        let reader = Reader(render(record, review: review))
+        defer { reader.window.close() }
+        let first = try reader.point(in: range(of: brief, in: record))
+        let nearby = NSPoint(x: first.x + 1, y: first.y)
+        let jitter = try reader.event(.leftMouseDragged, at: nearby)
+        try reader.pressLink(first, release: nearby) { reader.view.mouseDragged(with: jitter) }
+        let id = review.identifier(for: review.destinations[0])
+        XCTAssertEqual(reader.chosen, [id])
+        let last = try reader.point(in: range(of: proof, in: record))
+        let drag = try reader.event(.leftMouseDragged, at: last)
+        try reader.pressLink(first) {
+            reader.view.mouseDragged(with: drag)
+            reader.view.mouseDragged(with: jitter)
+        }
+        XCTAssertEqual(reader.chosen, [id])
     }
 
     @MainActor func testClickOpensOnlyTheLinkUnderThePointer() throws {
@@ -360,7 +398,7 @@ final class MessageLinksTests: XCTestCase {
         let reader = Reader(render(record, review: review))
         defer { reader.window.close() }
         let identifier = review.identifier(for: review.destinations[1])
-        try reader.click(try reader.point(in: range(of: proof, in: record)))
+        try reader.pressLink(try reader.point(in: range(of: proof, in: record)))
         XCTAssertEqual(reader.chosen, [identifier])
         // Mail shortcuts work again after a click that selects nothing.
         XCTAssertFalse(reader.window.firstResponder === reader.view)
@@ -378,13 +416,13 @@ final class MessageLinksTests: XCTestCase {
         let newer = twoLinks(revision: "2")
         let next = render(newer, review: try XCTUnwrap(LinkReview(newer)))
         var changed = false
-        try reader.click(try reader.point(in: range(of: proof, in: record))) {
+        try reader.pressLink(try reader.point(in: range(of: proof, in: record))) {
             reader.view.textStorage?.setAttributedString(next)
             changed = true
         }
         XCTAssertTrue(changed)
         XCTAssertEqual(reader.chosen, [])
-        try reader.click(try reader.point(in: range(of: proof, in: newer)))
+        try reader.pressLink(try reader.point(in: range(of: proof, in: newer)))
         XCTAssertEqual(reader.chosen.count, 1)
     }
 

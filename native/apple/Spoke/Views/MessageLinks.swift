@@ -95,23 +95,26 @@ struct LinkReview: Identifiable, RedactedLink {
     let id = UUID()
     let source: Source
     let destinations: [LinkDestination]
+    private let originalPosition: String?
 
     init?(_ message: MailMessage) {
         let destinations = LinkDestination.all(in: message)
         guard !destinations.isEmpty else { return nil }
         source = Source(message)
         self.destinations = destinations
+        originalPosition = nil
     }
 
-    private init(source: Source, destinations: [LinkDestination]) {
+    private init(source: Source, destination: LinkDestination, position: String?) {
         self.source = source
-        self.destinations = destinations
+        destinations = [destination]
+        originalPosition = position
     }
 
     /// A review of one address, for a link chosen in the text.
     func only(_ destination: LinkDestination) -> LinkReview? {
         guard destinations.contains(destination) else { return nil }
-        return LinkReview(source: source, destinations: [destination])
+        return LinkReview(source: source, destination: destination, position: ordinal(destination))
     }
 
     /// Marks a link in the text. It says nothing about the address, and only this review understands it.
@@ -130,7 +133,8 @@ struct LinkReview: Identifiable, RedactedLink {
     }
 
     func ordinal(_ link: LinkDestination) -> String? {
-        guard destinations.count > 1, let index = destinations.firstIndex(of: link) else { return nil }
+        guard let index = destinations.firstIndex(of: link) else { return nil }
+        if destinations.count == 1 { return originalPosition }
         return "\(index + 1) of \(destinations.count)"
     }
 
@@ -212,6 +216,18 @@ private struct LinkReviewSheet: View {
     @State private var opening = false
     @State private var failed: Int?
     @State private var copyFailed: Int?
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var contentHeight: CGFloat = 0
+
+    private var sheetSizes: Set<PresentationDetent> {
+        if typeSize.isAccessibilitySize || review.destinations.count > 2 { return [.large] }
+        // Size from the scroll content, which is independent of the visible
+        // viewport. Leave room for Close, the drag indicator and divider.
+        let preferred = contentHeight > 0 ? contentHeight + 72 : (short ? 310 : 520)
+        return [.height(preferred), .large]
+    }
+    #endif
 
     private static let copyFailure = "Couldn’t copy the link. Try again."
 
@@ -255,6 +271,11 @@ private struct LinkReviewSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(20)
+                #if os(iOS)
+                .onGeometryChange(for: CGFloat.self) { content in
+                    ceil(content.size.height)
+                } action: { contentHeight = $0 }
+                #endif
             }
         }
         .foregroundStyle(MailColor.ink)
@@ -267,9 +288,9 @@ private struct LinkReviewSheet: View {
             if !Task.isCancelled { copied = nil }
         }
         #if os(macOS)
-        .frame(minWidth: 380, idealWidth: 480, minHeight: short ? 220 : 300, idealHeight: short ? 250 : 420)
+        .frame(minWidth: 380, idealWidth: 480, minHeight: short ? 250 : 300, idealHeight: short ? 270 : 420)
         #else
-        .presentationDetents([.medium, .large])
+        .presentationDetents(sheetSizes)
         .presentationDragIndicator(.visible)
         #endif
     }
@@ -558,12 +579,21 @@ extension LinkedText: NSViewRepresentable {
 /// Links here are only marks. System actions that read an address from the text are left out around them.
 final class LinkedTextView: NSTextView {
     var activate: ((String) -> Void)?
-    private var pressed: String?
+    private struct Press {
+        let identifier: String
+        let start: Int
+        let mark: Int
+        let origin: NSPoint
+        var dragged = false
+    }
+    private var press: Press?
 
     // Tab goes on to the Review links button, as it does for other messages.
     override var canBecomeKeyView: Bool { false }
 
-    private func identifier(at event: NSEvent) -> String? {
+    private func identifier(at event: NSEvent) -> String? { hit(at: event)?.id }
+
+    private func hit(at event: NSEvent) -> (id: String, character: Int)? {
         guard let layoutManager, let textContainer, let textStorage, textStorage.length > 0 else { return nil }
         let origin = textContainerOrigin
         var point = convert(event.locationInWindow, from: nil)
@@ -575,31 +605,62 @@ final class LinkedTextView: NSTextView {
               .contains(point) else { return nil }
         let character = layoutManager.characterIndexForGlyph(at: glyph)
         guard character < textStorage.length else { return nil }
-        return textStorage.attribute(.reviewedLink, at: character, effectiveRange: nil) as? String
+        guard let id = textStorage.attribute(.reviewedLink, at: character, effectiveRange: nil) as? String else { return nil }
+        return (id, character)
     }
 
     private var selectsLink: Bool { textStorage?.hasReviewedLink(in: selectedRange()) == true }
 
     override func mouseDown(with event: NSEvent) {
-        pressed = event.clickCount == 1 && !event.modifierFlags.contains(.control) ? identifier(at: event) : nil
+        press = nil
+        // NSTextView can consume mouseUp inside its own tracking loop. A
+        // plain press on a link needs the actual release and its location.
+        if event.clickCount == 1, event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty,
+           let link = hit(at: event) {
+            let start = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
+            press = Press(identifier: link.id, start: start, mark: link.character, origin: event.locationInWindow)
+            return
+        }
         super.mouseDown(with: event)
-        // NSTextView usually follows the mouse until it is released.
-        if let up = NSApp.currentEvent, up.type == .leftMouseUp { released(up) }
+        returnFocusIfUnselected()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard var current = press else { return super.mouseDragged(with: event) }
+        // A small amount of movement is normal when clicking a trackpad.
+        let point = event.locationInWindow
+        if !current.dragged, hypot(point.x - current.origin.x, point.y - current.origin.y) < 4 { return }
+        current.dragged = true
+        press = current
+        // Starting a selection on an address must never open a sheet.
+        // Stop following it if a refresh replaced the text.
+        guard let textStorage, current.start <= textStorage.length,
+              current.mark < textStorage.length,
+              textStorage.attribute(.reviewedLink, at: current.mark, effectiveRange: nil) as? String
+                == current.identifier else { return }
+        let end = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
+        guard end <= textStorage.length else { return }
+        setSelectedRange(NSRange(location: min(current.start, end), length: abs(current.start - end)))
+        autoscroll(with: event)
     }
 
     override func mouseUp(with event: NSEvent) {
-        super.mouseUp(with: event)
-        released(event)
+        guard let current = press else {
+            super.mouseUp(with: event)
+            returnFocusIfUnselected()
+            return
+        }
+        press = nil
+        if !current.dragged { setSelectedRange(NSRange(location: 0, length: 0)) }
+        returnFocusIfUnselected()
+        guard !current.dragged, let window, event.windowNumber == window.windowNumber,
+              identifier(at: event) == current.identifier else { return }
+        activate?(current.identifier)
     }
 
-    private func released(_ event: NSEvent) {
-        let link = pressed
-        pressed = nil
-        guard selectedRange().length == 0 else { return }
+    private func returnFocusIfUnselected() {
         // Mail shortcuts wait while text has focus. Keep it only for a selection.
-        if window?.firstResponder === self { window?.makeFirstResponder(nil) }
-        // New text has new marks, so a message that changed during the press does not match.
-        if let link, identifier(at: event) == link { activate?(link) }
+        if selectedRange().length == 0, window?.firstResponder === self { window?.makeFirstResponder(nil) }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {

@@ -1,3 +1,4 @@
+import Accessibility
 import SwiftUI
 
 enum MailCommand: String, CaseIterable, Identifiable {
@@ -48,6 +49,29 @@ enum MailCommand: String, CaseIterable, Identifiable {
         }
     }
 
+    @MainActor func matches(_ terms: [Substring], in model: Workspace) -> Bool {
+        guard !terms.isEmpty else { return true }
+        let name = label(in: model)
+        if self == .read {
+            // Searching for “mark read” must not offer “Mark as unread”.
+            let words = name.split(separator: " ")
+            return terms.allSatisfy { term in
+                words.contains { $0.lowercased().hasPrefix(term.lowercased()) }
+            }
+        }
+        let aliases: String
+        switch self {
+        case .compose: aliases = "New message"
+        case .trash: aliases = "Delete"
+        case .settings: aliases = "Preferences"
+        case .star: aliases = spec.0
+        default: aliases = ""
+        }
+        return terms.allSatisfy { term in
+            name.localizedStandardContains(String(term)) || aliases.localizedStandardContains(String(term))
+        }
+    }
+
     @MainActor func available(in model: Workspace) -> Bool {
         switch self {
         case .replyFrom, .replyAllFrom, .forwardFrom:
@@ -56,7 +80,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
             }
         case .reply, .replyAll, .forward, .summarize:
             guard let selected = model.selection else { return false }
-            return !model.hasNewMessage && !model.messages.isEmpty && (model.marked.isEmpty || model.marked == [selected])
+            return !model.hasNewMessage && model.messages.contains {
+                $0.folder != "drafts" && $0.accountId == selected.accountId && $0.threadId == selected.threadId
+            } && (model.marked.isEmpty || model.marked == [selected])
         case .archive, .star, .read, .snooze, .move, .trash: return !model.activeKeys.isEmpty
         case .undo: return model.canUndo
         case .next, .previous: return !model.rows.isEmpty
@@ -87,6 +113,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .search:
             #if os(iOS)
             if !model.showsSplitReader { model.leaveReader() }
+            #elseif os(macOS)
+            // DesktopMail clears searchFocus before the new field becomes first responder.
+            model.editingSearch = true
             #endif
             model.searchFocus = true
         case .next: model.step(1)
@@ -116,7 +145,9 @@ struct KeyMonitor: NSViewRepresentable {
                 guard let self, let model = self.model, let window = self.window,
                       window.isKeyWindow, window.attachedSheet == nil, event.window == window,
                       model.connected, model.failure == nil, model.editor == nil, model.sheet == nil,
-                      !(window.firstResponder is NSText), !(window.firstResponder is NSTextField) else { return event }
+                      !model.searchFocus, !model.editingSearch,
+                      !(window.firstResponder is NSText), !(window.firstResponder is NSTextField),
+                      !(window.firstResponder is NSTextInputClient) else { return event }
                 if event.keyCode == 51 && event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command {
                     guard MailCommand.trash.available(in: model) else { return event }
                     if !event.isARepeat { MailCommand.trash.run(in: model) }
@@ -162,14 +193,23 @@ struct KeyMonitor: NSViewRepresentable {
 struct Palette: View {
     @Environment(Workspace.self) private var model
     @State private var search = ""
-    @State private var selected = 0
+    @State private var selected: MailCommand?
     #if os(macOS)
     @State private var hover: MailCommand?
     #else
     @FocusState private var focused: Bool
     #endif
+    private var query: Binding<String> {
+        Binding(get: { search }, set: { value in
+            guard search != value else { return }
+            search = value
+            // A field editor can send Return before SwiftUI renders the new results.
+            selected = filtered.first { $0.available(in: model) }
+        })
+    }
+
     private var filtered: [MailCommand] {
-        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let terms = search.split(whereSeparator: \.isWhitespace)
         var commands = MailCommand.allCases
         if !MailCommand.replyFrom.available(in: model) {
             commands.removeAll { $0 == .replyFrom || $0 == .replyAllFrom || $0 == .forwardFrom }
@@ -181,9 +221,13 @@ struct Palette: View {
             commands.insert(.compose, at: commands.firstIndex(of: .archive) ?? commands.endIndex)
         }
         #endif
+        if !terms.isEmpty {
+            // "Move" should offer filing before Move to Trash.
+            commands.removeAll { $0 == .trash }
+            commands.append(.trash)
+        }
         return commands.filter {
-            $0 != .help && (term.isEmpty || $0.label(in: model).localizedCaseInsensitiveContains(term)
-                || $0.spec.0.localizedCaseInsensitiveContains(term))
+            $0 != .help && $0.matches(terms, in: model)
         }
     }
 
@@ -197,20 +241,26 @@ struct Palette: View {
 
     var body: some View {
         let matches = filtered
-        let active = matches.indices.contains(selected) ? matches[selected] : nil
+        let enabled = matches.filter { $0.available(in: model) }
+        let active = selected.flatMap { enabled.contains($0) ? $0 : nil } ?? enabled.first
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "command").frame(width: 20).foregroundStyle(MailColor.secondary)
+                    .accessibilityHidden(true)
                 #if os(macOS)
-                PaletteInput(search: $search, advance: advance, submit: {
-                    let current = filtered
-                    if current.indices.contains(selected) { run(current[selected]) }
-                }, close: { model.sheet = nil })
-                .frame(minHeight: 24)
+                PaletteInput(search: query, advance: advance, submit: submit, close: { model.sheet = nil })
+                    .frame(minHeight: 24)
                 #else
-                TextField("Search commands", text: $search).textFieldStyle(.plain)
+                TextField("Search commands", text: query).textFieldStyle(.plain)
                     .focused($focused).font(.title3).accessibilityIdentifier("commands.search")
-                    .onSubmit { if let active { run(active) } }
+                    .onSubmit(submit)
+                    .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { event in
+                        guard event.modifiers.intersection([.command, .control, .option, .shift]).isEmpty else {
+                            return .ignored
+                        }
+                        advance(event.key == .upArrow ? -1 : 1)
+                        return .handled
+                    }
                     .autocorrectionDisabled().textInputAutocapitalization(.never)
                 #endif
                 #if os(macOS)
@@ -245,18 +295,17 @@ struct Palette: View {
                     }.padding(6)
                 }
                 .onChange(of: active) { if let active { scroll.scrollTo(active.id) } }
+                .onChange(of: matches) { if let active { scroll.scrollTo(active.id) } }
             }
         }
         #if os(iOS)
         .onAppear { focused = true }
         #endif
-        .onChange(of: search) { selected = matches.firstIndex { $0.available(in: model) } ?? 0 }
-        #if os(macOS)
-        .onAppear {
-            if let active, !active.available(in: model) {
-                selected = matches.firstIndex(of: .compose) ?? 0
-            }
+        .onChange(of: enabled, initial: true) {
+            // Loading a conversation can insert address choices above the current row.
+            selected = active
         }
+        #if os(macOS)
         .onExitCommand { model.sheet = nil }
         .frame(width: 492, height: min(433, max(112, (selectionLabel == nil ? 59 : 85) + CGFloat(matches.count) * 29)))
         .foregroundStyle(MailColor.ink)
@@ -308,16 +357,21 @@ struct Palette: View {
     }
 
     private func advance(_ delta: Int) {
-        let commands = filtered
-        guard !commands.isEmpty else { return }
-        for n in 1...commands.count {
-            let i = (selected + n * delta + commands.count) % commands.count
-            if commands[i].available(in: model) { selected = i; return }
-        }
+        let enabled = filtered.filter { $0.available(in: model) }
+        guard !enabled.isEmpty else { return }
+        let index = selected.flatMap { enabled.firstIndex(of: $0) } ?? 0
+        let next = enabled[(index + delta + enabled.count) % enabled.count]
+        selected = next
+        AccessibilityNotification.Announcement(next.label(in: model)).post()
+    }
+
+    private func submit() {
+        guard let selected, filtered.contains(selected) else { return }
+        run(selected)
     }
 
     private func run(_ command: MailCommand) {
-        guard command.available(in: model) else { return }
+        guard model.sheet == .commands, command.available(in: model) else { return }
         #if os(macOS)
         model.sheet = nil
         command.run(in: model)

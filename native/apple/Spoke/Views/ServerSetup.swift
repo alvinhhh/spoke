@@ -7,6 +7,8 @@ struct ServerSetup: View {
     let existing: MailAccount?
     @State private var email = ""
     @State private var settings: MailServerSettings?
+    @State private var otherIncoming: (host: String, port: Int, user: String)?
+    @State private var connected: MailAccount?
     @State private var password = ""
     @State private var reviewing = false
     @State private var issue: String?
@@ -15,21 +17,37 @@ struct ServerSetup: View {
     @FocusState private var focus: Field?
     private enum Field { case email, password }
 
+    private var busy: Bool { loading || model.working }
+    private var retrying: Bool { connected != nil || (existing != nil && settings == nil) }
+    private var title: String {
+        if connected != nil { return "Account connected" }
+        if existing != nil { return "Sign in again" }
+        if settings == nil { return "IMAP or POP3" }
+        return reviewing ? "Connect account" : "Mail servers"
+    }
+
+    private var actionTitle: String {
+        if retrying { return "Try again" }
+        if !reviewing { return "Continue" }
+        return existing == nil ? "Connect" : "Sign in"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                if existing == nil && settings != nil {
+                if existing == nil && settings != nil && !reviewing {
                     Button(action: back) { Label("Back", systemImage: "chevron.left").labelStyle(.iconOnly) }
-                        .buttonStyle(.borderless).frame(minWidth: 32, minHeight: 36).disabled(loading)
+                        .buttonStyle(.borderless).frame(minWidth: 32, minHeight: 36).disabled(busy)
                 }
-                Text(existing != nil ? "Sign in again" : settings == nil ? "Other account" : reviewing ? "Connect account" : "Mail servers")
-                    .font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button("Cancel", action: close).buttonStyle(.borderless).keyboardShortcut(.cancelAction)
+                Button(connected == nil ? "Cancel" : "Close", action: close).buttonStyle(.borderless).keyboardShortcut(.cancelAction)
             }.padding(.horizontal, 20).frame(minHeight: 54)
             Divider()
             Form {
-                if let value = settings, reviewing {
+                if let connected {
+                    Section { Text(verbatim: connected.email).textSelection(.enabled) }
+                } else if let value = settings, reviewing {
                     Section {
                         Text(value.email).fontWeight(.medium).textSelection(.enabled)
                         destination(value.provider.title, host: value.incomingHost, port: value.incomingPort, user: value.username, tls: "TLS")
@@ -44,10 +62,11 @@ struct ServerSetup: View {
                             .accessibilityIdentifier("server-password")
                             .onSubmit { if ready { connect(value) } }
                     } footer: {
-                        Text("Use an app password issued by your provider. Spoke uses it for both servers above.")
+                        Text("Check both server names. Spoke sends the same app password to both.")
                     }
                 } else if let bound = Binding($settings) {
-                    ServerFields(server: bound)
+                    ServerFields(server: bound, otherIncoming: $otherIncoming)
+                        .onChange(of: settings) { issue = nil }
                 } else if existing == nil {
                     Section {
                         TextField("Email address", text: $email)
@@ -56,41 +75,39 @@ struct ServerSetup: View {
                             #if os(iOS)
                             .textInputAutocapitalization(.never).keyboardType(.emailAddress)
                             #endif
+                            .onChange(of: email) { issue = nil }
                             .onSubmit { if ready { lookup() } }
                     } footer: {
                         Text("For iCloud, Yahoo, Fastmail and other IMAP or POP3 accounts.")
                     }
                 }
-                if let issue {
-                    Section { Text(issue).foregroundStyle(.red).accessibilityIdentifier("server-error") }
-                }
             }
-            .formStyle(.grouped).disabled(loading)
+            .formStyle(.grouped).disabled(busy)
             Divider()
+            if let issue {
+                Text(issue).foregroundStyle(.red).accessibilityIdentifier("server-error")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.top, 12)
+            }
             HStack {
-                if loading { ProgressView().controlSize(.small) }
-                Spacer()
-                Button(reviewing ? "Connect" : "Continue") {
-                    if let settings {
-                        if reviewing { connect(settings) }
-                        else { issue = nil; reviewing = true; focus = .password }
-                    } else { lookup() }
+                if busy {
+                    ProgressView().controlSize(.small)
+                } else if reviewing && existing == nil && connected == nil {
+                    Button("Edit servers", action: back).accessibilityIdentifier("server-edit")
                 }
-                .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
-                .disabled(!ready).accessibilityIdentifier("server-continue")
+                Spacer()
+                Button(actionTitle, action: advance)
+                    .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    .disabled(!ready).accessibilityIdentifier("server-continue")
             }.padding(16)
         }
         #if os(macOS)
         .frame(minWidth: 455, idealWidth: 494, minHeight: 445, idealHeight: 582)
         #endif
-        .interactiveDismissDisabled(loading)
-        .task {
-            guard let existing, let engine = model.engine else { focus = .email; return }
-            do {
-                settings = try await engine.call(.init(op: "serverSettings", accountId: existing.id))
-                reviewing = true
-                focus = .password
-            } catch { issue = "Couldn’t load the saved server settings. Reopen this account and try again." }
+        .interactiveDismissDisabled(busy)
+        .onAppear {
+            if let existing, settings == nil { loadSettings(existing) }
+            else if settings == nil { focus = .email }
         }
         .onDisappear {
             task?.cancel()
@@ -107,12 +124,56 @@ struct ServerSetup: View {
     }
 
     private var ready: Bool {
-        if loading || model.working { return false }
-        guard let settings else { return existing == nil && !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if reviewing { return !password.isEmpty }
-        return [settings.incomingHost, settings.username, settings.smtpHost, settings.smtpUsername]
-            .allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            && (1...65535).contains(settings.incomingPort) && (1...65535).contains(settings.smtpPort)
+        if busy { return false }
+        if retrying { return issue != nil }
+        if reviewing { return !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return settings != nil || !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func advance() {
+        guard ready else { return }
+        if let connected {
+            loading = true
+            issue = nil
+            task = Task {
+                defer { loading = false }
+                await finish(connected)
+            }
+        } else if let settings {
+            if reviewing { connect(settings); return }
+            issue = settings.setupIssue
+            guard issue == nil else { return }
+            reviewing = true
+            focus = .password
+        } else if let existing {
+            loadSettings(existing)
+        } else {
+            lookup()
+        }
+    }
+
+    private func loadSettings(_ account: MailAccount) {
+        guard !loading else { return }
+        guard let engine = model.engine else { issue = "Couldn’t open the mail cache."; return }
+        issue = nil
+        loading = true
+        task = Task {
+            defer { loading = false }
+            do {
+                let saved: MailServerSettings = try await engine.call(.init(op: "serverSettings", accountId: account.id))
+                try Task.checkCancellation()
+                guard saved.email == account.email, saved.provider == account.provider, saved.provider.isStandard else {
+                    issue = "These settings don’t match the account. Reopen it in Settings."
+                    return
+                }
+                settings = saved
+                reviewing = true
+                focus = .password
+            } catch {
+                guard !Task.isCancelled else { return }
+                issue = "Couldn’t load the saved mail servers for \(account.email)."
+            }
+        }
     }
 
     private func close() {
@@ -126,11 +187,12 @@ struct ServerSetup: View {
         issue = nil
         password = ""
         if reviewing { reviewing = false }
-        else { settings = nil; focus = .email }
+        else { settings = nil; otherIncoming = nil; focus = .email }
     }
 
     private func lookup() {
-        guard let engine = model.engine, ready else { return }
+        guard ready, existing == nil, settings == nil else { return }
+        guard let engine = model.engine else { issue = "Couldn’t open the mail cache."; return }
         issue = nil
         loading = true
         task = Task {
@@ -139,23 +201,32 @@ struct ServerSetup: View {
                 let route: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: email))
                 try Task.checkCancellation()
                 if let provider = route.provider, !provider.isStandard {
+                    guard model.access.offersSignIn(provider) else {
+                        issue = "This address requires \(provider.title) sign-in, which is unavailable in this build."
+                        return
+                    }
                     model.signIn(provider)
-                } else if let value = route.settings {
+                } else if route.restriction == nil, let value = route.settings, value.provider.isStandard {
                     settings = value
-                    reviewing = route.provider != nil
+                    reviewing = route.provider != nil && value.setupIssue == nil
                     focus = reviewing ? .password : nil
                 } else if route.restriction == "bridge" {
                     issue = "Proton Mail requires Bridge. Spoke can’t connect through Bridge yet."
                 } else {
                     issue = "This provider doesn’t offer direct IMAP or POP3 access."
                 }
-            } catch is CancellationError { }
-            catch { issue = "Enter a complete email address." }
+            } catch {
+                guard !Task.isCancelled else { return }
+                issue = (error as? MailFailure)?.code == "invalid"
+                    ? "Enter a complete email address."
+                    : "Couldn’t look up the mail settings. Try again."
+            }
         }
     }
 
     private func connect(_ value: MailServerSettings) {
-        guard let engine = model.engine, ready else { return }
+        guard ready, reviewing, connected == nil, value == settings else { return }
+        guard let engine = model.engine else { issue = "Couldn’t open the mail cache."; return }
         let secret = password
         password = ""
         issue = nil
@@ -166,34 +237,74 @@ struct ServerSetup: View {
             defer { loading = false; model.working = false; model.signingIn = false }
             do {
                 let account = try await model.access.connect(value, password: secret, engine: engine, existing: existing)
-                // A user can close the sheet just after the credential was saved.
-                // Finish updating the account list even if navigation was cancelled.
-                try await Task { try await model.loadAccounts() }.value
-                guard !Task.isCancelled else { return }
-                model.syncIssues.removeValue(forKey: account.id)
-                model.sheet = nil
-                model.navigate(.inbox, account: account.id)
-                model.refresh()
+                await finish(account)
             } catch {
                 guard !Task.isCancelled else { return }
                 switch (error as? MailFailure)?.code {
-                case "unauthorized": issue = "Sign-in failed. Check both usernames and generate a new app password."
+                case "unauthorized": issue = "Sign-in failed. Check both usernames and the app password."
+                case "denied": issue = "The server refused access. Check that your provider allows \(value.provider.title) and SMTP."
+                case "rateLimited": issue = "Too many sign-in attempts. Wait before trying again."
                 case "certificate": issue = "Can’t verify the server certificate. Check the server name and device clock."
                 case "offline": issue = "Can’t reach the mail server. Check the host, port and connection."
-                case "wrongAccount": issue = "These settings don’t match the connected account."
-                case "invalid": issue = "Check the server names, ports and usernames."
+                case "wrongAccount": issue = existing == nil
+                    ? "These servers don’t match the saved account. Open Settings and choose Sign in again."
+                    : "These settings don’t match the account. Reopen it in Settings."
+                case "invalid": issue = "Check the app password and server settings."
+                case "unavailable": issue = "These servers don’t support this sign-in method. Check your provider’s mail settings."
                 case "storage": issue = "Can’t save the app password. Unlock this device and try again."
                 case "conflict": issue = "This account is refreshing. Try again when it finishes."
-                case "cancelled": break
+                case "cancelled": issue = "The connection timed out. Try again."
                 default: issue = "Couldn’t establish a secure connection. Check the TLS settings and provider’s access rules."
                 }
             }
         }
     }
+
+    private func finish(_ account: MailAccount) async {
+        // The sign-in is saved. Refresh the list even if the sheet closed during sign-in.
+        do {
+            try await Task { try await model.loadAccounts() }.value
+        } catch {
+            guard !Task.isCancelled else { return }
+            connected = account
+            issue = "Signed in, but couldn’t reload the account list."
+            return
+        }
+        guard !Task.isCancelled else { return }
+        model.syncIssues.removeValue(forKey: account.id)
+        model.sheet = nil
+        model.navigate(.inbox, account: account.id)
+        model.refresh()
+    }
+}
+
+extension MailServerSettings {
+    // Catch entry mistakes before asking for a password. The engine enforces provider restrictions.
+    var setupIssue: String? {
+        for (name, host, port, user) in [(provider.title, incomingHost, incomingPort, username),
+                                         ("SMTP", smtpHost, smtpPort, smtpUsername)] {
+            guard !host.isEmpty else { return "Enter the \(name) server name." }
+            let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+            guard host.utf8.count <= 253, labels.count > 1, labels.last?.contains(where: { $0.isLetter }) == true,
+                  labels.allSatisfy({ label in
+                      (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-"
+                          && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+                  })
+            else { return "Use a host name like mail.example.com for \(name), without a URL or port." }
+            guard (1...65535).contains(port) else { return "The \(name) port must be between 1 and 65535." }
+            guard !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  user.utf8.count <= 512, !user.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
+            else { return "Check the \(name) username." }
+        }
+        if smtpPort == 465 && startTls { return "Use TLS for SMTP port 465." }
+        if smtpPort == 587 && !startTls { return "Use STARTTLS for SMTP port 587." }
+        return nil
+    }
 }
 
 private struct ServerFields: View {
     @Binding var server: MailServerSettings
+    @Binding var otherIncoming: (host: String, port: Int, user: String)?
     var body: some View {
         Section {
             Text(server.email).textSelection(.enabled)
@@ -202,10 +313,11 @@ private struct ServerFields: View {
                 Text("POP3").tag(MailProvider.pop3)
             }.pickerStyle(.segmented)
                 .onChange(of: server.provider) { _, provider in
-                    if [993, 995].contains(server.incomingPort) { server.incomingPort = provider == .pop3 ? 995 : 993 }
-                    if provider == .pop3 && server.incomingHost.hasPrefix("imap.") {
-                        server.incomingHost = ""
-                    }
+                    let next = otherIncoming ?? (host: "", port: provider == .pop3 ? 995 : 993, user: server.username)
+                    otherIncoming = (server.incomingHost, server.incomingPort, server.username)
+                    server.incomingHost = next.host
+                    server.incomingPort = next.port
+                    server.username = next.user
                 }
         }
         Section("Incoming · TLS") {
@@ -226,18 +338,26 @@ private struct ServerFields: View {
         }
     }
     private func field(_ label: String, _ value: Binding<String>) -> some View {
+        #if os(iOS)
+        LabeledContent(label) {
+            TextField(label, text: value, prompt: Text("")).labelsHidden().multilineTextAlignment(.trailing)
+                .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.asciiCapable)
+        }
+        #else
         TextField(label, text: value).autocorrectionDisabled()
-            #if os(iOS)
-            .textInputAutocapitalization(.never).keyboardType(.asciiCapable)
-            #endif
+        #endif
     }
     private func port(_ value: Binding<Int>) -> some View {
-        TextField("Port", text: Binding(
+        let text = Binding(
             get: { value.wrappedValue == 0 ? "" : String(value.wrappedValue) },
             set: { input in value.wrappedValue = input.isEmpty ? 0 : (Int(input) ?? 0) }
-        ))
+        )
         #if os(iOS)
-        .keyboardType(.numberPad)
+        return LabeledContent("Port") {
+            TextField("Port", text: text, prompt: Text("")).labelsHidden().multilineTextAlignment(.trailing).keyboardType(.numberPad)
+        }
+        #else
+        return TextField("Port", text: text)
         #endif
     }
 }

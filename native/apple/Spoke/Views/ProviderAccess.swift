@@ -25,13 +25,14 @@ enum ProviderAccess: String, Identifiable {
     }
 
     static func removalMessage(for account: MailAccount) -> String {
-        var text = "This deletes cached mail, local drafts, scheduled sends, search and style data for \(account.email). Check Drafts and Outbox first."
+        var text = "This deletes cached mail, local drafts, queued and scheduled mail, search and style data for \(account.email) from this device. Check Drafts and Outbox first."
         if !account.sample {
             text += account.provider.isStandard
-                ? " This won’t revoke the app password."
-                : " This won’t revoke Spoke’s access at \(account.provider.title)."
+                ? " To revoke the app password, use your provider’s security settings."
+                : " Removing this account won’t revoke Spoke’s access at \(account.provider.title)."
+            text += " To stop image tracking, open Tracking and receipts → Image history before removal."
         }
-        return text + " To stop tracking links, revoke them in Image history before removal."
+        return text
     }
 }
 
@@ -55,7 +56,7 @@ struct ReviewAccess: View {
         Button {
             guard let url = URL(string: choice.rawValue) else { return }
             openURL(url) { opened in
-                if !opened { model.failure = "Couldn’t open \(choice.rawValue) in a browser." }
+                if !opened { model.failure = "Couldn’t open the access page. Open \(choice.rawValue) in a browser signed in as \(account.email)." }
             }
         } label: {
             Label(choice.title, systemImage: "arrow.up.right")

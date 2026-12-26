@@ -92,6 +92,11 @@ struct SelectionTools: View {
 /// The inbox uses the shortest unambiguous mailbox label. The reader, help and
 /// accessibility text keep the address, as does the sending identity in a draft.
 extension MailAccount {
+    var inboxAccessibilityName: String {
+        if email.isEmpty || shortName == email { return shortName }
+        return sample ? "\(shortName), \(email)" : email
+    }
+
     static func inboxLabels(_ accounts: [MailAccount]) -> [String: String] {
         let parsed = accounts.compactMap { account -> (id: String, local: String, domain: String)? in
             guard !account.sample, let at = account.email.lastIndex(of: "@") else { return nil }
@@ -522,7 +527,7 @@ private struct TableEntry {
 
     private var rowTitle: String {
         let subject = row.subject.isEmpty ? "(No subject)" : row.subject
-        return [row.sender, subject, account?.shortName ?? "", row.date.formatted()]
+        return [row.sender, subject, account?.inboxAccessibilityName ?? "", row.date.formatted()]
             .filter { !$0.isEmpty }.joined(separator: ", ") + (row.searchMatch.map { ", " + $0.spoken } ?? "")
     }
 

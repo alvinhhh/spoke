@@ -237,15 +237,12 @@ struct DesktopMail: View {
                             hint("K", "Previous") { model.step(-1) }
                         }
                     }
-                    if split {
-                        hint("R", MailCommand.reply.label(in: model)) { MailCommand.reply.run(in: model) }
-                            .disabled(!MailCommand.reply.available(in: model))
-                    } else {
-                        hint("↩", "Open") { model.readSelection() }
-                    }
+                    if !split { hint("↩", "Open") { model.readSelection() } }
                 }
                 hint("E", "Archive") { MailCommand.archive.run(in: model) }
                 hint("H", "Snooze") { MailCommand.snooze.run(in: model) }
+                hint("Z", "Undo") { MailCommand.undo.run(in: model) }
+                    .disabled(!model.canUndo)
                 if !reading && !model.query.isEmpty {
                     hint("Esc", "Close search") { model.search("") }
                 }

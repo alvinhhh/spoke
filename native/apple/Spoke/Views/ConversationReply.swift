@@ -11,6 +11,7 @@ struct ConversationReply: View {
     @State private var source: EditorSession.ReplySource?
     @State private var failure: ReplyReadFailure?
     @State private var retry: UInt64 = 0
+    @State private var visibleHeader: ReplyBoundary?
 
     static func editorHeight(in height: CGFloat, comparing: Bool) -> CGFloat {
         // Leave the corrected lines visible as well as the previous quote
@@ -26,14 +27,15 @@ struct ConversationReply: View {
             VStack(spacing: 0) {
                 if originalHeight > 0 {
                     ReplyOriginal(session: session, columns: columns, compact: originalHeight < 290,
-                                  source: source, failure: failure, retry: { retry &+= 1 })
+                                  source: source, failure: failure, retry: { retry &+= 1 }, visibleHeader: $visibleHeader)
                         .frame(height: originalHeight)
                         .clipped()
                         .overlay(alignment: .bottom) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
                 }
                 ComposeHost(session: session)
                     .environment(\.inlineReply, InlineReplyLayout(expanded: expanded, leading: columns.subject,
-                        senderLeading: columns.sender, originalSubject: source?.message.subject) {
+                        senderLeading: columns.sender, originalSubject: source?.message.subject,
+                        headerVisible: originalHeight > 0 && source.map { ReplyBoundary($0.message) == visibleHeader } == true) {
                         session.expandedReply.toggle()
                     })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -72,7 +74,9 @@ private struct ReplyOriginal: View {
     let source: EditorSession.ReplySource?
     let failure: ReplyReadFailure?
     let retry: () -> Void
-    @State private var filesOpen = false
+    @Binding var visibleHeader: ReplyBoundary?
+    @State private var filesBelow = false
+    @State private var fileFocus: UInt = 0
     @State private var overflow: Edge.Set = []
     private let textWidth: CGFloat = 640
 
@@ -113,9 +117,25 @@ private struct ReplyOriginal: View {
                         EarlierReplyMessages(session: session, original: record, columns: columns)
                             .id(boundary)
                     }
-                    MessageCard(record: record, showsAttachments: false)
-                        .environment(\.inboxColumns, columns)
-                        .accessibilityIdentifier("reply.original")
+                    VStack(alignment: .leading, spacing: compact ? 8 : 14) {
+                        MessageCard(record: record, showsAttachments: false,
+                                    identifyLatest: expanded && source.newer == 0)
+                            .environment(\.inboxColumns, columns)
+                            .accessibilityIdentifier("reply.original")
+                            .onGeometryChange(for: ReplyBoundary?.self) { message in
+                                guard let viewport = message.bounds(of: .scrollView),
+                                      viewport.minY <= 1, viewport.maxY >= min(26, message.size.height) else { return nil }
+                                return boundary
+                            } action: { visibleHeader = $0 }
+                        if !record.attachments.isEmpty {
+                            MessageAttachments(record: record, focusRequest: fileFocus)
+                                .id("reply.files")
+                                .onGeometryChange(for: Bool.self) { files in
+                                    guard let viewport = files.bounds(of: .scrollView) else { return false }
+                                    return viewport.maxY < min(28, files.size.height)
+                                } action: { filesBelow = $0 }
+                        }
+                    }
                 } else if let failure {
                     Text(failure.message).foregroundStyle(MailColor.secondary)
                     if failure.canReview {
@@ -163,12 +183,32 @@ private struct ReplyOriginal: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if overflow.contains(.top) { cue(above: true) }
                     Spacer(minLength: 0)
-                    if overflow.contains(.bottom) { cue(above: false) }
+                    if overflow.contains(.bottom) {
+                        if let message = source?.message, !message.attachments.isEmpty, filesBelow {
+                            let count = message.attachments.count
+                            let name = count == 1 ? "1 attachment" : "\(count) attachments"
+                            Button {
+                                scroll.scrollTo("reply.files", anchor: .top)
+                                fileFocus &+= 1
+                            } label: {
+                                ViewThatFits(in: .horizontal) {
+                                    Label(name, systemImage: "paperclip").fixedSize()
+                                    Image(systemName: "paperclip")
+                                }
+                                .font(.callout.weight(.medium)).foregroundStyle(MailColor.read)
+                                .frame(minWidth: 24, minHeight: 28).contentShape(Rectangle())
+                            }
+                            .buttonStyle(QuietButton())
+                            .accessibilityLabel("Show \(name) from \(message.sender)")
+                            .help("Show \(name)").accessibilityIdentifier("reply.showFiles")
+                        } else {
+                            cue(above: false)
+                        }
+                    }
                 }
-                .padding(.leading, min(columns.subject + textWidth + 12, area.size.width - columns.trailing))
-                .padding(.trailing, 12)
+                .padding(.leading, min(columns.subject + textWidth + 12, area.size.width - max(30, columns.trailing)))
+                .padding(.trailing, 6)
             }
-            .allowsHitTesting(false).accessibilityHidden(true)
         }
     }
 
@@ -183,10 +223,10 @@ private struct ReplyOriginal: View {
         }
         .font(.callout.weight(.medium)).foregroundStyle(MailColor.read)
         .frame(height: 24)
+        .allowsHitTesting(false).accessibilityHidden(true)
     }
 
     var body: some View {
-        // Keep pinned items outside the measured scroll viewport.
         VStack(spacing: 0) {
             if let source, source.newer > 0 {
                 NewerMail(count: source.newer) { session.reading = .conversation }
@@ -195,44 +235,6 @@ private struct ReplyOriginal: View {
                     .background(MailColor.paper)
             }
             ScrollViewReader { scroll in messages(scroll) }
-            if let record = source?.message, !record.attachments.isEmpty {
-                // A long original must not hide the file the writer is answering.
-                Group {
-                    if record.attachments.count == 1 {
-                        MessageAttachments(record: record)
-                    } else {
-                        Button { filesOpen = true } label: {
-                            Label("\(record.attachments.count) attachments", systemImage: "paperclip")
-                                .font(.callout.weight(.medium)).frame(minHeight: 32)
-                        }
-                        .buttonStyle(.plain)
-                        .popover(isPresented: $filesOpen) {
-                            ScrollView {
-                                MessageAttachments(record: record).frame(maxWidth: .infinity, alignment: .leading).padding()
-                            }
-                            .frame(width: 390, height: min(340, CGFloat(record.attachments.count) * 47 + 24))
-                        }
-                    }
-                }
-                .id(record.id)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .overlay(alignment: .leading) {
-                    HStack(spacing: 26) {
-                        EnvelopeClock(message: record, columns: columns)
-                        Text(verbatim: record.sender)
-                            .font(.caption).foregroundStyle(MailColor.secondary)
-                            .lineLimit(1).truncationMode(.tail)
-                            .frame(width: columns.senderWidth, alignment: .leading)
-                    }
-                    .offset(x: columns.time - columns.subject)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Attachment from \(record.sender), \(record.date.formatted(date: .complete, time: .shortened))")
-                }
-                .padding(.leading, columns.subject).padding(.trailing, columns.trailing)
-                .padding(.vertical, 4)
-                .background(MailColor.paper)
-                .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
-            }
         }
     }
 }

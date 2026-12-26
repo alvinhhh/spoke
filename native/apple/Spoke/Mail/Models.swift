@@ -382,6 +382,8 @@ struct MailRequest: Encodable, Sendable {
     var previousAddress, newAddress, challenge: String?
     var expectedRevision: Int64?
     var ticket: String?
+    var recoveryId: String?
+    var restoreDelivery: DeliveryTracking.Selection?
 }
 struct MailFailure: LocalizedError, Equatable, Sendable {
     let code: String

@@ -407,7 +407,7 @@ private struct ComposerContent: View {
             Button("Discard draft", role: .destructive) { discard() }
             Button("Keep draft", role: .cancel) {}
         } message: {
-            Text("The text and attachments will be deleted.")
+            Text("This removes the draft and its attachments.")
         }
     }
 
@@ -529,7 +529,7 @@ private struct ComposerContent: View {
                 #if os(macOS)
                 // Keeps its width, so that saving while someone types doesn't move the label.
                 ZStack(alignment: .trailingFirstTextBaseline) {
-                    Text("Saving…").hidden()
+                    Text("Draft saved").hidden()
                     saveStatus
                 }
                 .fixedSize()
@@ -563,9 +563,10 @@ private struct ComposerContent: View {
     }
 
     #if os(macOS)
-    /// Shortens the sender before anything else, and never the time.
+    /// Shortens the sender before anything else, and never the time. Names neither while the
+    /// original is in view, because both are right above.
     @ViewBuilder private var originalLabel: some View {
-        if let target = host.replyTarget {
+        if let target = host.replyTarget, inline?.showsOriginal != true {
             ViewThatFits(in: .horizontal) {
                 if inline != nil { namedOriginal(target, showsKeys: true) }
                 namedOriginal(target)
@@ -606,7 +607,11 @@ private struct ComposerContent: View {
         switch host.status.save {
         case .unknown: EmptyView()
         case .saving: Text("Saving…")
-        case .saved: Text("Saved").accessibilityLabel("Draft saved")
+        case .saved:
+            ViewThatFits(in: .horizontal) {
+                Text("Draft saved").fixedSize()
+                Text("Saved").accessibilityLabel("Draft saved")
+            }
         case .failed:
             Label {
                 Text("Draft not saved").foregroundStyle(MailColor.ink)
@@ -665,13 +670,9 @@ private struct ComposerContent: View {
     /// other fields scroll only when a long list of people would leave too little room to write.
     private func header(_ column: ComposerColumn) -> some View {
         VStack(spacing: 0) {
-            if !fieldsVisible {
-                let recipients = ReplyRecipients(draft)
-                row(recipients.lines.first?.title ?? "To", column) { recipientSummary(recipients) }
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if inline == nil { row("From", column) { senderLine }.fixedSize(horizontal: false, vertical: true) }
+            if !fieldsVisible { foldedHeader(column) }
             if fieldsVisible {
+                row("From", column) { senderLine }.fixedSize(horizontal: false, vertical: true)
                 ScrollViewReader { scroll in
                     ScrollView {
                         VStack(spacing: 0) { fields(column) }
@@ -684,9 +685,34 @@ private struct ComposerContent: View {
                     }
                 }
             }
-            if inline != nil { row("From", column) { senderLine }.fixedSize(horizontal: false, vertical: true) }
             if fieldsVisible { ComposerRule().padding(.top, 6) }
         }
+    }
+
+    /// One line for a plain reply to one person. It is used only if both addresses fit whole.
+    private func foldedHeader(_ column: ComposerColumn) -> some View {
+        let recipients = ReplyRecipients(draft)
+        let sharesLine = !typeSize.isAccessibilitySize && !host.status.senderUnavailable
+            && recipients.sharesLine(with: host.identities.first { $0.accountId == draft.accountId })
+        return ViewThatFits(in: .horizontal) {
+            if sharesLine {
+                row("From", column) {
+                    HStack(alignment: .firstTextBaseline, spacing: 18) {
+                        sender(onSharedLine: true)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("To").foregroundStyle(MailColor.secondary).accessibilityHidden(true)
+                            recipientSummary(recipients)
+                        }
+                    }
+                    .fixedSize()
+                }
+            }
+            VStack(spacing: 0) {
+                row("From", column) { sender() }
+                row(recipients.lines.first?.title ?? "To", column) { recipientSummary(recipients) }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     /// Only an inline reply that shares the window with its original folds the fields.
@@ -695,7 +721,7 @@ private struct ComposerContent: View {
     private var canFoldFields: Bool { inline?.canFold(draft) == true }
 
     @ViewBuilder private var senderLine: some View {
-        if canFoldFields && fieldsVisible {
+        if canFoldFields {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 sender()
                 Button(action: foldFields) { disclosure("chevron.up").padding(4).contentShape(Rectangle()) }
@@ -938,7 +964,7 @@ private struct ComposerContent: View {
     }
 
     /// The account is fixed before the composer opens, so this only shows it.
-    private func sender() -> some View {
+    private func sender(onSharedLine: Bool = false) -> some View {
         let current = host.identities.first { $0.accountId == draft.accountId }
         let title = current?.address
         let reason = draft.threadId == nil
@@ -949,12 +975,17 @@ private struct ComposerContent: View {
         let parts = Group {
             Text(verbatim: title ?? "Account not available").textSelection(.enabled)
             if let current, current.label != current.address {
-                Text(verbatim: current.mailbox.map { "through " + $0 } ?? current.label).font(ComposerStyle.detail.weight(.medium))
+                Text(verbatim: current.mailbox.map { "through " + $0 } ?? current.label)
+                    .font(onSharedLine ? .body : ComposerStyle.detail.weight(.medium))
                     .foregroundStyle(MailColor.read)
                     .lineLimit(1).truncationMode(.middle)
             }
         }
-        let content = WrappingLayout(spacing: 9) { parts }
+        // The wrapping layout takes all the width it can get, so it cannot share a line.
+        let arrangement = onSharedLine
+            ? AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 9))
+            : AnyLayout(WrappingLayout(spacing: 9))
+        let content = arrangement { parts }
         #else
         let content = WrappingLayout(spacing: 8) {
             Text(verbatim: title ?? "Account not available")

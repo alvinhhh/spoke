@@ -26,7 +26,7 @@ struct PaletteInput: NSViewRepresentable {
 
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSTextField else { return }
-            input.search = field.stringValue
+            input.search = field.currentEditor()?.string ?? field.stringValue
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -54,6 +54,7 @@ struct PaletteInput: NSViewRepresentable {
         field.isAutomaticTextCompletionEnabled = false
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.setAccessibilityLabel("Search commands")
+        field.setAccessibilityHelp("Use the up and down arrow keys to select a command. Press Return to run it.")
         field.setAccessibilityIdentifier("commands.search")
         field.delegate = context.coordinator
         return field

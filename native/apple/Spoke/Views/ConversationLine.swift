@@ -193,7 +193,7 @@ struct ConversationLine {
         }
 
         private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        private static let metadataFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+        private static let metadataFont = NSFont.systemFont(ofSize: 12, weight: .regular)
         private static let previewFont = NSFont.systemFont(ofSize: 12.5)
         private static let subject = NSFont.systemFont(ofSize: 13.5)
         private static let medium = NSFont.systemFont(ofSize: 13.5, weight: .medium)
@@ -333,7 +333,7 @@ struct ConversationLine {
             let slot: CGFloat = 21
             let marksEnd = bounds.maxX - content.accountWidth
             if let account = content.account, content.accountWidth > 0 {
-                text(account, marksEnd + 8, content.accountWidth - 8, Self.metadataFont, Self.read, Self.address)
+                text(account, marksEnd + 8, content.accountWidth - 8, Self.metadataFont, Self.muted, Self.address)
             }
             if !content.showTools {
                 func accessory(_ image: NSImage?, offset: CGFloat) {

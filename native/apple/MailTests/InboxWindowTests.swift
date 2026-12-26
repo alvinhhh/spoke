@@ -75,6 +75,39 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertThrowsError(try read(["work":work, "personal":foreign]))
     }
 
+    func testReplyCommandsRequireDeliveredMailFromTheSelectedConversation() {
+        let mail = Workspace()
+        let selected = MailKey(accountId: "work", threadId: "quote")
+        mail.selection = selected
+        func message(_ account: String, _ thread: String, folder: String = "inbox") -> MailMessage {
+            MailMessage(id: "m", accountId: account, threadId: thread, internetId: "m@example.org",
+                        inReplyTo: "", references: [], from: "sam@example.org", senderName: "Sam",
+                        subject: "Quote", body: "Revised", revision: "1", to: [], cc: [], at: 0,
+                        attachments: [], labels: [], unread: false, starred: false, folder: folder)
+        }
+        let actions: [MailCommand] = [.reply, .replyAll, .forward, .summarize]
+        func check(_ allowed: Bool, line: UInt = #line) {
+            for command in actions {
+                XCTAssertEqual(command.available(in: mail), allowed, command.rawValue, line: line)
+            }
+        }
+        check(false)
+        mail.messages = [message("work", "quote", folder: "drafts")]
+        check(false)
+        mail.messages = [message("personal", "quote")]
+        check(false)
+        mail.messages = [message("work", "earlier")]
+        check(false)
+        mail.messages = [message("work", "quote"), message("work", "quote", folder: "drafts")]
+        check(true)
+        mail.marked = [selected, MailKey(accountId: "personal", threadId: "quote")]
+        check(false)
+        mail.marked = [selected]
+        check(true)
+        mail.selection = nil
+        check(false)
+    }
+
     func testSavingAFileRequiresTheVersionInTheReader() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

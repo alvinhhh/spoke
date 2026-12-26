@@ -14,13 +14,38 @@ final class Workspace {
         var id: String { rawValue }
     }
     var engine: MailEngine? {
-        didSet { if engine !== oldValue { observedChanges = 0 } }
+        didSet {
+            if engine !== oldValue {
+                observedChanges = 0
+                discardGeneration &+= 1
+                clearDiscardNotice()
+                forgetDiscards { _ in true }
+            }
+        }
     }
     /// Lives and ends with the engine.
     private(set) var pairing: PairingCenter?
     private(set) var alerts: ReminderAlerts?
-    var accounts: [MailAccount] = []
-    var accountId: String?
+    var accounts: [MailAccount] = [] {
+        didSet {
+            if let session = editor, oldValue.contains(session.account), !accounts.contains(session.account) {
+                discardGeneration &+= 1
+            }
+            if let account = discardNotice?.account, !accounts.contains(account) { clearDiscardNotice() }
+            forgetDiscards { entry in
+                guard let saved = entry.discard else { return false }
+                return !accounts.contains(saved.account)
+            }
+        }
+    }
+    var accountId: String? {
+        didSet {
+            guard accountId != oldValue else { return }
+            discardGeneration &+= 1
+            clearDiscardNotice()
+            forgetDiscards { !$0.discardRequested }
+        }
+    }
     var folder: MailView = .inbox
     #if SPOKE_BENCHMARK
     var benchmarkVictim: MailKey?
@@ -237,6 +262,8 @@ final class Workspace {
         var id: String?
         let accounts: Set<String>
         let anchor: MailKey?
+        var discard: DiscardedDraft? = nil
+        var discardRequested = false
         func applies(to scope: String?) -> Bool {
             guard let scope else { return true }
             return accounts == [scope]
@@ -244,7 +271,10 @@ final class Workspace {
     }
     private var undoEntries = [UndoEntry]()
     var undo: [String] { undoEntries.filter { $0.applies(to: accountId) }.compactMap(\.id) }
-    var canUndo: Bool { undoEntries.contains { $0.applies(to: accountId) && !undoing.contains($0.token) } }
+    var canUndo: Bool {
+        guard let entry = nextUndo(nil) else { return false }
+        return canRequestUndo(entry)
+    }
     private var undoing = Set<UUID>()
     @ObservationIgnored private var editTask: Task<Void, Never>?
     var hasPendingEdits: Bool { editTask != nil }
@@ -870,10 +900,101 @@ final class Workspace {
     }
 
     private func trimUndoHistory() {
-        let completed = undoEntries.filter { $0.id != nil && !undoing.contains($0.token) }
+        let completed = undoEntries.filter { $0.id != nil && !$0.discardRequested && !undoing.contains($0.token) }
         if completed.count > 50, let oldest = completed.first {
+            if notice?.receipt == oldest.id { notice = nil }
             undoEntries.removeAll { $0.token == oldest.token }
         }
+    }
+
+    @ObservationIgnored private(set) var discardGeneration: UInt64 = 0
+
+    @ObservationIgnored private var discardNotice: (id: UUID, account: MailAccount)?
+
+    private func clearDiscardNotice() {
+        if let discardNotice, notice?.id == discardNotice.id { notice = nil }
+        discardNotice = nil
+    }
+
+    private func announceDiscard(_ text: String, account: MailAccount, receipt: String? = nil) {
+        announce(text, receipt: receipt)
+        if let notice { discardNotice = (notice.id, account) }
+    }
+
+    func canDiscard(_ session: EditorSession, generation: UInt64) -> Bool {
+        guard generation == discardGeneration, !removingAccount, !changingAddress,
+              accountId == nil || accountId == session.account.id, let engine else { return false }
+        return engine === session.engine && accounts.contains(session.account)
+    }
+
+    private func forgetDiscards(where shouldForget: (UndoEntry) -> Bool) {
+        let removed = undoEntries.filter { $0.discard != nil && shouldForget($0) }
+        guard !removed.isEmpty else { return }
+        if removed.contains(where: { $0.id == notice?.receipt }) { clearDiscardNotice() }
+        undoEntries.removeAll { entry in removed.contains { $0.token == entry.token } }
+    }
+
+    private func nextUndo(_ id: String?) -> UndoEntry? {
+        undoEntries.last {
+            $0.applies(to: accountId) && !undoing.contains($0.token) && (id == nil || $0.id == id)
+        }
+    }
+
+    // Bound attachment memory to the latest unused discard and two requested
+    // recoveries. Only a settled retry can give up its slot to another request.
+    private static let recoveryLimit = 2
+
+    private func canRequestUndo(_ entry: UndoEntry) -> Bool {
+        entry.discard == nil || entry.discardRequested ||
+            undoEntries.filter { $0.discardRequested && undoing.contains($0.token) }.count < Self.recoveryLimit
+    }
+
+    func recordDiscard(_ saved: DiscardedDraft, engine: MailEngine, generation: UInt64) {
+        guard generation == discardGeneration, engine === self.engine, accounts.contains(saved.account),
+              accountId == nil || accountId == saved.account.id else { return }
+        forgetDiscards { !$0.discardRequested }
+        let receipt = "discard-" + saved.recoveryId
+        undoEntries.append(UndoEntry(id: receipt, accounts: [saved.account.id], anchor: nil, discard: saved))
+        trimUndoHistory()
+        announceDiscard("Draft discarded", account: saved.account, receipt: receipt)
+    }
+
+    private func restoreDiscard(_ saved: DiscardedDraft, token: UUID, engine: MailEngine,
+                                using recover: @MainActor (MailRequest) async throws -> ComposeDraft) async throws {
+        func current() -> Bool {
+            engine === self.engine && accounts.contains(saved.account)
+                && undoEntries.contains { $0.token == token }
+        }
+        guard current() else { return }
+        let copy = try await recover(saved.request)
+        guard current() else { return }
+        guard saved.accepts(copy) else { throw MailFailure(code: "conflict") }
+        let sender: String = try await engine.call(.init(op: "identity", accountId: saved.account.id, draft: copy))
+        guard current() else { return }
+        guard sender.utf8.elementsEqual(saved.sender.utf8) else { throw MailFailure(code: "wrongAccount") }
+
+        var message = copy.threadId == nil && saved.draft.threadId != nil
+            ? "Restored to Drafts as a new message." : "Restored to Drafts."
+        switch (saved.draft.sendAt, saved.draft.remindAt) {
+        case (.some, .some): message += " Send time and reminder cleared."
+        case (.some, nil): message += " Send time cleared."
+        case (nil, .some): message += " Reminder cleared."
+        case (nil, nil): break
+        }
+        // The store applies delivery choices in the first recovery transaction.
+        // Read only, since a retry may return a copy the user has already edited.
+        var matched = false
+        if let choice = saved.delivery,
+           let restored = try? await DeliveryTracking.status(engine, account: saved.account, draft: copy.id) {
+            matched = restored.pixel == choice.pixel && restored.receipt == choice.receipt
+                && (!restored.pixel || restored.origin == choice.origin)
+        }
+        guard current() else { return }
+        if !matched { message += " Check image tracking and read receipt settings." }
+        forgetDiscards { $0.token == token }
+        guard accountId == nil || accountId == saved.account.id else { return }
+        if notice?.receipt == nil { announceDiscard(message, account: saved.account) }
+        try? await loadSideLists()
     }
 
     func recordCleanup(_ receipt: MailReceipt, account: String) {
@@ -889,19 +1010,40 @@ final class Workspace {
     }
 
     func undoLast(_ id: String? = nil) {
-        guard let engine, !removingAccount, !changingAddress, let entry = undoEntries.last(where: {
-            $0.applies(to: accountId) && !undoing.contains($0.token) && (id == nil || $0.id == id)
-        }) else { return }
-        undoing.insert(entry.token)
+        guard let engine else { return }
+        undoLast(id) { try await engine.call($0, lane: .write) }
+    }
+
+    func undoLast(_ id: String?, recovering recover: @escaping @MainActor (MailRequest) async throws -> ComposeDraft) {
+        guard let engine, !removingAccount, !changingAddress, let entry = nextUndo(id) else { return }
+        let token = entry.token
+        let retry = entry.discardRequested
+        if let saved = entry.discard, !retry {
+            guard canRequestUndo(entry) else {
+                announceDiscard("Drafts are still being restored. Try Undo again.", account: saved.account, receipt: entry.id)
+                return
+            }
+            let requested = undoEntries.filter(\.discardRequested)
+            if requested.count >= Self.recoveryLimit, let oldest = requested.first(where: { !undoing.contains($0.token) }) {
+                forgetDiscards { $0.token == oldest.token }
+            }
+            guard let index = undoEntries.firstIndex(where: { $0.token == token }) else { return }
+            undoEntries[index].discardRequested = true
+        }
+        undoing.insert(token)
         let scope = scopeGeneration
         let version = selectionVersion
         let previous = editTask
         editTask = Task {
             await previous?.value
-            defer { undoing.remove(entry.token) }
+            defer { undoing.remove(token) }
             guard engine === self.engine,
-                  let receipt = undoEntries.first(where: { $0.token == entry.token })?.id else { return }
+                  let entry = undoEntries.first(where: { $0.token == token }), let receipt = entry.id else { return }
             do {
+                if let saved = entry.discard {
+                    try await restoreDiscard(saved, token: token, engine: engine, using: recover)
+                    return
+                }
                 try await engine.perform(.init(op: "undo", receipt: receipt))
                 guard engine === self.engine else { return }
                 undoEntries.removeAll { $0.token == entry.token }
@@ -911,9 +1053,24 @@ final class Workspace {
                     reload(focus: version == selectionVersion ? entry.anchor : nil)
                 } else { refreshVisiblePage() }
             } catch {
-                if engine === self.engine {
+                if engine === self.engine, undoEntries.contains(where: { $0.token == token }) {
                     editFailures &+= 1
-                    if scope == scopeGeneration { show(error) }
+                    if let saved = entry.discard {
+                        if let visible = notice?.receipt, visible != receipt {
+                            // Keep the newer Undo button attached to its own action.
+                            if failure == nil { failure = "Couldn’t confirm an earlier recovery. Check Drafts in the original account." }
+                            return
+                        }
+                        guard entry.applies(to: accountId) else {
+                            announceDiscard("Couldn’t confirm recovery. Switch back to retry Undo.", account: saved.account)
+                            return
+                        }
+                        let code = (error as? MailFailure)?.code
+                        let message = code == "senderUnavailable" || code == "wrongAccount"
+                            ? "Couldn’t verify the original sender. Check the account and Drafts."
+                            : "Couldn’t confirm recovery. Check Drafts or retry Undo."
+                        announceDiscard(message, account: saved.account, receipt: receipt)
+                    } else if scope == scopeGeneration { show(error) }
                 }
             }
         }

@@ -204,6 +204,8 @@ struct MailList: View {
             .listStyle(.plain).scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight, 0)
             #if os(macOS)
+            .environment(\.splitInboxLabels, model.accountId == nil && model.accounts.count > 1
+                         ? MailAccount.inboxLabels(model.accounts) : [:])
             .onChange(of: model.selection) {
                 if let key = model.selection { scroll.scrollTo(InboxEntry.ID.conversation(key)) }
             }
@@ -252,11 +254,12 @@ struct MailList: View {
     }
 
     private func messageRow(_ row: MailRow) -> some View {
-        let account = model.accountId != nil ? nil : model.accounts.first { $0.id == row.accountId }
         let checked = model.marked.contains(row.id)
         #if os(macOS)
+        let account = model.accounts.first { $0.id == row.accountId }
         let selected = row.id == model.selection && !model.selecting
         #else
+        let account = model.accountId != nil ? nil : model.accounts.first { $0.id == row.accountId }
         let selected = showsReadingPane && row.id == model.selection && !model.selecting
         #endif
         return HStack(alignment: .top, spacing: 6) {
@@ -441,6 +444,19 @@ private struct InboxBar: View {
 
 #endif
 
+#if os(macOS)
+private struct SplitInboxLabelsKey: EnvironmentKey {
+    static let defaultValue = [String: String]()
+}
+
+private extension EnvironmentValues {
+    var splitInboxLabels: [String: String] {
+        get { self[SplitInboxLabelsKey.self] }
+        set { self[SplitInboxLabelsKey.self] = newValue }
+    }
+}
+#endif
+
 struct ConversationLabel: View, Equatable {
     // Keep action closures on the current row. Only skip unchanged label
     // content when a sync page updates a different conversation.
@@ -451,6 +467,9 @@ struct ConversationLabel: View, Equatable {
     let row: MailRow
     let account: MailAccount?
     let previewLines: Int
+    #if os(macOS)
+    @Environment(\.splitInboxLabels) private var labels
+    #endif
     @Environment(\.dynamicTypeSize) private var textSize
     private var large: Bool { textSize.isAccessibilitySize }
     var body: some View {
@@ -467,7 +486,6 @@ struct ConversationLabel: View, Equatable {
                     if row.count > 1 {
                         Text("\(row.count)").monospacedDigit().font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
                     }
-                    if !large { identity.padding(.leading, 3) }
                     Spacer(minLength: 3)
                     if !large { indicators.fixedSize() }
                 }
@@ -479,6 +497,8 @@ struct ConversationLabel: View, Equatable {
                     Text(row.subject.isEmpty ? "(No subject)" : row.subject)
                         .font(.subheadline.weight(row.unread ? .medium : .regular))
                         .lineLimit(large ? nil : 1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !large { identity }
                 }
                 if let match = row.searchMatch, match.hasContext {
                     matchPreview(match, font: .subheadline)
@@ -501,13 +521,25 @@ struct ConversationLabel: View, Equatable {
                             .font(.subheadline).foregroundStyle(MailColor.secondary)
                     }
                 }
-                if large { HStack { identity; indicators } }
+                if large { HStack { identity; Spacer(minLength: 0); indicators.fixedSize() } }
             }
             #endif
         }.frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
-        .accessibilityValue([row.unread ? "Unread" : "", row.starred ? "Starred" : "", row.hasAttachments ? "Has attachments" : ""].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityValue(accessibilityStatus)
     }
+
+    private var accessibilityStatus: String {
+        var values = [String]()
+        if row.unread { values.append("Unread") }
+        if row.starred { values.append("Starred") }
+        if row.hasAttachments { values.append("Has attachments") }
+        #if os(macOS)
+        if let account { values.append(account.inboxAccessibilityName) }
+        #endif
+        return values.joined(separator: ", ")
+    }
+
     private func matchPreview(_ match: SearchMatch, font: Font) -> some View {
         let context = match.context(latest: row.date)
         var passage = AttributedString(match.text)
@@ -625,10 +657,12 @@ struct ConversationLabel: View, Equatable {
     }
     #else
     @ViewBuilder private var identity: some View {
-        if let account {
-            Text(verbatim: account.shortName).font(.system(size: 12, weight: .medium)).foregroundStyle(MailColor.read)
-                .lineLimit(1).truncationMode(.middle).frame(maxWidth: account.sample ? nil : 100, alignment: .leading)
-                .layoutPriority(1).help(account.email)
+        if let account, let label = labels[account.id] {
+            Text(verbatim: label).font(.subheadline.weight(.regular)).foregroundStyle(MailColor.muted)
+                .lineLimit(large ? nil : 1).truncationMode(.middle)
+                .frame(maxWidth: large || account.sample ? nil : 120, alignment: .trailing)
+                .layoutPriority(1)
+                .help(account.email).accessibilityHidden(true)
         }
     }
     #endif

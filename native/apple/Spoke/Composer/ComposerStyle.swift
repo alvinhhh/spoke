@@ -427,6 +427,15 @@ struct WrappingLayout: Layout {
         }
     }
 
+    // Align the field label with the first address, even when the account
+    // name wraps or a recipient editor grows to another line.
+    func explicitAlignment(of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
+                           subviews: Subviews, cache: inout ()) -> CGFloat? {
+        guard guide == .firstTextBaseline, let first = subviews.first,
+              let frame = frames(for: subviews, width: bounds.width).first else { return nil }
+        return frame.minY + first.dimensions(in: ProposedViewSize(frame.size))[guide]
+    }
+
     private func frames(for subviews: Subviews, width: CGFloat) -> [CGRect] {
         var frames: [CGRect] = []
         var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, rowStart = 0

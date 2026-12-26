@@ -9,7 +9,12 @@ struct InlineReplyLayout {
     /// From the left edge of the composer to the reply text.
     let leading: CGFloat
     let senderLeading: CGFloat
+    /// Nil until the original has been read.
     let originalSubject: String?
+
+    /// Its sender and time can be read right above the reply.
+    var headerVisible = true
+    var showsOriginal: Bool { !expanded && headerVisible && originalSubject != nil }
 
     func canFold(_ draft: ComposeDraft) -> Bool {
         guard !expanded, let originalSubject, !ReplyRecipients(draft).needsFields else { return false }
@@ -65,6 +70,14 @@ struct ReplyRecipients: Equatable {
         needsFields = everyone.isEmpty || everyone.count > Self.limit || !everyone.allSatisfy(\.isValid)
             || everyone.reduce(0, { $0 + $1.address.count }) > 96
             || draft.subject.allSatisfy(\.isWhitespace)
+    }
+
+    /// Whether the sender can follow the only recipient on the same line. Anything less usual
+    /// keeps a line for each, so that it is noticed.
+    func sharesLine(with sender: ComposerIdentity?) -> Bool {
+        guard !needsFields, lines.count == 1, lines[0].title == "To", lines[0].addresses.count == 1,
+              let sender, sender.mailbox == nil else { return false }
+        return Recipient(sender.address).isValid
     }
 
     var spoken: String {

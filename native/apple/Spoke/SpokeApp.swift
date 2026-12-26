@@ -26,7 +26,7 @@ struct SpokeApp: App {
             .commands {
                 CommandGroup(replacing: .newItem) {
                     Button("New message") { model.compose() }.keyboardShortcut("n").disabled(!model.connected || model.editor != nil || model.sheet != nil)
-                    Button("Search mail") { model.searchFocus = true }.keyboardShortcut("f").disabled(!model.connected || model.editor != nil || model.sheet != nil)
+                    Button("Search mail") { MailCommand.search.run(in: model) }.keyboardShortcut("f").disabled(!model.connected || model.editor != nil || model.sheet != nil)
                     Button("Commands") { model.sheet = model.sheet == .commands ? nil : .commands }
                         .keyboardShortcut("k")
                         .disabled(!model.connected || model.editor != nil || (model.sheet != nil && model.sheet != .commands))

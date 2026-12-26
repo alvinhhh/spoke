@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -174,10 +175,12 @@ private fun LazyListScope.end(vm: Mailbox) {
 
 @Composable private fun AccountChoices(vm: Mailbox, leave: (() -> Unit) -> Unit) {
     Column(CellInset) {
-        Cell("All accounts", vm.filter == null) { leave { vm.narrow(null) } }
+        if (vm.accounts.size > 1) Cell("All accounts", vm.filter == null) { leave { vm.narrow(null) } }
         vm.accounts.forEach { account ->
             val name = vm.listAccountName(account.id)
-            Cell(name, vm.filter == account.id, detail = account.email.takeUnless { it == name }) { leave { vm.narrow(account.id) } }
+            Cell(name, vm.accounts.size == 1 || vm.filter == account.id, detail = account.email.takeUnless { it == name }) {
+                leave { if (vm.accounts.size > 1 && vm.account(account.id) != null) vm.narrow(account.id) }
+            }
         }
     }
 }
@@ -216,20 +219,35 @@ private fun LazyListScope.end(vm: Mailbox) {
 }
 
 @Composable private fun AccountSwitch(vm: Mailbox) {
-    if (vm.accounts.size <= 1) {
-        vm.accounts.singleOrNull()?.let { AccountName(vm, it.id, style = MaterialTheme.typography.bodyMedium) }
+    val only = vm.accounts.singleOrNull()
+    if (vm.accounts.isEmpty()) return
+    if (vm.sample && only != null) {
+        AccountName(vm, only.id, style = MaterialTheme.typography.bodyMedium)
         return
     }
-    var choosing by rememberSaveable { mutableStateOf(false) }
+    // A successful connection changes the account list and returns to the new inbox.
+    var choosing by rememberSaveable(vm.accounts.size) { mutableStateOf(false) }
+    var adding by rememberSaveable(vm.accounts.size) { mutableStateOf(false) }
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    HStack(Modifier.clip(MaterialTheme.shapes.small).clickable(onClickLabel = "Switch account", role = Role.Button) { choosing = true }
+    val action = if (only == null) "Switch account" else "Accounts"
+    HStack(Modifier.clip(MaterialTheme.shapes.small).clickable(onClickLabel = action, role = Role.Button) { choosing = true }
         .sizeIn(minWidth = 48.dp, minHeight = 48.dp).padding(horizontal = 8.dp),
         Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally), Alignment.CenterVertically) {
-        Text(vm.filter?.let(vm::listAccountName) ?: "All accounts", Modifier.weight(1f, fill = false),
+        Text((only?.id ?: vm.filter)?.let(vm::listAccountName) ?: "All accounts", Modifier.weight(1f, fill = false),
             color = quiet, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(18.dp), tint = quiet)
     }
-    if (choosing) Sheet({ choosing = false }) { leave -> AccountChoices(vm, leave) }
+    if (choosing) Sheet({ choosing = false }) { leave ->
+        AccountChoices(vm, leave)
+        if (!vm.sample && vm.signingIn == null) {
+            HorizontalDivider(Modifier.padding(horizontal = Edge, vertical = 8.dp))
+            Column(CellInset) { Cell("Add account") { leave { adding = true; choosing = false } } }
+        }
+    }
+    if (adding && !vm.sample) Sheet({
+        if (vm.signingIn != null) vm.cancelSignIn()
+        adding = false
+    }, "Add account") { SignInOptions(vm, LocalActivity.current) }
 }
 
 @Composable private fun ComposeButton(vm: Mailbox) {

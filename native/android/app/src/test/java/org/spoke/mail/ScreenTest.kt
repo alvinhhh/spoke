@@ -700,11 +700,49 @@ class ScreenTest {
 
     @Test fun buildWithoutSignInsSaysSo() {
         start { settings = Settings(sample = false); google.available = false; microsoft.available = false }
-        shown("Google and Microsoft sign-in are not set up in this build.")
-        // Mail servers need no registration.
-        explainedBefore("Add other account")
+        shown("Gmail and Outlook sign-in are unavailable in this build.")
+        rule.onNodeWithText("Add other account").assertDoesNotExist()
+        explainedBefore("Add account")
+        shown("iCloud, Yahoo")
+        shown("Nothing is sent.")
         tap("Open sample mail")
         quote.assertIsDisplayed()
+    }
+
+    @Test fun addFromOneMailboxAndReturnWithoutChangingTheInbox() {
+        start { atServers(); settings = Settings(sample = false); google.available = false; microsoft.available = false }
+        tap("Fastmail")
+        shown("sam@fastmail.com")
+        tap("Add account")
+        explainedBefore("Connect to mail server")
+        tap("Connect to mail server")
+        input("Email address").onFirst().assertIsFocused()
+        back()
+        shown("Inbox")
+        shown("Fastmail")
+        rule.onNodeWithText("Connect to mail server").assertDoesNotExist()
+        assertEquals(1, fake.accounts.size)
+        assertTrue(fake.operations("connect").isEmpty())
+    }
+
+    @Test fun switcherOffersRegistrationWithoutMixingSampleAndRealMail() {
+        start { fake.install(sample = false); settings = Settings(sample = false) }
+        tap("All accounts")
+        tap("Add account")
+        explainedBefore("Add Google account")
+        explainedBefore("Add Microsoft account")
+        explainedBefore("Add other account")
+        rule.onNodeWithText("Open sample mail").assertDoesNotExist()
+        back()
+        quote.assertIsDisplayed()
+    }
+
+    @Test fun sampleSwitcherCannotConnectToAnotherMailbox() {
+        start()
+        tap("All accounts")
+        shown("alex@harbor.example")
+        rule.onNodeWithText("Add account").assertDoesNotExist()
+        rule.onNodeWithText("Add Google account").assertDoesNotExist()
     }
 
     @Test fun settingsExplainAnotherSignInToo() {

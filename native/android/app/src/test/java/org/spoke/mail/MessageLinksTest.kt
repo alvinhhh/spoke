@@ -1,6 +1,11 @@
 package org.spoke.mail
 
 import android.app.Application
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.*
@@ -24,6 +29,121 @@ class MessageLinksTest {
         unread = false, starred = false, folder = "inbox", labels = emptyList(), attachments = emptyList(),
         revision = "1", webLinks = listOf(WebLink(prefix.length, url.length, domain, url)),
     )
+
+    private fun withQuotedLink(): Message {
+        val first = message()
+        val intro = first.body + "\r\n\r\n> "
+        val second = "https://$host/second"
+        return first.copy(body = intro + second, bodyRuns = listOf(BodyRun(prefix.length, address.length, 1)),
+            webLinks = first.webLinks + WebLink(intro.length, second.length, host, second))
+    }
+
+    private fun LinkAnnotation.tap() {
+        val action = this as LinkAnnotation.Clickable
+        requireNotNull(action.linkInteractionListener).onClick(action)
+    }
+
+    @Test fun tappingSecondLiteralScopesConfirmationAndKeepsOverviewNumbering() {
+        val source = withQuotedLink()
+        val thread = listOf(source)
+        val review = MessageLinkReview(visit, source)
+        val text = review.annotate(AnnotatedString(source.body), Color.Blue) { review.show(visit, thread, it) }
+        val actions = text.getLinkAnnotations(0, text.length)
+        assertEquals(source.webLinks.map { it.url }, actions.map { text.text.substring(it.start, it.end) })
+        assertTrue(actions.all { it.item is LinkAnnotation.Clickable &&
+            it.item.styles?.style?.textDecoration == TextDecoration.Underline })
+        assertNull(review.session)
+        actions.last().item.tap()
+        val single = requireNotNull(review.session)
+        assertEquals(1..1, single.indices)
+        assertNull(review.destination(single, 0, visit, thread))
+        assertEquals(source.webLinks.last().url, review.destination(single, 1, visit, thread)?.toString())
+        actions.first().item.tap()
+        assertSame(single, review.session)
+        review.close(single)
+        review.show(visit, thread)
+        val overview = requireNotNull(review.session)
+        assertEquals(0..1, overview.indices)
+        review.close(single)
+        assertSame(overview, review.session)
+        assertNull(review.destination(single, 1, visit, thread))
+        assertEquals(address, review.destination(overview, 0, visit, thread)?.toString())
+    }
+
+    @Test fun collapsedCrLfBodyKeepsOriginalRangesFormattingAndSearchHighlight() {
+        val source = withQuotedLink()
+        val normalized = splitQuote(source.body).first
+        val boundary = source.body.beforeQuote(normalized)
+        assertEquals(prefix.length + address.length, boundary)
+        val hit = SearchHighlight(source.body.indexOf("brief"), 5)
+        val visible = source.visibleBody(boundary, hit, Color.Yellow)
+        val review = MessageLinkReview(visit, source, boundary)
+        val text = review.annotate(visible, Color.Blue) { fail() }
+        assertEquals(prefix + address, text.text)
+        assertEquals(visible.spanStyles, text.spanStyles)
+        assertEquals(FontWeight.SemiBold, text.spanStyles.first().item.fontWeight)
+        assertEquals(hit.start, text.spanStyles.single { it.item.background == Color.Yellow }.start)
+        val range = text.getLinkAnnotations(0, text.length).single()
+        assertEquals(prefix.length, range.start)
+        assertEquals(boundary, range.end)
+        review.show(visit, listOf(source), 1)
+        assertNull(review.session)
+        for (inexact in listOf(normalized, visible.text.dropLast(1), visible.text.replace("See", "New"))) {
+            val inert = review.annotate(AnnotatedString(inexact), Color.Blue) { fail() }
+            assertTrue(inert.getLinkAnnotations(0, inert.length).isEmpty())
+        }
+    }
+
+    @Test fun staleInlineActionsCannotStartOrReviveReview() {
+        val source = withQuotedLink()
+        var visible = true
+        var active = ThreadVisit(visit.key, false, null)
+        var thread = listOf(source)
+        val review = MessageLinkReview(visit, source) { visible }
+        val text = review.annotate(AnnotatedString(source.body), Color.Blue) { review.show(active, thread, it) }
+        val tap = text.getLinkAnnotations(0, text.length).last().item
+        tap.tap()
+        assertNull(review.session)
+        active = visit
+        for (other in listOf(source.copy(accountId = "home"), source.copy(id = "other"), source.copy(at = 2),
+            source.copy(revision = "2"), source.copy(folder = "drafts"), source.copy(webLinks = emptyList()),
+            source.copy(labels = listOf("spoke:body-unavailable")))) {
+            thread = listOf(other)
+            tap.tap()
+            assertNull(review.session)
+        }
+        thread = listOf(source)
+        visible = false
+        tap.tap()
+        assertNull(review.session)
+        visible = true
+        tap.tap()
+        val token = requireNotNull(review.session)
+        visible = false
+        assertNull(review.destination(token, 1, visit, thread))
+        review.dispose()
+        visible = true
+        tap.tap()
+        assertNull(review.session)
+        assertNull(review.destination(token, 1, visit, thread))
+    }
+
+    @Test fun partialTokensDraftsAndUnavailableBodiesStayInert() {
+        val original = message("https://$host")
+        val literal = original.body.trimEnd()
+        val invalid = listOf(".elsewhere.com", "/path", "?query", "#fragment", "...", "…").map {
+            original.copy(body = literal + it)
+        } + listOf(original.copy(folder = "drafts"), original.copy(labels = listOf("spoke:body-unavailable")),
+            original.copy(body = literal.replace("See ", "See<")))
+        for (source in invalid) {
+            val review = MessageLinkReview(visit, source)
+            assertTrue(review.links.isEmpty())
+            val text = review.annotate(AnnotatedString(source.body), Color.Blue) { fail() }
+            assertTrue(text.getLinkAnnotations(0, text.length).isEmpty())
+        }
+        val wrapped = original.copy(body = literal.replace("See ", "See<") + ">.")
+        assertEquals(original.webLinks, MessageLinkReview(visit, wrapped).links)
+    }
 
     @Test fun metadataIsOptionalAndNeverInferredOrLogged() {
         val original = message()

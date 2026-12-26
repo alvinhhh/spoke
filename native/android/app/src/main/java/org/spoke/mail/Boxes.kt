@@ -3,8 +3,10 @@ package org.spoke.mail
 import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -16,11 +18,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
@@ -251,7 +256,7 @@ private fun LazyListScope.problem(vm: Mailbox) {
     }
 }
 
-@Composable private fun SignInOptions(vm: Mailbox, activity: Activity?) {
+@Composable internal fun SignInOptions(vm: Mailbox, activity: Activity?, welcome: Boolean = false) {
     val providers = listOf(Provider.gmail, Provider.graph).filter(vm::available)
     @Composable fun Say(text: String) = Text(text, Modifier.padding(horizontal = Edge, vertical = 8.dp), MaterialTheme.colorScheme.onSurfaceVariant,
         style = MaterialTheme.typography.bodyMedium)
@@ -262,9 +267,24 @@ private fun LazyListScope.problem(vm: Mailbox) {
         TextButton(onClick = vm::cancelSignIn, Modifier.offset(x = 12.dp)) { Text("Cancel") }
     }) else {
         providers.forEach { Line("Add ${it.company} account", icon = Icons.Outlined.Add) { if (activity != null) vm.signIn(activity, it) } }
-        Line("Add other account", detail = "iCloud, Yahoo and other IMAP or POP3 mail", icon = Icons.Outlined.Add) { vm.connectServers() }
+        val servers = "iCloud, Yahoo and other IMAP or POP3 mail"
+        if (providers.isEmpty() && welcome) {
+            Button(onClick = { vm.connectServers() }, modifier = WelcomeAction, shape = MaterialTheme.shapes.medium) {
+                Text("Add account")
+            }
+            Say(servers)
+        } else {
+            val title = if (providers.isEmpty()) "Connect to mail server" else "Add other account"
+            Line(title, detail = servers, icon = Icons.Outlined.Add) { vm.connectServers() }
+        }
     }
-    if (providers.isEmpty()) Say("Google and Microsoft sign-in are not set up in this build.")
+    if (welcome && pending == null) {
+        OutlinedButton(onClick = vm::openSample, modifier = WelcomeAction, shape = MaterialTheme.shapes.medium) {
+            Text("Open sample mail")
+        }
+        Say("Try two fictional inboxes without signing in. Nothing is sent.")
+    }
+    if (providers.isEmpty()) Say("Gmail and Outlook sign-in are unavailable in this build.")
 }
 
 @Composable private fun HelpLinks(vm: Mailbox) {
@@ -278,7 +298,7 @@ private fun LazyListScope.problem(vm: Mailbox) {
             vm.notice = Notice("This device blocks browser links.")
         }
     }
-    FlowRow(Modifier.padding(horizontal = Edge)) {
+    FlowRow(Modifier.padding(horizontal = Edge).then(Flush)) {
         TextButton(onClick = { read("privacy") }) { Text("Privacy") }
         TextButton(onClick = { read("support") }) { Text("Support") }
     }
@@ -286,15 +306,29 @@ private fun LazyListScope.problem(vm: Mailbox) {
 
 // First run
 
+private val WelcomeAction = Modifier.padding(horizontal = Edge).padding(top = 12.dp).fillMaxWidth().heightIn(min = 52.dp)
+
+@Composable private fun Wordmark() {
+    HStack(Modifier.padding(horizontal = Edge, vertical = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(48.dp).clip(MaterialTheme.shapes.medium)) {
+            Image(painterResource(R.drawable.icon_background), contentDescription = null, modifier = Modifier.fillMaxSize())
+            Image(painterResource(R.drawable.icon_foreground), contentDescription = null, modifier = Modifier.fillMaxSize().scale(1.45f))
+        }
+        Text("Spoke", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
+    }
+}
+
 @Composable internal fun Welcome(vm: Mailbox, messages: SnackbarHostState, modifier: Modifier = Modifier) {
     val activity = LocalActivity.current
     Scaffold(modifier, snackbarHost = { SnackbarHost(messages) }) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())) {
-            Text("Spoke", Modifier.padding(horizontal = Edge).padding(top = 48.dp, bottom = 16.dp).semantics { heading() },
-                style = MaterialTheme.typography.headlineMedium)
-            SignInOptions(vm, activity)
-            if (vm.signingIn == null) Line("Open sample mail", icon = Icons.Outlined.Email, onClick = vm::openSample)
-            HelpLinks(vm)
+        Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
+            Column(Modifier.widthIn(max = 460.dp).fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
+                Wordmark()
+                SignInOptions(vm, activity, welcome = true)
+                Spacer(Modifier.weight(1f))
+                HelpLinks(vm)
+            }
         }
     }
 }

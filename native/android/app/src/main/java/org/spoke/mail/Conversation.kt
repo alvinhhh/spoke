@@ -464,7 +464,7 @@ internal fun Message.route() = buildString {
 }
 
 /** splitQuote normalizes CRLF. Keep search and formatting offsets in the original body. */
-private fun String.beforeQuote(prefix: String): Int {
+internal fun String.beforeQuote(prefix: String): Int {
     if (startsWith(prefix)) return prefix.length
     var end = 0
     repeat(prefix.length) {
@@ -475,6 +475,14 @@ private fun String.beforeQuote(prefix: String): Int {
 
 internal fun Color.matchBackground() = if (luminance() > 0.5f) Color(0xffffda80) else Color(0xff684407)
 
+internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: Color): AnnotatedString {
+    val visible = formattedBody(body, bodyRuns).subSequence(0, visibleEnd)
+    if (hit == null || !hit.fits(visible.text)) return visible
+    return AnnotatedString.Builder(visible).apply {
+        addStyle(SpanStyle(background = tint), hit.start, hit.start + hit.length)
+    }.toAnnotatedString()
+}
+
 @Composable private fun MessageView(vm: Mailbox, visit: ThreadVisit?, message: Message, clock: Clock, open: Boolean, label: String?, hit: SearchHighlight?,
                                     reveal: Boolean, onRevealed: () -> Unit) {
     var showBody by rememberSaveable(message.id) { mutableStateOf(open) }
@@ -482,7 +490,7 @@ internal fun Color.matchBackground() = if (luminance() > 0.5f) Color(0xffffda80)
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val type = MaterialTheme.typography
     val (text, quote) = remember(message.body) { splitQuote(message.body) }
-    val boundary = remember(message.body, hit) { if (hit != null) message.body.beforeQuote(text) else text.length }
+    val boundary = remember(message.body) { message.body.beforeQuote(text) }
     val hitInQuote = hit != null && quote.isNotEmpty() && hit.start + hit.length > boundary
     var showQuote by rememberSaveable(message.id) { mutableStateOf(hitInQuote) }
     // Measure the destination open even if LazyColumn restores a collapsed, offscreen row.
@@ -531,27 +539,24 @@ internal fun Color.matchBackground() = if (luminance() > 0.5f) Color(0xffffda80)
                     Modifier.padding(horizontal = Edge, vertical = 3.dp), color = quiet, style = type.bodySmall)
             }
             val tint = MaterialTheme.colorScheme.surface.matchBackground()
-            val content = remember(message.body, message.bodyRuns, quoted, hit, tint) {
-                val rendered = formattedBody(message.body, message.bodyRuns)
-                val visible = when {
-                    quoted && quote.isNotEmpty() -> rendered
-                    hit != null -> rendered.subSequence(0, boundary)
-                    message.body.startsWith(text) -> rendered.subSequence(0, text.length)
-                    else -> formattedBody(text, emptyList())
-                }
-                if (hit == null || !hit.fits(visible.text)) visible else AnnotatedString.Builder(visible).apply {
-                    addStyle(SpanStyle(background = tint), hit.start, hit.start + hit.length)
-                }.toAnnotatedString()
+            val visibleEnd = if (quoted && quote.isNotEmpty()) message.body.length else boundary
+            val review = if (visit != null && !partial && message.webLinks.isNotEmpty()) {
+                // Recheck live visibility on tap, even before a pending collapse recomposes.
+                rememberMessageLinkReview(vm, visit, message, visibleEnd) { showBody && showQuote == quoted }
+            } else null
+            val linkColor = MaterialTheme.colorScheme.primary
+            val content = remember(message.body, message.bodyRuns, visibleEnd, hit, tint, review, linkColor) {
+                val highlighted = message.visibleBody(visibleEnd, hit, tint)
+                review?.annotate(highlighted, linkColor) { index ->
+                    review.show(vm.visit, vm.messages, index)
+                } ?: highlighted
             }
             MessageText(content, Modifier.padding(horizontal = Edge).padding(top = 4.dp, bottom = 12.dp))
             if (quote.isNotEmpty()) TextButton(onClick = { showQuote = !quoted }, Modifier.padding(horizontal = Edge - 12.dp)) {
                 Text(if (quoted) "Hide quoted text" else "Show quoted text", Modifier.weight(1f, fill = false).padding(end = 4.dp))
                 Disclosure(quoted)
             }
-            if (!partial && message.webLinks.isNotEmpty()) {
-                val visibleEnd = if (quoted || quote.isEmpty()) message.body.length else message.body.beforeQuote(text)
-                MessageLinks(vm, message, visibleEnd)
-            }
+            if (review != null) MessageLinks(vm, review)
             MessageFiles(vm, message)
         }
     }

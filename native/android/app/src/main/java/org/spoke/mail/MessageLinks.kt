@@ -6,8 +6,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.PersistableBundle
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -21,6 +21,12 @@ import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -36,10 +42,36 @@ import kotlinx.serialization.Serializable
 private val dnsLabel = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 private val topLevel = Regex("[a-z]{2,63}|xn--[a-z0-9-]+[a-z0-9]")
 
+// A syntactically valid prefix can still omit part of the authority, path or query.
+// Allow the wrappers and trailing prose punctuation stripped by the reader.
+private fun WebLink.isWholeLiteral(body: String): Boolean {
+    val opener = body.getOrNull(start - 1)
+    if (opener != null && !opener.isWhitespace() && opener !in "<\"(['") return false
+    var end = start + length
+    if (opener == '<') return body.getOrNull(end) == '>'
+    var closer = when (opener) {
+        '[' -> ']'
+        '\'' -> '\''
+        else -> null
+    }
+    while (end < body.length) {
+        val c = body[end]
+        when {
+            c.isWhitespace() || c in "<>\"" -> return true
+            c == '.' && body.getOrNull(end + 1) == '.' -> return false
+            c in ".,!?;:)" -> Unit
+            c == closer -> closer = null
+            else -> return false
+        }
+        end++
+    }
+    return true
+}
+
 // Check the exact text supplied by the reader. Never discover destinations in the message here.
 private fun WebLink.checkedUri(body: String): Uri? {
     if (length !in 1..2048 || length != url.length || start !in 0..(body.length - length) ||
-        !body.regionMatches(start, url, 0, length) || !url.startsWith("https://") ||
+        !body.regionMatches(start, url, 0, length) || !url.startsWith("https://") || !isWholeLiteral(body) ||
         url.any { it !in '!'..'~' || it == '\\' }) return null
     if (host.length !in 4..253 || '.' !in host || !topLevel.matches(host.substringAfterLast('.')) ||
         !host.split('.').all(dnsLabel::matches)) return null
@@ -71,30 +103,56 @@ internal class MessageLinkReview(
     private val visit: ThreadVisit,
     private val message: Message,
     visibleEnd: Int = message.body.length,
+    private val reading: () -> Boolean = { true },
 ) {
     private val all = message.checkedLinks()
     val links = all.takeWhile { it.start + it.length <= visibleEnd }
-    // Give each presentation a fresh identity, including reopening the very same message.
-    var session by mutableStateOf<Any?>(null)
+    private var disposed = false
+    // Keep the original ordinals even when the dialog contains only the tapped link.
+    class Session(val indices: IntRange)
+    var session by mutableStateOf<Session?>(null)
         private set
 
+    fun annotate(content: AnnotatedString, color: Color, review: (Int) -> Unit): AnnotatedString {
+        if (links.isEmpty() || !message.body.startsWith(content.text)) return content
+        val styles = TextLinkStyles(style = SpanStyle(color = color, textDecoration = TextDecoration.Underline))
+        return AnnotatedString.Builder(content).apply {
+            links.forEachIndexed { index, link ->
+                val end = link.start + link.length
+                if (end <= content.length) {
+                    // A URL annotation can dispatch to the browser. This action only requests review.
+                    addLink(LinkAnnotation.Clickable("review-$index", styles) { review(index) }, link.start, end)
+                }
+            }
+        }.toAnnotatedString()
+    }
+
     private fun current(active: ThreadVisit?, messages: List<Message>): Message? {
-        if (active !== visit || visit.key.accountId != message.accountId || visit.key.threadId != message.threadId) return null
+        if (disposed || active !== visit || visit.key.accountId != message.accountId ||
+            visit.key.threadId != message.threadId || !reading()) return null
         return messages.singleOrNull { it.id == message.id }?.takeIf {
-            it.accountId == message.accountId && it.threadId == message.threadId && it.folder != "drafts" &&
+            it.accountId == message.accountId && it.threadId == message.threadId && it.at == message.at && it.folder != "drafts" &&
                 "spoke:body-unavailable" !in it.labels && it.revision == message.revision &&
                 it.body == message.body && it.webLinks == all
         }
     }
 
-    fun show(active: ThreadVisit?, messages: List<Message>) {
-        if (links.isNotEmpty() && current(active, messages) != null) session = Any()
+    fun show(active: ThreadVisit?, messages: List<Message>, index: Int? = null) {
+        if (session != null || links.isEmpty() || (index != null && index !in links.indices)) return
+        if (current(active, messages) != null) session = Session(if (index == null) links.indices else index..index)
     }
 
-    fun close() { session = null }
+    fun close(token: Session? = session) {
+        if (token === session) session = null
+    }
 
-    fun destination(token: Any, index: Int, active: ThreadVisit?, messages: List<Message>): Uri? {
-        if (token !== session) return null
+    fun dispose() {
+        disposed = true
+        close()
+    }
+
+    fun destination(token: Session, index: Int, active: ThreadVisit?, messages: List<Message>): Uri? {
+        if (token !== session || index !in token.indices) return null
         val live = current(active, messages) ?: return null
         return links.getOrNull(index)?.checkedUri(live.body)
     }
@@ -108,19 +166,25 @@ private val chain by lazy {
     ).toNodes(), fill = SolidColor(Color.Black)).build()
 }
 
-@Composable internal fun MessageLinks(vm: Mailbox, message: Message, visibleEnd: Int) {
-    val visit = vm.visit ?: return
-    val account = vm.account(message.accountId) ?: return
+@Composable internal fun rememberMessageLinkReview(
+    vm: Mailbox, visit: ThreadVisit, message: Message, visibleEnd: Int, visible: () -> Boolean,
+): MessageLinkReview? {
+    val account = vm.account(message.accountId) ?: return null
     fun reading() = !vm.removing && vm.editor == null && vm.account(message.accountId) == account &&
         (vm.filter == null || vm.filter == message.accountId)
-    if (!reading() || message.folder == "drafts") return
-    val review = remember(vm, visit, account, message.threadId, message.id, message.revision, message.body, message.webLinks, visibleEnd) {
-        MessageLinkReview(visit, message, visibleEnd)
+    if (!reading() || vm.visit !== visit || message.folder == "drafts" ||
+        visit.key.accountId != message.accountId || visit.key.threadId != message.threadId) return null
+    val review = remember(vm, visit, account, message.id, message.at, message.revision, message.body, message.webLinks, visibleEnd) {
+        MessageLinkReview(visit, message, visibleEnd) { visible() && reading() }
     }
-    if (review.links.isEmpty()) return
-    DisposableEffect(review) { onDispose { review.close() } }
+    if (review.links.isEmpty()) return null
+    DisposableEffect(review) { onDispose { review.dispose() } }
+    return review
+}
+
+@Composable internal fun MessageLinks(vm: Mailbox, review: MessageLinkReview) {
     val single = review.links.singleOrNull()
-    TextButton(onClick = { if (reading()) review.show(vm.visit, vm.messages) },
+    TextButton(onClick = { review.show(vm.visit, vm.messages) },
         modifier = Modifier.padding(horizontal = Edge - 12.dp)) {
         Icon(chain, null, Modifier.size(18.dp))
         Spacer(Modifier.width(8.dp))
@@ -132,13 +196,13 @@ private val chain by lazy {
 
     val token = review.session ?: return
     key(token) {
-        LinkDialog(review.links, review::close) { index ->
-            if (reading()) review.destination(token, index, vm.visit, vm.messages) else null
+        LinkDialog(review.links, token.indices, { review.close(token) }) { index ->
+            review.destination(token, index, vm.visit, vm.messages)
         }
     }
 }
 
-@Composable private fun LinkDialog(links: List<WebLink>, dismiss: () -> Unit, destination: (Int) -> Uri?) {
+@Composable private fun LinkDialog(links: List<WebLink>, indices: IntRange, dismiss: () -> Unit, destination: (Int) -> Uri?) {
     val context = LocalContext.current
     var feedback by remember { mutableStateOf<Pair<Int, String>?>(null) }
     fun act(index: Int, copy: Boolean) {
@@ -177,7 +241,7 @@ private val chain by lazy {
                 item {
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
                         itemVerticalAlignment = Alignment.CenterVertically) {
-                        Text(if (links.size == 1) "Review link" else "Review links",
+                        Text(if (indices.first == indices.last) "Review link" else "Review links",
                             Modifier.semantics { heading() }, style = type.titleLarge)
                         TextButton(dismiss, Modifier.focusRequester(cancel)) { Text("Cancel") }
                     }
@@ -187,13 +251,21 @@ private val chain by lazy {
                     }
                     Text("Opening a link can tell the sender you visited it.", color = quiet, style = type.bodyMedium)
                 }
-                itemsIndexed(links) { index, link ->
-                    if (index > 0) HorizontalDivider()
-                    Text(link.host, Modifier.padding(top = 16.dp, bottom = 4.dp).semantics { heading() },
-                        style = type.titleMedium.copy(textDirection = TextDirection.Ltr))
-                    Text(link.url, style = type.bodyMedium.copy(textDirection = TextDirection.Ltr))
+                items(indices.count()) { row ->
+                    val index = indices.first + row
+                    val link = links[index]
+                    val ordinal = "${index + 1} of ${links.size}"
+                    if (row > 0) HorizontalDivider()
+                    HStack(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (links.size > 1) Text(ordinal, Modifier.alignByBaseline(), color = quiet, style = type.labelLarge)
+                        Text(link.host, Modifier.weight(1f).alignByBaseline().semantics { heading() },
+                            fontWeight = FontWeight.SemiBold, style = type.titleMedium.copy(textDirection = TextDirection.Ltr))
+                    }
+                    Text(link.url, Modifier.fillMaxWidth(), softWrap = true,
+                        style = type.bodyMedium.copy(textDirection = TextDirection.Ltr))
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        val target = "${index + 1} of ${links.size}, ${link.host}"
+                        val target = "$ordinal, ${link.host}"
                         TextButton(onClick = { act(index, copy = true) }) {
                             Text("Copy link", Modifier.semantics { contentDescription = "Copy link $target" })
                         }

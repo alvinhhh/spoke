@@ -3,6 +3,10 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+fn signature_stamp(text: &str) -> [u8; 32] {
+    Sha256::digest(text.trim().replace("\r\n", "\n").replace('\r', "\n")).into()
+}
+
 fn context(parent: &Message) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(json(&(
@@ -63,6 +67,13 @@ pub(super) fn remember_discard(db: &Connection, id: &str) -> Result<()> {
             params![id, binding.as_slice()],
         )?;
     }
+    // Losing the parent must detach the reply but must not make it sendable.
+    db.execute(
+        "INSERT INTO discarded_signatures(draft,stamp)
+         SELECT draft,stamp FROM reply_signatures JOIN discard_delivery USING(draft) WHERE draft=?1
+         UNION SELECT id,X'' FROM origins JOIN discard_delivery ON draft=id WHERE id=?1 AND tid IS NOT NULL",
+        [id],
+    )?;
     Ok(())
 }
 
@@ -150,10 +161,60 @@ fn copy_origin(tx: &Connection, previous: &str, id: &str, sender: &str, now: i64
                  SELECT ?1,reply_all,context FROM reply_targets WHERE draft=?2",
         params![id, previous],
     )?;
+    tx.execute(
+        "INSERT INTO reply_signatures(draft,stamp)
+         SELECT ?1,stamp FROM reply_signatures WHERE draft=?2",
+        params![id, previous],
+    )?;
     Ok(())
 }
 
 impl Mailbox {
+    pub fn was_detached_reply(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM reply_signatures WHERE draft=?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn matches_reply_signature(&self, id: &str, text: &str) -> Result<bool> {
+        let signature = &self.account.signature;
+        let stamp = signature_stamp(text);
+        if !signature.is_empty() && stamp == signature_stamp(signature) {
+            return Ok(true);
+        }
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM reply_signatures WHERE draft=?1 AND stamp=?2)",
+            params![id, stamp],
+            |row| row.get(0),
+        )?)
+    }
+
+    // A signature menu may insert any default offered while a draft is
+    // open. Record their fingerprints on change, outside the typing path.
+    pub(crate) fn remember_reply_signatures(&self) -> Result<()> {
+        let signature = self.account.signature.trim();
+        if signature.is_empty() {
+            return Ok(());
+        }
+        let stamp = signature_stamp(signature);
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO reply_signatures(draft,stamp)
+             SELECT id,?1 FROM origins WHERE tid IS NOT NULL
+             UNION SELECT draft,?1 FROM reply_signatures",
+            [stamp],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO discarded_signatures(draft,stamp)
+             SELECT draft,?1 FROM discard_replies UNION SELECT draft,?1 FROM discarded_signatures",
+            [stamp],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Explicitly copy a saved draft after a send-as grant disappears. The
     /// original remains available. Approval, schedule and tracking never move.
     pub fn copy_from_primary(
@@ -394,6 +455,7 @@ impl Mailbox {
         } else {
             None
         };
+        let was_reply = draft.thread_id.is_some();
         prepare(&mut draft, random_id(), linked || original.is_some());
         if linked {
             copy_origin(&tx, &previous, &draft.id, &sender, now)?;
@@ -411,6 +473,17 @@ impl Mailbox {
             tx.execute(
                 "INSERT INTO origins(id,tid,sender,parent,created) VALUES(?1,NULL,?2,NULL,?3)",
                 params![draft.id, sender, now],
+            )?;
+        }
+        if !linked {
+            // Keep only the send guard. This never supplies or changes thread
+            // headers, even when the parent can no longer be verified.
+            tx.execute(
+                "INSERT INTO reply_signatures(draft,stamp)
+                 SELECT ?1,stamp FROM discarded_signatures WHERE draft=?2
+                 UNION SELECT ?1,stamp FROM reply_signatures WHERE draft=?2
+                 UNION SELECT ?1,X'' WHERE ?3",
+                params![draft.id, previous, was_reply],
             )?;
         }
         if !self.account.sample {

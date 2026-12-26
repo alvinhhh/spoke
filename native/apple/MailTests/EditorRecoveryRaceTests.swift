@@ -96,6 +96,69 @@ final class EditorRecoveryRaceTests: XCTestCase {
         XCTAssertEqual(stored, other)
     }
 
+    func testEmptyOrSignatureOnlyReplyStopsBeforeTheOutbox() async throws {
+        let (editor, _) = try await reply()
+        let initial = editor.draft
+        let signature = editor.account.signature
+        for body in ["", " \r\n\t ", initial.body,
+                     "\n--\r\n" + signature.replacingOccurrences(of: "\n", with: "\r\n"),
+                     "\r-- \r" + signature.replacingOccurrences(of: "\n", with: "\r")] {
+            editor.draft.body = body
+            editor.draft.revision += 1
+            editor.draft.sendAt = Int64(Date().timeIntervalSince1970) + 3600
+            XCTAssertTrue(editor.draft.emptyReply(signature: signature))
+            do {
+                try await editor.queue(editor.draft) { _ in
+                    XCTFail("The empty reply reached the queue")
+                    throw MailFailure(code: "storage")
+                }
+                XCTFail("The empty reply was scheduled")
+            } catch let failure as MailFailure {
+                XCTAssertEqual(failure.code, "emptyReply")
+            }
+            XCTAssertFalse(editor.inOutbox)
+            XCTAssertFalse(editor.busy)
+            XCTAssertNil(editor.deliveryNotice)
+        }
+        var allowed = initial
+        allowed.body = "\n\n-- \n \r\n"
+        XCTAssertTrue(allowed.emptyReply(signature: " \n"))
+        XCTAssertTrue(allowed.emptyReply(signature: ""))
+        allowed.body = "--"
+        XCTAssertTrue(allowed.emptyReply(signature: signature))
+        for text in ["Can we hold the price?" + initial.body, initial.body + "\nP.S. See you Friday.",
+                     "> Confirmed", "-- revised", "Thanks!"] {
+            allowed.body = text
+            XCTAssertFalse(allowed.emptyReply(signature: signature))
+        }
+        allowed = initial
+        allowed.attachments = [.init(name: "note.txt", mime: "text/plain", data: "b2s=")]
+        XCTAssertFalse(allowed.emptyReply(signature: signature))
+        allowed = initial
+        allowed.threadId = nil
+        XCTAssertFalse(allowed.emptyReply(signature: signature))
+    }
+
+    func testEngineEmptyReplyRejectionKeepsTheEditorOpen() async throws {
+        let (editor, _) = try await reply()
+        editor.draft.body = "Hold until Friday?"
+        editor.draft.revision += 1
+        do {
+            try await editor.queue(editor.draft) { _ in throw MailFailure(code: "emptyReply") }
+            XCTFail("The engine rejected the reply")
+        } catch let failure as MailFailure {
+            XCTAssertEqual(failure.code, "emptyReply")
+        }
+        XCTAssertFalse(editor.busy)
+        XCTAssertFalse(editor.inOutbox)
+        XCTAssertFalse(editor.needsRecovery)
+        XCTAssertNil(editor.deliveryNotice)
+        editor.draft.body = "Hold until Monday?"
+        editor.draft.revision += 1
+        try await editor.flush()
+        XCTAssertEqual(editor.draft.body, "Hold until Monday?")
+    }
+
     func testLostQueueReplyLocksTheEditorWithoutAdoptingAnOutboxTicket() async throws {
         let (editor, _) = try await reply()
         editor.draft.body = "Ready"

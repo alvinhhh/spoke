@@ -35,6 +35,7 @@ internal static class LibraryTests
         ("unseen draft versions in sample mail", "expectedRevision", UnseenVersions),
         ("original of a reply in sample mail", "replySource", Original),
         ("conversation of a reply in sample mail", "replyConversation", ReplyConversationTests.Native),
+        ("empty reply refused in sample mail", "emptyReply", EmptyReply),
         ("local rules in a sample mailbox", "cleanupArchive", LocalRules),
         ("sample inbox achievements", "achievements", InboxDays),
         ("tracking choices in sample mail", "tracking_choices", TrackingTests.Native),
@@ -222,6 +223,24 @@ internal static class LibraryTests
             "Opening the original file keeps it out of the reply");
         That((await Drafts(store.Mail)).Length == 0, "Looking at it stores nothing");
         await Fails("originalGone", () => store.Mail.ReplySource(Quote, "missing"));
+    }
+
+    // The app and the engine have to agree on what the engine itself put into the reply.
+    private static async Task EmptyReply()
+    {
+        await using var store = await Store.Sample();
+        var signature = store.Work.Signature;
+        var form = await Form.Open(store.Mail, await Reply(store));
+        var prefilled = form.Session.Current.Body;
+        That(signature.Length > 0 && prefilled.Contains(signature) && form.Session.Current.IsEmptyReply(signature), "Only the signature");
+        await Fails("emptyReply", () => form.Session.Queue(form.Session.Current));
+        That(!form.Session.SendUncertain && (await store.Mail.Outbox()).Length == 0 && (await Drafts(store.Mail)).Length == 1, "Refused and kept as a draft");
+        await form.Type(form.Body, " \n");
+        That(form.Session.Current.IsEmptyReply(signature), "Only spaces");
+        await Fails("emptyReply", () => form.Session.Queue(form.Session.Current));
+        await form.Type(form.Body, prefilled + "\nPS: Tuesday works.");
+        That(!form.Session.Current.IsEmptyReply(signature) &&
+            (await form.Session.Queue(form.Session.Current)).State == "queued", "A postscript below the signature can be sent");
     }
 
     private static async Task OpeningIsNotEditing()
@@ -421,7 +440,7 @@ internal static class LibraryTests
         var mail = store.Mail;
         var draft = await mail.Save((await Reply(store)) with { Revision = 1, Body = "Tuesday works.", Bcc = "archive@northwind.example" });
         await mail.Save((await mail.Compose("personal")) with { Revision = 1, Body = "At home" });
-        var queued = await mail.Queue((await Reply(store, "launch")) with { Revision = 1, SendAt = Now + 3600 });
+        var queued = await mail.Queue((await Reply(store, "launch")) with { Revision = 1, Body = "Later", SendAt = Now + 3600 });
         await mail.SaveSearch("work", "Files", "has:attachment");
         var rows = (await mail.Drafts()).Rows;
         store.Engine.Clear();
@@ -581,7 +600,7 @@ internal static class LibraryTests
         var form = await Form.Open(store.Mail, await Reply(store));
         await form.Type(form.Body, "Sent exactly once: tangerine");
         var sent = await form.Session.Queue(form.Session.Current);
-        var later = await store.Mail.Queue((await Reply(store, "launch")) with { Revision = 1, SendAt = Now + 3600 });
+        var later = await store.Mail.Queue((await Reply(store, "launch")) with { Revision = 1, Body = "Later", SendAt = Now + 3600 });
         That(sent.State == "queued" && sent.Due > Now && later.Due > Now + 3000, "Both wait on this device");
         await store.Restart();
         await store.Mail.Tick();

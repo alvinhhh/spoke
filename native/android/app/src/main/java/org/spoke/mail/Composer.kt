@@ -636,7 +636,9 @@ internal fun attachmentFits(available: Dp, suggestion: Dp, delivery: Dp): Boolea
                         if (account.id in vm.assisted) editor.ask() else allow = true
                     }) { Text(suggestion) }
                 }
-                MainButton(delivery, edge, editor.canStartWriting && !editor.tracking.loading, send)
+                val emptyReply = editor.emptyReply
+                MainButton(delivery, edge.semantics { if (emptyReply) stateDescription = EMPTY_REPLY },
+                    editor.canStartWriting && !editor.tracking.loading && !emptyReply, send)
             }
             Assist.Asking -> {
                 TextButton(onClick = editor::dismiss) { Text("Cancel") }

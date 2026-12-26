@@ -256,7 +256,7 @@ fn start(
             }
         }
     }
-    if !account.signature.is_empty() {
+    if !account.signature.trim().is_empty() {
         d.body = format!("\n\n-- \n{}{}", account.signature, d.body)
     }
     if matches!(mode, Mode::New | Mode::Forward) {
@@ -273,6 +273,34 @@ fn start(
 pub fn parent(m: &Mailbox, item: &spoke_store::Delivery) -> Result<Option<Message>> {
     Ok(m.parent(item)?)
 }
+
+// The reply command fills in the addressee, subject and signature. None of
+// those is a reply. Keep subject-only new mail and attachment-only replies.
+fn empty_reply(m: &Mailbox, draft: &Draft) -> Result<bool> {
+    if !draft.attachments.is_empty() {
+        return Ok(false);
+    }
+    let body = draft.body.trim_start();
+    if !body.is_empty() && !body.starts_with("--") {
+        return Ok(false);
+    }
+    if draft.thread_id.is_none() && !m.was_detached_reply(&draft.id)? {
+        return Ok(false);
+    }
+    if body.is_empty() || body.trim_end() == "--" {
+        return Ok(true);
+    }
+    let Some((marker, rest)) = body.split_once(['\n', '\r']) else {
+        return Ok(false);
+    };
+    if marker.trim_end() != "--" {
+        return Ok(false);
+    }
+    // A postscript or a quoted line can be intentional. Compare the complete
+    // remainder, including for replies opened before a signature change.
+    Ok(m.matches_reply_signature(&draft.id, rest)?)
+}
+
 pub fn validate(m: &Mailbox, d: &Draft) -> Result<()> {
     let sender = m.sender(d)?;
     let options = m.sender_options(Some(&d.id))?;
@@ -284,6 +312,9 @@ pub fn validate(m: &Mailbox, d: &Draft) -> Result<()> {
     }
     if d.to.trim().is_empty() || d.to.split([',', ';']).any(|a| a.trim().is_empty()) {
         return Err(Error::Invalid);
+    }
+    if empty_reply(m, d)? {
+        return Err(Error::EmptyReply);
     }
     spoke_sync::outgoing_from(
         &m.account,

@@ -46,6 +46,18 @@ public sealed record Draft(string Id, string AccountId, string? ThreadId, string
     string Subject, string Body, Attachment[] Attachments, long? SendAt, long? RemindAt, long Revision)
 {
     public override string ToString() => "Draft(<redacted>)";
+    // Nothing was written yet: no text and no file, or only the signature the mailbox puts into a reply. The engine refuses to queue it.
+    // Runs for every edit, so text that starts with anything else is answered without a copy.
+    public bool IsEmptyReply(string signature)
+    {
+        if (ThreadId == null || Attachments.Length > 0) return false;
+        var text = Body.AsSpan().Trim();
+        if (text.IsEmpty || text is "--") return true;
+        int end = text.IndexOfAny('\r', '\n');
+        if (end < 0 || text[..end].TrimEnd() is not "--") return false;
+        var signed = DraftSession.Plain(signature.Trim());
+        return signed.Length > 0 && DraftSession.Plain(text[end..].Trim().ToString()) == signed;
+    }
     internal bool Matches(Draft expected) => this with { Attachments = expected.Attachments } == expected &&
         Attachments != null && Attachments.SequenceEqual(expected.Attachments);
 }
@@ -203,6 +215,7 @@ public sealed class MailException(string code) : Exception(code switch
     "senderUnavailable" => "This mailbox can no longer send from the draft’s address. It can be copied to a draft with the primary address.",
     "tooLarge" => "Attachments can total 18 MB per message. Remove a file first.",
     "changed" => "The draft changed. Review it again.",
+    "emptyReply" => "Write a reply or attach a file before sending.",
     "originalGone" => "The original message for this reply couldn’t be identified on this device.",
     "originalChanged" => "The original message changed after this reply was started. Check the conversation.",
     "conversationGone" => "No messages from this conversation are available on this device.",

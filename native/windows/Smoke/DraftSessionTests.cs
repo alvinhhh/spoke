@@ -31,6 +31,8 @@ internal static class DraftSessionTests
         ("a refused discard verifies the saved indicator", VerifyAfterDiscard),
         ("failed send releases pending edits", FailedSend),
         ("lost send response prevents a second send", LostSend),
+        ("an empty reply is told from a written one", EmptyReply),
+        ("a refused empty reply stays editable", RefusedEmptyReply),
         ("discarded draft stays closed", Closed)
     ];
 
@@ -656,6 +658,48 @@ internal static class DraftSessionTests
                 engine.Calls.Select(c => c.Op).SequenceEqual(["queue", "openDraft"]),
                 "No retry or recovery copy after an ambiguous send and " + result);
         }
+    }
+
+    private static Task EmptyReply()
+    {
+        const string signature = "Best,\nAlex Chen\n\nNorthwind";
+        const string prefilled = "\n\n-- \n" + signature;
+        var reply = Letter with { ThreadId = "t" };
+        void Check(bool empty, string body, string signed = signature) =>
+            That((reply with { Body = body }).IsEmptyReply(signed) == empty, $"Expected empty reply: {empty}");
+
+        foreach (var body in new[] { "", " \r\n\t\u00a0", prefilled, prefilled.Replace("\n", "\r"), prefilled.Replace("\n", "\r\n"),
+            "--\n" + signature, "  -- \n\n" + signature + "\n \n" }) Check(true, body);
+        Check(true, prefilled, "\r\n" + signature.Replace("\n", "\r\n") + " \r\n");
+        Check(true, "", "");
+        Check(true, "\n\n-- \r\n ", " \n");
+        Check(true, "--\n", "");
+        foreach (var body in new[] { "Yes" + prefilled, prefilled + "\nPS: Call me", prefilled + "\n\n> Can you come?", "> Can you come?" + prefilled,
+            "-- revised", "-- " + signature, "---\n" + signature, signature, "-- \nBest,\nAlex" }) Check(false, body);
+        // Without a signature there is no prefilled text to recognize.
+        foreach (var signed in new[] { "", " \n" }) { Check(true, "--", signed); Check(false, "-- \nBest", signed); }
+
+        var untouched = reply with { Body = prefilled };
+        That(!(untouched with { Attachments = [new("terms.txt", "text/plain", "YQ==")] }).IsEmptyReply(signature), "A file alone can be sent");
+        That(!(untouched with { ThreadId = null }).IsEmptyReply(signature) && !(Letter with { Body = "" }).IsEmptyReply(""),
+            "New and forwarded messages stay as they were");
+        return Task.CompletedTask;
+    }
+
+    private static async Task RefusedEmptyReply()
+    {
+        bool refuse = true;
+        var engine = new Recorder(new Script().On("save", r => Sent(r)).On("queue", _ => refuse ? throw new MailException("emptyReply")
+            : new Outgoing("work", "d1", "Quote", 2_000_000_000, "queued")));
+        await using var mail = new Mail(engine);
+        var form = new Form(new DraftSession(mail, Letter with { ThreadId = "t", Body = "" }, Sender));
+        await Fails("emptyReply", () => form.Session.Queue(form.Session.Current));
+        That(form.Session is { SendUncertain: false, Tracking.Locked: false, Dirty: false } && engine.Count("queue") == 1 &&
+            engine.Count("openDraft") == 0, "A definite refusal is neither checked nor sent again");
+        await form.Type(form.Body, "Tuesday works.");
+        That(form.Session.Current.Body == "Tuesday works." && !form.Session.Dirty && form.Copies == 0, "The same draft goes on");
+        refuse = false;
+        That((await form.Session.Queue(form.Session.Current)).DraftId == "d1", "And can be sent once something is written");
     }
 
     private static async Task Closed()

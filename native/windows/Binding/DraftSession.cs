@@ -331,7 +331,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
             return outgoing;
         }
         catch (Exception e) when (e is not MailException { Code: "invalid" or "conflict" or "wrongAccount" or
-            "senderUnavailable" or "tooLarge" or "originalGone" or "originalChanged" })
+            "senderUnavailable" or "tooLarge" or "originalGone" or "originalChanged" or "emptyReply" })
         {
             // A lost answer may mean the message is already on its way. The outbox has no revision,
             // and a withdrawn and requeued draft can have another ticket. Never infer our send from its ID.

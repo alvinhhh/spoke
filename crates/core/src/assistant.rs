@@ -213,7 +213,7 @@ fn blank_reply(account: &Account, thread_id: &str, latest: &Message) -> Draft {
         &latest.reply_to
     };
     let body = match account.signature.as_str() {
-        "" => String::new(),
+        signature if signature.trim().is_empty() => String::new(),
         signature => format!("\n\n-- \n{signature}"),
     };
     Draft {

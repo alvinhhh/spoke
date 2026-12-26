@@ -391,6 +391,7 @@ struct MailFailure: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch code {
         case "invalid": return "Check the address, dates and attachment size."
+        case "emptyReply": return "Write a reply or attach a file."
         case "native": return "This version of Spoke needs a matching mail engine. Reinstall the app."
         case "storage": return "Couldn’t unlock the mail cache. Unlock this device and try again."
         case "certificate": return "Can’t verify the mail server certificate. Check the server name and device clock."

@@ -53,10 +53,25 @@ internal fun Draft.tidied(): Draft {
     return copy(to = tidy(to), cc = tidy(cc), bcc = tidy(bcc))
 }
 
+/** A postscript or quoted text below the signature also counts as reply content. */
+internal fun Draft.isEmptyReply(signature: String): Boolean {
+    if (threadId == null || attachments.isNotEmpty()) return false
+    val start = body.indexOfFirst { !it.isWhitespace() }
+    if (start == -1) return true
+    if (!body.startsWith("--", start)) return false
+    if (body.indexOfLast { !it.isWhitespace() } == start + 1) return true
+    if (signature.isEmpty()) return false
+    val end = body.indexOfAny(charArrayOf('\r', '\n'), start)
+    if (end == -1 || body.substring(start, end).trimEnd() != "--") return false
+    fun normalized(text: String) = text.trim().replace("\r\n", "\n").replace('\r', '\n')
+    return normalized(body.substring(end + 1)) == normalized(signature)
+}
+
 /** Reasons a draft cannot be sent yet. */
 internal fun Draft.problems(account: Account, now: Long): List<String> = buildList {
     if (recipients(to).isEmpty()) add("Add a recipient in To.")
     listOf(to, cc, bcc).flatMap(::recipients).filterNot(::validRecipient).forEach { add("“$it” is not a complete address.") }
+    if (isEmptyReply(account.signature)) add(EMPTY_REPLY)
     if (sendAt != null && sendAt <= now) add("The send time has passed. Choose another time.")
     if (remindAt != null && remindAt <= maxOf(sendAt ?: now, now + 10)) add("Set the reminder after the send time.")
     if (!attachments.fits(account.fileBudget)) add(account.fileLimit.description)
@@ -66,7 +81,7 @@ private val MENTIONS_FILE = Regex("""\b(?:attached|attachments?|enclosed)\b""", 
 internal fun Draft.cautions(): List<String> = buildList {
     val message = BodyParts(body).message
     if (subject.isBlank()) add("No subject.")
-    if (message.isBlank() && attachments.isEmpty()) add("The message is empty.")
+    if (threadId == null && message.isBlank() && attachments.isEmpty()) add("The message is empty.")
     if (attachments.isEmpty() && message.lineSequence().any { !it.startsWith('>') && MENTIONS_FILE.containsMatchIn(it) })
         add("The message mentions an attachment, but no file is added.")
 }

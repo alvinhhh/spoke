@@ -386,13 +386,14 @@ internal class Editor(
         }
     }
 
+    val emptyReply get() = draft.isEmptyReply(account.signature)
     val problems get() = draft.problems(account, host.now())
     /** Returns whether the draft can be queued. The screen shows [problems] if not. */
     fun check(): Boolean { checked = true; return canStartWriting && problems.isEmpty() && tracking.shown != null }
 
     fun send(unconfirmed: () -> Unit = { notify(Notice("Send status unknown. Check Outbox and Sent.")) },
              queued: (Outbox) -> Unit) {
-        if (!canStartWriting) return
+        if (!canStartWriting || emptyReply) return
         queue(draft, unconfirmed, queued)
     }
 
@@ -417,7 +418,7 @@ internal class Editor(
                     problem = e.code
                     throw e
                 }
-                "invalid", "tooLarge", "originalGone", "originalChanged" -> throw e
+                "invalid", "emptyReply", "tooLarge", "originalGone", "originalChanged" -> throw e
             }
             // A queue response may be lost after committing. An outbox item
             // with the same draft ID could be another window's later send.

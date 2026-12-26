@@ -86,6 +86,8 @@ fn dump(db: &Connection) -> Vec<String> {
         "draft_recoveries",
         "discard_delivery",
         "discard_replies",
+        "discarded_signatures",
+        "reply_signatures",
         "reply_targets",
         "reply_parents",
         "draft_sources",
@@ -108,6 +110,26 @@ fn dump(db: &Connection) -> Vec<String> {
 
 mod older_builds {
     use super::*;
+
+    #[test]
+    fn a_reply_origin_from_before_parent_tracking_keeps_its_signature() {
+        let mut m = mailbox();
+        m.account.signature = "Alex\nStudio".into();
+        let mut old = draft("legacy", "\n\n-- \nAlex\nStudio");
+        old.thread_id = Some("quote".into());
+        save(&m.db, &old, None, -1, 0);
+        m.remember_reply_signatures().unwrap();
+        m.account.signature = "New signature".into();
+        reopen(&m);
+        assert!(
+            m.matches_reply_signature(&old.id, "Alex\r\nStudio")
+                .unwrap()
+        );
+        assert!(
+            !m.matches_reply_signature(&old.id, "Alex\nStudio\nP.S. Hi")
+                .unwrap()
+        );
+    }
 
     // The statements those builds use. Some give values by position.
     fn save(db: &Connection, d: &Draft, remote: Option<&str>, synced: i64, conflict: i64) {
@@ -2653,11 +2675,13 @@ fn undo_discard_never_guesses_a_missing_or_replaced_reply_parent() {
             )
             .unwrap();
         assert!(copy.thread_id.is_none(), "{change}");
+        assert!(m.was_detached_reply(&copy.id).unwrap(), "{change}");
         assert_eq!(copy.body, d.body);
         assert!(copy.send_at.is_none() && copy.remind_at.is_none());
         assert!(m.reply_source("quote", &copy.id).is_err());
         assert_eq!(m.sender(&copy).unwrap(), ME);
         assert!(!m.db.query_row("SELECT EXISTS(SELECT 1 FROM discard_delivery) OR EXISTS(SELECT 1 FROM discard_replies)
+            OR EXISTS(SELECT 1 FROM discarded_signatures)
             OR EXISTS(SELECT 1 FROM reply_parents) OR EXISTS(SELECT 1 FROM reply_targets)",[],|r| r.get::<_,bool>(0)).unwrap(),"{change}");
     }
 }

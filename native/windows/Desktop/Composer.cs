@@ -463,6 +463,23 @@ internal sealed partial class Workspace
         foreach (var part in new FrameworkElement[]
             { Theme.Icon("\uE724"), new TextBlock { Text = sendLabel, VerticalAlignment = VerticalAlignment.Center }, sendKeys }) face.Children.Add(part);
         send.Content = face;
+        // An untouched reply has nothing to send. Keep the reason on the message box too, because a disabled button takes no focus.
+        bool? wasEmpty = null;
+        void AllowSend()
+        {
+            bool empty = session.Current.IsEmptyReply(account.Signature);
+            if (!empty && state.Text == NothingToSend) state.Text = session.Dirty ? "Saving…" : SavedState(session);
+            // During recovery the parent disables all controls, including Send.
+            if (wasEmpty == empty) return;
+            wasEmpty = empty;
+            send.IsEnabled = !empty;
+            foreach (var item in new Control[] { send, body }) AutomationProperties.SetHelpText(item, empty ? NothingToSend : "");
+        }
+        AllowSend();
+        session.Changed += AllowSend;
+        session.Copied += AllowSend;
+        // An accepted suggestion is stored first and then shown, without counting as an edit.
+        body.TextChanged += (_, _) => AllowSend();
         bar.PrimaryCommands.Add(new AppBarElementContainer
         {
             Content = send, IsTabStop = false, Margin = new(4, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center
@@ -780,11 +797,24 @@ internal sealed partial class Workspace
         await Finish(open.Origin, kept && place.Kind != Kind.Drafts ? "Draft saved." : null, reload: kept);
     }
 
+    private static readonly string NothingToSend = new MailException("emptyReply").Message;
+
+    // Also reads text whose change event is still on its way. The reason appears beside the toolbar, so a notice with Undo stays.
+    private static bool RefuseEmpty(Editing open)
+    {
+        open.Session.Capture();
+        if (!open.Session.Current.IsEmptyReply(open.Account.Signature)) return false;
+        open.State.Text = NothingToSend;
+        return true;
+    }
+
     private async Task Send()
     {
         if (finishing || composer is not Editing open) return;
         if (open.Session.DiscardPending) { RetryDiscard(open); return; }
         if (open.Session.RecoveryChanged) { OfferSeparateCopy(open.Session); return; }
+        // Ctrl+Enter and the command list get here without the button.
+        if (RefuseEmpty(open)) return;
         var issues = await mail.DeliveryIssues(open.Account.Id);
         if (finishing || composer != open) return;
         TrackingSettings? asks;
@@ -795,7 +825,8 @@ internal sealed partial class Workspace
             return;
         }
         if (finishing || composer != open) return;
-        open.Session.Capture();
+        // The text or the last file may have been removed meanwhile.
+        if (RefuseEmpty(open)) return;
         var draft = open.Session.Current;
         Attachments.Check(draft);
         var summary = Column(4, Theme.Text("From " + open.Session.FromLine(open.Account)), Theme.Text("To " + draft.To));

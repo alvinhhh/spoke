@@ -413,6 +413,7 @@ final class EditorSession: Identifiable {
         guard !senderUnavailable else { throw MailFailure(code: "senderUnavailable") }
         guard !busy, !inOutbox, snapshot.id == id, snapshot.accountId == account.id,
               snapshot.threadId == replyThread, snapshot.matchesWrite(draft) else { throw MailFailure(code: "conflict") }
+        guard !snapshot.emptyReply(signature: account.signature) else { throw MailFailure(code: "emptyReply") }
         busy = true
         defer { busy = false }
         try await flush()
@@ -428,6 +429,9 @@ final class EditorSession: Identifiable {
             guard result.draftId == id, result.accountId == account.id, !result.ticket.isEmpty else {
                 throw MailFailure(code: "uncertain")
             }
+        } catch let error as MailFailure where error.code == "emptyReply" {
+            // Validation failed before the queue transaction began.
+            throw error
         } catch let error as MailFailure where error.code == "senderUnavailable" {
             senderUnavailable = true
             throw error

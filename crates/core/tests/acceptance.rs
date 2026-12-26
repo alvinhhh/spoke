@@ -161,6 +161,194 @@ fn same_correspondent_does_not_allow_switching_sender_or_mailbox() {
 }
 
 #[test]
+fn signature_only_reply_cannot_be_sent_or_scheduled_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    let mut draft = reply(&app, "work", "quote");
+    let signature = draft["body"].as_str().unwrap().to_owned();
+    assert!(signature.contains("Northwind Studio"));
+    draft["revision"] = json!(1);
+    run(&app, json!({"op":"save","draft":draft}));
+    for text in [
+        signature.clone(),
+        signature.replace('\n', "\r\n"),
+        signature.replace('\n', "\r"),
+        format!("\u{2003}\t{signature} \n"),
+        " \r\n\t ".into(),
+        "  -- \n\t".into(),
+        "--".into(),
+        String::new(),
+    ] {
+        let mut blank = draft.clone();
+        blank["body"] = json!(text);
+        for when in [Value::Null, json!(spoke_core::now() + 600)] {
+            blank["sendAt"] = when;
+            assert_eq!(
+                app.execute(request(
+                    json!({"op":"queue","draft":blank,"sender":"alex@northwind.example"})
+                )),
+                Err(Error::EmptyReply)
+            );
+        }
+    }
+    assert_eq!(run(&app, json!({"op":"outbox"})), json!([]));
+    drop(app);
+
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_eq!(run(&app, json!({"op":"drafts"})), json!([draft]));
+    draft["body"] = json!(format!("Hold until Friday, please.{signature}"));
+    draft["revision"] = json!(2);
+    let queued = run(
+        &app,
+        json!({"op":"queue","draft":draft,"expectedRevision":1}),
+    );
+    assert_eq!(queued["state"], "queued");
+}
+
+#[test]
+fn signature_change_does_not_make_an_untouched_reply_sendable() {
+    for change_before_discard in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = sample(&dir);
+        let set = |text: &str| json!({"op":"signature","accountId":"work","text":text});
+        let mut draft = reply(&app, "work", "quote");
+        draft["revision"] = json!(1);
+        run(&app, json!({"op":"save","draft":draft}));
+        if change_before_discard {
+            run(&app, set("Regards,\nAlex"));
+            assert_eq!(
+                app.execute(request(json!({"op":"queue","draft":draft}))),
+                Err(Error::EmptyReply)
+            );
+        }
+        run(
+            &app,
+            json!({"op":"discard","accountId":"work","draftId":draft["id"]}),
+        );
+        run(&app, set("New default"));
+        drop(app);
+
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        let mut restored = run(
+            &app,
+            json!({
+                "op":"recoverDraft","draft":draft,"sender":"alex@northwind.example",
+                "undoDiscard":true,"recoveryId":"b00231a8017e42648b1f3d0b26bf4591"
+            }),
+        );
+        assert_eq!(restored["threadId"], "quote");
+        assert_eq!(restored["body"], draft["body"]);
+        assert_eq!(run(&app, set(" \r\n\t "))["signature"], "");
+        drop(app);
+
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        restored["body"] = json!(restored["body"].as_str().unwrap().replace('\n', "\r\n"));
+        restored["revision"] = json!(2);
+        let queue =
+            |draft: &Value| request(json!({"op":"queue","draft":draft,"expectedRevision":1}));
+        assert_eq!(app.execute(queue(&restored)), Err(Error::EmptyReply));
+        assert_eq!(run(&app, json!({"op":"outbox"})), json!([]));
+        restored["body"] = json!(format!(
+            "{}\nP.S. Please hold it.",
+            restored["body"].as_str().unwrap()
+        ));
+        assert_eq!(app.execute(queue(&restored)).unwrap()["state"], "queued");
+    }
+}
+
+#[test]
+fn recovered_reply_without_a_thread_still_needs_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    let mut draft = reply(&app, "work", "quote");
+    let change = |text: &str| json!({"op":"signature","accountId":"work","text":text});
+    run(&app, change("Second signature"));
+    draft["body"] = json!("\n\n-- \nSecond signature");
+    draft["revision"] = json!(1);
+    run(&app, json!({"op":"save","draft":draft}));
+    run(
+        &app,
+        json!({"op":"discard","accountId":"work","draftId":draft["id"]}),
+    );
+    run(&app, change("Third signature"));
+    let mut copy = run(
+        &app,
+        json!({"op":"recoverDraft","draft":draft,"sender":"alex@northwind.example"}),
+    );
+    assert!(copy["threadId"].is_null());
+    assert_eq!(copy["body"], draft["body"]);
+    drop(app);
+
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    copy["revision"] = json!(2);
+    let queue = |draft: &Value| request(json!({"op":"queue","draft":draft,"expectedRevision":1}));
+    assert_eq!(app.execute(queue(&copy)), Err(Error::EmptyReply));
+    copy["body"] = json!("");
+    assert_eq!(app.execute(queue(&copy)), Err(Error::EmptyReply));
+    copy["body"] = json!("Hold the price until Friday.");
+    assert_eq!(app.execute(queue(&copy)).unwrap()["state"], "queued");
+}
+
+#[test]
+fn whitespace_only_signature_adds_no_delimiter_to_a_new_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    let original = reply(&app, "work", "quote");
+    let profile = run(
+        &app,
+        json!({"op":"signature","accountId":"work","text":"\r\n \t\u{2003}"}),
+    );
+    assert_eq!(profile["signature"], "");
+    let mut draft = reply(&app, "work", "quote");
+    assert_eq!(draft["body"], "");
+    draft["revision"] = json!(1);
+    assert_eq!(
+        app.execute(request(json!({"op":"queue","draft":draft}))),
+        Err(Error::EmptyReply)
+    );
+    // The previous default must not block the same text deliberately typed
+    // into a different reply after the signature was cleared.
+    assert_ne!(draft["id"], original["id"]);
+    draft["body"] = original["body"].clone();
+    assert_eq!(
+        run(&app, json!({"op":"queue","draft":draft}))["state"],
+        "queued"
+    );
+}
+
+#[test]
+fn attachment_or_authored_content_keeps_a_reply_sendable() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    for extra in ["", "\nP.S. The new amount is correct.", "\n> Friday?"] {
+        let mut draft = reply(&app, "personal", "weekend");
+        if extra.is_empty() {
+            draft["attachments"] = json!([{"name":"note.txt","mime":"text/plain","data":"b2s="}]);
+        } else {
+            draft["body"] = json!(format!("{}{extra}", draft["body"].as_str().unwrap()));
+        }
+        draft["revision"] = json!(1);
+        let queued = run(&app, json!({"op":"queue","draft":draft}));
+        assert_eq!(queued["state"], "queued");
+        run(
+            &app,
+            json!({"op":"cancelSend","accountId":"personal","draftId":draft["id"],"ticket":queued["ticket"]}),
+        );
+    }
+    let mut note = run(
+        &app,
+        json!({"op":"compose","mode":"new","accountId":"work"}),
+    );
+    note["to"] = json!("maya@paper.example");
+    note["subject"] = json!("Confirmed for Friday");
+    note["revision"] = json!(1);
+    assert_eq!(
+        run(&app, json!({"op":"queue","draft":note}))["state"],
+        "queued"
+    );
+}
+
+#[test]
 fn disabled_assistance_does_not_block_edit_queue_or_cancel_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let app = sample(&dir);

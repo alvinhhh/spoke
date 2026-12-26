@@ -120,6 +120,7 @@ class EditorTest {
         it.fake.deliver(it.fake.thread(ThreadKey("work", "quote")).last().copy(id = "q3", body = "One more thing.", at = NOW))
         it.editor.threadChanged()
         assertEquals("q3", it.editor.latest?.id)
+        it.editor.edit { copy(body = "Thanks.$signature") }
         launch { it.editor.send {} }; runCurrent()
         assertFalse("One more thing" in it.stored!!.body)
         val host = testHost()
@@ -1142,9 +1143,74 @@ class EditorTest {
 
     // Sending
 
+    @Test fun signatureWithoutAReplyCannotBeSent() {
+        val reply = Draft("d", "work", "quote", subject = "Re: Quote")
+        val current = "  Best,\r\nAlex Chen\rNorthwind Studio \n"
+        for (body in listOf("", " \t\r\n", "--", "  -- \r\n", signature, signature.replace("\n", "\r\n"),
+            "\r \t--  \t\r  Best,\rAlex Chen\rNorthwind Studio \r")) {
+            assertTrue(body, reply.copy(body = body).isEmptyReply(current))
+            assertFalse(reply.copy(threadId = null, body = body).isEmptyReply(current))
+            assertFalse(reply.copy(body = body, attachments = listOf(file)).isEmptyReply(current))
+        }
+        for (body in listOf("Thanks$signature", "$signature\nP.S. Call me.", "$signature\n> Original",
+            "> Original", "--\nAlex", "-- revised", current, signature.replace("Alex Chen", "Alex  Chen"))) {
+            val draft = reply.copy(body = body)
+            assertFalse(body, draft.isEmptyReply(current))
+            assertTrue(body, draft.cautions().isEmpty())
+        }
+        assertTrue(reply.copy(body = "--\n ").isEmptyReply(" "))
+        assertTrue(reply.copy(body = "--\n ").isEmptyReply(""))
+    }
+
+    @Test fun blankRepliesStayEditableButCannotBeSentOrScheduled() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        assertTrue(editor.emptyReply)
+        assertFalse(editor.checked)
+        assertTrue(editor.canStartWriting)
+        assertTrue(fixture.notices.isEmpty())
+        editor.send { fail("Sent the prefilled signature") }; runCurrent()
+        assertFalse(editor.check())
+        assertEquals(listOf("Write a reply or attach a file."), editor.problems)
+        editor.edit { copy(body = "Yes$signature", sendAt = NOW + 600) }
+        assertTrue(editor.check())
+        // A previous successful check cannot authorize sending after the text is removed.
+        editor.edit { copy(body = " \r\n\t") }
+        editor.send { fail("Scheduled a blank reply") }; runCurrent()
+        assertFalse(editor.check())
+        assertTrue(fixture.fake.operations("queue").isEmpty())
+        editor.add(listOf({ file })); runCurrent()
+        assertTrue(editor.check())
+        editor.edit { copy(attachments = emptyList()) }
+        assertTrue(editor.emptyReply)
+        editor.edit { copy(body = signature, attachments = listOf(file)) }
+        assertTrue(editor.check())
+        editor.send {}; runCurrent()
+        assertEquals(NOW + 600, fixture.fake.outbox.values.single().due)
+    }
+
+    @Test fun emptyReplyRejectionKeepsTheDraftEvenWhenReopeningWouldFail() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        editor.edit { copy(body = "--\nChanged signature") }
+        fixture.fake.failures["queue"] = "emptyReply"
+        fixture.fake.failures["openDraft"] = "storage"
+        editor.send(unconfirmed = { fail("Definite rejection") }) { fail("Rejected") }; runCurrent()
+        assertEquals("Write a reply or attach a file.", fixture.notices.single().text)
+        assertTrue(fixture.fake.operations("openDraft").isEmpty())
+        assertTrue(fixture.fake.outbox.isEmpty())
+        assertEquals(editor.draft, fixture.stored)
+        fixture.fake.failures.clear()
+        editor.edit { copy(body = "Please proceed.") }
+        editor.send {}; runCurrent()
+        assertEquals("Please proceed.", fixture.stored?.body)
+        assertEquals(listOf(1L, 2L), fixture.expected("queue"))
+        assertEquals(editor.draft.id, fixture.fake.outbox.values.single().draftId)
+    }
+
     @Test fun incompleteDraftIsNotQueued() = runTest {
         val it = reply()
-        it.editor.edit { copy(to = "maya@paper", cc = "nobody") }
+        it.editor.edit { copy(to = "maya@paper", cc = "nobody", body = "Yes") }
         assertFalse(it.editor.check())
         assertEquals(listOf("“nobody” is not a complete address."), it.editor.problems)
         assertTrue(it.fake.operations("queue").isEmpty())

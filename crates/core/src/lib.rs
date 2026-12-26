@@ -56,6 +56,8 @@ pub enum Error {
     ChooseSender,
     #[error("senderUnavailable")]
     SenderUnavailable,
+    #[error("emptyReply")]
+    EmptyReply,
     #[error("conflict")]
     Conflict,
     #[error("uncertain")]

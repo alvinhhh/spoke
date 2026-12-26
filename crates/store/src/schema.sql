@@ -354,3 +354,15 @@ WHEN NEW.conflict=3 OR NEW.revision<>1
 BEGIN
     UPDATE draft_recoveries SET stamp=NULL WHERE copy=OLD.id AND stamp IS NOT NULL;
 END;
+
+-- Keep the signatures that were defaults while each reply was being edited.
+-- An empty blob marks a reply whose parent may be unavailable after recovery.
+-- The discard receipt bounds retention even when the parent disappears.
+CREATE TABLE IF NOT EXISTS reply_signatures (
+    draft TEXT NOT NULL REFERENCES origins(id) ON DELETE CASCADE,
+    stamp BLOB NOT NULL, PRIMARY KEY(draft,stamp)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS discarded_signatures (
+    draft TEXT NOT NULL REFERENCES discard_delivery(draft) ON DELETE CASCADE,
+    stamp BLOB NOT NULL, PRIMARY KEY(draft,stamp)
+) WITHOUT ROWID;

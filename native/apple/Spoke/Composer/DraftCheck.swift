@@ -25,6 +25,26 @@ enum DraftIssue: Equatable, Hashable, Sendable {
 }
 
 extension ComposeDraft {
+    /// A reply needs more than a signature or its delimiter.
+    /// Text below the signature may be a postscript or an inline reply.
+    func emptyReply(signature: String) -> Bool {
+        guard threadId != nil, attachments.isEmpty else { return false }
+        let text = body.drop(while: \.isWhitespace)
+        guard !text.isEmpty else { return true }
+        guard text.hasPrefix("--") else { return false }
+        if text.dropFirst(2).allSatisfy(\.isWhitespace) { return true }
+        guard !signature.isEmpty,
+              let end = text.firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }),
+              text[..<end].dropFirst(2).allSatisfy(\.isWhitespace) else { return false }
+        func normalized(_ value: String) -> String {
+            value.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        }
+        let expected = normalized(signature)
+        return normalized(String(text[end...])) == expected
+    }
+
     func issues(identities: [ComposerIdentity], attachmentLimit: Int, now: Date = Date()) -> [DraftIssue] {
         var issues: [DraftIssue] = []
         if !identities.contains(where: { $0.accountId == accountId }) {

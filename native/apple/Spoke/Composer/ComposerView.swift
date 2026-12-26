@@ -180,6 +180,10 @@ private struct ComposerContent: View {
     private var signatures: [ComposerSignature] {
         host.signatures.filter { $0.accountId == draft.accountId }
     }
+    private var emptyReply: Bool {
+        draft.emptyReply(signature: signatures.first(where: \.isDefault)?.text ?? "")
+    }
+
     private var suggestionsVisible: Bool { showsSuggestion && host.assistance.access != .off }
     private var openEndpoint: EndpointWriter? { host.endpoint.flatMap { $0.isOpen ? $0 : nil } }
     private var openPaired: PairedWriter? { host.paired.flatMap { $0.isOpen ? $0 : nil } }
@@ -821,8 +825,8 @@ private struct ComposerContent: View {
                 edit { $0.body = text }
             }
             .overlay(alignment: .topLeading) {
-                if draft.body.isEmpty {
-                    Text("Write your message")
+                if draft.body.isEmpty || (draft.body.hasPrefix("\n\n") && emptyReply) {
+                    Text(draft.threadId == nil ? "Write your message" : "Write a reply")
                         #if os(macOS)
                         .font(.system(size: BodyEditor.fontSize))
                         #endif
@@ -1316,12 +1320,13 @@ private struct ComposerContent: View {
             .buttonStyle(DeliveryButtonStyle())
         #endif
         return button
-            .disabled(imports.isLoading || hold != nil)
+            .disabled(imports.isLoading || hold != nil || emptyReply)
             .help(hold?.text ?? "\(ComposerCommand.send.help). \(sendExplanation)")
             .accessibilityHint(hold?.text ?? sendExplanation)
     }
 
     private var sendExplanation: String {
+        if emptyReply { return "Write a reply or attach a file." }
         if host.sample { return "Adds to the sample outbox without delivering mail." }
         return draft.sendAt == nil
             ? "Goes to the outbox first. You can cancel for \(host.undoSendSeconds) seconds."
@@ -1498,6 +1503,11 @@ private struct ComposerContent: View {
     private func send(_ action: ComposerSendAction) {
         action.perform(canEdit: canEdit, importing: imports.isLoading, hold: hold, isInstructing: isInstructing,
                        announce: { AccessibilityNotification.Announcement($0).post() }, problem: { problem = $0 }) {
+            if emptyReply {
+                bodyHandle.focus()
+                announceProblem("Write a reply or attach a file.")
+                return
+            }
             let issues = draft.issues(identities: host.identities, attachmentLimit: host.attachmentLimit)
             showsIssues = !issues.isEmpty
             if let first = issues.first {

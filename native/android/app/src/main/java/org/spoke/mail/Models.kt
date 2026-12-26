@@ -202,9 +202,12 @@ enum class Group(val title: String) {
 /** One name and query, stored with every account it covers. */
 data class SavedSearch(val name: String, val query: String, val accounts: Set<String>)
 
+internal const val EMPTY_REPLY = "Write a reply or attach a file."
+
 class MailError(val code: String) : Exception() {
     val description get() = when (code) {
         "invalid" -> "Check the addresses, dates and attachments."
+        "emptyReply" -> EMPTY_REPLY
         "search" -> "Search not understood. Write dates as 2026-12-31."
         "conflict" -> "Mail changed. Reopen the thread or draft."
         "draftConflict" -> "This draft was also changed on another device. Decide which version to keep, then send it."

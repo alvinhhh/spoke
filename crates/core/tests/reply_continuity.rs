@@ -340,7 +340,8 @@ fn withdrawn_sends_with_a_conflict_or_late_confirmation_stay_in_drafts() {
     for outcome in [SendOutcome::Conflict, SendOutcome::Unknown] {
         let (dir, app) = sample();
         let request = begin("quote", "reply");
-        let draft = fresh(&app, &request);
+        let mut draft = fresh(&app, &request);
+        draft["body"] = json!("Please hold the price until Friday.");
         let queued = run(&app, json!({"op":"queue","draft":draft}));
         drop(app);
 
@@ -541,7 +542,8 @@ fn returning_a_refused_send_resumes_unless_it_was_later_found_in_sent() {
     for outcome in [SendOutcome::Failed, SendOutcome::Retry { at: 50 }] {
         let (dir, app) = sample();
         let request = begin("quote", "reply");
-        let draft = fresh(&app, &request);
+        let mut draft = fresh(&app, &request);
+        draft["body"] = json!("Please hold the price until Friday.");
         let queued = run(&app, json!({"op":"queue","draft":draft}));
         drop(app);
         let mut store = Store::open(dir.path(), &KEY).unwrap();
@@ -578,7 +580,8 @@ fn returning_a_refused_send_resumes_unless_it_was_later_found_in_sent() {
 fn a_refusal_cannot_clear_an_earlier_ambiguous_delivery() {
     let (dir, app) = sample();
     let request = begin("quote", "reply");
-    let draft = fresh(&app, &request);
+    let mut draft = fresh(&app, &request);
+    draft["body"] = json!("Please hold the price until Friday.");
     let queued = run(&app, json!({"op":"queue","draft":draft}));
     drop(app);
     let mut store = Store::open(dir.path(), &KEY).unwrap();

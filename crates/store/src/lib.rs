@@ -346,8 +346,17 @@ impl Store {
         if text.len() > 32_768 || text.contains('\0') {
             return Err(Error::Invalid);
         }
-        let mut account = self.mailbox(id)?.account.clone();
-        account.signature = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mailbox = self.mailbox(id)?;
+        let mut account = mailbox.account.clone();
+        account.signature = if text.trim().is_empty() {
+            String::new()
+        } else {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        };
+        if mailbox.account.signature == account.signature {
+            return Ok(account);
+        }
+        mailbox.remember_reply_signatures()?;
         let changed = self.catalog.execute(
             "UPDATE accounts SET profile=?1 WHERE id=?2",
             params![json(&account)?, id],

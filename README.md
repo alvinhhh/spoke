@@ -30,9 +30,9 @@ Spoke connects directly to your mail provider. There’s no Spoke account, serve
 
 ## What you get
 
-- **One inbox.** Keep accounts together or work through them separately. Search cached mail offline, including a renewal filed under Newsletters.
+- **One inbox.** Keep accounts together or work through them separately. Search cached mail offline, including a renewal notice in a newsletter.
 - **[Keyboard](docs/gallery.md#commands-and-search) and swipe controls.** Move with <kbd>J</kbd> and <kbd>K</kbd>, reply with <kbd>R</kbd> and undo with <kbd>Z</kbd>. On a phone, choose what a swipe does.
-- **Replies in context.** Check earlier messages and attachments while you write. See the sending address before you send.
+- **[Replies in context](docs/gallery.md#earlier-matches).** Search can open an older message. See the latest reply, check attachments and confirm the sending address while you write.
 - **Follow-ups.** Snooze a thread, schedule a message or set a reminder that cancels when a reply arrives. [Delivery and reminders](docs/notifications.md)
 - **Optional writing tools.** Ask for an editable draft or a summary with links to the conversation. Choose which accounts can use them. [Supported options and limits](docs/README.md#writing-tools)
 
@@ -40,11 +40,11 @@ Spoke connects directly to your mail provider. There’s no Spoke account, serve
 
 <p align="center">
   <a href="./.github/readme/windows-quote.png"><img src="./.github/readme/windows-quote.png" width="49%" alt="Reading the corrected quote and its attachment details on Windows"></a>
-  <a href="./.github/readme/mac-search.png"><img src="./.github/readme/mac-search.png" width="49%" alt="Finding a renewal in Newsletters across accounts"></a>
+  <a href="./.github/readme/mac-search.png"><img src="./.github/readme/mac-search.png" width="49%" alt="Finding an annual filing renewal across all accounts"></a>
 </p>
 
 <p align="center">
-  <a href="./.github/readme/iphone-thread.png"><img src="./.github/readme/iphone-thread.png" width="23%" alt="Reading the revised print quote on iPhone"></a>
+  <a href="./.github/readme/iphone-earlier-match.png"><img src="./.github/readme/iphone-earlier-match.png" width="23%" alt="Finding the first quote and its correction on iPhone"></a>
   <a href="./.github/readme/iphone-changes.png"><img src="./.github/readme/iphone-changes.png" width="23%" alt="Reviewing a local rewrite of the reply on iPhone, with the source linked"></a>
   <a href="./.github/readme/android-changes.png"><img src="./.github/readme/android-changes.png" width="23%" alt="Reviewing a proposed change to a draft on Android"></a>
   <a href="./.github/readme/android-conversation.png"><img src="./.github/readme/android-conversation.png" width="23%" alt="Checking both messages in the quote thread on Android"></a>

@@ -1,6 +1,6 @@
 # Spoke gallery
 
-[Inbox](#inbox) · [Commands and search](#commands-and-search) · [Replies](#replies) · [Writing tools](#writing-tools) · [Organization](#organization)
+[Inbox](#inbox) · [Commands and search](#commands-and-search) · [Earlier matches](#earlier-matches) · [Replies](#replies) · [Writing tools](#writing-tools) · [Organization](#organization)
 
 These are the native apps running the [two-account sample](build.md#sample-walkthrough). The messages are fictional and delivery is simulated. Each app has its own sample mailbox, so dates and saved drafts vary. Select an image to open it at full resolution.
 
@@ -19,7 +19,7 @@ Maya sent a print quote to Work and a ceramics invitation to Personal. They stay
   <a href="../.github/readme/windows-inbox.png"><img src="../.github/readme/windows-inbox.png" width="49%" alt="Windows inbox with keyboard focus on the first of two threads from Maya"></a>
 </p>
 
-*Mac in list view and Windows with the quote selected.* [Mac in dark appearance](../.github/readme/mac-inbox-dark.png)
+*Mac and Windows.* [Dark Mac inbox](../.github/readme/mac-inbox-dark.png) · [Windows reading pane](../.github/readme/windows-split.png) · [Windows account setup](../.github/readme/windows-first-connect.png)
 
 <p align="center">
   <a href="../.github/readme/iphone-inbox.png"><img src="../.github/readme/iphone-inbox.png" width="38%" alt="iPhone inbox with a Work draft and a separate Personal message"></a>
@@ -44,11 +44,35 @@ Use <kbd>⌘</kbd> + <kbd>K</kbd> on Mac or <kbd>Ctrl</kbd> + <kbd>K</kbd> on Wi
   <a href="../.github/readme/windows-conversation.png"><img src="../.github/readme/windows-conversation.png" width="49%" alt="Windows conversation history open above a reply, with both messages available"></a>
 </p>
 
-*Windows.* Type **quote** and press <kbd>Enter</kbd> to focus the result. From a reply, **Show conversation** opens the thread without closing the draft.
+*Windows.* Type **quote** and press <kbd>Enter</kbd> to focus the result. From a reply, **Conversation** opens the thread without closing the draft.
+
+## Earlier matches
+
+Search for **800**. The price is in Maya’s first message. Her correction quotes USD 650 including delivery. **Reply to latest** answers the correction from Work.
+
+<p align="center">
+  <a href="../.github/readme/mac-earlier-match.png"><img src="../.github/readme/mac-earlier-match.png" width="100%" alt="Mac search for 800 showing the highlighted estimate above the latest price of USD 650"></a>
+</p>
+
+*Mac.* Choose **Go to latest** or press <kbd>⌥</kbd> + <kbd>⌘</kbd> + <kbd>↓</kbd> to jump to the correction.
+
+<p align="center">
+  <a href="../.github/readme/windows-matched-price.png"><img src="../.github/readme/windows-matched-price.png" width="49%" alt="Windows showing the earlier USD 800 result below the latest price"></a>
+  <a href="../.github/readme/windows-earlier-match.png"><img src="../.github/readme/windows-earlier-match.png" width="49%" alt="Both messages open on Windows with USD 800 highlighted above the correction"></a>
+</p>
+
+*Windows.* The result identifies the earlier match. **Go to latest** and **Back to match** move between the two messages.
+
+<p align="center">
+  <a href="../.github/readme/iphone-earlier-match.png"><img src="../.github/readme/iphone-earlier-match.png" width="37%" alt="iPhone reader with the matching amount highlighted and the correction marked Latest"></a>
+  <a href="../.github/readme/android-earlier-match.png"><img src="../.github/readme/android-earlier-match.png" width="37%" alt="Android reader with the two prices and Reply to latest from Work"></a>
+</p>
+
+*iPhone and Android.* Check which message matched and which one a reply will answer.
 
 ## Replies
 
-The first estimate was USD 800. The correction is USD 650 including delivery. You can check both while writing from the address that received the quote.
+Keep the draft open while you check a source or preview an attachment.
 
 <p align="center">
   <a href="../.github/readme/mac-reply-history.png"><img src="../.github/readme/mac-reply-history.png" width="100%" alt="Earlier estimate and revised price above an editable reply from Work"></a>
@@ -58,18 +82,25 @@ The first estimate was USD 800. The correction is USD 650 including delivery. Yo
 
 <p align="center">
   <a href="../.github/readme/windows-quote.png"><img src="../.github/readme/windows-quote.png" width="49%" alt="Windows reading view showing both prices and an attachment"></a>
-  <a href="../.github/readme/windows-reply.png"><img src="../.github/readme/windows-reply.png" width="49%" alt="Windows reply with Show original and Show conversation controls"></a>
+  <a href="../.github/readme/windows-reply.png"><img src="../.github/readme/windows-reply.png" width="49%" alt="Windows reply with the corrected quote above the editor and the Work address beside the recipient"></a>
 </p>
 
-*Windows.* The reply shows the sender, the Work signature and separate controls for the message being answered and the full conversation.
+*Windows.* [Preview the attached quote](../.github/readme/windows-preview.png) or open the conversation from the reply. The Work address and signature stay with the draft.
 
 <p align="center">
-  <a href="../.github/readme/iphone-thread.png"><img src="../.github/readme/iphone-thread.png" width="32%" alt="Work message on iPhone with the Work reply button"></a>
+  <a href="../.github/readme/iphone-composer.png"><img src="../.github/readme/iphone-composer.png" width="32%" alt="iPhone reply from Work with a preview of Maya’s correction below the signature"></a>
   <a href="../.github/readme/iphone-review.png"><img src="../.github/readme/iphone-review.png" width="32%" alt="iPhone showing the corrected USD 650 price and the earlier USD 800 estimate"></a>
   <a href="../.github/readme/android-composer.png"><img src="../.github/readme/android-composer.png" width="32%" alt="Saved Android draft with Work signature and the latest message"></a>
 </p>
 
-*From left to right, the revised quote and conversation on iPhone, then the Android composer.* The message being answered is available from the draft.
+*From left to right, a reply and the conversation on iPhone, then the Android composer.* Tap the excerpt on iPhone to read [the corrected quote](../.github/readme/iphone-thread.png). On Android, choose **View 1 earlier message** to [compare both prices](../.github/readme/android-conversation.png).
+
+<p align="center">
+  <a href="../.github/readme/iphone-personal.png"><img src="../.github/readme/iphone-personal.png" width="38%" alt="iPhone reply to Maya about Saturday’s ceramics class, from Personal with the signature Cheers, Alex"></a>
+  <a href="../.github/readme/android-personal.png"><img src="../.github/readme/android-personal.png" width="37%" alt="Android draft to the same correspondent from the Personal address, with the invitation below it"></a>
+</p>
+
+*iPhone and Android.* Open Maya’s invitation in Personal. The reply switches to the address that received the invitation, with its own signature. The Work draft stays in the quote thread.
 
 ## Writing tools
 

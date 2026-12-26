@@ -20,7 +20,7 @@ pub use outbox::{
     SendOutcome, SenderOptions, UncertainSend,
 };
 pub use overview::{DraftRow, OtherReply};
-pub use query::{Filter, SearchField, View};
+pub use query::{Filter, MatchField, MatchRange, SearchField, SearchMatch, View};
 use rand::TryRngCore;
 pub use readers::{InboxRead, InboxReaders, Matches};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -128,8 +128,9 @@ fn connect(path: &Path, key: &[u8], read_only: bool) -> Result<Connection> {
         // Keep transient FTS results in memory. Never run migrations, change
         // journal mode or recover the outbox on a reader.
         db.execute_batch(
-            "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;
-            PRAGMA trusted_schema=OFF; PRAGMA cache_size=-2048;",
+            "PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-2048;
+            CREATE VIRTUAL TABLE temp.terms USING fts3tokenize(unicode61, 'remove_diacritics=2');
+            PRAGMA query_only=ON;",
         )?;
         return Ok(db);
     }

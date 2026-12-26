@@ -348,3 +348,80 @@ fn only_the_reviewed_attachment_is_returned_to_the_reader() {
     read["accountId"] = json!("personal");
     assert!(app.execute(request(read)).is_err());
 }
+
+#[test]
+fn search_shows_the_earlier_estimate_but_reply_stays_on_the_correction() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    let list = |term: &str| run(&app, json!({"op":"list","accountId":"work","query":term}));
+    let inbox = list("");
+    let latest = &inbox["rows"][0];
+    assert_eq!(latest["threadId"], "quote");
+    assert!(latest.get("searchMatch").is_none());
+    let found = list("800");
+    let row = &found["rows"][0];
+    // Dates, status, ordering, sender and reply target stay tied to the thread.
+    for key in [
+        "at",
+        "unread",
+        "starred",
+        "accountId",
+        "sender",
+        "threadId",
+        "category",
+        "folder",
+        "preview",
+    ] {
+        assert_eq!(row[key], latest[key], "{key}");
+    }
+    let context = &row["searchMatch"];
+    assert_eq!(context["messageId"], "q1");
+    assert_eq!(context["earlier"], true);
+    assert_eq!(context["field"], "body");
+    let text = context["text"].as_str().unwrap();
+    assert!(text.contains("USD 800") && !text.contains("650"));
+    assert!(context["at"].as_i64().unwrap() < latest["at"].as_i64().unwrap());
+    let start = context["highlights"][0]["start"].as_u64().unwrap() as usize;
+    assert_eq!(context["highlights"][0]["length"], 3);
+    let original = run(
+        &app,
+        json!({"op":"thread","accountId":"work","threadId":"quote"}),
+    );
+    let body = original[0]["body"].as_str().unwrap();
+    let anchor = context["bodyRange"]["start"].as_u64().unwrap() as usize;
+    assert_eq!(context["bodyRange"]["length"], 3);
+    assert_eq!(
+        body.encode_utf16().skip(anchor).take(3).collect::<Vec<_>>(),
+        [56, 48, 48]
+    );
+    assert!(
+        list("file:print")["rows"][0]["searchMatch"]
+            .get("bodyRange")
+            .is_none()
+    );
+    assert_eq!(
+        text.encode_utf16().skip(start).take(3).collect::<Vec<_>>(),
+        [56, 48, 48]
+    );
+    assert_eq!(list("650")["rows"][0]["searchMatch"]["messageId"], "q2");
+    assert_eq!(
+        list("from:maya subject:quote")["rows"][0]["searchMatch"]["earlier"],
+        false
+    );
+    assert_eq!(
+        list("file:print")["rows"][0]["searchMatch"]["field"],
+        "filename"
+    );
+    let editor = run(
+        &app,
+        json!({"op":"beginReply","accountId":"work","threadId":"quote","mode":"reply"}),
+    );
+    let envelope = &editor["draft"];
+    let original = run(
+        &app,
+        json!({"op":"replySource","accountId":"work","threadId":"quote","draftId":envelope["id"]}),
+    );
+    assert_eq!(original["message"]["id"], "q2");
+    assert_eq!(envelope["accountId"], "work");
+    assert_eq!(envelope["to"], "maya@paper.example");
+}

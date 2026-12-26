@@ -23,6 +23,8 @@ pub struct Row {
     pub category: String,
     pub reason: String,
     pub folder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_match: Option<SearchMatch>,
 }
 /// Only the reader needs sizes and file versions. Keep these out of provider
 /// payloads, message identity, suggestions and shared context.

@@ -1,4 +1,7 @@
 use super::*;
+
+mod excerpt;
+pub use excerpt::{MatchField, MatchRange, SearchMatch};
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -81,6 +84,50 @@ fn tokens(input: &str) -> Vec<String> {
         .collect()
 }
 impl Filter {
+    pub(crate) fn for_query(input: &str) -> Result<Option<Self>> {
+        let input = input.trim();
+        (!input.is_empty()).then(|| Self::parse(input)).transpose()
+    }
+
+    fn expression(&self) -> String {
+        self.text
+            .iter()
+            .map(|(field, word)| format!("{}\"{word}\"*", field.column()))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    }
+
+    // Membership and the passage shown under a conversation must refer to
+    // one message satisfying the same complete query.
+    fn metadata(&self, sql: &mut String, values: &mut Vec<Value>) {
+        if let Some(d) = self.after {
+            sql.push_str(" AND sent_at>=?");
+            values.push(d.into())
+        }
+        if let Some(d) = self.before {
+            sql.push_str(" AND sent_at<?");
+            values.push(d.into())
+        }
+        if self.files {
+            sql.push_str(" AND has_files=1")
+        }
+        if self.unread {
+            sql.push_str(" AND unread=1")
+        }
+        if self.starred {
+            sql.push_str(" AND starred=1")
+        }
+        if let Some(v) = &self.folder {
+            sql.push_str(" AND folder=?");
+            values.push(v.clone().into())
+        }
+        if let Some(v) = &self.label {
+            sql.push_str(crate::rules::LABEL_FILTER);
+            values.push(v.clone().into());
+            values.push(v.to_lowercase().into());
+        }
+    }
+
     fn plain_search(&self) -> Option<String> {
         let Self {
             text,
@@ -210,21 +257,45 @@ impl Mailbox {
         limit: usize,
         cancel: Arc<AtomicBool>,
     ) -> Result<Vec<Row>> {
+        let filter = Filter::for_query(query)?;
+        self.list_filtered(view, filter.as_ref(), now, limit, cancel)
+    }
+
+    pub(crate) fn list_filtered(
+        &self,
+        view: View,
+        filter: Option<&Filter>,
+        now: i64,
+        limit: usize,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<Row>> {
+        self.cancellable(cancel, || self.list_inner(view, filter, now, limit))
+    }
+
+    fn cancellable<T>(
+        &self,
+        cancel: Arc<AtomicBool>,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
         self.db
             .progress_handler(1500, Some(move || cancel.load(Ordering::Acquire)))?;
-        let result = self.list_inner(view, query.trim(), now, limit);
+        let result = read();
         self.db.progress_handler(0, None::<fn() -> bool>)?;
         result
     }
-    fn list_inner(&self, view: View, query: &str, now: i64, limit: usize) -> Result<Vec<Row>> {
-        let filter = (!query.is_empty())
-            .then(|| Filter::parse(query))
-            .transpose()?;
+
+    fn list_inner(
+        &self,
+        view: View,
+        filter: Option<&Filter>,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<Row>> {
         let mut chronological = filter.is_some();
-        if let Some(expression) = filter.as_ref().and_then(Filter::plain_search)
+        if let Some(expression) = filter.and_then(Filter::plain_search)
             && (1..=100).contains(&limit)
         {
             // Count only enough hits to choose a plan. Never truncate the results.
@@ -255,7 +326,7 @@ impl Mailbox {
         }
         sql.push_str(" JOIN messages m ON m.rowid=t.newest WHERE ");
         let mut values: Vec<Value> = vec![];
-        let view = if query.is_empty() { view } else { View::All };
+        let view = if filter.is_none() { view } else { View::All };
         sql.push_str(match view {
             View::Inbox=>{values.push(now.into());"t.inbox=1 AND t.snooze<=?"},
             View::All=>"1",
@@ -283,39 +354,9 @@ impl Mailbox {
                     "search CROSS JOIN messages INDEXED BY message_filter
                      ON messages.rowid=search.rowid WHERE search MATCH ?",
                 );
-                let match_terms: Vec<_> = f
-                    .text
-                    .iter()
-                    .map(|(field, word)| format!("{}\"{word}\"*", field.column()))
-                    .collect();
-                values.push(match_terms.join(" AND ").into())
+                values.push(f.expression().into());
             }
-            if let Some(d) = f.after {
-                sql.push_str(" AND sent_at>=?");
-                values.push(d.into())
-            }
-            if let Some(d) = f.before {
-                sql.push_str(" AND sent_at<?");
-                values.push(d.into())
-            }
-            if f.files {
-                sql.push_str(" AND has_files=1")
-            }
-            if f.unread {
-                sql.push_str(" AND unread=1")
-            }
-            if f.starred {
-                sql.push_str(" AND starred=1")
-            }
-            if let Some(v) = f.folder {
-                sql.push_str(" AND folder=?");
-                values.push(v.into())
-            }
-            if let Some(v) = f.label {
-                sql.push_str(crate::rules::LABEL_FILTER);
-                values.push(v.clone().into());
-                values.push(v.to_lowercase().into());
-            }
+            f.metadata(&mut sql, &mut values);
             sql.push(')');
         }
         sql.push_str(ORDER);
@@ -341,6 +382,7 @@ impl Mailbox {
                 reason: r.get(10)?,
                 folder: r.get(11)?,
                 has_draft: r.get(12)?,
+                search_match: None,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

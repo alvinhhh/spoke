@@ -486,4 +486,346 @@ fn prefix_search_keeps_whole_threads_and_finds_older_matches_outside_the_first_p
     assert!(search("subject:patis", 61).is_empty());
     assert_eq!(search("cov zeph", 61), search("zeph", 61));
     assert_eq!(search("patis", 0).len(), 0);
+    let readers = store.inbox_readers().unwrap();
+    let page = readers
+        .pages()
+        .unwrap()
+        .list(
+            Some("work"),
+            View::Inbox,
+            "patis",
+            0,
+            59..61,
+            Arc::default(),
+        )
+        .unwrap();
+    assert!(page.more);
+    for (hit, thread) in page.rows.iter().zip(["thread-0059", "thread-0600"]) {
+        let passage = hit.search_match.as_ref().unwrap();
+        assert_eq!(passage.message_id, format!("{thread}-old"));
+        assert!(passage.earlier && passage.text.contains("pâtisserie"));
+    }
+    assert_eq!(page.rows.len(), 2);
+}
+
+#[test]
+fn search_context_applies_the_whole_filter_and_uses_the_newest_matching_message() {
+    use spoke_store::MatchField::*;
+    let (_dir, mut store) = fixture();
+    let mut earlier = message("q1");
+    earlier.at = 1_767_225_600;
+    earlier.folder = "archive".into();
+    earlier.to = vec!["warehouse@example.test".into()];
+    earlier.labels = vec!["Proof".into()];
+    let mut latest = message("q2");
+    latest.at = earlier.at + 86_400;
+    let m = store.mailbox_mut("work").unwrap();
+    m.apply(&page(latest.clone()), None).unwrap();
+    m.apply(&page(earlier.clone()), None).unwrap();
+    let readers = store.inbox_readers().unwrap();
+    let lookup = |query: &str| {
+        let page = readers
+            .pages()
+            .unwrap()
+            .list(None, View::Inbox, query, 0, 0..10, Arc::default())
+            .unwrap();
+        assert!(!page.more);
+        assert_eq!(page.rows.len(), 1, "{query}");
+        let row = &page.rows[0];
+        assert_eq!(row.folder, "inbox");
+        assert!(row.preview.contains("650"));
+        row.search_match.clone().unwrap()
+    };
+    for query in [
+        "label:proof",
+        "in:archive",
+        "date:2026-01-01",
+        "before:2026-01-02",
+    ] {
+        let hit = lookup(query);
+        assert!(hit.earlier);
+        assert_eq!(hit.folder, "archive");
+        assert_eq!(hit.message_id, "q1");
+        assert!(hit.text.contains("800"));
+        assert!(hit.highlights.is_empty());
+    }
+    for (query, field, id) in [
+        ("quote label:proof", Subject, "q1"),
+        ("to:warehouse in:archive", Recipients, "q1"),
+        ("from:maya before:2026-01-02", Sender, "q1"),
+        ("400 after:2026-01-02", Body, "q2"),
+        ("file:print has:attachment", Filename, "q2"),
+        ("subject:quote", Subject, "q2"),
+    ] {
+        let hit = lookup(query);
+        assert_eq!(hit.message_id, id, "{query}");
+        assert_eq!(hit.field, field, "{query}");
+        assert!(!hit.highlights.is_empty(), "{query}");
+        assert_eq!(hit.earlier, id == "q1");
+    }
+    // Arrival order and local row ids do not break a timestamp tie.
+    earlier.at = latest.at;
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(&page(earlier), None)
+        .unwrap();
+    assert_eq!(lookup("subject:quote").message_id, "q2");
+    assert!(lookup("estimate").earlier);
+}
+
+#[test]
+fn matching_passages_are_bounded_plain_text_with_utf16_offsets() {
+    let (_dir, mut store) = fixture();
+    let mut msg = message("q1");
+    msg.body = format!(
+        "{}💥<b>prix</b>\u{202e} ₿\tCafé\n\nand café {}",
+        "!".repeat(1800),
+        "🪷".repeat(500)
+    );
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(&page(msg.clone()), None)
+        .unwrap();
+    let readers = store.inbox_readers().unwrap();
+    let find = |q| {
+        readers
+            .pages()
+            .unwrap()
+            .list(None, View::Inbox, q, 0, 0..1, Arc::default())
+            .unwrap()
+            .rows
+            .remove(0)
+            .search_match
+            .unwrap()
+    };
+    let hit = find("cafe");
+    assert!(hit.text.contains("💥<b>prix</b> ₿ Café and café"));
+    assert!(!hit.text.contains(['\u{202e}', '\n', '\t', '\u{1e}']));
+    let utf16 = hit.text.encode_utf16().collect::<Vec<_>>();
+    assert!(utf16.len() <= 180);
+    let highlighted = hit
+        .highlights
+        .iter()
+        .map(|span| String::from_utf16(&utf16[span.start..span.start + span.length]).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(highlighted, ["Café", "café"]);
+    msg.body = format!("{} {}", "🪷".repeat(500), "alloy".repeat(600));
+    msg.unread = true;
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(&page(msg), None)
+        .unwrap();
+    let hit = find("alloy");
+    assert!(hit.text.contains("alloy") && hit.text.ends_with('…'));
+    assert_eq!(hit.highlights.len(), 1);
+    assert!(hit.text.encode_utf16().count() <= 180);
+    assert!(find("is:unread").text.encode_utf16().count() <= 180);
+}
+
+#[test]
+fn merged_search_paginates_before_attaching_same_id_passages_from_different_accounts() {
+    let (_dir, mut store) = fixture();
+    for account in ["work", "personal"] {
+        let mut msg = message("q1");
+        msg.account_id = account.into();
+        msg.body = format!("Only the {account} invoice.");
+        store
+            .mailbox_mut(account)
+            .unwrap()
+            .apply(&page(msg), None)
+            .unwrap();
+    }
+    let readers = store.inbox_readers().unwrap();
+    let pages = readers.pages().unwrap();
+    let find = |range, cancel| pages.list(None, View::Inbox, "invoice", 0, range, cancel);
+    assert!(matches!(
+        find(0..1, Arc::new(true.into())),
+        Err(Error::Cancelled)
+    ));
+    for (index, account) in ["personal", "work"].iter().enumerate() {
+        let page = find(index..index + 1, Arc::default()).unwrap();
+        assert_eq!(page.more, index == 0);
+        assert_eq!(page.rows.len(), 1);
+        let row = &page.rows[0];
+        assert_eq!(row.account_id, *account);
+        assert_eq!(
+            row.search_match.as_ref().unwrap().text,
+            format!("Only the {account} invoice.")
+        );
+    }
+    assert!(find(2..3, Arc::default()).unwrap().rows.is_empty());
+    assert!(find(0..1, Arc::default()).unwrap().more);
+}
+
+#[test]
+fn a_matching_provider_draft_does_not_replace_a_delivered_search_result() {
+    let (_dir, mut store) = fixture();
+    let mut first = message("q1");
+    first.body = "Invoice for May".into();
+    let mut draft = message("q2");
+    draft.folder = "drafts".into();
+    draft.body = "Invoice for May, private note".into();
+    let m = store.mailbox_mut("work").unwrap();
+    m.apply(&page(first), None).unwrap();
+    m.apply(&page(draft), None).unwrap();
+    let readers = store.inbox_readers().unwrap();
+    let search = |query| {
+        readers
+            .pages()
+            .unwrap()
+            .list(None, View::All, query, 0, 0..1, Arc::default())
+            .unwrap()
+            .rows
+            .remove(0)
+            .search_match
+            .unwrap()
+    };
+    let hit = search("invoice");
+    assert_eq!(hit.message_id, "q1");
+    assert!(!hit.earlier && !hit.text.contains("private"));
+    let hit = search("private");
+    assert_eq!(hit.folder, "drafts");
+    assert_eq!(hit.message_id, "q2");
+    assert!(!hit.earlier);
+}
+
+#[test]
+fn repetitive_mail_and_late_matches_never_require_scoring_every_occurrence() {
+    let (_dir, mut store) = fixture();
+    let mut note = message("q1");
+    note.body = format!("{} distantresult", "a ".repeat(524_288));
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(&page(note), None)
+        .unwrap();
+    let readers = store.inbox_readers().unwrap();
+    let search = |term| {
+        readers
+            .pages()
+            .unwrap()
+            .list(None, View::All, term, 0, 0..1, Arc::default())
+            .unwrap()
+            .rows
+            .remove(0)
+            .search_match
+            .unwrap()
+    };
+    let hit = search("a");
+    assert!(hit.highlights.len() > 1 && hit.text.encode_utf16().count() <= 180);
+    let hit = search("distantresult");
+    // Excerpt work is bounded. The FTS index still covers the entire message.
+    assert_eq!(hit.message_id, "q1");
+    assert!(hit.highlights.is_empty() && hit.text.encode_utf16().count() <= 180);
+}
+
+#[test]
+fn phrase_highlights_follow_prefix_and_column_rules_even_when_terms_overlap() {
+    let (_dir, mut store) = fixture();
+    let mut msg = message("q1");
+    msg.body = "order one. Fieldstone. Field notes, order two. Field NÓTES.".into();
+    msg.subject = "Field notes at noon".into();
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(&page(msg), None)
+        .unwrap();
+    let readers = store.inbox_readers().unwrap();
+    let find = |q| {
+        readers
+            .pages()
+            .unwrap()
+            .list(None, View::Inbox, q, 0, 0..1, Arc::default())
+            .unwrap()
+            .rows
+            .remove(0)
+            .search_match
+            .unwrap()
+    };
+    let hit = find("\"field not\" notes");
+    let units = hit.text.encode_utf16().collect::<Vec<_>>();
+    let marked = hit
+        .highlights
+        .iter()
+        .map(|span| String::from_utf16(&units[span.start..span.start + span.length]).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(marked, ["Field notes", "Field NÓTES"]);
+    let subject = find("subject:\"field not\"");
+    assert_eq!(subject.text, "Field notes at noon");
+    assert_eq!(
+        subject.highlights,
+        [spoke_store::MatchRange {
+            start: 0,
+            length: 11
+        }]
+    );
+}
+
+#[test]
+fn dense_bodies_share_the_page_budget_and_leave_room_for_subject_matches() {
+    let (_dir, mut store) = fixture();
+    let mut batch = Page::default();
+    for index in 0..60 {
+        let mut mail = message("q1");
+        mail.at = 1_790_000_000 + index;
+        mail.thread_id = format!("thread-{index:02}");
+        mail.id = format!("note-{index}");
+        mail.internet_id = format!("{}@example.test", mail.id);
+        if index < 10 {
+            mail.body = "b ".repeat(32768);
+            mail.subject = "Invoice".into();
+        } else {
+            mail.body = "Your invoice is ready".into();
+        }
+        batch.messages.push(mail);
+    }
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(&batch, None)
+        .unwrap();
+    let readers = store.inbox_readers().unwrap();
+    let page = readers
+        .pages()
+        .unwrap()
+        .list(None, View::Inbox, "invoice", 0, 0..60, Arc::default())
+        .unwrap();
+    assert_eq!(page.rows.len(), 60);
+    for (index, row) in page.rows.iter().enumerate() {
+        let hit = row.search_match.as_ref().unwrap();
+        let field = if index < 50 {
+            spoke_store::MatchField::Body
+        } else {
+            spoke_store::MatchField::Subject
+        };
+        assert_eq!(hit.field, field, "result {index}");
+        assert_eq!(hit.highlights.len(), 1);
+    }
+}
+
+#[test]
+fn passage_keeps_words_intact_and_handles_nulls_and_a_split_utf8_tail() {
+    let (_dir, mut store) = fixture();
+    let mut mail = message("q1");
+    let head = "Hi Alex,\0The first estimate for 400 copies of Field Notes is USD 800.";
+    mail.body = format!("{head}{}🔶", " ".repeat(65535 - head.len()));
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(&page(mail), None)
+        .unwrap();
+    let readers = store.inbox_readers().unwrap();
+    let page = readers
+        .pages()
+        .unwrap()
+        .list(None, View::All, "800", 0, 0..1, Arc::default())
+        .unwrap();
+    let hit = page.rows[0].search_match.as_ref().unwrap();
+    assert!(!hit.text.contains('\0'));
+    assert!(!hit.text.contains("…timate"));
+    assert!(hit.text.contains("USD 800"));
+    assert_eq!(hit.highlights.len(), 1);
 }

@@ -532,7 +532,8 @@ impl Engine {
                 // can never be hidden behind a newer change cursor.
                 let version = self.version.load(Ordering::Acquire);
                 let spoke_store::Matches {
-                    mut rows,
+                    rows,
+                    more,
                     incomplete,
                     offline,
                 } = reader.list(
@@ -540,18 +541,11 @@ impl Engine {
                     view.unwrap_or_default(),
                     query.as_deref().unwrap_or(""),
                     now(),
-                    offset + limit + 1,
+                    offset..offset + limit,
                     cancel.clone(),
                 )?;
                 check(&cancel)?;
-                rows.sort_unstable_by(|a, b| {
-                    b.at.cmp(&a.at)
-                        .then_with(|| a.account_id.cmp(&b.account_id))
-                        .then_with(|| a.thread_id.cmp(&b.thread_id))
-                });
-                let more = rows.len() > offset + limit;
-                let window = &rows[offset.min(rows.len())..(offset + limit).min(rows.len())];
-                let page = json!({"rows":window,"more":more,"incomplete":incomplete,"offline":offline,"version":version});
+                let page = json!({"rows":rows,"more":more,"incomplete":incomplete,"offline":offline,"version":version});
                 #[cfg(feature = "benchmark")]
                 let page = benchmark::list_times(page, requested, acquired);
                 return Ok(page);

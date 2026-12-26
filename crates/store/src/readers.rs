@@ -23,6 +23,7 @@ pub struct InboxRead<'a> {
 
 pub struct Matches {
     pub rows: Vec<Row>,
+    pub more: bool,
     pub incomplete: bool,
     pub offline: bool,
 }
@@ -162,25 +163,37 @@ impl InboxRead<'_> {
         view: View,
         query: &str,
         clock: i64,
-        limit: usize,
+        page: std::ops::Range<usize>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Matches> {
         let mut matches = Matches {
             rows: vec![],
+            more: false,
             incomplete: false,
             offline: false,
         };
-        let mut append = |m: &Mailbox| -> Result<()> {
+        let filter = Filter::for_query(query)?;
+        let limit = page
+            .end
+            .checked_add(1)
+            .filter(|&n| n <= i64::MAX as usize && page.start <= page.end)
+            .ok_or(Error::Invalid)?;
+        let accounts = match id {
+            Some(id) => vec![self.mailbox(id)?],
+            None => self.boxes.values().collect(),
+        };
+        let mut snapshots = Vec::new();
+        for &m in &accounts {
             if cancel.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            // Keep coverage flags, remote continuation and search results
-            // together. Release the snapshot before reading the next account.
+            // Hold each search snapshot through the global merge. The
+            // message behind a match can change while another account loads.
             let tx = m.db.unchecked_transaction()?;
             let (partial, disconnected) = m.status()?;
             matches.incomplete |= partial;
             matches.offline |= disconnected;
-            if !query.trim().is_empty()
+            if filter.is_some()
                 && let Some(search) = m.get::<serde_json::Value>("remoteSearch")?
                 && search["query"].as_str() == Some(query)
             {
@@ -192,17 +205,44 @@ impl InboxRead<'_> {
                 };
                 matches.incomplete |= limited || !search["next"].is_null();
             }
-            matches
-                .rows
-                .extend(m.list(view, query, clock, limit, cancel.clone())?);
-            tx.commit()?;
-            Ok(())
-        };
-        if let Some(id) = id {
-            append(self.mailbox(id)?)?;
-        } else {
-            for m in self.boxes.values() {
-                append(m)?;
+            matches.rows.extend(m.list_filtered(
+                view,
+                filter.as_ref(),
+                clock,
+                limit,
+                cancel.clone(),
+            )?);
+            if filter.is_some() {
+                snapshots.push(tx);
+            } else {
+                tx.commit()?;
+            }
+        }
+        matches.rows.sort_unstable_by(|a, b| {
+            b.at.cmp(&a.at)
+                .then_with(|| a.account_id.cmp(&b.account_id))
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+        });
+        matches.more = matches.rows.len() > page.end;
+        matches.rows.truncate(page.end);
+        matches.rows.drain(..page.start.min(matches.rows.len()));
+        if let Some(filter) = filter {
+            for (m, tx) in accounts.into_iter().zip(snapshots) {
+                if let Err(error) = m.add_excerpts(&mut matches.rows, &filter, &cancel) {
+                    if matches!(error, Error::Cancelled)
+                        || cancel.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        return Err(Error::Cancelled);
+                    }
+                    // Explanatory text is optional. Preserve the authoritative
+                    // result page, order and coverage if tokenization fails.
+                    for row in &mut matches.rows {
+                        if row.account_id == m.account.id {
+                            row.search_match = None;
+                        }
+                    }
+                }
+                tx.commit()?;
             }
         }
         Ok(matches)
@@ -250,6 +290,50 @@ mod tests {
         assert_eq!(page.get::<i64>("marker").unwrap(), Some(1));
         snapshot.commit().unwrap();
         assert_eq!(page.get::<i64>("marker").unwrap(), Some(2));
+    }
+
+    #[test]
+    fn tokenizer_failure_preserves_results_and_does_not_swallow_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = store(&dir);
+        let mail = spoke_model::Message {
+            id: "note".into(),
+            thread_id: "quote".into(),
+            internet_id: "note@example.test".into(),
+            account_id: "work".into(),
+            body: "A local estimate".into(),
+            folder: "inbox".into(),
+            ..Default::default()
+        };
+        app.mailbox_mut("work")
+            .unwrap()
+            .apply(
+                &spoke_model::Page {
+                    messages: vec![mail],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let readers = app.inbox_readers().unwrap();
+        let pages = readers.pages().unwrap();
+        let search = |cancel| pages.list(None, View::Inbox, "estimate", 0, 0..10, cancel);
+        let mut expected = search(Arc::default()).unwrap();
+        assert!(expected.rows[0].search_match.take().is_some());
+        pages
+            .mailbox("work")
+            .unwrap()
+            .db
+            .execute_batch("PRAGMA query_only=OFF; DROP TABLE temp.terms; PRAGMA query_only=ON;")
+            .unwrap();
+        let actual = search(Arc::default()).unwrap();
+        assert_eq!(actual.rows, expected.rows);
+        assert_eq!(actual.more, expected.more);
+        assert_eq!(actual.incomplete, expected.incomplete);
+        assert!(matches!(
+            search(Arc::new(true.into())),
+            Err(Error::Cancelled)
+        ));
     }
 
     #[test]

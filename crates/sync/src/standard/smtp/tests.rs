@@ -38,6 +38,7 @@ struct Server {
     /// Splits replies across reads, even within a status code or CRLF.
     read_limit: Option<usize>,
     fail_final_flush: bool,
+    closed_before_dot: bool,
 }
 
 impl Server {
@@ -86,6 +87,18 @@ impl Server {
 
     fn heard_nothing(&self) -> bool {
         self.commands.is_empty() && self.partial.is_empty()
+    }
+}
+
+impl SubmissionStream for &mut Server {
+    fn read_state(&mut self) -> Result<ReadState> {
+        Ok(if !self.unread.is_empty() {
+            ReadState::Pending
+        } else if self.closed_before_dot && self.in_message && !self.partial.is_empty() {
+            ReadState::Closed
+        } else {
+            ReadState::Idle
+        })
     }
 }
 
@@ -617,6 +630,60 @@ fn a_broken_connection_is_uncertain_from_the_final_dot_on() {
     server.breaks_after = Some("Goodbye\r\n.\r\n");
     assert_eq!(send(&mut server, &draft()), Ok(()));
     assert_eq!(server.commands.last().unwrap(), "DATA");
+}
+
+#[test]
+fn conflicting_final_replies_do_not_authorize_a_retry_or_confirm_delivery() {
+    for reply in ["451 later\r\n250 queued\r\n", "250 queued\r\n550 no\r\n"] {
+        for hangs_up in [false, true] {
+            for chunk in [1, 2, reply.find('\n').unwrap() + 1, reply.len()] {
+                let mut server = Server::accepting(reply);
+                server.hangs_up = hangs_up;
+                server.read_limit = Some(chunk);
+                assert_eq!(send(&mut server, &draft()), Err(Error::Ambiguous));
+                assert_eq!(server.messages.len(), 1);
+                assert_eq!(server.commands.last().unwrap(), "DATA");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fragmented_early_reply_cannot_confirm_a_later_message() {
+    for hangs_up in [false, true] {
+        let early = format!("{GO}{OK}");
+        let mut server = Server::new(&[HELLO, SIGNED_IN, OK, OK, OK, OK, OK, &early]);
+        server.read_limit = Some(1);
+        server.hangs_up = hangs_up;
+        assert_eq!(send(&mut server, &draft()), Err(Error::Protocol));
+        assert!(server.messages.is_empty() && server.partial.is_empty());
+    }
+}
+
+#[test]
+fn an_early_refusal_retains_its_reason_and_stops_before_the_dot() {
+    for (reply, expected) in [
+        ("421 shutdown\r\n", Error::Server),
+        ("552 too large\r\n", Error::TooLarge),
+    ] {
+        for read_limit in [None, Some(1)] {
+            let early = format!("{GO}{reply}");
+            let mut server = Server::new(&[HELLO, SIGNED_IN, OK, OK, OK, OK, OK, &early]);
+            server.read_limit = read_limit;
+            assert_eq!(send(&mut server, &draft()), Err(expected));
+            assert!(server.messages.is_empty() && server.partial.is_empty());
+            assert_eq!(server.commands.last().unwrap(), "DATA");
+        }
+    }
+}
+
+#[test]
+fn a_known_close_during_data_is_safe_to_retry() {
+    let mut server = Server::accepting(OK);
+    server.closed_before_dot = true;
+    assert_eq!(send(&mut server, &draft()), Err(Error::Offline));
+    assert!(server.messages.is_empty());
+    assert!(server.partial.ends_with(b"Goodbye\r\n"));
 }
 
 #[test]

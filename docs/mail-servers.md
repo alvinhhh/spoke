@@ -21,6 +21,12 @@ Use Google or Microsoft sign-in for Gmail and Outlook. The development builds st
 
 Use the provider’s instructions for custom ports. **TLS** starts encryption immediately. **STARTTLS** requires a successful upgrade on the same connection before sign-in. Spoke verifies the server certificate and host name in either mode. If the upgrade fails, Spoke closes the connection. Check the name, port and encryption mode with the provider if a connection fails. Stop if the certificate is invalid.
 
+## If the connection drops while sending
+
+SMTP confirms acceptance with a [final reply after the message body](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.2.5). An interruption before Spoke starts writing the final dot cannot complete the message. Once that dot is on its way, a missing or unreadable reply leaves delivery uncertain. Spoke also checks for conflicting replies already received on the connection. It cannot detect an extra answer still in transit.
+
+If Spoke shows **Delivery uncertain**, check the sending account's Sent folder and refresh before deciding whether to send again. Some SMTP services do not save a Sent copy. An empty folder alone cannot confirm a failure.
+
 ## Suggested servers
 
 These are documented settings, checked on 26 December 2026. The [verification matrix](verification.md) covers tests with synthetic mail. Access can vary by plan, region and administrator policy. A dash means Spoke leaves the POP3 host blank.

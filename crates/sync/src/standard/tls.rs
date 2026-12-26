@@ -149,6 +149,76 @@ impl Write for Socket {
 pub(super) type Secure = StreamOwned<ClientConnection, Socket>;
 pub(super) type Upgrade = fn(&mut Socket) -> Result<()>;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReadState {
+    Idle,
+    Pending,
+    Closed,
+}
+
+/// Inspect plaintext and any complete records already at the socket. TLS
+/// tickets and a peer closing after a valid reply are not another answer.
+/// This connection belongs to one operation and is never shared.
+pub(super) fn read_state(io: &mut Secure) -> Result<ReadState> {
+    let (conn, socket) = (&mut io.conn, &mut io.sock);
+    socket
+        .stream
+        .set_nonblocking(true)
+        .map_err(|_| Error::Offline)?;
+    let mut inspect = || {
+        // Bound a burst of control records and charge the normal read budget.
+        let mut left = socket.budget.min(64 * 1024);
+        loop {
+            let state = conn.process_new_packets().map_err(|_| Error::Protocol)?;
+            if state.plaintext_bytes_to_read() > 0 {
+                return Ok(ReadState::Pending);
+            }
+            if state.peer_has_closed() {
+                return Ok(ReadState::Closed);
+            }
+            if left == 0 {
+                return Err(Error::Protocol);
+            }
+            let mut available = Read::by_ref(&mut socket.stream).take(left as u64);
+            match conn.read_tls(&mut available) {
+                Ok(0) => return Ok(ReadState::Closed),
+                Ok(n) => {
+                    left -= n;
+                    socket.budget -= n;
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::Interrupted
+                        && socket.timeout(socket.deadline).is_ok() =>
+                {
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(if socket.timeout(socket.deadline).is_ok() {
+                        ReadState::Idle
+                    } else {
+                        ReadState::Closed
+                    });
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return Ok(ReadState::Closed);
+                }
+                Err(_) => return Err(Error::Offline),
+            }
+        }
+    };
+    let result = inspect();
+    socket
+        .stream
+        .set_nonblocking(false)
+        .map_err(|_| Error::Offline)?;
+    result
+}
+
 pub(super) fn open(
     host: &str,
     port: u16,

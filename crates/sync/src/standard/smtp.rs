@@ -4,6 +4,7 @@
 //! which has its own timeouts. Every command waits for its reply and nothing is
 //! repeated. Any error but `Ambiguous` means that the server did not take the message.
 
+use super::tls::ReadState;
 use crate::{DeliveryOptions, Error, Result, mime, outgoing_with_options};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use spoke_model::{Account, Draft, Message};
@@ -30,6 +31,7 @@ pub(super) fn start_tls<S: Read + Write>(io: &mut S) -> Result<()> {
     // which fails if someone added text there.
     let mut session = Session {
         io: BufReader::with_capacity(1, io),
+        in_data: false,
     };
     session.expect(&[b"220"])?;
     let hello = session.hello()?;
@@ -51,10 +53,21 @@ pub(super) fn probe<S: Read + Write>(
     session.finish(result)
 }
 
+pub(super) trait SubmissionStream: Read + Write {
+    /// Check for a second answer without waiting for the server to send one.
+    fn read_state(&mut self) -> Result<ReadState>;
+}
+
+impl SubmissionStream for super::tls::Secure {
+    fn read_state(&mut self) -> Result<ReadState> {
+        super::tls::read_state(self)
+    }
+}
+
 /// Submits once, to every recipient or to none. After `Ambiguous` the message may be on
 /// its way. Local checks come first, so a draft that fails them sends nothing.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn submit<S: Read + Write>(
+pub(super) fn submit<S: SubmissionStream>(
     io: S,
     username: &str,
     secret: &str,
@@ -161,12 +174,14 @@ fn dotted(message: &[u8]) -> Result<Vec<u8>> {
 
 struct Session<S> {
     io: BufReader<S>,
+    in_data: bool,
 }
 
 impl<S: Read + Write> Session<S> {
     fn new(io: S) -> Self {
         Self {
             io: BufReader::new(io),
+            in_data: false,
         }
     }
 
@@ -199,7 +214,10 @@ impl<S: Read + Write> Session<S> {
         Ok(String::from_utf8_lossy(&reply).into_owned())
     }
 
-    fn deliver(&mut self, hello: &str, mail: &Submission<'_>) -> Result<()> {
+    fn deliver(&mut self, hello: &str, mail: &Submission<'_>) -> Result<()>
+    where
+        S: SubmissionStream,
+    {
         let mut size = String::new();
         if let Some(mut values) = extension(hello, "SIZE") {
             // Zero or no number means that the server does not name its limit.
@@ -218,24 +236,59 @@ impl<S: Read + Write> Session<S> {
             self.expect(&[b"250", b"251"]).map_err(rejected)?;
         }
         self.command(b"DATA\r\n", b"354").map_err(rejected)?;
-        // Servers have to drop a message that breaks off before its final dot.
+        // An early reply can be split across reads or TLS records. It cannot
+        // be the answer to a final dot we have not written yet.
+        self.in_data = true;
+        self.check_data()?;
         self.send(&mail.data)?;
+        self.check_data()?;
         // Once the dot is on its way, only a refusal shows that they did not take it.
-        self.send(b".\r\n")
-            .and_then(|()| self.expect(&[b"250"]))
+        self.send(b".\r\n").map_err(|_| Error::Ambiguous)?;
+        self.in_data = false;
+        let result = self
+            .expect(&[b"250"])
             .map(drop)
             .map_err(|e| match rejected(e) {
                 e @ (Error::Unauthorized | Error::Invalid | Error::TooLarge | Error::Server) => e,
                 _ => Error::Ambiguous,
-            })
+            });
+        // Even a temporary refusal must not authorize a retry if another
+        // answer is already queued. There is no next command to answer.
+        if result != Err(Error::Ambiguous)
+            && !matches!(
+                self.io.get_mut().read_state(),
+                Ok(ReadState::Idle | ReadState::Closed)
+            )
+        {
+            return Err(Error::Ambiguous);
+        }
+        result
+    }
+
+    fn check_data(&mut self) -> Result<()>
+    where
+        S: SubmissionStream,
+    {
+        if self.io.buffer().is_empty() {
+            match self.io.get_mut().read_state()? {
+                ReadState::Idle => return Ok(()),
+                ReadState::Closed => return Err(Error::Offline),
+                ReadState::Pending => {}
+            }
+        }
+        // A shutdown (421) or size limit (552) can arrive during DATA.
+        // The server may refuse now but cannot yet have accepted the mail.
+        self.expect(&[]).map(drop).map_err(rejected)
     }
 
     /// Ends an intact conversation. The outcome is settled, so a failure here is ignored.
     fn finish(mut self, result: Result<()>) -> Result<()> {
-        if !matches!(
-            result,
-            Err(Error::Offline | Error::Protocol | Error::Ambiguous)
-        ) {
+        if !self.in_data
+            && !matches!(
+                result,
+                Err(Error::Offline | Error::Protocol | Error::Ambiguous)
+            )
+        {
             let _ = self.send(b"QUIT\r\n");
         }
         result
@@ -257,7 +310,10 @@ impl<S: Read + Write> Session<S> {
         let reply = self.reply()?;
         // We never pipeline. Reject a second buffered answer before deciding the
         // outcome, even after the final dot where a failed QUIT would be ignored.
-        if !self.io.buffer().is_empty() {
+        // A refusal immediately after 354 is handled by check_data before
+        // the first byte of the message, even if both lines share a read.
+        let entering_data = reply.starts_with(b"354") && codes.contains(&b"354");
+        if !entering_data && !self.io.buffer().is_empty() {
             return Err(Error::Protocol);
         }
         let status = enhanced_status(&reply)?;

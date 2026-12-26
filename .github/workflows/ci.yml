@@ -134,6 +134,7 @@ jobs:
             ${{ runner.temp }}/sample-windows/reopened-draft.png
             ${{ runner.temp }}/sample-windows/conversation.png
             ${{ runner.temp }}/sample-windows/split.png
+            ${{ runner.temp }}/sample-windows/link-review.png
             ${{ runner.temp }}/sample-windows/matched-price.png
             ${{ runner.temp }}/sample-windows/earlier-match.png
           if-no-files-found: error

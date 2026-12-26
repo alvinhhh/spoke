@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 
 namespace Spoke;
 
-public enum MatchField { Body, Subject, Sender, Recipients, Filename }
+public enum MatchField { Body, Subject, Sender, Recipients, Filename, Provider }
 
 // Offsets count UTF-16 code units in SearchMatch.Text.
 public readonly record struct MatchRange([property: JsonRequired] int Start, [property: JsonRequired] int Length);
@@ -22,7 +22,7 @@ public sealed record SearchMatch([property: JsonRequired] string MessageId, [pro
     };
 
     // A filter such as is:unread finds the latest message without a passage. The row then says everything already.
-    [JsonIgnore] public bool Informative => Highlights.Length > 0 || Earlier || Folder != "inbox";
+    [JsonIgnore] public bool Informative => Field == MatchField.Provider || Highlights.Length > 0 || Earlier || Folder != "inbox";
 
     // Every page brings a new array. A refresh must not take the same match for a changed row.
     public bool Equals(SearchMatch? other) => other is not null &&
@@ -85,7 +85,7 @@ public sealed record SearchMatch([property: JsonRequired] string MessageId, [pro
     {
         var pieces = new string[2 * limit + 1];
         Array.Fill(pieces, "");
-        int end = 0, count = Valid() ? Math.Min(limit, Highlights.Length) : 0;
+        int end = 0, count = Field != MatchField.Provider && Valid() ? Math.Min(limit, Highlights.Length) : 0;
         for (int i = 0; i < count; i++)
         {
             var (start, length) = Highlights[i];

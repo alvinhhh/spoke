@@ -28,7 +28,8 @@ internal sealed partial class Workspace
     {
         private const int Batch = 20;
         private readonly Workspace app;
-        private readonly Button more = new() { Style = Theme.Get<Style>(Theme.Subtle), Margin = new(-12, 0, 0, 0) };
+        private Button? more;
+        private string? summary;
 
         // Oldest first, with or without a row.
         public Message[] Earlier { get; private set; } = [];
@@ -45,13 +46,19 @@ internal sealed partial class Workspace
                 Toggle.Expanded = !Toggle.Expanded;
                 Reveal(Batch);
             };
-            more.Click += (_, _) =>
+        }
+
+        private Button MoreButton()
+        {
+            var button = new Button { Style = Theme.Get<Style>(Theme.Subtle), Margin = new(-12, 0, 0, 0) };
+            button.Click += (_, _) =>
             {
-                bool focused = more.FocusState != FocusState.Unfocused;
+                bool focused = button.FocusState != FocusState.Unfocused;
                 Reveal(Rows.Length + Batch);
                 // After the last batch the button is gone, and the oldest message is in its place.
-                if (focused && !Children.Contains(more) && Rows is [{ Fold: Disclosure first }, ..]) app.Enter(first);
+                if (focused && !Children.Contains(button) && Rows is [{ Fold: Disclosure first }, ..]) app.Enter(first);
             };
+            return button;
         }
 
         // Rows that are out stay out, also when older mail arrives above them.
@@ -85,7 +92,12 @@ internal sealed partial class Workspace
             int hidden = Toggle.Expanded ? Math.Max(0, Earlier.Length - count) : Earlier.Length;
             var label = Earlier.Length == 1 ? "1 earlier message" : $"{Earlier.Length} earlier messages";
             var inside = Inside(Earlier);
-            Toggle.Show(inside.Length == 0 ? Theme.Text(label) : Line(Theme.Text(label), Note(inside)), Spoken(label, inside));
+            string spoken = Spoken(label, inside);
+            if (summary != spoken)
+            {
+                Toggle.Show(inside.Length == 0 ? Theme.Text(label) : Line(Theme.Text(label), Note(inside)), spoken);
+                summary = spoken;
+            }
 
             var next = new List<UIElement> { Toggle };
             if (!Toggle.Expanded)
@@ -97,6 +109,7 @@ internal sealed partial class Workspace
             {
                 label = $"Show {Math.Min(Batch, hidden)} more";
                 inside = string.Join(" · ", new[] { $"{hidden} not shown", Inside(Earlier[..hidden]) }.Where(s => s.Length > 0));
+                more ??= MoreButton();
                 more.Content = Line(Theme.Text(label), Note(inside));
                 AutomationProperties.SetName(more, Spoken(label, inside));
                 next.Add(more);
@@ -105,12 +118,7 @@ internal sealed partial class Workspace
             foreach (var message in Earlier[hidden..])
             {
                 if (!rows.TryGetValue(message.Id, out var row)) row = app.Folded(message);
-                else if (!Same(row.Message, message))
-                {
-                    // The button stays, and with it the keyboard focus.
-                    row.Message = message;
-                    app.Draw(row);
-                }
+                else if (!Same(row.Message, message)) app.RefreshFolded(row, message);
                 app.LinkMessages(row, message == match ? ReadingLink.Earlier : ReadingLink.None);
                 next.Add(row);
             }
@@ -209,16 +217,38 @@ internal sealed partial class Workspace
         return row;
     }
 
-    // Closed, an older message is two lines. Open, it reads like the newest one. The button itself stays through both.
-    private void Draw(Letter row)
+    private static bool SameDetails(Message previous, Message current)
+    {
+        // A load action and its errors belong to one version of an incomplete message.
+        if (previous.Revision != current.Revision && current.Labels.Contains("spoke:body-unavailable")) return false;
+        static IEnumerable<string> Labels(Message message) =>
+            message.Labels.Where(label => label is not ("UNREAD" or "STARRED"));
+        return Same(previous with
+        {
+            Revision = current.Revision, Unread = current.Unread, Starred = current.Starred, Labels = current.Labels
+        }, current) && Labels(previous).SequenceEqual(Labels(current));
+    }
+
+    private void RefreshFolded(Letter row, Message message)
+    {
+        var keepDetails = row.Fold is { Expanded: true } && SameDetails(row.Message, message);
+        row.Message = message;
+        Draw(row, keepDetails);
+    }
+
+    // Refreshing a timestamp or flag must not remove focused controls in the body.
+    private void Draw(Letter row, bool keepDetails = false)
     {
         if (row.Fold is not Disclosure fold) return;
         var message = row.Message;
-        row.Body = null;
-        row.Highlight = null;
-        // Leave the navigation beside the heading even when the message folds away.
-        int keep = row.Navigation == null ? 1 : 2;
-        while (row.Children.Count > keep) row.Children.RemoveAt(row.Children.Count - 1);
+        if (!keepDetails)
+        {
+            row.Body = null;
+            row.Highlight = null;
+            // Leave the navigation beside the heading even when the message folds away.
+            int keep = row.Navigation == null ? 1 : 2;
+            while (row.Children.Count > keep) row.Children.RemoveAt(row.Children.Count - 1);
+        }
         var time = (message.Unread ? "Unread · " : "") + Soon(message.At);
         var spoken = new List<string> { fold.Expanded ? Sender(message) : Flat(message.SenderName) is { Length: > 0 } name ? name : message.From };
         if (message.Unread) spoken.Add("Unread");
@@ -230,7 +260,8 @@ internal sealed partial class Workspace
             // The button is the heading already.
             AutomationProperties.SetHeadingLevel(head.Children[0], AutomationHeadingLevel.None);
             fold.Show(head, string.Join(", ", spoken));
-            foreach (var part in Details(row)) row.Children.Add(part);
+            if (!keepDetails)
+                foreach (var part in Details(row)) row.Children.Add(part);
             return;
         }
 

@@ -241,6 +241,19 @@ public sealed class SpokeTestWindow
         });
     }
 
+    public bool FocusedButton(string label)
+    {
+        return Try(delegate
+        {
+            var button = Focused();
+            if (button == null) return false;
+            if (Equals(button.GetCurrentPropertyValue(ControlType), Button) && Visible(button)
+                && Equals(button.GetCurrentPropertyValue(Name), label)) return true;
+            Problem = FocusReport(button, label);
+            return false;
+        });
+    }
+
     public bool FocusedQuote(bool closeSearch, params string[] parts)
     {
         return Try(delegate

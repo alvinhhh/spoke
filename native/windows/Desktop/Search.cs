@@ -11,6 +11,9 @@ internal sealed partial class Workspace
     private readonly AutoSuggestBox search = new() { PlaceholderText = "Search all mail", UpdateTextOnSelect = false };
     private readonly MenuFlyout searches = new();
     private QuerySlot online => results.Provider;
+    private ProviderSearch? providerSearch;
+    private Button findMore = null!;
+    private bool providerBusy;
     private Dictionary<string, string> saved = [];
     private bool searching, settingQuery;
     private bool composing;
@@ -70,7 +73,7 @@ internal sealed partial class Workspace
             {
                 if (saved.TryGetValue(name, out var query)) await Run(() => Find(query));
             }
-            else await Run(SearchProvider);
+            else await Run(() => SearchProvider(moreOnly: false));
         };
         var filter = IconButton("\uE71C", "Search filters");
         filter.Flyout = searches;
@@ -147,7 +150,6 @@ internal sealed partial class Workspace
         var scope = SearchMailbox;
         if (!await ShowSearch() || scope != SearchMailbox) return;
         online.Cancel();
-        SetNote(providerNote, "");
         search.ItemsSource = null;
         composing = false;
         settingQuery = true;
@@ -262,41 +264,72 @@ internal sealed partial class Workspace
             files.IsChecked == true, unread.IsChecked == true, starred.IsChecked == true).ToQuery());
     }
 
-    // Enter asks Google or Microsoft for older matches. Typing alone never leaves the device.
-    private async Task SearchProvider()
+    private void ShowProviderProgress()
     {
-        if (composing) return;
+        var progress = providerSearch;
+        bool moreOnline = progress?.More == true;
+        if (!moreOnline && findMore.Visibility == Visibility.Visible && HasFocus(findMore))
+            search.Focus(FocusState.Keyboard);
+        findMore.Visibility = Shown(moreOnline);
+        if (progress == null || providerBusy)
+        {
+            SetNote(providerNote, providerBusy ? "Searching the server…" : "");
+            return;
+        }
+        var notes = progress.Errors.ToList();
+        if (Scope.Any(a => a.Standard)) notes.Add("IMAP and POP3 mailboxes are searched on this device only.");
+        if (progress.Limited) notes.Add("The server couldn’t return all results for this search.");
+        SetNote(providerNote, string.Join("\n", notes));
+    }
+
+    // Only Enter starts an online search. Typing and local paging stay on this device.
+    private async Task SearchProvider(bool moreOnly)
+    {
+        if (!searching || composing || providerBusy) return;
         PrepareResults();
+        if (moreOnly && providerSearch?.More != true) return;
         var query = Query;
-        var source = online.Start();
-        bool Current() => online.Active(source) && searching && results.Matches(mail, accounts, AccountId, Query);
-        using var canceled = source.Token.Register(() => SetNote(providerNote, ""));
-        var scope = Scope.ToArray();
-        var problems = new List<string>();
-        try
+        if (query == "" || !Scope.Any(a => a.SearchesOnline))
         {
             await Load(focus: true);
-            if (!Current()) return;
-            if (query == "" || !scope.Any(a => a.SearchesOnline)) return;
-            if (scope.Any(a => a.Standard)) problems.Add("IMAP and POP3 mailboxes are searched on this device only.");
-            SetNote(providerNote, "Searching the server…");
-            foreach (var account in scope.Where(a => a.SearchesOnline))
-                try
-                {
-                    if (!Current()) return;
-                    var token = await auth.Token(account, source.Token);
-                    if (!Current()) return;
-                    var page = await mail.RemoteSearch(account.Id, token, query, source.Token);
-                    if (!Current()) return;
-                    if (page.Changed > 0) await Load();
-                    if (page.More) problems.Add($"{account.Email}: only the first results are shown. Add a word or filter to narrow them.");
-                }
-                catch (MailException e) { problems.Add($"{account.Email}: {e.Message}"); }
+            return;
+        }
+        bool first = providerSearch?.Pending != true;
+        if (first) providerSearch = new(query, Scope);
+        var progress = providerSearch!;
+        var source = online.Start();
+        long generation = results.Generation;
+        bool Current() => online.Active(source) && !closing && searching && !composing &&
+            progress == providerSearch && results.Matches(mail, accounts, AccountId, Query);
+        async Task<SyncPage> FetchPage(Account account, string text)
+        {
+            var token = await auth.Token(account, source.Token);
+            if (!Current()) throw new OperationCanceledException();
+            return await mail.RemoteSearch(account.Id, token, text, source.Token);
+        }
+        providerBusy = true;
+        ShowProviderProgress();
+        using var canceled = source.Token.Register(() =>
+        {
+            providerBusy = false;
+            if (!closing && searching && generation == results.Generation)
+                ShowProviderProgress();
+            else SetNote(providerNote, "");
+        });
+        try
+        {
+            if (!moreOnly) await Load(focus: first);
+            await progress.Advance(moreOnly, FetchPage, Current, changed =>
+                pages.RefreshWhenIdle(Current, () => Load(added: changed)));
         }
         catch (Exception) when (!Current()) { }
         finally
         {
-            if (Current()) SetNote(providerNote, string.Join("\n", problems));
+            if (online.Active(source))
+            {
+                providerBusy = false;
+                if (Current()) ShowProviderProgress();
+            }
             online.Finish(source);
         }
     }

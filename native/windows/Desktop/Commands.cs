@@ -211,8 +211,8 @@ internal sealed partial class Workspace
             if (composer.Account.Sample) commands.Insert(2, ("Ask a model…", "Ctrl+Shift+M", AskModel));
             commands.Insert(2, ("Read receipt and tracked image", "", Do(composer.ShowChoices)));
         }
-        else if (MailShown && DraftConversation(rows) != null)
-            commands.Insert(1, ("Open draft", "", OpenConversationDraft));
+        else if (DraftCommand(rows) is { } open)
+            commands.Insert(1, ("Open draft", "", open));
         commands.AddRange(Places.Select(p => ("Go to " + p.Name, "", (Func<Task>)(() => Go(p)))));
         var filter = Input("Find a command");
         var choices = new ListView { MaxHeight = 360 };

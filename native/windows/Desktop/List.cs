@@ -122,6 +122,10 @@ internal sealed partial class Workspace
             notes.Children.Add(note);
         }
 
+        findMore = Action("Find more online", () => SearchProvider(moreOnly: true), quiet: true);
+        findMore.Visibility = Visibility.Collapsed;
+        notes.Children.Add(findMore);
+
         AutomationProperties.SetName(list, "Conversations");
         list.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => listInput++), true);
         list.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, _) => listInput++), true);
@@ -335,6 +339,8 @@ internal sealed partial class Workspace
         nextOffset = 0;
         more.Visibility = Visibility.Collapsed;
         SetNote(coverage, "");
+        providerSearch = null;
+        findMore.Visibility = Visibility.Collapsed;
         SetNote(providerNote, "");
         // Reload can add a mailbox while a message from another account is open.
         bool keepOpen = !reset && mailboxChanged && detail && !panes && shown is Entry entry && Scope.Any(a => a.Id == entry.Key.Account);
@@ -357,7 +363,7 @@ internal sealed partial class Workspace
             () => Load(append: true));
     }
 
-    private async Task<bool> Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null, bool focus = false)
+    private async Task<bool> Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null, bool focus = false, int added = 0)
     {
         if (closing || mail == null) return false;
         bool replaced = PrepareResults(reset);
@@ -391,7 +397,8 @@ internal sealed partial class Workspace
             if (MailShown) Title = current.Name + " - Spoke";
             if (today != DateTime.Today) archived = null;
             today = DateTime.Today;
-            int offset = append ? nextOffset : 0, count = append ? 50 : Math.Max(50, nextOffset);
+            // New server hits can sort above the selection. Keep the rows already in view.
+            int offset = append ? nextOffset : 0, count = append ? 50 : Math.Max(50, nextOffset + added);
             var (entries, older, page) = await Fetch(current, query, count, offset, source.Token);
             if (!Current()) return false;
             nextOffset = offset + entries.Count;
@@ -519,8 +526,10 @@ internal sealed partial class Workspace
                 var time = at is DateTime sent ? Timeline.Time(sent, today, culture) : "";
                 var match = row.SearchMatch is { Informative: true } found ? found : null;
                 // A passage from the latest message takes the place of its preview. An older one goes below it.
+                var preview = match is { Earlier: false } ? "" : Flat(row.Preview);
+                if (match is { Field: MatchField.Provider, Earlier: true } && preview == Flat(match.Text)) preview = "";
                 entries.Add(new(row, (row.AccountId, row.ThreadId), row.Key, heading, Flat(row.Sender),
-                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject), match is { Earlier: false } ? "" : Flat(row.Preview), time,
+                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject), preview, time,
                     row.Unread, row.Starred, row.HasAttachments, Match: match, Context: match?.Context(today, culture) ?? ""));
             }
         } while (page.More && page.Rows.Length > 0 && entries.Count < count);
@@ -542,11 +551,16 @@ internal sealed partial class Workspace
     {
         var parts = new List<string>();
         if (page?.Offline == true) parts.Add("Offline.");
-        if (page?.Incomplete == true) parts.Add(Query == "" ? "Older mail is still loading." : "Search results may be incomplete.");
+        bool partial = providerSearch?.IncompleteAfter(page?.Incomplete) ?? (page?.Incomplete == true);
+        if (partial && providerSearch?.Pending != true && providerSearch?.Limited != true)
+            parts.Add(Query == "" ? "Older mail is still loading." : "Search results may be incomplete.");
         if (!Rows.Any()) parts.Add(kind switch
         {
             Kind.Drafts => "No drafts.", Kind.Outbox => "Nothing is waiting to send.", Kind.Reminders => "No reminders.",
-            _ => Query == "" ? "Nothing here." : "No matches on this device." + (Scope.Any(a => a.SearchesOnline) ? " Press Enter to search the server." : "")
+            _ when Query == "" => "Nothing here.",
+            _ when providerSearch == null && Scope.Any(a => a.SearchesOnline) => "No matches on this device. Press Enter to search the server.",
+            _ when providerSearch != null && !partial && page?.Offline != true => "No matches.",
+            _ => "No matches on this device."
         });
         else if (kind == Kind.Outbox) parts.Add("Kept on this device only. Messages leave while Spoke is open and online.");
         return string.Join(' ', parts);
@@ -591,7 +605,10 @@ internal sealed partial class Workspace
     private void Merge(IEnumerable<Entry> entries, ThreadKey[]? restore = null, bool keepFocus = true, bool tryRealized = false,
         bool followRestore = true, bool checkPage = false)
     {
-        var next = checkPage && entries is IReadOnlyList<Entry> page && SamePage(page) ? null
+        bool unchanged = checkPage && entries is IReadOnlyList<Entry> page && SamePage(page);
+        // A confirmed single-pane preview needs no changes to selection or focus.
+        if (unchanged && restore == null) return;
+        var next = unchanged ? null
             : entries.DistinctBy(e => e.Key).GroupBy(e => e.Heading).Select(g => new Day(g.Key, g)).ToArray();
         // A fresh single-pane result has no row to preserve or select.
         if (next != null && days.Count == 0 && restore == null && !panes)
@@ -863,7 +880,12 @@ internal sealed partial class Workspace
         }
         var rows = Targets;
         var item = ForRows(rows);
-        if (rows.Length == 1) Add(item("Open", () => OpenEntry(row), "Enter"));
+        if (rows.Length == 1)
+        {
+            var open = item("Open", () => OpenEntry(row), "Enter");
+            if (DraftCommand(rows) is { } draft) Add(open, item("Open draft", draft));
+            else Add(open);
+        }
         if (rows.All(r => r.Source is DraftRow)) Add(item(rows.Length == 1 ? "Discard draft" : "Discard drafts", Trash, "Delete"));
         if (rows is [{ Source: Reminder }]) Add(item("Dismiss reminder", DismissReminder));
         if (rows.All(r => r.Thread == null)) return flyout;

@@ -13,6 +13,14 @@ use std::{
 // About 1.5 MiB with the bundled 4 KiB pages. Leave headroom for incoming
 // pages while a checkpoint runs, below SQLite's 1,000-frame safety net.
 const BATCH: u32 = 384;
+const NEAR_LIMIT: u32 = 768;
+
+fn needs_checkpoint(frames: u32, copied: u32) -> bool {
+    // SQLite counts the whole log for automatic checkpoints. A reader
+    // can keep a copied prefix alive while another page adds a short tail.
+    let pending = frames.saturating_sub(copied);
+    pending >= BATCH || (frames >= NEAR_LIMIT && pending > 0)
+}
 
 enum Request {
     Page,
@@ -36,6 +44,7 @@ pub(super) struct Observations {
     failed: u64,
     elapsed_ns: u64,
     max_ns: u64,
+    short_tail: u64,
 }
 
 #[cfg(any(test, feature = "benchmark"))]
@@ -95,7 +104,7 @@ impl Worker {
                     let Some((frames, copied)) = crate::wal_progress(&db) else {
                         continue;
                     };
-                    if frames - copied >= BATCH {
+                    if needs_checkpoint(frames, copied) {
                         // PASSIVE does not wait on other writers or long-lived reads.
                         // A busy/partial checkpoint can be retried on the next page.
                         #[cfg(any(test, feature = "benchmark"))]
@@ -113,6 +122,9 @@ impl Worker {
                             let elapsed = start.elapsed();
                             if let Ok(mut batch) = results.lock() {
                                 batch.record(outcome, elapsed);
+                                if frames - copied < BATCH {
+                                    batch.short_tail += 1;
+                                }
                             }
                         }
                         #[cfg(not(any(test, feature = "benchmark")))]
@@ -242,11 +254,7 @@ mod tests {
         assert!(!path.exists(), "maintenance must not recreate a mailbox");
     }
 
-    #[test]
-    fn a_reader_can_keep_its_snapshot_until_a_later_page_wakes_the_worker() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(dir.path(), &[33; 32]).unwrap();
-        store.register(account()).unwrap();
+    fn read_connection(store: &Store) -> Connection {
         let path = store
             .path(&store.mailbox("work").unwrap().generation)
             .unwrap();
@@ -258,7 +266,78 @@ mod tests {
                 })
                 .unwrap(),
         );
-        let reader = crate::connect(&path, &key, true).unwrap();
+        crate::connect(&path, &key, true).unwrap()
+    }
+
+    #[test]
+    fn maintenance_distinguishes_a_long_log_from_a_large_batch() {
+        assert!(!needs_checkpoint(BATCH - 1, 0));
+        assert!(needs_checkpoint(BATCH, 0));
+        assert!(!needs_checkpoint(NEAR_LIMIT - 1, NEAR_LIMIT - 2));
+        assert!(needs_checkpoint(NEAR_LIMIT, NEAR_LIMIT - 1));
+        assert!(!needs_checkpoint(NEAR_LIMIT, NEAR_LIMIT));
+        assert!(needs_checkpoint(900, 800));
+        assert!(!needs_checkpoint(0, 0));
+    }
+
+    #[test]
+    fn after_a_reader_leaves_the_worker_copies_even_a_short_tail_near_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), &[27; 32]).unwrap();
+        store.register(account()).unwrap();
+        let reader = read_connection(&store);
+        let writer = store.mailbox_mut("work").unwrap();
+        writer
+            .db
+            .execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE);
+             CREATE TABLE pad(bytes BLOB);
+             INSERT INTO pad VALUES(zeroblob(3200000));",
+            )
+            .unwrap();
+        let old = reader.unchecked_transaction().unwrap();
+        let length = || {
+            old.query_row("SELECT length(bytes) FROM pad", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(length(), 3_200_000);
+        writer.set("cursor", &"unfinished").unwrap();
+        writer
+            .db
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE)")
+            .unwrap();
+        let (frames, copied) = wal_progress(&writer.db).unwrap();
+        assert!((NEAR_LIMIT..990).contains(&frames), "{frames}");
+        assert!((1..BATCH).contains(&(frames - copied)));
+        assert_eq!(length(), 3_200_000);
+        old.commit().unwrap();
+        writer
+            .apply(&Page::default(), Some(("cursor", "last")))
+            .unwrap();
+        let worker = writer.checkpoints.as_ref().unwrap();
+        let (done, ack) = sync_channel(1);
+        worker
+            .thread
+            .as_ref()
+            .unwrap()
+            .0
+            .send(Request::Barrier(done))
+            .unwrap();
+        ack.recv_timeout(Duration::from_secs(10)).unwrap();
+        let batch = worker.take().unwrap();
+        assert_eq!(batch.short_tail, 1);
+        assert_eq!(batch.complete, 1);
+        let (frames, copied) = wal_progress(&writer.db).unwrap();
+        assert_eq!(frames, copied);
+        assert!(frames < 1000);
+    }
+
+    #[test]
+    fn a_reader_can_keep_its_snapshot_until_a_later_page_wakes_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), &[33; 32]).unwrap();
+        store.register(account()).unwrap();
+        let reader = read_connection(&store);
         let writer = store.mailbox_mut("work").unwrap();
         writer.set("cursor", &"first-page").unwrap();
         writer

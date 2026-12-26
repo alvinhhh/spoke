@@ -87,6 +87,7 @@ function Save-Screenshot([string] $Name) {
         'reply'         { Join-Path $ScreenshotFolder 'quote.png' }
         'reopened-draft' { Join-Path $ScreenshotFolder 'archived-quote.png' }
         'earlier-match' { Join-Path $ScreenshotFolder 'matched-price.png' }
+        'link-review'   { Join-Path $ScreenshotFolder 'layout-message.png' }
         'wide-inbox'    { Join-Path $ScreenshotFolder 'split.png' }
         'matched-price' { Join-Path $ScreenshotFolder 'wide-inbox.png' }
         default         { '' }
@@ -99,7 +100,7 @@ function Save-Screenshot([string] $Name) {
             return
         } catch {
             if ($attempt -lt $tries) { Start-Sleep -Milliseconds 250; continue }
-            if ($Name -in 'first-connect','inbox','quote','preview','reply','split','wide-inbox','matched-price','earlier-match','archived-quote','reopened-draft') { throw }
+            if ($Name -in 'first-connect','inbox','quote','preview','reply','split','layout-message','link-review','wide-inbox','matched-price','earlier-match','archived-quote','reopened-draft') { throw }
             Write-Warning "No screenshot of $Name. $($_.Exception.Message)"
         }
     }
@@ -184,6 +185,34 @@ function Test-ReadingPane {
         $script:ui.Absent([SpokeTestWindow]::Thumb, $divider) -and
             $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote) -and
             $script:ui.Absent($text, 'Maya Patel <maya@paper.example>')
+    }
+}
+
+function Test-LinkReview {
+    $layouts = [string[]] ('Sam Rivera', 'Page layouts for review')
+    Wait-Until 'the layout proof in the inbox' $StepSeconds { $script:ui.OpenRow($layouts) }
+    Wait-Until 'the complete message with two destinations' $StepSeconds {
+        $script:ui.Absent($list, 'Conversations') -and $script:ui.Shows($button, 'Review 2 links') -and
+            $script:ui.ShowsParts($text, [string[]] ('Narrow margins', 'Wide margins'))
+    }
+    Save-Screenshot 'layout-message'
+    Wait-Until 'the address review button' $StepSeconds { $script:ui.Press('Review 2 links') }
+    # Inspect the choices without using the clipboard or asking Windows to open a site.
+    Wait-Until 'the literal proof addresses and explicit choices' $StepSeconds {
+        $script:ui.Shows($text, 'Opening a link can tell the sender you visited it.') -and
+            $script:ui.Exists($text, 'https://press.example.com/layouts/narrow') -and
+            $script:ui.Exists($text, 'https://press.example.com/layouts/wide?proof=2#captions') -and
+            $script:ui.Exists($button, 'Copy link 1 to press.example.com') -and
+            $script:ui.Exists($button, 'Open link 2 to press.example.com')
+    }
+    Save-Screenshot 'link-review'
+    Wait-Until 'Cancel in the link review' $StepSeconds { $script:ui.Press('Cancel') }
+    Wait-Until 'the links to close on the original message' $StepSeconds {
+        $script:ui.Absent($button, 'Open link 2 to press.example.com') -and
+            $script:ui.FocusedButton('Review 2 links') -and $script:ui.Press('Back to the list')
+    }
+    Wait-Until 'keyboard focus on the layout proof in the inbox' $StepSeconds {
+        $script:ui.RowSelected($layouts) -and $script:ui.FocusedQuote($false, $layouts)
     }
 }
 
@@ -437,11 +466,43 @@ function Open-ArchivedQuote {
     Open-Quote
 }
 
+function Test-InboxDraft([string] $DraftSubject, [string] $DraftBody) {
+    # No conversation has been loaded on this visit. Back must return to the list.
+    Stop-Spoke
+    Start-Spoke $work
+    Assert-SampleInbox $StartSeconds
+    $script:ui.Maximize()
+    $saved = [string[]] ($quote + ('Draft ' + [char]0xB7 + ' ' + $subject))
+    Wait-Until 'the saved Work quote selected in the inbox without a reader' $StepSeconds {
+        $script:ui.RowSelected($saved) -and $script:ui.FocusedQuote($false, $saved) -and
+            $script:ui.Shows($button, 'Show reading pane') -and $script:ui.Absent($button, 'Back to the list')
+    }
+    Wait-Until 'the inbox command palette' $StepSeconds { $script:ui.Press('Commands and shortcuts') }
+    Wait-Until 'Open draft in the palette' $StepSeconds { $script:ui.Shows($row, 'Open draft') }
+    # Palette items can be too narrow for the inbox row click helper.
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($script:app.MainWindowHandle)
+    $name = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Open draft')
+    $type = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::ListItem)
+    $command = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.AndCondition]::new($name, $type))
+    $command.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Wait-Until 'Run with Open draft selected' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Open draft')) -and $script:ui.Press('Run')
+    }
+    Assert-WorkReply $DraftSubject $DraftBody
+    Wait-Until 'Back from the inbox draft' $StepSeconds { $script:ui.Press('Back') }
+    Wait-Until 'the selected inbox row after closing the draft' $StepSeconds {
+        $script:ui.Absent($edit, 'Message') -and $script:ui.Absent($button, 'Back to the list') -and
+            $script:ui.RowSelected($saved) -and $script:ui.FocusedQuote($false, $saved)
+    }
+}
+
 function Test-OpenConversationDraft {
-    # Run after the last archive so a new draft cannot affect clean-inbox checks.
-    Open-ArchivedQuote
+    $script:ui.Maximize()
     Wait-Until 'a reader without a saved draft' $StepSeconds {
-        -not $script:ui.Shows($button, 'Open draft') -and -not $script:ui.Problem
+        $script:ui.Shows($button, 'Back to the list') -and $script:ui.Absent($button, 'Open draft')
     }
     Open-Reply -SkipPicture
 
@@ -460,6 +521,12 @@ function Test-OpenConversationDraft {
         $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $draftSubject, $draftBody)
     }
     Close-Reply
+
+    Test-InboxDraft $draftSubject $draftBody
+    Write-Output 'Passed: the cold inbox palette opens the saved Work reply and Back returns to its row.'
+    Open-Quote
+    Test-ArchiveAndUndo -Twice
+    Write-Output 'Passed: E E Z restores the personal message and leaves the work quote archived.'
 
     # A cached view is not evidence that the draft survived on disk.
     Stop-Spoke
@@ -591,6 +658,8 @@ try {
     Write-Output 'Passed: E Z restores and selects the work quote.'
     Test-ReadingPane
     Write-Output 'Passed: P opens and closes the reading pane without losing focus on the restored Work row.'
+    Test-LinkReview
+    Write-Output 'Passed: both layout addresses can be reviewed and cancelled without leaving the message.'
     Test-EarlierSearchResult
     Write-Output 'Passed: searching 800 opens the first estimate and Reply answers the corrected USD 650 quote.'
 
@@ -609,8 +678,6 @@ try {
     Wait-Until 'empty Cc and Bcc fields with focus in Cc' $StepSeconds { $script:ui.CopyFieldsReady() }
     Write-Output 'Passed: the To row reveals Cc and Bcc and focuses Cc.'
     Close-Reply
-    Test-ArchiveAndUndo -Twice
-    Write-Output 'Passed: E E Z restores the personal message and leaves the work quote archived.'
     Test-OpenConversationDraft
     Write-Output 'Passed: Open draft restores the edited subject, body and Work identity before and after restart.'
     Stop-Spoke

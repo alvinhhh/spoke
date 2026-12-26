@@ -1,0 +1,164 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.System;
+
+namespace Spoke.Desktop;
+
+internal sealed partial class Workspace
+{
+    private Button ReviewLinksButton(Letter row)
+    {
+        var links = row.Message.WebLinks;
+        string label = links.Count == 1 ? links[0].Host : $"Review {links.Count} links";
+        var icon = Theme.Icon("\uE71B");
+        icon.VerticalAlignment = VerticalAlignment.Center;
+        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
+        var text = Theme.Text(label);
+        text.TextWrapping = TextWrapping.Wrap;
+        var face = new Grid { ColumnSpacing = 6 };
+        face.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        face.ColumnDefinitions.Add(new());
+        Place(face, icon, 0);
+        Place(face, text, 0, 1);
+        Button button = null!;
+        button = Action(label, () => ReviewLinks(row, button), quiet: true);
+        button.Content = face;
+        button.HorizontalAlignment = HorizontalAlignment.Left;
+        button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        button.Padding = new(4, 2, 4, 2);
+        AutomationProperties.SetName(button, links.Count == 1 ? $"Review link to {label}" : label);
+        return button;
+    }
+
+    private async Task ReviewLinks(Letter row, Button opener)
+    {
+        // A flag refresh can preserve the button and text selection but change the revision.
+        // Review the version on screen at click time and check it again for each action.
+        var reviewed = row.Message;
+        var store = mail;
+        var selection = (results.Generation, results.SelectionVersion, shown?.Key);
+        bool SameReader() => !closing && store == mail && composer == null && MailShown && (panes || detail) &&
+            stage.Children.Contains(desk) && readerPane.Visibility == Visibility.Visible &&
+            selection == (results.Generation, results.SelectionVersion, shown?.Key) &&
+            (!panes || list.SelectedItems.Count == 1 && Selected?.Key == shown?.Key) &&
+            results.Matches(store, accounts, AccountId, Query) && Scope.Any(a => a.Id == reviewed.AccountId) &&
+            shown?.Thread is ThreadKey key && key.AccountId == reviewed.AccountId && key.ThreadId == reviewed.ThreadId;
+        bool Here() => SameReader() && opener.IsLoaded && row.Children.Contains(opener) &&
+            (reader.Children.Contains(row) || row.Parent is History history && reader.Children.Contains(history) && history.Children.Contains(row));
+        if (dialog != null || !Here() || !MessageLinks.CanReview(reviewed)) return;
+
+        var links = reviewed.WebLinks;
+        var warning = Theme.Text("Opening a link can tell the sender you visited it.");
+        warning.TextWrapping = TextWrapping.Wrap;
+        var entries = Column(20, warning);
+        var view = new ScrollViewer
+        {
+            Content = entries, IsTabStop = true, MaxWidth = 500,
+            MaxHeight = Math.Clamp(root.ActualHeight - 240, 160, 500),
+            HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        AutomationProperties.SetName(view, "Link addresses");
+        var form = new ContentDialog
+        {
+            Title = links.Count == 1 ? "Review link" : "Review links", Content = view,
+            CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.None
+        };
+        bool active = false, opening = false;
+        TextBlock? copied = null;
+        form.Opened += (_, _) =>
+        {
+            if (!Here()) { form.Hide(); return; }
+            active = true;
+            view.Focus(FocusState.Programmatic);
+        };
+        form.Closing += (_, _) => active = false;
+        void Removed(object sender, RoutedEventArgs e)
+        {
+            if (active && dialog == form) form.Hide();
+        }
+
+        for (int i = 0; i < links.Count; i++)
+        {
+            int index = i;
+            var link = links[index];
+            var host = Theme.Text(link.Host, Theme.Strong);
+            var address = Theme.Text(link.Url);
+            host.TextWrapping = address.TextWrapping = TextWrapping.Wrap;
+            host.FlowDirection = address.FlowDirection = FlowDirection.LeftToRight;
+            var status = Theme.Text("", Theme.Secondary);
+            status.TextWrapping = TextWrapping.Wrap;
+            status.Visibility = Visibility.Collapsed;
+            AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
+            void Report(string text)
+            {
+                if (!active || dialog != form) return;
+                status.Text = text;
+                status.Visibility = Visibility.Visible;
+                FrameworkElementAutomationPeer.FromElement(status)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            }
+
+            async Task Activate(bool open)
+            {
+                if (!active || dialog != form || opening) return;
+                if (!Here()) { form.Hide(); return; }
+                if (MessageLinks.Resolve(reviewed, row.Message, index) is not Uri destination)
+                {
+                    Report("The message changed. Close this window and review the links again.");
+                    return;
+                }
+                if (!open)
+                {
+                    if (copied != null)
+                    {
+                        copied.Visibility = Visibility.Collapsed;
+                        copied = null;
+                    }
+                    try
+                    {
+                        var data = new DataPackage();
+                        data.SetText(link.Url);
+                        var options = new ClipboardContentOptions { IsAllowedInHistory = false, IsRoamable = false };
+                        if (Clipboard.SetContentWithOptions(data, options))
+                        {
+                            copied = status;
+                            Report("Link copied.");
+                            return;
+                        }
+                    }
+                    catch (Exception) { }
+                    Report("Couldn’t copy the link. Try again.");
+                    return;
+                }
+
+                // A launch can outlive the click that started it. Keep the
+                // button focused, but guard every action in this review.
+                opening = true;
+                try
+                {
+                    if (await Launcher.LaunchUriAsync(destination))
+                    {
+                        if (active && dialog == form) form.Hide();
+                        return;
+                    }
+                }
+                catch (Exception) { }
+                opening = false;
+                if (copied == status) copied = null;
+                Report("Couldn’t open the link. Check your default browser or copy the link.");
+            }
+
+            var copy = Action("Copy link", $"Copy link {index + 1} to {link.Host}", () => Activate(false));
+            var open = Action("Open link", $"Open link {index + 1} to {link.Host}", () => Activate(true));
+            entries.Children.Add(Column(6, host, address, Line(copy, open), status));
+        }
+
+        opener.Unloaded += Removed;
+        try { await Show(form); }
+        finally { opener.Unloaded -= Removed; }
+        if (Here()) Enter(opener);
+        else if (SameReader() && !HasFocus(reader)) Enter(reading);
+    }
+}

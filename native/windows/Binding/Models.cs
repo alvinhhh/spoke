@@ -38,6 +38,10 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
     int RemoteImages = 0, int SuspectedTrackers = 0, bool ReceiptRequested = false,
     AttachmentVersion?[]? AttachmentInfo = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
+    public MessageLinks WebLinks { get; init; }
+    public override string ToString() => "Message(<redacted>)";
+
     public AttachmentVersion? FileAt(int index) =>
         AttachmentInfo?.Length == Attachments.Length && (uint)index < Attachments.Length &&
         AttachmentInfo[index] is { Bytes: >= 0 } file && !string.IsNullOrWhiteSpace(file.Version) ? file : null;
@@ -101,7 +105,7 @@ public sealed record Suggestion(string Text, string[] SourceIds, long Revision, 
 public sealed record Snippet(string Id, string AccountId, long Revision, string Name, string Text);
 public sealed record Reminder(string DraftId, string ThreadId, long Due, string State);
 public sealed record ParsedSearch(string? From, string? To, string? Subject, string? Text, bool HasAttachment, bool Unread, bool Starred);
-public sealed record SyncPage(bool More, int Changed, string? OutgoingError = null);
+public sealed record SyncPage(bool More, int Changed, string? OutgoingError = null, bool Incomplete = false, bool Limited = false);
 public sealed record Changes(long Version, ThreadKey[] Keys, bool Reset, bool DraftMarkersOnly = false)
 {
     public bool AffectsMessages(ThreadKey key) => Reset || (!DraftMarkersOnly && Keys.Contains(key));

@@ -206,6 +206,11 @@ function Assert-PageTiming($Timing, [long] $Window) {
         }
         if ($field -notlike '*Ns') { $count += [bigint]$value }
     }
+    $short = $m.PSObject.Properties['shortTail']?.Value
+    if ($null -ne $short -and ($short.GetType() -notin [int], [long], [uint64], [bigint] -or
+            $short -lt 0 -or [bigint]$short -gt $count -or [bigint]$short -gt [bigint][uint64]::MaxValue)) {
+        throw 'Invalid shortTail in pageTiming.maintenance.'
+    }
     if ([bigint]$m.maxNs -gt [bigint]$m.elapsedNs -or [bigint]$m.elapsedNs -gt $count * [bigint]$m.maxNs) {
         throw 'Inconsistent maintenance durations.'
     }
@@ -642,18 +647,25 @@ function Get-PageTimes($Runs) {
 function Format-Maintenance($Runs) {
     $pages = @(foreach ($run in $Runs) { $run.backfill })
     $covered = 0
+    $known = 0
+    $shortTails = [bigint]::Zero
     $sum = [ordered]@{ complete = 0; partial = 0; busy = 0; failed = 0; elapsedNs = 0 }
     $longest = [bigint]::Zero
     foreach ($page in $pages) {
         $m = $page.pageTiming.PSObject.Properties['maintenance']?.Value
         if ($null -eq $m) { continue }
         $covered++
+        if ($null -ne $m.PSObject.Properties['shortTail']?.Value) {
+            $known++
+            $shortTails += [bigint]$m.shortTail
+        }
         foreach ($field in @($sum.Keys)) { $sum[$field] = [bigint]$sum[$field] + [bigint]$m.$field }
         if ($longest -lt [bigint]$m.maxNs) { $longest = [bigint]$m.maxNs }
     }
     if ($covered) {
         "PASSIVE maintenance observed on $covered of $($pages.Count) sync pages. Each read covers worker outcomes since the previous read for that mailbox."
         'These observations do not identify which page triggered the work.'
+        if ($known) { "Short tails near the automatic threshold triggered $shortTails attempts. Trigger counts recorded on $known of $($pages.Count) sync pages." }
         "Complete $($sum.complete), partial $($sum.partial), busy $($sum.busy), failed $($sum.failed). Total $($sum.elapsedNs) ns, longest $longest ns."
     }
 }
@@ -983,12 +995,13 @@ function Test-PageTiming($Report) {
     foreach ($n in 0..3) {
         $run.backfill[$n].pageTiming | Add-Member -NotePropertyName maintenance -NotePropertyValue $null
     }
-    $run.backfill[0].pageTiming.maintenance = [pscustomobject]@{ complete = 2; partial = 1; busy = 0; failed = 0; elapsedNs = 12000000; maxNs = 9000000 }
+    $run.backfill[0].pageTiming.maintenance = [pscustomobject]@{ shortTail = 2; complete = 2; partial = 1; busy = 0; failed = 0; elapsedNs = 12000000; maxNs = 9000000 }
     $run.backfill[1].pageTiming.maintenance = [pscustomobject]@{ complete = 0; partial = 0; busy = 0; failed = 0; elapsedNs = 0; maxNs = 0 }
     $run.backfill[2].pageTiming.maintenance = [pscustomobject]@{ complete = 1; partial = 0; busy = 2; failed = 4; elapsedNs = 8000000; maxNs = 2000000 }
     $run = $run | ConvertTo-Json -Depth 6 | ConvertFrom-Json
     $text = & $Report $run
     Assert-That ($text.Contains('PASSIVE maintenance observed on 3 of 30 sync pages') -and
+        $text.Contains('Short tails near the automatic threshold triggered 2 attempts. Trigger counts recorded on 1 of 30 sync pages.') -and
         $text.Contains('Complete 3, partial 1, busy 2, failed 4. Total 20000000 ns, longest 9000000 ns.')) 'Self-test: worker deltas or coverage.'
     $wide = $run.backfill[0] | ConvertTo-Json | ConvertFrom-Json
     $wide.pageTiming.maintenance = '{"complete":18446744073709551615,"partial":0,"busy":0,"failed":0,"elapsedNs":18446744073709551615,"maxNs":1}' | ConvertFrom-Json
@@ -997,6 +1010,9 @@ function Test-PageTiming($Report) {
     Assert-That ($totals.Contains('Complete 36893488147419103230') -and $totals.Contains('Total 36893488147419103230 ns')) 'Self-test: wide worker totals.'
     $first = $run.backfill[0] | ConvertTo-Json
     foreach ($case in @(
+        ('Invalid shortTail', { $args[0].pageTiming.maintenance.shortTail = 4 }),
+        ('Invalid shortTail', { $args[0].pageTiming.maintenance.shortTail = -1 }),
+        ('Invalid shortTail', { $args[0].pageTiming.maintenance.shortTail = '1' }),
         ('Invalid complete', { $args[0].pageTiming.maintenance = @() }),
         ('Invalid partial', { $args[0].pageTiming.maintenance.PSObject.Properties.Remove('partial') }),
         ('Invalid complete', { $args[0].pageTiming.maintenance.complete = -1 }),
@@ -1007,7 +1023,7 @@ function Test-PageTiming($Report) {
         ('Invalid maxNs', { $args[0].pageTiming.maintenance.maxNs = $null }),
         ('Inconsistent maintenance', { $args[0].pageTiming.maintenance.maxNs = 13000000 }),
         ('Inconsistent maintenance', { $args[0].pageTiming.maintenance.maxNs = 3999999 }),
-        ('Inconsistent maintenance', { $args[0].pageTiming.maintenance.complete = $args[0].pageTiming.maintenance.partial = 0 }),
+        ('Inconsistent maintenance', { $args[0].pageTiming.maintenance.complete = $args[0].pageTiming.maintenance.partial = $args[0].pageTiming.maintenance.shortTail = 0 }),
         ('Only some pages', { $args[0].PSObject.Properties.Remove('pageTiming') }),
         ('Only some pages', { $args[0].pageTiming = $null }),
         ('Missing prepareNs', { $args[0].pageTiming = 'bad' }),

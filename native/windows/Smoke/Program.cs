@@ -5,12 +5,18 @@ using Spoke;
 using Spoke.Smoke;
 
 var tests = ContractTests.All.Concat(ServerTests.All).Concat(RuleTests.All).Concat(EndpointTests.All).Concat(TrackingTests.All)
-    .Concat(WritingTests.All).Concat(BodyTests.All).Concat(AddressTests.All).Concat(HandoffTests.All)
+    .Concat(WritingTests.All).Concat(BodyTests.All).Concat(MessageLinksTests.All).Concat(SearchMatchTests.All).Concat(AddressTests.All).Concat(HandoffTests.All)
     .Concat(ChatGptTests.All).Concat(DeviceModelTests.All).Concat(ReminderAlertTests.All).Concat(ChangeTests.All).Concat(DraftSessionTests.All)
     .Concat(PairingTests.All).Concat(PairingSessionTests.All).Concat(SenderTests.All).ToList();
 tests.Add(("conversation pages of a reply", ReplyConversationTests.Pages));
 tests.Add(("refused conversation pages", ReplyConversationTests.Refused));
 tests.Add(("canceled conversation page", ReplyConversationTests.Stopped));
+tests.Add(("online search pages", ProviderSearchTests.Pages));
+tests.Add(("search with one unreadable sign-in", ProviderSearchTests.ProtectedSignIn));
+tests.Add(("online search retry and cancellation", ProviderSearchTests.RetryAndCancel));
+tests.Add(("load one message", MessageLoadTests.Requests));
+tests.Add(("message load refusals", MessageLoadTests.Refused));
+tests.Add(("canceled message load while syncing", MessageLoadTests.CanceledWhileWaiting));
 int skipped = 0;
 if (args is [var path] && path != "--contract-only")
 {

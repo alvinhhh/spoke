@@ -75,7 +75,8 @@ public sealed record BenchmarkMaintenance(
     [property: JsonRequired] ulong Busy,
     [property: JsonRequired] ulong Failed,
     [property: JsonRequired] ulong ElapsedNs,
-    [property: JsonRequired] ulong MaxNs);
+    [property: JsonRequired] ulong MaxNs,
+    ulong? ShortTail = null);
 
 public sealed record BenchmarkPageTiming(
     [property: JsonRequired] ulong PrepareNs,

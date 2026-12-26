@@ -314,14 +314,6 @@ internal sealed partial class Workspace
         (body.MinHeight, body.BorderThickness) = (160, new(0));
         body.FontSize = 16;
         body.Padding = new(0, 12, 0, 4);
-        body.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
-        // Keep the focus mark in the margin so the caret and the text never move.
-        space.Margin = new(-8, 0, 0, 0);
-        // The subject has the same color, and keeps it while the signature below is muted.
-        space.SetBinding(Border.BorderBrushProperty, new Binding
-            { Source = subject, Path = new(nameof(Control.Foreground)) });
-        body.GotFocus += (_, _) => space.BorderThickness = new(2, 0, 0, 0);
-        body.LostFocus += (_, _) => space.BorderThickness = new(0);
         if (draft.ThreadId != null) ReplyCue(form, body, session, account.Signature);
         foreach (var box in new[] { to, cc, bcc }) box.IsSpellCheckEnabled = false;
         foreach (var button in new[] { original, conversation, copies })

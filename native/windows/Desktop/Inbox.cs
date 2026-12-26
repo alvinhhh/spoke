@@ -191,6 +191,7 @@ internal sealed partial class Workspace
     private readonly Grid guide = new() { Visibility = Visibility.Collapsed }, paneGuide = new();
     private readonly StackPanel listKeys = KeyGroup(), moreKeys = KeyGroup(), editKeys = KeyGroup(), resultKeys = KeyGroup();
     private readonly TextBlock replyHint = Theme.Text("Reply", Theme.Secondary);
+    private bool includeReplyAccount;
     private readonly TextBlock submitLabel = Theme.Text("Results", Theme.Secondary);
     private StackPanel openKey = null!;
     private Button paletteKey = null!;
@@ -400,6 +401,14 @@ internal sealed partial class Workspace
         moreKeys.Visibility = Shown(!searching && units >= 760);
         paletteKey.Visibility = Shown(!searching && units < 760);
         openKey.Visibility = Shown(!panes && units >= (searching ? 650 : 600));
+        // Reserve the key guide first. A narrow pane already names the
+        // mailbox in its reader, next to the reply control.
+        bool room = !panes && units >= (searching ? 795 : 650) + labelWidth;
+        if (room != includeReplyAccount)
+        {
+            includeReplyAccount = room;
+            UpdateReplyHint(Targets);
+        }
         ShowGuideKeys(searching && HasFocus(search));
         notes.Margin = new(side + 32, 0, side + 16, 0);
         list.Padding = new(side, 0, side, 24);

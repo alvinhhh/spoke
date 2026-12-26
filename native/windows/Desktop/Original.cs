@@ -183,7 +183,11 @@ internal sealed partial class Workspace
         SetNote(note, notice);
         var content = Column(4);
         content.Margin = new(0, 12, 0, 12 - OriginalGap);
-        if (message != null) content.Children.Add(Head(message, When(message.At)));
+        if (message != null)
+        {
+            content.Children.Add(Head(message, When(message.At)));
+            AddOriginalRecipients(content, message, compact: true);
+        }
         content.Children.Add(note);
         if (message != null)
         {
@@ -312,11 +316,33 @@ internal sealed partial class Workspace
         return page;
     }
 
+    // Show the addressing of the original email separately from the new
+    // envelope. Never infer recipients from the draft's From address.
+    private static void AddOriginalRecipients(StackPanel content, Message message, bool compact)
+    {
+        var lines = new List<string>();
+        if (message.To.Length > 0) lines.Add("To " + string.Join(", ", message.To));
+        if (message.Cc.Length > 0) lines.Add("Cc " + string.Join(", ", message.Cc));
+        if (lines.Count == 0) return;
+        var text = string.Join(compact ? "  ·  " : Environment.NewLine, lines);
+        var addresses = Theme.Text(text, Theme.Secondary);
+        if (compact)
+        {
+            addresses.TextWrapping = TextWrapping.NoWrap;
+            addresses.TextTrimming = TextTrimming.CharacterEllipsis;
+            ToolTipService.SetToolTip(addresses, text);
+        }
+        else addresses.TextWrapping = TextWrapping.Wrap;
+        AutomationProperties.SetAutomationId(addresses, "OriginalRecipients");
+        content.Children.Add(addresses);
+    }
+
     private ScrollViewer OriginalPage(ReplySource original, Func<bool> current)
     {
         var message = original.Message;
         var content = Column(4, Theme.Text(Named(message.Subject), Theme.Strong), ModelText("From " + Sender(message)),
             Theme.Text(When(message.At), Theme.Secondary));
+        AddOriginalRecipients(content, message, compact: false);
         if (original.NewerNotice.Length > 0) content.Children.Add(Theme.Text(original.NewerNotice));
         AddText(content, message, current);
         return SourcePage(content, "Original message");

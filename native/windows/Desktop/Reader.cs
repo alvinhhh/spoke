@@ -145,26 +145,30 @@ internal sealed partial class Workspace
         }
         Update(replyButton, all: false);
         Update(replyAll, all: true);
-        string action = ReplyAction(rows);
-        if (replyHint.Text != action) replyHint.Text = action;
     }
 
     private (bool Any, bool One, bool Group, bool Reminder, bool Undo)? commandState;
 
+    private void UpdateReplyHint(Entry[] rows)
+    {
+        string action = includeReplyAccount ? ReplyLabel(rows) : ReplyAction(rows);
+        if (replyHint.Text != action) replyHint.Text = action;
+    }
+
     private void UpdateCommands()
     {
         var targets = Targets;
+        var rows = targets.Where(r => r.Thread != null).ToArray();
+        UpdateReplyHint(rows);
+        // The single-pane inbox shows the shortcut hint but no reader toolbar.
+        // OpenEntry and Arrange refresh the controls when revealing the reader.
+        if (!panes && !detail) return;
         var draft = Shown(DraftConversation(targets) != null);
         if (openDraft.Visibility != draft) openDraft.Visibility = draft;
-        var rows = targets.Where(r => r.Thread != null).ToArray();
         // Reading a selection and applying its flags both refresh the commands.
         // Keep unchanged commands out of the overflow menu's layout work.
         bool any = rows.Length > 0, one = rows.Length == 1, reminder = rows is [{ Source: Reminder }], canUndo = last != null;
         bool group = one && rows[0].Thread == replyAllThread;
-        // The full-page reader is off screen while the list resets. Keep
-        // its command layout until a row opens or Arrange reveals the pane.
-        if (!any && !panes && !detail && commandState is { } previous)
-            (any, one, group, reminder) = (previous.Any, previous.One, previous.Group, previous.Reminder);
         if (commandState?.Any != any)
             foreach (var button in conversation) button.Visibility = Shown(any);
         if (commandState?.One != one)
@@ -290,14 +294,34 @@ internal sealed partial class Workspace
     };
 
     // A saved draft can answer an older message. Never start a reply to discover it.
+    private static ThreadKey? DraftThread(Entry[] targets) =>
+        targets is [{ Thread: ThreadKey key, Source: Row { HasDraft: true } row }] && row.Key == key ? key : null;
+
     private ThreadKey? DraftConversation(Entry[] targets) =>
-        (panes || detail) && targets is [{ Thread: ThreadKey key, Source: Row { HasDraft: true } row }] &&
-        row.Key == key && shown?.Thread == key &&
+        (panes || detail) && DraftThread(targets) is ThreadKey key && shown?.Thread == key &&
         reader.Children.FirstOrDefault() is StackPanel { Tag: ReaderHeading heading } && heading.Thread == key ? key : null;
 
-    private async Task OpenConversationDraft()
+    // Capture the row before showing the menu. A refresh can replace it without
+    // changing the selection version, even when the thread key stays the same.
+    private Func<Task>? DraftCommand(Entry[] targets)
     {
-        if (preparing || composer != null || DraftConversation(Targets) is not ThreadKey key) return;
+        if (!MailShown || composer != null || DraftThread(targets) is not ThreadKey key) return null;
+        if (!panes && detail) return DraftConversation(targets) == key ? OpenConversationDraft : null;
+        var selected = Selected;
+        var visit = (results.Generation, results.SelectionVersion, panes, detail);
+        bool Current() => visit == (results.Generation, results.SelectionVersion, panes, detail) &&
+            listPane.Visibility == Visibility.Visible && list.SelectedItems.Count == 1 &&
+            ReferenceEquals(Selected, selected) && ReferenceEquals(selected?.Source, targets[0].Source) &&
+            DraftThread(Targets) == key;
+        return Current() ? () => OpenConversationDraft(key, Current) : null;
+    }
+
+    private Task OpenConversationDraft() => DraftConversation(Targets) is ThreadKey key
+        ? OpenConversationDraft(key, null) : Task.CompletedTask;
+
+    private async Task OpenConversationDraft(ThreadKey key, Func<bool>? currentRow)
+    {
+        if (preparing || composer != null || currentRow?.Invoke() == false) return;
         var store = mail;
         var owner = Scope.FirstOrDefault(a => a.Id == key.AccountId);
         if (owner == null) return;
@@ -307,10 +331,12 @@ internal sealed partial class Workspace
         var visibility = UIElement.VisibilityProperty;
         var mailbox = split.RegisterPropertyChangedCallback(visibility, (_, _) => source.Cancel());
         var pane = readerPane.RegisterPropertyChangedCallback(visibility, (_, _) => source.Cancel());
-        var action = openDraft.RegisterPropertyChangedCallback(visibility, (_, _) => source.Cancel());
+        UIElement target = currentRow == null ? openDraft : listPane;
+        var action = target.RegisterPropertyChangedCallback(visibility, (_, _) => source.Cancel());
         bool Here() => !closing && MailShown && dialog == null && composer == null && store == mail && draftReads.Active(source) &&
             selection == (results.Generation, results.SelectionVersion, Selected?.Key, list.SelectedItems.Count) &&
-            results.Matches(store, accounts, AccountId, Query) && Scope.Contains(owner) && DraftConversation(Targets) == key;
+            results.Matches(store, accounts, AccountId, Query) && Scope.Contains(owner) &&
+            (currentRow?.Invoke() ?? DraftConversation(Targets) == key);
         bool Current(DraftRow row) => Here() && Seen(key.AccountId, row.Id, row.Revision) == row.Revision;
         string? reviewedSender = null;
         async Task<bool> ReviewDraft(ReplyStart start)
@@ -346,7 +372,7 @@ internal sealed partial class Workspace
         {
             split.UnregisterPropertyChangedCallback(visibility, mailbox);
             readerPane.UnregisterPropertyChangedCallback(visibility, pane);
-            openDraft.UnregisterPropertyChangedCallback(visibility, action);
+            target.UnregisterPropertyChangedCallback(visibility, action);
             draftReads.Finish(source);
         }
     }
@@ -518,7 +544,7 @@ internal sealed partial class Workspace
                 history.Update(messages[..first], match);
                 if (previous != readerDate)
                     foreach (var row in history.Rows)
-                        if (TimeChanged(row.Message)) Draw(row);
+                        if (TimeChanged(row.Message)) Draw(row, row.Fold is { Expanded: true });
                 next.Add(history);
             }
             for (var i = first; i < messages.Length; i++)
@@ -528,8 +554,7 @@ internal sealed partial class Workspace
                 {
                     if (TimeChanged(message) || !Same(letter.Message, message))
                     {
-                        letter.Message = message;
-                        Draw(letter);
+                        RefreshFolded(letter, message);
                     }
                 }
                 else if (letter == null && i < newest)
@@ -542,8 +567,7 @@ internal sealed partial class Workspace
                         next.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle") });
                     // The expanded panel shows the letter and its files, not its
                     // flags. Keep the text selection and preview across flag syncs.
-                    if (letter is { Fold: null } && Same(letter.Message with
-                        { Revision = message.Revision, Unread = message.Unread, Starred = message.Starred }, message))
+                    if (letter is { Fold: null } && SameDetails(letter.Message, message))
                     {
                         letter.Message = message;
                         if (TimeChanged(message)) letter.Children[0] = Head(message, Soon(message.At));
@@ -706,6 +730,11 @@ internal sealed partial class Workspace
         row.Body = BodyText(message);
         UpdateHighlight(row);
         yield return row.Body;
+        if (composer == null && !sample && shown?.Thread is ThreadKey key && message.Labels.Contains("spoke:body-unavailable") &&
+            Scope.FirstOrDefault(a => a.Id == key.AccountId) is Account owner && Mail.CanLoadMessage(owner, key, message))
+            yield return LoadMessageAction(row, key);
+        if (composer == null && message.Folder != "drafts" && MessageLinks.CanReview(message))
+            yield return ReviewLinksButton(row);
         foreach (var attachment in AttachmentRows(message)) yield return attachment;
     }
 

@@ -7,7 +7,7 @@
 <p align="center">Open-source, native email for macOS, Windows, iOS and Android.</p>
 
 <p align="center">
-  <a href="#build-the-sample"><strong>Build the sample</strong></a> ·
+  <a href="#run-spoke"><strong>Run Spoke</strong></a> ·
   <a href="./docs/gallery.md">Gallery</a> ·
   <a href="./docs/build.md">Setup</a> ·
   <a href="./docs/README.md">Docs</a> ·
@@ -26,13 +26,13 @@ Spoke connects directly to your mail provider. There’s no Spoke account, serve
 **In development.** Build from source to try two sample accounts with simulated delivery. There’s no official installer yet.
 
 - **Gmail and Outlook** require sign-in with Google or Microsoft. These buttons will be available after [provider registration](docs/registration.md). Spoke won’t accept an app password for them.
-- **Other providers** can connect over [IMAP or POP3 and SMTP](docs/build.md#connect-a-mailbox) with TLS and an app password. [What’s been tested](docs/verification.md)
+- **Other providers** can connect over [IMAP or POP3 and SMTP](docs/build.md#connect-a-mailbox) with TLS and an app password. [Account setup](docs/gallery.md#account-setup) · [What’s been tested](docs/verification.md)
 
 ## What you get
 
 - **One inbox.** Keep accounts together or work through them separately. Search cached mail offline, including a renewal notice in a newsletter.
 - **[Keyboard](docs/gallery.md#commands-and-search) and swipe controls.** Move with <kbd>J</kbd> and <kbd>K</kbd>, reply with <kbd>R</kbd> and undo with <kbd>Z</kbd>. On a phone, choose what a swipe does.
-- **[Replies in context](docs/gallery.md#earlier-matches).** Search can open an older message. See the latest reply, check attachments and confirm the sending address while you write.
+- **[Replies in context](docs/gallery.md#earlier-matches).** Search can open an older message. Compare it with the latest reply, check attachments and [reopen a saved draft](docs/gallery.md#saved-drafts) with its original recipients.
 - **Follow-ups.** Snooze a thread, schedule a message or set a reminder that cancels when a reply arrives. [Delivery and reminders](docs/notifications.md)
 - **Optional writing tools.** Ask for an editable draft or a summary with links to the conversation. Choose which accounts can use them. [Supported options and limits](docs/README.md#writing-tools)
 
@@ -52,24 +52,36 @@ Spoke connects directly to your mail provider. There’s no Spoke account, serve
 
 <p align="center"><a href="./docs/gallery.md"><strong>See all four apps in the gallery →</strong></a></p>
 
-## Build the sample
+## Run Spoke
 
-[Windows](docs/build.md#windows) · [macOS](docs/build.md#macos) · [iOS](docs/build.md#ios) · [Android](docs/build.md#android) · [Sample walkthrough](docs/build.md#sample-walkthrough)
-
-### Mac standalone sample
-
-On an Apple silicon Mac, install [Rust](https://rustup.rs/) and Xcode with command line tools. With Homebrew installed, run
+Clone the source and run the command for your desktop. The first build downloads the open-source dependencies.
 
 ```sh
-brew install xcodegen
 git clone https://github.com/alvinhhh/spoke.git
 cd spoke
-scripts/build-rust.sh macos
-SPOKE_SAMPLE=1 scripts/build-apple.sh macos Release
-open target/apple-sample-Release/Build/Products/Release/Spoke.app
 ```
 
-This build uses a temporary mailbox and skips Keychain. Quitting clears its drafts. Open **Revised quote for the print run**, check the correction from USD 800 to USD 650 and press <kbd>R</kbd> to reply from Work. Press <kbd>⌘</kbd> + <kbd>K</kbd> for commands.
+### macOS
+
+On Apple silicon, install [Rust](https://rustup.rs/), Xcode with command line tools and [XcodeGen](https://github.com/yonaskolb/XcodeGen). To open two temporary sample accounts without a Keychain prompt, run
+
+```sh
+scripts/run-macos.sh --sample
+```
+
+Omit `--sample` to choose between the sample and saved mail. Quitting clears the temporary sample, including drafts.
+
+### Windows
+
+In an x64 Visual Studio developer shell with Rust MSVC, the Windows SDK, Perl, PowerShell 7.4 or later and .NET 11, run
+
+```powershell
+pwsh -NoProfile -File native/windows/run.ps1
+```
+
+Choose **Try sample inbox**. Open **Revised quote for the print run**, check the correction from USD 800 to USD 650 and press <kbd>R</kbd> to reply from Work.
+
+[Mac setup](docs/build.md#macos) · [Windows setup](native/windows/README.md) · [iOS](docs/build.md#ios) · [Android](docs/build.md#android) · [Sample walkthrough](docs/build.md#sample-walkthrough)
 
 ## Development
 

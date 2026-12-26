@@ -13,7 +13,7 @@ There is no Spoke account or required Spoke mail server. The app communicates wi
 | Other mail service | The selected IMAP or POP3 server receives the username and app password over TLS. SMTP submission uses the configured outgoing server. Check **both** hosts before connecting. |
 | Message recipients | The sending identity, message headers, content, selected attachments and any receipt or tracking option you selected. Recipients can retain or share what they receive. |
 
-Google and Microsoft sign-in require a registered build. A connection can remain authorized between launches. Opening an account can trigger refreshes, submitted edits, provider draft saves and work you previously queued. A provider search sends query terms to eligible providers. Local searches use the device index. Calendar, contacts and access to other apps are unnecessary for mail.
+Google and Microsoft sign-in require a registered build. A connection can remain authorized between launches. Opening an account can trigger refreshes, submitted edits, provider draft saves and work you previously queued. A provider search sends query terms to eligible providers. Local searches use the device index. If a provider finds a message before its text is available, Spoke can keep a reference to that version in the encrypted mailbox and show the provider's name in place of a matching passage. A different search replaces these references when its first page arrives. Calendar, contacts and access to other apps are unnecessary for mail.
 
 Spoke’s use and transfer of information from Google Workspace APIs will adhere to the [Google Workspace API User Data and Developer Policy](https://developers.google.com/workspace/workspace-api-user-data-developer-policy), including its Limited Use requirements. Spoke does not sell mail, target ads with it or train a general model on it. Real provider data is excluded from the experimental model routes below.
 
@@ -45,6 +45,8 @@ Spoke does not send message text to product analytics or a crash reporting servi
 ## Remote content and read receipts
 
 The mail reader renders inert text and limited styles. It never loads a remote image. A sender can request a read receipt. The app does not send one automatically.
+
+The reader lists supported HTTPS addresses written in the message text. It ignores hidden HTML destinations and makes no request for a preview. Review the complete address before choosing Open. Opening it hands the address to the operating system. The destination can identify a visit by the address itself, even when images are blocked. Copying an address puts it on the system clipboard, which may keep a history or share its contents with other apps or devices.
 
 Outgoing image tracking is optional. Spoke ships without a service address. When you explicitly configure a service, image tracking is initially selected and can be disabled per mailbox or message. An enabled outgoing message can carry a unique remote image. Its service and network intermediaries can observe requests from a recipient, proxy or scanner, including IP address and time. Spoke’s [reference service](open-service.md) records the first load time and expires events after 14 days. A load does not establish that a person read the message. No recipient address or message text is passed to the service by the app.
 

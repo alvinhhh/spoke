@@ -8,6 +8,28 @@ A failure before the timing report is written can leave a diagnostic in the temp
 
 ## Cached opens and visible changes
 
+The [26 December run on e274efa](https://github.com/alvinhhh/spoke/actions/runs/51996547357/job/160767131544) used build `adef6838`, fixture `28ba71f0`, Windows Server 2025 and a 960 × 670 window. The VM had four logical processors on an AMD EPYC 7763, 16 GB of RAM and Hyper-V Video. The first visible inbox appeared after 1,987.7 ms idle and 955.0 ms on the second launch with sync. Peak working sets were 231 and 260 MB.
+
+| Operation | Idle p95 (ms) | Sync p95 (ms) |
+|---|---:|---:|
+| Cached open, single message | 72.2 | 88.2 |
+| Cached open, typical thread | 79.5 | 108.3 |
+| Cached open, medium thread | 74.5 | 82.5 |
+| Cached open, long thread | 80.5 | 82.1 |
+| Cached open, 120 messages | 95.9 | 103.7 |
+| Archive, 50 loaded rows | 87.0 | 89.8 |
+| Archive, 200 loaded rows | 92.0 | 95.3 |
+| Undo, 50 loaded rows | 80.5 | 83.0 |
+| Undo, 200 loaded rows | 77.5 | 88.0 |
+| Slowest submitted search | 121.2 | 138.5 |
+| Typed search | 156.2 | 170.9 |
+| Durable Archive, 200 loaded rows | 14.3 | 28.1 |
+| Durable Undo, 200 loaded rows | 7.2 | 32.6 |
+
+Two groups missed the open target during sync. For a typical conversation, p95 time in the engine was 0.5 ms, applying the reply took 28.8 ms, and copying the first matching screen took 45.4 ms. These are separate percentiles. All 3,013 backfill pages reported checkpoint counts. The p95 lock hold was 43.7 ms, with a maximum of 623.0 ms.
+
+### Earlier Windows run
+
 The [26 December run on b4ee06f](https://github.com/alvinhhh/spoke/actions/runs/51982030681/job/160724398434) measured the first screen copy containing the result in a 960 × 670 window at 100% and 64 Hz. The virtual machine ran Windows Server 2025 on four logical AMD EPYC 9V74 processors with 16 GB RAM and Hyper-V Video. Windows animations were off. Build `a084c56f`, fixture `842f6e55`, 50,000 messages, no network.
 
 | Operation | Idle p95 (ms) | Sync p95 (ms) |

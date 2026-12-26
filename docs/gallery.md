@@ -1,6 +1,6 @@
 # Spoke gallery
 
-[Inbox](#inbox) · [Commands and search](#commands-and-search) · [Earlier matches](#earlier-matches) · [Replies](#replies) · [Writing tools](#writing-tools) · [Organization](#organization)
+[Inbox](#inbox) · [Commands and search](#commands-and-search) · [Earlier matches](#earlier-matches) · [Links](#links) · [Replies](#replies) · [Saved drafts](#saved-drafts) · [Writing tools](#writing-tools) · [Organization](#organization) · [Follow-ups](#follow-ups) · [Account setup](#account-setup)
 
 These are the native apps running the [two-account sample](build.md#sample-walkthrough). The messages are fictional and delivery is simulated. Each app has its own sample mailbox, so dates and saved drafts vary. Select an image to open it at full resolution.
 
@@ -22,11 +22,11 @@ Maya sent a print quote to Work and a ceramics invitation to Personal. They stay
 *Mac and Windows.* [Dark Mac inbox](../.github/readme/mac-inbox-dark.png) · [Windows reading pane](../.github/readme/windows-split.png) · [Windows account setup](../.github/readme/windows-first-connect.png)
 
 <p align="center">
-  <a href="../.github/readme/iphone-inbox.png"><img src="../.github/readme/iphone-inbox.png" width="38%" alt="iPhone inbox with a Work draft and a separate Personal message"></a>
-  <a href="../.github/readme/android-inbox.png"><img src="../.github/readme/android-inbox.png" width="37%" alt="Android inbox with the quote starred and a draft saved"></a>
+  <a href="../.github/readme/iphone-inbox.png"><img src="../.github/readme/iphone-inbox.png" width="38%" alt="iPhone inbox with two-line previews for Work and Personal mail"></a>
+  <a href="../.github/readme/android-inbox.png"><img src="../.github/readme/android-inbox.png" width="37%" alt="Android inbox with the starred Work quote above a Personal invitation"></a>
 </p>
 
-*iPhone and Android.* A thread can have both an unread message and a saved draft.
+*iPhone and Android.* The account name stays beside each message. Open the starred quote to reply from Work.
 
 ## Commands and search
 
@@ -68,7 +68,23 @@ Search for **800**. The price is in Maya’s first message. Her correction quote
   <a href="../.github/readme/android-earlier-match.png"><img src="../.github/readme/android-earlier-match.png" width="37%" alt="Android reader with the two prices and Reply to latest from Work"></a>
 </p>
 
-*iPhone and Android.* Check which message matched and which one a reply will answer.
+*iPhone and Android.* The results on [iPhone](../.github/readme/iphone-search.png) and [Android](../.github/readme/android-search.png) show the new price above the match. Open the thread to compare both messages.
+
+## Links
+
+Sam sent two layouts from the same site. Choose the wide layout to check its full address before opening it.
+
+<p align="center">
+  <a href="../.github/readme/mac-message-links.png"><img src="../.github/readme/mac-message-links.png" width="100%" alt="Mac reading pane showing both layout addresses and a search match in the first one"></a>
+</p>
+
+<p align="center">
+  <a href="../.github/readme/iphone-links.png"><img src="../.github/readme/iphone-links.png" width="32%" alt="Sam’s two links in the iPhone reader"></a>
+  <a href="../.github/readme/iphone-link.png"><img src="../.github/readme/iphone-link.png" width="32%" alt="iPhone review of the wide layout, link 2 of 2"></a>
+  <a href="../.github/readme/android-link.png"><img src="../.github/readme/android-link.png" width="32%" alt="Android review of the same layout with Copy link and Open link"></a>
+</p>
+
+Compare the full addresses on [iPhone](../.github/readme/iphone-all-links.png), [Android](../.github/readme/android-all-links.png) or [Windows](../.github/readme/windows-link-review.png). [Android message](../.github/readme/android-links.png)
 
 ## Replies
 
@@ -102,6 +118,24 @@ Keep the draft open while you check a source or preview an attachment.
 
 *iPhone and Android.* Open Maya’s invitation in Personal. The reply switches to the address that received the invitation, with its own signature. The Work draft stays in the quote thread.
 
+## Saved drafts
+
+Choose **Open draft** in a conversation. If there’s more than one reply, compare the first lines, recipients and edit times. Check who’s copied before you continue.
+
+<p align="center">
+  <a href="../.github/readme/iphone-drafts.png"><img src="../.github/readme/iphone-drafts.png" width="32%" alt="Two saved Work replies to Maya, with their first lines and edit times on iPhone"></a>
+  <a href="../.github/readme/android-drafts.png"><img src="../.github/readme/android-drafts.png" width="32%" alt="Android shows one draft addressed to Theo and a second that copies Lena"></a>
+  <a href="../.github/readme/android-draft-review.png"><img src="../.github/readme/android-draft-review.png" width="32%" alt="Checking the saved Work address, To and Cc before editing on Android"></a>
+</p>
+
+*iPhone and Android.* In the Android example, only the first draft includes Lena.
+
+<p align="center">
+  <a href="../.github/readme/windows-reopened-draft.png"><img src="../.github/readme/windows-reopened-draft.png" width="80%" alt="Windows after restart with the edited delivery question and subject restored under the quote"></a>
+</p>
+
+*Windows.* After restarting Spoke, reopen the archived conversation to pick up the saved subject and delivery question.
+
 ## Writing tools
 
 Choose local templates for one account to try suggestions without a model, API key or cloud request. Compare the text, open the source and dismiss the suggestion to keep the original draft. Accepting a suggestion only changes the draft.
@@ -131,5 +165,25 @@ Tap Maya’s name to open the message used for the suggestion. Open **Conversati
 *Mac.* [Automatic labels](rules.md) apply to one account on this device. Optional inbox streaks count days when the whole inbox was cleared.
 
 [Tracking and receipts on Mac](../.github/readme/mac-delivery-options.png) shows separate controls for image loads and read receipts. The sample sends neither.
+
+## Follow-ups
+
+<p align="center">
+  <a href="../.github/readme/android-follow-up.png"><img src="../.github/readme/android-follow-up.png" width="37%" alt="Android sample message from Work with a reminder set for 11:26"></a>
+  <a href="../.github/readme/android-reminders.png"><img src="../.github/readme/android-reminders.png" width="37%" alt="At 11:26 the reminder opens the Work list with the paper stock conversation"></a>
+</p>
+
+*Android.* Set a reminder in the composer and choose **Simulate send**. The sample stays on the device. With [follow-up alerts](notifications.md#follow-up-alerts) enabled, tapping the notification opens Reminders for the sending account.
+
+## Account setup
+
+[Android sign-in screen](../.github/readme/android-welcome.png) · [Mail server settings](mail-servers.md)
+
+<p align="center">
+  <a href="../.github/readme/windows-server-settings.png"><img src="../.github/readme/windows-server-settings.png" width="49%" alt="IMAP and SMTP settings for a sample WEB.DE address in the Windows app"></a>
+  <a href="../.github/readme/windows-server-review.png"><img src="../.github/readme/windows-server-review.png" width="49%" alt="Windows shows which two servers will receive the app password, with the password field empty"></a>
+</p>
+
+*Windows.* Check both server names, ports and usernames before entering an app password. [Supported settings](mail-servers.md)
 
 [Back to Spoke](../README.md) · [Build the apps](build.md) · [Platform status](verification.md)

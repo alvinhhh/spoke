@@ -315,7 +315,7 @@ internal sealed partial class Workspace
     private void RenewPrepared(Changes changes)
     {
         if (composer is Editing open && open.Session.Current.ThreadId is string thread &&
-            (changes.Reset || changes.Keys.Contains(new ThreadKey(open.Account.Id, thread)))) RenewPrepared(open.Account.Id);
+            changes.AffectsMessages(new ThreadKey(open.Account.Id, thread))) RenewPrepared(open.Account.Id);
     }
 
     // The reply that is ready for the message being answered, above the fields. Writing never waits for it, it leaves the focus where it is,

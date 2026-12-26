@@ -16,8 +16,10 @@ internal sealed partial class Workspace
 {
     private sealed record Editing(DraftSession Session, Account Account, Entry? Origin, ScrollViewer Pane, Grid Layout, TextBox Body,
         StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote,
-        Border Space, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, Action<bool> ShowHistory, TextBlock State)
+        Border Space, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, Action<bool> ShowHistory, TextBlock State,
+        InfoBar FileProgress)
     {
+        public Control? FileWarning { get; set; }
         // The message above the draft, whether the window has room for it, and whether someone hid it.
         public Answered? Answered { get; set; }
         public CancellationTokenSource? HistoryRead { get; set; }
@@ -485,8 +487,8 @@ internal sealed partial class Workspace
         layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new());
         layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        var progress = DialogNote();
-        Place(layout, progress, 0);
+        InfoBar progress = DialogNote(), fileProgress = DialogNote();
+        Place(layout, Column(0, progress, fileProgress), 0);
         Place(layout, form, 1);
         Place(layout, bar, 2);
         var pane = new ScrollViewer { Content = layout };
@@ -500,7 +502,7 @@ internal sealed partial class Workspace
         space.SizeChanged += (_, _) => FitOriginal();
         AutomationProperties.SetName(pane, "Message editor");
         var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote,
-            space, NameOriginal, NameConversation, ShowHistory, state);
+            space, NameOriginal, NameConversation, ShowHistory, state, fileProgress);
         // Follow the original in both visual and keyboard order. The editor gets focus on open.
         Grid.SetRow(pane, 2);
         readerPane.Children.Insert(readerPane.Children.IndexOf(edge), pane);
@@ -714,7 +716,7 @@ internal sealed partial class Workspace
     // Opens the copy for another look. Nothing is sent, and the original stays in Drafts with its address.
     private async Task CopyFromPrimary(Editing open)
     {
-        if (finishing || composer != open) return;
+        if (finishing || composer != open || RefuseAttaching(open)) return;
         finishing = true;
         open.Pane.IsEnabled = false;
         var store = mail;
@@ -761,6 +763,7 @@ internal sealed partial class Workspace
 
     private async Task KeepBoth(Editing open)
     {
+        if (RefuseAttaching(open)) return;
         await open.Session.Flush();
         var kept = await mail.KeepLocal(open.Account.Id, open.Session.Current.Id);
         if (composer == open) await Edit(kept, open.Origin);
@@ -799,9 +802,15 @@ internal sealed partial class Workspace
         bool Here() => !closing && composer == open && (!finishing || open == copying) && current?.Invoke() != false;
         if (!Here()) return false;
         if (open.Session.DiscardPending) { RetryDiscard(open); return false; }
+        if (RefuseAttaching(open)) return false;
         try
         {
-            if (!await open.Session.FlushForClose(Here) || !Here()) return false;
+            if (!await open.Session.FlushForClose(Here) || !Here())
+            {
+                // Files can be chosen while the text is being saved.
+                if (Here()) RefuseAttaching(open);
+                return false;
+            }
         }
         catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
         {
@@ -826,6 +835,8 @@ internal sealed partial class Workspace
         StopHistory(composer!);
         composer!.Autosave.Stop();
         var session = composer.Session;
+        session.CancelAttaching();
+        ClearFileProgress(composer);
         if (session.Stored) seen[(session.Current.AccountId, session.Current.Id)] = session.Saved;
         readerPane.Children.Remove(composer.Pane);
         composer = null;
@@ -886,7 +897,7 @@ internal sealed partial class Workspace
         if (open.Session.DiscardPending) { RetryDiscard(open); return; }
         if (open.Session.RecoveryChanged) { OfferSeparateCopy(open.Session); return; }
         // Ctrl+Enter and the command list get here without the button.
-        if (RefuseEmpty(open)) return;
+        if (RefuseAttaching(open) || RefuseEmpty(open)) return;
         var issues = await mail.DeliveryIssues(open.Account.Id);
         if (finishing || composer != open) return;
         TrackingSettings? asks;
@@ -897,8 +908,8 @@ internal sealed partial class Workspace
             return;
         }
         if (finishing || composer != open) return;
-        // The text or the last file may have been removed meanwhile.
-        if (RefuseEmpty(open)) return;
+        // The text or the last file may have been removed meanwhile, or more files chosen.
+        if (RefuseAttaching(open) || RefuseEmpty(open)) return;
         var draft = open.Session.Current;
         Attachments.Check(draft);
         var summary = Column(4, Theme.Text("From " + open.Session.FromLine(open.Account)), Theme.Text("To " + draft.To));
@@ -983,7 +994,7 @@ internal sealed partial class Workspace
 
     private async Task Discard()
     {
-        if (finishing || composer is not Editing open) return;
+        if (finishing || composer is not Editing open || RefuseAttaching(open)) return;
         open.Session.Capture();
         if (open.Session.RecoveryPending)
         {
@@ -1047,31 +1058,75 @@ internal sealed partial class Workspace
         _ => $"{bytes / 1_000_000.0:0.#} MB"
     };
 
+    private static readonly string StillAttaching = new MailException("attaching").Message;
+
+    // Sending or closing now would leave out files that were already chosen.
+    private bool RefuseAttaching(Editing open)
+    {
+        if (!open.Session.Attaching) return false;
+        var batch = open.Session.FileBatch;
+        Notify(StillAttaching, InfoBarSeverity.Warning, "Cancel files", Do(() => open.Session.CancelAttaching(batch)));
+        open.FileWarning = notice.ActionButton;
+        return true;
+    }
+
+    private bool ClearFileProgress(Editing open)
+    {
+        bool refused = notice.IsOpen && open.FileWarning != null && notice.ActionButton == open.FileWarning;
+        bool inside = HasFocus(open.FileProgress) || refused && HasFocus(notice);
+        if (refused) notice.IsOpen = false;
+        open.FileWarning = null;
+        open.FileProgress.IsOpen = false;
+        return inside;
+    }
+
     private async Task Attach()
     {
-        if (composer is not Editing open) return;
+        if (closing || finishing || composer is not Editing open || RefuseAttaching(open)) return;
+        var session = open.Session;
+        var bar = open.FileProgress;
+        // A canceled read may still be unwinding. Retire its buttons before opening the picker.
+        if (ClearFileProgress(open)) Enter(open.Body);
+        bool Here(long batch) => !closing && composer == open && session.FileBatch == batch;
+        void Reading(long batch, IncomingFile[] left)
+        {
+            if (!Here(batch)) return;
+            // Shows the files that are in the draft by now.
+            open.ShowDetails();
+            var text = $"Adding {left[0].Name}{(left.Length > 1 ? $" and {left.Length - 1} more" : "")}…";
+            // Opening the bar again would take the focus from its button.
+            if (bar.IsOpen) bar.Message = text;
+            else Say(bar, text, action: Action("Cancel", "Cancel adding files", Do(() => session.CancelAttaching(batch))));
+        }
+        var pending = session.AddFiles(PickFiles, Reading);
+        var owner = session.FileBatch;
+        AddedFiles added;
+        try { added = await pending; }
+        catch (Exception) when (!Here(owner)) { return; }
+        finally
+        {
+            if (Here(owner))
+            {
+                bool inside = ClearFileProgress(open);
+                open.ShowDetails();
+                if (inside) Enter(open.Body);
+            }
+        }
+        if (!Here(owner) || added.Missing is not { Length: > 0 } missing) return;
+        var result = missing is [var file] ? $"{file.Name} wasn’t added." : $"{missing.Length} files weren’t added.";
+        if (added.Failure is Exception e) Notify($"{result} {Explain(e)}", InfoBarSeverity.Error);
+        else Notify(result);
+    }
+
+    private async Task<IncomingFile[]> PickFiles()
+    {
         var picker = new FileOpenPicker();
         picker.FileTypeFilter.Add("*");
         WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
-        try
-        {
-            foreach (var file in await picker.PickMultipleFilesAsync())
-            {
-                // Refuse a file that is too large before reading it.
-                var size = (await file.GetBasicPropertiesAsync()).Size;
-                Attachments.Check(open.Session.Current, size > (ulong)Attachments.Limit ? Attachments.Limit + 1 : (long)size);
-                var data = await Task.Run(async () =>
-                {
-                    using var input = await file.OpenStreamForReadAsync();
-                    using var bytes = new MemoryStream();
-                    await input.CopyToAsync(bytes);
-                    return Convert.ToBase64String(bytes.GetBuffer(), 0, (int)bytes.Length);
-                });
-                if (composer != open) return;
-                open.Session.Attach(new(file.Name, string.IsNullOrEmpty(file.ContentType) ? "application/octet-stream" : file.ContentType, data));
-            }
-        }
-        finally { if (composer == open) open.ShowDetails(); }
+        var files = await picker.PickMultipleFilesAsync();
+        return files.Select(file => new IncomingFile(file.Name, string.IsNullOrEmpty(file.ContentType) ? "application/octet-stream" : file.ContentType,
+            async ct => (long)Math.Min((await file.GetBasicPropertiesAsync().AsTask(ct)).Size, (ulong)Attachments.Limit + 1),
+            _ => file.OpenStreamForReadAsync())).ToArray();
     }
 
     private async Task<long?> ChooseTime(string title)

@@ -101,7 +101,10 @@ public sealed record Snippet(string Id, string AccountId, long Revision, string 
 public sealed record Reminder(string DraftId, string ThreadId, long Due, string State);
 public sealed record ParsedSearch(string? From, string? To, string? Subject, string? Text, bool HasAttachment, bool Unread, bool Starred);
 public sealed record SyncPage(bool More, int Changed, string? OutgoingError = null);
-public sealed record Changes(long Version, ThreadKey[] Keys, bool Reset);
+public sealed record Changes(long Version, ThreadKey[] Keys, bool Reset, bool DraftMarkersOnly = false)
+{
+    public bool AffectsMessages(ThreadKey key) => Reset || (!DraftMarkersOnly && Keys.Contains(key));
+}
 public sealed record BrowserSession(string Url, string Session);
 public sealed class GoogleTokens
 {
@@ -215,6 +218,7 @@ public sealed class MailException(string code) : Exception(code switch
     "senderUnavailable" => "This mailbox can no longer send from the draft’s address. It can be copied to a draft with the primary address.",
     "tooLarge" => "Attachments can total 18 MB per message. Remove a file first.",
     "changed" => "The draft changed. Review it again.",
+    "attaching" => "Files are still being added. Wait or cancel them first.",
     "emptyReply" => "Write a reply or attach a file before sending.",
     "originalGone" => "The original message for this reply couldn’t be identified on this device.",
     "originalChanged" => "The original message changed after this reply was started. Check the conversation.",

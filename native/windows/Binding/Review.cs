@@ -109,7 +109,26 @@ public static class Attachments
     {
         if (adding < 0 || Size(draft) + adding > Limit) throw new MailException("tooLarge");
     }
+
+    // A file can grow after its size was checked, so reading stops at the limit too.
+    internal static async Task<string> Read(Stream input, CancellationToken ct)
+    {
+        using var bytes = new MemoryStream();
+        var part = new byte[81_920];
+        while (await input.ReadAsync(part, ct) is > 0 and var count)
+        {
+            if (bytes.Length + count > Limit) throw new MailException("tooLarge");
+            bytes.Write(part, 0, count);
+        }
+        return Convert.ToBase64String(bytes.GetBuffer(), 0, (int)bytes.Length);
+    }
 }
+
+// A file someone chose to attach. Nothing of it has been read yet.
+public sealed record IncomingFile(string Name, string Type, Func<CancellationToken, Task<long>> Size, Func<CancellationToken, Task<Stream>> Open);
+
+// The chosen files that are not in the draft. Without a failure, someone canceled the rest.
+public sealed record AddedFiles(IncomingFile[] Missing, Exception? Failure = null);
 
 // Each request owns its CTS until all awaited work, including cancellation, has returned.
 // Access from the window dispatcher only.

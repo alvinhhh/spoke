@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
 using Windows.UI.ViewManagement;
 
@@ -354,10 +355,9 @@ internal sealed partial class Workspace : Window
         work.Cancel();
     }
 
-    private void Page(string title, string text, params UIElement[] actions)
+    private void StartPage(StackPanel page)
     {
         timer.Stop();
-        var page = Column(12, Theme.Text(title, Theme.Heading), Theme.Text(text), Column(8, actions));
         page.MaxWidth = 440;
         page.Margin = new(24);
         page.VerticalAlignment = VerticalAlignment.Center;
@@ -368,19 +368,62 @@ internal sealed partial class Workspace : Window
         Title = "Spoke";
     }
 
-    private void Recover(Exception problem) => Page("Couldn’t open mail on this device", Explain(problem), Action("Try again", Start),
-        vault.UsingSample ? Action("Open connected mail", () => Open(false), quiet: true) : Action("Try sample inbox", () => Open(true), quiet: true));
+    private void Recover(Exception problem) => StartPage(Column(12, Theme.Text("Couldn’t open mail on this device", Theme.Heading),
+        Theme.Text(Explain(problem)), Action("Try again", Start),
+        vault.UsingSample ? Action("Open connected mail", () => Open(false), quiet: true) : Action("Try sample inbox", () => Open(true), quiet: true)));
+
+    private static async Task ShowMark(Image image)
+    {
+        // The mark is part of the executable. First launch never downloads artwork.
+        try
+        {
+            using var icon = typeof(Workspace).Assembly.GetManifestResourceStream("Spoke.icon.svg");
+            if (icon == null) return;
+            using var stream = icon.AsRandomAccessStream();
+            var source = new SvgImageSource();
+            if (await source.SetSourceAsync(stream) == SvgImageSourceLoadStatus.Success)
+                image.Source = source;
+        }
+        catch (Exception) { image.Visibility = Visibility.Collapsed; }
+    }
 
     private void Welcome()
     {
-        var actions = new[] { (Provider.Gmail, "Connect Google"), (Provider.Graph, "Connect Microsoft") }
-            .Where(p => Accounts.Configured(p.Item1)).Select(p => Action(p.Item2, () => SignIn(p.Item1))).ToArray();
-        // What Spoke does with the account comes before any sign-in, whichever ones this build offers.
-        Page("Connect a mailbox", "Spoke reads and organizes mail, keeps a copy on this device and sends messages you write." +
-            (actions.Length > 0 ? "" : "\n\nThis build isn’t registered for Google or Microsoft sign-in."),
-            [.. actions, Action("Connect by email address", ConnectOther),
-             Action("Try sample inbox", () => Open(true), quiet: actions.Length != 0),
-             Theme.Text("The sample inbox uses fictional mail and can’t send messages.", Theme.Secondary), HelpLinks()]);
+        var icon = new Image { Width = 36, Height = 36 };
+        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
+        var name = Theme.Text("Spoke", "TitleTextBlockStyle");
+        name.VerticalAlignment = VerticalAlignment.Center;
+        var brand = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { icon, name } };
+
+        bool google = Accounts.Configured(Provider.Gmail), microsoft = Accounts.Configured(Provider.Graph);
+        var connect = Column(8);
+        if (google) connect.Children.Add(Action("Connect Google", () => SignIn(Provider.Gmail)));
+        if (microsoft) connect.Children.Add(Action("Connect Microsoft", () => SignIn(Provider.Graph)));
+        var email = Action("Connect by email address", ConnectOther);
+        if (!google && !microsoft) email.Style = Theme.Get<Style>("AccentButtonStyle");
+        connect.Children.Add(email);
+        foreach (var button in connect.Children.OfType<Button>())
+        {
+            button.HorizontalAlignment = HorizontalAlignment.Stretch;
+            button.MinHeight = 40;
+        }
+
+        string availability = (google, microsoft) switch
+        {
+            (true, true) => "For IMAP or POP, choose Connect by email address.",
+            (true, false) => "Microsoft sign-in is unavailable in this build. Other mailboxes can use IMAP or POP.",
+            (false, true) => "Google sign-in is unavailable in this build. Other mailboxes can use IMAP or POP.",
+            _ => "Use IMAP or POP. Google and Microsoft sign-in are unavailable in this build."
+        };
+        connect.Children.Add(Theme.Text(availability, Theme.Secondary));
+        var sampleButton = Action("Try sample inbox", () => Open(true));
+        var sampleNote = Theme.Text("Fictional mail. Sending is disabled.", Theme.Secondary);
+        sampleNote.VerticalAlignment = VerticalAlignment.Center;
+        var divider = new Microsoft.UI.Xaml.Shapes.Rectangle { Style = Theme.Get<Style>("LineStyle") };
+        StartPage(Column(20, brand, Column(6, Theme.Text("Connect a mailbox", Theme.Heading),
+            Theme.Text("Spoke reads and organizes mail, keeps a copy on this device and sends messages you write.")),
+            connect, divider, Line(sampleButton, sampleNote), HelpLinks()));
+        _ = ShowMark(icon);
     }
 
     private async Task Home()
@@ -432,7 +475,7 @@ internal sealed partial class Workspace : Window
     {
         var open = mail;
         return pages.RefreshWhenIdle(() => !closing && open != null && open == mail, () => Load(
-            reread: changes != null && (changes.Reset || shown?.Thread is ThreadKey key && changes.Keys.Contains(key))));
+            reread: changes != null && (changes.Reset || shown?.Thread is ThreadKey key && changes.AffectsMessages(key))));
     }
 
     private async Task Sync()
@@ -539,6 +582,8 @@ internal sealed partial class Workspace : Window
     private async Task<bool> ReadyToClose()
     {
         if (composer is Editing open)
+        {
+            if (RefuseAttaching(open)) return false;
             try
             {
                 if (open.Session.DiscardPending)
@@ -553,6 +598,7 @@ internal sealed partial class Workspace : Window
                 if (!await Ask("Close without saving?", "This draft couldn’t be saved. " + Explain(e), "Close without saving", "Keep open", safe: false))
                     return false;
             }
+        }
         if (mail == null || sample) return true;
         int soon = (await mail.Outbox()).Count(o => o.State == "queued" && o.Due <= Now + 60);
         return soon == 0 || await Ask("Close before sending?", (soon == 1 ? "One message is" : $"{soon} messages are") +

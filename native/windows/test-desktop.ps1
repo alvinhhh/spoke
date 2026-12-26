@@ -352,6 +352,15 @@ function Test-ReplySources {
         $script:ui.ComparesQuotes($conversation) -and $script:ui.ReplyBelow($conversation)
     }
     Save-Screenshot 'conversation'
+    # The file opens from the comparison, and closing it leaves both quotes and the draft in place.
+    Wait-Until 'the file of the corrected quote' $StepSeconds { $script:ui.Press('Preview print-quote.txt') }
+    Wait-Until 'the corrected price in that file' $StepSeconds {
+        $script:ui.PreviewHolds('Text of print-quote.txt', ('400 copies ' + [char]0x2014 + ' USD 650'))
+    }
+    Wait-Until 'Close preview beside the draft' $StepSeconds { $script:ui.Press('Close preview') }
+    Wait-Until 'both quotes after the preview' $StepSeconds {
+        $script:ui.Absent($button, 'Close preview') -and $script:ui.ComparesQuotes($conversation)
+    }
     Wait-Until 'both messages to unfold' $StepSeconds { $script:ui.UnfoldAll($conversation, 'Maya Patel <maya@paper.example>') }
     Wait-Until 'the corrected quote in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $corrected) }
     Wait-Until 'the first estimate in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $estimate) }

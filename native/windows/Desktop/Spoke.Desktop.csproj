@@ -35,6 +35,7 @@
     <PackageReference Include="Microsoft.Identity.Client" Version="4.94.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="11.0.1" />
     <ProjectReference Include="../Binding/Spoke.Binding.csproj" />
+    <EmbeddedResource Include="../../../assets/icon.svg" LogicalName="Spoke.icon.svg" />
     <Content Include="Spoke.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <!-- The licenses of everything in the package. scripts/notices.py writes the file and compares it. See docs/notices.md. -->
     <Content Include="../../../notices/windows/ThirdPartyNotices.txt" Link="ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

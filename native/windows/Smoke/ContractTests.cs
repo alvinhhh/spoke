@@ -68,6 +68,11 @@ internal static class ContractTests
         That(archive == """{"op":"mutate","keys":[{"accountId":"work","threadId":"quote"}],"action":{"kind":"archive"}}""", "Archive");
         That(Wire.Encode(new { mode = ComposeMode.ReplyAll, view = View.NeedsReply }) ==
             """{"mode":"replyAll","view":"needsReply"}""", "Enum names");
+        var key = new ThreadKey("work", "quote");
+        var markers = Wire.Decode<Changes>("""{"ok":true,"data":{"version":3,"keys":[{"accountId":"work","threadId":"quote"}],"reset":false,"draftMarkersOnly":true}}""");
+        That(markers.Keys.Contains(key) && !markers.AffectsMessages(key), "The first autosave updates the list without reopening a conversation");
+        That((markers with { Reset = true }).AffectsMessages(key) && new Changes(3, [key], false).AffectsMessages(key),
+            "A reset or an older engine refreshes the messages");
         That(Wire.Decode<Receipt>("""{"ok":true,"data":{"receipt":"opaque","changed":1}}""").ReceiptId == "opaque", "Receipt");
         var page = Wire.Decode<MailPage>("""
             {"ok":true,"data":{"rows":[{"accountId":"w/a","threadId":"a","sender":"A","subject":"Quote","preview":"",

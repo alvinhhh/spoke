@@ -360,7 +360,8 @@ public sealed class SpokeTestWindow
         });
     }
 
-    // The two figures must be available together before either row is opened.
+    // The two figures must be available together before either row is opened. The corrected quote keeps
+    // its question and its file, and the earlier one stays the smaller of the two.
     public bool ComparesQuotes(string area)
     {
         return Try(delegate
@@ -368,19 +369,22 @@ public sealed class SpokeTestWindow
             foreach (var place in Areas(area))
             {
                 var newest = First(place, ExpandCollapseState, 0, e => Visible(e) && Named(e, "Newest, ") &&
-                    Named(e, "Replying to") && Named(e, "1 attachment") && Named(e, "USD 650"));
+                    Named(e, "Replying to") && Named(e, "1 attachment") && Named(e, "USD 650") &&
+                    Named(e, "by Friday?"));
                 var earlier = First(place, ExpandCollapseState, 0, e => Visible(e) && Named(e, "Earlier, ") &&
                     !Named(e, "Replying to") && Named(e, "USD 800"));
-                if (newest == null || earlier == null) continue;
+                var file = Find(place, Button, n => n == "Preview print-quote.txt", true);
+                if (newest == null || earlier == null || file == null) continue;
                 var panel = (double[])place.GetCurrentPropertyValue(BoundingRectangle);
                 var first = (double[])newest.GetCurrentPropertyValue(BoundingRectangle);
                 var second = (double[])earlier.GetCurrentPropertyValue(BoundingRectangle);
-                if (first[1] >= panel[1] - 1 && first[1] + first[3] <= second[1] + 1 &&
-                    second[1] + second[3] <= panel[1] + panel[3] + 1) return true;
-                Problem = "The two quote previews overlap or do not fit in the conversation.";
+                var middle = (double[])file.GetCurrentPropertyValue(BoundingRectangle);
+                if (first[1] >= panel[1] - 1 && first[1] + first[3] <= middle[1] + 1 && middle[1] + middle[3] <= second[1] + 1 &&
+                    first[3] > second[3] * 1.3 && second[1] + second[3] <= panel[1] + panel[3] + 1) return true;
+                Problem = "The two quote previews overlap, do not fit in the conversation or give the corrected quote too little room.";
                 return false;
             }
-            Problem = "Both distinct quote previews and the reply target must be visible.";
+            Problem = "Both distinct quote previews, the reply target and its file must be visible.";
             return false;
         });
     }

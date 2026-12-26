@@ -33,7 +33,13 @@ internal static class DraftSessionTests
         ("lost send response prevents a second send", LostSend),
         ("an empty reply is told from a written one", EmptyReply),
         ("a refused empty reply stays editable", RefusedEmptyReply),
-        ("discarded draft stays closed", Closed)
+        ("discarded draft stays closed", Closed),
+        ("a draft waits for the files being added", AttachingHoldsDraft),
+        ("files chosen during the closing save keep the draft open", AttachingDuringClose),
+        ("canceled files never arrive late", CanceledFiles),
+        ("late cleanup and cancel actions leave the next file batch alone", ChooseAgain),
+        ("a failed file keeps the others and the text", FailedFile),
+        ("the size limit counts what was read", FileLimit)
     ];
 
     private const string Sender = "sam@work.example";
@@ -717,5 +723,170 @@ internal static class DraftSessionTests
         await session.Save();
         That(session.Current == discarded && engine.Calls.Select(c => c.Op).SequenceEqual(["discard"]),
             "Late actions never reopen the draft");
+    }
+
+    private static IncomingFile Incoming(string name, Func<CancellationToken, Task<Stream>> open, long size = 1) =>
+        new(name, "text/plain", _ => Task.FromResult(size), open);
+    private static IncomingFile Ready(string name, int bytes = 1, long? size = null) =>
+        Incoming(name, _ => Task.FromResult<Stream>(new MemoryStream(new byte[bytes])), size ?? bytes);
+    private static Func<Task<IncomingFile[]>> Chosen(params IncomingFile[] files) => () => Task.FromResult(files);
+    private static string[] Names(DraftSession session) => session.Current.Attachments.Select(f => f.Name).ToArray();
+
+    // Ignores the token, like a network drive that no longer answers.
+    private sealed class Stalled(string name)
+    {
+        private readonly TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<Stream> data = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Entered => entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        public IncomingFile File => Incoming(name, _ => { entered.TrySetResult(); return data.Task; });
+        public void Arrive() => data.TrySetResult(new MemoryStream([1]));
+    }
+
+    private static Recorder Storing() => new(new Script().On("save", r => Sent(r)).On("discard", _ => null)
+        .On("queue", _ => new Outgoing("work", "d1", "Quote", 2_000_000_000, "queued")));
+
+    private static async Task AttachingHoldsDraft()
+    {
+        var engine = Storing();
+        await using var mail = new Mail(engine);
+        var form = new Form(new DraftSession(mail, Letter, Sender));
+        var session = form.Session;
+        var picker = new TaskCompletionSource<IncomingFile[]>();
+        var slow = new Stalled("slow.txt");
+        var steps = new List<int>();
+        var adding = session.AddFiles(() => picker.Task, (_, left) => steps.Add(left.Length));
+        async Task Refused()
+        {
+            That(session.Attaching, "Still adding");
+            await Fails("attaching", () => session.Queue(session.Current));
+            await Fails("attaching", session.Discard);
+            await Fails("attaching", () => session.AddFiles(Chosen()));
+            That(!await session.FlushForClose(() => true) && !session.Tracking.Locked, "It stays open and editable");
+        }
+        await Refused();
+        picker.SetResult([Ready("first.txt"), slow.File]);
+        await slow.Entered;
+        await Refused();
+        await form.Type(form.Body, "Typed meanwhile");
+        That(session.Current.Body == "Typed meanwhile" && !session.Dirty && Names(session) is ["first.txt"], "Writing and saving go on");
+        That(engine.Count("queue") + engine.Count("discard") == 0, "Nothing left the editor");
+        slow.Arrive();
+        That((await adding).Missing.Length == 0 && !session.Attaching && steps is [2, 1], "Every file arrived");
+        That(Names(session) is ["first.txt", "slow.txt"] && session.Current.Body == "Typed meanwhile", "Files and text are together");
+        That(await session.FlushForClose(() => true) && !session.Dirty, "It can close now");
+        await session.Queue(session.Current);
+        That(Sent(engine.Calls.Last(c => c.Op == "save").Request).Attachments.Length == 2 && engine.Count("queue") == 1, "Sent with both files");
+        await Fails("changed", () => session.AddFiles(Chosen(Ready("late.txt"))));
+    }
+
+    private static async Task AttachingDuringClose()
+    {
+        using var pause = new Pause();
+        var engine = Storing();
+        engine.Before = op => { if (op == "save") pause.Hold(); };
+        await using var mail = new Mail(engine);
+        var session = new DraftSession(mail, Letter, Sender);
+        session.Edit(d => d with { Body = "Closing" });
+        var closing = session.FlushForClose(() => true);
+        await pause.Entered;
+        var slow = new Stalled("slow.txt");
+        var adding = session.AddFiles(Chosen(slow.File));
+        pause.Release();
+        That(!await closing && session.Attaching, "The close gives way");
+        slow.Arrive();
+        await adding;
+        That(Names(session) is ["slow.txt"] && await session.FlushForClose(() => true), "The file is kept");
+    }
+
+    private static async Task CanceledFiles()
+    {
+        await using var mail = new Mail(Storing());
+        var form = new Form(new DraftSession(mail, Letter, Sender));
+        var session = form.Session;
+        session.CancelAttaching();
+        var slow = new Stalled("slow.txt");
+        var adding = session.AddFiles(Chosen(Ready("first.txt"), slow.File, Ready("last.txt")));
+        await slow.Entered;
+        await form.Type(form.Body, "Kept");
+        session.CancelAttaching();
+        That(!session.Attaching && await session.FlushForClose(() => true), "Canceling releases the draft at once");
+        That(await adding is { Failure: null, Missing: [{ Name: "slow.txt" }, { Name: "last.txt" }] }, "The files left out are named");
+        var before = session.Current;
+        slow.Arrive();
+        await Task.Delay(50);
+        await Dispatcher.Settle();
+        That(session.Current == before && Names(session) is ["first.txt"] && before.Body == "Kept", "The late file is ignored");
+
+        // The picker can be the part that never returns.
+        var picker = new TaskCompletionSource<IncomingFile[]>();
+        adding = session.AddFiles(() => picker.Task);
+        session.CancelAttaching();
+        picker.SetResult([Ready("late.txt")]);
+        await adding;
+        await Dispatcher.Settle();
+        That(session.Current == before && !session.Attaching, "A late choice is ignored too");
+    }
+
+    private static async Task ChooseAgain()
+    {
+        await using var mail = new Mail(Storing());
+        var session = new DraftSession(mail, Letter, Sender);
+        Stalled old = new("old.txt"), next = new("new.txt");
+        long progress = 0;
+        void Reading(long batch, IncomingFile[] left) => progress = batch;
+        var first = session.AddFiles(Chosen(old.File), Reading);
+        var firstBatch = session.FileBatch;
+        await old.Entered;
+        That(progress == firstBatch, "The first cancel button belongs to the first read");
+        session.CancelAttaching(firstBatch);
+        var second = session.AddFiles(Chosen(next.File), Reading);
+        var secondBatch = session.FileBatch;
+        await next.Entered;
+        // Resume the first caller only once the new progress and cancel action are visible.
+        old.Arrive();
+        That(await first is { Missing: [{ Name: "old.txt" }] }, "The first caller has a cancellation to report");
+        That(firstBatch != session.FileBatch && progress == secondBatch && session.FileBatch == secondBatch,
+            "Only the second caller may clear progress or report a result");
+        session.CancelAttaching(firstBatch);
+        That(session.Attaching && Names(session).Length == 0, "An old cancel action cannot release the new batch");
+        await Fails("attaching", () => session.Queue(session.Current));
+        next.Arrive();
+        await second;
+        That(!session.Attaching && session.FileBatch == secondBatch && Names(session) is ["new.txt"],
+            "The second choice owns cleanup even after the draft is released");
+    }
+
+    private static async Task FailedFile()
+    {
+        await using var mail = new Mail(Storing());
+        var session = new DraftSession(mail, Letter, Sender);
+        // A provider that gives up reports a cancellation of its own. That is a failure here.
+        foreach (var problem in new Exception[] { new IOException(), new OperationCanceledException() })
+        {
+            session.Edit(d => d with { Attachments = [] });
+            var added = await session.AddFiles(Chosen(Ready("first.txt"), Incoming("bad.txt", _ => Task.FromException<Stream>(problem)), Ready("last.txt")));
+            That(added.Failure != null && added.Missing.Select(f => f.Name).SequenceEqual(["bad.txt", "last.txt"]), "Reported");
+            That(!session.Attaching && Names(session) is ["first.txt"] && session.Current.Body == Letter.Body, "The rest stays");
+        }
+        That((await session.AddFiles(Chosen())).Missing.Length == 0 && !session.Attaching, "Choosing nothing");
+        bool failed = false;
+        try { await session.AddFiles(() => throw new IOException()); }
+        catch (IOException) { failed = true; }
+        That(failed && !session.Attaching && await session.FlushForClose(() => true), "A failed picker holds nothing up");
+    }
+
+    private static async Task FileLimit()
+    {
+        await using var mail = new Mail(Storing());
+        var full = Letter with { Attachments = [new("big.bin", "text/plain", Convert.ToBase64String(new byte[Attachments.Limit - 2]))] };
+        var session = new DraftSession(mail, full, Sender);
+        static bool TooLarge(AddedFiles added) => added is { Missing.Length: 1, Failure: MailException { Code: "tooLarge" } };
+        bool opened = false;
+        That(TooLarge(await session.AddFiles(Chosen(Incoming("a", _ => { opened = true; return Task.FromResult(Stream.Null); }, 3)))) && !opened,
+            "Refused before it is read");
+        That(TooLarge(await session.AddFiles(Chosen(Ready("grown", 3, size: 1)))) && ReferenceEquals(session.Current, full), "It grew after the check");
+        That((await session.AddFiles(Chosen(Ready("fits", 2)))).Missing.Length == 0 && Attachments.Size(session.Current) == Attachments.Limit, "Exactly full");
+        // Never holds more than one message can carry.
+        await Fails("tooLarge", () => Attachments.Read(new MemoryStream(new byte[Attachments.Limit + 1]), default));
     }
 }

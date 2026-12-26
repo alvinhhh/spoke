@@ -195,7 +195,7 @@ internal static class Theme
                 <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
                 <TextBlock x:Name="Time" Style="{StaticResource RowNoteStyle}" TextAlignment="Right" Typography.NumeralAlignment="Tabular" />
               </StackPanel>
-              <TextBlock x:Name="Mailbox" Grid.Column="4" MinWidth="52" MaxWidth="120" TextAlignment="Right"
+              <TextBlock x:Name="Mailbox" FontWeight="SemiBold" Grid.Column="4" MinWidth="52" MaxWidth="120" TextAlignment="Right"
                          Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
               <Grid x:Name="Slot" Grid.Column="3" HorizontalAlignment="Right" VerticalAlignment="Center" />
             </Grid>
@@ -222,7 +222,7 @@ internal static class Theme
                 <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
                 <TextBlock x:Name="Time" Style="{StaticResource RowNoteStyle}" TextAlignment="Right" Typography.NumeralAlignment="Tabular" />
               </StackPanel>
-              <TextBlock x:Name="Mailbox" Grid.Column="4" MinWidth="52" MaxWidth="120" TextAlignment="Right"
+              <TextBlock x:Name="Mailbox" FontWeight="SemiBold" Grid.Column="4" MinWidth="52" MaxWidth="120" TextAlignment="Right"
                          Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
               <Grid x:Name="Slot" Grid.Column="3" Margin="0,-5,0,-5" HorizontalAlignment="Right" VerticalAlignment="Center" />
             </Grid>
@@ -247,7 +247,7 @@ internal static class Theme
                 <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
                 <TextBlock x:Name="Time" Style="{StaticResource RowNoteStyle}" TextAlignment="Right" Typography.NumeralAlignment="Tabular" />
               </StackPanel>
-              <TextBlock x:Name="Mailbox" Grid.Column="3" MinWidth="52" MaxWidth="96" TextAlignment="Right"
+              <TextBlock x:Name="Mailbox" FontWeight="SemiBold" Grid.Column="3" MinWidth="52" MaxWidth="96" TextAlignment="Right"
                          Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
               <TextBlock x:Name="Subject" TextTrimming="WordEllipsis" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowTextStyle}" />
               <TextBlock x:Name="Preview" TextTrimming="WordEllipsis" Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource RowNoteStyle}" />

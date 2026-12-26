@@ -68,6 +68,9 @@ internal sealed partial class Workspace
         reader.Children.Clear();
         reader.Children.Add(Column(0, note, reload, content));
         open.ShowHistory(true);
+        // Opening history puts the focus on the page. A thin frame still shows that without outweighing the messages.
+        if (!new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast)
+            (reading.FocusVisualPrimaryThickness, reading.FocusVisualSecondaryThickness) = (new(1), new(0));
         AutomationProperties.SetName(reading, "Conversation, newest message first");
         // Start the read before focusing its loading indicator. The return
         // button stays available even if reading the first page takes a while.
@@ -85,6 +88,8 @@ internal sealed partial class Workspace
         reads.Cancel();
         reads.Dispose();
         open.ShowHistory(false);
+        reading.ClearValue(FrameworkElement.FocusVisualPrimaryThicknessProperty);
+        reading.ClearValue(FrameworkElement.FocusVisualSecondaryThicknessProperty);
         if (composer != open) return;
         reader.Children.Clear();
         if (open.Answered is Answered context) reader.Children.Add(context.Content);
@@ -345,7 +350,7 @@ internal sealed partial class Workspace
         {
             content.Spacing = 4;
             rows.Spacing = 4;
-            content.Margin = new(0, 8, 0, 0);
+            content.Margin = new(0, 4, 0, 0);
         }
 
         Button next = null!;
@@ -378,10 +383,14 @@ internal sealed partial class Workspace
             // Starting over takes out the rows, and the focus with them.
             bool focused = next.FocusState != FocusState.Unfocused;
             if (last == null) rows.Children.Clear();
-            var added = result.Messages.Select((m, i) => inline
-                ? (FrameworkElement)InlineSource(m, last == null && i == 0,
-                    original != null && m.Id == original.Id && m.Revision == original.Revision, Live)
-                : ConversationRow(m, last == null && i == 0, Live)).ToArray();
+            var added = result.Messages.Select((m, i) =>
+            {
+                bool newest = last == null && i == 0;
+                if (!inline) return (FrameworkElement)ConversationRow(m, newest, Live);
+                bool parent = original != null && m.Id == original.Id && m.Revision == original.Revision;
+                // Without a known original, the newest message is the one to read first.
+                return InlineSource(m, newest, parent, parent || original == null && newest, Live);
+            }).ToArray();
             foreach (var row in added) rows.Children.Add(row);
             last = result.Messages[^1];
             int total = rows.Children.Count;
@@ -401,26 +410,39 @@ internal sealed partial class Workspace
         // Also retries. It stays through a failure, and with it the keyboard focus.
         next = Action("", Load);
         next.Visibility = Visibility.Collapsed;
-        foreach (var item in new UIElement[] { count, rows, next }) content.Children.Add(item);
+        // Above a draft every line counts, so the messages come before their number.
+        foreach (var item in inline ? new UIElement[] { rows, count, next } : [count, rows, next]) content.Children.Add(item);
         return (content, note, Load);
     }
 
-    // A compact header keeps the two amounts, dates or other details a
-    // correspondent corrected in view together. Only expand full text on demand.
-    private StackPanel InlineSource(Message message, bool newest, bool parent, Func<bool> current)
+    // The message being answered keeps enough of its text to answer from. The others stay to two small lines,
+    // so an amount or a date that was corrected can be compared. The full text opens on demand.
+    private StackPanel InlineSource(Message message, bool newest, bool parent, bool lead, Func<bool> current)
     {
-        var fold = new Disclosure();
+        var fold = new Disclosure { Padding = new(11, 3, 11, 3) };
         AutomationProperties.SetHeadingLevel(fold, AutomationHeadingLevel.Level2);
-        var panel = Column(4, fold);
-        string position = newest ? "Newest" : "Earlier";
+        var panel = Column(0);
+        if (!newest) panel.Children.Add(new Microsoft.UI.Xaml.Shapes.Rectangle { Style = Theme.Get<Style>("LineStyle"), Margin = new(0, 0, 0, 3) });
+        panel.Children.Add(fold);
+        int keep = panel.Children.Count;
+
+        var file = lead ? OnlyFile(message, current) : null;
+        string position = newest ? "Newest" : "Earlier", files = Files(message.Attachments.Length);
         var details = new List<string> { position };
-        if (message.Attachments.Length > 0) details.Add(Files(message.Attachments.Length));
-        var heading = Head(message, string.Join(" · ", details.Append(Soon(message.At))), parent);
+        if (files.Length > 0) details.Add(files);
+        // A file with its own button is not counted beside the time as well.
+        var heading = Head(message, string.Join(" · ", (file == null ? details : [position]).Append(Soon(message.At))), parent);
         if (parent) details.Add("Replying to");
-        AutomationProperties.SetHeadingLevel(heading.Children[0], AutomationHeadingLevel.None);
-        var excerpt = Excerpt(message.Body);
-        var preview = Theme.Text(excerpt, Theme.Secondary);
-        preview.MaxLines = 1;
+        var from = (TextBlock)heading.Children[0];
+        if (!lead)
+        {
+            from.Style = Theme.Get<Style>(Theme.Secondary);
+            from.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        }
+        AutomationProperties.SetHeadingLevel(from, AutomationHeadingLevel.None);
+        var excerpt = lead ? Opening(message.Body) : Excerpt(message.Body);
+        var preview = Theme.Text(excerpt, lead ? Theme.Body : Theme.Secondary);
+        preview.MaxLines = lead ? 4 : 1;
         preview.TextWrapping = TextWrapping.Wrap;
         preview.TextTrimming = TextTrimming.CharacterEllipsis;
         var label = Column(2, heading, preview);
@@ -432,24 +454,69 @@ internal sealed partial class Workspace
         }
         var summary = string.Join(", ", details) + ", " + Sender(message) + ", " + When(message.At);
         fold.Show(label, summary + ", " + excerpt);
+        if (file != null) panel.Children.Add(file);
         fold.Click += (_, _) =>
         {
             if (!current()) return;
+            // What is below goes away, and the focus must not go with it.
+            if (HasFocus(panel) && !HasFocus(fold)) fold.Focus(FocusState.Programmatic);
             fold.Expanded = !fold.Expanded;
             preview.Visibility = Shown(!fold.Expanded);
             AutomationProperties.SetName(fold, fold.Expanded ? summary : summary + ", " + excerpt);
+            while (panel.Children.Count > keep) panel.Children.RemoveAt(keep);
             if (!fold.Expanded)
             {
-                while (panel.Children.Count > 1) panel.Children.RemoveAt(1);
+                if (file != null) panel.Children.Add(file);
                 return;
             }
             var full = Column(4, ModelText(Named(message.Subject)), Theme.Text("To " + string.Join(", ", message.To), Theme.Secondary));
             if (message.Cc.Length > 0) full.Children.Add(Theme.Text("Cc " + string.Join(", ", message.Cc), Theme.Secondary));
             AddText(full, message, () => current() && fold.Expanded);
-            full.Margin = new(24, 0, 0, 12);
+            full.Margin = new(24, 4, 0, 12);
             panel.Children.Add(full);
         };
         return panel;
+    }
+
+    // One line for a single file. Several, or one that can't be read, are listed in the full message.
+    private Button? OnlyFile(Message message, Func<bool> current)
+    {
+        if (message.Attachments is not [var file] || message.FileAt(0) is not { } part) return null;
+        var clip = Theme.Icon("\uE723");
+        clip.FontSize = 12;
+        clip.VerticalAlignment = VerticalAlignment.Center;
+        AutomationProperties.SetAccessibilityView(clip, AccessibilityView.Raw);
+        string label = (part.CanPreviewText ? "Preview " : "Save ") + file.Name;
+        var name = Theme.Text(part.CanPreviewText ? file.Name : label, Theme.Secondary);
+        name.TextWrapping = TextWrapping.NoWrap;
+        name.TextTrimming = TextTrimming.CharacterEllipsis;
+        if (part.CanPreviewText) name.TextDecorations = Windows.UI.Text.TextDecorations.Underline;
+        var face = new Grid { ColumnSpacing = 6 };
+        face.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        face.ColumnDefinitions.Add(new());
+        Place(face, clip, 0);
+        Place(face, name, 0, 1);
+
+        Button open = null!;
+        open = Action(label, () => part.CanPreviewText ? PreviewText(open, message, 0, current) : Download(message, 0, current), quiet: true);
+        open.Content = face;
+        // The icon lines up with the text above it.
+        (open.Padding, open.Margin, open.MinHeight) = (new(4, 2, 4, 2), new(19, 0, 0, 0), 24);
+        open.HorizontalAlignment = HorizontalAlignment.Left;
+        AutomationProperties.SetName(open, label);
+        AutomationProperties.SetHelpText(open, Size(part.Bytes));
+        ToolTipService.SetToolTip(open, label);
+        return open;
+    }
+
+    // More than an excerpt for one line, and it shows where a long text was cut.
+    private static string Opening(string body)
+    {
+        const int most = 600;
+        int end = Math.Min(body.Length, most);
+        if (end < body.Length && char.IsHighSurrogate(body[end - 1])) end--;
+        var text = string.Join(' ', body[..end].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return end < body.Length ? text + "…" : text;
     }
 
     private Expander ConversationRow(Message message, bool expanded, Func<bool> current)

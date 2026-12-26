@@ -168,8 +168,65 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         Changed?.Invoke();
     }
 
+    // Files were chosen for this draft and are not all in it yet. Until then it can't be sent, closed or discarded.
+    private CancellationTokenSource? adding;
+    public bool Attaching => adding != null;
+    // Remains current through the caller's cleanup, even after cancellation releases the draft.
+    public long FileBatch { get; private set; }
+
+    // Adds the files one by one and reports those that are still missing before each. A read that hangs can't be stopped
+    // for certain, so canceling leaves it behind and ignores what it returns. Files that were already added stay.
+    public async Task<AddedFiles> AddFiles(Func<Task<IncomingFile[]>> choose, Action<long, IncomingFile[]>? reading = null)
+    {
+        if (locked) throw new MailException("changed");
+        if (Attaching) throw new MailException("attaching");
+        var batch = ++FileBatch;
+        // Not disposed, because an abandoned read may still use the token.
+        var source = adding = new CancellationTokenSource();
+        var ct = source.Token;
+        IncomingFile[] left = [];
+        try
+        {
+            left = await choose().WaitAsync(ct);
+            while (left is [var next, ..])
+            {
+                ct.ThrowIfCancellationRequested();
+                reading?.Invoke(batch, left);
+                // Refuse a file that is too large before reading it.
+                Attachments.Check(Current, await Task.Run(() => next.Size(ct), ct).WaitAsync(ct));
+                var data = await Task.Run(async () =>
+                {
+                    await using var input = await next.Open(ct);
+                    return await Attachments.Read(input, ct);
+                }, ct).WaitAsync(ct);
+                // The answer can arrive just before the cancellation does.
+                ct.ThrowIfCancellationRequested();
+                Attach(new(next.Name, next.Type, data));
+                left = left[1..];
+            }
+            return new([]);
+        }
+        catch (Exception) when (ct.IsCancellationRequested) { return new(left); }
+        catch (Exception e) when (left.Length > 0) { return new(left, e); }
+        finally { if (adding == source) adding = null; }
+    }
+
+    public void CancelAttaching(long batch)
+    {
+        if (FileBatch == batch) CancelAttaching();
+    }
+
+    public void CancelAttaching()
+    {
+        var source = adding;
+        adding = null;
+        // The system's own cancellation must not hold up the window.
+        _ = source?.CancelAsync();
+    }
+
     public void Attach(Attachment file)
     {
+        if (locked) throw new MailException("changed");
         Attachments.Check(Current, Attachments.Size(file));
         Edit(d => d with { Attachments = [.. d.Attachments, file] });
     }
@@ -396,6 +453,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     {
         Capture();
         if (locked && !(discard && DiscardPending)) throw new MailException("changed");
+        if (Attaching) throw new MailException("attaching");
         DiscardPending = false;
         // The pane is disabled at confirmation. Freeze its current contents
         // before waiting behind an autosave, including any pending TextChanged.

@@ -415,12 +415,13 @@ internal sealed partial class Workspace
             menu.Focus(FocusState.Programmatic);
             return;
         }
-        if (list.ContainerFromItem(entry) == null)
+        var target = list.ContainerFromItem(entry) as ListViewItem;
+        if (target == null)
         {
             list.ScrollIntoView(entry);
             list.UpdateLayout();
+            target = list.ContainerFromItem(entry) as ListViewItem;
         }
-        var target = list.ContainerFromItem(entry) as ListViewItem;
         if (target?.Focus(FocusState.Keyboard) == true && FocusedRow?.Key == entry.Key) return;
 
         // The list can still be realizing its containers after the reader collapsed.

@@ -154,7 +154,7 @@ internal static class ChangeTests
         {
             await desk.Archive("a");
             desk.Hold();
-            var origin = search.Generation;
+            var origin = search.SelectionVersion;
             var pending = desk.Undo();
             That(!pending.IsCompleted, "The Undo is still being written");
             change();
@@ -166,6 +166,12 @@ internal static class ChangeTests
         }
         That(await Pending(() => search.Select(desk.Mail, accounts, "w", "")) is [var same] && same == Thread("a"),
             "An ordinary refresh still selects the restored row");
+        That(await Pending(search.SelectionChanged) == null, "Moving to another row while Undo is writing keeps the new selection");
+        var beforeReload = search.SelectionVersion;
+        var restore = search.RestoreSelection(beforeReload, [Thread("a")]);
+        search.SelectionChanged();
+        That(restore != null && search.RestoreSelection(beforeReload, restore) == null,
+            "A choice made while fetching the refreshed page also wins");
         That(await Pending(() =>
         {
             search.Select(desk.Mail, accounts, "w", "update");
@@ -193,6 +199,9 @@ internal static class ChangeTests
         var preview = cached.Preview(undo, desk.Mail, before)!;
         await Fails("storage", async () => { await undo.Write(); });
         That(undo.End() is { Restore: null } && desk.Changes.Last == null, "No confirmation or second claim on failure");
+        That(cached.OwnsSelection(a, 1) && !cached.OwnsSelection(a, 2) && !cached.OwnsSelection(b, 1) &&
+            !cached.OwnsSelection(Thread("a"), 1) && !cached.OwnsSelection(null, 0),
+            "Restore the prior selection only while the preview alone is selected");
         That(cached.Rollback(before, preview).SequenceEqual(before), "Return the displaced last row on failure");
         That(cached.Rollback(before, preview.Where(r => r != b)).SequenceEqual([c]), "Do not resurrect another pending archive");
         That(cached.Rollback([b], [Thread("a"), b]).SequenceEqual([a, b]), "A newer real row survives rollback");

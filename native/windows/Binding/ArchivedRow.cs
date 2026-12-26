@@ -41,6 +41,9 @@ public sealed class ArchivedRow<T> where T : class
         return result;
     }
 
+    // Ctrl+click can leave the preview selected alongside a newer choice.
+    public bool OwnsSelection(T? selected, int count) => count == 1 && ReferenceEquals(selected, Row);
+
     // A later key can remove a different row in the meantime. Reverse just this
     // insertion and return the displaced tail, preserving all other edits.
     public IEnumerable<T> Rollback(T[] before, IEnumerable<T> current)

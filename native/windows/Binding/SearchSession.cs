@@ -11,8 +11,13 @@ public sealed class SearchSession
     // A refresh stays on the same list. Editing and then returning to the same
     // text starts a new one, even if both lists were empty.
     public long Generation { get; private set; }
+
+    // An in-flight Undo may update the page, but cannot take the selection
+    // back from a person who has moved within it or chosen another mailbox.
+    public long SelectionVersion { get; private set; }
+    public void SelectionChanged() => SelectionVersion++;
     public ThreadKey[]? RestoreSelection(long origin, ThreadKey[]? selection) =>
-        origin == Generation ? selection : null;
+        origin == SelectionVersion ? selection : null;
 
     // An edit can be followed by an empty page before a provider or sync
     // returns matches. Only the first populated page starts at the top.
@@ -87,6 +92,7 @@ public sealed class SearchSession
     {
         if (!reset && Matches(store, accounts, accountId, query)) return false;
         Generation++;
+        SelectionChanged();
         startAtTop = true;
         CancelFocus();
         if (!InMailbox(store, accounts, accountId)) Saved.Cancel();

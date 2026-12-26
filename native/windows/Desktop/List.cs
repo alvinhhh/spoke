@@ -133,6 +133,7 @@ internal sealed partial class Workspace
         list.SelectionChanged += async (_, _) =>
         {
             if (rebuilding) return;
+            results.SelectionChanged();
             UpdateCommands();
             if (panes) await Run(() => Read(Selected));
         };
@@ -262,7 +263,9 @@ internal sealed partial class Workspace
     private async Task<bool> Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null, bool focus = false)
     {
         if (closing || mail == null) return false;
-        if (PrepareResults(reset)) restore = null;
+        bool replaced = PrepareResults(reset);
+        if (replaced) restore = null;
+        long selection = results.SelectionVersion;
         if (focus) results.RequestFocus(searching);
         if (reset) _ = Run(LoadSearches);
         var source = pages.Start();
@@ -297,7 +300,9 @@ internal sealed partial class Workspace
             // Only Poll advances the change cursor. A new list page does not
             // refresh an open conversation or invalidate a prepared reply.
             int known = append ? Rows.Count() : 0;
-            Merge(append ? [.. Rows, .. entries] : entries, restore);
+            restore = results.RestoreSelection(selection, restore);
+            Merge(append ? [.. Rows, .. entries] : entries, restore,
+                tryRealized: !replaced && !append && !panes && !detail && current == Inbox && query.Length == 0);
 #if SPOKE_BENCHMARK
             benchmark.Filled(query, page);
 #endif
@@ -313,7 +318,7 @@ internal sealed partial class Workspace
             // An open message stays open when its row leaves the list. A delivery state moves on by itself.
             if (shown is Entry before && Rows.FirstOrDefault(r => r.Key == before.Key) is Entry now)
             {
-                reread |= now.Source is Outgoing && now != before;
+                reread |= now.Match != before.Match || now.Source is Outgoing && now != before;
                 shown = now;
             }
             UpdateCommands();
@@ -436,7 +441,8 @@ internal sealed partial class Workspace
     }
 
     // Changes only the rows that differ, so the selection, scroll position and focus stay put.
-    private void Merge(IEnumerable<Entry> entries, ThreadKey[]? restore = null, bool keepFocus = true, bool tryRealized = false)
+    private void Merge(IEnumerable<Entry> entries, ThreadKey[]? restore = null, bool keepFocus = true, bool tryRealized = false,
+        bool followRestore = true)
     {
         var next = entries.DistinctBy(e => e.Key).GroupBy(e => e.Heading).Select(g => new Day(g.Key, g)).ToArray();
         // A fresh single-pane result has no row to preserve or select.
@@ -459,6 +465,11 @@ internal sealed partial class Workspace
             // selected, so there a draft or queued message waits to be chosen.
             if (wanted.Length == 0 && all.Length > 0 && (keep.Count > 0 || (panes && composer == null)) && (!panes || all[0].Thread != null))
                 wanted = [all[Math.Clamp(position, 0, all.Length - 1)]];
+            if (wanted.Length == 1)
+            {
+                if (list.SelectedItems.Count != 1 || !ReferenceEquals(Selected, wanted[0])) Choose(wanted[0]);
+                return;
+            }
             if (wanted.ToHashSet().SetEquals(list.SelectedItems.OfType<Entry>())) return;
             list.SelectedItems.Clear();
             foreach (var entry in wanted) list.SelectedItems.Add(entry);
@@ -467,7 +478,7 @@ internal sealed partial class Workspace
         {
             // Undo can finish from a store refresh instead of the in-memory
             // preview. Follow the restored selection in either case.
-            var target = restore != null ? Selected : Rows.FirstOrDefault(r => r.Key == focus.Key);
+            var target = restore != null && followRestore ? Selected : Rows.FirstOrDefault(r => r.Key == focus.Key);
             if (target == null || FocusedRow?.Key != target.Key) FocusList(target, tryRealized);
         }
     }

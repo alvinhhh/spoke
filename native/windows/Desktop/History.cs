@@ -17,6 +17,8 @@ internal sealed partial class Workspace
     {
         public Message Message { get; set; } = message;
         public Disclosure? Fold { get; } = fold;
+        public TextBlock? Body { get; set; }
+        public MatchRange? Highlight { get; set; }
         // A search links the matching disclosure and the latest message in both directions.
         public (ReadingLink Kind, Flow Line, Button Jump)? Navigation { get; set; }
     }
@@ -202,6 +204,8 @@ internal sealed partial class Workspace
     {
         if (row.Fold is not Disclosure fold) return;
         var message = row.Message;
+        row.Body = null;
+        row.Highlight = null;
         // Leave the navigation beside the heading even when the message folds away.
         int keep = row.Navigation == null ? 1 : 2;
         while (row.Children.Count > keep) row.Children.RemoveAt(row.Children.Count - 1);
@@ -216,7 +220,7 @@ internal sealed partial class Workspace
             // The button is the heading already.
             AutomationProperties.SetHeadingLevel(head.Children[0], AutomationHeadingLevel.None);
             fold.Show(head, string.Join(", ", spoken));
-            foreach (var part in Details(message)) row.Children.Add(part);
+            foreach (var part in Details(row)) row.Children.Add(part);
             return;
         }
 

@@ -139,6 +139,7 @@ internal sealed partial class Workspace
         bool open = composer is Editing editing ? row.Source is DraftRow && editing.Session.Current.Id == row.Key.Id : panes && shown?.Key == row.Key;
         if (!open)
         {
+            if (list.SelectedItems.Count != 1 || !ReferenceEquals(Selected, row)) results.SelectionChanged();
             Quietly(() => Choose(row));
             if (!await Read(row)) return;
         }
@@ -170,8 +171,11 @@ internal sealed partial class Workspace
         {
             // A refresh keeps what is unfolded. Coming back from the list is a new visit and starts at the newest message, or at
             // the older one that a search found.
-            bool same = entry != null && shown != null && entry.Key == shown.Key && entry.Match == shown.Match && (panes || detail) &&
-                (entry.Thread == null || reader.Children.OfType<Letter>().Any());
+            // A new match within the same conversation only moves the highlight.
+            // Keep the current scroll position, disclosures and text selection.
+            bool same = entry != null && shown != null && entry.Key == shown.Key && (panes || detail) &&
+                (entry.Thread == null || reader.Children.FirstOrDefault() is StackPanel { Tag: ReaderHeading heading } &&
+                    heading.Thread == entry.Thread);
             shown = entry;
             if (!same) reader.Children.Clear();
             UpdateCommands();
@@ -188,6 +192,8 @@ internal sealed partial class Workspace
             {
                 var messages = await Messages(key, source.Token);
                 if (!threads.Active(source)) return false;
+                // The result page can finish before the conversation does.
+                if (shown != null && shown.Key == entry.Key && shown.Thread == key) entry = shown;
                 shown = entry with { Unread = messages.Any(m => m.Unread), Starred = messages.Any(m => m.Starred) };
                 UpdateCommands();
                 ShowThread(messages, Note(entry));
@@ -249,7 +255,7 @@ internal sealed partial class Workspace
                 (local.Date == previous || local.Date == readerDate);
             AutomationProperties.SetName(reading, Named(messages[^1].Subject));
             // Below a reply, the subject is already in the reply.
-            if (!below) next.Add(Header(messages[^1].Subject, Owner(messages[^1].AccountId), note));
+            if (!below) next.Add(Header(messages[^1].Subject, Owner(messages[^1].AccountId), note, shown?.Thread));
             var letters = reader.Children.OfType<Letter>().ToDictionary(l => (l.Message.AccountId, l.Message.Id));
             int newest = Newest(messages), first = Array.FindIndex(messages, m => letters.ContainsKey((m.AccountId, m.Id)));
             first = first >= 0 ? Math.Min(first, newest) : newest >= LeastFolded ? newest : 0;
@@ -325,6 +331,7 @@ internal sealed partial class Workspace
     // The heading stays first on both messages. Keep the action in place across folds and flag refreshes.
     private void LinkMessages(Letter row, ReadingLink kind)
     {
+        UpdateHighlight(row);
         if (row.Navigation is { } old)
         {
             if (old.Kind == kind) return;
@@ -387,13 +394,23 @@ internal sealed partial class Workspace
         reading.ChangeView(null, top <= reading.ViewportHeight * 0.33 ? 0 : Math.Min(top, reading.ScrollableHeight), null, true);
     }
 
-    private StackPanel Header(string subject, Account owner, string note = "")
+    private sealed record ReaderHeading(ThreadKey? Thread, string Title, string Address, string Note)
     {
-        var name = Theme.Text(Named(subject), Theme.Heading);
+        public override string ToString() => nameof(ReaderHeading);
+    }
+
+    private StackPanel Header(string subject, Account owner, string note = "", ThreadKey? thread = null)
+    {
+        var address = owner.Sample ? $"{owner.Email}  ·  {labels.GetValueOrDefault(owner.Id)}  ·  Sample"
+            : accounts.Length > 1 ? owner.Email : "";
+        var next = new ReaderHeading(thread, Named(subject), address, note);
+        if (thread != null && reader.Children.FirstOrDefault() is StackPanel { Tag: ReaderHeading old } current && old == next)
+            return current;
+        var name = Theme.Text(next.Title, Theme.Heading);
         name.IsTextSelectionEnabled = true;
         var header = Column(4, name);
-        if (accounts.Length > 1 || owner.Sample)
-            header.Children.Add(Theme.Text(owner.Sample ? $"{owner.Email}  ·  {labels.GetValueOrDefault(owner.Id)}  ·  Sample" : owner.Email, Theme.Secondary));
+        header.Tag = next;
+        if (address.Length > 0) header.Children.Add(Theme.Text(address, Theme.Secondary));
         if (note.Length > 0) header.Children.Add(Theme.Text(note, Theme.Secondary));
         return header;
     }
@@ -402,7 +419,7 @@ internal sealed partial class Workspace
     {
         var panel = new Letter(message) { Spacing = 4 };
         panel.Children.Add(Head(message, Soon(message.At)));
-        foreach (var part in Details(message)) panel.Children.Add(part);
+        foreach (var part in Details(panel)) panel.Children.Add(part);
         return panel;
     }
 
@@ -424,8 +441,9 @@ internal sealed partial class Workspace
     }
 
     // Everything below the sender and the time.
-    private IEnumerable<UIElement> Details(Message message)
+    private IEnumerable<UIElement> Details(Letter row)
     {
+        var message = row.Message;
         yield return Theme.Text("To " + string.Join(", ", message.To), Theme.Secondary);
         if (message.Cc.Length > 0) yield return Theme.Text("Cc " + string.Join(", ", message.Cc), Theme.Secondary);
         if (message.Bcc is { Length: > 0 } hidden) yield return Theme.Text("Bcc " + string.Join(", ", hidden), Theme.Secondary);
@@ -436,9 +454,10 @@ internal sealed partial class Workspace
             privacy.TextWrapping = TextWrapping.Wrap;
             yield return privacy;
         }
-        var match = shown?.Thread is ThreadKey key ? shown.Match?.InBody(key, message) : null;
-        yield return BodyText(message, match);
-        foreach (var row in AttachmentRows(message)) yield return row;
+        row.Body = BodyText(message);
+        UpdateHighlight(row);
+        yield return row.Body;
+        foreach (var attachment in AttachmentRows(message)) yield return attachment;
     }
 
     private IEnumerable<UIElement> AttachmentRows(Message message, Func<bool>? current = null)
@@ -491,7 +510,7 @@ internal sealed partial class Workspace
     }
 
     // A single selection across the whole message. Even addresses and markup are just text.
-    private static TextBlock BodyText(Message message, MatchRange? match = null)
+    private static TextBlock BodyText(Message message)
     {
         var body = Theme.Text("");
         body.IsTextSelectionEnabled = true;
@@ -512,13 +531,22 @@ internal sealed partial class Workspace
             else if ((style & BodyRun.Quote) != 0) run.FontFamily = quote ??= new FontFamily("Georgia");
             body.Inlines.Add(run);
         }
+        return body;
+    }
+
+    private void UpdateHighlight(Letter row)
+    {
+        if (row.Body is not TextBlock body) return;
+        var match = shown?.Thread is ThreadKey key ? shown.Match?.InBody(key, row.Message) : null;
+        if (row.Highlight == match) return;
+        row.Highlight = match;
+        body.TextHighlighters.Clear();
         if (match is { } hit)
         {
             var highlight = new Microsoft.UI.Xaml.Documents.TextHighlighter();
             highlight.Ranges.Add(new() { StartIndex = hit.Start, Length = hit.Length });
             body.TextHighlighters.Add(highlight);
         }
-        return body;
     }
 
     private void ShowOutgoing(Outgoing item)

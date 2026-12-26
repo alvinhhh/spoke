@@ -140,7 +140,7 @@ internal sealed partial class Workspace
     // Runs one write of the queue, and refreshes the list once no other waits.
     private async Task InTurn(QueuedWrite write, Func<Task> work)
     {
-        var origin = results.Generation;
+        var origin = results.SelectionVersion;
         try
         {
             try { await work(); }
@@ -261,7 +261,8 @@ internal sealed partial class Workspace
                 {
                     pages.Finish(hold);
                     if (!undone && restoring == undo)
-                        Merge(cached.Rollback(current, Rows), Selected == cached.Row ? [prior] : null);
+                        Merge(cached.Rollback(current, Rows), cached.OwnsSelection(Selected, list.SelectedItems.Count) ? [prior] : null,
+                            followRestore: ReferenceEquals(FocusedRow, cached.Row));
                 }
             }
         });

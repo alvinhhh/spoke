@@ -45,6 +45,21 @@ where
                     json!({"messages":[],"nextPageToken":"older-mail"})
                 }
             }
+            "/gmail/v1/users/me/messages/busy" => {
+                return Ok(Response {
+                    status: 503,
+                    retry_after: None,
+                    body: vec![],
+                });
+            }
+            path @ ("/gmail/v1/users/me/messages/first" | "/gmail/v1/users/me/messages/last") => {
+                let id = path.rsplit('/').next().unwrap();
+                let raw = format!(
+                    "From: Sender <sender@example.org>\r\nSubject: Filing renewal\r\nMessage-ID: <{id}@example.org>\r\n\r\nDue today.\r\n"
+                );
+                json!({"id":id,"threadId":id,"internalDate":"1712000000000",
+                    "labelIds":["INBOX"],"historyId":"19","raw":URL_SAFE_NO_PAD.encode(raw)})
+            }
             "/gmail/v1/users/me/messages/notice" if self.1.is_some() => {
                 match url
                     .query_pairs()
@@ -481,7 +496,7 @@ fn deferred_results_do_not_leak_into_another_query_or_consume_a_failing_cursor()
         Err(Error::Unauthorized)
     );
     assert_eq!(cursor(), checkpoint);
-    let other = json!({"query":"other","next":"unrelated","hits":1,"deferred":["other-message"]});
+    let other = json!({"query":"other","next":"unrelated","hits":1,"deferred":["other-message"],"retry":["other-retry"]});
     engine
         .lock()
         .unwrap()
@@ -498,5 +513,166 @@ fn deferred_results_do_not_leak_into_another_query_or_consume_a_failing_cursor()
         .pull(&account, &fresh, Some(QUERY.into()), &Arc::default())
         .unwrap();
     assert!(cursor()["deferred"].is_null());
+    assert!(cursor()["retry"].is_null());
     assert_eq!(cursor()["hits"], 0);
+}
+
+#[test]
+fn a_failing_item_retries_after_its_siblings_and_later_pages_across_a_restart() {
+    let (dir, engine, account) = mailbox();
+    let cancel = Arc::default();
+    let list = |engine: &Engine| {
+        engine
+            .execute(Request::List {
+                account_id: Some(account.id.clone()),
+                query: Some(QUERY.into()),
+                view: None,
+                limit: None,
+                offset: None,
+            })
+            .unwrap()
+    };
+    engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox(&account.id)
+        .unwrap()
+        .set("incomplete", &false)
+        .unwrap();
+    let initial = client(&account, |token| {
+        assert_eq!(token, None);
+        Ok(
+            json!({"messages":[{"id":"first"},{"id":"busy"},{"id":"last"}],"nextPageToken":"second"}),
+        )
+    });
+    let first = engine
+        .pull(&account, &initial, Some(QUERY.into()), &cancel)
+        .unwrap();
+    assert_eq!(first["changed"], 2);
+    assert_eq!(first["more"], true);
+    assert_eq!(first["incomplete"], true);
+    assert_eq!(list(&engine)["rows"].as_array().unwrap().len(), 2);
+    drop(engine);
+    let engine = Engine::open(dir.path(), &KEY).unwrap();
+    let next = client(&account, |token| {
+        assert_eq!(token, Some("second"));
+        Ok(json!({"messages":[{"id":"notice"}]}))
+    });
+    let second = engine
+        .pull(&account, &next, Some(QUERY.into()), &cancel)
+        .unwrap();
+    assert_eq!(second["more"], true);
+    assert_eq!(second["changed"], 1);
+    assert!(second["limited"].is_null());
+    assert_eq!(list(&engine)["incomplete"], true);
+    drop(engine);
+    let engine = Engine::open(dir.path(), &KEY).unwrap();
+    let retry = client(&account, |_| panic!("must retry only the failed message"));
+    let last = engine
+        .pull(&account, &retry, Some(QUERY.into()), &cancel)
+        .unwrap();
+    assert_eq!(last["more"], false);
+    assert_eq!(last["limited"], true);
+    assert_eq!(last["incomplete"], true);
+    let rows = list(&engine);
+    assert_eq!(rows["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(rows["incomplete"], true);
+    // An explicit new search replaces the error, including a now deleted hit.
+    let fresh = client(&account, |token| {
+        assert_eq!(token, None);
+        Ok(json!({"messages":[]}))
+    });
+    let result = engine
+        .pull(&account, &fresh, Some(QUERY.into()), &cancel)
+        .unwrap();
+    assert_eq!(result["more"], false);
+    assert_eq!(result["incomplete"], false);
+    assert_eq!(list(&engine)["incomplete"], false);
+}
+
+#[test]
+fn a_deferred_item_that_fails_does_not_consume_the_next_page() {
+    let (_dir, engine, account) = mailbox();
+    let cursor = json!({"query":QUERY, "next":"page-two", "deferred":["busy"],"hits":1});
+    engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox(&account.id)
+        .unwrap()
+        .set("remoteSearch", &cursor)
+        .unwrap();
+    let wire = client(&account, |_| {
+        panic!("resume single message before the next page")
+    });
+    let page = engine
+        .pull(&account, &wire, Some(QUERY.into()), &Arc::default())
+        .unwrap();
+    assert_eq!(page["more"], true);
+    let state = engine.lock().unwrap();
+    let search = state
+        .store
+        .mailbox(&account.id)
+        .unwrap()
+        .get::<Search>("remoteSearch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(search.next.as_deref(), Some("page-two"));
+    assert!(search.deferred.is_empty());
+    assert_eq!(search.retry, ["busy"]);
+    assert!(!search.limited);
+}
+
+#[test]
+fn a_retry_that_succeeds_clears_incomplete_and_an_expired_cursor_retires_old_failures() {
+    for expired in [false, true] {
+        let (_dir, engine, account) = mailbox();
+        let next = expired.then_some("old");
+        let failed = if expired { "stale" } else { "notice" };
+        let cursor = json!({"query":QUERY, "next":next, "retry":[failed], "hits":0});
+        engine
+            .lock()
+            .unwrap()
+            .store
+            .mailbox(&account.id)
+            .unwrap()
+            .set("remoteSearch", &cursor)
+            .unwrap();
+        let wire = client(&account, |token| {
+            assert!(expired);
+            match token {
+                Some("old") => Err(Remote::Expired),
+                None => Ok(json!({"messages":[{"id":"notice"}]})),
+                _ => unreachable!(),
+            }
+        });
+        let result = engine
+            .pull(&account, &wire, Some(QUERY.into()), &Arc::default())
+            .unwrap();
+        assert_eq!(result["more"], false);
+        assert_eq!(result["incomplete"], false);
+        assert_eq!(result["changed"], 1);
+    }
+}
+
+#[test]
+fn an_outage_cannot_grow_the_retry_checkpoint_without_bound() {
+    let mut search = Search::default();
+    let ids: Vec<_> = (0..spoke_sync::MAX_SEARCH_IDS)
+        .map(|i| i.to_string())
+        .collect();
+    let mut page = spoke_model::Page::default();
+    search.remember_failures(&page, &ids);
+    search.remember_failures(&page, &ids);
+    assert_eq!(search.retry, ids);
+    assert!(!search.limited);
+    page.removed.push("0".to_owned());
+    search.remember_failures(&page, &["next".into()]);
+    assert!(!search.limited);
+    assert!(!search.retry.contains(&"0".to_owned()));
+    assert_eq!(search.retry.last().unwrap(), "next");
+    search.remember_failures(&page, &["overflow".into()]);
+    assert!(search.limited);
+    assert_eq!(search.retry.len(), spoke_sync::MAX_SEARCH_IDS);
 }

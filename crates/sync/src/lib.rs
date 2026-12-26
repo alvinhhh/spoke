@@ -17,6 +17,7 @@ pub use graph::MessageFilter;
 pub use mime::{
     DeliveryOptions, html_to_text, outgoing, outgoing_from, outgoing_with_options, parse_mime,
 };
+pub use search::MAX_SEARCH_IDS;
 pub use transport::{Http, Method, Request, Response, Transport};
 
 use serde::{Deserialize, Serialize};

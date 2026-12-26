@@ -208,9 +208,9 @@ impl InboxRead<'_> {
                 };
                 matches.incomplete |= limited
                     || !search["next"].is_null()
-                    || search["deferred"]
-                        .as_array()
-                        .is_some_and(|ids| !ids.is_empty());
+                    || ["deferred", "retry"]
+                        .iter()
+                        .any(|&key| search[key].as_array().is_some_and(|ids| !ids.is_empty()));
                 if partial && m.pending_search_hits()? {
                     let known: std::collections::BTreeSet<_> =
                         rows.iter().map(|row| &row.thread_id).collect();

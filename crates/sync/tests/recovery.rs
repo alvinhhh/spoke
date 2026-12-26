@@ -267,18 +267,42 @@ fn a_damaged_search_envelope_cannot_block_the_rest_of_a_resumed_page() {
 
 #[test]
 fn combined_search_reads_still_surface_backoff_and_auth_errors() {
-    for (status, expect) in [
-        (401, Error::Unauthorized),
-        (403, Error::Forbidden),
-        (503, Error::Server),
+    for (status, after, expect) in [
+        (401, None, Error::Unauthorized),
+        (403, None, Error::Forbidden),
+        (429, None, Error::RateLimited { retry_after: 60 }),
+        (503, Some(120), Error::RateLimited { retry_after: 120 }),
     ] {
-        let (client, script) = Script::client(Graph, vec![reply(status, "")]);
+        let mut response = reply(status, "").unwrap();
+        response.retry_after = after;
+        let (client, script) = Script::client(Graph, vec![Ok(response)]);
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        assert!(
-            matches!(client.for_search(&cancel).resume_search(&["bad".into()]), Err(e) if e == expect)
-        );
+        let pass = client.for_search(&cancel);
+        assert!(matches!(pass.resume_search(&["bad".into()]), Err(e) if e == expect));
+        assert!(pass.retry_search_ids().is_empty());
         script.done();
     }
+}
+
+#[test]
+fn a_single_graph_item_without_a_retry_after_does_not_block_the_next_match() {
+    let (client, script) = Script::client(
+        Graph,
+        vec![
+            reply(503, ""),
+            ok(item("last", "In")),
+            ok(json!({"id":"In"})),
+            reply(200, GOOD),
+        ],
+    );
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let pass = client.for_search(&cancel);
+    let (page, _) = pass.resume_search(&["bad".into(), "last".into()]).unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, "last");
+    assert_eq!(pass.retry_search_ids(), ["bad"]);
+    assert!(pass.deferred_search_ids().is_empty());
+    script.done();
 }
 
 #[test]

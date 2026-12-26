@@ -53,7 +53,7 @@ impl SearchField {
 
 /// A single parsed query drives both the encrypted index and provider search.
 /// Values are literals. Only the index builds column expressions.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Filter {
     pub text: Vec<(SearchField, String)>,
     pub after: Option<i64>,
@@ -413,24 +413,33 @@ impl Mailbox {
             spoke_model::Provider::Gmail => "Gmail",
             _ => return Ok(vec![]),
         };
-        // Skipped provider terms are never evidence. A query against only
-        // explicit fields needs no fallback for a missing plain-text body.
-        if !filter
-            .text
-            .iter()
-            .any(|(field, _)| *field == SearchField::Any)
+        // A placeholder has neither text nor attachment metadata. Both
+        // providers apply attachment predicates before listing the ID.
+        // Still verify every known clause locally on that same message.
+        // A skipped provider term (such as a backslash) is never evidence.
+        let attachment_query = filter.files
+            || filter
+                .text
+                .iter()
+                .any(|(field, _)| *field == SearchField::Filename);
+        if (!attachment_query
+            && !filter
+                .text
+                .iter()
+                .any(|(field, _)| *field == SearchField::Any))
             || filter.text.iter().any(|(_, term)| term.contains('\\'))
         {
             return Ok(vec![]);
         }
-        let required = Filter {
-            text: filter
-                .text
-                .iter()
-                .filter(|(field, _)| *field != SearchField::Any)
-                .cloned()
-                .collect(),
-            ..Default::default()
+        let mut required = filter.clone();
+        required.files = false;
+        required
+            .text
+            .retain(|(field, _)| !matches!(field, SearchField::Any | SearchField::Filename));
+        let missing = if attachment_query {
+            "Attachment details unavailable"
+        } else {
+            "Message text unavailable"
         };
         let mut values = vec![];
         let mut sql = String::from(
@@ -449,7 +458,7 @@ impl Mailbox {
             sql.push_str(" AND messages.rowid IN (SELECT rowid FROM search WHERE search MATCH ?)");
             values.push(required.expression().into());
         }
-        filter.metadata(&mut sql, &mut values);
+        required.metadata(&mut sql, &mut values);
         sql.push_str(") ");
         sql.push_str(ROWS);
         sql.push_str(",h.uid,h.sent_at,h.folder,h.folder<>'drafts' AND h.rid<>t.newest");
@@ -469,7 +478,7 @@ impl Mailbox {
                     folder: r.get(15)?,
                     earlier: r.get(16)?,
                     field: MatchField::Provider,
-                    text: format!("{name} match · Message text unavailable"),
+                    text: format!("{name} match · {missing}"),
                     highlights: vec![],
                     body_range: None,
                 });

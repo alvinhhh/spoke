@@ -9,7 +9,24 @@ mod backfill;
 
 impl Search {
     fn has_more(&self) -> bool {
-        self.next.is_some() || !self.deferred.is_empty()
+        self.next.is_some() || !self.deferred.is_empty() || !self.retry.is_empty()
+    }
+
+    // An item may show up again if the listing changes between pages.
+    // Cap the retry queue at one page even during a service outage.
+    fn remember_failures(&mut self, page: &spoke_model::Page, failed: &[String]) {
+        self.retry
+            .retain(|id| !page.messages.iter().any(|m| &m.id == id) && !page.removed.contains(id));
+        for id in failed {
+            if self.retry.contains(id) {
+                continue;
+            }
+            if self.retry.len() == spoke_sync::MAX_SEARCH_IDS {
+                self.limited = true;
+                break;
+            }
+            self.retry.push(id.clone());
+        }
     }
 }
 
@@ -61,8 +78,13 @@ pub(super) fn pull<T: Transport>(
         // body transfer fails. Fetch the headers in the same request cycle.
         // A failed list, missing identity or throttle still stops this page.
         let pass = client.for_search(cancel.as_ref());
-        let resuming = !search.deferred.is_empty();
-        let result = if resuming {
+        // Read new matches before spending another request on a failing item.
+        let retrying =
+            search.deferred.is_empty() && search.next.is_none() && !search.retry.is_empty();
+        let resuming = retrying || !search.deferred.is_empty();
+        let result = if retrying {
+            pass.resume_search(&search.retry)
+        } else if resuming {
             pass.resume_search(&search.deferred)
         } else {
             plan.fetch(&pass, search.next.as_deref())
@@ -84,6 +106,7 @@ pub(super) fn pull<T: Transport>(
                 // Retry once from the start. Keep the previous checkpoint
                 // until a replacement page is committed.
                 search.next = None;
+                search.retry.clear();
                 search.hits = 0;
                 search.limited = false;
                 continue;
@@ -97,7 +120,15 @@ pub(super) fn pull<T: Transport>(
         if !resuming {
             search.next = page.next.take();
         }
-        search.deferred = pass.deferred_search_ids().to_vec();
+        if retrying {
+            // Only unattempted items survive. Repeated server failures leave
+            // a visible gap until the user runs a fresh search.
+            search.limited |= !pass.retry_search_ids().is_empty();
+            search.retry = pass.deferred_search_ids().to_vec();
+        } else {
+            search.remember_failures(&page, pass.retry_search_ids());
+            search.deferred = pass.deferred_search_ids().to_vec();
+        }
         search.hits = search.hits.saturating_add(page.messages.len());
         if coverage.unavailable != 0 {
             // A failed download of an already indexed revision adds no new
@@ -113,7 +144,7 @@ pub(super) fn pull<T: Transport>(
             page.messages = incoming;
         }
         // Missing bodies are tracked by the store and may be recovered
-        // outside this search. Only the service limit survives a download.
+        // outside this search. Provider caps and skipped IDs remain incomplete.
         search.limited |= coverage.limited;
         let more = search.has_more();
         // Merge candidates into the normal index without advancing backfill.

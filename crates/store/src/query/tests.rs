@@ -175,13 +175,18 @@ fn a_provider_match_cannot_relax_local_filters_or_cross_an_account() {
         "subject:wrong renewal",
         "renewal is:starred",
         "renewal is:unread",
-        "has:attachment renewal",
+        "from:sam has:attachment renewal",
         "renewal label:Expenses",
         "date:2026-01-03 renewal",
         "renewal in:sent",
         r"renewal literal\skipped",
         "subject:renewal",
-        "filename:renewal.pdf",
+        "filename:renewal.pdf to:finance",
+        "filename:renewal.pdf label:Expenses",
+        "filename:renewal.pdf in:sent",
+        r"filename:renewal\skipped.pdf",
+        "filename:renewal.pdf subject:wrong",
+        "filename:renewal.pdf date:2026-01-03",
     ] {
         store
             .mailbox_mut("work")
@@ -195,6 +200,66 @@ fn a_provider_match_cannot_relax_local_filters_or_cross_an_account() {
         assert!(run(q).is_empty(), "{q}");
     }
     assert_eq!(run("membership")[0].account_id, "personal");
+}
+
+#[test]
+fn missing_attachment_details_are_provisional_only_for_the_current_provider_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    let readers = store.inbox_readers().unwrap();
+    let run = |query: &str| {
+        readers
+            .pages()
+            .unwrap()
+            .list(None, View::All, query, 0, 0..20, Arc::default())
+            .unwrap()
+    };
+    let work = store.mailbox_mut("work").unwrap();
+    let at = date("2026-01-02").unwrap();
+    let message = header("work", "notice", "filing", at);
+    for query in [
+        "has:attachment",
+        "has:attachment renewal",
+        "filename:renewal.pdf",
+        "from:maya filename:renewal.pdf label:Accounts in:archive date:2026-01-02",
+    ] {
+        work.apply_search(
+            &missing_page(vec![message.clone()]),
+            &checkpoint(query),
+            false,
+        )
+        .unwrap();
+        let results = run(query);
+        assert!(results.incomplete);
+        assert_eq!(results.rows.len(), 1, "{query}");
+        let row = &results.rows[0];
+        assert_eq!(row.account_id, "work");
+        assert_eq!(row.thread_id, "filing");
+        let hit = row.search_match.as_ref().unwrap();
+        assert_eq!(hit.field, MatchField::Provider);
+        assert_eq!(hit.text, "Outlook match · Attachment details unavailable");
+        assert!(hit.highlights.is_empty());
+        assert!(run("filename:other.pdf").rows.is_empty());
+    }
+    // A fully loaded message rules out this provider-only match.
+    let mut complete = message.clone();
+    complete.labels.clear();
+    complete.body = "See the updated dates below.".into();
+    work.apply(&missing_page(vec![complete]), None).unwrap();
+    assert!(
+        run("from:maya filename:renewal.pdf label:Accounts in:archive date:2026-01-02")
+            .rows
+            .is_empty()
+    );
+    let mut next = message;
+    next.revision = "22".into();
+    work.apply_search(
+        &missing_page(vec![next]),
+        &checkpoint("has:attachment"),
+        false,
+    )
+    .unwrap();
+    assert!(run("has:attachment").rows.is_empty());
 }
 
 #[test]

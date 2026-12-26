@@ -143,6 +143,8 @@ struct Search {
     next: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deferred: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retry: Vec<String>,
     hits: usize,
     #[serde(default)]
     limited: bool,

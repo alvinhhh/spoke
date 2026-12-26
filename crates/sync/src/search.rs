@@ -1,5 +1,5 @@
 //! A server cursor advances by a whole page. A reader on a slow connection
-//! can see the verified prefix while the remaining IDs wait in the encrypted
+//! can see verified messages while the remaining IDs wait in the encrypted
 //! mailbox alongside that cursor. Only the provider supplies continuation URLs.
 use super::*;
 use coverage::Budget;
@@ -8,43 +8,55 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_IDS: usize = 100;
+/// Maximum number of message IDs in one interactive search continuation.
+pub const MAX_SEARCH_IDS: usize = 100;
 
 pub(super) struct Window {
     until: Instant,
-    deferred: OnceLock<Vec<String>>,
+    pending: OnceLock<Pending>,
+}
+
+#[derive(Default)]
+struct Pending {
+    deferred: Vec<String>,
+    retry: Vec<String>,
 }
 
 impl Window {
     pub(super) fn new() -> Self {
         Self {
             until: Instant::now() + Duration::from_secs(5),
-            deferred: OnceLock::new(),
+            pending: OnceLock::new(),
         }
-    }
-
-    fn save(&self, ids: &[&str]) -> Result<()> {
-        self.deferred
-            .set(ids.iter().map(|id| (*id).to_owned()).collect())
-            .map_err(|_| Error::Invalid)
     }
 }
 
 impl<T: Transport> Client<T> {
-    /// IDs from an interactive page that still need a verified envelope.
+    /// IDs left when the interactive window closed. Resume these first.
     /// The provider may have returned these even on its very last page.
     pub fn deferred_search_ids(&self) -> &[String] {
         self.window
             .as_ref()
-            .and_then(|w| w.deferred.get())
-            .map(Vec::as_slice)
+            .and_then(|w| w.pending.get())
+            .map(|p| p.deferred.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// IDs whose individual lookup failed with a server error. Checkpoint
+    /// these separately for a bounded retry after the other pages. A failed
+    /// retry still means results are incomplete.
+    pub fn retry_search_ids(&self) -> &[String] {
+        self.window
+            .as_ref()
+            .and_then(|w| w.pending.get())
+            .map(|p| p.retry.as_slice())
             .unwrap_or_default()
     }
 
     /// Re-read current message state on resume. A move or deletion may have
     /// happened since the provider returned the original list.
     pub fn resume_search(&self, ids: &[String]) -> Result<(Page, Coverage)> {
-        if self.window.is_none() || ids.is_empty() || ids.len() > MAX_IDS {
+        if self.window.is_none() || ids.is_empty() || ids.len() > MAX_SEARCH_IDS {
             return Err(Error::Invalid);
         }
         let mut page = Page::default();
@@ -82,9 +94,9 @@ impl<T: Transport> Client<T> {
         mut load: impl FnMut(&str, bool) -> Result<Message>,
     ) -> Result<()> {
         let mut budget = Budget::default();
-        let mut deferred = Vec::new();
+        let mut pending = Pending::default();
         if self.window.is_some()
-            && (ids.len() > MAX_IDS
+            && (ids.len() > MAX_SEARCH_IDS
                 || ids
                     .iter()
                     .any(|id| id.is_empty() || id.len() > 4096 || id.contains(char::is_control)))
@@ -96,13 +108,19 @@ impl<T: Transport> Client<T> {
             // could leave the same page stuck forever.
             let window = self.window.as_ref().filter(|_| index != 0);
             let allow_request =
-                deferred.is_empty() && window.is_none_or(|w| Instant::now() < w.until);
+                pending.deferred.is_empty() && window.is_none_or(|w| Instant::now() < w.until);
             let loaded = load(id, allow_request);
+            // Even the first lookup can fail repeatedly. Keep the remaining
+            // window available to siblings and leave normal sync untouched.
+            if self.window.is_some() && matches!(loaded, Err(Error::Server)) {
+                pending.retry.push(id.to_owned());
+                continue;
+            }
             if let Some(w) = window
                 && (matches!(loaded, Err(Error::WindowClosed))
                     || (matches!(loaded, Err(Error::Offline)) && Instant::now() >= w.until))
             {
-                deferred.push(id);
+                pending.deferred.push(id.to_owned());
                 continue;
             }
             // Authorization failures and provider throttles must still
@@ -110,9 +128,9 @@ impl<T: Transport> Client<T> {
             budget.add(page, id, loaded)?;
         }
         if let Some(window) = &self.window
-            && !deferred.is_empty()
+            && (!pending.deferred.is_empty() || !pending.retry.is_empty())
         {
-            window.save(&deferred)?;
+            window.pending.set(pending).map_err(|_| Error::Invalid)?;
         }
         Ok(())
     }
@@ -146,7 +164,7 @@ mod tests {
             skip_failing: true,
             window: Some(Window {
                 until: Instant::now(),
-                deferred: OnceLock::new(),
+                pending: OnceLock::new(),
             }),
         }
     }
@@ -222,29 +240,123 @@ mod tests {
     }
 
     #[test]
-    fn only_timeouts_after_progress_may_split_a_page() {
+    fn a_metadata_failure_keeps_verified_siblings_and_only_retries_the_failed_id() {
+        let mut pass = limited();
+        pass.window = Some(Window::new());
+        let mut page = Page::default();
+        pass.load_ids(
+            &mut page,
+            &["before", "bad", "gone", "after"],
+            |id| match id {
+                "bad" => Err(Error::Server),
+                "gone" => Err(Error::NotFound),
+                _ => Ok(Message {
+                    id: id.into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+        let ids: Vec<_> = page.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["before", "after"]);
+        assert_eq!(page.removed, ["gone"]);
+        assert_eq!(pass.retry_search_ids(), ["bad"]);
+        assert!(pass.deferred_search_ids().is_empty());
+
+        pass.window = None;
+        assert_eq!(
+            pass.load_ids(&mut Page::default(), &["bad"], |_| Err(Error::Server)),
+            Err(Error::Server)
+        );
+    }
+
+    #[test]
+    fn a_slow_failed_first_item_never_heads_the_deferred_tail() {
+        let pass = limited();
+        let mut page = Page::default();
+        pass.load_ids(&mut page, &["bad", "a", "b"], |id| {
+            assert_eq!(id, "bad");
+            Err(Error::Server)
+        })
+        .unwrap();
+        assert!(page.messages.is_empty() && page.removed.is_empty());
+        assert_eq!(pass.retry_search_ids(), ["bad"]);
+        assert_eq!(pass.deferred_search_ids(), ["a", "b"]);
+    }
+
+    #[test]
+    fn only_an_unthrottled_item_failure_is_queued_for_retry() {
+        struct Unavailable;
+        impl Transport for Unavailable {
+            fn execute(&self, req: Request) -> Result<Response> {
+                let retry_after = match req.url().path() {
+                    "/v1.0/me/messages" | "/v1.0/me/messages/bad" => None,
+                    "/v1.0/me/messages/throttled" => Some(42),
+                    _ => panic!("unexpected request"),
+                };
+                Ok(Response {
+                    status: 503,
+                    retry_after,
+                    body: vec![],
+                })
+            }
+        }
+        let client = Client {
+            account: limited().account,
+            transport: Unavailable,
+            folder_ids: Default::default(),
+            skip_failing: false,
+            window: None,
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let list = client.for_search(&cancel);
+        assert_eq!(list.search("result", None, 20), Err(Error::Server));
+        assert!(list.retry_search_ids().is_empty());
+        let backoff = client.for_search(&cancel);
+        assert_eq!(
+            backoff.resume_search(&["throttled".into()]),
+            Err(Error::RateLimited { retry_after: 42 })
+        );
+        assert!(backoff.retry_search_ids().is_empty());
+        let retry = client.for_search(&cancel);
+        let (page, _) = retry.resume_search(&["bad".into()]).unwrap();
+        assert!(page.messages.is_empty() && page.removed.is_empty());
+        assert_eq!(retry.retry_search_ids(), ["bad"]);
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        let cancelled = client.for_search(&cancel);
+        assert_eq!(
+            cancelled.resume_search(retry.retry_search_ids()),
+            Err(Error::WindowClosed)
+        );
+        assert!(cancelled.retry_search_ids().is_empty());
+    }
+
+    #[test]
+    fn a_later_fatal_error_discards_pending_retries_but_a_timeout_preserves_them() {
         for (failure, split) in [
             (Error::WindowClosed, true),
             (Error::Unauthorized, false),
+            (Error::Forbidden, false),
+            (Error::Offline, false),
             (Error::RateLimited { retry_after: 30 }, false),
             (Error::Protocol, false),
         ] {
             let mut pass = limited();
             pass.window = Some(Window::new());
             let mut page = Page::default();
-            let loaded = pass.load_ids(&mut page, &["a", "b", "c"], |id| {
-                if id == "a" {
-                    Ok(Message::default())
-                } else {
-                    Err(failure)
-                }
+            let loaded = pass.load_ids(&mut page, &["a", "bad", "b", "c"], |id| match id {
+                "a" => Ok(Message::default()),
+                "bad" => Err(Error::Server),
+                _ => Err(failure),
             });
             if split {
                 assert_eq!(loaded, Ok(()));
                 assert_eq!(pass.deferred_search_ids(), ["b", "c"]);
+                assert_eq!(pass.retry_search_ids(), ["bad"]);
             } else {
                 assert_eq!(loaded, Err(failure));
                 assert!(pass.deferred_search_ids().is_empty());
+                assert!(pass.retry_search_ids().is_empty());
             }
         }
         assert_eq!(
@@ -258,7 +370,7 @@ mod tests {
         let mut pass = limited();
         assert_eq!(pass.resume_search(&[]), Err(Error::Invalid));
         assert_eq!(
-            pass.resume_search(&vec!["a".to_string(); MAX_IDS + 1]),
+            pass.resume_search(&vec!["a".to_string(); MAX_SEARCH_IDS + 1]),
             Err(Error::Invalid)
         );
         assert_eq!(pass.resume_search(&["a\n".into()]), Err(Error::Protocol));

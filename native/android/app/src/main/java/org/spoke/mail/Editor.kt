@@ -47,7 +47,8 @@ internal enum class Assist { Closed, Asking, Writing, Reviewing }
 internal class Editor(
     private val host: Host, val engine: Engine, private val scope: CoroutineScope,
     val account: Account, draft: Draft, alreadySaved: Boolean = draft.revision > 0,
-    private var expectedSender: String? = null, private val notify: (Notice) -> Unit,
+    private var expectedSender: String? = null, val forwarding: Boolean = false,
+    private val notify: (Notice) -> Unit,
 ) {
     var draft by mutableStateOf(draft); private set
     /** The address the engine will send from. */

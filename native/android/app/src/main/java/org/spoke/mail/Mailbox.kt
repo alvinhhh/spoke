@@ -744,7 +744,8 @@ internal class Mailbox(
                         startNew = { if (current()) startEditor(accountId, mode, sender, fresh = true) },
                         cancel = { if (current()) clearCompose() },
                     )
-                } else edit(account, draft, alreadySaved = reply?.resumed == true, expectedSender = sender)
+                } else edit(account, draft, alreadySaved = reply?.resumed == true, expectedSender = sender,
+                    forwarding = mode == Mode.forward)
             } catch (e: MailError) {
                 if (!current()) return@work
                 if (e.code == "chooseSender" && (fresh || reviewed != null)) throw MailError("conflict")
@@ -773,12 +774,12 @@ internal class Mailbox(
     }
     private fun edit(draft: Draft) { account(draft.accountId)?.let { edit(it, draft) } }
     private fun edit(account: Account, draft: Draft, alreadySaved: Boolean = true,
-                     expectedSender: String? = null, replacing: Editor? = null) {
+                     expectedSender: String? = null, replacing: Editor? = null, forwarding: Boolean = replacing?.forwarding == true) {
         // Only an explicit, successful copy may replace the editor that requested it.
         if (editor !== replacing || removing || this.account(account.id) != account || draft.accountId != account.id) return
         clearCompose()
         replacing?.finish()
-        editor = Editor(host, engine, scope, account, draft, alreadySaved, expectedSender) { notice = it }
+        editor = Editor(host, engine, scope, account, draft, alreadySaved, expectedSender, forwarding) { notice = it }
         updateDraftView()
     }
     private fun closed() { editor?.stopWriting(); editor = null; updateDraftView(refresh = true) }

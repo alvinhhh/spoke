@@ -16,6 +16,7 @@ import java.time.ZoneOffset
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
@@ -57,6 +58,7 @@ class ConversationTest {
     private fun header(sender: String, state: String) = rule.onNode(hasText(sender) and hasClickAction() and hasStateDescription(state))
     private val reply get() = rule.onNode(hasText("Reply") and hasClickAction())
     private val replyToLatest get() = rule.onNode(hasText("Reply to latest") and hasClickAction())
+    private val savedDraft get() = rule.onNodeWithContentDescription("Saved draft in this conversation")
     private val goToLatest get() = rule.onNodeWithContentDescription("Go to latest message")
     private val backToMatch get() = rule.onNodeWithContentDescription("Back to earlier match")
     private fun arrive(change: FakeEngine.() -> Unit) {
@@ -64,16 +66,45 @@ class ConversationTest {
         ShadowLooper.idleMainLooper(6_000, TimeUnit.MILLISECONDS); rule.waitForIdle()
     }
 
-    @Test fun threadDraftOffersResumeWithoutPromisingAMatch() {
-        open { drafts["held"] = Draft("held", key.accountId, key.threadId, to = "other@example.org") }
-        rule.onNode(hasText("Reply or resume draft") and hasClickAction()).assertIsDisplayed()
-        reply.assertDoesNotExist()
+    @Test fun forwardHasItsOwnTitleAndPreservesTheReceivingMailbox() {
+        open()
+        rule.onNode(hasText("Forward") and hasClickAction()).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Forward").assertIsDisplayed().assertHasNoClickAction()
+        rule.onNodeWithText("New message").assertDoesNotExist()
+        rule.onNodeWithText("Work").assertIsDisplayed()
+        val request = fake.operations("compose").single()
+        assertEquals(JsonPrimitive("forward"), request["mode"])
+        assertEquals(JsonPrimitive("work"), request["accountId"])
+        assertEquals(JsonPrimitive("quote"), request["threadId"])
+    }
+
+    @Test fun threadDraftIsSeparateFromTheReplyAndItsAccount() {
+        val alias = "print@northwind.example"
+        open {
+            accounts.replaceAll { if (it.id == key.accountId) it.copy(aliases = listOf(alias)) else it }
+            deliver(thread(key).last().copy(to = listOf(alias)))
+            drafts["held"] = Draft("held", key.accountId, key.threadId, to = "other@example.org")
+        }
+        reply.assertIsDisplayed().assertTextEquals("Reply", "Work").assert(!hasContentDescription("Reply", substring = true))
+        rule.onNodeWithText("Reply all").assertDoesNotExist()
+        rule.onNodeWithText("Account: Work").assertDoesNotExist()
+        savedDraft.assertIsDisplayed().assertHasNoClickAction().assert(!hasText("Saved draft"))
+        val button = reply.getBoundsInRoot()
+        val status = savedDraft.getBoundsInRoot()
+        assertTrue(status.top >= button.top && status.bottom <= button.bottom)
+        reply.performClick()
+        rule.waitForIdle()
+        val request = fake.operations("beginReply").single()
+        assertEquals(JsonPrimitive("reply"), request["mode"])
+        assertNull(request["sender"])
+        assertEquals("other@example.org", fake.drafts.getValue("held").to)
     }
 
     @Test fun aDraftInAnotherMailboxDoesNotChangeTheReplyAction() {
         open { drafts["held"] = Draft("held", "personal", key.threadId) }
         reply.assertIsDisplayed()
-        rule.onNodeWithText("Reply or resume draft").assertDoesNotExist()
+        savedDraft.assertDoesNotExist()
     }
 
     @Test fun replyAllDependsOnCompleteAddresses() {
@@ -133,13 +164,13 @@ class ConversationTest {
         assertEquals(match.text, body.copy(earlier = false).preview(clock, NOW, NOW, Color.Black).text)
     }
 
-    private fun openResult(message: Message, excerpt: String, context: String) {
+    private fun openResult(message: Message, excerpt: String, context: String, hasDraft: Boolean = false) {
         fake.deliver(message)
         val latest = fake.thread(key).last()
         val hit = SearchMatch(message.id, message.at, message.folder, message.id != latest.id, "body", excerpt,
             listOf(SearchHighlight(excerpt.indexOf("800"), 3)), SearchHighlight(message.body.indexOf("800"), 3))
         val row = Row(key.accountId, key.threadId, latest.sender, latest.subject, "Latest preview", latest.at,
-            false, false, fake.thread(key).size, true, "other", "", latest.folder, searchMatch = hit)
+            false, false, fake.thread(key).size, true, "other", "", latest.folder, hasDraft = hasDraft, searchMatch = hit)
         fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(row), false, false, false, 1))
         activity = ActivityScenario.launch(MainActivity::class.java); rule.waitForIdle()
         rule.onNodeWithText("Latest preview").assertIsDisplayed()
@@ -263,9 +294,11 @@ class ConversationTest {
         fake.accounts.replaceAll { if (it.id == key.accountId) it.copy(provider = Provider.gmail) else it }
         val (old, latest) = fake.thread(key)
         fake.deliver(latest.copy(cc = listOf("studio@example.org")))
-        openResult(old.copy(body = "Estimate USD 800"), "Estimate USD 800", "Earlier")
+        openResult(old.copy(body = "Estimate USD 800"), "Estimate USD 800", "Earlier", hasDraft = true)
         rule.onNode(hasText(old.sender) and hasText("Earlier match")).assertIsDisplayed()
         rule.onNode(hasText(latest.sender) and hasText("Latest")).assertIsDisplayed()
+        savedDraft.assertIsDisplayed().assertHasNoClickAction()
+        replyToLatest.assertIsDisplayed()
         rule.onNode(hasText("Reply all to latest") and hasClickAction()).assertIsDisplayed()
         rule.onNode(hasContentDescription("More") and hasClickAction()).performClick()
         for (action in listOf("Reply to latest", "Reply all to latest", "Forward latest")) {
@@ -299,8 +332,9 @@ class ConversationTest {
     @Test fun draftOnlyResultLabelsTheExcerptAndNeverOpensDeliveredMailOrAReply() {
         val latest = fake.install().thread(key).last().copy(folder = "drafts", subject = "Unsent quote", body = "Private 800")
         fake.messages.clear()
-        openResult(latest, latest.body, "Draft")
+        openResult(latest, latest.body, "Draft", hasDraft = true)
         rule.onNodeWithText("Draft").assertIsDisplayed()
+        savedDraft.assertDoesNotExist()
         rule.onNodeWithText(latest.subject).assertIsDisplayed()
         rule.onNodeWithText("No sent or received messages.").assertIsDisplayed()
         rule.onNodeWithText(latest.body).assertDoesNotExist()
@@ -423,17 +457,24 @@ class ConversationTest {
     }
 
     @Test fun replyShowsTheWholeAddressWhenMailboxesShareAName() {
-        open { accounts.replaceAll { if (it.id == "personal") it.copy(email = "sam@northwind.example") else it } }
-        rule.onNodeWithText("Account: alex@northwind.example").assertIsDisplayed()
-        reply.assertIsDisplayed().assert(hasText("Work").not())
+        val address = "alex.print.production.and.distribution@northwind.example"
+        open {
+            accounts.replaceAll { it.copy(email = if (it.id == key.accountId) address else "sam@northwind.example") }
+            deliver(thread(key).last().copy(to = listOf(address)))
+            drafts["held"] = Draft("held", key.accountId, key.threadId)
+        }
+        rule.onNodeWithText("Account: $address").assertIsDisplayed()
+        reply.assertIsDisplayed().assert(hasText(address, substring = true).not())
+        savedDraft.assertIsDisplayed()
     }
 
     @Test fun replyBarStaysUsableAtTheLargestTextSize() {
         RuntimeEnvironment.setFontScale(2f)
-        open()
+        open { drafts["held"] = Draft("held", key.accountId, key.threadId) }
         rule.onNodeWithText("Account: Work").assertIsDisplayed()
         reply.assertIsDisplayed()
         rule.onNode(hasText("Forward") and hasClickAction()).assertIsDisplayed()
+        savedDraft.assertIsDisplayed()
     }
 
     @Test fun oneMailboxNeedsNoName() {

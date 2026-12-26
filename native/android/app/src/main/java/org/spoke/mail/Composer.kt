@@ -33,6 +33,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -57,8 +59,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -165,9 +167,15 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     var cautions by remember(editor, draft.revision) { mutableStateOf<List<String>?>(null) }
     val enabled = !editor.busy
     val mailbox = vm.listAccountName(editor.account.id).takeIf { vm.accounts.size > 1 && it.isNotBlank() && '@' !in it }
-    val senderDetail = listOfNotNull(if (vm.sample) SAMPLE else null,
+    val status = listOfNotNull(if (vm.sample) SAMPLE else null,
         if (editor.saved && editor.from.isNotEmpty() && vm.trouble(draft.accountId, draft.id) == null) "Draft saved" else null)
         .joinToString(" · ")
+    // Two lines of the largest text don't fit in the bar.
+    val statusInBar = LocalDensity.current.fontScale <= 1.5f
+    // Give the address the full line when it would compete with both To and Cc/Bcc.
+    val column = valueColumn()?.takeIf { width - WindowInsets.navigationBars.asPaddingValues().horizontal() >= 360.dp }
+    var senderEnd by remember(editor) { mutableIntStateOf(Int.MAX_VALUE) }
+    val senderAway by remember(editor) { derivedStateOf { scroll.value >= senderEnd } }
     if (inserting) {
         Snippets(editor.engine, draft.accountId, Modifier, { inserting = false }) { text ->
             if (vm.editor === editor && body.matchesDraft(draft, editor.draft)) update(insertSnippet(body, text))
@@ -187,7 +195,13 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
                 Action(Icons.Outlined.Close, if (editor.recoveryPending) "Close" else "Save and close",
                     Modifier.padding(start = 4.dp), enabled) { vm.closeEditor() }
             }, title = {
-                Sender(editor, mailbox, senderDetail)
+                ComposerTitle(when {
+                    draft.threadId != null -> "Reply"
+                    editor.forwarding -> "Forward"
+                    else -> "New message"
+                },
+                    (editor.previousSender ?: editor.from).takeIf { senderAway && it.isNotEmpty() },
+                    status.takeIf { statusInBar }, draft.revision > 0)
             }, actions = {
                 if (!attachBelow) Attach()
                 Overflow(listOfNotNull(
@@ -223,21 +237,13 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)) {
-            // At large font sizes the address needs both lines of the toolbar.
-            if (valueColumn() == null && senderDetail.isNotEmpty()) Text(senderDetail,
+            if (!statusInBar && status.isNotEmpty()) Text(status,
                 Modifier.padding(horizontal = Edge, vertical = 6.dp), MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall)
-            if (!editor.account.sample && editor.from.isNotEmpty() && !editor.from.equals(editor.account.email, true)) {
-                Text("Through ${editor.account.email}", Modifier.padding(horizontal = Edge, vertical = 6.dp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-            }
             Problems(vm, editor)
             if (!editor.recoveryPending) TrackingProblem(editor.tracking)
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                // Give the address the full line when it would compete with both To and Cc/Bcc.
-                val column = valueColumn()?.takeIf { maxWidth >= 360.dp }
-                Column { Fields(editor, enabled, column) }
-            }
+            Sender(editor, mailbox, column, Modifier.onPlaced { senderEnd = (it.positionInParent().y + it.size.height).roundToInt() })
+            Fields(editor, enabled, column)
             if (!editor.recoveryPending) draft.sendAt?.let { Extra("Sends ${clock.full(it)}", "Send without waiting", enabled) { editor.edit { copy(sendAt = null) } } }
             if (!editor.recoveryPending) draft.remindAt?.let { Extra("Reminds you ${clock.full(it)} if no one replies", "Remove reminder", enabled) { editor.edit { copy(remindAt = null) } } }
             if (!editor.recoveryPending) TrackingRows(editor.tracking, enabled)
@@ -304,32 +310,40 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
 /** The name Settings uses for it. The send button says that sending is simulated. */
 private const val SAMPLE = "Sample mail"
 
-/** Where the title of a top bar starts, after its button. */
-private val BarText = 60.dp
-
 /** Where From, To and Subject put their values. Large text needs the width, so there each value follows its own label. */
 @Composable private fun valueColumn(): Dp? = with(LocalDensity.current) {
-    if (fontScale >= 1.3f) null else BarText + 14.sp.toDp() * 3
+    if (fontScale >= 1.3f) null else Edge + 14.sp.toDp() * 5 + 8.dp
 }
 
-/** An address is easier to check on one line, so it gets slightly smaller before it wraps. */
+/** An address is easier to check on one line, so it gets slightly smaller before it wraps at full size. */
 private object AddressSize : TextAutoSize {
-    private val wrapped = TextAutoSize.StepBased(10.sp, 16.sp)
     override fun TextAutoSizeLayoutScope.getFontSize(constraints: Constraints, text: AnnotatedString): TextUnit {
         for (size in 16 downTo 12) {
             val layout = performLayout(constraints, text, size.sp)
             if (layout.lineCount == 1 && !layout.hasVisualOverflow) return size.sp
         }
-        return with(wrapped) { getFontSize(constraints, text) }
+        return 16.sp
     }
     override fun equals(other: Any?) = other === this
     override fun hashCode() = 1
 }
 
-/** The sending address stays in view, in full, while the message scrolls. */
-@Composable private fun Sender(editor: Editor, mailbox: String?, detail: String) {
+/** Once From has scrolled away, [address] takes the place of the title, so the sending address stays in view. */
+@Composable private fun ComposerTitle(title: String, address: String?, status: String?, edited: Boolean) = Column {
+    val small = MaterialTheme.typography.bodySmall
+    // The From field already says the address, and Send repeats it. The heading stays the same for a screen reader.
+    Text(address ?: title, Modifier.clearAndSetSemantics { heading(); text = AnnotatedString(title) },
+        autoSize = if (address == null) null else TextAutoSize.StepBased(10.sp, 16.sp),
+        maxLines = if (status == null) 2 else 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+    if (!status.isNullOrEmpty()) Text(status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = small,
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
+    // Hold the line between saves, so the title doesn't move while someone types.
+    else if (status != null && edited) Spacer(Modifier.height(with(LocalDensity.current) { small.lineHeight.toDp() }))
+}
+
+/** The address was chosen when the draft was created, so this reads like the other fields but takes no input. */
+@Composable private fun Sender(editor: Editor, mailbox: String?, column: Dp?, modifier: Modifier) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    val style = MaterialTheme.typography.titleMedium.copy(lineHeight = 1.3.em)
     val status = when {
         editor.previousSender != null -> null
         editor.senderUnavailable -> "Sender unavailable"
@@ -337,32 +351,17 @@ private object AddressSize : TextAutoSize {
         else -> null
     }
     val address = editor.previousSender ?: editor.from
-    val column = valueColumn()
-    if (column == null) {
-        Text(buildAnnotatedString {
-            if (status == null) withStyle(SpanStyle(quiet)) { append("From ") }
-            append(status ?: address)
-        }, Modifier.heightIn(max = 64.dp).semantics { heading() },
-            autoSize = TextAutoSize.StepBased(10.sp, 16.sp), maxLines = 2, style = style)
-        return
-    }
     val spoken = status ?: "From $address"
-    // As tall as the bar. The address gets what the line above it leaves.
-    Column(Modifier.heightIn(max = 64.dp)) {
-        if (mailbox != null || detail.isNotEmpty()) {
-            HStack(Modifier.fillMaxWidth().padding(start = column - BarText), Arrangement.spacedBy(10.dp)) {
-                if (mailbox != null) Text(mailbox, Modifier.alignByBaseline().maxShare(if (detail.isEmpty()) 1f else 0.46f),
-                    LocalPalette.current.accountInk(editor.account.id), style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (detail.isNotEmpty()) Text(detail, Modifier.alignByBaseline().weight(1f), quiet, style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        // Two texts on screen, one heading for a screen reader.
-        HStack(Modifier.clearAndSetSemantics { heading(); text = AnnotatedString(spoken) }) {
-            Text("From", Modifier.alignByBaseline().widthIn(min = column - BarText).padding(end = 8.dp), quiet,
-                style = MaterialTheme.typography.bodyMedium, maxLines = 1)
-            Text(status ?: address, Modifier.weight(1f).alignByBaseline(), autoSize = AddressSize, maxLines = 2, style = style)
+    FieldRow("From", column, modifier, note = if (mailbox == null) null else ({ place ->
+        Text(mailbox, place.maxShare(0.4f).padding(start = 12.dp), LocalPalette.current.accountInk(editor.account.id),
+            style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    })) {
+        Column(Modifier.weight(1f).alignByBaseline().heightIn(min = 48.dp).padding(vertical = 12.dp)) {
+            Text(status ?: address, Modifier.clearAndSetSemantics { text = AnnotatedString(spoken) },
+                color = if (status == null) MaterialTheme.colorScheme.onSurface else quiet,
+                autoSize = AddressSize, style = MaterialTheme.typography.bodyLarge)
+            if (!editor.account.sample && editor.from.isNotEmpty() && !editor.from.equals(editor.account.email, true))
+                Text("Through ${editor.account.email}", color = quiet, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }
@@ -441,27 +440,37 @@ private object AddressSize : TextAutoSize {
             Box(Modifier.heightIn(min = height).padding(vertical = 12.dp), propagateMinConstraints = true) { text() }
         })
 
-@Composable private fun Field(label: String, value: String, enabled: Boolean, keyboard: KeyboardOptions, column: Dp?, modifier: Modifier = Modifier,
-                              trailing: (@Composable () -> Unit)? = null, change: (String) -> Unit) {
-    val end = if (trailing == null) Edge else Edge - 12.dp
+/** One line of the header. [button] brings its own touch target. [note] is only text. */
+@Composable private fun FieldRow(label: String, column: Dp?, modifier: Modifier = Modifier, button: (@Composable () -> Unit)? = null,
+                                 note: (@Composable (Modifier) -> Unit)? = null, value: @Composable RowScope.() -> Unit) = Column(modifier) {
+    val end = if (button == null) Edge else Edge - 12.dp
     @Composable fun Label(modifier: Modifier) {
         Text(label, modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     if (column == null) {
-        HStack(Modifier.padding(start = Edge, end = end), verticalAlignment = Alignment.CenterVertically) {
-            Label(Modifier.weight(1f).padding(top = if (trailing == null) 8.dp else 0.dp))
-            trailing?.invoke()
+        HStack(Modifier.padding(start = Edge, end = end, top = if (button == null) 8.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+            Label(Modifier.weight(1f))
+            note?.invoke(Modifier)
+            button?.invoke()
         }
     }
     // Keep the same text field and IME session when the window changes width.
     HStack(Modifier.padding(start = Edge, end = if (column == null) Edge else end)) {
         if (column != null) Label(Modifier.alignByBaseline().padding(vertical = 12.dp).widthIn(min = column - Edge).padding(end = 12.dp))
-        // Addresses and subjects wrap so they can be checked, but never contain a line break.
-        Input(value, label, enabled, keyboard, 48.dp, modifier.weight(1f).alignByBaseline()) { change(it.replace(Regex("[\\r\\n]+"), " ")) }
-        if (column != null) trailing?.invoke()
+        value()
+        if (column != null) {
+            note?.invoke(Modifier.alignByBaseline())
+            button?.invoke()
+        }
     }
     HorizontalDivider(Modifier.padding(horizontal = Edge))
+}
+
+@Composable private fun Field(label: String, value: String, enabled: Boolean, keyboard: KeyboardOptions, column: Dp?, modifier: Modifier = Modifier,
+                              button: (@Composable () -> Unit)? = null, change: (String) -> Unit) = FieldRow(label, column, button = button) {
+    // Addresses and subjects wrap so they can be checked, but never contain a line break.
+    Input(value, label, enabled, keyboard, 48.dp, modifier.weight(1f).alignByBaseline()) { change(it.replace(Regex("[\\r\\n]+"), " ")) }
 }
 
 @Composable private fun Body(editor: Editor, value: TextFieldValue, enabled: Boolean, marks: WordMarks?, change: (TextFieldValue) -> Unit) {
@@ -555,7 +564,12 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
         LazyColumn(Modifier.fillMaxSize(), state = scroll,
             contentPadding = PaddingValues(start = Edge, end = Edge, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            item { Heading(if (before == null) view.title else "Earlier messages") }
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Heading(if (before == null) view.title else "Earlier messages on this device")
+                    ReceivingMailbox(vm, editor.account)
+                }
+            }
             if (before != null) item {
                 TextButton(onClick = { cursors = path.dropLast(1) }) { Text("Newer messages") }
             }
@@ -586,8 +600,12 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
                     if (index > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp))
                     val replying = parent != null && parent.accountId == message.accountId &&
                         parent.threadId == message.threadId && parent.id == message.id && parent.revision == message.revision
+                    val previous = cached.messages.getOrNull(index - 1)
+                    // Leave out only an exact repeat. The message being answered always shows its address.
                     ReplyMessage(vm, message, clock, latest = before == null && index == 0, replying = replying,
-                        showSubject = cached.messages.getOrNull(index - 1)?.subject != message.subject)
+                        showSubject = previous?.subject != message.subject,
+                        showAddress = replying || previous == null || previous.from != message.from || previous.sender != message.sender,
+                        showEarlier = before == null)
                 }
                 cached.next?.let { next -> item {
                     TextButton(onClick = { cursors = path + next }) { Text("Older messages") }
@@ -597,8 +615,23 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
     }
 }
 
+/** The account this mail is in. Each message names its own sender below. */
+@Composable private fun ReceivingMailbox(vm: Mailbox, account: Account) {
+    val name = vm.listAccountName(account.id).takeIf { it.isNotBlank() && '@' !in it }
+    val ink = LocalPalette.current.accountInk(account.id)
+    Text(buildAnnotatedString {
+        append("Mailbox: ")
+        if (name != null) {
+            withStyle(SpanStyle(ink, fontWeight = FontWeight.Medium)) { append(name) }
+            append(", ")
+        }
+        append(account.email)
+    }, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+}
+
 @Composable private fun ReplyMessage(vm: Mailbox, message: Message, clock: Clock, latest: Boolean,
-                                      replying: Boolean = false, showSubject: Boolean = true) {
+                                      replying: Boolean = false, showSubject: Boolean = true,
+                                      showAddress: Boolean = true, showEarlier: Boolean = true) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     SelectionContainer {
@@ -617,9 +650,11 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
                     contentDescription = "$position, $date, " + message.sender
                     liveRegion = LiveRegionMode.Polite
                 }, style = type.titleSmall)
-                Text("$position · $date", Modifier.clearAndSetSemantics {}, color = quiet, style = type.bodySmall)
+                // The heading of an earlier page already says so for every message on it.
+                Text(if (latest || replying || showEarlier) "$position · $date" else date,
+                    Modifier.clearAndSetSemantics {}, color = quiet, style = type.bodySmall)
             }
-            if (message.sender != message.from) Text(message.from, color = quiet, style = type.bodySmall)
+            if (showAddress && message.sender != message.from) Text(message.from, color = quiet, style = type.bodySmall)
             Spacer(Modifier.height(8.dp))
             if ("spoke:body-unavailable" in message.labels) Text("Part of this message is unavailable.")
             // Keep the earlier price visible, with emphasis on the latest

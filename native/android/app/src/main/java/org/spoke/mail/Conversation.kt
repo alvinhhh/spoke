@@ -72,7 +72,6 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
 
 private enum class ReplyLabels(val reply: String, val replyAll: String, val forward: String) {
     Standard("Reply", "Reply all", "Forward"),
-    Draft("Reply or resume draft", "Reply all", "Forward"),
     Latest("Reply to latest", "Reply all to latest", "Forward latest"),
 }
 
@@ -164,9 +163,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             })
         }
     }, bottomBar = {
-        // A marker is thread-wide. Only the engine can tell whether this particular reply will resume.
-        val footer = if (!earlier && row?.hasDraft == true) ReplyLabels.Draft else replyLabels
-        if (draftOnly == null) ReplyBar(vm, account, delivered, footer)
+        if (draftOnly == null) ReplyBar(vm, account, delivered, replyLabels, hasDraft = row?.hasDraft == true)
     }, snackbarHost = { messages?.let { SnackbarHost(it) } }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), list, PaddingValues(bottom = 24.dp)) {
             item("subject") {
@@ -227,23 +224,28 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     }
 }
 
-@Composable private fun ReplyBar(vm: Mailbox, account: Account, latest: Message?, labels: ReplyLabels) {
+@Composable private fun ReplyBar(vm: Mailbox, account: Account, latest: Message?, labels: ReplyLabels, hasDraft: Boolean) {
     val quiet = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
     val name = if (vm.accounts.size > 1) vm.listAccountName(account.id) else ""
     // An address or large text would crowd the button or be cut off, so the name gets a line of its own.
-    val inside = '@' !in name && labels.reply.length + name.length <= 21 && LocalDensity.current.fontScale < 1.5f
+    val inside = name.isNotEmpty() && '@' !in name && labels.reply.length + name.length <= 21 && LocalDensity.current.fontScale < 1.5f
     ActionBar(Arrangement.spacedBy(8.dp)) {
         if (name.isNotEmpty() && !inside) Text("Account: $name", Modifier.fillMaxWidth().padding(horizontal = Edge - 12.dp),
             MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
-        FilledTonalButton(enabled = latest != null, onClick = { vm.compose(account.id, Mode.reply) }, modifier = Modifier.padding(start = Edge - 12.dp)) {
+        FilledTonalButton(enabled = latest != null, onClick = { vm.compose(account.id, Mode.reply) },
+            modifier = Modifier.padding(start = Edge - 12.dp)) {
             Icon(Symbols.Reply, null, Modifier.size(18.dp)); Text(labels.reply, Modifier.padding(start = 8.dp))
-            if (name.isNotEmpty() && inside) {
+            if (inside) {
                 Text("·", Modifier.padding(horizontal = 6.dp).clearAndSetSemantics {})
-                Text(name, maxLines = 1)
+                Text(name)
             }
         }
         if (latest != null && !latest.directTo(account)) TextButton(colors = quiet, onClick = { vm.compose(account.id, Mode.replyAll) }) { Text(labels.replyAll) }
         TextButton(colors = quiet, enabled = latest != null, onClick = { vm.compose(account.id, Mode.forward) }) { Text(labels.forward) }
+        // Only the engine knows whether this thread's draft belongs to a particular reply.
+        if (hasDraft) Text("Saved draft", Modifier.padding(horizontal = Edge - 12.dp)
+            .clearAndSetSemantics { contentDescription = "Saved draft in this conversation" },
+            color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
     }
 }
 

@@ -8,6 +8,7 @@ internal static class ReminderAlertTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("alert requests and opt-in", Requests), ("alert answers are checked as a whole", Validation),
+        ("alert click arguments and mailbox", Clicks), ("deferred and obsolete alert clicks", DeferredClicks),
         ("one alert, acknowledged once", Posting), ("interrupted alert is not posted again", Interrupted),
         ("alert acknowledgment failures stay local", IndependentAcknowledgments),
         ("alert switch writes in order", SwitchWrites), ("alert disabled during a Windows request", DisableDuringCheck),
@@ -36,7 +37,7 @@ internal static class ReminderAlertTests
     // Windows, as far as alerts need it. Shown holds what is in the notification center.
     private sealed class Port : IAlertPort
     {
-        public event Action? Clicked { add { } remove { } }
+        public event Action<ReminderClick>? Clicked { add { } remove { } }
         public readonly HashSet<(string Store, string Id)> Shown = [];
         public readonly HashSet<string> Marked = [];
         public readonly List<string> Posts = [];
@@ -175,6 +176,65 @@ internal static class ReminderAlertTests
         desk.Mailboxes = [Mailbox("work"), home];
         await desk.Alerts.Reconcile();
         That(desk.Port.Shown.Count == 0, "The next good answer counts");
+    }
+
+    private static async Task Clicks()
+    {
+        string raw = ReminderClick.Key + "=" + ReminderClick.Value("live", A);
+        That(raw == "reminder=live-" + A, "Only a store and opaque ID");
+        foreach (var bad in new string?[] { null, "", A, raw[..^1], raw + "0", " " + raw, raw + "\n", raw + "&" + raw,
+            raw + "&account=home", "reminder=other-" + A, "reminder=live-" + A.ToUpperInvariant(), "reminder=live-z" + A[1..] })
+            That(ReminderClick.Parse(bad) == null, "Refuse malformed or ambiguous arguments");
+
+        await using var desk = new Desk { Accounts = ["work", "home"], Mailboxes =
+            [Mailbox("work", id: B, revision: R1), Mailbox("home", id: A, revision: R2)] };
+        var click = ReminderClick.Parse(raw)!;
+        var sample = ReminderClick.Parse("reminder=sample-" + A)!;
+        That(!desk.Alerts.QueueClick(sample) && desk.Engine.Calls.Length == 0, "No lookup in a different store");
+        That(desk.Alerts.QueueClick(click) && !desk.Alerts.QueueClick(click), "One click through two activation routes");
+        var visits = new List<string>();
+        Task Visit(string account) { visits.Add(account); return Task.CompletedTask; }
+        await desk.Alerts.VisitClicks(() => true, Visit);
+        That(!desk.Alerts.QueueClick(click) && visits.SequenceEqual(["home"]), "Open the acknowledged alert once for its mailbox");
+        That(desk.Engine.Calls.Select(c => c.Op).SequenceEqual(["reminderAlerts", "accounts"]) &&
+            desk.Requests("list").Length == 1 && desk.Port.Opened == 0, "Only read local state");
+        await using var demo = new Desk(sample: true) { Mailboxes = [Mailbox("work", id: A, revision: R1, notify: true)] };
+        That(!demo.Alerts.QueueClick(click) && demo.Alerts.QueueClick(sample), "Sample and connected IDs cannot cross");
+        await demo.Alerts.VisitClicks(() => true, Visit);
+        That(visits.SequenceEqual(["home", "work"]), "A click can arrive before acknowledgment");
+    }
+
+    private static async Task DeferredClicks()
+    {
+        await using var desk = new Desk { Mailboxes = [Mailbox("work", id: A, revision: R1)] };
+        var click = ReminderClick.Parse("reminder=live-" + A)!;
+        int visits = 0;
+        Task Visit(string account) { visits++; return Task.CompletedTask; }
+        desk.Alerts.QueueClick(click);
+        await desk.Alerts.VisitClicks(() => false, Visit);
+        That(desk.Engine.Calls.Length == 0, "Wait for the editor to close");
+        await desk.Alerts.VisitClicks(() => desk.Requests("list").Length == 0, Visit);
+        That(visits == 0 && desk.Requests("list").Length == 1, "A dialog opened during the read");
+        desk.Mailboxes = [Mailbox("work", id: B, revision: R2)];
+        await desk.Alerts.VisitClicks(() => true, Visit);
+        That(visits == 0 && desk.Requests("list").Length == 2, "Read again after deferral and reject a replaced group");
+        foreach (var gone in new[] { Mailbox("work", false), Mailbox("work"), Mailbox("work", false, A, R1) })
+        {
+            desk.Mailboxes = [gone];
+            desk.Alerts.QueueClick(click);
+            await desk.Alerts.VisitClicks(() => true, Visit);
+        }
+        That(visits == 0, "Disabled, answered and invalid alerts cannot navigate");
+        desk.Mailboxes = [Mailbox("work", id: B, revision: R2)];
+        desk.Alerts.QueueClick(ReminderClick.Parse("reminder=live-" + B)!);
+        await desk.Alerts.VisitClicks(() => false, Visit);
+        await desk.Alerts.VisitClicks(() => true, Visit);
+        That(visits == 1, "A still valid deferred click opens");
+        desk.Alerts.QueueClick(click);
+        desk.Alerts.Stop();
+        desk.Mailboxes = [Mailbox("work", id: A, revision: R1)];
+        await desk.Alerts.VisitClicks(() => true, Visit);
+        That(visits == 1 && !desk.Alerts.QueueClick(click), "A closed store drops outstanding clicks");
     }
 
     private static async Task Posting()

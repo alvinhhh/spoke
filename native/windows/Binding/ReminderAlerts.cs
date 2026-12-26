@@ -25,8 +25,7 @@ public sealed partial class Mail
             ? all : throw new MailException("wrongAccount");
 
         static bool Valid(ReminderAlert a) => a != null && !string.IsNullOrWhiteSpace(a.AccountId) &&
-            (a.Id == null ? a.Revision == null && !a.Notify : a.Enabled && Opaque(a.Id) && Opaque(a.Revision));
-        static bool Opaque(string? value) => value is { Length: 32 } && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+            (a.Id == null ? a.Revision == null && !a.Notify : a.Enabled && ReminderClick.Opaque(a.Id) && ReminderClick.Opaque(a.Revision));
     }
 
     public Task SetReminderAlerts(string accountId, bool enabled) =>
@@ -71,11 +70,37 @@ public sealed class ToggleSetting(bool initial, Func<bool, Task> save)
     }
 }
 
+// One launch argument with no mailbox, address or message details. Match the entire
+// string, since a parsed dictionary can hide duplicate keys.
+public sealed class ReminderClick
+{
+    public const string Key = "reminder";
+    public static string Value(string store, string id) => store + "-" + id;
+    internal static bool Opaque(string? value) => value is { Length: 32 } && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+
+    internal string Store { get; }
+    internal string Id { get; }
+    internal long Expires { get; } = Environment.TickCount64 + 120_000;
+    private ReminderClick(string store, string id) => (Store, Id) = (store, id);
+
+    public static ReminderClick? Parse(string? argument)
+    {
+        string store;
+        if (argument is null) return null;
+        if (argument.StartsWith(Key + "=live-", StringComparison.Ordinal)) store = "live";
+        else if (argument.StartsWith(Key + "=sample-", StringComparison.Ordinal)) store = "sample";
+        else return null;
+        if (argument.Length != Key.Length + store.Length + 2 + 32) return null;
+        var id = argument[^32..];
+        return Opaque(id) ? new(store, id) : null;
+    }
+}
+
 // The notifications of Windows. The tests substitute it. Only an opaque ID and the name of the store pass through here.
 public interface IAlertPort
 {
-    // A notification was clicked. Comes on any thread and says nothing about which one it was.
-    event Action? Clicked;
+    // Comes on any thread. The open store still has to validate the ID.
+    event Action<ReminderClick>? Clicked;
     // False if this store has certainly left nothing in Windows. Neither this nor Forget registers the app.
     Task<bool> MayHold(string store);
     bool Posting(string store);
@@ -110,6 +135,52 @@ public sealed class ReminderAlerts(Mail mail, bool sample, IAlertPort port, Func
     private CancellationTokenSource validity = new();
     private Task writes = Task.CompletedTask;
     private int changing;
+
+    private readonly Queue<ReminderClick> clicks = new();
+    private readonly HashSet<string> opened = [];
+    private bool visiting;
+
+    // Keep only the opaque request while a draft or dialog is open. Never carry
+    // an account decision across a wait, or a request across a store switch.
+    public bool QueueClick(ReminderClick click)
+    {
+        if (stopped || click.Store != store || opened.Contains(click.Id) || Environment.TickCount64 >= click.Expires) return false;
+        if (!visiting) while (clicks.TryPeek(out var old) && Environment.TickCount64 >= old.Expires) clicks.Dequeue();
+        if (clicks.Any(pending => pending.Id == click.Id) || clicks.Count >= 16) return false;
+        clicks.Enqueue(click);
+        return true;
+    }
+
+    public async Task VisitClicks(Func<bool> ready, Func<string, Task> visit)
+    {
+        if (visiting || stopped || clicks.Count == 0) return;
+        visiting = true;
+        try
+        {
+            while (!stopped && clicks.TryPeek(out var click) && ready())
+            {
+                if (Environment.TickCount64 >= click.Expires) { clicks.Dequeue(); continue; }
+                var id = click.Id;
+                var snapshot = validity.Token;
+                await DrainWrites();
+                if (snapshot.IsCancellationRequested || !ready()) return;
+                ReminderAlert[] all;
+                try { all = await mail.ReminderAlerts(); }
+                catch (Exception) { clicks.Dequeue(); continue; }
+                if (snapshot.IsCancellationRequested || !ready()) return;
+                clicks.Dequeue();
+                if (Environment.TickCount64 >= click.Expires) continue;
+                // Notify becomes false on acknowledgment. The ID remains valid until
+                // the due group changes or the mailbox opts out.
+                var match = all.SingleOrDefault(a => a.Enabled && a.Id == id);
+                if (match == null) continue;
+                opened.IntersectWith(all.Select(a => a.Id).OfType<string>());
+                if (!opened.Add(id)) continue;
+                await visit(match.AccountId);
+            }
+        }
+        finally { visiting = false; }
+    }
 
     public Task Done { get; private set; } = Task.CompletedTask;
     // On the welcome screen only cleanup needs a timer. A post can outlive its mailbox.

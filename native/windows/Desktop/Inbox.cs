@@ -10,7 +10,7 @@ using Windows.System;
 
 namespace Spoke.Desktop;
 
-// The mail screen: one centered list, and a message that takes its place. The reading pane beside the list is a choice.
+// Within the sidebars a conversation replaces the list or opens next to it.
 internal sealed partial class Workspace
 {
     private enum Kind { Mail, Reminders, Drafts, Outbox }
@@ -42,14 +42,16 @@ internal sealed partial class Workspace
     private readonly ScrollViewer settings = new() { Visibility = Visibility.Collapsed, IsTabStop = true };
     private readonly TextBlock heading = Theme.Text("Inbox", Theme.Heading), mailboxNote = Theme.Text("", Theme.Secondary);
     private readonly TextBlock chooserScope = Theme.Text("", Theme.Secondary);
+    private readonly TextBlock commandsCaption = Theme.Text("Commands");
     private readonly MenuFlyout folders = new() { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
     private readonly CommandBar tools = Toolbar();
     private Button menu = null!, outbox = null!, shortcuts = null!;
-    private AppBarButton find = null!, pane = null!;
+    private AppBarButton find = null!, pane = null!, newMessage = null!, settingsCommand = null!;
     private Appearance look = new();
     private Location place = Inbox;
     private string? chosen;
-    private int unsent;
+    private Dictionary<string, int> pendingByAccount = [];
+    private int unsent => Scope.Sum(account => pendingByAccount.GetValueOrDefault(account.Id));
     // Panes: list and message side by side. Detail: otherwise, the message is on screen and not the list.
     private bool panes, detail;
     private (double Width, double TextScale) arrangedAt;
@@ -70,7 +72,7 @@ internal sealed partial class Workspace
         BuildDivider();
         Place(split, readerDivider, 0, 1);
         Place(split, readerPane, 0, 2);
-        desk.Children.Add(split);
+        BuildSidebars();
         desk.Children.Add(settings);
     }
 
@@ -160,7 +162,7 @@ internal sealed partial class Workspace
         shortcuts = Action("", Palette, quiet: true);
         var command = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         command.Children.Add(Theme.Text("Ctrl+K", Theme.Secondary));
-        command.Children.Add(Theme.Text("Commands"));
+        command.Children.Add(commandsCaption);
         shortcuts.Content = command;
         Name(shortcuts, "Commands and shortcuts", "Ctrl+K");
         folders.Opening += (_, _) => FillFolders();
@@ -174,11 +176,13 @@ internal sealed partial class Workspace
         outbox.Visibility = Visibility.Collapsed;
         find = Command("Search", "\uE721", "/", OpenSearch);
         pane = Command("Show reading pane", "\uE90D", "P", TogglePane);
-        Fill(tools, [find, Command("New message", "\uE70F", "C", () => Compose(ComposeMode.New)), pane],
+        newMessage = Command("New message", "\uE70F", "C", () => Compose(ComposeMode.New));
+        settingsCommand = Command("Settings", "\uE713", "", ShowSettings);
+        Fill(tools, [find, newMessage, pane],
         [
             Command("New message from another address…", "\uE70F", "", () => Compose(ComposeMode.New, true)),
             Command("Refresh", "\uE72C", "F5", Refresh), Command("Search filters…", "\uE71C", "", ChooseFilters),
-            Command("Commands and shortcuts", "\uE765", "Ctrl+K", Palette), Command("Settings", "\uE713", "", ShowSettings)
+            Command("Commands and shortcuts", "\uE765", "Ctrl+K", Palette), settingsCommand
         ]);
         toolbar.RowDefinitions.Add(new() { Height = GridLength.Auto });
         toolbar.RowDefinitions.Add(new() { Height = GridLength.Auto });
@@ -281,7 +285,7 @@ internal sealed partial class Workspace
     {
         bool showingList = (panes || !detail) && MailShown && stage.Children.Contains(desk);
         footerGuide.Visibility = Shown(showingList);
-        var host = panes ? paneGuide : footerGuide;
+        var host = panes || HasInlineSidebar ? paneGuide : footerGuide;
         if (guide.Parent is not Grid current || current == host) return;
         var focused = guide.XamlRoot != null && HasFocus(guide)
             ? FocusManager.GetFocusedElement(guide.XamlRoot) as Control : null;
@@ -341,10 +345,14 @@ internal sealed partial class Workspace
         Arrange();
     }
 
+    private Task appearanceWrite = Task.CompletedTask;
+
     private Task SaveLook()
     {
+        // A later click must win even when an earlier disk write is slow or failed.
         var next = look;
-        return Task.Run(() => vault.SaveAppearance(next));
+        return appearanceWrite = appearanceWrite.ContinueWith(
+            _ => vault.SaveAppearance(next), TaskScheduler.Default);
     }
 
     private async Task TogglePane()
@@ -369,8 +377,14 @@ internal sealed partial class Workspace
         pane.Visibility = Shown(room);
         Relabel(pane, look.ReadingPane ? "Hide reading pane" : "Show reading pane");
         panes = look.ReadingPane && room;
+        ArrangeSidebars(width, scale);
         // The window became too narrow for both. Keep the side that is in use.
         if (before && !panes) detail = composer != null || (shown != null && HasFocus(readerPane));
+        // In single-pane mode both pages occupy the same column. Opening
+        // and closing a message only needs to swap their visibility.
+        Grid.SetColumn(readerPane, panes ? 2 : 0);
+        listColumn.Width = new(panes ? look.ListShare : 1, GridUnitType.Star);
+        readerColumn.Width = panes ? new(1 - look.ListShare, GridUnitType.Star) : new(0);
         PlacePanes();
         if (before != panes) UpdateCommands();
         // A zero-width Thumb is still a keyboard target when a row is recycled.
@@ -387,6 +401,7 @@ internal sealed partial class Workspace
         AutomationProperties.SetLandmarkType(listPane, panes ? AutomationLandmarkType.Navigation : AutomationLandmarkType.Main);
         ArrangeList();
         ArrangeComposer();
+        RefreshVisibleContext();
         if (panes && !before && composer == null && mail != null) _ = Run(() => Load(reread: true));
     }
 
@@ -399,10 +414,12 @@ internal sealed partial class Workspace
         // Align the folder with the first sender. Keep the menu reachable while searching.
         toolbar.Margin = new(side + (searching ? 4 : 20), 0, side, 0);
         double units = (width - 2 * side) / scale;
-        shortcuts.Visibility = Shown(units >= 760);
         tools.Visibility = Shown(!searching || units >= 545);
         guide.Margin = new(side, 0, side, 0);
         bool showGuide = look.ShowShortcuts && (searching || place == Inbox) && units >= 480;
+        // Keep Ctrl+K reachable after hiding the shortcut guide in a narrower list.
+        shortcuts.Visibility = Shown(units >= 760 || !showGuide && units >= 485);
+        commandsCaption.Visibility = Shown(units >= 760);
         bool moveFocus = !showGuide ? HasFocus(guide) : (searching || units >= 760) && HasFocus(paletteKey);
         guide.Visibility = Shown(showGuide);
         moreKeys.Visibility = Shown(!searching && units >= 760);
@@ -457,6 +474,7 @@ internal sealed partial class Workspace
 
     private void UpdateMailboxScope()
     {
+        RefreshMailboxSidebar();
         // A reload can add or remove an account without resizing the pane.
         if (multipleMailboxes != (accounts.Length > 1) && listPane.ActualWidth > 0)
         {
@@ -477,19 +495,20 @@ internal sealed partial class Workspace
         listPane.Visibility = Shown(panes || !detail);
         readerPane.Visibility = Shown(panes || detail);
         PlaceGuide();
-        listColumn.Width = new(panes ? look.ListShare : detail ? 0 : 1, GridUnitType.Star);
-        readerColumn.Width = new(panes ? 1 - look.ListShare : detail ? 1 : 0, GridUnitType.Star);
     }
+
+    private bool SameReaderLayout => composer == null && shown?.Thread != null && arrangedAt.Width > 0 &&
+        arrangedAt == (root.ActualWidth, display.TextScaleFactor);
 
     private void ShowDetail(bool show)
     {
         detail = show;
         // Opening a thread at the current size does not change the toolbar,
         // list layout or editor. Keep the hidden list out of the tab order.
-        if (show && composer == null && shown?.Thread != null && arrangedAt.Width > 0 &&
-            arrangedAt == (root.ActualWidth, display.TextScaleFactor))
+        if (show && SameReaderLayout)
         {
             if (!panes) PlacePanes();
+            RefreshVisibleContext();
             return;
         }
         Arrange();
@@ -499,11 +518,21 @@ internal sealed partial class Workspace
     {
         draftReads.Cancel();
         threads.Cancel();
-        ShowDetail(false);
+        bool returning = !panes && detail && SameReaderLayout;
+        if (returning)
+        {
+            detail = false;
+            PlacePanes();
+            // Account labels and list settings can change during a read.
+            ArrangeList();
+        }
+        else ShowDetail(false);
         // Returning from a reply can replace the original entry during the reload.
         if (Selected == null && shown != null && Rows.FirstOrDefault(row => row.Key == shown.Key) is Entry current)
             Quietly(() => Choose(current));
-        FocusList();
+        // A resize while the list was hidden may still replace its template.
+        FocusList(tryRealized: returning && listPane.ActualWidth == split.ActualWidth);
+        RefreshVisibleContext();
     }
 
     private void FocusList(Entry? row = null, bool tryRealized = false)
@@ -597,6 +626,7 @@ internal sealed partial class Workspace
     {
         if (!await Leave()) return;
         chosen = id;
+        ForgetOtherAccountUndo(chosen);
         ShowDetail(false);
         if (searching) Enter(search);
         await Load(reset: true, focus: !searching);
@@ -604,8 +634,22 @@ internal sealed partial class Workspace
 
     private async Task CountOutbox()
     {
-        unsent = (await mail.Outbox()).Count(o => o.State != "submitted");
-        outbox.Content = $"{unsent} in Outbox";
-        outbox.Visibility = Shown(unsent > 0 && place.Kind != Kind.Outbox);
+        var store = mail;
+        var outgoing = await store.Outbox();
+        if (store != mail || closing) return;
+        pendingByAccount = outgoing.Where(o => o.State != "submitted").GroupBy(o => o.AccountId).ToDictionary(g => g.Key, g => g.Count());
+        ShowOutboxCount();
+    }
+
+    private void ShowOutboxCount()
+    {
+        int count = unsent;
+        outbox.Visibility = Shown(!MailboxInline && count > 0 && place.Kind != Kind.Outbox);
+        string badge = count > 0 ? count.ToString() : "";
+        if (badge == outboxCount.Text) return;
+        outbox.Content = $"{count} in Outbox";
+        outboxCount.Text = badge;
+        AutomationProperties.SetName(folderLinks[Places.First(p => p.Kind == Kind.Outbox)].Button,
+            count > 0 ? $"Outbox ({count})" : "Outbox");
     }
 }

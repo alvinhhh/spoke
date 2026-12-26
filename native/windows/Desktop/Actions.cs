@@ -7,7 +7,20 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     // Anything but a change to conversations, such as a message that is about to leave.
-    private sealed record Reversal(Func<Task> Run, long? Until, Func<string>? Completion, Func<bool>? CanRetry) : IUndoStep;
+    private sealed record Reversal(Func<Task> Run, long? Until, Func<string>? Completion, Func<string?>? RetryMessage) : IUndoStep
+    {
+        public string? Account { get; init; }
+    }
+
+    private void ForgetOtherAccountUndo(string? account)
+    {
+        if (account == null || last is not Reversal { Account: string previous } || previous == account) return;
+        last = null;
+        if (notice.ActionButton is Button { Content: "Undo" or "Retry" }) notice.IsOpen = false;
+    }
+
+    private bool MatchesMailbox(IUndoStep? step) =>
+        step is not Reversal { Account: string account } || chosen == null || chosen == account;
 
     private readonly ChangeQueue changes = new();
     private ArchivedRow<Entry>? archived;
@@ -47,8 +60,8 @@ internal sealed partial class Workspace
     {
         var origin = (mail, AccountId, place, Query);
         var editor = composer;
-        static (string, string, ThreadKey?, long?) Id(Entry item) =>
-            (item.Key.Account, item.Key.Id, item.Thread, (item.Source as DraftRow)?.Revision);
+        static (string, string, ThreadKey?, long?, FollowUp?) Id(Entry item) =>
+            (item.Key.Account, item.Key.Id, item.Thread, (item.Source as DraftRow)?.Revision, (item.Source as Row)?.FollowUp);
         var expected = rows.Select(Id).ToHashSet();
         return () =>
         {
@@ -177,18 +190,19 @@ internal sealed partial class Workspace
 
     // The notice goes away by itself. Undo stays on its key and in the menus until something replaces it or its time is over.
     private void Offer(string message, Func<Task> run, long? until = null, Func<string>? completion = null,
-        Func<bool>? canRetry = null)
+        Func<string?>? retryMessage = null, int noticeSeconds = 20, string? account = null)
     {
+        var step = new Reversal(run, until, completion, retryMessage) { Account = account };
+        if (!MatchesMailbox(step)) return;
         lastLabelUndo = null;
-        var step = new Reversal(run, until, completion, canRetry);
         last = step;
-        NotifyUndo(message, step, until);
+        NotifyUndo(message, step, until, noticeSeconds);
         UpdateCommands();
     }
 
     // The button takes back what its notice names, even while a later change waits.
-    private void NotifyUndo(string message, IUndoStep step, long? until = null) =>
-        Notify(message, action: "Undo", run: () => Undo(step), until: Math.Min(until ?? long.MaxValue, Now + 20));
+    private void NotifyUndo(string message, IUndoStep step, long? until = null, int noticeSeconds = 20) =>
+        Notify(message, action: "Undo", run: () => Undo(step), until: Math.Min(until ?? long.MaxValue, Now + noticeSeconds));
 
     private Task Undo() => Undo(last);
 
@@ -201,7 +215,7 @@ internal sealed partial class Workspace
             return;
         }
         if (acting) return;
-        if (step is not Reversal(var run, var until, var completion, var canRetry) || step != last || until <= Now)
+        if (step is not Reversal(var run, var until, var completion, var retryMessage) || step != last || !MatchesMailbox(step) || until <= Now)
         {
             if (step == last) last = null;
             UpdateCommands();
@@ -214,12 +228,13 @@ internal sealed partial class Workspace
         {
             last = null;
             await run();
-            Notify(completion?.Invoke() ?? Undone);
+            if (!closing && store == mail && MatchesMailbox(step)) Notify(completion?.Invoke() ?? Undone);
         }
-        catch (Exception e) when (canRetry?.Invoke() == true && last == null && store == mail && !closing)
+        catch (Exception e) when (last == null && store == mail && !closing && retryMessage?.Invoke() is string issue)
         {
+            if (!MatchesMailbox(step)) return;
             last = step;
-            Notify("Couldn’t finish restoring drafts. " + Explain(e), InfoBarSeverity.Error, "Retry", () => Undo(step));
+            Notify(issue + " " + Explain(e), InfoBarSeverity.Error, "Retry", () => Undo(step), until);
         }
         finally
         {
@@ -335,7 +350,7 @@ internal sealed partial class Workspace
             var copy = await lost.Restore();
             if (closing || store != mail) return;
             await show(copy);
-        }, completion: () => RestoredDrafts(lost), canRetry: () => lost.CanRetry);
+        }, completion: () => RestoredDrafts(lost), retryMessage: () => lost.CanRetry ? "Couldn’t finish restoring drafts." : null);
     }
 
     private static string RestoredDrafts(DiscardUndo lost)
@@ -365,16 +380,6 @@ internal sealed partial class Workspace
         var box = Input("Label");
         if (await Ask(apply ? "Add a label" : "Remove a label", box, apply ? "Add" : "Remove") && box.Text.Trim() is { Length: > 0 } name && check())
             await Change(rows, apply ? $"labeled {name}" : $"no longer labeled {name}", (store, keys) => store.Mutate(keys, Mutation.SetLabel(name, apply)));
-    }
-
-    private async Task DismissReminder()
-    {
-        if (Targets is not [{ Source: Reminder reminder } row]) return;
-        await mail.Dismiss(row.Key.Account, reminder.DraftId);
-        CheckAlerts();
-        if (!panes) Return();
-        await Load();
-        Notify("Reminder dismissed.");
     }
 
     private async Task Summarize()

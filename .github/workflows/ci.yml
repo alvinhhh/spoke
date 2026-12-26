@@ -103,7 +103,8 @@ jobs:
           dotnet-version: '11.0.x'
       - run: rustup update stable
       - run: rustup default stable-x86_64-pc-windows-msvc
-      - run: ./native/windows/build-engine.ps1
+      - name: Exercise the desktop launcher without opening mail
+        run: ./native/windows/run.ps1 -BuildOnly
       - run: ./native/windows/build.ps1 -CompileOnly
       - run: ./native/windows/build.ps1
         id: windows_build
@@ -137,6 +138,9 @@ jobs:
             ${{ runner.temp }}/sample-windows/link-review.png
             ${{ runner.temp }}/sample-windows/matched-price.png
             ${{ runner.temp }}/sample-windows/earlier-match.png
+            ${{ runner.temp }}/sample-windows/follow-ups.png
+            ${{ runner.temp }}/sample-windows/follow-up-done.png
+            ${{ runner.temp }}/sample-windows/follow-up-undone.png
           if-no-files-found: error
           retention-days: 1
       - name: Keep the sample app window if a desktop check fails

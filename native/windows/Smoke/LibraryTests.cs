@@ -28,6 +28,7 @@ internal static class LibraryTests
         ("mail providers by address", "mailSettings", Providers),
         ("search matches in sample mail", "searchMatch", Matches),
         ("saved reply in sample mail", "beginReply", SavedReply),
+        ("reschedule, complete and restore a follow-up", "followUps", FollowUps),
         ("open a draft in one conversation", "openThreadDraft", ThreadDrafts),
         ("undo discard and resume a reply in sample mail", "undoDiscard", UndoReply),
         // The field that arrived together with previews.
@@ -701,8 +702,8 @@ internal static class LibraryTests
             await mail.Tick();
             await Task.Delay(100);
         }
-        var reminder = (await mail.Reminders("work")).Single();
-        That(reminder is { ThreadId: "quote", State: "active" } && reminder.Due == due && (await mail.Reminders("personal")).Length == 0,
+        var reminder = (await mail.Reminders("work")).Single(item => item.ThreadId == "quote");
+        That(reminder is { ThreadId: "quote", State: "active" } && reminder.Due == due && (await mail.Reminders("personal")).All(item => item.DraftId != reminder.DraftId),
             "A sent message carries its reminder");
         await Wait(due + 1);
         await mail.Tick();
@@ -710,7 +711,36 @@ internal static class LibraryTests
         await store.Restart();
         await store.Mail.Dismiss("work", reminder.DraftId);
         That(!(await Find(store.Mail, "work", View.Reminders)).Contains(Quote) &&
-            (await store.Mail.Reminders("work")).All(r => r.State != "active"), "Dismiss removes it");
+            (await store.Mail.Reminders("work")).All(r => r.DraftId != reminder.DraftId || r.State != "active"), "Dismiss removes it");
+    }
+
+    private static async Task FollowUps()
+    {
+        await using var store = await Store.Sample();
+        var mail = store.Mail;
+        var reply = (await Reply(store)) with { Revision = 1, Body = "Any news?", RemindAt = Now + 3600 };
+        var sent = await mail.Queue(reply);
+        await Wait(sent.Due);
+        for (int i = 0; i < 50 && (await mail.Outbox()).Length > 0; i++)
+        {
+            await mail.Tick();
+            await Task.Delay(100);
+        }
+        async Task<Row> Current() => (await mail.List(view: View.FollowUps)).Rows.Single(r => r.Key == Quote);
+        store.Engine.Clear();
+        var before = await Current();
+        That(store.Engine.Calls.Single().Op == "list" && before.FollowUp is { Count: 1 } first &&
+            first.Due == reply.RemindAt && first.DraftId == sent.DraftId, "An upcoming follow-up needs only the list");
+        long due = Now + 7200;
+        var later = await mail.EditFollowUp(before, due);
+        That(later.State == "active" && (await Current()).FollowUp?.Due == due, "New deadline");
+        await mail.UndoFollowUp(Quote, later.Receipt!);
+        var restored = await Current();
+        That(restored.FollowUp?.Due == reply.RemindAt, "Original deadline");
+        var done = await mail.EditFollowUp(restored);
+        That(done.State == "dismissed" && !(await Find(mail, "work", View.FollowUps)).Contains(Quote), "No longer listed");
+        await mail.UndoFollowUp(Quote, done.Receipt!);
+        That((await Current()).FollowUp?.Due == reply.RemindAt, "Undo restores the same follow-up");
     }
 
     private static async Task Searches()

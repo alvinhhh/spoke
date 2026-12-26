@@ -26,7 +26,8 @@ internal sealed partial class Workspace
     private readonly RowDefinition composeRow = new() { Height = new(0) }, readingRow = new();
     private readonly QuerySlot threads = new(), previews = new(), draftReads = new();
     private Button back = null!;
-    private AppBarButton replyButton = null!, replyAll = null!, openDraft = null!, star = null!, unread = null!, dismiss = null!, undo = null!;
+    private AppBarButton replyButton = null!, replyAll = null!, openDraft = null!, star = null!, unread = null!, undo = null!;
+    private AppBarButton doneFollowUp = null!, laterFollowUp = null!, readerReminders = null!;
     private ThreadKey? replyAllThread;
     private AppBarButton[] conversation = [], single = [];
     private Entry? shown;
@@ -45,7 +46,9 @@ internal sealed partial class Workspace
         var replyFrom = Command("Reply from another address…", "\uE97A", "", () => Compose(ComposeMode.Reply, true));
         var archive = Command("Archive", "\uE7B8", "E", Archive);
         var trash = Command("Move to trash", "\uE74D", "Delete", Trash);
-        dismiss = Command("Dismiss reminder", "\uE711", "", DismissReminder);
+        doneFollowUp = Command("Done", "\uE73E", "", FinishFollowUp);
+        laterFollowUp = Choices("Later", "\uEA8F", LaterChoices);
+        readerReminders = ReminderMenu();
         star = Command("Star", "\uE734", "S", ToggleStar);
         unread = Command("Mark as read", "\uE8C3", "U", ToggleRead);
         var snooze = Choices("Snooze", "\uE708", SnoozeChoices);
@@ -65,7 +68,7 @@ internal sealed partial class Workspace
             ToolTipService.SetToolTip(button, Hint(button.Label, button.KeyboardAcceleratorTextOverride));
             commands.PrimaryCommands.Add(button);
         }
-        Fill(commands, [archive, snooze, dismiss], [forward, replyFrom, star, unread, category, label, cleanup, inbox, summarize, trash, undo]);
+        Fill(commands, [doneFollowUp, laterFollowUp, readerReminders, archive, snooze], [forward, replyFrom, star, unread, category, label, cleanup, inbox, summarize, trash, undo]);
         conversation = [replyButton, replyFrom, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
         single = [replyButton, replyAll, replyFrom, forward, cleanup, summarize];
         back = IconButton("\uE72B", "Back to the list", "Esc");
@@ -158,6 +161,7 @@ internal sealed partial class Workspace
 
     private void UpdateCommands()
     {
+        RefreshVisibleContext();
         var targets = Targets;
         var rows = targets.Where(r => r.Thread != null).ToArray();
         UpdateReplyHint(rows);
@@ -168,14 +172,15 @@ internal sealed partial class Workspace
         if (openDraft.Visibility != draft) openDraft.Visibility = draft;
         // Reading a selection and applying its flags both refresh the commands.
         // Keep unchanged commands out of the overflow menu's layout work.
-        bool any = rows.Length > 0, one = rows.Length == 1, reminder = rows is [{ Source: Reminder }], canUndo = last != null;
+        bool any = rows.Length > 0, one = rows.Length == 1, reminder = rows is [{ Source: Row { FollowUp: not null } }], canUndo = last != null;
         bool group = one && rows[0].Thread == replyAllThread;
         if (commandState?.Any != any)
             foreach (var button in conversation) button.Visibility = Shown(any);
         if (commandState?.One != one)
             foreach (var button in single) button.IsEnabled = one;
         if (commandState?.Group != group) replyAll.Visibility = Shown(group);
-        if (commandState?.Reminder != reminder) dismiss.Visibility = Shown(reminder);
+        if (commandState?.Reminder != reminder) doneFollowUp.Visibility = laterFollowUp.Visibility = Shown(reminder);
+        UpdateReminderMenu(targets);
         if (commandState?.Undo != canUndo) undo.IsEnabled = canUndo;
         commandState = (any, one, group, reminder, canUndo);
         UpdateReplies(rows);
@@ -197,6 +202,7 @@ internal sealed partial class Workspace
             }
             if (!await Read(row, deferStart: true)) return;
         }
+        bool fromList = !panes && !detail;
         ShowDetail(true);
         // A full-page reader acts on the loaded messages, whose flags may
         // already differ from the row that opened them.
@@ -206,7 +212,18 @@ internal sealed partial class Workspace
         {
             if (!open && row.Thread != null)
             {
-                // Measure once after ShowDetail has arranged the reader.
+                // A new page normally starts at zero with only folded mail
+                // above the latest letter. Let WinUI arrange it with the frame.
+                if (fromList && !panes && dialog == null && shown?.Match?.Earlier != true &&
+                    reading.VerticalOffset == 0 && reader.Children.Count > 0 &&
+                    reader.Children[^1] is Letter { Message.Folder: not "drafts" } latest &&
+                    reading.Focus(FocusState.Programmatic))
+                {
+                    StartOnLayout(latest);
+                    return;
+                }
+                // A previous offset or an earlier match needs its position
+                // before moving focus. Also retry focus after layout if needed.
                 ShowStart();
                 // Only force another layout if focus could not move there.
                 if (dialog != null || reading.Focus(FocusState.Programmatic)) return;
@@ -241,8 +258,10 @@ internal sealed partial class Workspace
                 (entry.Thread == null || reader.Children.FirstOrDefault() is StackPanel { Tag: ReaderHeading heading } &&
                     heading.Thread == entry.Thread);
             shown = entry;
+            followUpReads.Cancel();
             if (!same)
             {
+                readerFollowUps = null;
                 draftReads.Cancel();
                 reader.Children.Clear();
             }
@@ -267,6 +286,8 @@ internal sealed partial class Workspace
                 int newest = Newest(messages);
                 replyAllThread = newest >= 0 && messages[newest].To.Length + messages[newest].Cc.Length > 1 ? key : null;
                 ShowThread(messages, newest, Note(entry));
+                if (messages.Length > 0) QueueReaderFollowUps(key);
+                else readerFollowUps = null;
                 if (panes || detail) UpdateCommands();
                 if (!same)
                 {
@@ -306,7 +327,7 @@ internal sealed partial class Workspace
 
     private string Note(Entry entry) => entry.Source switch
     {
-        Reminder reminder => "Reminder for " + When(reminder.Due),
+        Row { FollowUp: { } item } => $"{item.To} · {entry.Heading} {When(item.Due)}{item.Extra}",
         Row row when Categories.Contains(place) && Query == "" => row.Reason,
         _ => ""
     };
@@ -605,6 +626,31 @@ internal sealed partial class Workspace
         if (inside && (!HasFocus(reader) || !Equals(FocusManager.GetFocusedElement(root.XamlRoot), focus))) Enter(reading);
     }
 
+    private void StartOnLayout(Letter latest)
+    {
+        // Focus can itself have arranged the new page.
+        var input = windowInput;
+        if (latest.ActualHeight > 0) Position();
+        else reading.LayoutUpdated += Arranged;
+
+        void Arranged(object? sender, object args)
+        {
+            reading.LayoutUpdated -= Arranged;
+            // A sync can replace the letter before this layout pass.
+            if (closing || input != windowInput || !detail || panes || !MailShown || composer != null ||
+                dialog != null || shown?.Match?.Earlier == true || reader.Children.Count == 0 ||
+                reader.Children[^1] != latest) return;
+            Position();
+        }
+
+        void Position()
+        {
+            if (reading.VerticalOffset != 0 || reading.ScrollableHeight == 0) return;
+            double offset = NewestOffset(latest, folded: true);
+            if (offset > 0) reading.ChangeView(null, offset, null, true);
+        }
+    }
+
     // A conversation opens at its newest message. What is above it stays in view too when it takes little room.
     private void ShowNewest()
     {
@@ -614,10 +660,15 @@ internal sealed partial class Workspace
         if (reading.ViewportHeight > 0 && reading.ScrollableHeight == 0 && reading.VerticalOffset == 0) return;
         var letters = reader.Children.OfType<Letter>().ToArray();
         int latest = Newest([.. letters.Select(l => l.Message)]);
-        double top = latest < 0 ? 0 : letters[latest].TransformToVisual(reader).TransformPoint(default).Y;
         bool folded = letters.Take(latest).All(l => l.Fold is { Expanded: false });
+        reading.ChangeView(null, latest < 0 ? 0 : NewestOffset(letters[latest], folded), null, true);
+    }
+
+    private double NewestOffset(Letter latest, bool folded)
+    {
+        double top = latest.TransformToVisual(reader).TransformPoint(default).Y;
         double allowance = reading.ViewportHeight * (folded ? 0.60 : 0.33);
-        reading.ChangeView(null, top <= allowance ? 0 : top, null, true);
+        return top <= allowance ? 0 : top;
     }
 
     private Letter? Found => reader.Children.OfType<Letter>().Concat(reader.Children.OfType<History>().SelectMany(h => h.Rows))

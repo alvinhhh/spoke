@@ -2,12 +2,13 @@ using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.Windows.AppLifecycle;
 using Microsoft.Windows.AppNotifications;
 using Microsoft.Windows.AppNotifications.Builder;
 
 namespace Spoke.Desktop;
 
-// App notifications of the Windows App SDK. Nothing registers until an alert is turned on or an earlier one may need to go.
+// Register only for delivery, cleanup or a notification launch.
 // An installed package also needs the activator in installer/AppxManifest.xml.
 internal sealed class WindowsAlerts(string folder) : IAlertPort
 {
@@ -17,7 +18,7 @@ internal sealed class WindowsAlerts(string folder) : IAlertPort
     private volatile bool registered;
     private long failed = long.MinValue;
 
-    public event Action? Clicked;
+    public event Action<ReminderClick>? Clicked;
 
     // Written before the first notification of a store, so a later start knows whether some can be left. It is empty.
     private string Marker(string store) => Path.Combine(folder, "follow-up-alerts-" + store);
@@ -78,7 +79,34 @@ internal sealed class WindowsAlerts(string folder) : IAlertPort
         }
     }
 
-    private void Invoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args) => Clicked?.Invoke();
+    private void Invoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args) => Receive(args);
+
+    private void Receive(AppNotificationActivatedEventArgs args)
+    {
+        try
+        {
+            if (ReminderClick.Parse(args.Argument) is { } click) Clicked?.Invoke(click);
+        }
+        catch (Exception) { } // Windows can call back as the window is closing.
+    }
+
+    // The SDK can deliver a cold activation through AppInstance instead of the
+    // event. Subscribe and register first. Both routes share the same deduplication.
+    public async Task ReadLaunch()
+    {
+        try
+        {
+            await Open();
+            if (!registered) return;
+            await Task.Run(() =>
+            {
+                if (AppInstance.GetCurrent().GetActivatedEventArgs() is
+                    { Kind: ExtendedActivationKind.AppNotification, Data: AppNotificationActivatedEventArgs args })
+                    Receive(args);
+            });
+        }
+        catch (Exception) { } // A missing activation must not prevent normal startup.
+    }
 
     public Task<string[]> Current(string store)
     {
@@ -102,7 +130,9 @@ internal sealed class WindowsAlerts(string folder) : IAlertPort
     private bool Deliver(string store, string id, CancellationToken validity)
     {
         File.WriteAllBytes(Marker(store), []);
-        var alert = new AppNotificationBuilder().AddText("Follow-up due").AddText("Open Reminders to review.").BuildNotification();
+        var alert = new AppNotificationBuilder()
+            .AddArgument(ReminderClick.Key, ReminderClick.Value(store, id))
+            .AddText("Follow-up due").AddText("Open Reminders to review.").BuildNotification();
         (alert.Group, alert.Tag) = (store, id);
         var manager = AppNotificationManager.Default;
         if (validity.IsCancellationRequested) return false;
@@ -140,6 +170,29 @@ internal sealed partial class Workspace
     private void StartAlerts() => alerts = alertPort == null ? null : new(mail, sample, alertPort, TellDue, UntellDue,
         replySnapshot: pump.ReplySnapshot, awaitReplies: pump.AwaitReplies);
 
+    // Only until normal startup chooses the first store. Discard on startup failure.
+    private List<ReminderClick>? launchClicks = [];
+
+    private void AlertClicked(ReminderClick click)
+    {
+        if (closing) return;
+        if (launchClicks is { } early)
+        {
+            if (early.Count < 16) early.Add(click);
+            return;
+        }
+        if (accounts.Length > 0 && alerts?.QueueClick(click) == true) VisitAlerts();
+    }
+
+    private void VisitAlerts()
+    {
+        if (alerts is not { } current || closing) return;
+        bool Ready() => !closing && current == alerts && opening.IsCompleted && signing.IsCompleted && removing.IsCompleted &&
+            dialog == null && pairingWindow.IsCompleted && modelChange.IsCompleted && unsavedSnippet == null &&
+            composer == null && !preparing && !finishing && !acting && stage.Children.Contains(desk);
+        _ = Run(() => current.VisitClicks(Ready, OpenReminders));
+    }
+
     // Only when nothing else is shown there. Otherwise the next tick tries again.
     private bool TellDue()
     {
@@ -160,10 +213,11 @@ internal sealed partial class Workspace
         if (notice.IsOpen && notice.Message == DueNow) notice.IsOpen = false;
     }
 
-    // A click only brings the window back. It opens, sends and changes nothing.
     private void Raise()
     {
         if (closed) return;
+        // Restoring the window must not request a provider refresh in Focused.
+        left = DateTimeOffset.MaxValue;
         if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter) presenter.Restore();
         Activate();
         SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));

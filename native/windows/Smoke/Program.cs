@@ -17,6 +17,12 @@ tests.Add(("online search retry and cancellation", ProviderSearchTests.RetryAndC
 tests.Add(("load one message", MessageLoadTests.Requests));
 tests.Add(("message load refusals", MessageLoadTests.Refused));
 tests.Add(("canceled message load while syncing", MessageLoadTests.CanceledWhileWaiting));
+tests.Add(("contact history", ContactTests.Run));
+tests.Add(("sidebar preferences", SidebarLayoutTests.Run));
+tests.Add(("unread inbox counts", InboxCountsTests.Run));
+tests.Add(("follow-ups across mailboxes", FollowUpTests.Page));
+tests.Add(("follow-up edit and undo requests", FollowUpTests.Edits));
+tests.Add(("stale follow-up edits", FollowUpTests.Stale));
 int skipped = 0;
 if (args is [var path] && path != "--contract-only")
 {

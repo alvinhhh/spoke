@@ -56,16 +56,18 @@ internal sealed partial class App : Application, IXamlMetadataProvider
         Theme.Apply(Resources);
 #if SPOKE_BENCHMARK
         var root = BenchmarkRun.Current.Root;
+        IAlertPort? notifications = null;
 #else
         var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SpokeMail");
+        var notifications = new WindowsAlerts(root);
 #endif
         window = new Workspace(new Vault(root,
             (data, purpose) => ProtectedData.Protect(data, purpose, DataProtectionScope.CurrentUser),
             (data, purpose) => ProtectedData.Unprotect(data, purpose, DataProtectionScope.CurrentUser)),
-#if SPOKE_BENCHMARK
-            null);
-#else
-            new WindowsAlerts(root));
+            notifications);
+#if !SPOKE_BENCHMARK
+        // The COM launch switch is only a signal to ask the SDK for activation data.
+        if (Environment.GetCommandLineArgs() is [_, "----AppNotificationActivated:"]) _ = notifications.ReadLaunch();
 #endif
         var icon = Path.Combine(AppContext.BaseDirectory, "Spoke.ico");
         if (File.Exists(icon)) window.AppWindow.SetIcon(icon);

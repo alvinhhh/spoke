@@ -67,7 +67,7 @@ public sealed record Draft(string Id, string AccountId, string? ThreadId, string
 }
 public sealed record Row(string AccountId, string ThreadId, string Sender, string Subject, string Preview,
     long At, bool Unread, bool Starred, int Count, bool HasAttachments, string Category, string Reason, string Folder, bool HasDraft = false,
-    [property: JsonConverter(typeof(SearchMatchConverter))] SearchMatch? SearchMatch = null)
+    [property: JsonConverter(typeof(SearchMatchConverter))] SearchMatch? SearchMatch = null, FollowUp? FollowUp = null)
 {
     [JsonIgnore] public ThreadKey Key => new(AccountId, ThreadId);
 }
@@ -129,7 +129,7 @@ public sealed record AddressChange(string AccountId, string PreviousAddress, str
         AccountId == account.Id && PreviousAddress == account.Email && !string.IsNullOrWhiteSpace(NewAddress) &&
         NewAddress != PreviousAddress && !string.IsNullOrEmpty(Challenge) && ExpiresAt > now;
 }
-public enum View { Inbox, All, Starred, Sent, Trash, Snoozed, Important, NeedsReply, Waiting, Newsletters, Reminders }
+public enum View { Inbox, All, Starred, Sent, Trash, Snoozed, Important, NeedsReply, Waiting, Newsletters, Reminders, FollowUps }
 public enum ComposeMode { New, Reply, ReplyAll, Forward }
 public sealed record ReplyContext([property: JsonRequired] string Sender, [property: JsonRequired] bool ParentVerified,
     [property: JsonRequired] string Preview)

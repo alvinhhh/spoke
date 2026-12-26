@@ -44,7 +44,11 @@ internal sealed partial class Workspace : Window
     {
         this.vault = vault;
         this.alertPort = alertPort;
-        if (alertPort != null) alertPort.Clicked += () => DispatcherQueue.TryEnqueue(Raise);
+        if (alertPort != null)
+        {
+            var dispatcher = DispatcherQueue;
+            alertPort.Clicked += click => dispatcher.TryEnqueue(() => AlertClicked(click));
+        }
         Title = "Spoke";
         Content = root;
         root.Style = Theme.Get<Style>("WindowStyle");
@@ -68,7 +72,19 @@ internal sealed partial class Workspace : Window
         root.PreviewKeyDown += Key;
         root.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(MouseBack), true);
         root.SizeChanged += (_, _) => Arrange();
-        root.Loaded += async (_, _) => { if (mail == null && opening.IsCompleted) await Start(); };
+        root.Loaded += async (_, _) =>
+        {
+            if (mail != null || !opening.IsCompleted) return;
+#if !SPOKE_BENCHMARK
+            SizeMailWindow();
+#endif
+            await Start();
+            var pending = launchClicks;
+            launchClicks = null;
+            if (pending != null && accounts.Length > 0)
+                foreach (var click in pending) alerts?.QueueClick(click);
+            VisitAlerts();
+        };
         display.TextScaleFactorChanged += (_, _) => DispatcherQueue.TryEnqueue(() => { Arrange(); Redraw(); });
         timer.Tick += (_, _) =>
         {
@@ -78,6 +94,7 @@ internal sealed partial class Workspace : Window
                 else if (alerts.Done.IsCompleted) CheckAlerts();
                 return;
             }
+            VisitAlerts();
             _ = Run(Poll);
             _ = Run(Sync);
             CheckAlerts();
@@ -351,6 +368,7 @@ internal sealed partial class Workspace : Window
         Stop();
         work = new();
         (mail, accounts, sample) = (next.Mail, next.Accounts, next.Sample);
+        if (sample) sampleSidebars = new();
         auth = new(mail, vault);
         pump = new(mail, auth.Secret);
         StartAlerts();
@@ -369,6 +387,9 @@ internal sealed partial class Workspace : Window
     private void Stop()
     {
         timer.Stop();
+        ResetInboxCounts();
+        RefreshContextSidebar(false);
+        pendingByAccount.Clear();
         alerts?.Stop();
         pages.Cancel(); threads.Cancel(); draftReads.Cancel(); online.Cancel(); suggestions.Cancel(); login.Cancel();
         work.Cancel();
@@ -382,6 +403,8 @@ internal sealed partial class Workspace : Window
         page.VerticalAlignment = VerticalAlignment.Center;
         AutomationProperties.SetLandmarkType(page, AutomationLandmarkType.Main);
         stage.Children.Clear();
+        UpdateSidebarButtons();
+        RefreshContextSidebar(false);
         PlaceGuide();
         stage.Children.Add(new ScrollViewer { Content = page });
         Title = "Spoke";
@@ -475,16 +498,25 @@ internal sealed partial class Workspace : Window
         try
         {
             if (noticeEnds <= Now && !HasFocus(notice)) notice.IsOpen = false;
+            if (last is Reversal { Until: long deadline } && deadline <= Now)
+            {
+                last = null;
+                UpdateCommands();
+            }
             var open = mail;
             await open.Tick();
             var changes = await open.Changes(version);
             if (open != mail) return;
             RenewPrepared(changes);
             // At midnight the date headings move on.
-            if ((changes.Reset || changes.Keys.Length > 0 || place.Kind == Kind.Outbox || today != DateTime.Today)
+            if ((changes.Reset || changes.Keys.Length > 0 || place.Kind == Kind.Outbox || FollowUpBecameDue || today != DateTime.Today)
                 && !await ReloadAfterSync(changes)) return;
             if (closing || open != mail) return;
             version = changes.Version;
+            if (changes.Reset || (changes.Keys.Length > 0 && !changes.DraftMarkersOnly)) RefreshInboxCounts(changes.Version);
+            // A different thread from the same sender can change contact history
+            // without replacing the selected row.
+            if (changes.Reset || changes.Keys.Length > 0) InvalidateContactContext();
             await CountOutbox();
             if (composer != null) await ShowTrouble(composer);
         }
@@ -589,7 +621,7 @@ internal sealed partial class Workspace : Window
         NetworkChange.NetworkAvailabilityChanged -= Reconnected;
         Stop();
         // A sign-in that already reached the engine either finishes or removes its account first.
-        foreach (var task in new[] { opening, signing, modelChange, pairingWindow })
+        foreach (var task in new[] { opening, signing, modelChange, pairingWindow, appearanceWrite })
             try { await task; } catch (Exception) { }
         // An in-flight switch may have installed another store while shutdown waited.
         alerts?.Stop();
@@ -746,6 +778,8 @@ internal sealed partial class Workspace : Window
         var updated = await owner.Accounts();
         if (owner != mail || closed) return;
         accounts = updated;
+        ResetInboxCounts();
+        RefreshContextSidebar(false);
         if (!closing) _ = alerts?.AccountsChanged();
         bool Gone(string? id) => id != null && accounts.All(a => a.Id != id);
         if (Gone(composer?.Account.Id)) CloseComposer();
@@ -754,6 +788,7 @@ internal sealed partial class Workspace : Window
         if (Gone(chosen)) chosen = null;
         if (detail && composer == null && shown == null) ShowDetail(false);
         RefreshLabels();
+        RefreshMailboxSidebar();
         FillFolders();
         await LoadSearches();
         if (owner != mail || closed) return;

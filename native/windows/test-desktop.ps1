@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 #Requires -PSEdition Desktop
 # Starts the packaged app on a fresh GitHub-hosted Windows x64 runner, opens the sample inbox, reads one conversation
-# and tests reply, archive, undo and draft reopening without sending anything.
+# and tests sidebars, reply, archive, undo, draft reopening and follow-ups without sending anything.
 # The app has one fixed storage folder per Windows user, so this never runs where that folder exists. Keep this file ASCII.
 [CmdletBinding()]
 param(
@@ -36,7 +36,7 @@ if ($ScreenshotFolder) {
     if (Test-Path -LiteralPath $ScreenshotFolder) { throw 'The screenshot folder already exists.' }
 }
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression.FileSystem, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -LiteralPath (Join-Path $PSScriptRoot 'TestDesktop.cs') -ReferencedAssemblies System.Drawing
 
 # ---- Steps
@@ -86,6 +86,7 @@ function Save-Screenshot([string] $Name) {
         'preview'       { Join-Path $ScreenshotFolder 'quote.png' }
         'reply'         { Join-Path $ScreenshotFolder 'quote.png' }
         'reopened-draft' { Join-Path $ScreenshotFolder 'archived-quote.png' }
+        'follow-ups'    { Join-Path $ScreenshotFolder 'reopened-draft.png' }
         'earlier-match' { Join-Path $ScreenshotFolder 'matched-price.png' }
         'link-review'   { Join-Path $ScreenshotFolder 'layout-message.png' }
         'wide-inbox'    { Join-Path $ScreenshotFolder 'split.png' }
@@ -100,7 +101,8 @@ function Save-Screenshot([string] $Name) {
             return
         } catch {
             if ($attempt -lt $tries) { Start-Sleep -Milliseconds 250; continue }
-            if ($Name -in 'first-connect','inbox','quote','preview','reply','split','layout-message','link-review','wide-inbox','matched-price','earlier-match','archived-quote','reopened-draft') { throw }
+            if ($Name -in 'first-connect','inbox','quote','preview','reply','split','layout-message','link-review','wide-inbox','matched-price','earlier-match','archived-quote','reopened-draft',
+                'follow-ups','follow-up-done','follow-up-undone') { throw }
             Write-Warning "No screenshot of $Name. $($_.Exception.Message)"
         }
     }
@@ -131,6 +133,105 @@ function Assert-SampleInbox([int] $Seconds) {
     Wait-Until 'the work quote in the sample inbox' $Seconds { $script:ui.ShowsParts($row, $quote) }
     Wait-Until 'the personal sample message' $StepSeconds { $script:ui.ShowsParts($row, $weekend) }
     Wait-Until 'the first-connect page to leave' $StepSeconds { $script:ui.Absent($text, 'Connect a mailbox') }
+}
+
+function Send-SpokeKeys([string] $Keys, [switch] $InPalette, [string[]] $OnRow) {
+    if ($InPalette) {
+        # WinUI can report focus on the host pane as well as the edit inside it.
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($script:app.MainWindowHandle)
+        $filter = [System.Windows.Automation.AndCondition]::new(
+            [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Find a command'),
+            [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty, $true))
+    }
+    Wait-Until "Spoke to receive $Keys" $StepSeconds {
+        if ($OnRow -and -not ($script:ui.RowSelected($OnRow) -and $script:ui.FocusedQuote($false, $OnRow))) { return $false }
+        try {
+            $focus = [System.Windows.Automation.AutomationElement]::FocusedElement
+            if (-not $focus -or $focus.Current.ProcessId -ne $script:app.Id) { return $false }
+            if ($InPalette -and -not $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $filter)) { return $false }
+        } catch [System.Windows.Automation.ElementNotAvailableException] { return $false }
+        if ([System.Windows.Forms.Control]::ModifierKeys -ne [System.Windows.Forms.Keys]::None) { return $false }
+        [System.Windows.Forms.SendKeys]::SendWait($Keys)
+        return $true
+    }
+}
+
+function Assert-ContactHistory([switch] $Personal) {
+    # Both inbox rows are from Maya. Match the history buttons by subject,
+    # independent of the unread prefix, localized date and inbox row text.
+    $expected = 'Press proof timing', 'Red ink swatches'
+    $other = 'Birthday cake', 'Movie on the lawn'
+    if ($Personal) { $expected, $other = $other, $expected }
+    Wait-Until "Maya's history with $($expected[0])" $StepSeconds {
+        if (-not $script:ui.Shows($button, 'Hide context sidebar') -or
+            -not $script:ui.Absent($button, 'Show context sidebar') -or
+            -not $script:ui.Shows($button, 'Compose to maya@paper.example')) { return $false }
+        foreach ($title in $expected) {
+            if (-not $script:ui.ShowsParts($button, $title)) { return $false }
+        }
+        foreach ($title in $other) {
+            if ($script:ui.ShowsParts($button, $title)) { throw "Maya's history includes $title from the other mailbox." }
+            if ($script:ui.Problem) { return $false }
+        }
+        return $true
+    }
+}
+
+function Hide-InboxMailboxes {
+    Send-SpokeKeys '^b' -OnRow $quote
+    Wait-Until 'Ctrl+B to hide mailboxes' $StepSeconds {
+        $script:ui.Shows($button, 'Show mailbox sidebar') -and $script:ui.Shows($button, 'New message')
+    }
+}
+
+function Test-InboxSidebars {
+    Wait-Until 'the mailbox sidebar beside the inbox' $StepSeconds {
+        $script:ui.Shows($button, 'Hide mailbox sidebar') -and $script:ui.Absent($button, 'Show mailbox sidebar') -and
+            $script:ui.Shows($button, 'All mailboxes')
+    }
+    # At the minimum width for the reading-pane test the right pane can
+    # fold automatically. Hiding the left pane makes room for it there.
+    $folded = $script:ui.Shows($button, 'Show context sidebar')
+    if (-not $folded) { Assert-ContactHistory }
+    Save-Screenshot 'inbox'
+
+    if ($folded) {
+        Write-Output 'The maximized window fits one sidebar. Checking contact history with mailboxes hidden.'
+        Hide-InboxMailboxes
+        Assert-ContactHistory
+    }
+    Send-SpokeKeys '^.' -OnRow $quote
+    Wait-Until 'Ctrl+period to hide contact details' $StepSeconds {
+        $script:ui.Shows($button, 'Show context sidebar') -and $script:ui.Absent($button, 'Compose to maya@paper.example')
+    }
+    Send-SpokeKeys '^.' -OnRow $quote
+    Assert-ContactHistory
+
+    Send-SpokeKeys 'j' -OnRow $quote
+    Wait-Until 'J to select and focus the personal message' $StepSeconds {
+        $script:ui.RowSelected($weekend) -and $script:ui.FocusedQuote($false, $weekend)
+    }
+    Assert-ContactHistory -Personal
+    Send-SpokeKeys 'k' -OnRow $weekend
+    Assert-ContactHistory
+    if (-not $folded) { Hide-InboxMailboxes }
+    Send-SpokeKeys '^b' -OnRow $quote
+    Wait-Until 'Ctrl+B to restore the mailbox sidebar' $StepSeconds {
+        $script:ui.Absent($button, 'Show mailbox sidebar') -and $script:ui.Shows($button, 'Hide mailbox sidebar')
+    }
+
+    Wait-Until 'the personal mailbox button' $StepSeconds { $script:ui.Press('alex@harbor.example') }
+    Wait-Until 'the personal inbox without the work quote' $StepSeconds {
+        $script:ui.RowAbsent($quote) -and $script:ui.RowSelected($weekend) -and $script:ui.FocusedQuote($false, $weekend)
+    }
+    if (-not $folded) { Assert-ContactHistory -Personal }
+    Wait-Until 'the All mailboxes button' $StepSeconds { $script:ui.Press('All mailboxes') }
+    Assert-SampleInbox $StepSeconds
+    Wait-Until 'the unified inbox with the work quote selected and focused' $StepSeconds {
+        $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample')) -and
+            $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote)
+    }
+    if (-not $folded) { Assert-ContactHistory }
 }
 
 function Test-SearchAndReturn {
@@ -493,7 +594,6 @@ function Test-InboxDraft([string] $DraftSubject, [string] $DraftBody) {
     Wait-Until 'the inbox command palette' $StepSeconds { $script:ui.Press('Commands and shortcuts') }
     Wait-Until 'Open draft in the palette' $StepSeconds { $script:ui.Shows($row, 'Open draft') }
     # Palette items can be too narrow for the inbox row click helper.
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($script:app.MainWindowHandle)
     $name = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Open draft')
     $type = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -578,6 +678,43 @@ function Test-ArchiveAndUndo([switch] $Twice) {
     }
 }
 
+function Test-FollowUps {
+    $proofs = [string[]] ('Delivery window for proofs', 'Upcoming', 'Mailbox alex@northwind.example')
+    $cake = [string[]] ('Birthday cake', 'Upcoming', 'Mailbox alex@harbor.example')
+
+    Send-SpokeKeys '^k'
+    Send-SpokeKeys 'go to reminders' -InPalette
+    Wait-Until 'Go to Reminders selected in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Go to Reminders'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Wait-Until 'both upcoming reminders with focus on the Work row' $StepSeconds {
+        $script:ui.ShowsParts($row, $cake) -and $script:ui.FocusedQuote($false, $proofs)
+    }
+    # A folder can focus its first row without selecting it. K selects that first row.
+    Send-SpokeKeys 'k'
+    Wait-Until 'the Work reminder selected for Done' $StepSeconds {
+        $script:ui.RowSelected($proofs) -and $script:ui.FocusedQuote($false, $proofs)
+    }
+    Save-Screenshot 'follow-ups'
+    Send-SpokeKeys '^k'
+    Wait-Until 'Done with reminder selected in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Done with reminder'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Wait-Until 'completion of only the Work reminder and an Undo action' $StepSeconds {
+        $script:ui.Shows($text, 'Reminder completed.') -and $script:ui.Shows($button, 'Undo') -and
+            $script:ui.RowAbsent('Delivery window for proofs') -and $script:ui.RowSelected($cake)
+    }
+    Save-Screenshot 'follow-up-done'
+    Send-SpokeKeys 'z'
+    Wait-Until 'Z to restore the selected Work reminder beside the personal reminder' $StepSeconds {
+        $script:ui.Shows($text, 'Undone.') -and $script:ui.ShowsParts($row, $cake) -and
+            $script:ui.RowSelected($proofs) -and $script:ui.FocusedQuote($false, $proofs)
+    }
+    Save-Screenshot 'follow-up-undone'
+}
+
 function Test-ServerReview {
     Wait-Until 'the email option' $StepSeconds { $script:ui.Press('Connect by email address') }
     Wait-Until 'the email address form' $StepSeconds { $script:ui.EnterSetupAddress() }
@@ -630,6 +767,7 @@ try {
     Write-Output 'Passed: the first-connect page is on screen.'
     Test-ServerReview
 
+    $script:ui.Maximize()
     Wait-Until 'the sample inbox button' $StepSeconds { $script:ui.Press('Try sample inbox') }
     Assert-SampleInbox $StepSeconds
     Wait-Until 'inbox keyboard shortcuts' $StepSeconds { $script:ui.Shows($button, 'Hide keyboard shortcuts') }
@@ -642,8 +780,8 @@ try {
     Wait-Until 'the focused work quote to be the keyboard target' $StepSeconds {
         $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote)
     }
-    Save-Screenshot 'inbox'
-    Write-Output 'Passed: the sample inbox lists work and personal mail.'
+    Test-InboxSidebars
+    Write-Output 'Passed: Ctrl+B and Ctrl+period toggle the sidebars, J and K show mailbox-specific history and All mailboxes restores the work quote.'
     Test-SearchAndReturn
     Wait-Until 'the list shortcut guide after closing search' $StepSeconds { $script:ui.Shows($text, 'Archive') }
     Wait-Until 'the control to hide the shortcuts' $StepSeconds { $script:ui.Press('Hide keyboard shortcuts') }
@@ -693,6 +831,8 @@ try {
     Close-Reply
     Test-OpenConversationDraft
     Write-Output 'Passed: Open draft restores the edited subject, body and Work identity before and after restart.'
+    Test-FollowUps
+    Write-Output 'Passed: Ctrl+K opens Reminders, Done removes only the Work reminder and Z restores it.'
     Stop-Spoke
 } catch {
     if ($script:app -and -not $script:app.HasExited) { Save-Screenshot 'failure' }

@@ -71,6 +71,7 @@ internal sealed partial class Workspace
     // Esc, Alt+Left and the mouse's back button all go one step back from whatever is open.
     private Func<Task>? StepBack()
     {
+        if (OverlayOpen) return Do(CloseSidebarOverlays);
         if (composer is { HistoryRead: not null } open && (!panes || HasFocus(reading) || HasFocus(open.Pane)))
             return ShowConversation;
         if (Writing || (composer != null && HasFocus(reading))) return SaveAndClose;
@@ -86,6 +87,8 @@ internal sealed partial class Workspace
         if (alt) return key == VirtualKey.Left ? StepBack() : null;
         if (ctrl) return (key, shift) switch
         {
+            (VirtualKey.B, false) when MailShown && !Typing() && !Writing => Do(ToggleMailboxSidebar),
+            ((VirtualKey)190, false) when MailShown && !Typing() && !Writing => Do(ToggleContextSidebar), // VK_OEM_PERIOD
             (VirtualKey.K, false) => Palette,
             (VirtualKey.K, true) when composer != null => InsertSnippet,
             (VirtualKey.O, true) when composer?.Session.Current.ThreadId != null => ShowOriginal,
@@ -150,6 +153,9 @@ internal sealed partial class Workspace
         if (readerPane.Visibility == Visibility.Visible && reading.Visibility == Visibility.Visible)
             stops.Add((reading, () => reading.Focus(FocusState.Keyboard)));
         if (notice is { IsOpen: true, ActionButton: Button button }) stops.Add((notice, () => button.Focus(FocusState.Keyboard)));
+        foreach (var view in new[] { mailboxView, contextView })
+            if (view.IsPaneOpen && FocusManager.FindFirstFocusableElement(view.Pane) is Control target)
+                stops.Add((view.Pane, () => target.Focus(FocusState.Keyboard)));
         int current = stops.FindIndex(s => HasFocus(s.Area));
         stops[current < 0 ? 0 : (current + (backward ? stops.Count - 1 : 1)) % stops.Count].Enter();
     }
@@ -198,6 +204,11 @@ internal sealed partial class Workspace
             ("Folders", "G", Do(ShowFolders)), (look.ReadingPane ? "Hide reading pane" : "Show reading pane", "P", TogglePane),
             ("Refresh", "F5", Refresh), ("Summarize", "", Summarize), ("Settings", "", ShowSettings)
         };
+        if (MailShown)
+        {
+            commands.Add((mailboxView.IsPaneOpen ? HideMailbox : ShowMailboxPane, "Ctrl+B", Do(ToggleMailboxSidebar)));
+            commands.Add((contextView.IsPaneOpen ? HideContext : ShowContextPane, "Ctrl+.", Do(ToggleContextSidebar)));
+        }
         if (composer != null)
         {
             commands.Insert(0, ("Send this draft", "Ctrl+Enter", Send));
@@ -213,6 +224,13 @@ internal sealed partial class Workspace
         }
         else if (DraftCommand(rows) is { } open)
             commands.Insert(1, ("Open draft", "", open));
+        if (composer == null && rows is [{ Source: Row { FollowUp: not null } }])
+            commands.InsertRange(0, new (string Name, string Keys, Func<Task> Run)[] {
+                ("Done with reminder", "", FinishFollowUp),
+                ("Later – in one hour", "", FollowUpInOneHour),
+                ("Later – tomorrow at 9 AM", "", FollowUpTomorrow),
+                ("Later – choose a time…", "", ChooseFollowUpTime)
+            });
         commands.AddRange(Places.Select(p => ("Go to " + p.Name, "", (Func<Task>)(() => Go(p)))));
         var filter = Input("Find a command");
         var choices = new ListView { MaxHeight = 360 };

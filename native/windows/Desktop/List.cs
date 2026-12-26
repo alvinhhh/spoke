@@ -26,7 +26,12 @@ internal sealed partial class Workspace
         // Only for a search, with the label that goes before the passage.
         SearchMatch? Match = null, string Context = "")
     {
-        public string CountSuffix => Source is Row { Count: > 1 } row ? $" ({row.Count})" : "";
+        public string CountSuffix => Source switch
+        {
+            Row { FollowUp: { } item } => item.Extra,
+            Row { Count: > 1 } row => $" ({row.Count})",
+            _ => ""
+        };
     }
 
     private const string Attention = "Needs attention";
@@ -398,8 +403,10 @@ internal sealed partial class Workspace
             today = DateTime.Today;
             // New server hits can sort above the selection. Keep the rows already in view.
             int offset = append ? nextOffset : 0, count = append ? 50 : Math.Max(50, nextOffset + added);
-            var (entries, older, page) = await Fetch(current, query, count, offset, source.Token);
+            var follow = current.Kind == Kind.Reminders && restore is [var target] ? target : null;
+            var (entries, older, page) = await Fetch(current, query, count, offset, source.Token, follow);
             if (!Current()) return false;
+            if (page != null) RefreshInboxCounts(page.Version);
             nextOffset = offset + entries.Count;
             // Only Poll advances the change cursor. A new list page does not
             // refresh an open conversation or invalidate a prepared reply.
@@ -415,6 +422,7 @@ internal sealed partial class Workspace
 #if SPOKE_BENCHMARK
             benchmark.Filled(query, page);
 #endif
+            if (older) more.Content = current.Kind == Kind.Reminders ? "More reminders" : "Older mail";
             more.Visibility = Shown(older);
             SetNote(coverage, Coverage(current.Kind, page));
             if (!append && query == "" && current == Inbox) _ = RecordInbox(mail, Scope.ToArray());
@@ -439,6 +447,9 @@ internal sealed partial class Workspace
                     (now.Source is Row && Note(now) != Note(before));
                 shown = now;
             }
+            else if (!panes && detail && composer == null && current.Kind == Kind.Reminders &&
+                shown?.Source is Row { FollowUp: not null })
+                Return();
             UpdateCommands();
             if (composer != null) return true;
             if (panes ? reread || Selected?.Key != shown?.Key || list.SelectedItems.Count > 1 : detail && reread && shown != null)
@@ -463,7 +474,8 @@ internal sealed partial class Workspace
         finally { pages.Finish(source); }
     }
 
-    private async Task<(List<Entry> Entries, bool Older, MailPage? Page)> Fetch(Location current, string query, int count, int offset, CancellationToken ct)
+    private async Task<(List<Entry> Entries, bool Older, MailPage? Page)> Fetch(Location current, string query, int count, int offset,
+        CancellationToken ct, ThreadKey? follow)
     {
         var entries = new List<Entry>();
         var culture = CultureInfo.CurrentCulture;
@@ -501,25 +513,24 @@ internal sealed partial class Workspace
                         "uncertain" or "failed" => order[0], "submitted" => order[2], _ => order[1]
                     }, State(item), Named(item.Subject), "", Soon(item.Due)));
                 return ([.. entries.OrderBy(e => Array.IndexOf(order, e.Heading))], false, null);
-            case Kind.Reminders:
-                foreach (var account in Scope.ToArray())
-                    foreach (var reminder in (await mail.Reminders(account.Id)).Where(r => r.State == "active"))
-                    {
-                        var key = new ThreadKey(account.Id, reminder.ThreadId);
-                        var newest = (await mail.Thread(key, ct)).LastOrDefault();
-                        bool due = reminder.Due <= Now;
-                        entries.Add(new(reminder, (account.Id, reminder.DraftId), key, due ? "Due" : "Upcoming", newest?.To.FirstOrDefault() ?? "",
-                            Named(newest?.Subject ?? ""), Flat(newest?.Body is { Length: > 200 } text ? text[..200] : newest?.Body ?? ""),
-                            Soon(reminder.Due), Unread: due));
-                    }
-                return ([.. entries.OrderBy(e => ((Reminder)e.Source).Due)], false, null);
         }
+        var view = current.Kind == Kind.Reminders ? View.FollowUps : current.View;
+        long now = view == View.FollowUps ? Now : 0;
         MailPage page;
         do
         {
-            page = await mail.List(AccountId, current.View, query, Math.Min(count - entries.Count, 200), offset + entries.Count, ct);
+            page = await mail.List(AccountId, view, query, Math.Min(count - entries.Count, 200), offset + entries.Count, ct);
             foreach (var row in page.Rows)
             {
+                if (view == View.FollowUps)
+                {
+                    if (row.FollowUp is not { Count: > 0 } item) throw new MailException("internal");
+                    var key = row.Key;
+                    if (key == follow) follow = null;
+                    entries.Add(new(row, (row.AccountId, row.ThreadId), key, item.Heading(now), item.To,
+                        Named(row.Subject), Flat(row.Preview), Soon(item.Due), row.Unread, row.Starred, row.HasAttachments));
+                    continue;
+                }
                 var at = Timeline.Local(row.At, culture);
                 var heading = at is DateTime date ? Timeline.Heading(date, today, culture) : "Unknown date";
                 var time = at is DateTime sent ? Timeline.Time(sent, today, culture) : "";
@@ -530,6 +541,8 @@ internal sealed partial class Workspace
                     (row.HasDraft ? "Draft · " : "") + Named(row.Subject), preview, time,
                     row.Unread, row.Starred, row.HasAttachments, Match: match, Context: match?.Context(today, culture) ?? ""));
             }
+            // Rescheduling can move the selected conversation past the last loaded page.
+            if (follow != null && entries.Count >= count) count += 200;
         } while (page.More && page.Rows.Length > 0 && entries.Count < count);
         return (entries, page.More, page);
     }
@@ -877,7 +890,7 @@ internal sealed partial class Workspace
             end.Opacity = 1;
             hover = null;
         }
-        if (item?.ContentTemplateRoot is not Grid cell || list.ItemFromContainer(item) is not Entry { Source: Row } row) return;
+        if (item?.ContentTemplateRoot is not Grid cell || list.ItemFromContainer(item) is not Entry { Source: Row { FollowUp: null } } row) return;
         Name(quickStar, row.Starred ? "Remove star" : "Star", "S");
         ((FontIcon)quickStar.Content).Glyph = row.Starred ? "\uE735" : "\uE734";
         Name(quickRead, row.Unread ? "Mark as read" : "Mark as unread", "U");
@@ -919,7 +932,7 @@ internal sealed partial class Workspace
             else Add(open);
         }
         if (rows.All(r => r.Source is DraftRow)) Add(item(rows.Length == 1 ? "Discard draft" : "Discard drafts", Trash, "Delete"));
-        if (rows is [{ Source: Reminder }]) Add(item("Dismiss reminder", DismissReminder));
+        if (rows is [{ Source: Row { FollowUp: not null } }]) Add(item("Done", FinishFollowUp), Submenu("Later", LaterChoices(item)));
         if (rows.All(r => r.Thread == null)) return flyout;
         if (rows.Length == 1) Add(item(ReplyLabel(rows, compact: false), () => Compose(ComposeMode.Reply), "R"), item(ReplyLabel(rows, all: true, compact: false), () => Compose(ComposeMode.ReplyAll), "A"),
             item("Forward", () => Compose(ComposeMode.Forward), "F"));

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
+import java.util.UUID
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -691,7 +692,8 @@ internal class Mailbox(
     }
 
     private fun startEditor(accountId: String, mode: Mode, sender: String?, fresh: Boolean = false, reviewed: Draft? = null, choose: Boolean = false) {
-        if (editor != null || removing) return
+        // A tap on a saved draft owns the editor until that read finishes.
+        if (editor != null || openingDraft?.isActive == true || removing) return
         val account = account(accountId) ?: return
         val key = if (mode == Mode.new) null else opened?.takeIf { it.accountId == accountId } ?: return
         if (key != null && filter != null && filter != accountId) return
@@ -747,11 +749,15 @@ internal class Mailbox(
         }
     }
     fun edit(row: DraftRow) {
+        if (editor != null || removing) return
         if (row.preview != null && (draftView == null || row !in drafts)) return
         val (id, accountId) = row
+        clearCompose()
+        val version = composeVersion
         openingDraft?.cancel()
         openingDraft = work {
             val draft = engine.openDraft(accountId, id)
+            if (!currentCoroutineContext().isActive || version != composeVersion || editor != null || removing) return@work
             openingDraft = null
             if (row.revision != null && row.revision != draft.revision) {
                 loadBoxes()
@@ -761,9 +767,12 @@ internal class Mailbox(
         }
     }
     private fun edit(draft: Draft) { account(draft.accountId)?.let { edit(it, draft) } }
-    private fun edit(account: Account, draft: Draft, alreadySaved: Boolean = true, expectedSender: String? = null) {
+    private fun edit(account: Account, draft: Draft, alreadySaved: Boolean = true,
+                     expectedSender: String? = null, replacing: Editor? = null) {
+        // Only an explicit, successful copy may replace the editor that requested it.
+        if (editor !== replacing || removing || this.account(account.id) != account || draft.accountId != account.id) return
         clearCompose()
-        editor?.finish()
+        replacing?.finish()
         editor = Editor(host, engine, scope, account, draft, alreadySaved, expectedSender) { notice = it }
         updateDraftView()
     }
@@ -776,7 +785,63 @@ internal class Mailbox(
     }
     fun discardDraft(current: Editor? = editor, revision: Long? = current?.draft?.revision) {
         if (current == null || editor !== current || current.draft.revision != revision) return
-        current.discard { if (editor === current) closed() }
+        val untouched = current.untouched
+        val sender = current.previousSender ?: current.from
+        if (!untouched && sender.isBlank()) {
+            notice = Notice("Couldn’t check the From address. Try again before discarding.")
+            current.retrySender()
+            return
+        }
+        current.discard {
+            if (editor === current) closed()
+            if (!untouched) offerRestore(current.account, current.draft, sender, current.tracking.shown)
+        }
+    }
+
+    // Keep the deleted text in the Undo action only. A repeated tap or a lost
+    // response must never issue a second request ID or replace a newer editor.
+    private fun offerRestore(owner: Account, original: Draft, sender: String, choice: TrackingSettings?) {
+        val key = UUID.randomUUID().toString().replace("-", "")
+        val version = composeVersion
+        var active = false
+        fun current() = scope.isActive && account(owner.id) == owner
+        fun restore() {
+            if (active || !current()) return
+            active = true
+            work {
+                if (!current()) return@work
+                val copy = try {
+                    engine.recoverDraft(original, sender, key, restoreDelivery = choice)
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    if (!current()) return@work
+                    if (e.code in setOf("conflict", "wrongAccount", "senderUnavailable", "invalid", "tooLarge")) {
+                        notice = Notice("Couldn’t restore this version. Check Drafts and Outbox.")
+                    } else {
+                        active = false
+                        notice = Notice("Couldn’t confirm the restore.", "Retry", ::restore)
+                    }
+                    return@work
+                }
+                if (!current()) return@work
+                // Another window may have changed the copy since the first attempt.
+                val restored = try {
+                    engine.tracking.choice(owner, copy.id) == choice
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { false }
+                if (!current()) return@work
+                refreshBoxes()
+                if (editor == null && version == composeVersion) edit(owner, copy, expectedSender = sender)
+                val message = when {
+                    !restored -> "Draft restored. Check image tracking and read receipts."
+                    original.sendAt != null || original.remindAt != null -> "Draft restored. Set send times and reminders again."
+                    original.threadId != null && copy.threadId == null -> "Restored as a new message in Drafts."
+                    else -> "Draft restored."
+                }
+                notice = Notice(message)
+            }
+        }
+        notice = Notice("Draft discarded", "Undo", ::restore)
     }
     /** For a draft that was changed, sent or deleted in another window. That version stays as it is. */
     fun copyDraft(current: Editor? = editor, revision: Long? = current?.draft?.revision) {
@@ -785,7 +850,7 @@ internal class Mailbox(
         val address = current.previousSender ?: current.from
         current.recover { copy ->
             if (!scope.isActive || editor !== current || current.draft !== old) return@recover
-            edit(current.account, copy, expectedSender = address)
+            edit(current.account, copy, expectedSender = address, replacing = current)
             if (copy.threadId == old.threadId && current.previousSender == null) editor?.tracking?.adopt(current.tracking)
             refreshBoxes()
             if (old.threadId != null && copy.threadId == null)
@@ -796,7 +861,7 @@ internal class Mailbox(
         if (editor !== current || current.draft.revision != revision || account(current.account.id) != current.account) return
         current.copyFromPrimary { copy ->
             if (scope.isActive && editor === current && account(current.account.id) == current.account) {
-                edit(current.account, copy, expectedSender = current.account.email)
+                edit(current.account, copy, expectedSender = current.account.email, replacing = current)
                 refreshBoxes()
             }
         }
@@ -810,7 +875,7 @@ internal class Mailbox(
     fun openSent(accountId: String) {
         val current = editor
         fun show() = choose(filter.takeIf { it == accountId }, Folder.sent)
-        if (current == null) show() else current.close { closed(); show() }
+        if (current == null) show() else current.close { if (editor === current) { closed(); show() } }
     }
     /** Uploads a draft that the provider refused or no longer has. Nothing does this unasked. */
     fun upload(accountId: String, draftId: String) {
@@ -820,8 +885,14 @@ internal class Mailbox(
         if (current == null || editor !== current || current.draft.revision != revision) return
         if (!current.check()) return
         val reminder = current.draft.remindAt
-        current.send { item ->
-            closed()
+        current.send(unconfirmed = {
+            if (editor === current) closed()
+            refreshBoxes()
+            notice = Notice("Send status unknown. Check Outbox and Sent before sending again.", "Open Outbox") {
+                if (editor == null && account(current.account.id) == current.account) showStuck()
+            }
+        }) { item ->
+            if (editor === current) closed()
             if (item.state == "submitted") {
                 notice = Notice("This message had already been sent. It was not sent again.")
                 return@send
@@ -849,7 +920,10 @@ internal class Mailbox(
     }
     /** For a message that may have been delivered. Call only after saying so. */
     fun editAgain(send: UncertainSend) = work {
-        try { edit(engine.abandon(send)) } finally { refreshBoxes() }
+        try {
+            val draft = engine.abandon(send)
+            if (editor == null && !removing) edit(draft) else notice = Notice("The message is in Drafts.")
+        } finally { refreshBoxes() }
     }
     fun dismissLostEdits(accountId: String) = work { engine.dismissLostEdits(accountId); sync.reread(accountId) }
     fun retry(accountId: String) = work { engine.retry(accountId); sync.expect(accountId, now()) }

@@ -3,6 +3,7 @@ package org.spoke.mail
 import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Parcel
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -279,7 +280,14 @@ class ScreenTest {
         assertEquals(setOf("work"), fake.assisted)
         tap("Suggest")
         shown("Suggested text · Local templates")
-        rule.onNode(hasText("Maya Patel", substring = true) and hasClickAction()).assertIsDisplayed()
+        // The header also opens Maya's conversation. Verify the specific
+        // source linked by the suggestion, including the corrected amount.
+        rule.onNode(hasText("Maya Patel", substring = true) and hasContentDescription("View message") and hasClickAction())
+            .assertIsDisplayed().performClick()
+        rule.onNode(hasText("The new quote is USD 650", substring = true) and hasAnyAncestor(isDialog()))
+            .assertIsDisplayed()
+        tap("Close")
+        shown("Suggested text · Local templates")
         // One filled action at a time: sending waits until the review is over.
         rule.onNodeWithText("Simulate send").assertDoesNotExist()
         assertTrue(fake.drafts.isEmpty())
@@ -312,18 +320,50 @@ class ScreenTest {
         assertTrue(fake.outbox.isEmpty())
     }
 
+    private fun latestHeader(sender: String): SemanticsNodeInteraction {
+        val header = rule.onNode(hasText("Latest message", substring = true) and hasText(sender, substring = true))
+            .performScrollTo().assertIsDisplayed().assert(isHeading()).assertHasClickAction()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+        assertEquals("View conversation", header.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        return header
+    }
+
     @Test fun latestMessageStaysReadableWhileReplying() {
         start()
         quote.performClick(); tap("Reply")
         shown("Work · Sample mail")
         shown("From alex@northwind.example")
-        rule.onNodeWithText("Saved", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("Draft saved", substring = true).assertDoesNotExist()
         field("Message").performTextInput("Hold this quote")
         idle(500)
-        shown("Work · Sample mail · Saved")
-        rule.onNode(hasText("Latest message", substring = true) and hasText("Maya Patel", substring = true)).performScrollTo().assertIsDisplayed()
-        rule.onNode(hasText("The new quote is USD 650", substring = true)).performScrollTo().assertIsDisplayed()
+        shown("Work · Sample mail · Draft saved")
+        val header = latestHeader("Maya Patel").getUnclippedBoundsInRoot()
+        val body = rule.onNode(hasText("The new quote is USD 650", substring = true)).assertHasNoClickAction()
+        body.getUnclippedBoundsInRoot().left.assertIsEqualTo(header.left, "latest message left edge", 1.dp)
+        body.performScrollTo().assertIsDisplayed()
         field("Message").assert(hasText("The new quote is USD 650", substring = true).not())
+    }
+
+    @Test fun latestHeaderWrapsAndOpensTheConversationAtTheLargestTextSize() {
+        RuntimeEnvironment.setFontScale(2f)
+        val sender = "Maya Patel from the ceramics studio"
+        val key = ThreadKey("personal", "weekend")
+        start {
+            fake.install()
+            fake.deliver(fake.thread(key).single().copy(senderName = sender))
+        }
+        fake.answers["replyConversation"] = Json.encodeToJsonElement(ReplyConversation(fake.readerThread(key), false))
+        weekend.performClick(); tap("Reply")
+        val header = latestHeader(sender)
+        val layouts = mutableListOf<TextLayoutResult>()
+        rule.onNodeWithText("Latest message", substring = true, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertTrue(layouts.single().lineCount > 1)
+        assertFalse(layouts.single().hasVisualOverflow)
+        header.performClick()
+        shown("Conversation on this device")
+        assertEquals("personal", fake.operations("replyConversation").single().getValue("accountId").jsonPrimitive.content)
     }
 
     @Test fun reviewConversationKeepsTheOriginalDistinctAndPreservesTheDraft() {
@@ -336,7 +376,7 @@ class ScreenTest {
         body.performTextReplacement("Hold the quote until Friday?")
         val selection = androidx.compose.ui.text.TextRange(5)
         body.performTextInputSelection(selection)
-        rule.onNodeWithText("View conversation").performScrollTo().performClick()
+        latestHeader("Maya Patel").performSemanticsAction(SemanticsActions.OnClick)
         shown("Conversation on this device")
         assertTrue(fake.operations("replySource").isEmpty())
         assertEquals("work", fake.operations("replyConversation").single().getValue("accountId").jsonPrimitive.content)

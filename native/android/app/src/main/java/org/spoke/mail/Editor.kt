@@ -3,9 +3,9 @@ package org.spoke.mail
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -89,19 +89,28 @@ internal class Editor(
     /** Set once a send was tried, so half-typed addresses are not reported while typing. */
     var checked by mutableStateOf(false); private set
     // Local revisions count edits, including keystrokes that have never reached the store.
-    // Only a successful write advances this editor's view of the stored version.
-    private var stored by mutableLongStateOf(if (alreadySaved) draft.revision else -1L)
-    val untouched get() = stored == -1L && draft.revision == 0L
-    val saved get() = stored >= 0 && stored == draft.revision && problem == null &&
+    // A write may have committed even when the reply never arrived. Keep both possible values.
+    private class Attempt(val value: Draft, val appliedTo: Draft? = null, val suggestion: Review? = null) {
+        val submitted = suggestion?.text
+    }
+    private var discardUnconfirmed by mutableStateOf(false)
+    private var confirmed by mutableStateOf(draft.takeIf { alreadySaved })
+    private var attempted by mutableStateOf<Attempt?>(null)
+    private val stored get() = confirmed?.revision ?: -1L
+    val untouched get() = attempted == null && stored == -1L && draft.revision == 0L
+    val saved get() = !recoveryPending && !discardUnconfirmed && attempted == null && confirmed == draft && problem == null &&
         !busy && importing == 0 && tracking.saved
     private var finished = false
     private var recovering = false
+    private var recovery by mutableStateOf<Recovery?>(null)
+    val recoveryPending get() = recovery != null
+    val needsNewCopy get() = recovery?.rejected == true
     private val writing = Mutex()
     private var timer: Job? = null
     private var working: Job? = null
 
     /** Image tracking and the read receipt request. They belong to this draft, but are not part of its text. */
-    val tracking = DraftTracking(host, engine.tracking, scope, account, draft.id) { !busy && !finished }
+    val tracking = DraftTracking(host, engine.tracking, scope, account, draft.id) { !busy && !finished && !recoveryPending }
 
     /** The newest mail in the draft's thread, to read while writing. A reply can answer an earlier one. */
     var latest by mutableStateOf<Message?>(null); private set
@@ -137,30 +146,92 @@ internal class Editor(
             review?.let { it.stale = "You changed the message or its recipients." }
         }
         timer?.cancel()
+        // A confirmation to drop earlier local edits cannot cover this change.
+        if (recoveryPending) unsaved = false
         // Every save carries the files again, so wait for a longer pause when there are some.
         timer = scope.launch { delay(if (draft.attachments.sumOf { it.data.length } > 1_000_000) 1500 else 240); flush() }
     }
 
-    /** Saves without waiting. The write finishes even if the window closes. */
-    fun flush() { if (!finished && !busy) host.scope.launch { store() } }
+    /** The window can stop while an operation that normally saves the draft is still pending. */
+    fun flush() {
+        if (finished || needsNewCopy) return
+        val target = recovery
+        val pending = working.takeIf { busy }
+        host.scope.launch {
+            pending?.join()
+            if (target == null) store() else flushRecovery(target)
+        }
+    }
+
+    private fun acknowledge(value: Draft?) {
+        confirmed = value
+        attempted = null
+        problem = null
+        if (tracking.saved && value == draft) unsaved = false
+    }
+
+    /** Called under writing. A newly displayed suggestion needs a fresh action before sending. */
+    private suspend fun reconcile(): Boolean {
+        try {
+            // A committed discard may have lost both responses. Never rely on the
+            // old save receipt to close or queue until the exact draft is editable.
+            if (discardUnconfirmed) {
+                val prior = checkNotNull(confirmed)
+                val found = try { engine.openDraft(account.id, prior.id) }
+                catch (e: MailError) {
+                    if (e.code != "unavailable") throw e
+                    throw MailError("conflict")
+                }
+                if (found != prior) throw MailError("conflict")
+                discardUnconfirmed = false
+                acknowledge(found)
+            }
+            val pending = attempted ?: return false
+            val current = try { engine.openDraft(account.id, pending.value.id) }
+            catch (e: MailError) {
+                if (e.code != "unavailable") throw e
+                // A first write may never have reached storage. Keep the create-only precondition.
+                if (confirmed != null || engine.outbox(account.id).any { it.draftId == pending.value.id })
+                    throw MailError("conflict")
+                null
+            }
+            if (current != confirmed && current != pending.value) throw MailError("conflict")
+            if (current == pending.value && pending.appliedTo != null) {
+                if (finished || recoveryPending || draft !== pending.appliedTo) throw MailError("conflict")
+                useSuggestion(pending.appliedTo, pending.value, pending)
+                return true
+            }
+            acknowledge(current)
+            return false
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { problem = e.code; throw e }
+    }
 
     /** Saves the newest version. Returns whether it is stored. */
     private suspend fun store(): Boolean = writing.withLock {
-        if (finished || recovering) return false
-        val value = draft
-        if (value.revision == stored || untouched) return true
+        // Even after Undo Send makes the original writable, these edits belong to the copy.
+        if (finished || recovering || recoveryPending) return false
         try {
-            stored = engine.save(value, expectedRevision = stored).revision
-            problem = null
+            if (reconcile() || finished || recoveryPending) return false
+            val value = draft
+            if (value == confirmed || untouched) return true
+            attempted = Attempt(value)
+            val result = try { engine.save(value, expectedRevision = stored) }
+            catch (e: MailError) {
+                if (e.code == "conflict") attempted = null
+                throw e
+            }
+            if (result != value) throw MailError("conflict")
+            acknowledge(value)
             true
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { problem = e.code; false }
     }
 
-    private fun work(action: suspend () -> Unit) {
+    private fun work(cancelAutosave: Boolean = true, action: suspend () -> Unit) {
         if (busy || finished) return
         busy = true
-        timer?.cancel()
+        if (cancelAutosave) timer?.cancel()
         working = host.scope.launch {
             try { action() }
             catch (e: CancellationException) { throw e }
@@ -172,17 +243,32 @@ internal class Editor(
     /** Set when closing failed because the draft could not be saved. */
     var unsaved by mutableStateOf(false)
     fun close(closed: () -> Unit) = work {
-        if (store() && tracking.settle()) {
+        if (recoveryPending && importing > 0) {
+            notify(Notice("Wait for files to finish loading before closing."))
+            return@work
+        }
+        val closing = draft
+        if (store() && draft === closing && tracking.settle()) {
             // Files already being read may still finish and be saved to this draft.
             if (importing == 0) finish() else dismiss()
             closed()
-        } else unsaved = true
+        } else if (draft === closing) unsaved = true
     }
     fun discard(closed: () -> Unit) = work {
         writing.withLock {
-            try { engine.discard(account.id, draft.id, expectedRevision = stored) }
-            catch (e: MailError) {
-                if (e.code == "conflict") problem = e.code
+            if (finished || recovering || recoveryPending) return@work
+            if (!discardUnconfirmed && reconcile()) return@work
+            val id = draft.id
+            val revision = stored
+            // A repeated discard is idempotent. Absence from Drafts alone proves nothing.
+            discardUnconfirmed = confirmed != null
+            for (attempt in 0..1) try {
+                engine.discard(account.id, id, expectedRevision = revision)
+                discardUnconfirmed = false
+                break
+            } catch (e: MailError) {
+                if (attempt == 0 && e.code in setOf("storage", "internal", "memory", "native")) continue
+                problem = e.code
                 throw e
             }
             // Stop a queued flush from recreating the draft when we release the lock.
@@ -193,21 +279,91 @@ internal class Editor(
 
     fun finish() { finished = true; timer?.cancel(); dismiss() }
 
+    /** A lost reply can leave either the initial copy or a later save in Drafts. */
+    private class Recovery(val original: Draft, val sender: String) {
+        val id = UUID.randomUUID().toString().replace("-", "")
+        var rejected by mutableStateOf(false)
+        var confirmed: Draft? = null
+        var attempted: Draft? = null
+    }
+
+    /** Only the explicit new-copy action can replace a rejected request. Keep the original locked throughout. */
+    fun prepareNewCopy(expected: Draft): Boolean {
+        val prior = recovery ?: return false
+        if (!prior.rejected || finished || busy || draft !== expected || importing > 0 || tracking.loading) return false
+        recovery = Recovery(expected, prior.sender)
+        return true
+    }
+
+    /** Stopping a window must never allocate another ID or switch back to the original. */
+    private suspend fun flushRecovery(intent: Recovery) = writing.withLock {
+        if (finished || recovering || recovery !== intent || intent.rejected) return@withLock
+        try { recoverCopy(intent) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { notify(Notice(e.description())) }
+    }
+
+    private suspend fun recoverCopy(intent: Recovery): Draft = try {
+        saveCopy(intent)
+    } catch (e: MailError) {
+        if (e.code == "conflict" || e.code == "invalid") intent.rejected = true
+        throw e
+    }
+
+    private suspend fun saveCopy(intent: Recovery): Draft {
+        fun checkCurrent() {
+            if (finished || recovery !== intent || intent.rejected) throw CancellationException()
+            if ((previousSender ?: from) != intent.sender) throw MailError("wrongAccount")
+        }
+        checkCurrent()
+        val known = intent.confirmed
+        val copy = if (known == null) {
+            // Even if the user kept typing, only the exact original request can retrieve this copy.
+            engine.recoverDraft(intent.original, intent.sender, intent.id)
+        } else {
+            // Replaying recoverDraft after a committed save would now conflict.
+            val current = try { engine.openDraft(known.accountId, known.id) }
+            catch (e: MailError) {
+                // A queued or discarded copy is no longer in the editable draft list.
+                if (e.code == "unavailable") throw MailError("conflict")
+                throw e
+            }
+            if (current != known && current != intent.attempted) throw MailError("conflict")
+            current
+        }
+        checkCurrent()
+        if (!engine.identity(copy).equals(intent.sender, ignoreCase = true)) throw MailError("wrongAccount")
+        checkCurrent()
+        intent.confirmed = copy
+        intent.attempted = null
+        val latest = draft.copy(id = copy.id, threadId = copy.threadId, sendAt = null, remindAt = null, revision = copy.revision)
+        if (latest == copy) return copy
+        val next = latest.copy(revision = copy.revision + 1)
+        intent.attempted = next
+        if (engine.save(next, expectedRevision = copy.revision) != next) throw MailError("conflict")
+        checkCurrent()
+        intent.confirmed = next
+        intent.attempted = null
+        return next
+    }
+
     /** Keep the local edits, even if the original has been sent or deleted. */
     fun recover(open: (Draft) -> Unit) {
-        if (finished || busy) return
+        if (finished || busy || needsNewCopy) return
         val address = previousSender ?: from
         if (address.isEmpty()) { retrySender(); return }
         if (importing > 0) { notify(Notice("Wait for files to finish loading before copying.")); return }
         if (tracking.loading) { notify(Notice("Wait for delivery options to load before copying.")); return }
+        val intent = recovery ?: Recovery(draft, address).also { recovery = it }
         // Block flushes already scheduled on the host, then wait for any write in flight.
         recovering = true
+        unsaved = false
         work {
             try {
                 writing.withLock {
-                    if (finished) return@work
-                    val copy = engine.recoverDraft(draft, address)
-                    if (!finished) open(copy)
+                    if (intent.rejected) return@withLock
+                    val copy = recoverCopy(intent)
+                    if (!finished && scope.isActive) open(copy)
                 }
             } finally { recovering = false }
         }
@@ -233,25 +389,50 @@ internal class Editor(
     /** Returns whether the draft can be queued. The screen shows [problems] if not. */
     fun check(): Boolean { checked = true; return canStartWriting && problems.isEmpty() && tracking.shown != null }
 
-    fun send(queued: (Outbox) -> Unit) {
+    fun send(unconfirmed: () -> Unit = { notify(Notice("Send status unknown. Check Outbox and Sent.")) },
+             queued: (Outbox) -> Unit) {
         if (!canStartWriting) return
-        queue(queued)
+        queue(draft, unconfirmed, queued)
     }
 
-    private fun queue(queued: (Outbox) -> Unit) = work {
+    private fun queue(requested: Draft, unconfirmed: () -> Unit, queued: (Outbox) -> Unit) = work {
+        // A concurrent flush can discover an applied suggestion while this send waits.
+        writing.withLock {
+            if (finished || recoveryPending || draft !== requested || reconcile()) return@work
+        }
         val tidy = draft.tidied()
         if (tidy != draft) draft = tidy.copy(revision = draft.revision + 1)
         if (!store()) return@work
         if (!tracking.store()) { notify(Notice("Not sent. ${tracking.trouble}")); return@work }
-        val item = try { engine.queue(draft, from, expectedRevision = stored) } catch (e: MailError) {
-            if (e.code == "senderUnavailable") resolveSender()
-            if (e.code != "conflict") throw e
-            // Another window can also have committed an edit since our save.
-            val provider = try { engine.deliveryIssues(account.id).drafts.any { it.draftId == draft.id && it.state == "conflict" } }
-                catch (_: MailError) { false }
-            if (provider) throw MailError("draftConflict")
-            problem = e.code
-            throw e
+        val submitted = draft
+        val item = try { engine.queue(submitted, from, expectedRevision = stored) }
+        catch (e: Exception) {
+            if (e is MailError) when (e.code) {
+                "senderUnavailable" -> { resolveSender(); throw e }
+                "conflict" -> {
+                    val provider = try { engine.deliveryIssues(account.id).drafts.any { it.draftId == submitted.id && it.state == "conflict" } }
+                        catch (_: MailError) { false }
+                    if (provider) throw MailError("draftConflict")
+                    problem = e.code
+                    throw e
+                }
+                "invalid", "tooLarge", "originalGone", "originalChanged" -> throw e
+            }
+            // A queue response may be lost after committing. An outbox item
+            // with the same draft ID could be another window's later send.
+            // Only an exact editable copy lets this editor stay open.
+            val editable = try { engine.openDraft(account.id, submitted.id) == submitted }
+                catch (_: Exception) { false }
+            if (editable) throw e
+            finish()
+            unconfirmed()
+            if (e is CancellationException) throw e
+            return@work
+        }
+        if (item.state !in setOf("queued", "submitted") || item.ticket.isBlank()) {
+            finish()
+            unconfirmed()
+            return@work
         }
         finish(); queued(item)
     }
@@ -277,7 +458,7 @@ internal class Editor(
         }
     }
 
-    val canStartWriting get() = from.isNotEmpty() && !finished && !busy && importing == 0 && writer == null && deviceWriter == null &&
+    val canStartWriting get() = from.isNotEmpty() && !finished && !busy && !recoveryPending && importing == 0 && writer == null && deviceWriter == null &&
         pairedWriter == null && assist == Assist.Closed
     val canWriteOnDevice get() = engine.device != null && account.id == draft.accountId
     var deviceWriter by mutableStateOf<DeviceWriter?>(null); private set
@@ -305,10 +486,16 @@ internal class Editor(
         pairedWriter?.cancel(); pairedWriter = null
     }
     fun finishWriting(body: String) {
+        if (finished || busy || recoveryPending) return
         val original = draft.body
         stopWriting()
         edit { copy(body = body) }
-        notify(Notice("Suggestion used", "Undo") {
+        offerUndo(original, body)
+    }
+
+    private fun offerUndo(original: String, body: String, message: String = "Suggestion used") {
+        notify(Notice(message, "Undo") {
+            if (finished || busy || recoveryPending) return@Notice
             if (draft.body == body) edit { copy(body = original) }
             else notify(Notice("The message has changed since. Nothing was undone."))
         })
@@ -349,14 +536,14 @@ internal class Editor(
     }
 
     fun ask() {
-        if (from.isEmpty() || busy || writer != null || pairedWriter != null || deviceWriter != null) return
+        if (finished || recoveryPending || from.isEmpty() || busy || writer != null || pairedWriter != null || deviceWriter != null) return
         // Stop and Ask again both return to the instruction field.
         cancelSuggestion()
         assist = Assist.Asking
     }
 
     fun suggest(text: String = instruction) {
-        if (from.isEmpty() || busy || writer != null || pairedWriter != null || deviceWriter != null) return
+        if (finished || recoveryPending || from.isEmpty() || busy || writer != null || pairedWriter != null || deviceWriter != null) return
         cancelSuggestion()
         val basis = draft
         assist = Assist.Writing
@@ -395,27 +582,50 @@ internal class Editor(
     fun accept() {
         val current = review ?: return
         if (!current.canUse) return
-        work {
+        // The engine can reject the suggestion. Other edits still need their autosave.
+        work(cancelAutosave = false) {
             // No save may run beside this one, or an older version could replace the result.
-            val (before, used) = writing.withLock {
+            writing.withLock {
+                if (finished || recovering || recoveryPending || reconcile() || review !== current || !current.canUse) return@work
                 val before = draft
+                val expected = before.copy(body = BodyParts(before.body).with(current.text), revision = before.revision + 1)
+                val applying = Attempt(expected, before, current)
+                attempted = applying
                 val used = try {
                     engine.applySuggestion(current.proposal.proposalId, before, current.text.takeIf { it != current.proposal.message },
                         expectedRevision = stored)
                 } catch (e: MailError) {
-                    if (e.code !in setOf("conflict", "unavailable")) throw e.suggesting()
-                    current.stale = "The draft or thread has changed."
-                    return@work
+                    if (e.code in setOf("conflict", "unavailable", "denied", "invalid")) {
+                        attempted = null
+                        if (e.code !in setOf("conflict", "unavailable")) throw e.suggesting()
+                        current.stale = "The draft or thread has changed."
+                        return@work
+                    }
+                    if (reconcile()) return@work
+                    throw e.suggesting()
                 }
-                draft = used; stored = used.revision; problem = null
-                before to used
+                if (used != expected || finished || draft !== before) {
+                    problem = "conflict"
+                    throw MailError("conflict")
+                }
+                useSuggestion(before, used, applying)
             }
-            review = null; assist = Assist.Closed; instruction = ""
-            notify(Notice("Suggestion used", "Undo") {
-                if (draft.body == used.body) edit { copy(body = before.body) }
-                else notify(Notice("The message has changed since. Nothing was undone."))
-            })
         }
+    }
+
+    private fun useSuggestion(before: Draft, used: Draft, applying: Attempt) {
+        draft = used
+        acknowledge(used)
+        val visible = review
+        if (visible != null && (visible !== applying.suggestion || visible.text != applying.submitted)) {
+            checkEdit?.cancel()
+            visible.stale = "Earlier wording was saved. Copy these changes to keep them."
+            offerUndo(before.body, used.body, "Earlier wording saved")
+            return
+        }
+        review = null
+        dismiss()
+        offerUndo(before.body, used.body)
     }
 
     fun dismiss() { stopWriting(); cancelSuggestion(); assist = Assist.Closed; instruction = "" }

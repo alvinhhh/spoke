@@ -626,6 +626,48 @@ class MailboxTest {
         assertEquals(Place.Outbox to 2, vm.place to vm.shownOutbox.size)
     }
 
+    @Test fun aLostQueueResponseNeverQueuesAgainOrInventsAnUndoTicket() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        val editor = vm.editor!!
+        editor.edit { copy(body = "Use the corrected price.") }
+        host.fake.loseReply += "queue"
+        vm.send(); vm.send(); runCurrent()
+        assertNull(vm.editor)
+        val warning = vm.notice!!
+        assertEquals("Open Outbox", warning.action)
+        assertTrue(warning.text.contains("Check Outbox and Sent"))
+        editor.edit { copy(body = "Too late") }
+        editor.flush()
+        editor.send { fail("A stale editor must not queue another copy") }
+        warning.perform(); runCurrent()
+        assertEquals(Place.Outbox, vm.place)
+        assertEquals(1, host.fake.operations("queue").size)
+        assertEquals(editor.draft.id, vm.outbox.single().draftId)
+        assertTrue(host.fake.operations("cancelSend").isEmpty())
+        assertEquals("Use the corrected price.", host.fake.drafts[editor.draft.id]?.body)
+    }
+
+    @Test fun aRejectedQueueLeavesTheExactEditableDraftOpen() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        val editor = vm.editor!!
+        editor.edit { copy(body = "Pause the order.") }
+        host.fake.failures["queue"] = "storage"
+        vm.send(); runCurrent()
+        assertSame(editor, vm.editor)
+        assertTrue(host.fake.outbox.isEmpty())
+        host.fake.failures.remove("queue")
+        editor.edit { copy(body = "One change after the error.") }
+        editor.flush(); runCurrent()
+        assertEquals(editor.draft, host.fake.drafts[editor.draft.id])
+        assertTrue(host.fake.outbox.isEmpty())
+    }
+
     @Test fun sendingCanBeUndoneUntilItStarts() = runTest {
         val host = testHost()
         val vm = open(host)
@@ -712,6 +754,29 @@ class MailboxTest {
         val request = host.fake.operations("abandon").single()
         assertEquals(listOf("work", "d", "id-1", "true"), listOf("accountId", "draftId", "internetId", "confirmed").map { request.getValue(it).jsonPrimitive.content })
         assertEquals("Proofs", vm.editor?.draft?.subject)
+    }
+
+    @Test fun delayedEditAgainCannotReplaceAnOpenDraftOrCancelItsAutosave() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        host.fake.drafts["d"] = Draft("d", "work", subject = "Already queued", revision = 2)
+        host.fake.outbox["d"] = Outbox("work", "d", "Already queued", NOW, "uncertain", "send-1")
+        val saved = Draft("keep", "personal", subject = "Continue editing", revision = 1)
+        host.fake.drafts[saved.id] = saved
+        vm.edit(DraftRow(saved.id, saved.accountId, NOW, saved.subject, "", false))
+        vm.editAgain(UncertainSend("work", "d", "id-1", replied = false))
+        runCurrent()
+        val current = checkNotNull(vm.editor)
+        assertEquals(saved, current.draft)
+        assertTrue(host.fake.outbox.isEmpty())
+        assertEquals("The message is in Drafts.", vm.notice?.text)
+        current.edit { copy(body = "Latest") }
+        vm.edit(DraftRow("d", "work", NOW, "Already queued", "", false))
+        advanceTimeBy(500); runCurrent()
+        assertSame(current, vm.editor)
+        assertEquals(saved.copy(body = "Latest", revision = 2), host.fake.drafts[saved.id])
+        assertEquals("Already queued", host.fake.drafts["d"]?.subject)
+        assertEquals(1, host.fake.operations("openDraft").size)
     }
 
     @Test fun draftChangedOnAnotherDeviceWaitsForADecision() = runTest {
@@ -806,6 +871,125 @@ class MailboxTest {
         for (op in listOf("compose", "save", "queue")) assertTrue(host.fake.operations(op).isEmpty())
     }
 
+    @Test fun undoDiscardRetriesOneCopyAndKeepsTheReceivingAccount() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        val old = vm.editor!!
+        val sender = old.from
+        old.tracking.requestReceipt(true)
+        old.edit { copy(body = "Only this text", sendAt = NOW + 900, remindAt = NOW + 1800) }
+        val original = old.draft
+        runCurrent()
+        vm.discardDraft(); runCurrent()
+        assertNull(vm.editor)
+        val undo = vm.notice!!
+        assertEquals("Undo", undo.action)
+        host.fake.loseReply += "recoverDraft"
+        undo.perform(); undo.perform(); runCurrent()
+        assertNull(vm.editor)
+        assertEquals(1, host.fake.operations("recoverDraft").size)
+        val retry = vm.notice!!
+        assertEquals("Retry", retry.action)
+        retry.perform(); retry.perform(); runCurrent()
+        val back = vm.editor!!
+        assertEquals(sender, back.from)
+        assertEquals(original.copy(id = back.draft.id, threadId = null, sendAt = null, remindAt = null, revision = 1), back.draft)
+        assertEquals(true, back.tracking.shown?.receipt)
+        val attempts = host.fake.operations("recoverDraft")
+        assertEquals(2, attempts.size)
+        assertEquals(attempts[0], attempts[1])
+        assertNotNull(attempts[0]["recoveryId"])
+        assertEquals(Json.parseToJsonElement("""{"accountId":"work","sample":true,"origin":null,"pixel":false,"receipt":true}"""),
+            attempts[0]["restoreDelivery"])
+        assertTrue(host.fake.operations("queue").isEmpty())
+        old.flush(); retry.perform(); runCurrent()
+        assertEquals(2, host.fake.operations("recoverDraft").size)
+    }
+
+    @Test fun discardRetryKeepsTheChoiceMadeAfterTheFirstRestore() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        host.fake.tracking.connect("work")
+        vm.compose("work", Mode.new); runCurrent()
+        val old = vm.editor!!
+        old.edit { copy(body = "Keep this") }
+        old.tracking.requestReceipt(true); runCurrent()
+        val choice = old.tracking.shown!!
+        vm.discardDraft(); runCurrent()
+        host.fake.loseReply += "recoverDraft"
+        vm.notice!!.perform(); runCurrent()
+        val retry = vm.notice!!
+        assertEquals("Retry", retry.action)
+        val copy = host.fake.drafts.values.single()
+        assertEquals(choice, host.engine.tracking.choice(old.account, copy.id))
+        val changed = choice.copy(pixel = false, receipt = false)
+        host.engine.tracking.choose(old.account, copy.id, changed)
+        val before = host.fake.operations("tracking").size
+        retry.perform(); runCurrent()
+        val attempts = host.fake.operations("recoverDraft")
+        assertEquals(2, attempts.size)
+        assertEquals(attempts.first(), attempts.last())
+        assertEquals(choice, Json.decodeFromJsonElement<TrackingSettings>(attempts.first().getValue("restoreDelivery")))
+        assertEquals(copy, host.fake.drafts.values.single())
+        assertEquals(copy, vm.editor?.draft)
+        assertEquals(changed, vm.editor?.tracking?.shown)
+        assertEquals("Draft restored. Check image tracking and read receipts.", vm.notice?.text)
+        val reads = host.fake.operations("tracking").drop(before)
+        assertTrue(reads.isNotEmpty())
+        assertTrue(reads.all { it["action"] == JsonPrimitive("status") && it["accountId"] == JsonPrimitive("work") &&
+            it["draftId"] == JsonPrimitive(copy.id) })
+    }
+
+    @Test fun discardUndoCannotRestoreAReplacedServiceOrAReceiptClearedBeforeDeletion() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        host.fake.tracking.connect("work", receipt = true)
+        vm.compose("work", Mode.new); runCurrent()
+        val old = vm.editor!!
+        old.edit { copy(body = "Keep this") }
+        val shown = old.tracking.shown!!
+        host.engine.tracking.choose(old.account, old.draft.id, shown.copy(receipt = false))
+        vm.discardDraft(); runCurrent()
+        host.fake.tracking.connect("work", origin = "https://other.example.org", receipt = true)
+        vm.notice!!.perform(); runCurrent()
+        assertEquals(shown.copy(origin = "https://other.example.org", pixel = false, receipt = false), vm.editor?.tracking?.shown)
+        assertEquals("Draft restored. Check image tracking and read receipts.", vm.notice?.text)
+        assertEquals(1, host.fake.operations("tracking").count { it["action"] == JsonPrimitive("choose") })
+    }
+
+    @Test fun discardUndoWarnsWhenItCannotCheckDeliveryOptions() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.compose("work", Mode.new); runCurrent()
+        vm.editor!!.edit { copy(body = "Keep this") }
+        vm.discardDraft(); runCurrent()
+        host.fake.tracking.failures["status"] = "storage"
+        vm.notice!!.perform(); runCurrent()
+        assertEquals(host.fake.drafts.values.single(), vm.editor?.draft)
+        assertEquals("Draft restored. Check image tracking and read receipts.", vm.notice?.text)
+        assertTrue(host.fake.operations("tracking").none { it["action"] == JsonPrimitive("choose") })
+    }
+
+    @Test fun discardUndoDoesNotReplaceAnotherOpenEditor() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        vm.editor!!.edit { copy(body = "Earlier response") }
+        vm.discardDraft(); runCurrent()
+        val undo = vm.notice!!
+        vm.open(weekend); runCurrent()
+        vm.compose("personal", Mode.reply); runCurrent()
+        val current = vm.editor!!
+        current.edit { copy(body = "Keep typing") }
+        undo.perform(); runCurrent()
+        assertSame(current, vm.editor)
+        assertEquals("Keep typing", current.draft.body)
+        assertEquals(1, host.fake.drafts.values.count { it.body == "Earlier response" && it.accountId == "work" })
+    }
+
     @Test fun recoveryUsesTheOriginalReplyAndSenderAndIgnoresLateWorkFromTheOldEditor() = runTest {
         val host = testHost()
         val vm = open(host)
@@ -845,6 +1029,7 @@ class MailboxTest {
     @Test fun recoveryWaitsForFilesAndPreservesTheEditorOnFailureThenWarnsOnDetachment() = runTest {
         val host = testHost()
         val vm = open(host)
+        host.fake.tracking.connect("work", receipt = true)
         vm.open(quote); runCurrent()
         vm.compose("work", Mode.reply); runCurrent()
         val old = vm.editor!!
@@ -872,6 +1057,9 @@ class MailboxTest {
         val copy = vm.editor!!.draft
         assertEquals(local.copy(id = copy.id, threadId = null, revision = 1), copy)
         assertEquals(copy, host.fake.drafts.values.single())
+        assertTrue(host.fake.operations("recoverDraft").all { "restoreDelivery" !in it })
+        assertEquals(false, vm.editor?.tracking?.shown?.pixel)
+        assertEquals(false, vm.editor?.tracking?.shown?.receipt)
         assertEquals("Saved as a new message outside the original conversation. Check Sent before sending.", vm.notice?.text)
     }
 

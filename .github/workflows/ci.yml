@@ -66,6 +66,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            native/android/**/*.gradle.kts
+            native/android/gradle.properties
+            native/android/gradlew
       - run: rustup update stable && rustup default stable && rustup target add aarch64-linux-android
       - run: cargo install cargo-ndk --locked --version 4.1.2
       - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"'

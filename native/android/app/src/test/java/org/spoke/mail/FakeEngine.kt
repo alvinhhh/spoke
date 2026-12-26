@@ -12,13 +12,19 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val calls = mutableListOf<JsonObject>()
     /** Error codes to answer with instead, by operation. */
     val failures = mutableMapOf<String, String>()
+    /** Lose the next successful reply after the operation has taken effect. */
+    val loseReply = mutableSetOf<String>()
+    /** Lose every reply in a bounded failure scenario, including any immediate retry. */
+    val lostReplies = mutableSetOf<String>()
     /** Fixed answers, by operation. */
     val answers = mutableMapOf<String, JsonElement>()
 
     val accounts = mutableListOf<Account>()
     val messages = mutableListOf<Message>()
     val drafts = linkedMapOf<String, Draft>()
+    private val recoveries = mutableMapOf<String, Pair<JsonObject, Draft>>()
     private val retired = mutableSetOf<String>()
+    private val discarded = mutableMapOf<Pair<String, String>, Pair<String?, Boolean>>()
     val gmailAlternates = mutableMapOf<String, List<String>>()
     val draftSenders = mutableMapOf<String, String>()
     val outbox = linkedMapOf<String, Outbox>()
@@ -78,7 +84,9 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         val op = request.text("op")
         try {
             failures[op]?.let { throw MailError(it) }
-            buildJsonObject { put("ok", true); put("data", answers[op] ?: answer(op, request)) }
+            val data = answers[op] ?: answer(op, request)
+            if (loseReply.remove(op) || op in lostReplies) throw MailError("storage")
+            buildJsonObject { put("ok", true); put("data", data) }
         } catch (e: MailError) { buildJsonObject { put("ok", false); put("error", e.code) } }.toString()
     }
 
@@ -147,11 +155,33 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         "recoverDraft" -> {
             val old = request.draft()
             val sender = request.text("sender")
-            if (sender !in account(old.accountId).addresses && sender != draftSenders[old.id]) throw MailError("wrongAccount")
-            val saved = save(old.copy(id = "copy-${++ids}", threadId = old.threadId.takeUnless { old.id in retired },
-                sendAt = null, remindAt = null, revision = 1))
-            draftSenders[saved.id] = sender
-            json(saved)
+            val recoveryId = request.maybe("recoveryId")
+            val prior = recoveryId?.let { recoveries[it] }
+            if (prior != null) {
+                val (original, copy) = prior
+                if (request != original || drafts[copy.id] != copy || copy.id in outbox) throw MailError("conflict")
+                json(copy)
+            } else {
+                val owner = account(old.accountId)
+                if (sender !in owner.addresses && sender != draftSenders[old.id]) throw MailError("wrongAccount")
+                val restore = request["restoreDelivery"]?.let { codec.decodeFromJsonElement<TrackingSettings>(it) }
+                val deleted = discarded[owner.id to old.id]
+                if (restore != null) {
+                    if (restore.accountId != owner.id || restore.sample != owner.sample) throw MailError("wrongAccount")
+                    if (recoveryId == null || deleted == null) throw MailError("invalid")
+                }
+                val saved = save(old.copy(id = "copy-${++ids}", threadId = old.threadId.takeUnless { old.id in retired },
+                    sendAt = null, remindAt = null, revision = 1))
+                draftSenders[saved.id] = sender
+                if (old.id in retired) {
+                    val origin = restore?.origin?.takeIf {
+                        restore.pixel && it == deleted?.first && it == tracking.defaults[owner.id]?.origin
+                    }
+                    tracking.choices[owner.id to saved.id] = origin to (restore?.receipt == true && deleted?.second == true)
+                }
+                if (recoveryId != null) recoveries[recoveryId] = request to saved
+                json(saved)
+            }
         }
         "save" -> {
             val draft = request.draft()
@@ -173,9 +203,16 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         "retryDraft" -> { settle(request); JsonNull }
         "discard" -> {
             val id = request.text("draftId")
-            request.checkRevision(id)
-            if (id in outbox) throw MailError("conflict")
-            settle(request); drafts -= id; retired += id; JsonNull
+            val key = request.text("accountId") to id
+            if (key !in discarded || id in drafts) {
+                request.checkRevision(id)
+                if (id in outbox) throw MailError("conflict")
+                val defaults = tracking.defaults[key.first] ?: FakeTracking.Saved()
+                val (origin, receipt) = tracking.choices.remove(key) ?: (defaults.origin.takeIf { defaults.pixel } to defaults.receipt)
+                discarded[key] = origin.takeIf { it == defaults.origin } to receipt
+                settle(request); drafts -= id; retired += id
+            }
+            JsonNull
         }
         "deliveryIssues" -> json(delivery(account(request.text("accountId")).id))
         "queue" -> {

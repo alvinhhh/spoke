@@ -3,6 +3,7 @@ package org.spoke.mail
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
@@ -17,6 +18,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -120,7 +122,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     val enabled = !editor.busy
     val mailbox = vm.listAccountName(editor.account.id).takeUnless { it.isBlank() || '@' in it }
     val senderDetail = listOfNotNull(mailbox, if (vm.sample) SAMPLE else null,
-        if (editor.saved && editor.from.isNotEmpty() && vm.trouble(draft.accountId, draft.id) == null) "Saved" else null)
+        if (editor.saved && editor.from.isNotEmpty() && vm.trouble(draft.accountId, draft.id) == null) "Draft saved" else null)
         .joinToString(" · ")
     if (inserting) {
         Snippets(editor.engine, draft.accountId, modifier, { inserting = false }) { text ->
@@ -131,7 +133,8 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     Scaffold(modifier.imePadding(), topBar = {
         Bar(scroll.canScrollBackward) {
             TopAppBar(navigationIcon = {
-                Action(Icons.Outlined.Close, "Save and close", Modifier.padding(start = 4.dp), enabled) { vm.closeEditor() }
+                Action(Icons.Outlined.Close, if (editor.recoveryPending) "Close" else "Save and close",
+                    Modifier.padding(start = 4.dp), enabled) { vm.closeEditor() }
             }, title = {
                 Sender(editor, senderDetail)
             }, actions = {
@@ -145,11 +148,13 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
                         Item("Write with paired computer") { editor.askComputer() } else null,
                     if (editor.canUseEndpoint && editor.canStartWriting)
                         Item("Write with endpoint") { editor.startWriting() } else null,
-                    Item(if (draft.sendAt == null) "Send later" else "Change send time") { scheduling = true },
-                    Item(if (draft.remindAt == null) "Remind me if no one replies" else "Change reminder") { reminding = true },
+                    if (!editor.recoveryPending) Item(if (draft.sendAt == null) "Send later" else "Change send time") { scheduling = true } else null,
+                    if (!editor.recoveryPending) Item(if (draft.remindAt == null) "Remind me if no one replies" else "Change reminder") { reminding = true } else null,
                     Item("Insert snippet") { inserting = true },
-                    *trackingItems(editor.tracking),
-                    Item("Discard draft") { if (editor.untouched) vm.discardDraft(editor, draft.revision) else discarding = true },
+                    *(if (editor.recoveryPending) emptyArray() else trackingItems(editor.tracking)),
+                    if (!editor.recoveryPending) Item("Discard draft") {
+                        if (editor.untouched) vm.discardDraft(editor, draft.revision) else discarding = true
+                    } else null,
                 ), enabled = enabled)
             })
         }
@@ -173,11 +178,15 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
                     color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             }
             Problems(vm, editor)
-            TrackingProblem(editor.tracking)
-            Fields(editor, enabled)
-            draft.sendAt?.let { Extra("Sends ${clock.full(it)}", "Send without waiting", enabled) { editor.edit { copy(sendAt = null) } } }
-            draft.remindAt?.let { Extra("Reminds you ${clock.full(it)} if no one replies", "Remove reminder", enabled) { editor.edit { copy(remindAt = null) } } }
-            TrackingRows(editor.tracking, enabled)
+            if (!editor.recoveryPending) TrackingProblem(editor.tracking)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                // Give the address the full line when it would compete with both To and Cc/Bcc.
+                val column = valueColumn()?.takeIf { maxWidth >= 360.dp }
+                Column { Fields(editor, enabled, column) }
+            }
+            if (!editor.recoveryPending) draft.sendAt?.let { Extra("Sends ${clock.full(it)}", "Send without waiting", enabled) { editor.edit { copy(sendAt = null) } } }
+            if (!editor.recoveryPending) draft.remindAt?.let { Extra("Reminds you ${clock.full(it)} if no one replies", "Remove reminder", enabled) { editor.edit { copy(remindAt = null) } } }
+            if (!editor.recoveryPending) TrackingRows(editor.tracking, enabled)
             val context = LocalContext.current
             draft.attachments.forEachIndexed { index, file ->
                 Extra(file.name, "Remove ${file.name}", enabled, Formatter.formatShortFileSize(context, file.bytes)) {
@@ -207,12 +216,12 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     editor.writer?.let { EndpointComposer(editor, it, clock) }
     editor.pairedWriter?.let { PairingComposer(editor, it, clock, vm.now(), editor::stopWriting) }
     val note = "Mail leaves from this device. It can be late if the device is offline or Android delays it."
-    if (scheduling) TimeSheet("Send later", laterTimes(clock.at(vm.now())), vm.now(), { scheduling = false },
+    if (scheduling && !editor.recoveryPending) TimeSheet("Send later", laterTimes(clock.at(vm.now())), vm.now(), { scheduling = false },
         draft.sendAt?.let { "Send without waiting" to { editor.edit { copy(sendAt = null) } } }, note) { editor.edit { copy(sendAt = it) } }
-    if (reminding) TimeSheet("Remind me if no one replies", reminderTimes(clock.at(draft.sendAt ?: vm.now())), vm.now(), { reminding = false },
+    if (reminding && !editor.recoveryPending) TimeSheet("Remind me if no one replies", reminderTimes(clock.at(draft.sendAt ?: vm.now())), vm.now(), { reminding = false },
         draft.remindAt?.let { "Remove reminder" to { editor.edit { copy(remindAt = null) } } },
         "A reply cancels the reminder after the next sync.") { editor.edit { copy(remindAt = it) } }
-    if (discarding) Confirm("Discard this draft?", "It cannot be restored.", "Discard", { discarding = false }, "Keep editing") {
+    if (discarding) Confirm("Discard this draft?", "This removes the draft and its attachments.", "Discard", { discarding = false }, "Keep editing") {
         vm.discardDraft(editor, draft.revision)
     }
     cautions?.let { found ->
@@ -220,9 +229,16 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             vm.send(editor, draft.revision)
         }
     }
-    if (editor.unsaved) Confirm(if (editor.problem == null) "Delivery options not saved" else "Draft not saved",
+    if (editor.unsaved && editor.recoveryPending) Confirm("Discard local edits?",
+        "Closing removes unsaved changes. Any saved copy stays where it is.", "Discard local edits",
+        { editor.unsaved = false }, "Keep editing") {
+        if (vm.editor === editor && editor.draft === draft && editor.importing == 0 && editor.recoveryPending)
+            vm.closeEditor(save = false)
+    } else if (editor.unsaved) Confirm(if (editor.problem == null) "Delivery options not saved" else "Draft not saved",
         editor.problem?.let { MailError(it).description } ?: editor.tracking.trouble.orEmpty(), "Close without saving",
-        { editor.unsaved = false }, "Keep editing") { if (vm.editor === editor && editor.draft === draft) vm.closeEditor(save = false) }
+        { editor.unsaved = false }, "Keep editing") {
+        if (vm.editor === editor && editor.draft === draft && !editor.recoveryPending) vm.closeEditor(save = false)
+    }
 }
 
 /** The name Settings uses for it. The send button says that sending is simulated. */
@@ -287,6 +303,23 @@ private object AddressSize : TextAutoSize {
 @Composable private fun Problems(vm: Mailbox, editor: Editor) {
     val edge = Modifier.padding(horizontal = Edge)
     val draft = editor.draft
+    if (editor.recoveryPending) {
+        val newCopy = editor.needsNewCopy
+        Column(edge.fillMaxWidth()) {
+            Problem(if (newCopy) "Couldn’t save these edits to the previous copy."
+                else "A copy may already be in Drafts. Retry to save the latest edits.",
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            TextButton(
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                enabled = !editor.busy && editor.importing == 0 && !editor.tracking.loading,
+                onClick = {
+                    if (vm.editor === editor && (!newCopy || editor.prepareNewCopy(draft)))
+                        vm.copyDraft(editor, draft.revision)
+                },
+            ) { Text(if (newCopy) "Save a new copy" else "Retry") }
+        }
+        return
+    }
     var deleting by remember(editor, draft.revision) { mutableStateOf(false) }
     if (editor.previousSender != null && editor.problem != "conflict") {
         Problem("This From address is no longer available. A copy keeps the original in Drafts and drops scheduling, reminders and tracking.",
@@ -312,24 +345,25 @@ private object AddressSize : TextAutoSize {
     if (editor.checked) editor.problems.forEach { Problem(it, edge.semantics { liveRegion = LiveRegionMode.Polite }) }
 }
 
-@Composable private fun Fields(editor: Editor, enabled: Boolean) {
+@Composable private fun Fields(editor: Editor, enabled: Boolean, column: Dp?) {
     val draft = editor.draft
     var copies by rememberSaveable { mutableStateOf(draft.cc.isNotEmpty() || draft.bcc.isNotEmpty()) }
     val start = remember { FocusRequester() }
     var focused by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) { if (!focused && draft.to.isBlank()) start.requestFocus(); focused = true }
     val address = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next)
-    Field("To", draft.to, enabled, address, Modifier.focusRequester(start), if (copies) null else ({
-        // As quiet as the labels, so the recipient beside it reads first.
+    Field("To", draft.to, enabled, address, column, Modifier.focusRequester(start), if (copies) null else ({
         TextButton(onClick = { copies = true }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
             Text("Cc/Bcc", style = MaterialTheme.typography.bodyMedium)
         }
     })) { editor.edit { copy(to = it) } }
     if (copies) {
-        Field("Cc", draft.cc, enabled, address) { editor.edit { copy(cc = it) } }
-        Field("Bcc", draft.bcc, enabled, address) { editor.edit { copy(bcc = it) } }
+        Field("Cc", draft.cc, enabled, address, column) { editor.edit { copy(cc = it) } }
+        Field("Bcc", draft.bcc, enabled, address, column) { editor.edit { copy(bcc = it) } }
     }
-    Field("Subject", draft.subject, enabled, KeyboardOptions(KeyboardCapitalization.Sentences, imeAction = ImeAction.Next)) { editor.edit { copy(subject = it) } }
+    Field("Subject", draft.subject, enabled, KeyboardOptions(KeyboardCapitalization.Sentences, imeAction = ImeAction.Next), column) {
+        editor.edit { copy(subject = it) }
+    }
 }
 
 @Composable private fun Input(value: String, label: String, enabled: Boolean, keyboard: KeyboardOptions, height: Dp, modifier: Modifier, change: (String) -> Unit) =
@@ -340,14 +374,25 @@ private object AddressSize : TextAutoSize {
             Box(Modifier.heightIn(min = height).padding(vertical = 12.dp), propagateMinConstraints = true) { text() }
         })
 
-@Composable private fun Field(label: String, value: String, enabled: Boolean, keyboard: KeyboardOptions, modifier: Modifier = Modifier,
+@Composable private fun Field(label: String, value: String, enabled: Boolean, keyboard: KeyboardOptions, column: Dp?, modifier: Modifier = Modifier,
                               trailing: (@Composable () -> Unit)? = null, change: (String) -> Unit) {
-    HStack(Modifier.padding(start = Edge, end = if (trailing == null) Edge else Edge - 12.dp)) {
-        Text(label, Modifier.alignByBaseline().padding(vertical = 12.dp).widthIn(min = valueColumn()?.minus(Edge) ?: 40.dp).padding(end = 12.dp)
-            .clearAndSetSemantics {}, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val end = if (trailing == null) Edge else Edge - 12.dp
+    @Composable fun Label(modifier: Modifier) {
+        Text(label, modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (column == null) {
+        HStack(Modifier.padding(start = Edge, end = end), verticalAlignment = Alignment.CenterVertically) {
+            Label(Modifier.weight(1f).padding(top = if (trailing == null) 8.dp else 0.dp))
+            trailing?.invoke()
+        }
+    }
+    // Keep the same text field and IME session when the window changes width.
+    HStack(Modifier.padding(start = Edge, end = if (column == null) Edge else end)) {
+        if (column != null) Label(Modifier.alignByBaseline().padding(vertical = 12.dp).widthIn(min = column - Edge).padding(end = 12.dp))
         // Addresses and subjects wrap so they can be checked, but never contain a line break.
         Input(value, label, enabled, keyboard, 48.dp, modifier.weight(1f).alignByBaseline()) { change(it.replace(Regex("[\\r\\n]+"), " ")) }
-        trailing?.invoke()
+        if (column != null) trailing?.invoke()
     }
     HorizontalDivider(Modifier.padding(horizontal = Edge))
 }
@@ -497,9 +542,16 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
         val width = 2.dp.toPx()
         drawRect(line, Offset(if (layoutDirection == LayoutDirection.Ltr) 0f else size.width - width, 0f), Size(width, size.height))
     }.padding(start = 16.dp)) {
-        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
-            Heading("Latest message: ${message.byline(clock, now)}")
-            TextButton(onClick = open, enabled = enabled, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("View conversation") }
+        HStack(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .clickable(enabled = enabled, role = Role.Button, onClickLabel = "View conversation", onClick = open)
+                .padding(vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Heading("Latest message: ${message.byline(clock, now)}", Modifier.weight(1f))
+            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null,
+                tint = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
         }
         SelectionContainer {
             Text(text, Modifier.fillMaxWidth(), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
@@ -594,17 +646,17 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
 @Composable private fun ReviewView(editor: Editor, review: Review, clock: Clock, now: Long,
                                    comparison: Comparison?, compare: () -> Unit, conversation: () -> Unit) {
     val own = review.own.isNotBlank()
-    OutlinedTextField(review.text, editor::editSuggestion, Modifier.fillMaxWidth(), enabled = review.stale == null && !editor.busy,
+    OutlinedTextField(review.text, editor::editSuggestion, Modifier.fillMaxWidth(), readOnly = review.stale != null || editor.busy,
         visualTransformation = markedText(null, comparison?.suggestion),
         label = { Text("Suggested text · Local templates") },
-        supportingText = if (!own) null else ({
+        supportingText = if (!own || review.stale != null) null else ({
             Text(when {
                 comparison?.unchanged == true -> "No changes"
                 comparison != null -> "Changes are in bold."
                 else -> "Replaces the message. Keeps the signature and quoted mail."
             })
         }), keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences), colors = fieldColors())
-    review.stale?.let { Problem("$it Ask again for a new one.", Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+    review.stale?.let { Problem(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     if (review.stale == null) {
         if (review.checkFailed) {
             Problem("Couldn’t check these changes. Try again or shorten the text.")

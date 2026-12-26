@@ -1,7 +1,10 @@
 package org.spoke.mail
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -23,12 +26,12 @@ class EditorTest {
         val stored get() = fake.drafts[editor.draft.id]
     }
     /** A reply in the sample quote thread, with suggestions turned on. */
-    private suspend fun TestScope.reply(): Setup {
+    private suspend fun TestScope.reply(window: CoroutineScope = backgroundScope): Setup {
         val host = testHost()
         host.fake.install(); host.fake.assisted += "work"
         lateinit var setup: Setup
         val draft = host.engine.compose("work", Mode.reply, "quote")
-        setup = Setup(host, Editor(host, host.engine, host.scope, host.fake.accounts.first(), draft) { setup.notices += it })
+        setup = Setup(host, Editor(host, host.engine, window, host.fake.accounts.first(), draft) { setup.notices += it })
         runCurrent()
         return setup
     }
@@ -178,6 +181,19 @@ class EditorTest {
         assertEquals("Keep me", it.stored?.body)
     }
 
+    @Test fun aSuccessfulBackgroundRetryClearsTheFailedClosePrompt() = runTest {
+        val it = reply()
+        it.editor.edit { copy(body = "Keep me") }
+        it.fake.failures["save"] = "storage"
+        it.editor.close { fail("A failed save must leave the editor open") }; runCurrent()
+        assertTrue(it.editor.unsaved)
+        it.fake.failures.clear()
+        it.editor.flush(); runCurrent()
+        assertTrue(it.editor.saved)
+        assertFalse(it.editor.unsaved)
+        assertEquals(it.editor.draft, it.stored)
+    }
+
     @Test fun olderWindowNeverOverwritesANewerVersion() = runTest {
         val it = reply()
         it.editor.edit { copy(body = "First") }
@@ -194,6 +210,333 @@ class EditorTest {
         assertEquals("From another window", it.stored?.body)
     }
 
+    @Test fun lostRecoveryReplyReusesTheExactRequestAndSavesLaterEditsOnTheDetachedCopy() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        val fake = fixture.fake
+        editor.edit { copy(body = "Original") }
+        editor.flush(); runCurrent()
+        fixture.host.engine.discard(editor.account.id, editor.draft.id, expectedRevision = 1)
+        editor.edit { copy(body = "First edit", sendAt = NOW + 300, remindAt = NOW + 600) }
+        editor.flush(); runCurrent()
+        assertEquals("conflict", editor.problem)
+        fake.loseReply += "recoverDraft"
+        editor.recover { fail("The first response was lost") }; runCurrent()
+        assertTrue(editor.recoveryPending)
+        assertFalse(editor.needsNewCopy)
+        assertFalse(editor.prepareNewCopy(editor.draft))
+        val first = fake.drafts.values.single()
+        val request = fake.operations("recoverDraft").single()
+        assertTrue(request.getValue("recoveryId").jsonPrimitive.content.matches(Regex("[0-9a-f]{32}")))
+        assertEquals(JsonPrimitive(editor.from), request["sender"])
+        assertEquals(editor.draft, Json.decodeFromJsonElement<Draft>(request.getValue("draft")))
+        editor.edit { copy(body = "New text", bcc = "pat@example.org", attachments = listOf(file)) }
+        var opened: Draft? = null
+        editor.recover { opened = it }; runCurrent()
+        assertEquals(listOf(request, request), fake.operations("recoverDraft"))
+        assertEquals(editor.draft.copy(id = first.id, threadId = null, sendAt = null, remindAt = null, revision = 2), opened)
+        assertEquals(opened, fake.drafts.values.single())
+        assertEquals(1L, fixture.expected("save").last())
+        assertTrue(fake.operations("queue").isEmpty())
+    }
+
+    @Test fun undoSendDoesNotResumeWritesToTheOriginalDuringRecovery() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        val fake = fixture.fake
+        editor.edit { copy(body = "Original") }
+        editor.flush(); runCurrent()
+        val original = editor.draft
+        val sent = editor.engine.queue(original, editor.from, expectedRevision = original.revision)
+        editor.edit { copy(body = "Local edits") }
+        editor.flush(); runCurrent()
+        assertEquals("conflict", editor.problem)
+        fake.loseReply += "recoverDraft"
+        editor.recover { fail() }; runCurrent()
+        val request = fake.operations("recoverDraft").single()
+        // The recorder includes the refused write that discovered the conflict.
+        val beforeUndo = fixture.saves()
+        assertEquals(listOf("Original", "Local edits"), beforeUndo.map { it.getValue("body").jsonPrimitive.content })
+        assertTrue(beforeUndo.all { it.getValue("id").jsonPrimitive.content == original.id })
+        assertEquals(listOf(-1L, original.revision), fixture.expected("save"))
+        assertEquals(original, editor.engine.cancelSend(sent))
+        editor.edit { copy(body = "After undo") }
+        advanceTimeBy(500); runCurrent()
+        editor.flush(); runCurrent()
+        editor.close { fail("Close must wait for a decision") }; runCurrent()
+        assertTrue(editor.unsaved)
+        editor.edit { copy(body = "After the close prompt") }
+        assertFalse(editor.unsaved)
+        editor.send { fail("Cannot send the original") }; runCurrent()
+        editor.discard { fail("Cannot discard the original") }; runCurrent()
+        assertTrue(editor.recoveryPending)
+        assertFalse(editor.needsNewCopy)
+        assertFalse(editor.saved)
+        assertEquals("conflict", editor.problem)
+        val copy = fake.drafts.values.single { it.id != original.id }
+        assertEquals("After undo", copy.body)
+        val afterUndo = fixture.saves().drop(beforeUndo.size)
+        assertEquals(copy, Json.decodeFromJsonElement<Draft>(afterUndo.single()))
+        assertEquals(1L, fixture.expected("save").last())
+        assertEquals(1, fake.operations("queue").size)
+        assertTrue(fake.operations("discard").isEmpty())
+        assertEquals(original, fixture.stored)
+        var opened: Draft? = null
+        editor.recover { opened = it }; runCurrent()
+        assertEquals(listOf(request, request), fake.operations("recoverDraft"))
+        assertEquals("After the close prompt", opened?.body)
+        assertEquals(copy.id, opened?.id)
+        assertEquals(2L, fixture.expected("save").last())
+        assertEquals(listOf(copy, opened), fixture.saves().drop(beforeUndo.size).map { Json.decodeFromJsonElement<Draft>(it) })
+        assertNotEquals(original.id, opened?.id)
+        assertEquals(original, fixture.stored)
+    }
+
+    @Test fun stoppingAfterARefusedCopyRetriesTheExactRequestWithoutAnotherKeystroke() = runTest {
+        val window = CoroutineScope(backgroundScope.coroutineContext + Job())
+        val fixture = reply(window)
+        val editor = fixture.editor
+        editor.edit { copy(body = "Not yet stored", attachments = listOf(file)) }
+        fixture.fake.failures["recoverDraft"] = "storage"
+        editor.recover { fail() }; runCurrent()
+        assertTrue(fixture.fake.drafts.isEmpty())
+        val request = fixture.fake.operations("recoverDraft").single()
+        fixture.fake.failures.clear()
+        editor.flush()
+        window.cancel(); runCurrent()
+        val copy = fixture.fake.drafts.values.single()
+        assertNotEquals(editor.draft.id, copy.id)
+        assertEquals(listOf(request, request), fixture.fake.operations("recoverDraft"))
+        assertEquals(editor.draft.body, copy.body)
+        assertEquals(listOf(file), copy.attachments)
+        assertTrue(fixture.saves().isEmpty())
+    }
+
+    @Test fun stopSavesLaterEditsOnTheSameRecoveryAfterTheWindowIsGone() = runTest {
+        val window = CoroutineScope(backgroundScope.coroutineContext + Job())
+        val fixture = reply(window)
+        val editor = fixture.editor
+        editor.edit { copy(body = "First", sendAt = NOW + 300) }
+        fixture.fake.loseReply += "recoverDraft"
+        editor.recover { fail() }; runCurrent()
+        val first = fixture.fake.drafts.values.single()
+        editor.edit { copy(body = "Second") }
+        fixture.fake.loseReply += "save"
+        editor.flush(); runCurrent()
+        assertEquals("Second", fixture.fake.drafts.values.single().body)
+        editor.edit { copy(body = "Last", attachments = listOf(file)) }
+        editor.flush()
+        window.cancel()
+        runCurrent()
+        val requests = fixture.fake.operations("recoverDraft")
+        assertEquals(listOf(requests.first(), requests.first()), requests)
+        assertEquals(first.copy(body = "Last", attachments = listOf(file), revision = 3), fixture.fake.drafts.values.single())
+        assertEquals(listOf(1L, 2L), fixture.expected("save"))
+        assertNull(fixture.stored)
+        assertTrue(editor.recoveryPending)
+        assertFalse(editor.saved)
+    }
+
+    @Test fun stopNeverForksOrChangesAnUnconfirmedOrRejectedCopy() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        editor.edit { copy(body = "First") }
+        fixture.fake.loseReply += "recoverDraft"
+        editor.recover { fail() }; runCurrent()
+        val first = fixture.fake.drafts.values.single()
+        editor.edit { copy(body = "Keep locally") }
+        fixture.fake.failures["recoverDraft"] = "storage"
+        editor.flush(); runCurrent()
+        assertEquals(first, fixture.fake.drafts.values.single())
+        assertFalse(editor.needsNewCopy)
+        fixture.fake.failures.clear()
+        val other = first.copy(body = "Other window", revision = 2)
+        fixture.fake.drafts[first.id] = other
+        editor.flush(); runCurrent()
+        assertTrue(editor.needsNewCopy)
+        editor.edit { copy(body = "Last") }
+        editor.flush(); advanceTimeBy(500); runCurrent()
+        val requests = fixture.fake.operations("recoverDraft")
+        assertEquals(List(3) { requests.first() }, requests)
+        assertEquals(other, fixture.fake.drafts.values.single())
+        assertEquals("Last", editor.draft.body)
+        assertTrue(fixture.saves().isEmpty())
+    }
+
+    @Test fun retiringTheOriginalAfterALostReplyStillReplaysThePristineCopy() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        editor.edit { copy(body = "Original") }
+        editor.flush(); runCurrent()
+        editor.edit { copy(body = "Keep this reply") }
+        fixture.fake.loseReply += "recoverDraft"
+        editor.recover { fail() }; runCurrent()
+        editor.engine.discard(editor.account.id, editor.draft.id, expectedRevision = 1)
+        val copy = fixture.fake.drafts.values.single()
+        assertNotNull(copy.threadId)
+        var opened: Draft? = null
+        editor.recover { opened = it }; runCurrent()
+        assertEquals(copy, opened)
+        assertEquals(copy, fixture.fake.drafts.values.single())
+        assertEquals(listOf(-1L), fixture.expected("save"))
+    }
+
+    @Test fun aChangedRecoveryCopyDoesNotTriggerANewCopyOrOverwrite() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        val fake = fixture.fake
+        editor.edit { copy(body = "First") }
+        fake.loseReply += "recoverDraft"
+        editor.recover { fail() }; runCurrent()
+        val first = fake.drafts.values.single()
+        val other = first.copy(body = "Other window", revision = 2)
+        fake.drafts[first.id] = other
+        editor.edit { copy(body = "Latest") }
+        editor.recover { fail() }; runCurrent()
+        val requests = fake.operations("recoverDraft")
+        assertEquals(listOf(requests.first(), requests.first()), requests)
+        assertEquals(MailError("conflict").description, fixture.notices.last().text)
+        assertEquals(other, fake.drafts.values.single())
+        assertEquals("Latest", editor.draft.body)
+        assertTrue(fixture.saves().isEmpty())
+        assertTrue(editor.needsNewCopy)
+        val oldPrompt = editor.draft
+        editor.edit { copy(body = "Latest after conflict", attachments = listOf(file)) }
+        assertFalse(editor.prepareNewCopy(oldPrompt))
+        editor.recover { fail("Retry cannot create another copy") }; runCurrent()
+        assertEquals(requests, fake.operations("recoverDraft"))
+        assertTrue(editor.prepareNewCopy(editor.draft))
+        var opened: Draft? = null
+        editor.recover { opened = it }; runCurrent()
+        val fresh = fake.operations("recoverDraft").last()
+        assertNotEquals(requests.first()["recoveryId"], fresh["recoveryId"])
+        assertEquals(editor.draft, Json.decodeFromJsonElement<Draft>(fresh.getValue("draft")))
+        assertEquals("Latest after conflict", opened?.body)
+        assertEquals(listOf(file), opened?.attachments)
+        assertEquals(other, fake.drafts[first.id])
+        assertEquals(2, fake.drafts.size)
+    }
+
+    @Test fun discardedRecoveryCopyRequiresExplicitNewCopyAndRetriesItsOwnLostReply() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        val fake = fixture.fake
+        editor.edit { copy(body = "First") }
+        fake.loseReply += "recoverDraft"
+        editor.recover { fail() }; runCurrent()
+        val first = fake.drafts.values.single()
+        editor.engine.discard(first.accountId, first.id, expectedRevision = first.revision)
+        editor.recover { fail() }; runCurrent()
+        assertTrue(editor.needsNewCopy)
+        assertTrue(fake.drafts.isEmpty())
+        editor.edit { copy(body = "Replacement") }
+        assertTrue(editor.prepareNewCopy(editor.draft))
+        fake.loseReply += "recoverDraft"
+        editor.recover { fail() }; runCurrent()
+        assertFalse(editor.needsNewCopy)
+        assertFalse(editor.prepareNewCopy(editor.draft))
+        var opened: Draft? = null
+        editor.recover { opened = it }; runCurrent()
+        val requests = fake.operations("recoverDraft")
+        assertEquals(4, requests.size)
+        assertEquals(requests[0], requests[1])
+        assertNotEquals(requests[1]["recoveryId"], requests[2]["recoveryId"])
+        assertEquals(requests[2], requests[3])
+        assertEquals("Replacement", opened?.body)
+        assertEquals(opened, fake.drafts.values.single())
+        assertNotEquals(first.id, opened?.id)
+    }
+
+    @Test fun invalidRecoveryCanBeReplacedOnlyAfterAnExplicitChoice() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        editor.edit { copy(body = "First") }
+        fixture.fake.failures["recoverDraft"] = "invalid"
+        editor.recover { fail() }; runCurrent()
+        assertTrue(editor.needsNewCopy)
+        fixture.fake.failures.clear()
+        editor.edit { copy(body = "Corrected") }
+        editor.flush(); advanceTimeBy(500); runCurrent()
+        assertTrue(fixture.fake.drafts.isEmpty())
+        assertTrue(editor.prepareNewCopy(editor.draft))
+        var opened: Draft? = null
+        editor.recover { opened = it }; runCurrent()
+        assertEquals("Corrected", opened?.body)
+        val requests = fixture.fake.operations("recoverDraft")
+        assertNotEquals(requests.first()["recoveryId"], requests.last()["recoveryId"])
+    }
+
+    @Test fun queuedCopyAfterLostSaveCannotBeReopenedOrOverwritten() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        val fake = fixture.fake
+        editor.edit { copy(body = "First") }
+        fake.loseReply += "recoverDraft"
+        editor.recover { fail() }; runCurrent()
+        editor.edit { copy(body = "Second") }
+        fake.loseReply += "save"
+        editor.recover { fail() }; runCurrent()
+        val committed = fake.drafts.values.single()
+        val queued = editor.engine.queue(committed, editor.from, expectedRevision = committed.revision)
+        editor.edit { copy(body = "Keep locally") }
+        editor.recover { fail() }; runCurrent()
+        assertTrue(editor.needsNewCopy)
+        assertEquals("Keep locally", editor.draft.body)
+        assertEquals(queued, fake.outbox.values.single())
+        assertEquals(committed, fake.drafts.values.single())
+        assertEquals(listOf(1L), fixture.expected("save"))
+    }
+
+    @Test fun lostSaveReplyReopensOnlyTheKnownCopyBeforeSavingFurtherEdits() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        val fake = fixture.fake
+        editor.edit { copy(body = "First") }
+        fake.loseReply += "recoverDraft"
+        editor.recover { fail() }; runCurrent()
+        editor.edit { copy(body = "Second") }
+        fake.loseReply += "save"
+        editor.recover { fail() }; runCurrent()
+        val committed = fake.drafts.values.single()
+        assertEquals("Second", committed.body)
+        assertEquals(2L, committed.revision)
+        editor.edit { copy(body = "Third") }
+        var opened: Draft? = null
+        editor.recover { opened = it }; runCurrent()
+        assertEquals(committed.copy(body = "Third", revision = 3), opened)
+        assertEquals(opened, fake.drafts.values.single())
+        assertEquals(JsonPrimitive(committed.id), fake.operations("openDraft").single()["draftId"])
+        assertEquals(2, fake.operations("recoverDraft").size)
+        assertEquals(listOf(1L, 2L), fixture.expected("save"))
+    }
+
+    @Test fun aDifferentSenderOrChangedCopyCannotReceivePendingEdits() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        val fake = fixture.fake
+        editor.edit { copy(body = "First") }
+        fake.loseReply += "recoverDraft"
+        editor.recover { fail() }; runCurrent()
+        val first = fake.drafts.values.single()
+        editor.edit { copy(body = "Second") }
+        fake.draftSenders[first.id] = "different@example.org"
+        editor.recover { fail() }; runCurrent()
+        assertEquals(MailError("wrongAccount").description, fixture.notices.last().text)
+        assertTrue(fixture.saves().isEmpty())
+        fake.draftSenders[first.id] = editor.from
+        fake.loseReply += "save"
+        editor.recover { fail() }; runCurrent()
+        val other = first.copy(body = "Other window", revision = 2)
+        fake.drafts[first.id] = other
+        editor.edit { copy(body = "Keep locally") }
+        editor.recover { fail() }; runCurrent()
+        assertEquals(MailError("conflict").description, fixture.notices.last().text)
+        assertEquals(other, fake.drafts.values.single())
+        assertEquals("Keep locally", editor.draft.body)
+        assertEquals(listOf(1L), fixture.expected("save"))
+        assertEquals(1, fake.operations("openDraft").size)
+    }
+
     @Test fun retryOfAnIdenticalWriteAcknowledgesThatVersionBeforeTheNextSave() = runTest {
         val it = reply()
         it.editor.edit { copy(body = "First") }
@@ -205,6 +548,155 @@ class EditorTest {
         assertEquals(listOf(-1L, 1L), it.expected("save"))
         assertEquals("Second", it.stored?.body)
         assertNull(it.editor.problem)
+    }
+
+    @Test fun lostFirstSaveIsAcknowledgedBeforeSavingLaterEditsOrDiscarding() = runTest {
+        for (discard in listOf(false, true)) {
+            val fixture = reply()
+            val editor = fixture.editor
+            editor.edit { copy(body = "First") }
+            fixture.fake.loseReply += "save"
+            editor.flush(); runCurrent()
+            assertEquals("storage", editor.problem)
+            assertFalse(editor.saved)
+            assertEquals(editor.draft, fixture.stored)
+            editor.edit { copy(body = "Second", attachments = listOf(file)) }
+            if (discard) {
+                var closed = false
+                editor.discard { closed = true }; runCurrent()
+                assertTrue(closed)
+                assertNull(fixture.stored)
+                assertEquals(listOf(1L), fixture.expected("discard"))
+                assertEquals(listOf(-1L), fixture.expected("save"))
+            } else {
+                editor.flush(); runCurrent()
+                assertEquals(editor.draft, fixture.stored)
+                assertTrue(editor.saved)
+                assertEquals(listOf(-1L, 1L), fixture.expected("save"))
+            }
+        }
+    }
+
+    @Test fun lostSaveCannotAuthorizeChangingOrDiscardingAnUnknownVersion() = runTest {
+        for (queued in listOf(false, true)) {
+            val fixture = reply()
+            val editor = fixture.editor
+            editor.edit { copy(body = "First") }
+            fixture.fake.loseReply += "save"
+            editor.flush(); runCurrent()
+            val committed = checkNotNull(fixture.stored)
+            if (queued) editor.engine.queue(committed, editor.from, expectedRevision = 1)
+            else fixture.fake.drafts[committed.id] = committed.copy(bcc = "other@example.org")
+            val existing = fixture.stored
+            editor.edit { copy(body = "Latest") }
+            editor.flush(); runCurrent()
+            editor.discard { fail() }; runCurrent()
+            assertEquals("conflict", editor.problem)
+            assertEquals("Latest", editor.draft.body)
+            assertEquals(existing, fixture.stored)
+            assertEquals(listOf(-1L), fixture.expected("save"))
+            assertTrue(fixture.fake.operations("discard").isEmpty())
+            assertEquals(queued, fixture.fake.outbox.isNotEmpty())
+        }
+    }
+
+    @Test fun failedWriteCanRetryOnlyAgainstTheExactPriorDraft() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        editor.edit { copy(body = "First") }
+        editor.flush(); runCurrent()
+        val prior = checkNotNull(fixture.stored)
+        fixture.fake.failures["save"] = "storage"
+        editor.edit { copy(body = "Second") }
+        editor.flush(); runCurrent()
+        fixture.fake.failures.clear()
+        editor.edit { copy(body = "Third") }
+        fixture.fake.drafts[prior.id] = prior.copy(subject = "Different")
+        editor.flush(); runCurrent()
+        editor.discard { fail() }; runCurrent()
+        assertEquals("conflict", editor.problem)
+        assertEquals("Different", fixture.stored?.subject)
+        assertTrue(fixture.fake.operations("discard").isEmpty())
+        fixture.fake.drafts[prior.id] = prior
+        editor.flush(); runCurrent()
+        assertEquals(editor.draft, fixture.stored)
+        assertEquals(listOf(-1L, 1L, 1L), fixture.expected("save"))
+    }
+
+    @Test fun lostDiscardReplyRetriesTheSameRequestAndClosesOnce() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        editor.edit { copy(body = "First") }
+        editor.flush(); runCurrent()
+        fixture.fake.loseReply += "discard"
+        var closed = 0
+        editor.discard { closed++ }; editor.flush(); runCurrent()
+        assertEquals(1, closed)
+        assertNull(fixture.stored)
+        val requests = fixture.fake.operations("discard")
+        assertEquals(listOf(requests.first(), requests.first()), requests)
+        assertEquals(listOf(1L, 1L), fixture.expected("discard"))
+    }
+
+    @Test fun unknownDiscardCannotCloseOrSendAnAlreadyDeletedDraft() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        editor.edit { copy(body = "Keep until confirmed") }
+        editor.flush(); runCurrent()
+        val confirmed = checkNotNull(fixture.stored)
+        fixture.fake.lostReplies += "discard"
+        editor.discard { fail() }; runCurrent()
+        assertNull(fixture.stored)
+        assertFalse(editor.saved)
+        assertEquals(listOf(1L, 1L), fixture.expected("discard"))
+        fixture.fake.failures["openDraft"] = "storage"
+        editor.close { fail("Read failed") }; runCurrent()
+        assertTrue(editor.unsaved)
+        assertEquals("storage", editor.problem)
+        fixture.fake.failures.clear()
+        editor.close { fail("The draft is missing") }; runCurrent()
+        assertEquals("conflict", editor.problem)
+        editor.send { fail() }; runCurrent()
+        assertTrue(fixture.fake.operations("queue").isEmpty())
+        assertEquals(confirmed, editor.draft)
+        assertNull(fixture.stored)
+        fixture.fake.lostReplies.clear()
+        var closed = false
+        editor.discard { closed = true }; runCurrent()
+        assertTrue(closed)
+        assertEquals(listOf(1L, 1L, 1L), fixture.expected("discard"))
+    }
+
+    @Test fun failedDiscardRequiresTheExactSavedValueBeforeClosing() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        editor.edit { copy(body = "Keep me") }
+        editor.flush(); runCurrent()
+        val confirmed = checkNotNull(fixture.stored)
+        fixture.fake.failures["discard"] = "storage"
+        editor.discard { fail() }; runCurrent()
+        fixture.fake.failures.clear()
+        fixture.fake.drafts[confirmed.id] = confirmed.copy(body = "Different, same revision")
+        editor.close { fail() }; runCurrent()
+        assertEquals("conflict", editor.problem)
+        assertEquals(confirmed, editor.draft)
+        fixture.fake.drafts[confirmed.id] = confirmed
+        var closed = false
+        editor.close { closed = true }; runCurrent()
+        assertTrue(closed)
+        assertNull(editor.problem)
+        assertEquals(1, fixture.saves().size)
+    }
+
+    @Test fun anAbsentUnsavedDraftDoesNotProveDiscardSucceeded() = runTest {
+        val fixture = reply()
+        fixture.editor.edit { copy(body = "Keep this") }
+        fixture.fake.failures["discard"] = "storage"
+        fixture.editor.discard { fail() }; runCurrent()
+        assertNull(fixture.stored)
+        assertEquals(listOf(-1L, -1L), fixture.expected("discard"))
+        fixture.editor.flush(); runCurrent()
+        assertEquals("Keep this", fixture.stored?.body)
     }
 
     @Test fun discardWaitsForAnInFlightSaveAndPreventsLaterAutosaves() = runTest {
@@ -351,6 +843,136 @@ class EditorTest {
         assertEquals("The message has changed since. Nothing was undone.", it.notices.last().text)
     }
 
+    @Test fun lostApplicationReplyShowsTheExactEditedSuggestionAndOffersUndo() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        editor.edit { copy(body = "Before$signature", attachments = listOf(file)) }
+        fixture.reviewed(this)
+        editor.editSuggestion("Reviewed")
+        advanceTimeBy(200); runCurrent()
+        val before = editor.draft
+        fixture.fake.loseReply += "applySuggestion"
+        editor.accept(); runCurrent()
+        assertEquals(before.copy(body = "Reviewed$signature", revision = 2), editor.draft)
+        assertEquals(editor.draft, fixture.stored)
+        assertTrue(editor.saved)
+        assertEquals(Assist.Closed, editor.assist)
+        val undo = fixture.notices.single()
+        assertEquals("Undo", undo.action)
+        undo.perform(); editor.flush(); runCurrent()
+        assertEquals(before.copy(revision = 3), fixture.stored)
+        assertEquals(listOf(2L), fixture.expected("save"))
+    }
+
+    @Test fun lateSuggestionReceiptLeavesNewerWordingVisibleForCopying() = runTest {
+        val fixture = reply().reviewed(this)
+        val editor = fixture.editor
+        val review = checkNotNull(editor.review)
+        fixture.fake.failures["openDraft"] = "storage"
+        fixture.fake.loseReply += "applySuggestion"
+        editor.accept(); runCurrent()
+        val earlier = checkNotNull(fixture.stored)
+        editor.editSuggestion("Different wording")
+        fixture.fake.failures.clear()
+        editor.flush(); advanceTimeBy(500); runCurrent()
+        assertSame(review, editor.review)
+        assertEquals("Different wording", review.text)
+        assertNotNull(review.stale)
+        assertFalse(review.canUse)
+        assertEquals(Assist.Reviewing, editor.assist)
+        assertEquals(earlier, editor.draft)
+        assertEquals("Earlier wording saved", fixture.notices.last().text)
+        editor.accept(); editor.send { fail() }; runCurrent()
+        assertEquals(1, fixture.fake.operations("applySuggestion").size)
+        assertTrue(fixture.fake.operations("queue").isEmpty())
+        assertEquals(earlier, fixture.stored)
+    }
+
+    @Test fun deferredApplicationCannotSendTextThatWasNotVisibleWhenSendWasTapped() = runTest {
+        for (flushFirst in listOf(false, true)) {
+            val fixture = reply()
+            val editor = fixture.editor
+            editor.edit { copy(body = "Before$signature") }
+            editor.flush(); runCurrent()
+            fixture.reviewed(this)
+            fixture.fake.failures["openDraft"] = "storage"
+            fixture.fake.loseReply += "applySuggestion"
+            editor.accept(); runCurrent()
+            assertFalse(editor.saved)
+            assertNotEquals(editor.draft, fixture.stored)
+            editor.dismiss()
+            fixture.fake.failures.clear()
+            if (flushFirst) editor.flush()
+            editor.send { fail("The new body must be shown first") }; runCurrent()
+            assertTrue(fixture.fake.operations("queue").isEmpty())
+            assertEquals(editor.draft, fixture.stored)
+            assertTrue(editor.saved)
+            assertEquals("Undo", fixture.notices.last().action)
+            editor.send {}; runCurrent()
+            assertEquals(listOf(2L), fixture.expected("queue"))
+        }
+    }
+
+    @Test fun deferredApplicationNeverAdoptsAQueuedOrChangedSuggestion() = runTest {
+        for (queued in listOf(false, true)) {
+            val fixture = reply().reviewed(this)
+            val editor = fixture.editor
+            fixture.fake.failures["openDraft"] = "storage"
+            fixture.fake.loseReply += "applySuggestion"
+            val before = editor.draft
+            editor.accept(); runCurrent()
+            val committed = checkNotNull(fixture.stored)
+            if (queued) editor.engine.queue(committed, editor.from, expectedRevision = committed.revision)
+            else fixture.fake.drafts[committed.id] = committed.copy(subject = "Elsewhere")
+            val existing = fixture.stored
+            fixture.fake.failures.clear()
+            editor.flush(); runCurrent()
+            editor.discard { fail() }; runCurrent()
+            assertFalse(editor.saved)
+            assertEquals("conflict", editor.problem)
+            assertEquals(before, editor.draft)
+            assertEquals(existing, fixture.stored)
+            assertTrue(fixture.fake.operations("discard").isEmpty())
+            assertTrue(fixture.notices.none { it.action == "Undo" })
+        }
+    }
+
+    @Test fun delayedApplicationPreservesBothLaterTypingAndTheStoredSuggestion() = runTest {
+        val fixture = reply().reviewed(this)
+        val editor = fixture.editor
+        fixture.fake.failures["openDraft"] = "storage"
+        fixture.fake.loseReply += "applySuggestion"
+        editor.accept(); runCurrent()
+        val committed = checkNotNull(fixture.stored)
+        editor.dismiss()
+        editor.edit { copy(body = "Newer typing") }
+        assertEquals(committed.revision, editor.draft.revision)
+        fixture.fake.failures.clear()
+        editor.flush(); runCurrent()
+        editor.send { fail() }; runCurrent()
+        assertEquals("conflict", editor.problem)
+        assertFalse(editor.saved)
+        assertEquals("Newer typing", editor.draft.body)
+        assertEquals(committed, fixture.stored)
+        assertTrue(fixture.saves().isEmpty())
+        assertTrue(fixture.fake.operations("queue").isEmpty())
+    }
+
+    @Test fun aStaleSuggestionUndoCannotRestoreADiscardedDraft() = runTest {
+        val fixture = reply().reviewed(this)
+        val editor = fixture.editor
+        editor.accept(); runCurrent()
+        val undo = fixture.notices.single()
+        val used = editor.draft
+        editor.discard {}; runCurrent()
+        undo.perform()
+        editor.flush(); advanceTimeBy(500); runCurrent()
+        assertEquals(used, editor.draft)
+        assertNull(fixture.stored)
+        assertEquals(listOf(undo), fixture.notices)
+        assertTrue(fixture.saves().isEmpty())
+    }
+
     @Test fun suggestionGoesStaleWhenWhatItAnswersChanges() = runTest {
         val edited = "You changed the message or its recipients."
         val changes = listOf<Pair<String, suspend Setup.() -> Unit>>(
@@ -389,6 +1011,39 @@ class EditorTest {
         assertEquals("The draft or thread has changed.", it.editor.review!!.stale)
         assertEquals(before, it.editor.draft)
         assertTrue(it.saves().isEmpty() && it.stored == null)
+    }
+
+    @Test fun aRejectedSuggestionKeepsTheAutosaveForOtherEdits() = runTest {
+        val it = reply().reviewed(this)
+        it.editor.edit { copy(subject = "Updated quote", attachments = listOf(file)) }
+        val local = it.editor.draft
+        it.fake.failures["applySuggestion"] = "conflict"
+        it.editor.accept(); runCurrent()
+        assertNotNull(it.editor.review?.stale)
+        advanceTimeBy(300); runCurrent()
+        assertEquals(local, it.stored)
+        assertEquals(listOf(-1L), it.expected("save"))
+        assertTrue(it.fake.operations("queue").isEmpty())
+    }
+
+    @Test fun stoppingDuringApplyFlushesLocalEditsEvenAfterTheWindowIsGone() = runTest {
+        val window = CoroutineScope(backgroundScope.coroutineContext + Job())
+        val it = reply(window)
+        it.editor.edit { copy(body = "My response") }
+        it.editor.flush(); runCurrent()
+        it.reviewed(this)
+        it.editor.edit { copy(subject = "Updated quote", attachments = listOf(file)) }
+        val local = it.editor.draft
+        it.fake.failures["applySuggestion"] = "storage"
+        it.editor.accept()
+        assertTrue(it.editor.busy)
+        it.editor.flush()
+        window.cancel()
+        runCurrent()
+        assertEquals(listOf(1L), it.expected("applySuggestion"))
+        assertEquals(listOf(-1L, 1L), it.expected("save"))
+        assertEquals(local, it.host.engine.openDraft("work", local.id))
+        assertTrue(it.fake.operations("queue").isEmpty())
     }
 
     @Test fun dismissingReleasesTheSuggestionAndKeepsTheDraft() = runTest {

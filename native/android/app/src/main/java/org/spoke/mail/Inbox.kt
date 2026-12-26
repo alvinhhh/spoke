@@ -308,6 +308,7 @@ internal fun SearchMatch.preview(clock: Clock, latest: Long, now: Long, ink: Col
 @Composable private fun MailRow(vm: Mailbox, row: Row, clock: Clock, open: Boolean, modifier: Modifier) {
     val selecting = vm.selected != null
     val chosen = row.key in vm.selected.orEmpty()
+    val toggleLabel = if (chosen) "Deselect" else "Select"
     val target = Target.One(row.key)
     val state = rememberSwipeToDismissBoxState(positionalThreshold = { it * 0.35f })
     val scope = rememberCoroutineScope()
@@ -333,15 +334,17 @@ internal fun SearchMatch.preview(clock: Clock, latest: Long, now: Long, ink: Col
         onDismiss = { value -> vm.swipe(row, swipe(value)); scope.launch { state.reset() } },
         backgroundContent = { SwipeHint(row, swipe(state.dismissDirection), state.dismissDirection == SwipeToDismissBoxValue.StartToEnd) }) {
         Box(Modifier.fillMaxWidth().background(if (chosen || open && !selecting) colors.secondaryContainer else colors.surface).combinedClickable(
-            onClickLabel = if (selecting) null else "Open", onLongClickLabel = "Select", onLongClick = { vm.toggle(row.key) },
+            onClickLabel = if (selecting) toggleLabel else "Open", onLongClickLabel = toggleLabel, onLongClick = { vm.toggle(row.key) },
             onClick = { if (selecting) vm.toggle(row.key) else vm.open(row) }).semantics(mergeDescendants = true) {
                 // This replaces the state a checkbox would announce, so it says that as well.
                 val state = if (selecting) (if (chosen) "Selected" else "Not selected") else if (open) "Open" else null
                 listOfNotNull(state, if (row.unread) "Unread" else null).let { if (it.isNotEmpty()) stateDescription = it.joinToString() }
-                if (open) selected = true
-                if (selecting) { role = Role.Checkbox; toggleableState = ToggleableState(chosen) }
+                if (selecting) {
+                    role = Role.Checkbox
+                    toggleableState = ToggleableState(chosen)
+                } else if (open) selected = true
                 customActions = listOf(
-                    CustomAccessibilityAction(if (chosen) "Deselect" else "Select") { vm.toggle(row.key); true },
+                    CustomAccessibilityAction(toggleLabel) { vm.toggle(row.key); true },
                     CustomAccessibilityAction("Archive") { vm.act(target, Mutation.archive); true },
                     CustomAccessibilityAction("Move to Trash") { vm.act(target, Mutation.trash); true },
                     CustomAccessibilityAction(if (row.unread) "Mark read" else "Mark unread") { vm.act(target, Mutation.read(row.unread)); true },

@@ -63,6 +63,7 @@ internal class Engine internal constructor(
     }
 
     private val codec = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
+    private val deliveryCodec = Json { encodeDefaults = true } // Include origin even when it is null.
     private val sequence = AtomicLong()
     private val closing = AtomicBoolean()
     private val lifetime = ReentrantReadWriteLock()
@@ -245,9 +246,17 @@ internal class Engine internal constructor(
             throw MailError("wrongAccount")
         if (it.revision != draft.revision) throw MailError("conflict")
     }
-    /** The store copies the original reply binding, or detaches a retired draft. */
-    suspend fun recoverDraft(draft: Draft, sender: String) = request<Draft>("recoverDraft", edits) {
+    /** The store detaches retired drafts. Only discard Undo supplies delivery options for the new copy. */
+    suspend fun recoverDraft(
+        draft: Draft, sender: String, recoveryId: String? = null, restoreDelivery: TrackingSettings? = null,
+    ) = request<Draft>("recoverDraft", edits) {
         put("draft", codec.encodeToJsonElement(draft)); put("sender", sender)
+        if (recoveryId != null) put("recoveryId", recoveryId)
+        if (restoreDelivery != null) {
+            if (restoreDelivery.accountId != draft.accountId) throw MailError("wrongAccount")
+            if (recoveryId.isNullOrBlank()) throw MailError("invalid")
+            put("restoreDelivery", deliveryCodec.encodeToJsonElement(restoreDelivery))
+        }
     }.also {
         if (it.accountId != draft.accountId || it.threadId != null && it.threadId != draft.threadId) throw MailError("wrongAccount")
         if (it.id.isBlank() || it.id == draft.id || it != draft.copy(id = it.id, threadId = it.threadId,

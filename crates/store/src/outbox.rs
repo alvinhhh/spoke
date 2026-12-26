@@ -3,7 +3,7 @@
 //! A Message-ID stands for one exact content of a draft, so proof that it was sent never consumes
 //! a later edit. Work handed out carries a claim. When the owner of a claim disappears nobody knows
 //! what was done, and that is what gets recorded: such a send waits for proof or for a person.
-mod address;
+pub(crate) mod address;
 mod checks;
 mod drafts;
 mod evidence;
@@ -167,6 +167,7 @@ pub struct Reminder {
 /// mailbox alone, so every claim found here belongs to a process that is gone.
 pub(super) fn migrate_and_recover(db: &Connection, account: &Account) -> Result<()> {
     let tx = db.unchecked_transaction()?;
+    tx.execute_batch(include_str!("outbox/reminder_schedule.sql"))?;
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS draft_references ON drafts(remote,id) WHERE remote IS NOT NULL",
     )?;
@@ -483,10 +484,20 @@ impl Mailbox {
         let internet_id = evidence::previous(&tx, d)?.unwrap_or_else(evidence::message_id);
         evidence::prepare(&tx, &internet_id, d, &address::all_own(&self.account))?;
         tracking::capture(&tx, &d.id, &internet_id)?;
+        // Replaying the original draft must keep any Later choice made after delivery.
+        let remind_at = tx
+            .query_row(
+                "SELECT r.due FROM reminders r JOIN reminder_schedule s USING(parent)
+                 WHERE r.draft=?1 AND r.parent=?2 AND s.original_due=?3",
+                params![d.id, internet_id, d.remind_at],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .or(d.remind_at);
         // Another client may have sent the same content too. There is one reminder for both.
         tx.execute(
             "UPDATE attempts SET remind_at=?1 WHERE draft=?2 AND revision=?3",
-            params![d.remind_at, d.id, d.revision],
+            params![remind_at, d.id, d.revision],
         )?;
         tx.execute(
             "INSERT INTO outbox(id,tid,subject,due,state,internet_id,payload,created,owner) VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8)",
@@ -507,7 +518,7 @@ impl Mailbox {
         {
             // Only a fresh scheduling choice can rearm a dismissed follow-up.
             // Replayed delivery evidence and an unchanged date must leave it dismissed.
-            if let Some(next) = d.remind_at {
+            if let Some(next) = remind_at {
                 tx.execute(
                     "UPDATE reminders SET state='active' WHERE draft=?1 AND parent=?2
                         AND state='dismissed' AND due<>?3",
@@ -1166,10 +1177,47 @@ impl Mailbox {
         }
         Ok(found)
     }
+    /// Link a synthetic Sent message to the normal reply and reminder logic.
+    /// This creates no outbox work or local draft.
+    pub fn sample_follow_up(&self, id: &str, due: i64) -> Result<()> {
+        if !self.account.sample {
+            return Err(Error::Invalid);
+        }
+        let sent = self.message(id)?;
+        if sent.folder != "sent"
+            || sent.internet_id.is_empty()
+            || sent.from != self.account.email
+            || sent.to.is_empty()
+            || due <= sent.at
+        {
+            return Err(Error::Invalid);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let local_id = evidence::message_id();
+        tx.execute(
+            "INSERT INTO attempts(internet_id,draft,revision,tid,participants,remind_at,started)
+             VALUES(?1,?2,1,?3,?4,?5,?6)",
+            params![
+                local_id,
+                format!("sample-{id}"),
+                sent.thread_id,
+                json(&sent.to)?,
+                due,
+                sent.at
+            ],
+        )?;
+        let attempt = evidence::attempt(&tx, &local_id)?.ok_or(Error::Invalid)?;
+        evidence::sent_copy(&tx, &self.account, &attempt, &sent)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn reminders(&self) -> Result<Vec<Reminder>> {
         Ok(self
             .db
-            .prepare("SELECT draft,tid,due,state FROM reminders ORDER BY due")?
+            .prepare("SELECT r.draft,r.tid,r.due,
+                      CASE WHEN e.kind='dismiss' AND r.state='active' THEN 'dismissed' ELSE r.state END
+                      FROM reminders r LEFT JOIN follow_up_edits e USING(draft,parent) ORDER BY r.due,r.draft")?
             .query_map([], |r| {
                 Ok(Reminder {
                     draft_id: r.get(0)?,

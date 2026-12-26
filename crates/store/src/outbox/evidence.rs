@@ -441,9 +441,17 @@ pub(super) fn deliver(
     }
     // One reminder per draft. It follows the newest version that went out, and the last time it did.
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM attempts WHERE draft=?1 AND (revision>?2 OR revision=?2 AND sent_at>?3)
-            AND sent_at IS NOT NULL)",
-        params![a.draft, a.revision, at],
+        // Prefer the provider clock over an estimate at the same time.
+        // Equal copies must have one stable winner, independent of sync order.
+        "SELECT EXISTS(SELECT 1 FROM attempts WHERE draft=?1 AND sent_at IS NOT NULL
+            AND (revision,sent_at,confirmed,internet_id) > (?2,?3,?4,?5))",
+        params![
+            a.draft,
+            a.revision,
+            at,
+            copy.is_some() || a.confirmed,
+            a.internet_id
+        ],
         |r| r.get(0),
     )? {
         return Ok(());
@@ -452,6 +460,29 @@ pub(super) fn deliver(
         db.execute("DELETE FROM reminders WHERE draft=?1", [&a.draft])?;
         return Ok(());
     };
+    // A second Sent item can move the reminder to a different conversation.
+    // Keep the user's edit only when the revision, content and sender match.
+    let equivalent: Option<String> = db
+        .prepare_cached(
+            "SELECT r.parent FROM reminders r
+         JOIN attempts prev ON prev.internet_id=r.parent
+         JOIN attempt_content original ON original.internet_id=r.parent
+         JOIN attempt_content current ON current.internet_id=?2
+         WHERE r.draft=?1 AND prev.draft=r.draft AND r.parent<>?2 AND prev.revision=?3
+         AND r.due=?4 AND current.content=original.content
+         AND current.sender=original.sender COLLATE NOCASE",
+        )?
+        .query_row(params![a.draft, a.internet_id, a.revision, due], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if let Some(previous) = &equivalent {
+        db.execute(
+            "UPDATE follow_up_edits SET parent=?1 WHERE draft=?2 AND parent=?3",
+            params![a.internet_id, a.draft, previous],
+        )?;
+        crate::alerts::move_receipts(db, &a.draft, previous, &a.internet_id)?;
+    }
     // Compare with the time of the send, not the order in which messages
     // arrived here. Sent metadata can change when a placeholder is filled.
     let recheck = copy.is_some()
@@ -466,8 +497,10 @@ pub(super) fn deliver(
     db.execute(
         "INSERT INTO reminders(draft,tid,parent,sent_at,due,participants,state) VALUES(?1,?2,?3,?4,?5,?6,'active')
         ON CONFLICT(draft) DO UPDATE SET tid=excluded.tid,parent=excluded.parent,sent_at=excluded.sent_at,due=excluded.due,participants=excluded.participants,
-        state=CASE WHEN reminders.parent<>excluded.parent OR (reminders.state='answered' AND ?7) THEN 'active' ELSE reminders.state END",
-        params![a.draft, tid, a.internet_id, at, due, json(&a.participants)?, recheck],
+        state=CASE WHEN ?8 AND reminders.state='dismissed' THEN 'dismissed'
+                   WHEN reminders.parent<>excluded.parent OR (reminders.state='answered' AND ?7) THEN 'active'
+                   ELSE reminders.state END",
+        params![a.draft, tid, a.internet_id, at, due, json(&a.participants)?, recheck, equivalent.is_some()],
     )?;
     if answered {
         db.execute(

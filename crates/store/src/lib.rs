@@ -6,6 +6,7 @@ pub mod alerts;
 mod benchmark;
 #[cfg(any(windows, test))]
 mod checkpoint;
+mod follow_up;
 mod mail;
 mod operations;
 mod outbox;
@@ -17,6 +18,7 @@ mod readers;
 pub mod rules;
 pub mod tracking;
 
+pub use follow_up::{FollowUp, FollowUpChange};
 pub use mail::{AttachmentInfo, ReaderMessage, Row};
 pub use operations::Pending;
 pub use outbox::{
@@ -24,7 +26,9 @@ pub use outbox::{
     ReplyHeaderCheck, SendOutcome, SenderOptions, UncertainSend,
 };
 pub use overview::{DraftRow, OpenedThreadDraft, OtherReply};
-pub use query::{Filter, MatchField, MatchRange, SearchField, SearchMatch, View};
+pub use query::{
+    ContactContext, ContactThread, Filter, MatchField, MatchRange, SearchField, SearchMatch, View,
+};
 use rand::TryRngCore;
 pub use readers::{InboxRead, InboxReaders, Matches};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -173,6 +177,7 @@ fn wal_progress(db: &Connection) -> Option<(u32, u32)> {
 
 fn apply_schema(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("schema.sql"))?;
+    db.execute_batch(include_str!("follow_up.sql"))?;
     // A constant default leaves existing mail in place. Readers derive old
     // previews on demand until the message is next synced.
     if !db.query_row(

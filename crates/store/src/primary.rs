@@ -180,6 +180,9 @@ impl Store {
         } else if profile.email != next.email {
             return Err(Error::Storage);
         }
+        if let Some(readers) = &self.readers {
+            readers.change_addresses(&self.mailbox(id)?.account)?;
+        }
         // The journal and the active account now agree. A temporary catalog
         // write failure can wait for the next open without blocking other accounts.
         let _ = self.mirror_primary(id);
@@ -274,6 +277,44 @@ mod tests {
         assert!(!m.sent_copy(&mail).unwrap());
         mail.account_id = "personal".into();
         assert_eq!(m.sent_copy(&mail), Err(Error::WrongAccount));
+    }
+
+    #[test]
+    fn existing_contact_reader_tracks_a_new_primary_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = seeded(dir.path());
+        let readers = store.inbox_readers().unwrap();
+        let contact = || {
+            readers
+                .threads()
+                .unwrap()
+                .contact_context("work", "notice")
+                .unwrap()
+        };
+        store
+            .mailbox_mut("work")
+            .unwrap()
+            .apply(
+                &spoke_model::Page {
+                    messages: vec![spoke_model::Message {
+                        account_id: "work".into(),
+                        thread_id: "notice".into(),
+                        id: "message".into(),
+                        internet_id: "notice@studio.example".into(),
+                        from: NEW.into(),
+                        to: vec![OLD.into()],
+                        folder: "inbox".into(),
+                        at: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(contact().unwrap().email, NEW);
+        store.change_primary("work", OLD, NEW).unwrap();
+        assert!(contact().is_none());
     }
 
     #[test]

@@ -38,9 +38,11 @@ fn open_store(dir: &tempfile::TempDir) -> Result<Store> {
 
 fn queue_follow_up(m: &mut Mailbox) -> Result<crate::Delivery> {
     m.set_reminder_alerts(true)?;
-    receive(m, incoming("original", 90))?;
+    let mut original = incoming("original", 90);
+    original.account_id = m.account.id.clone();
+    receive(m, original)?;
     let draft = Draft {
-        account_id: "work".into(),
+        account_id: m.account.id.clone(),
         id: "follow-up".into(),
         thread_id: Some("quote".into()),
         to: RECIPIENT.into(),
@@ -67,6 +69,125 @@ fn sent(m: &mut Mailbox, job: &crate::Delivery, at: i64, thread: &str) -> Result
             ..incoming("copy", at)
         },
     )
+}
+
+fn edit_during_post(m: &mut Mailbox, due: Option<i64>) -> Result<(String, String, String)> {
+    let job = queue_follow_up(m)?;
+    m.settle(&job, SendOutcome::Submitted)?;
+    let alert = m.reminder_alert(205)?;
+    assert!(alert.notify);
+    let item = m.thread_follow_ups("quote")?.pop().unwrap();
+    let edit = m.change_follow_up("quote", &item.draft_id, &item.revision, due, 210)?;
+    Ok((
+        alert.id.unwrap(),
+        alert.revision.unwrap(),
+        edit.receipt.unwrap(),
+    ))
+}
+
+#[test]
+fn a_post_accepted_during_done_or_later_counts_only_on_undo() -> Result<()> {
+    for due in [None, Some(500)] {
+        for read_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = open_store(&dir)?;
+            let m = store.mailbox_mut("work")?;
+            let (id, revision, receipt) = edit_during_post(m, due)?;
+            if read_first {
+                for _ in 0..3 {
+                    assert!(m.reminder_alert(210)?.id.is_none());
+                }
+                assert_eq!(m.get::<Delivery>(KEY)?.unwrap().pending.len(), 1);
+            }
+            assert_eq!(
+                m.acknowledge_reminder_alert(&id, &revision, 211),
+                Err(Error::Conflict)
+            );
+            assert!(m.reminder_alert(211)?.id.is_none());
+            m.undo_follow_up(&receipt, 212)?;
+            let restored = m.reminder_alert(212)?;
+            assert!(restored.id.is_some() && !restored.notify);
+            assert!(m.get::<Delivery>(KEY)?.unwrap().pending.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_delivery_cannot_cover_a_new_date_or_another_draft() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open_store(&dir)?;
+    let m = store.mailbox_mut("work")?;
+    let (id, revision, _) = edit_during_post(m, Some(215))?;
+    assert!(m.reminder_alert(210)?.id.is_none());
+    let job = new_conversation(m)?;
+    m.settle(&job, SendOutcome::Submitted)?;
+    sent(m, &job, 111, "other")?;
+    let other = m.reminder_alert(211)?;
+    assert!(other.notify);
+    assert_eq!(
+        m.acknowledge_reminder_alert(&id, &revision, 212),
+        Err(Error::Conflict)
+    );
+    assert!(m.reminder_alert(212)?.notify);
+    m.acknowledge_reminder_alert(&other.id.unwrap(), &other.revision.unwrap(), 213)?;
+    assert!(!m.reminder_alert(214)?.notify);
+    assert!(m.reminder_alert(215)?.notify);
+    Ok(())
+}
+
+#[test]
+fn pending_posts_require_both_tokens_in_the_same_enabled_mailbox() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open_store(&dir)?;
+    let mut account = store.mailbox("work")?.account.clone();
+    account.id = "other".into();
+    account.email = "other@paper.example".into();
+    store.register(account)?;
+    let (id, revision, receipt) = edit_during_post(store.mailbox_mut("work")?, None)?;
+    let (other_id, other_revision, own) = edit_during_post(store.mailbox_mut("other")?, None)?;
+    let other = store.mailbox("other")?;
+    for (post, rev) in [
+        (&id, &revision),
+        (&other_id, &revision),
+        (&id, &other_revision),
+    ] {
+        assert_eq!(
+            other.acknowledge_reminder_alert(post, rev, 211),
+            Err(Error::Conflict)
+        );
+    }
+    other.undo_follow_up(&own, 212)?;
+    assert!(other.reminder_alert(212)?.notify);
+
+    let work = store.mailbox("work")?;
+    assert!(work.reminder_alert(210)?.id.is_none());
+    work.set_reminder_alerts(false)?;
+    work.set_reminder_alerts(true)?;
+    assert_eq!(
+        work.acknowledge_reminder_alert(&id, &revision, 211),
+        Err(Error::Conflict)
+    );
+    work.undo_follow_up(&receipt, 212)?;
+    assert!(work.reminder_alert(212)?.notify);
+    Ok(())
+}
+
+#[test]
+fn expired_edits_drop_pending_posts_even_when_the_group_stays_empty() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open_store(&dir)?;
+    let m = store.mailbox_mut("work")?;
+    let (id, revision, _) = edit_during_post(m, None)?;
+    assert!(m.reminder_alert(239)?.id.is_none());
+    assert_eq!(m.get::<Delivery>(KEY)?.unwrap().pending.len(), 1);
+    assert_eq!(
+        m.acknowledge_reminder_alert(&id, &revision, 240),
+        Err(Error::Conflict)
+    );
+    let state = m.get::<Delivery>(KEY)?.unwrap();
+    assert!(state.pending.is_empty() && state.delivered.is_empty());
+    Ok(())
 }
 
 #[test]

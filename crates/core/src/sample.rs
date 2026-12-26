@@ -6,6 +6,7 @@ pub fn install(store: &mut Store, now: i64) -> Result<Vec<Account>> {
         serde_json::from_str(include_str!("../../../fixtures/accounts.json"))?;
     let mut messages: Vec<Message> =
         serde_json::from_str(include_str!("../../../fixtures/messages.json"))?;
+    let mut fresh = vec![];
     for account in &accounts {
         store.register(account.clone())?;
         let m = store.mailbox_mut(&account.id)?;
@@ -27,8 +28,18 @@ pub fn install(store: &mut Store, now: i64) -> Result<Vec<Account>> {
             page.messages.push(mail.clone());
         }
         m.apply(&page, Some(("seeded", "true")))?;
+        fresh.push(account.id.as_str());
     }
     upgrade(store)?;
+    // Use the Sent copies already in the inbox fixture. Reopening sample
+    // mail must never reset a date or bring back a completed follow-up.
+    for (account, id, hours) in [("work", "w4", 3), ("personal", "ex3", 24)] {
+        if fresh.contains(&account) {
+            store
+                .mailbox(account)?
+                .sample_follow_up(id, now + hours * 3600)?;
+        }
+    }
     Ok(store.accounts())
 }
 

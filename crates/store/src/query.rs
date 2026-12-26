@@ -1,8 +1,11 @@
 use super::*;
 
+mod contact;
 mod excerpt;
+mod follow_up;
 #[cfg(test)]
 mod tests;
+pub use contact::{ContactContext, ContactThread};
 pub use excerpt::{MatchField, MatchRange, SearchMatch};
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
@@ -26,6 +29,7 @@ pub enum View {
     Waiting,
     Newsletters,
     Reminders,
+    FollowUps,
     Archive,
     Unread,
     Spam,
@@ -341,20 +345,27 @@ impl Mailbox {
         let mut values: Vec<Value> = vec![mail::PREVIEW_VERSION.into()];
         let view = if filter.is_none() { view } else { View::All };
         sql.push_str(match view {
-            View::Inbox=>{values.push(now.into());"t.inbox=1 AND t.snooze<=?"},
-            View::All=>"1",
-            View::Snoozed=>{values.push(now.into());"t.snooze>?"},
-            View::Starred=>"t.starred=1",
-            View::Unread=>"t.unread=1",
-            View::Sent=>"t.sent=1",
-            View::Trash=>"t.trash=1",
-            View::Spam=>"m.folder='spam'",
-            View::Archive=>"m.folder='archive'",
-            View::Reminders=>{values.push(now.into());"EXISTS(SELECT 1 FROM reminders r WHERE r.tid=t.tid AND r.state='active' AND r.due<=?)"},
-            View::Important=>"coalesce(t.corrected,t.category)='important'",
-            View::Newsletters=>"coalesce(t.corrected,t.category)='newsletters'",
-            View::NeedsReply=>"coalesce(t.corrected,t.category)='needsReply'",
-            View::Waiting=>"coalesce(t.corrected,t.category)='waiting'",
+            View::Inbox => {
+                values.push(now.into());
+                "t.inbox=1 AND t.snooze<=?"
+            }
+            View::All => "1",
+            View::Snoozed => {
+                values.push(now.into());
+                "t.snooze>?"
+            }
+            View::Starred => "t.starred=1",
+            View::Unread => "t.unread=1",
+            View::Sent => "t.sent=1",
+            View::Trash => "t.trash=1",
+            View::Spam => "m.folder='spam'",
+            View::Archive => "m.folder='archive'",
+            View::Reminders => return self.list_follow_ups(Some(now), limit),
+            View::FollowUps => return self.list_follow_ups(None, limit),
+            View::Important => "coalesce(t.corrected,t.category)='important'",
+            View::Newsletters => "coalesce(t.corrected,t.category)='newsletters'",
+            View::NeedsReply => "coalesce(t.corrected,t.category)='needsReply'",
+            View::Waiting => "coalesce(t.corrected,t.category)='waiting'",
         });
         if let Some(f) = filter {
             sql.push_str(" AND t.tid IN (SELECT messages.tid FROM ");
@@ -403,6 +414,7 @@ impl Mailbox {
             folder: r.get(11)?,
             has_draft: r.get(12)?,
             search_match: None,
+            follow_up: None,
         })
     }
 

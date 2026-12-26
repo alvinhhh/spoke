@@ -332,6 +332,7 @@ impl Engine {
         let clock = now();
         for m in store.iter() {
             m.prune_images(clock)?;
+            m.expire_follow_ups(clock)?;
         }
         let _ = pairing::Service::finish_removal(&mut store);
         let readers = store.inbox_readers()?;
@@ -554,6 +555,13 @@ impl Engine {
             Chatgpt { command } => return self.chatgpt.execute(self, command, &cancel),
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Handoff { command } => return self.handoff.execute(self, command, &cancel),
+            InboxCounts { account_id } => {
+                let reader = self.readers.pages()?;
+                check(&cancel)?;
+                let counts = reader.inbox_counts(account_id.as_deref(), now())?;
+                check(&cancel)?;
+                return value(&counts);
+            }
             List {
                 account_id,
                 view,
@@ -594,6 +602,26 @@ impl Engine {
                 #[cfg(feature = "benchmark")]
                 let page = benchmark::list_times(page, requested, acquired);
                 return Ok(page);
+            }
+            ContactContext {
+                account_id,
+                thread_id,
+            } => {
+                let reader = self.readers.threads()?;
+                check(&cancel)?;
+                let contact = reader.contact_context(&account_id, &thread_id)?;
+                check(&cancel)?;
+                return value(&contact);
+            }
+            FollowUp {
+                account_id,
+                command: request::FollowUpCommand::List { thread_id },
+            } => {
+                let reader = self.readers.threads()?;
+                check(&cancel)?;
+                let items = reader.thread_follow_ups(&account_id, &thread_id)?;
+                check(&cancel)?;
+                return value(&items);
             }
             Thread {
                 account_id,
@@ -1066,6 +1094,39 @@ impl Engine {
                             .acknowledge_reminder_alert(&id, &revision, clock)?;
                     }
                 }
+            }
+            FollowUp {
+                account_id,
+                command,
+            } => {
+                use request::FollowUpCommand::*;
+                let mailbox = state.store.mailbox(&account_id)?;
+                let change = match command {
+                    List { .. } => unreachable!("read on the thread connection"),
+                    Dismiss {
+                        thread_id,
+                        draft_id,
+                        revision,
+                    } => mailbox.change_follow_up(&thread_id, &draft_id, &revision, None, clock)?,
+                    Reschedule {
+                        thread_id,
+                        draft_id,
+                        revision,
+                        due,
+                    } => mailbox.change_follow_up(
+                        &thread_id,
+                        &draft_id,
+                        &revision,
+                        Some(due),
+                        clock,
+                    )?,
+                    Undo { receipt } => mailbox.undo_follow_up(&receipt, clock)?,
+                };
+                state.changed(vec![ThreadKey {
+                    account_id,
+                    thread_id: change.thread_id.clone(),
+                }]);
+                return value(&change);
             }
             Reminders { account_id } => {
                 return value(&state.store.mailbox(&account_id)?.reminders()?);

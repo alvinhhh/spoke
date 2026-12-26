@@ -62,6 +62,20 @@ fn thread_inbox_and_search_read_committed_mail_while_writer_holds_state() {
         });
         ready.recv().unwrap();
         let messages = app.execute(quote()).unwrap();
+        let contact = app
+            .execute(Request::ContactContext {
+                account_id: "work".into(),
+                thread_id: "quote".into(),
+            })
+            .unwrap();
+        let reminders = app
+            .execute(Request::FollowUp {
+                account_id: "personal".into(),
+                command: request::FollowUpCommand::List {
+                    thread_id: "cake".into(),
+                },
+            })
+            .unwrap();
         let original = app
             .execute(Request::ReplySource {
                 account_id: "work".into(),
@@ -90,6 +104,16 @@ fn thread_inbox_and_search_read_committed_mail_while_writer_holds_state() {
         release.send(()).expect("reads stalled behind the writer");
 
         assert_eq!(messages[1]["id"], "q2");
+        assert_eq!(contact["email"], "maya@paper.example");
+        assert_eq!(contact["recent"].as_array().unwrap().len(), 2);
+        assert!(
+            contact["recent"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| matches!(entry["threadId"].as_str(), Some("proof-times" | "red-ink")))
+        );
+        assert_eq!(reminders.as_array().unwrap().len(), 1);
         assert_eq!(original["message"], conversation["messages"][0]);
         assert_eq!(conversation["messages"][1]["id"], "q1");
         assert_eq!(conversation["more"], false);

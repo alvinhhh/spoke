@@ -28,6 +28,44 @@ pub struct Matches {
     pub offline: bool,
 }
 
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxCounts {
+    inbox: i64,
+    important: i64,
+    needs_reply: i64,
+    waiting: i64,
+    newsletters: i64,
+    incomplete: bool,
+}
+
+impl InboxCounts {
+    fn add_mailbox(&mut self, mailbox: &Mailbox, clock: i64) -> Result<()> {
+        let tx = mailbox.db.unchecked_transaction()?;
+        self.incomplete |= mailbox.status()?.0;
+        // As in list_inner, snooze affects only Inbox. Category views span folders.
+        tx.prepare_cached(
+            "SELECT count(*) FILTER (WHERE inbox=1 AND snooze<=?1),
+                    count(*) FILTER (WHERE group_name='important'),
+                    count(*) FILTER (WHERE group_name='needsReply'),
+                    count(*) FILTER (WHERE group_name='waiting'),
+                    count(*) FILTER (WHERE group_name='newsletters')
+             FROM (SELECT inbox,snooze,coalesce(corrected,category) AS group_name
+                   FROM threads WHERE unread=1)",
+        )?
+        .query_row([clock], |row| {
+            self.inbox += row.get::<_, i64>(0)?;
+            self.important += row.get::<_, i64>(1)?;
+            self.needs_reply += row.get::<_, i64>(2)?;
+            self.waiting += row.get::<_, i64>(3)?;
+            self.newsletters += row.get::<_, i64>(4)?;
+            Ok(())
+        })?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 impl Store {
     /// Only interactive clients need the extra database handles. Keep the
     /// handles out of recovery, schema upgrades and headless store tools.
@@ -70,8 +108,8 @@ pub(super) fn read_pair(
 ) -> Result<[Mailbox; 2]> {
     let open = || -> Result<Mailbox> {
         let db = connect(path, key, true)?;
-        // The queries use only id and sample. Don't retain a second copy of
-        // the profile, aliases or signature after an edit.
+        // Page reads need no addresses. The contact query uses the thread
+        // connection to exclude the mailbox's own addresses.
         let account = Account {
             id: account.id.clone(),
             sample: account.sample,
@@ -89,7 +127,10 @@ pub(super) fn read_pair(
             generation: generation.to_owned(),
         })
     };
-    Ok([open()?, open()?])
+    let mut thread = open()?;
+    thread.account.email.clone_from(&account.email);
+    thread.account.aliases.clone_from(&account.aliases);
+    Ok([open()?, thread])
 }
 
 impl InboxReaders {
@@ -103,6 +144,18 @@ impl InboxReaders {
         Ok(InboxRead {
             boxes: self.0.threads.lock().map_err(|_| Error::Storage)?,
         })
+    }
+
+    pub(super) fn change_addresses(&self, account: &Account) -> Result<()> {
+        let mut thread = self.threads()?;
+        let current = &mut thread
+            .boxes
+            .get_mut(&account.id)
+            .ok_or(Error::WrongAccount)?
+            .account;
+        current.email.clone_from(&account.email);
+        current.aliases.clone_from(&account.aliases);
+        Ok(())
     }
 
     // Only registration and removal take both locks, always in this order.
@@ -131,6 +184,14 @@ impl InboxRead<'_> {
         self.boxes.get(id).ok_or(Error::WrongAccount)
     }
 
+    pub fn contact_context(&self, id: &str, thread: &str) -> Result<Option<ContactContext>> {
+        self.mailbox(id)?.contact_context(thread)
+    }
+
+    pub fn thread_follow_ups(&self, id: &str, thread: &str) -> Result<Vec<FollowUp>> {
+        self.mailbox(id)?.thread_follow_ups(thread)
+    }
+
     pub fn thread(&self, id: &str, thread: &str) -> Result<Vec<ReaderMessage>> {
         let m = self.mailbox(id)?;
         // Payloads and file versions must describe the very same messages.
@@ -157,6 +218,18 @@ impl InboxRead<'_> {
         before: Option<&str>,
     ) -> Result<(Vec<ReaderMessage>, bool)> {
         self.mailbox(id)?.reply_conversation(thread, draft, before)
+    }
+
+    pub fn inbox_counts(&self, id: Option<&str>, clock: i64) -> Result<InboxCounts> {
+        let mut counts = InboxCounts::default();
+        if let Some(id) = id {
+            counts.add_mailbox(self.mailbox(id)?, clock)?;
+        } else {
+            for mailbox in self.boxes.values() {
+                counts.add_mailbox(mailbox, clock)?;
+            }
+        }
+        Ok(counts)
     }
 
     pub fn list(
@@ -228,8 +301,16 @@ impl InboxRead<'_> {
                 tx.commit()?;
             }
         }
+        // Match each mailbox's ordering before applying the global offset.
+        let by_due = view == View::FollowUps && filter.is_none();
         matches.rows.sort_unstable_by(|a, b| {
-            b.at.cmp(&a.at)
+            let order = if by_due {
+                let due = |row: &Row| row.follow_up.as_ref().map(|f| f.due);
+                due(a).cmp(&due(b))
+            } else {
+                b.at.cmp(&a.at)
+            };
+            order
                 .then_with(|| a.account_id.cmp(&b.account_id))
                 .then_with(|| a.thread_id.cmp(&b.thread_id))
         });
@@ -305,6 +386,175 @@ mod tests {
         assert_eq!(page.get::<i64>("marker").unwrap(), Some(1));
         snapshot.commit().unwrap();
         assert_eq!(page.get::<i64>("marker").unwrap(), Some(2));
+    }
+
+    #[test]
+    fn inbox_counts_match_unread_rows_by_account_and_at_snooze_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Store::open(dir.path(), &[13; 32]).unwrap();
+        let readers = app.inbox_readers().unwrap();
+        assert_eq!(
+            serde_json::to_value(readers.pages().unwrap().inbox_counts(None, 0).unwrap()).unwrap(),
+            serde_json::json!({"inbox":0,"important":0,"needsReply":0,"waiting":0,
+                               "newsletters":0,"incomplete":false})
+        );
+        let accounts: Vec<Account> =
+            serde_json::from_str(include_str!("../../../fixtures/accounts.json")).unwrap();
+        for account in accounts {
+            let id = account.id.clone();
+            app.register(account).unwrap();
+            let m = app.mailbox_mut(&id).unwrap();
+            let mail = |uid: &str, tid: &str, folder: &str| spoke_model::Message {
+                account_id: id.clone(),
+                id: uid.into(),
+                thread_id: tid.into(),
+                internet_id: format!("{uid}@example.test"),
+                from: "sender@example.test".into(),
+                folder: folder.into(),
+                unread: tid != "read",
+                at: 1,
+                ..Default::default()
+            };
+            m.apply(
+                &spoke_model::Page {
+                    messages: vec![
+                        mail("first", "a", "inbox"),
+                        mail("second", "a", "inbox"),
+                        mail("archived", "b", "archive"),
+                        mail("read", "read", "inbox"),
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            m.db.execute_batch(
+                "UPDATE threads SET category='important';
+                 UPDATE threads SET snooze=10 WHERE tid='a';",
+            )
+            .unwrap();
+            if id == "work" {
+                m.correct("a", Some("needsReply")).unwrap();
+                m.correct("b", Some("waiting")).unwrap();
+            } else {
+                m.correct("b", Some("newsletters")).unwrap();
+            }
+            m.set("incomplete", &(id == "work")).unwrap();
+        }
+        let pages = readers.pages().unwrap();
+        assert!(matches!(
+            pages.inbox_counts(Some("missing"), 10),
+            Err(Error::WrongAccount)
+        ));
+        for id in [Some("work"), Some("personal"), None] {
+            for clock in [9, 10] {
+                let counts = serde_json::to_value(pages.inbox_counts(id, clock).unwrap()).unwrap();
+                for view in [
+                    View::Inbox,
+                    View::Important,
+                    View::NeedsReply,
+                    View::Waiting,
+                    View::Newsletters,
+                ] {
+                    let list = pages
+                        .list(id, view, "", clock, 0..20, Arc::default())
+                        .unwrap();
+                    assert!(!list.more);
+                    let key = serde_json::to_value(view).unwrap();
+                    let unread = list.rows.iter().filter(|row| row.unread).count();
+                    assert_eq!(
+                        counts[key.as_str().unwrap()],
+                        unread,
+                        "{id:?} {view:?} {clock}"
+                    );
+                    assert_eq!(counts["incomplete"], list.incomplete);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn follow_up_pages_order_by_deadline_account_and_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Store::open(dir.path(), &[13; 32]).unwrap();
+        let accounts: Vec<Account> =
+            serde_json::from_str(include_str!("../../../fixtures/accounts.json")).unwrap();
+        for account in accounts {
+            let id = account.id.clone();
+            let sent = |uid: &str, tid: &str, at, to: &[&str]| spoke_model::Message {
+                account_id: id.clone(),
+                id: uid.into(),
+                thread_id: tid.into(),
+                internet_id: format!("{uid}@example.test"),
+                from: account.email.clone(),
+                to: to.iter().map(|s| s.to_string()).collect(),
+                cc: vec!["copy@example.test".into()],
+                bcc: vec!["blind@example.test".into()],
+                at,
+                folder: "sent".into(),
+                ..Default::default()
+            };
+            let page = spoke_model::Page {
+                messages: vec![
+                    sent("first", "a", 1, &["one@example.test", "two@example.test"]),
+                    sent("later", "a", 2, &["later@example.test"]),
+                    sent("blank", "b", 3, &[]),
+                    sent("future", "c", 4, &[]),
+                ],
+                ..Default::default()
+            };
+            app.register(account).unwrap();
+            let m = app.mailbox_mut(&id).unwrap();
+            m.apply(&page, None).unwrap();
+            m.db.execute_batch(
+                "INSERT INTO reminders(draft,tid,parent,sent_at,due,participants,state) VALUES
+                 ('z','a','later@example.test',2,10,'[]','active'),
+                 ('a','a','first@example.test',1,10,'[]','active'),
+                 ('next','a','later@example.test',2,20,'[]','active'),
+                 ('b','b','blank@example.test',3,10,'[\"guess@example.test\"]','active'),
+                 ('c','c','future@example.test',4,20,'[]','active')",
+            )
+            .unwrap();
+        }
+        let readers = app.inbox_readers().unwrap();
+        let pages = readers.pages().unwrap();
+        let list = |view, range| {
+            pages
+                .list(None, view, "", 10, range, Arc::default())
+                .unwrap()
+        };
+        assert_eq!(serde_json::to_value(View::FollowUps).unwrap(), "followUps");
+        for (i, key) in [
+            "personal/a",
+            "personal/b",
+            "work/a",
+            "work/b",
+            "personal/c",
+            "work/c",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let page = list(View::FollowUps, i..i + 1);
+            assert_eq!(page.more, i < 5);
+            let row = &page.rows[0];
+            assert_eq!(format!("{}/{}", row.account_id, row.thread_id), key);
+            let f = row.follow_up.as_ref().unwrap();
+            if row.thread_id == "a" {
+                assert_eq!(row.at, 2);
+                assert_eq!(f.draft_id, "a");
+                assert_eq!(f.recipient.as_deref(), Some("one@example.test"));
+                assert_eq!(f.count, 3);
+            } else {
+                assert_eq!(f.recipient, None);
+            }
+        }
+        let due = list(View::Reminders, 0..10).rows;
+        assert_eq!(due.len(), 4);
+        assert_eq!(due[0].thread_id, "b");
+        assert_eq!(due[2].follow_up.as_ref().unwrap().count, 3);
+        let ordinary = serde_json::to_value(&list(View::All, 0..1).rows[0]).unwrap();
+        assert!(ordinary.get("followUp").is_none());
     }
 
     #[test]

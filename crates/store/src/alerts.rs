@@ -1,7 +1,7 @@
 //! Device-local follow-up alerts. A notification represents a group of due
 //! reminders in one mailbox. The OS sees only a random replacement identifier.
 use crate::{Error, Mailbox, Result, random_id};
-use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -29,6 +29,14 @@ struct Entry {
     due: i64,
 }
 
+// The OS may accept a post while Done or Later is still undoable.
+#[derive(Deserialize, Serialize)]
+struct PendingPost {
+    id: String,
+    revision: String,
+    entry: Entry,
+}
+
 // Stored only in this mailbox's encrypted settings. No row means disabled.
 #[derive(Default, Deserialize, Serialize)]
 struct Delivery {
@@ -36,6 +44,40 @@ struct Delivery {
     revision: String,
     due: BTreeSet<Entry>,
     delivered: BTreeSet<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<PendingPost>,
+}
+
+/// Move the existing alert and any in-flight acknowledgment with a verified
+/// copy of the same send. This runs in the transaction that moves the reminder.
+pub(crate) fn move_receipts(db: &Connection, draft: &str, from: &str, to: &str) -> Result<()> {
+    let Some(raw) = db
+        .query_row("SELECT v FROM settings WHERE k=?1", [KEY], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut state: Delivery = crate::parse(&raw)?;
+    let replace = |entry: &mut Entry| {
+        if entry.draft == draft && entry.parent == from {
+            to.clone_into(&mut entry.parent);
+        }
+    };
+    for set in [&mut state.due, &mut state.delivered] {
+        *set = std::mem::take(set)
+            .into_iter()
+            .map(|mut entry| {
+                replace(&mut entry);
+                entry
+            })
+            .collect();
+    }
+    for pending in &mut state.pending {
+        replace(&mut pending.entry);
+    }
+    crate::put_setting(db, KEY, &crate::json(&state)?)
 }
 
 impl Mailbox {
@@ -57,11 +99,14 @@ impl Mailbox {
         // Match the Reminders view. A provider may have accepted a new
         // message without returning a readable thread yet.
         let mut query = self.db.prepare_cached(
-            "SELECT r.draft,r.parent,r.due,t.newest IS NOT NULL
-             FROM reminders r LEFT JOIN threads t ON t.tid=r.tid
-             WHERE r.state='active'",
+            // Retain the delivered identity while Undo could restore the old
+            // date. Only the currently visible date can produce a new banner.
+            "SELECT r.draft,r.parent,r.due,t.newest IS NOT NULL,0
+             FROM active_follow_ups r LEFT JOIN threads t ON t.tid=r.tid
+             UNION ALL
+             SELECT draft,parent,old_due,0,1 FROM follow_up_edits WHERE until_at>?1",
         )?;
-        let entries = query.query_map([], |r| {
+        let entries = query.query_map([now], |r| {
             Ok((
                 Entry {
                     draft: r.get(0)?,
@@ -69,14 +114,19 @@ impl Mailbox {
                     due: r.get(2)?,
                 },
                 r.get::<_, bool>(3)?,
+                r.get::<_, bool>(4)?,
             ))
         })?;
         let mut retained = BTreeSet::new();
         let mut due = BTreeSet::new();
+        let mut undoable = BTreeSet::new();
         for entry in entries {
-            let (key, visible) = entry?;
+            let (key, visible, edited) = entry?;
             if visible && key.due <= now {
                 due.insert(key.clone());
+            }
+            if edited {
+                undoable.insert(key.clone());
             }
             retained.insert(key);
         }
@@ -98,7 +148,22 @@ impl Mailbox {
         }
         let previous = delivery.delivered.len();
         delivery.delivered.retain(|key| retained.contains(key));
+        let pending = delivery.pending.len();
+        delivery
+            .pending
+            .retain(|post| undoable.contains(&post.entry) && !due.contains(&post.entry));
         if due != delivery.due {
+            // Only save entries leaving the group, once per live edit. Never
+            // carry the rest of a stale notification into a new group.
+            for key in delivery.due.intersection(&undoable) {
+                if !due.contains(key) && !delivery.delivered.contains(key) {
+                    delivery.pending.push(PendingPost {
+                        id: delivery.id.clone(),
+                        revision: delivery.revision.clone(),
+                        entry: key.clone(),
+                    });
+                }
+            }
             // A posted ID must never stand for newly due work. A retry after
             // interruption can recognize the same ID already held by the OS.
             if !due.is_subset(&delivery.due) {
@@ -107,7 +172,7 @@ impl Mailbox {
             delivery.revision = random_id();
             delivery.due = due;
             self.set(KEY, &delivery)?;
-        } else if previous != delivery.delivered.len() {
+        } else if previous != delivery.delivered.len() || pending != delivery.pending.len() {
             self.set(KEY, &delivery)?;
         }
         Ok(Some(delivery))
@@ -135,6 +200,19 @@ impl Mailbox {
     pub fn acknowledge_reminder_alert(&self, id: &str, revision: &str, now: i64) -> Result<()> {
         let mut state = self.current_alert(now)?.ok_or(Error::Conflict)?;
         if state.due.is_empty() || id != state.id || revision != state.revision {
+            // The client must withdraw this banner even when its delivery
+            // counts for an old date that Undo can still restore.
+            let pending = state.pending.len();
+            state.pending.retain(|post| {
+                let matches = post.id == id && post.revision == revision;
+                if matches {
+                    state.delivered.insert(post.entry.clone());
+                }
+                !matches
+            });
+            if pending != state.pending.len() {
+                self.set(KEY, &state)?;
+            }
             return Err(Error::Conflict);
         }
         if !state.due.is_subset(&state.delivered) {

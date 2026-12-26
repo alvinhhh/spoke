@@ -30,8 +30,10 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 |---|---|---|
 | accounts | | Account[] (empty shows login) |
 | sample | | Account[] (idempotent, never real sends) |
-| list | accountId?, view? (inbox, all, starred, sent, trash, snoozed, important, needsReply, waiting, newsletters, reminders), query?, limit? (1–200), offset? | Page below. Any nonempty search covers all mail. |
+| list | accountId?, view? (inbox, all, starred, sent, trash, snoozed, important, needsReply, waiting, newsletters, followUps, reminders), query?, limit? (1–200), offset? | Page below. Any nonempty search covers all mail. |
 | thread | accountId, threadId | Message[] oldest first. Files have empty data and matching `attachmentInfo` entries. |
+| inboxCounts | accountId (optional) | Unread conversation totals for the inbox and four groups, plus coverage |
+| contactContext | accountId, threadId | [Contact and thread follow-ups](#contact-and-thread-follow-ups) or null |
 | attachment | accountId, messageId, index, fileVersion | The selected version of one file with base64 data |
 | mutate | keys:ThreadKey[], action:Mutation | Receipt below |
 | snooze | keys:ThreadKey[], until | Receipt |
@@ -57,7 +59,8 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | cancelSend | accountId, draftId, ticket?:String, expectedRevision?:Long | Recover the queued draft before pickup. |
 | sendState | accountId, draftId, ticket:String | State of this exact send or `withdrawn` if missing or replaced. |
 | tick | | null. Process local due work. |
-| reminders | accountId | Local follow-ups with draftId, threadId, due and state |
+| followUp | accountId, action, action-specific fields | [List, dismiss, reschedule or undo](#contact-and-thread-follow-ups) |
+| reminders | accountId | Local follow-ups in all states with draftId, threadId, due and state |
 | dismiss | accountId, draftId | null. Dismiss an active follow-up |
 | reminderAlerts | action, action-specific fields | [Per-mailbox notification decisions](#follow-up-alerts) |
 | changes | since:Long | {version:Long,keys:ThreadKey[],reset:Bool,draftMarkersOnly:Bool}. Refresh lists but keep the open conversation in place when only a reply draft badge changed. A reset, a mixed batch or an absent flag requires the usual refresh. |
@@ -159,6 +162,27 @@ Every outbox item contains `accountId`, `draftId`, `subject`, `due`, `state` and
 `deliveryIssues` with accountId returns drafts with upload problems, uncertain sends and earlier sends for a draft that has been edited. A conflicting draft can be kept as an additional copy with `keepLocal`, or discarded locally with `discard`. Resolve both using accountId and draftId. `retryDraft` retries sync after a transient error. The `missing` state means the provider no longer has the draft. It may have been sent or deleted elsewhere. Advise checking Sent. Keep the local copy editable, even after a restart. Create another copy only when the user explicitly chooses **Upload again** with `retryDraft`. A `rejected` draft remains editable. Another edit may fix it. An `unconfirmed` upload may already have succeeded and gets a lookup before any new write.
 
 Once the provider might have accepted a send, never offer undo. A negative Sent lookup is inconclusive. To return a specific unconfirmed message to editing, warn about duplicate delivery, then pass accountId, draftId, internetId and confirmed=true to `abandon` after explicit confirmation. A later Sent match can still appear as an earlier send. The `submitted` state covers acceptance by the provider or a confirmed match. It does not guarantee receipt.
+
+## Contact and thread follow-ups
+
+`{"op":"inboxCounts"}` returns `{inbox,important,needsReply,waiting,newsletters,incomplete}`. Omit `accountId` to combine mailboxes. Each number counts unread conversations visible in that view without a search. Snoozed mail stays out of the Inbox until it wakes. The group views span folders and honor manual corrections. When `incomplete` is true, counts include only mail already cached on this device.
+
+`{"op":"contactContext","accountId":"work","threadId":"delivery"}` reads cached mail in one account. It returns `{name,email,recent,followUps}` or null if no correspondent qualifies. Spoke uses the latest identifiable sender outside the account, falling back to a To address only in a Sent-only thread. `recent` lists up to five other threads matching that address in From or sent To, newest first, as `{threadId,subject,at,unread}`. `followUps` covers the requested thread only.
+
+With an empty query, `list` view `followUps` shows active threads in due order, including upcoming items. View `reminders` shows only due threads, newest message first. Each row carries the earliest active `followUp` as `{draftId,revision,due,recipient,count}`. `count` includes all active follow-ups in the thread. `recipient` is the first To entry from a single matching Sent copy, or null if missing or ambiguous.
+
+Fresh sample mail has two upcoming follow-ups, `work/delivery` in three hours and `personal/cake` in 24 hours.
+
+Use `op: "followUp"` with `accountId` and one action. Send the fields at the top level.
+
+| action | Other fields | Success data |
+|---|---|---|
+| list | threadId | All active follow-ups in due order, even when contactContext is null |
+| dismiss | threadId, draftId, revision | `{threadId,state:"dismissed",receipt}` |
+| reschedule | threadId, draftId, revision, due (future Unix seconds) | `{threadId,state:"active",receipt}` |
+| undo | receipt | `{threadId,state,receipt:null}`. State is active or answered |
+
+Pass the item's opaque string `revision` unchanged. Draft and alert revisions are separate. The standalone `dismiss` operation skips this check and offers no undo. `followUp` accepts the latest undo receipt for that item once within 30 seconds. Reload after any change, including undo. On `conflict`, refresh before asking the user to act again.
 
 ## Follow-up alerts
 

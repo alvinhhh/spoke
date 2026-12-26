@@ -452,6 +452,79 @@ fn cancelling_a_suggestion_for_untrusted_mail_preserves_the_draft() {
 }
 
 #[test]
+fn future_and_due_follow_ups_are_editable_on_the_original_account_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    let page = json!({"op":"list","view":"followUps"});
+    let thread = json!({"op":"followUp","action":"list","accountId":"work","threadId":"delivery"});
+    let initial = run(&app, page.clone());
+    let items = initial["rows"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["threadId"], "delivery");
+    assert_eq!(items[1]["threadId"], "cake");
+    assert_eq!(items[1]["followUp"]["recipient"], "maya@paper.example");
+    let first = &items[0]["followUp"];
+    assert_eq!(first["recipient"], "courier@port.example");
+    assert_eq!(run(&app, thread.clone()), json!([first]));
+    assert_eq!(
+        run(&app, json!({"op":"list","view":"reminders"}))["rows"],
+        json!([])
+    );
+    assert_eq!(run(&app, json!({"op":"outbox"})), json!([]));
+    let later = first["due"].as_i64().unwrap() + 2 * 86400;
+    let edit = json!({"op":"followUp", "action":"reschedule", "threadId":"delivery",
+        "accountId":"work", "draftId":first["draftId"], "revision":first["revision"], "due":later});
+    cancelled(&app, edit.clone());
+    let before = run(&app, json!({"op":"changes","since":0}))["version"].clone();
+    let changed = run(&app, edit.clone());
+    assert_eq!(changed["state"], "active");
+    assert_eq!(
+        run(&app, json!({"op":"changes","since":before}))["keys"],
+        json!([{"accountId":"work","threadId":"delivery"}])
+    );
+    let sorted = run(&app, page.clone());
+    assert_eq!(sorted["rows"][0]["threadId"], "cake");
+    assert_eq!(sorted["rows"][1]["followUp"]["due"], later);
+    assert!(app.execute(request(edit)).is_err());
+    let undo = |account: &str, receipt: &Value| json!({"op":"followUp","action":"undo","accountId":account,"receipt":receipt});
+    assert!(
+        app.execute(request(undo("personal", &changed["receipt"])))
+            .is_err()
+    );
+    run(&app, undo("work", &changed["receipt"]));
+    let restored = run(&app, thread.clone())[0].clone();
+    assert_eq!(restored["due"], first["due"]);
+    assert_ne!(restored["revision"], first["revision"]);
+    let done = run(
+        &app,
+        json!({"op":"followUp","action":"dismiss","accountId":"work",
+        "threadId":"delivery","draftId":restored["draftId"],"revision":restored["revision"]}),
+    );
+    assert_eq!(done["state"], "dismissed");
+    drop(app);
+    let app = sample(&dir);
+    assert_eq!(run(&app, thread.clone()), json!([]));
+    assert_eq!(run(&app, page)["rows"].as_array().unwrap().len(), 1);
+    let restore = undo("work", &done["receipt"]);
+    assert_eq!(run(&app, restore.clone())["state"], "active");
+    assert!(app.execute(request(restore)).is_err());
+    assert_eq!(run(&app, thread)[0]["due"], first["due"]);
+}
+
+#[test]
+fn follow_up_edits_require_an_unambiguous_target() {
+    for invalid in [
+        json!({"op":"followUp","action":"dismiss","accountId":"work","threadId":"delivery","draftId":"d"}),
+        json!({"op":"followUp","action":"list","accountId":"work","threadId":"delivery","due":99}),
+        json!({"op":"followUp","action":"undo","accountId":"work","receipt":"receipt","threadId":"delivery"}),
+        json!({"op":"followUp","action":"reschedule","accountId":"work","threadId":"delivery","draftId":"d","revision":"r"}),
+        json!({"op":"followUp","action":"dismiss","accountId":"work","threadId":"delivery","draftId":"d","revision":"r","due":99}),
+    ] {
+        assert!(serde_json::from_value::<Request>(invalid).is_err());
+    }
+}
+
+#[test]
 fn reminder_alerts_are_local_opt_in_and_never_address_another_mailbox() {
     let dir = tempfile::tempdir().unwrap();
     let app = sample(&dir);

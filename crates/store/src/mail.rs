@@ -25,6 +25,8 @@ pub struct Row {
     pub folder: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_match: Option<SearchMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<crate::follow_up::FollowUp>,
 }
 /// Only the reader needs file versions and web links. Keep these out of provider
 /// payloads, message identity, suggestions and shared context.

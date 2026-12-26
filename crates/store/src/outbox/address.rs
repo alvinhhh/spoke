@@ -59,7 +59,7 @@ pub(super) fn addresses(field: &str) -> Vec<String> {
 
 /// The addresses of a field that consists of plain entries only, such as `a@x.example` or
 /// `Name <a@x.example>`. `None` for anything else, because nothing may get lost in a comparison.
-pub(super) fn strict(field: &str) -> Option<Vec<String>> {
+pub(crate) fn strict(field: &str) -> Option<Vec<String>> {
     if field.trim().is_empty() {
         return Some(vec![]);
     }

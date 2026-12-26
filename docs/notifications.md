@@ -42,6 +42,8 @@ Measure delays on [real phones](#checks-before-release) for a week before adding
 
 These are local alerts for sent messages with reminders. They do not require a relay or an extra mail permission. Turn on **Follow-up alerts** for a mailbox to allow them on this device. A platform permission request can appear when enabling alerts. Denying it leaves the Reminders view available.
 
+The [follow-up list](bindings.md#contact-and-thread-follow-ups) includes upcoming reminders. Only due items can trigger an alert. Dismissing or rescheduling a reminder changes it on this device only. The next check drops it from the due group. During the 30-second undo window, Spoke still checks for replies. Undo keeps an answered reminder closed and preserves any alert acknowledgement for the restored date.
+
 Spoke checks for due reminders while it can run. On iOS a background refresh is discretionary. On Android a local worker requests a check every 30 minutes for opted-in connected mail. The OS can defer it. Sample mail uses its own worker. No exact alarm is requested. On desktop the app needs to be open.
 
 A [local decision](bindings.md#follow-up-alerts) groups due reminders by mailbox and uses an opaque notification ID. A banner says “Follow-up due” without a name, address or subject. It means the local mailbox has a due reminder. A reply can already be at the provider when the device is offline. Once a qualifying reply syncs, the next check removes that reminder from the group and withdraws an empty group. Turning alerts off does not dismiss reminders.

@@ -1489,6 +1489,62 @@ mod evidence_of_sending {
     }
 
     #[test]
+    fn replaying_a_delivered_draft_respects_later_and_done() {
+        for (done, next, expected_due, expected_state) in [
+            (false, 99_999, 150_000, "active"),
+            (true, 99_999, 150_000, "dismissed"),
+            (true, 200_000, 200_000, "active"),
+        ] {
+            let mut m = mailbox();
+            let mut d = reminding("d");
+            compose(&m, &d);
+            let job = pick_up(&mut m, &d, 100);
+            m.settle(&job, SendOutcome::Unknown).unwrap();
+            m.abandon("d", &job.internet_id, true).unwrap();
+            receive(&mut m, copy(&job.internet_id, "t", 111));
+
+            let change = |due, now| {
+                let (at, version): (i64, Option<String>) =
+                    m.db.query_row(
+                        "SELECT due,version FROM active_follow_ups WHERE draft='d'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                let revision = crate::follow_up::revision(
+                    &m.generation,
+                    "d",
+                    &job.internet_id,
+                    at,
+                    version.as_deref(),
+                );
+                m.change_follow_up("t", "d", &revision, due, now).unwrap();
+            };
+            if done {
+                change(Some(120_000), 120);
+            }
+            change(Some(150_000), 130);
+            if done {
+                change(None, 140);
+            }
+            m.expire_follow_ups(180).unwrap();
+            reopen(&m);
+            if d.remind_at != Some(next) {
+                d.remind_at = Some(next);
+                d.revision += 1;
+                m.save(&d, 190).unwrap();
+            }
+            assert_eq!(m.queue(&d, 200).unwrap().state, "submitted");
+            receive(&mut m, copy(&job.internet_id, "t", 111));
+            reopen(&m);
+            let reminders = m.reminders().unwrap();
+            assert_eq!(reminders.len(), 1);
+            assert_eq!(reminders[0].due, expected_due);
+            assert_eq!(reminders[0].state, expected_state);
+        }
+    }
+
+    #[test]
     fn a_new_date_on_a_delivered_draft_rearms_only_a_dismissed_reminder() {
         for (next, answered, expected) in [
             (99_999, false, "dismissed"),
@@ -2246,6 +2302,63 @@ mod another_client {
             );
             assert!(m.next_reply_check(90000).unwrap().is_none());
             assert!(m.claim(90000).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_second_copy_keeps_done_undo_and_the_delivered_alert() {
+        for (sent_at, undo) in [(111, true), (120, true), (120, false)] {
+            let (mut m, draft, _) = synced(Provider::Graph);
+            m.set_reminder_alerts(true).unwrap();
+            m.queue(&draft, 100).unwrap();
+            let job = m.claim(110).unwrap().unwrap();
+            let first = Message {
+                at: 111,
+                ..sent(Provider::Graph, "other-client@paper.example", &draft)
+            };
+            receive(&mut m, first.clone());
+            let now = draft.remind_at.unwrap();
+            let alert = m.reminder_alert(now).unwrap();
+            assert!(alert.notify);
+            m.acknowledge_reminder_alert(&alert.id.unwrap(), &alert.revision.unwrap(), now)
+                .unwrap();
+            let item = m.thread_follow_ups("t").unwrap().pop().unwrap();
+            let done = m
+                .change_follow_up("t", &draft.id, &item.revision, None, now)
+                .unwrap();
+            assert!(m.reminder_alert(now).unwrap().id.is_none());
+            if !undo {
+                m.expire_follow_ups(now + 31).unwrap();
+            }
+            m.settle(&job, SendOutcome::Submitted).unwrap();
+            let second = Message {
+                id: "submitted".into(),
+                thread_id: "second".into(),
+                at: sent_at,
+                ..sent(Provider::Graph, &job.internet_id, &draft)
+            };
+            receive(&mut m, second.clone());
+            assert!(
+                m.reminder_alert(now + if undo { 4 } else { 32 })
+                    .unwrap()
+                    .id
+                    .is_none(),
+                "another Sent copy undid Done"
+            );
+            if undo {
+                let restored = m.undo_follow_up(&done.receipt.unwrap(), now + 5).unwrap();
+                if sent_at > 111 {
+                    assert_eq!(restored.thread_id, "second");
+                }
+                let alert = m.reminder_alert(now + 5).unwrap();
+                assert!(alert.id.is_some() && !alert.notify);
+            }
+            let current = m.reminders().unwrap().pop().unwrap().thread_id;
+            for copy in [first, second] {
+                receive(&mut m, copy);
+                assert_eq!(m.reminders().unwrap().pop().unwrap().thread_id, current);
+                assert!(!m.reminder_alert(now + 35).unwrap().notify);
+            }
         }
     }
 

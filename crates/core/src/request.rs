@@ -24,6 +24,11 @@ pub enum ReplyAccess {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Request {
+    FollowUp {
+        account_id: String,
+        #[serde(flatten)]
+        command: FollowUpCommand,
+    },
     ReminderAlerts {
         #[serde(flatten)]
         command: ReminderAlertsCommand,
@@ -46,12 +51,19 @@ pub enum Request {
         text: String,
     },
     Sample,
+    InboxCounts {
+        account_id: Option<String>,
+    },
     List {
         account_id: Option<String>,
         view: Option<View>,
         query: Option<String>,
         limit: Option<usize>,
         offset: Option<usize>,
+    },
+    ContactContext {
+        account_id: String,
+        thread_id: String,
     },
     Thread {
         account_id: String,
@@ -453,5 +465,32 @@ pub enum ReminderAlertsCommand {
         account_id: String,
         id: String,
         revision: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum FollowUpCommand {
+    List {
+        thread_id: String,
+    },
+    Dismiss {
+        thread_id: String,
+        draft_id: String,
+        revision: String,
+    },
+    Reschedule {
+        thread_id: String,
+        draft_id: String,
+        revision: String,
+        due: i64,
+    },
+    Undo {
+        receipt: String,
     },
 }

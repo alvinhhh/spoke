@@ -123,38 +123,22 @@ fn history_hits<'a>(
     previous_end: &mut u64,
     last_event: &mut u64,
 ) -> Result<Vec<&'a str>> {
-    let number = |s: &str| {
-        s.parse::<u64>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or(Error::Protocol)
-    };
-    let start = number(cursor)?;
-    let end = number(required(page, "historyId")?)?;
+    let start = history_number(cursor)?;
+    let end = history_number(required(page, "historyId")?)?;
     if end < start || end < *previous_end {
         return Err(Error::Protocol);
     }
     *previous_end = end;
+    let mut ids = Vec::new();
     for entry in array(page, "history")? {
-        let at = number(required(entry, "id")?)?;
-        if at < *last_event
-            || at <= start
-            || at > end
-            || ![
-                "messages",
-                "messagesAdded",
-                "messagesDeleted",
-                "labelsAdded",
-                "labelsRemoved",
-            ]
-            .into_iter()
-            .any(|k| entry[k].as_array().is_some_and(|v| !v.is_empty()))
-        {
+        let at = history_number(required(entry, "id")?)?;
+        if at < *last_event || at <= start || at > end {
             return Err(Error::Protocol);
         }
         *last_event = at;
+        ids.extend(history_ids(entry)?);
     }
-    history_ids(page)
+    Ok(ids)
 }
 
 const READ_LIMIT: usize = 32;
@@ -221,11 +205,7 @@ impl<T: Transport> Client<T> {
 
     fn sent_cursor(&self) -> Result<u64> {
         let profile = self.json(self.request(Method::GET, &["profile"])?)?;
-        required(&profile, "historyId")?
-            .parse()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or(Error::Protocol)
+        history_number(required(&profile, "historyId")?)
     }
 
     pub(crate) fn gmail_reconcile(

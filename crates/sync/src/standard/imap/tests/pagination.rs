@@ -40,6 +40,81 @@ fn renumbering_waits_for_a_complete_search_even_across_missing_folders() {
 }
 
 #[test]
+fn a_partial_fetch_keeps_renumbered_mail_until_replay() {
+    for command in [
+        "UID FETCH 1 (UID FLAGS INTERNALDATE RFC822.SIZE)",
+        "UID FETCH 1 (UID BODY.PEEK[])",
+    ] {
+        let server = shared(MODERN);
+        seed(&server, "INBOX", 1);
+        let mut store = Store::default();
+        store.sync(&server, 100);
+        server.borrow_mut().renumber("INBOX");
+        let mut io = Connection::new(&server);
+        io.replace_reply = Some((command, "* 1 FETCH (UID 1 FLAGS ())\r\n{tag} OK done"));
+        let (ids, _) = store.call(io, 100, false).unwrap();
+        assert!(ids.is_empty() && !store.done, "{command}");
+        assert!(store.mail.contains_key(&id("INBOX", 11, 1)));
+        assert!(covered_folders(store.cursor.as_deref().unwrap()).is_empty());
+
+        let saved = store.cursor.clone();
+        let mut io = Connection::new(&server);
+        io.cut_after = Some("UID FETCH");
+        assert_eq!(store.call(io, 100, false).unwrap_err(), Error::Offline);
+        assert_eq!(store.cursor, saved);
+        store.sync(&server, 100);
+        assert_same(&store, &server);
+        assert_eq!(store.received, 2);
+    }
+}
+
+#[test]
+fn refusal_while_confirming_a_missing_uid_keeps_the_rest_of_the_page() {
+    for skip in [false, true] {
+        let server = shared(MODERN);
+        seed(&server, "INBOX", 2);
+        server.borrow_mut().mail("INBOX", 2).trouble = Trouble::Everything;
+        let mut store = Store::default();
+        let mut io = Connection::new(&server);
+        io.replace_reply = Some((
+            "UID FETCH 1:2 (UID FLAGS INTERNALDATE RFC822.SIZE)",
+            "* 1 FETCH (UID 1 FLAGS () RFC822.SIZE 200)\r\n{tag} OK done",
+        ));
+        let (ids, _) = store.call(io, 100, skip).unwrap();
+        assert_eq!(ids, [id("INBOX", 11, 1)]);
+        assert!(!store.done);
+        server.borrow_mut().mail("INBOX", 2).trouble = Trouble::None;
+        let (ids, _) = store.call(Connection::new(&server), 100, skip).unwrap();
+        assert_eq!(ids, [id("INBOX", 11, 2)]);
+        assert!(store.done);
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn a_truncated_fetch_replays_only_the_missing_update() {
+    let server = shared(MODERN);
+    seed(&server, "INBOX", 1);
+    let mut store = Store::default();
+    store.sync(&server, 100);
+    server.borrow_mut().flag("INBOX", 1, "\\Flagged", true);
+    server.borrow_mut().deliver("INBOX", "New");
+    let mut io = Connection::new(&server);
+    io.replace_reply = Some((
+        "UID FETCH 1:2 (UID FLAGS INTERNALDATE RFC822.SIZE)",
+        "* 2 FETCH (UID 2 FLAGS () RFC822.SIZE 200)\r\n{tag} OK done",
+    ));
+    let (ids, _) = store.call(io, 100, false).unwrap();
+    assert_eq!(ids, [id("INBOX", 11, 2)]);
+    assert!(!store.done && !store.mail[&id("INBOX", 11, 1)].starred);
+    let (ids, _) = store.call(Connection::new(&server), 100, false).unwrap();
+    assert_eq!(ids, [id("INBOX", 11, 1)]);
+    assert!(store.done);
+    assert_same(&store, &server);
+    assert_harmless(&server);
+}
+
+#[test]
 fn a_restored_validity_keeps_every_reappearing_id_until_it_is_fetched() {
     let server = shared(MODERN);
     let mut store = Store::default();

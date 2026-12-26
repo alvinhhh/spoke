@@ -131,9 +131,14 @@ pub(crate) fn check_source(raw: &[u8], expected_from: &str, expected: [u8; 32]) 
     }
     for part in rest {
         let head = headers(split(part).0)?;
+        // A multipart attachment is walked as a group by the MIME reader.
+        // Its selected text can match the draft while hiding another version.
         if !head
             .content_disposition()
             .is_some_and(|d| d.is_attachment())
+            || head
+                .content_type()
+                .is_some_and(|t| t.ctype().eq_ignore_ascii_case("multipart"))
         {
             return Err(Error::Conflict);
         }
@@ -174,6 +179,11 @@ fn plain(source: &Source<'_>) -> bool {
         && source.content_type().is_none_or(|t| {
             t.ctype().eq_ignore_ascii_case("text")
                 && t.subtype().is_some_and(|s| s.eq_ignore_ascii_case("plain"))
+                // In flowed text a trailing space can join two lines. Draft
+                // comparison ignores those spaces and our writer emits fixed text.
+                && !t
+                    .attribute("format")
+                    .is_some_and(|f| f.trim().eq_ignore_ascii_case("flowed"))
         })
 }
 
@@ -514,5 +524,54 @@ pub(crate) fn checked(account: &Account, mut draft: Draft) -> Result<Draft> {
         Ok(_) => Ok(draft),
         Err(Error::TooLarge) => Err(Error::TooLarge),
         Err(_) => Err(Error::Unsupported),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compare(raw: &str) -> Result<()> {
+        check_source(raw.as_bytes(), "me@example.test", reply_stamp(None)?)
+    }
+
+    #[test]
+    fn flowed_lines_cannot_confirm_a_fixed_text_upload() {
+        let local = Draft {
+            body: "First\nSecond".into(),
+            ..Default::default()
+        };
+        let fixed = "From: me@example.test\r\nContent-Type: text/plain; format=fixed\r\n\r\n\
+            First \r\nSecond";
+        assert_eq!(compare(fixed), Ok(()));
+        let flowed = fixed.replace("fixed", "flowed");
+        let (copy, _) = from_mime(flowed.as_bytes()).unwrap();
+        assert!(same_draft(&local, &copy));
+        assert_eq!(compare(&flowed), Err(Error::Conflict));
+    }
+
+    #[test]
+    fn mixed_drafts_require_a_fixed_body_and_individual_files() {
+        let mixed = "From: me@example.test\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+            --B\r\nContent-Type: text/plain\r\n\r\nFirst \r\nSecond\r\n\
+            --B\r\nContent-Disposition: attachment; filename=note.txt\r\n\
+            Content-Type: text/plain\r\n\r\nNote\r\n--B--\r\n";
+        assert_eq!(compare(mixed), Ok(()));
+        let flowed = mixed.replacen("text/plain", "text/plain; format=\"Flowed\"; delsp=yes", 1);
+        assert_eq!(compare(&flowed), Err(Error::Conflict));
+
+        let nested = mixed.replace(
+            "text/plain\r\n\r\nNote",
+            "multipart/alternative; boundary=C\r\n\r\n\
+             --C\r\nContent-Type: text/plain\r\n\r\nNote\r\n\
+             --C\r\nContent-Type: text/html\r\n\r\n<b>Edited elsewhere</b>\r\n--C--",
+        );
+        let local = Draft {
+            body: "First\nSecond\nNote".into(),
+            ..Default::default()
+        };
+        let (copy, _) = from_mime(nested.as_bytes()).unwrap();
+        assert!(same_draft(&local, &copy));
+        assert_eq!(compare(&nested), Err(Error::Conflict));
     }
 }

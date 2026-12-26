@@ -612,69 +612,7 @@ impl Engine {
         let id = &a.id;
         let graph = a.provider == Provider::Graph;
         if let Some(q) = query {
-            if q.trim().is_empty() || q.len() > 2048 {
-                return Err(Error::Invalid);
-            }
-            let mut search = self
-                .lock()?
-                .store
-                .mailbox(id)?
-                .get::<Search>("remoteSearch")?
-                .unwrap_or_default();
-            let was_incomplete = search.limited || search.next.is_some();
-            let different_query = search.query != q;
-            if different_query || search.next.is_none() {
-                search = Search {
-                    query: q,
-                    ..Default::default()
-                };
-            }
-            let plan = search::Plan::new(a.provider, &search.query)?;
-            let first = plan.fetch(client, search.next.as_deref());
-            let (page, coverage) = match first {
-                Err(Remote::Expired) if search.next.is_some() => {
-                    // A page can expire independently of mailbox consent.
-                    // Restart just this query, merging by provider message ID.
-                    check(cancel)?;
-                    // Leave the old incomplete marker in place until a
-                    // replacement page is committed, including on cancellation.
-                    search.next = None;
-                    search.hits = 0;
-                    search.limited = false;
-                    plan.fetch(client, None)
-                }
-                result => result,
-            }
-            .map_err(|e| self.network_error(id, e))?;
-            check(cancel)?;
-            search.next = page.next.clone();
-            search.hits += page.messages.len();
-            search.limited |= !coverage.is_complete();
-            let truncated = search.limited;
-            let more = search.next.is_some();
-            let mut s = self.lock()?;
-            let m = s.store.mailbox_mut(id)?;
-            check(cancel)?;
-            let touched = m.apply(
-                &page,
-                Some(("remoteSearch", &serde_json::to_string(&search)?)),
-            )?;
-            let n = touched.len();
-            // Even an empty last page can resolve a coverage warning.
-            let coverage_changed =
-                was_incomplete != (truncated || more) || (different_query && was_incomplete);
-            if n > 0 || coverage_changed {
-                s.changed(
-                    touched
-                        .into_iter()
-                        .map(|thread_id| ThreadKey {
-                            account_id: id.clone(),
-                            thread_id,
-                        })
-                        .collect(),
-                )
-            }
-            return Ok(json!({"more":more,"changed":n,"incomplete":truncated||more}));
+            return search::pull(self, a, client, q, cancel);
         }
         if matches!(poll, Poll::Foreground(_) | Poll::Wake) {
             self.push(id, client, cancel)?;

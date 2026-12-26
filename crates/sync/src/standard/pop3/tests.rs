@@ -406,7 +406,7 @@ fn listings_are_read_strictly() {
         "99999999999999999999 a\r\n",
         &long,
     ] {
-        let reply = format!("+OK\r\n{lines}.\r\n");
+        let reply = format!("+OK\r\n{lines}2 b\r\n.\r\n");
         let result = signed_in(&[("UIDL", &reply)]);
         assert_eq!(result, Err(Error::Protocol), "{lines}");
     }
@@ -417,7 +417,7 @@ fn listings_are_read_strictly() {
     assert_eq!(result, Err(Error::Offline));
     for size in ["x", "", "-1", "+1"] {
         let reply = format!("+OK\r\n1 {size}\r\n.\r\n");
-        let result = signed_in(&[("UIDL", "+OK\r\n1 a\r\n.\r\n"), ("LIST", &reply)]);
+        let result = signed_in(&[("UIDL", "+OK\r\n1 a\r\n2 b\r\n.\r\n"), ("LIST", &reply)]);
         assert_eq!(result, Err(Error::Protocol), "{size}");
     }
     for stat in ["+OK", "+OK 2", "+OK 2 x", "+OK -2 1", "+OK 4294967296 1"] {
@@ -430,6 +430,32 @@ fn listings_are_read_strictly() {
         let result = play(&lines, |io| probe(io, USER, SECRET));
         assert_eq!(result, Err(Error::Protocol), "{stat}");
     }
+}
+
+#[test]
+fn an_incomplete_uidl_cannot_advance_the_cursor() {
+    let mut server = Maildrop::new("abc");
+    server.refused.push("b".into());
+    let (first, _) = server.page(None, 2);
+    assert_eq!(subjects(&first), "c");
+    let resume = first.next.as_deref().unwrap();
+    // STAT still says three. A valid terminator alone cannot establish that a
+    // downloaded, deferred or unseen message has disappeared.
+    for ids in ["1 a\r\n2 b\r\n", "1 a\r\n3 c\r\n", "2 b\r\n3 c\r\n", ""] {
+        let answer = |command: &str| match command {
+            "UIDL" => format!("+OK\r\n{ids}.\r\n").into_bytes(),
+            _ => server.answer(command).into_bytes(),
+        };
+        let mut wire = Wire::new("+OK\r\n", 1, answer);
+        let result = page(&mut wire, USER, SECRET, "acct", Some(resume), 9);
+        assert_eq!(result, Err(Error::Protocol), "{ids:?}");
+        assert_eq!(wire.commands.last().unwrap(), "UIDL");
+    }
+    server.refused.clear();
+    server.mail = Maildrop::new("cab").mail;
+    let (rest, coverage) = server.page(Some(resume), 9);
+    assert_eq!(subjects(&rest), "ab");
+    assert!(rest.cursor.is_some() && coverage.is_complete());
 }
 
 #[test]
@@ -530,6 +556,28 @@ fn pages_follow_the_unique_ids_while_the_maildrop_changes() {
 }
 
 #[test]
+fn another_account_inherits_neither_downloads_nor_retries() {
+    let mut server = Maildrop::new("abc");
+    server.refused.push("b".into());
+    let (first, _) = server.page(None, 2);
+    assert_eq!(subjects(&first), "c");
+    server.refused.clear();
+    let answer = |command: &str| server.answer(command).into_bytes();
+    let wire = Wire::new("+OK\r\n", 1, answer);
+    let (other, coverage) = page(wire, USER, SECRET, "other", first.next.as_deref(), 9).unwrap();
+    assert_eq!(subjects(&other), "cba");
+    assert!(other.cursor.is_some() && coverage.is_complete());
+    assert!(other.messages.iter().all(|m| m.account_id == "other"));
+
+    let (rest, _) = server.page(first.next.as_deref(), 9);
+    assert_eq!(subjects(&rest), "ab");
+    for message in first.messages.iter().chain(&rest.messages) {
+        assert_eq!(message.account_id, "acct");
+        assert!(other.messages.iter().all(|m| m.id != message.id));
+    }
+}
+
+#[test]
 fn every_message_arrives_once_however_the_sessions_go() {
     for seed in 1..30u32 {
         let mut state = seed;
@@ -618,6 +666,58 @@ fn a_message_that_breaks_every_session_holds_up_no_other() {
     let (fifth, coverage) = server.page(fourth.next.as_deref(), 3);
     assert_eq!(subjects(&fifth), "f");
     assert!(fifth.cursor.is_some() && coverage.is_complete());
+}
+
+#[test]
+fn an_interrupted_retry_does_not_block_recovered_mail() {
+    let mut server = Maildrop::new("abc");
+    server.broken = vec!["b".into(), "a".into()];
+    let (first, _) = server.page(None, 1);
+    assert_eq!(subjects(&first), "c");
+    let (failed_b, _) = server.page(first.next.as_deref(), 9);
+    let (failed_a, _) = server.page(failed_b.next.as_deref(), 9);
+    assert!(failed_b.messages.is_empty() && failed_a.messages.is_empty());
+
+    // Both messages are now retries. Only the one behind the broken one recovers.
+    server.mail = Maildrop::new("cab").mail;
+    server.broken = vec!["b".into()];
+    let (paused, coverage) = server.page(failed_a.next.as_deref(), 9);
+    assert_eq!(server.commands[5..], ["RETR 3"]);
+    assert!(paused.messages.is_empty() && paused.cursor.is_some() && coverage.limited);
+    let (recovered, _) = server.page(paused.cursor.as_deref(), 9);
+    assert_eq!(server.commands[5..], ["RETR 2", "RETR 3"]);
+    assert_eq!(subjects(&recovered), "a");
+    assert_eq!(
+        server.receive(recovered.next.as_deref(), 9, LIMITS),
+        Err(Error::Offline)
+    );
+
+    server.broken.clear();
+    let (last, coverage) = server.page(recovered.next.as_deref(), 9);
+    assert_eq!(subjects(&last), "b");
+    assert!(last.cursor.is_some() && coverage.is_complete());
+    let (idle, _) = server.page(last.cursor.as_deref(), 9);
+    assert!(idle.messages.is_empty());
+}
+
+#[test]
+fn repeated_disconnects_rotate_retries_without_endless_pages() {
+    let mut server = Maildrop::new("abc");
+    server.refused = server.mail.clone();
+    let (first, _) = server.page(None, 3);
+    let mut cursor = first.cursor.unwrap();
+    server.refused.clear();
+    server.broken = server.mail.clone();
+    for command in ["RETR 3", "RETR 2", "RETR 1", "RETR 3"] {
+        let (paused, coverage) = server.page(Some(&cursor), 1);
+        assert_eq!(server.commands[5..], [command]);
+        assert!(paused.messages.is_empty() && paused.next.is_none() && coverage.limited);
+        cursor = paused.cursor.unwrap();
+    }
+    server.broken.clear();
+    let (rest, coverage) = server.page(Some(&cursor), 3);
+    assert_eq!(subjects(&rest), "bac");
+    assert!(rest.cursor.is_some() && coverage.is_complete());
 }
 
 #[test]

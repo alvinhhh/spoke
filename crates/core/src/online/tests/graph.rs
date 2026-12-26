@@ -725,12 +725,14 @@ fn a_stale_cursor_restarts_one_folder_and_spares_mail_until_it_is_looked_up() {
             skip(INBOX, "a"),
             complete(&[gamma.state()], delta(INBOX, "1")),
         ),
+        get(gamma.path(), gamma.state()),
         // A page without mail is not the end of a folder.
         get(listing(FILINGS), partial(&[], skip(FILINGS, "b"))),
         get(
             skip(FILINGS, "b"),
             complete(&[renewal.state()], delta(FILINGS, "1")),
         ),
+        get(renewal.path(), renewal.state()),
     ]);
     assert_eq!(f.sync().unwrap()["more"], true);
     let first = f.server().calls.last_mut().unwrap().clone();
@@ -1005,6 +1007,7 @@ fn a_buried_renewal_found_by_search_survives_an_outage_before_sync_is_complete()
             skip(INBOX, "a"),
             complete(&[older.state()], delta(INBOX, "1")),
         ),
+        get(older.path(), older.state()),
         holds(FILINGS, &[&renewal]),
     ]);
     f.settle();
@@ -2098,6 +2101,7 @@ fn a_reply_on_a_later_delta_page_cancels_an_unannounced_follow_up() {
             skip(INBOX, "later"),
             complete(&[answer.state()], delta(INBOX, "2")),
         ),
+        get(answer.path(), answer.state()),
     ]);
     assert_eq!(f.sync().unwrap()["more"], true);
     f.restart();
@@ -2142,6 +2146,7 @@ fn one_check_follows_the_inbox_to_a_reply_many_pages_later() {
                 skip(INBOX, "d"),
                 complete(&[answer.state()], delta(INBOX, "2")),
             ),
+            get(answer.path(), answer.state()),
         ]);
         let start = f.server().calls.len();
         let result = f.check(mode).unwrap();

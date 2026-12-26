@@ -4,6 +4,91 @@ use super::*;
 use spoke_store::{Filter, SearchField};
 use spoke_sync::{Coverage, MessageFilter};
 
+#[cfg(test)]
+mod backfill;
+
+pub(super) fn pull<T: Transport>(
+    engine: &Engine,
+    account: &Account,
+    client: &Client<T>,
+    query: String,
+    cancel: &Cancel,
+) -> Result<Value> {
+    if query.trim().is_empty() || query.len() > 2048 {
+        return Err(Error::Invalid);
+    }
+    let id = &account.id;
+    let (generation, mut search) = {
+        let state = engine.lock()?;
+        let m = state.store.mailbox(id)?;
+        if m.account.provider != account.provider
+            || m.account.sample
+            || !m.account.email.eq_ignore_ascii_case(&account.email)
+        {
+            return Err(Error::WrongAccount);
+        }
+        (
+            m.generation.clone(),
+            m.get::<Search>("remoteSearch")?.unwrap_or_default(),
+        )
+    };
+    let was_incomplete = search.limited || search.next.is_some();
+    let different_query = search.query != query;
+    if different_query || search.next.is_none() {
+        search = Search {
+            query,
+            ..Default::default()
+        };
+    }
+    let plan = Plan::new(account.provider, &search.query)?;
+    loop {
+        check(cancel)?;
+        let result = plan.fetch(client, search.next.as_deref());
+        let mut state = engine.lock()?;
+        let m = state.store.mailbox_mut(id)?;
+        // Re-adding an account reuses its ID. Even a page containing only
+        // removals, a continuation or a throttle belongs to the old store.
+        if m.generation != generation {
+            return Err(Error::WrongAccount);
+        }
+        let (page, coverage) = match result {
+            Err(Remote::Expired) if search.next.is_some() => {
+                // Retry once from the start. Keep the previous checkpoint
+                // until a replacement page is committed.
+                search.next = None;
+                search.hits = 0;
+                search.limited = false;
+                continue;
+            }
+            Err(err) => {
+                if matches!(err, Remote::RateLimited { .. }) {
+                    let _ = m.set("retryAfter", &delivery::retry_at(err));
+                }
+                return Err(err.into());
+            }
+            Ok(page) => page,
+        };
+        check(cancel)?;
+        search.next = page.next.clone();
+        search.hits = search.hits.saturating_add(page.messages.len());
+        search.limited |= !coverage.is_complete();
+        let more = search.next.is_some();
+        let incomplete = search.limited || more;
+        // Merge candidates into the normal index without advancing backfill.
+        let touched = m.apply(
+            &page,
+            Some(("remoteSearch", &serde_json::to_string(&search)?)),
+        )?;
+        let n = touched.len();
+        // Even an empty last page can resolve a coverage warning.
+        if n > 0 || was_incomplete != incomplete || (different_query && was_incomplete) {
+            let keys = touched.into_iter().map(|tid| key(m, &tid)).collect();
+            state.changed(keys);
+        }
+        return Ok(json!({"more":more,"changed":n,"incomplete":incomplete}));
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Match {
     Text(String),

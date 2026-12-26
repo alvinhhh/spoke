@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod history_tests;
 mod sendas;
 mod sent;
 use super::*;
@@ -58,22 +60,27 @@ fn array<'a>(v: &'a Value, key: &str) -> Result<&'a [Value]> {
     }
 }
 
-fn history_ids(v: &Value) -> Result<Vec<&str>> {
+fn history_number(id: &str) -> Result<u64> {
+    id.parse().ok().filter(|n| *n > 0).ok_or(Error::Protocol)
+}
+
+fn history_ids(entry: &Value) -> Result<Vec<&str>> {
     let mut ids = vec![];
-    for h in array(v, "history")? {
-        for msg in array(h, "messages")? {
-            ids.push(required(msg, "id")?);
+    for msg in array(entry, "messages")? {
+        ids.push(required(msg, "id")?);
+    }
+    for k in [
+        "messagesAdded",
+        "messagesDeleted",
+        "labelsAdded",
+        "labelsRemoved",
+    ] {
+        for item in array(entry, k)? {
+            ids.push(required(&item["message"], "id")?);
         }
-        for k in [
-            "messagesAdded",
-            "messagesDeleted",
-            "labelsAdded",
-            "labelsRemoved",
-        ] {
-            for item in array(h, k)? {
-                ids.push(required(&item["message"], "id")?);
-            }
-        }
+    }
+    if ids.is_empty() {
+        return Err(Error::Protocol);
     }
     Ok(ids)
 }
@@ -322,6 +329,7 @@ impl<T: Transport> Client<T> {
         next: Option<&str>,
         limit: u16,
     ) -> Result<Page> {
+        let start = history_number(cursor).map_err(|_| Error::Expired)?;
         let mut req = self
             .request(Method::GET, &["history"])?
             .query("startHistoryId", cursor)
@@ -331,18 +339,39 @@ impl<T: Transport> Client<T> {
         }
         let v = self.json(req).map_err(page_error)?;
         let next = gmail_token(&v, next)?;
+        let checkpoint = required(&v, "historyId")?;
+        let end = history_number(checkpoint)?;
+        if end < start {
+            return Err(Error::Protocol);
+        }
+        let mut ids = Vec::new();
+        let mut latest = HashMap::<&str, u64>::new();
+        for entry in array(&v, "history")? {
+            // A checkpoint can cover many changes. Without the event's
+            // own history ID a stale message can look newer than the cursor.
+            let at = history_number(required(entry, "id")?)?;
+            if at <= start || at > end {
+                return Err(Error::Protocol);
+            }
+            for id in history_ids(entry)? {
+                let required = latest.entry(id).or_default();
+                *required = (*required).max(at);
+                ids.push(id);
+            }
+        }
         let mut page = Page {
-            cursor: if next.is_none() {
-                Some(required(&v, "historyId")?.into())
-            } else {
-                None
-            },
+            cursor: next.is_none().then(|| checkpoint.into()),
             next,
             ..Default::default()
         };
-        let ids = history_ids(&v)?;
-        // A record can appear in several categories. The current message wins.
         self.gmail_load(&mut page, ids)?;
+        // An older read would permanently skip the change on the next poll.
+        // Newer reads are fine, including changes made after this page.
+        for message in &page.messages {
+            if history_number(&message.revision)? < latest[message.id.as_str()] {
+                return Err(Error::Protocol);
+            }
+        }
         Ok(page)
     }
 

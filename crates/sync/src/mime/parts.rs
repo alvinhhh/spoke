@@ -2,7 +2,7 @@
 //! Every part stays a slice of the message, so files keep their exact bytes and
 //! nesting never repeats work over the rest of the message.
 use super::{
-    MAX_ATTACHMENTS, MAX_HEADER, RECEIPT, filename, html, media_type, newlines, recipients,
+    MAX_ATTACHMENTS, MAX_HEADER, RECEIPT, bare_id, filename, html, media_type, newlines, recipients,
 };
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -18,8 +18,9 @@ const MAX_RECIPIENTS: usize = 1024 * 1024;
 const MAX_RECIPIENT: usize = 2048;
 
 /// Fields that are read once, with the bytes kept of each. The last one wins.
-const CONTENT: [(&str, usize); 3] = [
+const CONTENT: [(&str, usize); 4] = [
     ("Content-Disposition", 8192),
+    ("Content-ID", MAX_HEADER),
     ("Content-Transfer-Encoding", 256),
     ("Content-Type", 8192),
 ];
@@ -47,6 +48,12 @@ impl<'a> Entity<'a> {
 
     fn part(raw: &'a [u8]) -> Result<Self> {
         Self::read(raw, &[&CONTENT], &[])
+    }
+
+    fn is_attachment(&self) -> bool {
+        self.headers
+            .content_disposition()
+            .is_some_and(|d| d.is_attachment())
     }
 
     fn read(raw: &'a [u8], single: &[&[(&str, usize)]], lists: &[&str]) -> Result<Self> {
@@ -231,7 +238,6 @@ enum Place {
     First,
     Later,
     Version,
-    Resource,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -291,36 +297,47 @@ impl<'a> Node<'a> {
         if !parts.is_empty() {
             let versions = subtype == Some("alternative");
             let related = subtype == Some("related");
-            let mut nodes: Vec<Self> = Vec::new();
+            let start = declared
+                .and_then(|c| c.attribute("start"))
+                .map(|id| bare_id(id.trim()))
+                .filter(|id| !id.is_empty());
+            let mut root = None;
+            let mut fallback = None;
+            let mut nodes = Vec::new();
             for part in parts {
+                let part = Entity::part(part)?;
+                let requested = related && start.is_some() && part.headers.content_id() == start;
                 let place = match place {
-                    Place::Resource => Place::Resource,
                     _ if versions => Place::Version,
-                    // Only the first text in a related group is the message.
-                    _ if related && nodes.iter().any(|n| n.shows(|role| role != Role::File)) => {
-                        Place::Resource
-                    }
+                    _ if requested => Place::First,
                     Place::Later => Place::Later,
                     _ if related || nodes.is_empty() => Place::First,
                     _ => Place::Later,
                 };
                 let digest = subtype == Some("digest");
-                nodes.push(Self::new(
-                    &Entity::part(part)?,
-                    place,
-                    digest,
-                    depth + 1,
-                    room,
-                )?);
+                let node = Self::new(&part, place, digest, depth + 1, room)?;
+                if related && !part.is_attachment() && node.shows(|role| role != Role::File) {
+                    fallback.get_or_insert(nodes.len());
+                    if requested {
+                        root.get_or_insert(nodes.len());
+                    }
+                }
+                nodes.push(node);
+            }
+            // The related root's Content-ID can appear after its resources. Fall
+            // back to the first displayable part without reordering the files.
+            if related {
+                let root = root.or(fallback);
+                for (index, node) in nodes.iter_mut().enumerate() {
+                    if Some(index) != root {
+                        node.make_resource();
+                    }
+                }
             }
             return Ok(Self::Group { versions, nodes });
         }
         let name = headers.attachment_name();
-        let file = place == Place::Resource
-            || (place == Place::Later && name.is_some())
-            || headers
-                .content_disposition()
-                .is_some_and(|d| d.is_attachment());
+        let file = (place == Place::Later && name.is_some()) || entity.is_attachment();
         let role = match (kind, subtype) {
             _ if file => Role::File,
             ("text", None | Some("plain")) => Role::Plain,
@@ -344,6 +361,13 @@ impl<'a> Node<'a> {
             transfer: Transfer::new(headers.content_transfer_encoding().unwrap_or_default()),
             data: entity.body,
         }))
+    }
+
+    fn make_resource(&mut self) {
+        match self {
+            Self::Leaf(leaf) => leaf.role = Role::File,
+            Self::Group { nodes, .. } => nodes.iter_mut().for_each(Self::make_resource),
+        }
     }
 
     fn shows(&self, wanted: impl Fn(Role) -> bool + Copy) -> bool {
@@ -531,4 +555,90 @@ fn quoted_printable(data: &[u8]) -> Vec<u8> {
 
 fn hex(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|n| n as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parse_mime;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    #[test]
+    fn related_start_selects_the_named_html_body_after_inline_resources() {
+        let raw = concat!(
+            "Content-Type: multipart/related; boundary=r; type=\"text/html\";\r\n",
+            " start=\"<Body@example.test>\"\r\n\r\n",
+            "--r\r\nContent-Type: text/html; name=preview.html\r\n",
+            "Content-ID: <preview@example.test>\r\n\r\n",
+            "<p>Preview</p><img src=https://preview.invalid/photo>\r\n",
+            "--r\r\nContent-Type: image/png\r\nContent-ID: <logo@example.test>\r\n",
+            "Content-Disposition: inline; filename=logo.png\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\nAP8B\r\n",
+            "--r\r\nContent-Type: text/html; charset=windows-1252\r\n",
+            "Content-ID: <Body@example.test>\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "<p>R=E9sum=E9 <b>=80</b></p><img src=3Dcid:logo@example.test>",
+            "<img width=3D1 src=3Dhttps://remote.invalid/id>\r\n--r--\r\n"
+        );
+        let message = parse_mime(raw.as_bytes()).unwrap();
+        assert_eq!(message.body, "Résumé €");
+        assert_eq!(
+            message.body_runs,
+            [spoke_model::BodyRun {
+                start: 7,
+                length: 1,
+                style: 1,
+            }]
+        );
+        assert_eq!((message.remote_images, message.suspected_trackers), (1, 1));
+        assert_eq!(message.attachments.len(), 2);
+        let preview = &message.attachments[0];
+        assert_eq!(preview.name, "preview.html");
+        assert_eq!(
+            STANDARD.decode(&preview.data).unwrap(),
+            b"<p>Preview</p><img src=https://preview.invalid/photo>"
+        );
+        assert_eq!(message.attachments[1].name, "logo.png");
+        assert_eq!(message.attachments[1].data, "AP8B");
+    }
+
+    #[test]
+    fn related_root_can_be_an_alternative_with_a_hidden_tracker() {
+        let raw = concat!(
+            "Content-Type: multipart/related; boundary=r; start=\"main@example.test\"\r\n\r\n",
+            "--r\r\nContent-Type: text/plain; name=notes.txt\r\n\r\nNotes\r\n",
+            "--r\r\nContent-Type: multipart/alternative; boundary=a\r\n",
+            "Content-ID: <main@example.test>\r\n\r\n",
+            "--a\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n会議 📅\r\n",
+            "--a\r\nContent-Type: text/html\r\n\r\n",
+            "<p>Meeting</p><img hidden src=//remote.invalid/id>\r\n--a--\r\n",
+            "--r\r\nContent-Type: text/html\r\n",
+            "Content-Disposition: attachment; filename=invoice.html\r\n\r\n",
+            "<img src=https://file.invalid/pixel>\r\n--r--\r\n"
+        );
+        let message = parse_mime(raw.as_bytes()).unwrap();
+        assert_eq!(message.body, "会議 📅");
+        assert_eq!((message.remote_images, message.suspected_trackers), (1, 1));
+        assert_eq!(message.attachments.len(), 2);
+        assert_eq!(message.attachments[0].name, "notes.txt");
+        assert_eq!(message.attachments[1].name, "invoice.html");
+    }
+
+    #[test]
+    fn unusable_related_start_keeps_the_first_displayable_part() {
+        for id in ["missing", "picture", "file"] {
+            let raw = format!(
+                "Content-Type: multipart/related; boundary=r; start=\"<{id}@example.test>\"\r\n\r\n\
+                 --r\r\nContent-Type: image/png\r\nContent-ID: <picture@example.test>\r\n\r\nPNG\r\n\
+                 --r\r\nContent-Type: text/plain\r\n\r\nMessage\r\n\
+                 --r\r\nContent-Type: text/html\r\nContent-ID: <file@example.test>\r\n\
+                 Content-Disposition: attachment; filename=file.html\r\n\r\n\
+                 <img src=https://file.invalid/pixel>\r\n--r--\r\n"
+            );
+            let message = parse_mime(raw.as_bytes()).unwrap();
+            assert_eq!(message.body, "Message");
+            assert_eq!((message.remote_images, message.suspected_trackers), (0, 0));
+            assert_eq!(message.attachments.len(), 2);
+            assert_eq!(message.attachments[1].name, "file.html");
+        }
+    }
 }

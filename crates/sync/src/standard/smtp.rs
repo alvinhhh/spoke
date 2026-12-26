@@ -31,7 +31,7 @@ pub(super) fn start_tls<S: Read + Write>(io: &mut S) -> Result<()> {
     let mut session = Session {
         io: BufReader::with_capacity(1, io),
     };
-    session.expect(b"220")?;
+    session.expect(&[b"220"])?;
     let hello = session.hello()?;
     extension(&hello, "STARTTLS").ok_or(Error::Unsupported)?;
     session.command(b"STARTTLS\r\n", b"220")?;
@@ -172,7 +172,7 @@ impl<S: Read + Write> Session<S> {
 
     fn sign_in(&mut self, username: &str, secret: &str, upgraded: bool) -> Result<String> {
         if !upgraded {
-            self.expect(b"220")?;
+            self.expect(&[b"220"])?;
         }
         let hello = self.hello()?;
         let offers = |name: &str| {
@@ -214,14 +214,15 @@ impl<S: Read + Write> Session<S> {
         for address in &mail.to {
             // Stopping at the first refusal means that nobody receives the message.
             let to = format!("RCPT TO:<{address}>\r\n");
-            self.command(to.as_bytes(), b"25").map_err(rejected)?;
+            self.send(to.as_bytes())?;
+            self.expect(&[b"250", b"251"]).map_err(rejected)?;
         }
         self.command(b"DATA\r\n", b"354").map_err(rejected)?;
         // Servers have to drop a message that breaks off before its final dot.
         self.send(&mail.data)?;
         // Once the dot is on its way, only a refusal shows that they did not take it.
         self.send(b".\r\n")
-            .and_then(|()| self.expect(b"250"))
+            .and_then(|()| self.expect(&[b"250"]))
             .map(drop)
             .map_err(|e| match rejected(e) {
                 e @ (Error::Unauthorized | Error::Invalid | Error::TooLarge | Error::Server) => e,
@@ -240,29 +241,30 @@ impl<S: Read + Write> Session<S> {
         result
     }
 
-    fn command(&mut self, line: &[u8], expected: &[u8]) -> Result<Vec<u8>> {
+    fn command(&mut self, line: &[u8], expected: &[u8; 3]) -> Result<Vec<u8>> {
         self.send(line)?;
-        self.expect(expected)
+        self.expect(&[expected])
     }
 
     fn send(&mut self, data: &[u8]) -> Result<()> {
-        // A reply that is already here would be taken for the answer to this.
-        if !self.io.buffer().is_empty() {
-            return Err(Error::Protocol);
-        }
         let io = self.io.get_mut();
         io.write_all(data)
             .and_then(|()| io.flush())
             .map_err(|_| Error::Offline)
     }
 
-    /// Requires a reply whose code starts with these digits.
-    fn expect(&mut self, digits: &[u8]) -> Result<Vec<u8>> {
+    fn expect(&mut self, codes: &[&[u8; 3]]) -> Result<Vec<u8>> {
         let reply = self.reply()?;
-        if reply.starts_with(digits) {
+        // We never pipeline. Reject a second buffered answer before deciding the
+        // outcome, even after the final dot where a failed QUIT would be ignored.
+        if !self.io.buffer().is_empty() {
+            return Err(Error::Protocol);
+        }
+        let status = enhanced_status(&reply)?;
+        if codes.iter().any(|&code| reply.starts_with(code)) {
             Ok(reply)
         } else {
-            Err(refusal(&reply))
+            Err(refusal(&reply, status))
         }
     }
 
@@ -281,7 +283,10 @@ impl<S: Read + Write> Session<S> {
             }
             let line = line.strip_suffix(b"\r\n").ok_or(Error::Protocol)?;
             let (code, text) = line.split_first_chunk::<3>().ok_or(Error::Protocol)?;
-            if !code.iter().all(u8::is_ascii_digit) || !reply.starts_with(code) {
+            if !matches!(code, [b'2'..=b'5', b'0'..=b'5', b'0'..=b'9'])
+                || !reply.starts_with(code)
+                || text.iter().any(|&b| b.is_ascii_control() && b != b'\t')
+            {
                 return Err(Error::Protocol);
             }
             match text.first() {
@@ -293,6 +298,34 @@ impl<S: Read + Write> Session<S> {
     }
 }
 
+/// An enhanced status, when present, must agree with the reply and its other lines.
+/// Free-form text such as an IP address is not a status.
+fn enhanced_status(reply: &[u8]) -> Result<Option<&[u8]>> {
+    let mut status = None;
+    for line in reply.split(|&b| b == b'\n') {
+        let Some(text) = line.get(4..) else { continue };
+        let Some(token) = text.split(u8::is_ascii_whitespace).find(|t| !t.is_empty()) else {
+            continue;
+        };
+        let [class @ (b'2' | b'4' | b'5'), b'.', rest @ ..] = token else {
+            continue;
+        };
+        let mut parts = rest.split(|&b| b == b'.');
+        let field = |s: &[u8]| (1..=3).contains(&s.len()) && s.iter().all(u8::is_ascii_digit);
+        if !parts.next().is_some_and(field)
+            || !parts.next().is_some_and(field)
+            || parts.next().is_some()
+        {
+            continue;
+        }
+        if *class != reply[0] || status.is_some_and(|previous| previous != token) {
+            return Err(Error::Protocol);
+        }
+        status = Some(token);
+    }
+    Ok(status)
+}
+
 /// Finds an extension and its parameters. The first line only names the server.
 fn extension<'a>(hello: &'a str, name: &str) -> Option<SplitAsciiWhitespace<'a>> {
     hello.lines().skip(1).find_map(|line| {
@@ -302,9 +335,9 @@ fn extension<'a>(hello: &'a str, name: &str) -> Option<SplitAsciiWhitespace<'a>>
 }
 
 /// Explains a complete reply other than the expected one.
-fn refusal(reply: &[u8]) -> Error {
+fn refusal(reply: &[u8], status: Option<&[u8]>) -> Error {
     // Too many recipients. Other temporary refusals can pass with time, this one cannot.
-    if matches!(reply.get(4..9), Some(b"4.5.3" | b"5.5.3")) {
+    if matches!(status, Some(b"4.5.3" | b"5.5.3")) {
         return Error::TooLarge;
     }
     match &reply[..3] {

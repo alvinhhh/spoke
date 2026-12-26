@@ -174,6 +174,12 @@ fn load<S: Read + Write>(
             break;
         }
         if !refused {
+            // Returning an error would discard the rotation and start every
+            // refresh with this same broken message. Save a limited cursor so
+            // the other retries get a turn, without paging forever on errors.
+            if known && tried < queue.len() && !moved && page.messages.is_empty() {
+                return Ok(false);
+            }
             failure = Some(error);
             break;
         }
@@ -360,9 +366,15 @@ impl<S: Read + Write> Session<S> {
         digits(word(rest).0)?;
         let oldest = self.count.saturating_sub(self.limits.messages);
         let text = self.listing("UIDL", Error::Unsupported)?;
+        let ids = entries(&text, self.count)?;
+        // A short listing would forget completed downloads and pending retries.
+        // Count message numbers before folding identical copies by unique-id.
+        if ids.len() != self.count as usize {
+            return Err(Error::Protocol);
+        }
         let mut known = HashSet::new();
         let mut listed = Vec::new();
-        for (number, unique_id) in entries(&text, self.count)? {
+        for (number, unique_id) in ids {
             let key = key(account_id, unique_id)?;
             // Identical copies of a message can share a unique-id.
             if number > oldest && known.insert(key) {

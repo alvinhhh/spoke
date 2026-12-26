@@ -10,6 +10,9 @@ use std::collections::{HashSet, VecDeque};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
+#[cfg(test)]
+mod tests;
+
 /// Typed Graph predicates. The caller never supplies an OData expression.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct MessageFilter {
@@ -247,6 +250,12 @@ fn addresses(s: &str) -> Result<Value> {
             .map(|a| json!({"emailAddress":{"address":a}}))
             .collect(),
     ))
+}
+
+enum Listing {
+    Collection,
+    Delta,
+    DeltaContinuation,
 }
 
 impl<T: Transport> Client<T> {
@@ -574,9 +583,10 @@ impl<T: Transport> Client<T> {
         &self,
         base: Request,
         next: Option<&str>,
-        delta: bool,
+        listing: Listing,
         limit: u16,
     ) -> Result<(Page, usize)> {
+        let delta = !matches!(listing, Listing::Collection);
         let expected = base.url.clone();
         let req = match next {
             None => base,
@@ -601,19 +611,37 @@ impl<T: Transport> Client<T> {
             cursor,
             ..Default::default()
         };
-        let mut seen = HashSet::new();
-        let mut budget = Budget::default();
         let items = values(&v)?;
+        let mut listed = HashMap::new();
+        let mut ids = Vec::new();
         for item in items.iter().rev() {
             let id = required(item, "id")?;
-            if !seen.insert(id) {
-                continue;
-            }
+            // A catch-up page can mix a removal with an older copy of the
+            // same message. Page order cannot settle conflicting revisions.
+            listed
+                .entry(id)
+                .and_modify(|state| {
+                    if delta && *state != Some(item) {
+                        *state = None;
+                    }
+                })
+                .or_insert_with(|| {
+                    ids.push(id);
+                    Some(item)
+                });
+        }
+        let mut budget = Budget::default();
+        for id in ids {
             // A delta removal is scoped to a folder. A move may already have
             // arrived via its destination. Never erase it on the old folder's word.
-            let complete = item.get("@removed").is_none()
-                && STATE.iter().all(|field| item.get(field).is_some());
-            let loaded = if complete {
+            // A delta may repeat the same immutable ID on later pages in
+            // any order. A continuation can resume in a new process, so a
+            // complete older row cannot override an intervening move.
+            let loaded = if !matches!(listing, Listing::DeltaContinuation)
+                && let Some(item) = listed[id]
+                && item.get("@removed").is_none()
+                && STATE.iter().all(|field| item.get(field).is_some())
+            {
                 self.folder_key(required(item, "parentFolderId")?)
                     .and_then(|folder| self.hydrate(item, folder))
             } else {
@@ -625,14 +653,25 @@ impl<T: Transport> Client<T> {
         Ok((page, items.len()))
     }
 
-    pub(super) fn graph_delta(&self, folder: &str, next: Option<&str>, limit: u16) -> Result<Page> {
+    pub(super) fn graph_delta(
+        &self,
+        folder: &str,
+        cursor: Option<&str>,
+        next: Option<&str>,
+        limit: u16,
+    ) -> Result<Page> {
         let id = self.resolve_folder(folder)?;
         self.cache_folder(&id, &id)?;
         let req = self
             .request(Method::GET, &["mailFolders", &id, "messages", "delta"])?
             .query("$select", FIELDS)
             .query("$orderby", "receivedDateTime desc");
-        Ok(self.graph_page(req, next, true, limit)?.0)
+        let listing = if next.is_some() {
+            Listing::DeltaContinuation
+        } else {
+            Listing::Delta
+        };
+        Ok(self.graph_page(req, next.or(cursor), listing, limit)?.0)
     }
 
     /// A message collection can be filtered without forwarding raw query
@@ -666,7 +705,7 @@ impl<T: Transport> Client<T> {
         let req = req
             .query("$select", FIELDS)
             .query("$top", &limit.to_string());
-        let (page, _) = self.graph_page(req, next, false, limit)?;
+        let (page, _) = self.graph_page(req, next, Listing::Collection, limit)?;
         let coverage = Coverage::of(&page);
         Ok((page, coverage))
     }
@@ -690,7 +729,8 @@ impl<T: Transport> Client<T> {
             // A bare link has no count. Assume the limit was reached.
             Some((link, Err(_))) => (SEARCH_LIMIT, Some(link.to_owned())),
         };
-        let (mut page, count) = self.graph_page(req, link.as_deref(), false, limit)?;
+        let (mut page, count) =
+            self.graph_page(req, link.as_deref(), Listing::Collection, limit)?;
         let seen = seen.saturating_add(count);
         page.next = page.next.map(|link| json!([seen, link]).to_string());
         let limited = page.next.is_none() && seen >= SEARCH_LIMIT;

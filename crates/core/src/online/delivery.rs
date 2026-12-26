@@ -5,7 +5,7 @@ use spoke_model::{Draft, Message, SentProgress};
 use spoke_store::{Delivery, DraftOutcome, DraftSync, SendOutcome};
 use spoke_sync::{SentLookup, SentSearch, Submission};
 
-fn retry_at(e: Remote) -> i64 {
+pub(super) fn retry_at(e: Remote) -> i64 {
     now()
         + match e {
             Remote::RateLimited { retry_after } => retry_after.clamp(1, 86_400) as i64,

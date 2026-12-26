@@ -528,7 +528,7 @@ impl<S: Read + Write> Run<'_, S> {
                 match refused {
                     // The server did not get to it, so the next visit asks again.
                     _ if uid <= rest => {}
-                    None => self.vanish(i, uid),
+                    None => self.missing(i, uid)?,
                     // One message can make the server refuse all others with it.
                     Some(_) if picks.len() > 1 => self.deliver(i, &[uid])?,
                     Some(_) if self.skip_failing => {
@@ -630,7 +630,7 @@ impl<S: Read + Write> Run<'_, S> {
             match refused {
                 // One message can make the server refuse all others with it.
                 _ if order.len() > 1 => self.load(i, vec![item])?,
-                Ok(()) if !empty => self.vanish(i, *uid),
+                Ok(()) if !empty => self.missing(i, *uid)?,
                 Err(e) if !self.skip_failing && !empty => self.fail(i, *uid, e),
                 _ => self.outline(i, item)?,
             }
@@ -709,7 +709,29 @@ impl<S: Read + Write> Run<'_, S> {
         self.progress = true;
     }
 
-    fn vanish(&mut self, i: usize, uid: u32) {
+    /// A successful FETCH can omit metadata or content. Check the UID alone
+    /// before forgetting it or releasing a copy from a previous UIDVALIDITY.
+    fn missing(&mut self, i: usize, uid: u32) -> Result<()> {
+        let found = match self.session.source(uid, false) {
+            Ok(found) => found,
+            // A refusal for one UID is not evidence that the message is
+            // gone. Leave it pending without discarding the other replies.
+            Err(e @ (Error::Server | Error::Unsupported | Error::Forbidden)) => {
+                self.fail(i, uid, e);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(item) = found {
+            if item.has("\\Deleted") {
+                self.hide(i, &item);
+            } else if self.skip_failing {
+                return self.outline(i, item);
+            } else {
+                self.fail(i, uid, Error::Server);
+            }
+            return Ok(());
+        }
         let folder = &mut self.state.folders[i];
         let had = folder.have.contains(uid);
         folder.forget(uid);
@@ -717,6 +739,7 @@ impl<S: Read + Write> Run<'_, S> {
         if had {
             self.lose(&name, validity, [uid].into_iter().collect());
         }
+        Ok(())
     }
 
     fn fail(&mut self, i: usize, uid: u32, e: Error) {

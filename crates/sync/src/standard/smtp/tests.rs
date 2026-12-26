@@ -35,6 +35,9 @@ struct Server {
     broken: bool,
     /// Hangs up instead of letting the client wait.
     hangs_up: bool,
+    /// Splits replies across reads, even within a status code or CRLF.
+    read_limit: Option<usize>,
+    fail_final_flush: bool,
 }
 
 impl Server {
@@ -91,7 +94,10 @@ impl Read for Server {
         if self.unread.is_empty() && !self.hangs_up {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        self.unread.read(buf)
+        // Only the requested read limit should split a scripted answer.
+        self.unread.make_contiguous();
+        let len = self.read_limit.unwrap_or(buf.len()).min(buf.len());
+        self.unread.read(&mut buf[..len])
     }
 }
 
@@ -113,6 +119,9 @@ impl Write for Server {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if self.fail_final_flush && !self.messages.is_empty() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         Ok(())
     }
 }
@@ -415,6 +424,14 @@ fn one_refused_recipient_stops_the_message_for_all() {
             ("504 5.5.2 incomplete\r\n", Error::Invalid),
             ("450 4.2.1 later\r\n", Error::Server),
             ("452-4.5.3 too\r\n452 4.5.3 many\r\n", Error::TooLarge),
+            ("452-too many\r\n452 4.5.3 recipients\r\n", Error::TooLarge),
+            ("452 4.5.30 later\r\n", Error::Server),
+            ("252 cannot verify\r\n", Error::Protocol),
+            ("259 unknown\r\n", Error::Protocol),
+            ("250-accepted\r\n550 unknown\r\n", Error::Protocol),
+            ("250-accepted\r\n250 5.1.1 unknown\r\n", Error::Protocol),
+            ("250 accepted\r\n550 unknown\r\n", Error::Protocol),
+            ("250-pending\r\n", Error::Offline),
             ("354 go\r\n", Error::Protocol),
             ("", Error::Offline),
         ] {
@@ -425,7 +442,7 @@ fn one_refused_recipient_stops_the_message_for_all() {
             let mut server = Server::new(&script);
             assert_eq!(send(&mut server, &draft()), Err(error), "{reply}");
             assert!(!server.commands.contains(&"DATA".into()));
-            assert!(server.messages.is_empty());
+            assert!(server.messages.is_empty() && server.partial.is_empty());
             let answered = !matches!(error, Error::Protocol | Error::Offline);
             let last = server.commands.last().unwrap();
             assert_eq!(last == "QUIT", answered);
@@ -509,6 +526,14 @@ fn after_the_final_dot_only_a_refusal_is_certain() {
         ("250-ok\r\n", Error::Ambiguous),
         ("250-ok\r\n550 no\r\n", Error::Ambiguous),
         ("550-no\r\n250 ok\r\n", Error::Ambiguous),
+        ("250 ok\r\n550 no\r\n", Error::Ambiguous),
+        ("451 later\r\n250 queued\r\n", Error::Ambiguous),
+        ("250 ok\r550 no\r\n", Error::Ambiguous),
+        ("451 later\0queued\r\n", Error::Ambiguous),
+        ("499 malformed\r\n", Error::Ambiguous),
+        ("354 4.5.3 unexpected\r\n", Error::Ambiguous),
+        ("250 5.1.1 unknown\r\n", Error::Ambiguous),
+        ("451 2.0.0 queued\r\n", Error::Ambiguous),
         ("221 bye\r\n", Error::Ambiguous),
         ("354 go\r\n", Error::Ambiguous),
         ("5.0.0 no\r\n", Error::Ambiguous),
@@ -525,6 +550,48 @@ fn after_the_final_dot_only_a_refusal_is_certain() {
             assert_eq!(server.commands[7], "DATA");
         }
     }
+}
+
+#[test]
+fn fragmented_multiline_replies_must_agree_before_delivery_is_settled() {
+    for (reply, result) in [
+        ("250-2.0.0 queued\r\n250 2.0.0 done\r\n", Ok(())),
+        ("250 4.5.3.1 queued\r\n", Ok(())),
+        ("451-4.3.0 busy\r\n451 4.3.0 later\r\n", Err(Error::Server)),
+        (
+            "550-refused\r\n550 5.5.3 too many\r\n",
+            Err(Error::TooLarge),
+        ),
+        ("250-queued\r\n250 4.3.0 later\r\n", Err(Error::Ambiguous)),
+        ("451-2.0.0 queued\r\n451 later\r\n", Err(Error::Ambiguous)),
+        (
+            "451-4.3.0 busy\r\n451 4.5.3 full\r\n",
+            Err(Error::Ambiguous),
+        ),
+        ("451-later\r\n451 4.3.0 busy\r", Err(Error::Ambiguous)),
+    ] {
+        let accepted = "251-2.1.5 forwarded\r\n251 2.1.5 ok\r\n";
+        let mut server = Server::new(&[HELLO, SIGNED_IN, OK, OK, accepted, OK, OK, GO, reply]);
+        server.read_limit = Some(1);
+        assert_eq!(send(&mut server, &draft()), result, "{reply:?}");
+        assert_eq!(server.messages.len(), 1);
+        let tail = if result == Err(Error::Ambiguous) {
+            &["DATA"][..]
+        } else {
+            &["DATA", "QUIT"][..]
+        };
+        assert_eq!(&server.commands[7..], tail);
+    }
+}
+
+#[test]
+fn a_failed_final_flush_can_leave_a_complete_message_on_the_server() {
+    let mut server = Server::accepting(OK);
+    server.fail_final_flush = true;
+    assert_eq!(send(&mut server, &draft()), Err(Error::Ambiguous));
+    assert_eq!(server.messages.len(), 1);
+    assert_eq!(server.unread, OK.as_bytes());
+    assert_eq!(&server.commands[7..], ["DATA"]);
 }
 
 #[test]

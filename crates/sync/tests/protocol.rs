@@ -148,8 +148,8 @@ fn gmail_preserves_history_anchor_across_backfill_and_deduplicates_events() {
             ok(json!({"messages":[{"id":"m2"}]})),
             gmail_msg("m2", &[]),
             ok(json!({"historyId":"500","nextPageToken":"more","history":[
-            {"messages":[{"id":"m1"}],"labelsRemoved":[{"message":{"id":"m1"}}]},
-            {"messagesDeleted":[{"message":{"id":"gone"}}]}]})),
+            {"id":"301","messages":[{"id":"m1"}],"labelsRemoved":[{"message":{"id":"m1"}}]},
+            {"id":"302","messagesDeleted":[{"message":{"id":"gone"}}]}]})),
             gmail_msg("m1", &["TRASH"]),
             raw(404, b""),
             ok(json!({"historyId":"501"})),
@@ -761,7 +761,7 @@ fn malformed_or_partial_pages_do_not_advance_checkpoints() {
     let (c, f) = client(
         Gmail,
         vec![
-            ok(json!({"historyId":"301","history":[{"messages":[{"id":"m1"}]}]})),
+            ok(json!({"historyId":"301","history":[{"id":"301","messages":[{"id":"m1"}]}]})),
             ok(json!({"id":"m1","raw":"%bad"})),
             ok(json!({"id":"m1"})),
         ],

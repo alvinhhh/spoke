@@ -444,7 +444,7 @@ impl<T: Transport> Client<T> {
         match self.account.provider {
             Provider::Imap | Provider::Pop3 => self.receive(next, limit).map(|pair| pair.0),
             Provider::Gmail => self.gmail_list(None, next, limit.clamp(1, 100)),
-            Provider::Graph => self.graph_delta(folder, next, limit.clamp(1, 100)),
+            Provider::Graph => self.graph_delta(folder, None, next, limit.clamp(1, 100)),
         }
     }
 
@@ -462,7 +462,7 @@ impl<T: Transport> Client<T> {
             Provider::Gmail => {
                 self.gmail_history(cursor.ok_or(Error::Expired)?, next, limit.clamp(1, 100))
             }
-            Provider::Graph => self.graph_delta(folder, next.or(cursor), limit.clamp(1, 100)),
+            Provider::Graph => self.graph_delta(folder, cursor, next, limit.clamp(1, 100)),
         }
     }
 

@@ -104,7 +104,7 @@ fn an_unreadable_gmail_message_does_not_stop_sync_or_search() {
     }
     for (n, bad) in cases.into_iter().enumerate() {
         let list = json!({"messages":[{"id":"bad"},{"id":"good"}],"nextPageToken":"2"});
-        let history = json!({"historyId":"12","history":[{"messagesAdded":[{"message":{"id":"bad"}},{"message":{"id":"good"}}]}]});
+        let history = json!({"historyId":"12","history":[{"id":"9","messagesAdded":[{"message":{"id":"bad"}},{"message":{"id":"good"}}]}]});
         let mut replies = match n % 3 {
             0 => vec![ok(json!({"historyId":"7"})), ok(list)],
             1 => vec![ok(history)],
@@ -307,8 +307,7 @@ fn failing_content_is_skipped_only_on_request_and_while_metadata_loads() {
 fn only_a_missing_message_is_removed() {
     // `Expired` would make the caller restart the whole stream.
     for status in [404, 410] {
-        let history =
-            json!({"historyId":"12","history":[{"messagesDeleted":[{"message":{"id":"gone"}}]}]});
+        let history = json!({"historyId":"12","history":[{"id":"9","messagesDeleted":[{"message":{"id":"gone"}}]}]});
         let (client, script) = Script::client(Gmail, vec![ok(history), reply(status, "")]);
         let page = client.changes("all", Some("8"), None, 10).unwrap();
         assert_eq!(

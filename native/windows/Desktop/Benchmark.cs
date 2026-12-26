@@ -91,7 +91,27 @@ internal sealed partial class Workspace
             long EngineNs, long CommandWaitNs);
         private sealed record Sample(string Name, int Serial, int Trial, string Target, long StartNs, long ReceivedNs, long DrawnNs, long HiddenNs,
             long HiddenEndNs, long VisibleStartNs, long VisibleNs, long SettledNs, long RestoredNs, long ConfirmedNs,
-            int Copies, int Ink, double Alike, bool Returned, Step[] Calls);
+            int Copies, int Ink, double Alike, bool Returned, Step[] Calls, LayoutTrace? Layout);
+
+        // Diagnostic only. Neither the frame predicate nor the clock depends on this.
+        private sealed class LayoutTrace(bool noticeOpen, double listHeight)
+        {
+            public bool NoticeOpen { get; } = noticeOpen;
+            public double ListHeight { get; } = listHeight;
+            public double DrawnHeight { get; set; }
+            public long NoticeNs { get; set; }
+            public long MergeStartNs { get; set; }
+            public long MergeEndNs { get; set; }
+        }
+        private LayoutTrace? layout;
+        public void NoticeShown()
+        {
+            if (layout is { NoticeNs: 0 }) layout.NoticeNs = BenchmarkClock.Now;
+        }
+        public void MergingPage()
+        {
+            if (layout is { MergeStartNs: 0 }) layout.MergeStartNs = BenchmarkClock.Now;
+        }
 
         private const double Width = 1100, CompactWidth = 960, Height = 640, Column = 360, Slide = 12;
         private const int Warm = 10, Rounds = 120, SmokeWarm = 2, SmokeRounds = 3, Start = -100;
@@ -136,7 +156,10 @@ internal sealed partial class Workspace
             app.root.Loaded += (_, _) => loaded = BenchmarkClock.Now;
             app.root.PreviewKeyDown += (_, e) =>
             {
-                if (trial is { Start: > 0, Received: 0 } current && e.Key == current.Key) current.Received = BenchmarkClock.Now;
+                if (trial is not { Start: > 0, Received: 0 } current || e.Key != current.Key) return;
+                current.Received = BenchmarkClock.Now;
+                if (current.Name is "archive" or "archive.paged" or "undo" or "undo.paged")
+                    layout = new(app.notice.IsOpen, app.list.ActualHeight);
             };
             // Raised on this thread right after a frame has gone to the compositor. What the controls hold then is what that frame shows.
             CompositionTarget.Rendered += (_, _) => Drawn();
@@ -151,6 +174,7 @@ internal sealed partial class Workspace
         // From Load: this page now fills the list.
         public void Filled(string query, MailPage? page)
         {
+            if (layout is { MergeStartNs: > 0, MergeEndNs: 0 }) layout.MergeEndNs = BenchmarkClock.Now;
             filled = page == null ? null : (query, page);
             if (trial is { Expected: not null, Received: > 0, Drawn: 0 } current)
             {
@@ -189,6 +213,7 @@ internal sealed partial class Workspace
             }
             try { if (!current.Goal()) return; }
             catch (Exception e) { Failed(e); return; }
+            if (layout != null) layout.DrawnHeight = app.list.ActualHeight;
             current.Page = filled?.Page;
             if (current.Name.StartsWith("thread.", StringComparison.Ordinal))
                 current.Newest = (app.reader.Children[^1] as Letter)?.Message;
@@ -457,7 +482,8 @@ internal sealed partial class Workspace
             samples.Add(new(current.Name, samples.Count + 1, round, target, current.Start, current.Received, current.Drawn,
                 view.Hidden, view.HiddenEnd, view.VisibleStart, view.Visible, view.Settled, restored, confirmed,
                 view.Copies, view.Ink, Math.Round(view.Alike, 3), returned,
-                [.. needed.Select(c => new Step(c.Op, c.Limit, c.Issued, c.Started, c.Encoded, c.Returned, c.Decoded, c.Engine, c.CommandWait))]));
+                [.. needed.Select(c => new Step(c.Op, c.Limit, c.Issued, c.Started, c.Encoded, c.Returned, c.Decoded, c.Engine, c.CommandWait))], layout));
+            layout = null;
             restored = 0;
             if (view.Picture != null)
             {

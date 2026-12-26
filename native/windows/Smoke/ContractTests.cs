@@ -482,6 +482,24 @@ internal static class ContractTests
         That(!changes.Contains(NotifyCollectionChangedAction.Reset) && changes.Count <= 3, "A new reply moves its conversation to the top");
         Update(("x", 1), ("c", 1), ("y", 1));
         Update();
+        var page = Enumerable.Range(0, 200).Select(i => (Id: i.ToString(), Version: 1)).ToArray();
+        Update(page);
+        foreach (int at in new[] { 0, 1, 98, 198, 199 })
+        {
+            var shorter = page.Where((_, i) => i != at).ToArray();
+            Update(shorter);
+            That(changes is [NotifyCollectionChangedAction.Remove], "Archive changes only the requested row");
+            Update(page);
+            That(changes is [NotifyCollectionChangedAction.Add], "Undo inserts only the requested row");
+            shorter[^1].Version++;
+            Update(shorter);
+            That(changes is [NotifyCollectionChangedAction.Remove, NotifyCollectionChangedAction.Replace],
+                "Removing a row also refreshes changed neighbours");
+            Update(page);
+            That(changes.Count == 2 && changes.Contains(NotifyCollectionChangedAction.Replace),
+                "Restoring an earlier version refreshes changed neighbours");
+        }
+        Update();
         return Task.CompletedTask;
     }
 

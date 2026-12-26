@@ -142,8 +142,11 @@ internal sealed partial class Workspace
         bool open = composer is Editing editing ? row.Source is DraftRow && editing.Session.Current.Id == row.Key.Id : panes && shown?.Key == row.Key;
         if (!open)
         {
-            if (list.SelectedItems.Count != 1 || !ReferenceEquals(Selected, row)) results.SelectionChanged();
-            Quietly(() => Choose(row));
+            if (list.SelectedItems.Count != 1 || !ReferenceEquals(Selected, row))
+            {
+                results.SelectionChanged();
+                Quietly(() => Choose(row));
+            }
             if (!await Read(row, deferStart: true)) return;
         }
         ShowDetail(true);
@@ -263,7 +266,7 @@ internal sealed partial class Workspace
             // Below a reply, the subject is already in the reply.
             if (!below) next.Add(Header(messages[^1].Subject, Owner(messages[^1].AccountId), note, shown?.Thread));
             var letters = reader.Children.OfType<Letter>().ToDictionary(l => (l.Message.AccountId, l.Message.Id));
-            int first = Array.FindIndex(messages, m => letters.ContainsKey((m.AccountId, m.Id)));
+            int first = letters.Count == 0 ? -1 : Array.FindIndex(messages, m => letters.ContainsKey((m.AccountId, m.Id)));
             first = first >= 0 ? Math.Min(first, newest) : newest >= LeastFolded ? newest : 0;
             // A sync can remove either end of the link while the result is still selected.
             var match = !below && shown is { Thread: ThreadKey key, Match: { Earlier: true } hit }
@@ -271,8 +274,15 @@ internal sealed partial class Workspace
             if (match == messages[newest]) match = null;
             if (first > 0)
             {
-                var ids = messages.Select(m => (m.AccountId, m.Id)).ToHashSet();
-                var history = reader.Children.OfType<History>().FirstOrDefault(h => h.Earlier.Any(m => ids.Contains((m.AccountId, m.Id)))) ?? new(this);
+                // A new visit starts with an empty reader. Only a refresh
+                // has an existing disclosure whose expanded rows can survive.
+                History? history = reader.Children.OfType<History>().FirstOrDefault();
+                if (history != null)
+                {
+                    var ids = messages.Select(m => (m.AccountId, m.Id)).ToHashSet();
+                    if (!history.Earlier.Any(m => ids.Contains((m.AccountId, m.Id)))) history = null;
+                }
+                history ??= new(this);
                 history.Update(messages[..first], match);
                 if (previous != readerDate)
                     foreach (var row in history.Rows)

@@ -7,7 +7,12 @@ on:
       - .github/workflows/windows-timing.yml
       - native/windows/benchmark.ps1
       - native/windows/**/Benchmark*.cs
+      - native/windows/Desktop/Actions.cs
+      - native/windows/Desktop/History.cs
+      - native/windows/Desktop/Inbox.cs
       - native/windows/Desktop/List.cs
+      - native/windows/Desktop/Reader.cs
+      - native/windows/Desktop/Workspace.cs
       - native/windows/Desktop/Search.cs
       - native/windows/Binding/Listing.cs
       - native/windows/Binding/SearchSession.cs

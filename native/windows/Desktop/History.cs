@@ -58,8 +58,13 @@ internal sealed partial class Workspace
         public void Update(Message[] earlier, Message? found)
         {
             match = found;
-            var known = Rows.Select(r => r.Message.Id).ToHashSet();
             Earlier = earlier;
+            if (!Toggle.Expanded)
+            {
+                Reveal(Batch);
+                return;
+            }
+            var known = Rows.Select(r => r.Message.Id).ToHashSet();
             int first = Array.FindIndex(earlier, m => known.Contains(m.Id));
             Reveal(first < 0 ? Batch : earlier.Length - first);
         }
@@ -83,7 +88,12 @@ internal sealed partial class Workspace
             Toggle.Show(inside.Length == 0 ? Theme.Text(label) : Line(Theme.Text(label), Note(inside)), Spoken(label, inside));
 
             var next = new List<UIElement> { Toggle };
-            if (Toggle.Expanded && hidden > 0)
+            if (!Toggle.Expanded)
+            {
+                Put(this, next);
+                return;
+            }
+            if (hidden > 0)
             {
                 label = $"Show {Math.Min(Batch, hidden)} more";
                 inside = string.Join(" · ", new[] { $"{hidden} not shown", Inside(Earlier[..hidden]) }.Where(s => s.Length > 0));

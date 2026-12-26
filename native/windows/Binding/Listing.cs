@@ -125,6 +125,35 @@ public static class Listing
     // Keys must be unique in next.
     public static void Update<T, TKey>(IList<T> shown, IReadOnlyList<T> next, Func<T, TKey> key, Func<T, T, bool> same) where TKey : notnull
     {
+        // Archive and Undo usually leave the whole day intact except for
+        // one row. Keep the other containers, including their focus and scroll
+        // positions. A changed neighbour still needs full reconciliation.
+        int before = shown.Count, after = next.Count;
+        bool Unchanged(int i, int j)
+        {
+            var old = shown[i];
+            var current = next[j];
+            return key(old).Equals(key(current)) && same(old, current);
+        }
+        if (Math.Abs(before - after) <= 1)
+        {
+            int first = 0;
+            while (first < Math.Min(before, after) && Unchanged(first, first)) first++;
+            if (first == before && first == after) return;
+            if (before != after)
+            {
+                int tail = Math.Min(before, after);
+                int i = before - 1, j = after - 1;
+                while (tail > first && Unchanged(i--, j--)) tail--;
+                if (tail == first)
+                {
+                    if (before > after) shown.RemoveAt(first);
+                    else shown.Insert(first, next[first]);
+                    return;
+                }
+            }
+        }
+
         var keys = next.Select(key).ToHashSet();
         for (int i = shown.Count - 1; i >= 0; i--)
             if (!keys.Contains(key(shown[i]))) shown.RemoveAt(i);

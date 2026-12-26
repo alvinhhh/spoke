@@ -83,7 +83,11 @@ internal sealed partial class Workspace
         listPane.RowDefinitions.Add(new() { Height = GridLength.Auto });
         listPane.RowDefinitions.Add(new());
         listPane.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        listPane.SizeChanged += (_, _) => ArrangeList();
+        listPane.SizeChanged += (_, change) =>
+        {
+            // Opening and closing Undo changes the height of the list.
+            if (change.NewSize.Width != change.PreviousSize.Width) ArrangeList();
+        };
         AutomationProperties.SetName(listPane, "Conversations");
         foreach (var note in new[] { coverage, providerNote, syncNote })
         {
@@ -328,6 +332,9 @@ internal sealed partial class Workspace
             int known = append ? Rows.Count() : 0;
             restore = results.RestoreSelection(selection, restore);
             bool inboxRefresh = !replaced && !append && !panes && !detail && current == Inbox && query.Length == 0;
+#if SPOKE_BENCHMARK
+            benchmark.MergingPage();
+#endif
             Merge(append ? [.. Rows, .. entries] : entries, restore, tryRealized: inboxRefresh,
                 checkPage: inboxRefresh);
 #if SPOKE_BENCHMARK

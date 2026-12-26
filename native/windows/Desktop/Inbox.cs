@@ -52,6 +52,7 @@ internal sealed partial class Workspace
     private int unsent;
     // Panes: list and message side by side. Detail: otherwise, the message is on screen and not the list.
     private bool panes, detail;
+    private (double Width, double TextScale) arrangedAt;
 
     private string? AccountId => accounts.Length > 1 ? chosen : null;
     private IEnumerable<Account> Scope => accounts.Where(a => AccountId == null || a.Id == AccountId);
@@ -333,19 +334,17 @@ internal sealed partial class Workspace
     {
         double width = root.ActualWidth, scale = display.TextScaleFactor;
         if (width <= 0) return;
+        arrangedAt = (width, scale);
         bool room = width >= 900 * scale, before = panes;
         pane.Visibility = Shown(room);
         Relabel(pane, look.ReadingPane ? "Hide reading pane" : "Show reading pane");
         panes = look.ReadingPane && room;
         // The window became too narrow for both. Keep the side that is in use.
         if (before && !panes) detail = composer != null || (shown != null && HasFocus(readerPane));
-        listPane.Visibility = Shown(panes || !detail);
-        readerPane.Visibility = Shown(panes || detail);
-        listColumn.Width = new(panes ? look.ListShare : detail ? 0 : 1, GridUnitType.Star);
+        PlacePanes();
         // A zero-width Thumb is still a keyboard target when a row is recycled.
         readerDivider.Visibility = Shown(panes);
         dividerColumn.Width = new(panes ? 9 : 0);
-        readerColumn.Width = new(panes ? 1 - look.ListShare : detail ? 1 : 0, GridUnitType.Star);
         listColumn.MinWidth = panes ? 280 : 0;
         readerColumn.MinWidth = panes ? 380 : 0;
         back.Visibility = Shown(!panes);
@@ -393,9 +392,25 @@ internal sealed partial class Workspace
 
     private static Visibility Shown(bool visible) => visible ? Visibility.Visible : Visibility.Collapsed;
 
+    private void PlacePanes()
+    {
+        listPane.Visibility = Shown(panes || !detail);
+        readerPane.Visibility = Shown(panes || detail);
+        listColumn.Width = new(panes ? look.ListShare : detail ? 0 : 1, GridUnitType.Star);
+        readerColumn.Width = new(panes ? 1 - look.ListShare : detail ? 1 : 0, GridUnitType.Star);
+    }
+
     private void ShowDetail(bool show)
     {
         detail = show;
+        // Opening a thread at the current size does not change the toolbar,
+        // list layout or editor. Keep the hidden list out of the tab order.
+        if (show && composer == null && shown?.Thread != null && arrangedAt.Width > 0 &&
+            arrangedAt == (root.ActualWidth, display.TextScaleFactor))
+        {
+            if (!panes) PlacePanes();
+            return;
+        }
         Arrange();
     }
 

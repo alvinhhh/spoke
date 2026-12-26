@@ -437,6 +437,32 @@ function Get-CopyTimes($Rows) {
     Get-Spread copy $times
 }
 
+# These counts describe which other UI work overlapped each action. They
+# never filter attempts or change their elapsed time.
+function Get-LayoutCounts($Runs) {
+    $events = foreach ($run in $Runs) {
+        foreach ($attempt in $run.samples) {
+            if ($attempt.trial -lt 0 -or -not $attempt.PSObject.Properties['layout'] -or $null -eq $attempt.layout) { continue }
+            $layout = $attempt.layout
+            [pscustomobject]@{
+                load = $run.scenario; action = $attempt.name
+                alreadyOpen = $layout.noticeOpen
+                resized = [Math]::Abs($layout.listHeight - $layout.drawnHeight) -gt 0.1
+                noticeBeforeDraw = $layout.noticeNs -gt 0 -and $layout.noticeNs -le $attempt.drawnNs
+                mergeBeforeDraw = $layout.mergeStartNs -gt 0 -and $layout.mergeStartNs -le $attempt.drawnNs
+                mergeBeforeCopy = $layout.mergeStartNs -gt 0 -and $layout.mergeStartNs -le $attempt.visibleNs
+            }
+        }
+    }
+    foreach ($group in $events | Group-Object load, action) {
+        $row = [ordered]@{ load = $group.Group[0].load; action = $group.Group[0].action; n = $group.Count }
+        foreach ($field in 'alreadyOpen', 'resized', 'noticeBeforeDraw', 'mergeBeforeDraw', 'mergeBeforeCopy') {
+            $row[$field] = @($group.Group.Where({ $_.$field })).Count
+        }
+        [pscustomobject]$row
+    }
+}
+
 # Include every sync page. Wait and hold are durations. Commit times need a shared clock.
 function Get-PageTimes($Runs) {
     $pages = @(foreach ($run in $Runs) { $run.backfill })
@@ -553,6 +579,11 @@ function Write-Report([object[]] $Items) {
                 }
                 "$($group.Name) restored $($previews.Count) of $($group.Count).$p95"
             }
+        }
+        $layout = @(Get-LayoutCounts $runs)
+        if ($layout.Count) {
+            'Archive and Undo counts. The list height is compared at input and first draw. Merge means applying a refreshed page.'
+            $layout | Format-Table -Property * -AutoSize | Out-String -Width 220
         }
         $copyTimes = @(Get-CopyTimes $rows)
         if ($copyTimes.Count -gt 0) {
@@ -773,6 +804,16 @@ function Test-Script {
     $got = @(Get-CopyTimes @(Test-Receipt $run $true)).ForEach({ "$($_.copy) $($_.n) $($_.p95)" }) -join ', '
     $n = @($run.samples | Where-Object trial -GE 0).Count
     Assert-That ($got -ceq "missCapture $($n - 1) 2000000, gap $($n - 1) 1000000, capture $n 5000000") "Self-test: copies are $got."
+    Assert-That (@(Get-LayoutCounts $run).Count -eq 0) 'Self-test: receipts before layout tracing.'
+    $measured = (& $archives $run)[0]
+    $measured | Add-Member -NotePropertyName layout -NotePropertyValue ([pscustomobject]@{
+        noticeOpen = $false; listHeight = 470; drawnHeight = 420
+        noticeNs = $measured.drawnNs; mergeStartNs = $measured.drawnNs + 1; mergeEndNs = $measured.visibleNs
+    })
+    $trace = @(Get-LayoutCounts $run)
+    Assert-That ($trace.Count -eq 1 -and $trace[0].n -eq 1 -and $trace[0].alreadyOpen -eq 0 -and
+        $trace[0].resized -eq 1 -and $trace[0].noticeBeforeDraw -eq 1 -and $trace[0].mergeBeforeDraw -eq 0 -and
+        $trace[0].mergeBeforeCopy -eq 1) 'Self-test: the page merged after drawing but before copying.'
     # One attempt alone, without a miss: the parts stay empty instead of counting a blank.
     $got = @(Get-CopyTimes @(Test-Receipt $run $true).Where({ $_.name -ceq 'archive' -and $_.trial -eq 0 })).ForEach({ "$($_.copy) $($_.n) $($_.p95)" }) -join ', '
     Assert-That ($got -ceq 'missCapture 0 , gap 0 , capture 1 5000000') "Self-test: one attempt gives $got."

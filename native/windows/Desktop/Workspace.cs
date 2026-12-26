@@ -196,6 +196,9 @@ internal sealed partial class Workspace : Window
         // Plain confirmations leave on their own. Problems and running work stay until they are dealt with.
         noticeEnds = until ?? (action == null && severity == InfoBarSeverity.Informational ? Now + 8 : null);
         Say(notice, message, severity, action == null ? null : Action(action, run!, quiet: true));
+#if SPOKE_BENCHMARK
+        benchmark.NoticeShown();
+#endif
     }
 
     private const string Undone = "Undone.";

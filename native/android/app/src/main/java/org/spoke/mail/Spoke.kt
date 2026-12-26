@@ -21,14 +21,13 @@ internal enum class InboxPreview(val lines: Int, val title: String) {
         fun restored(value: String?, compact: Boolean?): InboxPreview =
             entries.find { it.name == value } ?: when (compact) {
                 true -> None
-                false -> One
-                null -> Two
+                else -> One
             }
     }
 }
 
 internal data class Settings(
-    val sample: Boolean = false, val preview: InboxPreview = InboxPreview.Two,
+    val sample: Boolean = false, val preview: InboxPreview = InboxPreview.One,
     val left: Swipe = Swipe.Archive, val right: Swipe = Swipe.Read,
 )
 

@@ -359,7 +359,7 @@ internal class AndroidAlertCenter(private val app: Context) : AlertCenter {
         val notification = Notification.Builder(app, FOLLOW_UP_CHANNEL)
             .setSmallIcon(R.drawable.ic_follow_up)
             .setContentTitle("Follow-up due")
-            .setContentText("Open Reminders to review.")
+            .setContentText("Open Follow-ups to review.")
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setLocalOnly(true)
             .setAutoCancel(true)

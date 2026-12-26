@@ -178,17 +178,17 @@ private fun LazyListScope.end(vm: Mailbox) {
 
 @Composable private fun AccountChoices(vm: Mailbox, leave: (() -> Unit) -> Unit) {
     Column(CellInset) {
-        if (vm.accounts.size > 1) Cell("All accounts", vm.filter == null) { leave { vm.narrow(null) } }
+        if (vm.accounts.size > 1) Cell("All accounts", vm.filter == null, account = true) { leave { vm.narrow(null) } }
         vm.accounts.forEach { account ->
             val name = vm.listAccountName(account.id)
-            Cell(name, vm.accounts.size == 1 || vm.filter == account.id, detail = account.email.takeUnless { it == name }) {
+            Cell(name, vm.accounts.size == 1 || vm.filter == account.id, detail = account.email.takeUnless { it == name }, account = true) {
                 leave { if (vm.accounts.size > 1 && vm.account(account.id) != null) vm.narrow(account.id) }
             }
         }
     }
 }
 
-/** Accounts with their full addresses, then every place mail can be, then every way to look at it. */
+/** Accounts keep their full addresses. Folders and views share the selected account. */
 @Composable internal fun Mailboxes(vm: Mailbox, dismiss: () -> Unit) = Sheet(dismiss) { leave ->
     if (vm.accounts.size > 1) {
         AccountChoices(vm, leave)
@@ -200,13 +200,21 @@ private fun LazyListScope.end(vm: Mailbox) {
             leave { vm.choose(vm.filter, folder) }
         }
     }
+    val label = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 4.dp)
+    val divider = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
     Columns({
+        Heading("Folders", label)
         Folders(Folder.inbox)
         Cell("Drafts", vm.place == Place.Drafts, vm.shownDrafts.size) { leave { vm.show(Place.Drafts) } }
         Cell("Outbox", vm.place == Place.Outbox, vm.shownOutbox.size) { leave { vm.show(Place.Outbox) } }
-        Folders(Folder.sent, Folder.archive, Folder.all, Folder.spam, Folder.trash)
+        Folders(Folder.sent)
+        HorizontalDivider(divider)
+        Folders(Folder.archive, Folder.all, Folder.spam, Folder.trash)
     }, {
-        Folders(Folder.unread, Folder.starred, Folder.snoozed, Folder.important, Folder.needsReply, Folder.waiting, Folder.newsletters, Folder.reminders)
+        Heading("Views", label)
+        Folders(Folder.important, Folder.needsReply, Folder.waiting, Folder.newsletters)
+        HorizontalDivider(divider)
+        Folders(Folder.unread, Folder.starred, Folder.snoozed, Folder.reminders)
     })
     InboxCountNote(counts)
 }

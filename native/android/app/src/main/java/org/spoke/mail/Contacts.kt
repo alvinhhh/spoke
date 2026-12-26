@@ -9,11 +9,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -23,6 +25,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.text.BreakIterator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -115,19 +118,34 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
 }
 
 @Composable internal fun ContactSheet(vm: Mailbox, dismiss: () -> Unit) {
-    Sheet(dismiss, "Contact") { leave ->
-        ContactContent(vm, leave, dismiss)
-        TextButton(onClick = dismiss, modifier = Modifier.align(Alignment.End).padding(end = 12.dp)) { Text("Close") }
+    Sheet(dismiss) { leave ->
+        Box(Modifier.fillMaxWidth().semantics { paneTitle = "Contact" }) {
+            ContactContent(vm, leave, dismiss)
+            Hint("Close contact", Modifier.align(Alignment.TopEnd).padding(end = 8.dp)) {
+                IconButton(onClick = dismiss, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Outlined.Close, "Close contact", Modifier.size(22.dp))
+                }
+            }
+        }
     }
 }
 
-@Composable private fun ContactContent(vm: Mailbox, leave: (() -> Unit) -> Unit = { it() }, dismiss: () -> Unit = {}) {
+internal fun contactInitials(label: String): String {
+    val characters = BreakIterator.getCharacterInstance()
+    return label.trim().split(Regex("""\s+"""), limit = 3).take(2).filter(String::isNotEmpty).joinToString("") {
+        characters.setText(it)
+        it.substring(0, characters.next()).uppercase()
+    }
+}
+
+@Composable private fun ContactContent(vm: Mailbox, leave: (() -> Unit) -> Unit = { it() }, dismiss: (() -> Unit)? = null) {
     val source = vm.contactSource()
     val inset = Modifier.padding(horizontal = Edge)
+    val header = if (dismiss == null) Modifier else Modifier.heightIn(min = 48.dp).padding(end = 40.dp)
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val type = MaterialTheme.typography
     if (source == null) {
-        Text("No contact selected", inset, quiet, style = type.bodyMedium)
+        Text("No contact selected", inset.then(header), quiet, style = type.bodyMedium)
         return
     }
     // Replace the state holder as well as cancelling the read. A previous visit must
@@ -142,9 +160,9 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
     val loaded = result
     val contact = loaded?.getOrNull()
     when {
-        loaded == null -> Waiting("Loading contact")
-        loaded.isFailure -> Problem("Couldn’t load contact.", inset, "Try again") { retry++ }
-        contact == null -> Text("No contact in this conversation", inset, quiet, style = type.bodyMedium)
+        loaded == null -> Box(header) { Waiting("Loading contact") }
+        loaded.isFailure -> Problem("Couldn’t load contact.", inset.then(header), "Try again") { retry++ }
+        contact == null -> Text("No contact in this conversation", inset.then(header), quiet, style = type.bodyMedium)
         else -> {
             val info = contact.info
             val account = vm.listAccountName(source.owner.id)
@@ -152,10 +170,21 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
             val now = vm.minute
             Column(inset.fillMaxWidth()) {
                 val name = info.name.trim().takeUnless { it.isBlank() || it.equals(info.email, ignoreCase = true) }
-                SelectionContainer {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(name ?: info.email, Modifier.semantics { heading() }, style = type.titleMedium)
-                        if (name != null) Text(info.email, style = type.bodyMedium, color = quiet)
+                HStack(header.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+                    if (dismiss != null && LocalDensity.current.fontScale < 1.3f) {
+                        val ink = LocalPalette.current.accountInk(source.owner.provider)
+                        Box(Modifier.size(40.dp).background(ink.copy(alpha = 0.12f), CircleShape).clearAndSetSemantics {},
+                            contentAlignment = Alignment.Center) {
+                            Text(remember(name, info.email) { contactInitials(name ?: info.email) }, color = ink,
+                                style = type.titleSmall, maxLines = 1)
+                        }
+                    }
+                    SelectionContainer(Modifier.weight(1f)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(name ?: info.email, Modifier.semantics { heading() },
+                                style = if (dismiss == null) type.titleMedium else type.titleLarge)
+                            if (name != null) Text(info.email, style = type.bodyMedium, color = quiet)
+                        }
                     }
                 }
                 if (contact.canCompose) {
@@ -189,7 +218,7 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
             }
             for (message in contact.recent) {
                 ContactRow(message, account, clock, now) {
-                    if (contact.open(vm, message)) dismiss()
+                    if (contact.open(vm, message)) dismiss?.invoke()
                 }
             }
         }

@@ -45,7 +45,7 @@ import androidx.compose.ui.unit.dp
         }, trailing = { Switch(checked, onCheckedChange = null, Modifier.padding(start = 16.dp), enabled = ready) })
     }
     if (state.failed || state.access == AlertAccess.Unavailable) {
-        Problem("Couldn’t check alerts. Reminders are still available in Spoke.", Modifier.padding(horizontal = Edge),
+        Problem("Couldn’t check alerts. You can still open Follow-ups.", Modifier.padding(horizontal = Edge),
             action = "Try again", perform = alerts::refresh)
     } else if (state.access == AlertAccess.Blocked || state.access == AlertAccess.ChannelBlocked ||
         state.access == AlertAccess.Permission && (denied || state.enabled.containsValue(true))) {

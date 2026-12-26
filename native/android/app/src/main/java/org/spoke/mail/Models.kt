@@ -170,7 +170,7 @@ enum class Folder(val title: String) {
     inbox("Inbox"), all("All mail"), unread("Unread"), starred("Starred"), snoozed("Snoozed"), sent("Sent"),
     archive("Archive"), spam("Spam"), trash("Trash"),
     important("Important"), needsReply("Needs reply"), waiting("Waiting"), newsletters("Newsletters"),
-    reminders("Reminders"),
+    reminders("Follow-ups"),
 }
 /** Groups a person can choose for a thread. Null on the wire returns to the automatic choice. */
 enum class Group(val title: String) {

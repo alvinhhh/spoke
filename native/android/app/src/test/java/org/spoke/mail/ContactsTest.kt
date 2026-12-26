@@ -18,6 +18,14 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ContactsTest {
+    @Test fun initialsFollowTheDisplayedNameWithoutSplittingCharacters() {
+        assertEquals("MP", contactInitials(" Maya   Patel "))
+        assertEquals("M", contactInitials("maya@paper.example"))
+        assertEquals("李文", contactInitials("李 文"))
+        assertEquals("E\u0301N", contactInitials("e\u0301lodie Noel"))
+        assertEquals("🐋S", contactInitials("🐋 Studio"))
+    }
+
     private val work = ThreadKey("work", "quote")
     private val other = ThreadKey("personal", "quote")
     private val recipient = "jo@example.org"

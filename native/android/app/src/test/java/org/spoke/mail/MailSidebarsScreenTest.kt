@@ -79,6 +79,10 @@ class MailSidebarsScreenTest {
         rule.onNodeWithContentDescription("More").performClick()
         button("Contact").performClick()
         checkContact("Personal")
+        rule.onNode(hasText("Maya Patel") and isHeading()).assertIsDisplayed()
+        rule.onNodeWithContentDescription("Close contact").assertHeightIsAtLeast(48.dp).performClick()
+        button("Compose from Personal").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Back").assertIsDisplayed()
     }
 
     @Test fun foldersAndRailChangeTheListWithoutReplacingTheReaderSpace() {
@@ -93,8 +97,10 @@ class MailSidebarsScreenTest {
         rule.onNodeWithContentDescription("Inbox").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).performClick()
         rule.onNodeWithContentDescription("Inbox").assertIsSelected()
         rule.onNodeWithContentDescription("Mailboxes").performClick()
-        button("Reminders").performScrollTo().performClick()
-        rule.onNodeWithText("Nothing in Reminders").assertIsDisplayed()
+        rule.onNode(hasText("Folders") and isHeading()).assertExists()
+        rule.onNode(hasText("Views") and isHeading()).assertExists()
+        button("Follow-ups").performScrollTo().performClick()
+        rule.onNodeWithText("Nothing in Follow-ups").assertIsDisplayed()
         back()
         rule.onNodeWithContentDescription("Inbox").assertIsSelected()
     }

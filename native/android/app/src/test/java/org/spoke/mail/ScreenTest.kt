@@ -86,7 +86,7 @@ class ScreenTest {
         val recipient = "client@example.org"
         start { fake.install().followUps[key] = listOf(FollowUp("sent", "revision", NOW - 10, recipient)) }
         tap("Inbox")
-        rule.onNode(hasText("Reminders") and hasClickAction()).performScrollTo().performClick()
+        rule.onNode(hasText("Follow-ups") and hasClickAction()).performScrollTo().performClick()
         rule.onNode(hasText("Overdue") and isHeading()).assertIsDisplayed()
         quote.assert(hasText(recipient) and hasContentDescription("Overdue", substring = true))
         rule.onNode(hasContentDescription("Reschedule follow-up, $recipient", substring = true) and hasClickAction()).performClick()
@@ -131,6 +131,7 @@ class ScreenTest {
         val subject = "Review the revised print estimate by Friday at noon"
         val preview = "Please confirm by Friday at noon."
         start {
+            settings = settings.copy(preview = InboxPreview.Two)
             val mail = Row("work", "quote", "Maya Patel", subject, preview, NOW, true, true, 2, true,
                 "important", "", "inbox", hasDraft = true)
             fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(mail), false, false, false, 1))
@@ -260,7 +261,7 @@ class ScreenTest {
     }
 
     @Test fun restoresPreviewPreferenceWithoutExposingHiddenSnippetsOnUpgrade() {
-        assertEquals(InboxPreview.Two, InboxPreview.restored(null, null))
+        assertEquals(InboxPreview.One, InboxPreview.restored(null, null))
         assertEquals(InboxPreview.One, InboxPreview.restored(null, false))
         assertEquals(InboxPreview.None, InboxPreview.restored(null, true))
         assertEquals(InboxPreview.None, InboxPreview.restored("unknown", true))
@@ -271,6 +272,7 @@ class ScreenTest {
         start()
         val preview = hasText("The new quote is USD 650", substring = true)
         fun named() { quote.assert(hasText("Work")); weekend.assert(hasText("Personal")) }
+        assertEquals(InboxPreview.One, host.settings.preview)
         named(); quote.assert(preview)
         touch("More"); tap("Message preview"); tap("1 line")
         assertEquals(InboxPreview.One, host.settings.preview)
@@ -1121,8 +1123,8 @@ class ScreenTest {
         start()
         check("list")
         tap("Inbox"); check("mailboxes")
-        rule.onNode(hasText("Reminders") and hasClickAction()).performScrollTo().assertIsDisplayed().performClick()
-        shown("Nothing in Reminders")
+        rule.onNode(hasText("Follow-ups") and hasClickAction()).performScrollTo().assertIsDisplayed().performClick()
+        shown("Nothing in Follow-ups")
         back()
         quote.performClick(); check("thread")
         rule.onNode(hasText("Reply") and hasClickAction()).assertIsDisplayed().performClick()

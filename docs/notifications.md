@@ -40,7 +40,7 @@ Measure delays on [real phones](#checks-before-release) for a week before adding
 
 ### Follow-up alerts
 
-These are local alerts for sent messages with reminders. They do not require a relay or an extra mail permission. Turn on **Follow-up alerts** for a mailbox to allow them on this device. A platform permission request can appear when enabling alerts. Denying it leaves the Reminders view available.
+These are local alerts for sent messages with reminders. They do not require a relay or an extra mail permission. Turn on **Follow-up alerts** for a mailbox to allow them on this device. A platform permission request can appear when enabling alerts. You can still check follow-ups in the app if you decline.
 
 The [follow-up list](bindings.md#contact-and-thread-follow-ups) includes upcoming reminders. Only due items can trigger an alert. Dismissing or rescheduling a reminder changes it on this device only. The next check drops it from the due group. During the 30-second undo window, Spoke still checks for replies. Undo keeps an answered reminder closed and preserves any alert acknowledgement for the restored date.
 
@@ -53,7 +53,7 @@ Each platform waits for a recent sync attempt before showing a new alert for a c
 A reminder can request a receive-only check. This honors the provider's retry time. It never submits drafts, sends queued messages or applies mailbox actions.
 
 - On an inactive Mac a new alert can request a check. A displayed alert can request another check after 15 minutes.
-- On Android, the background worker can look for replies when an alert is due and the last attempt is over a minute old. It can check an existing banner again after 15 minutes. Tap an alert to open Reminders for that mailbox. If you’re writing a message, finish or close the draft first. Spoke checks that the reminder is still active before opening the list.
+- On Android, the background worker can look for replies when an alert is due and the last attempt is over a minute old. It can check an existing banner again after 15 minutes. Tap an alert to open **Follow-ups** for that mailbox. If you’re writing a message, finish or close the draft first. Spoke checks that the reminder is still active before opening the list.
 - On iOS and macOS, a mailbox that has finished checking for replies can show an alert while another is still updating. This also applies to iOS background refresh.
 - On Windows, a new alert can request one check between regular refreshes when the app is inactive. A refresh due within 30 seconds takes priority. The in-app notice is available if Windows cannot show a banner. Turning off alerts cancels pending banner requests and closing the app waits for the setting to be saved.
 

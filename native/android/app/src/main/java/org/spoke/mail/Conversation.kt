@@ -27,6 +27,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import android.text.format.Formatter
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -117,10 +119,10 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                 if (back != null) Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = back)
             }, actions = actions@{
                 if (draftOnly != null) return@actions
-                if (earlier) TextButton(onClick = {
+                if (earlier) Action(Symbols.Latest, "Go to latest message") {
                     list.requestScrollToItem(firstMessage + latest - hidden)
                     visit?.clearMatch()
-                }) { Text("Latest") }
+                }
                 Action(Symbols.Archive, "Archive") { vm.act(target, Mutation.archive) }
                 Action(Icons.Outlined.Delete, "Move to Trash") { vm.act(target, Mutation.trash) }
                 Overflow(listOf(
@@ -181,7 +183,12 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             itemsIndexed(thread.drop(hidden), key = { _, message -> "message:" + message.id }) { index, message ->
                 if (fold > 0 || index > 0) HorizontalDivider(Modifier.padding(horizontal = Edge))
                 val matched = hidden + index == match
-                MessageView(vm, message, clock, open = matched || hidden + index >= latest, matched = matched,
+                val label = when {
+                    matched -> if (earlier) "Earlier match" else "Search match"
+                    earlier && hidden + index == latest -> "Latest"
+                    else -> null
+                }
+                MessageView(vm, message, clock, open = matched || hidden + index >= latest, label = label,
                     hit = if (matched) visit?.hit?.bodyHit(key, message) else null)
             }
             if (draftOnly == null) preparedReply(vm, vm.writing, key, clock)
@@ -257,7 +264,9 @@ private fun String.beforeQuote(prefix: String): Int {
     return end
 }
 
-@Composable private fun MessageView(vm: Mailbox, message: Message, clock: Clock, open: Boolean, matched: Boolean, hit: SearchHighlight?) {
+internal fun Color.matchBackground() = if (luminance() > 0.5f) Color(0xffffda80) else Color(0xff684407)
+
+@Composable private fun MessageView(vm: Mailbox, message: Message, clock: Clock, open: Boolean, label: String?, hit: SearchHighlight?) {
     var expanded by rememberSaveable(message.id) { mutableStateOf(open) }
     val partial = "spoke:body-unavailable" in message.labels
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
@@ -271,14 +280,16 @@ private fun String.beforeQuote(prefix: String): Int {
         Column(Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Collapse" else "Expand", role = Role.Button) { expanded = !expanded }
             .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
             .padding(horizontal = Edge, vertical = 12.dp)) {
-            if (matched) Text("Search match", color = MaterialTheme.colorScheme.primary, style = type.labelMedium)
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(message.sender, Modifier.padding(end = 12.dp).alignByBaseline(), style = type.titleMedium,
                     fontWeight = if (message.unread) FontWeight.Bold else null)
-                HStack(Modifier.alignByBaseline(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                FlowRow(Modifier.alignByBaseline(), horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                     if (message.unread) Text("Unread", Modifier.alignByBaseline(), LocalPalette.current.unread, style = type.labelMedium)
-                    Text(clock.sent(message.at, vm.minute), Modifier.alignByBaseline(), quiet, style = type.bodySmall)
-                    Disclosure(expanded)
+                    if (label != null) Text(label, Modifier.alignByBaseline(), MaterialTheme.colorScheme.primary, style = type.labelMedium)
+                    HStack(Modifier.alignByBaseline(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                        Text(clock.sent(message.at, vm.minute), Modifier.weight(1f, fill = false), quiet, style = type.bodySmall)
+                        Disclosure(expanded)
+                    }
                 }
             }
             if (expanded) Text(message.route(), color = quiet, style = type.bodyMedium)
@@ -299,7 +310,7 @@ private fun String.beforeQuote(prefix: String): Int {
                 Text("The sender requested a read receipt. No receipt was sent.",
                     Modifier.padding(horizontal = Edge, vertical = 3.dp), color = quiet, style = type.bodySmall)
             }
-            val tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+            val tint = MaterialTheme.colorScheme.surface.matchBackground()
             val content = remember(message.body, message.bodyRuns, quoted, hit, tint) {
                 val rendered = formattedBody(message.body, message.bodyRuns)
                 val visible = when {

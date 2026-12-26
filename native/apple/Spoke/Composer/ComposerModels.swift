@@ -12,6 +12,12 @@ struct ComposerIdentity: Equatable, Sendable, Identifiable {
     var mailbox: String? {
         label.contains("@") && label.caseInsensitiveCompare(address) != .orderedSame ? label : nil
     }
+    var senderWithLabel: String {
+        guard mailbox == nil, !label.isEmpty, label.caseInsensitiveCompare(address) != .orderedSame else {
+            return senderDescription
+        }
+        return label + ", " + address
+    }
     var senderDescription: String {
         if let mailbox { return address + " through " + mailbox }
         return address

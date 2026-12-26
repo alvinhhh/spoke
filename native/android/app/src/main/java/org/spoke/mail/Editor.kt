@@ -92,6 +92,8 @@ internal class Editor(
     // Only a successful write advances this editor's view of the stored version.
     private var stored by mutableLongStateOf(if (alreadySaved) draft.revision else -1L)
     val untouched get() = stored == -1L && draft.revision == 0L
+    val saved get() = stored >= 0 && stored == draft.revision && problem == null &&
+        !busy && importing == 0 && tracking.saved
     private var finished = false
     private var recovering = false
     private val writing = Mutex()

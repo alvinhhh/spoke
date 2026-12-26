@@ -71,6 +71,7 @@ final class ReplyTargetTests: XCTestCase {
         XCTAssertEqual(editor.replyTarget, target)
 
         editor.draft.threadId = "weekend"
+        XCTAssertNil(editor.replyTarget)
         do {
             _ = try await editor.original()
             XCTFail("Another conversation was accepted as the original")

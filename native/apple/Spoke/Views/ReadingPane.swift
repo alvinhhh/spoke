@@ -177,7 +177,7 @@ struct ReadingPane: View {
                     }
                     if let latest = visible.last {
                         #if os(iOS)
-                        if groupHistory ? earlierOpen : visible.dropLast().contains(where: { expanded.contains($0.id) }) {
+                        if match == nil, groupHistory ? earlierOpen : visible.dropLast().contains(where: { expanded.contains($0.id) }) {
                             Text("Latest message")
                                 .font(.callout.weight(.medium)).foregroundStyle(MailColor.secondary)
                                 .accessibilityAddTraits(.isHeader).padding(.top, 12)
@@ -614,10 +614,14 @@ struct NewerMessages: View {
     var body: some View {
         Button(action: jump) {
             HStack(spacing: 4) {
+                #if os(macOS)
                 ViewThatFits(in: .horizontal) {
                     Text(verbatim: latest).fixedSize()
                     Text("Latest").fixedSize()
                 }
+                #else
+                Text("Go to latest")
+                #endif
                 Image(systemName: "arrow.down").imageScale(.small).accessibilityHidden(true)
             }
             .font(.footnote.weight(.medium).monospacedDigit())
@@ -694,34 +698,40 @@ struct MessageCard: View {
 
     private var timing: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            #if os(macOS)
             if identifyLatest {
                 Text("Latest").font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
             }
-            #endif
             MessageTime(date: record.date)
+            #if os(macOS)
             if let onward { onward }
+            #endif
+        }
+    }
+
+    @ViewBuilder private var foldMessage: some View {
+        if let collapse {
+            Button(action: collapse) {
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
+                    #if os(macOS)
+                    .frame(width: 18, height: 20)
+                    #else
+                    .frame(width: 44, height: 44)
+                    #endif
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Collapse message from " + record.sender)
+            .accessibilityValue(record.historyDescription)
+            .accessibilityIdentifier("history." + record.id)
         }
     }
 
     private func narrowHeader(inlineTime: Bool = true) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            if let collapse {
-                Button(action: collapse) {
-                    Image(systemName: "chevron.down")
-                        .font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
-                        #if os(macOS)
-                        .frame(width: 18, height: 20)
-                        #else
-                        .frame(width: 44, height: 44)
-                        #endif
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Collapse message from " + record.sender)
-                .accessibilityValue(record.historyDescription)
-                .accessibilityIdentifier("history." + record.id)
-            }
+            #if os(macOS)
+            foldMessage
+            #endif
             Button { showDetails.toggle() } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(verbatim: record.sender).lineLimit(2).font(.body.weight(.semibold))
@@ -741,6 +751,9 @@ struct MessageCard: View {
             .accessibilityHint(showDetails ? "Hide message details" : "Show message details")
             Spacer(minLength: 0)
             if inlineTime { timing }
+            #if os(iOS)
+            if collapse != nil { foldMessage.padding(.trailing, -8) }
+            #endif
         }
         #if os(macOS)
         .padding(.leading, collapse == nil ? 0 : -26)
@@ -753,6 +766,14 @@ struct MessageCard: View {
             if let columns { wideHeader(columns) } else { narrowHeader() }
             #else
             VStack(alignment: .leading, spacing: 0) {
+                if let onward {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text("Earlier match").font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
+                            .accessibilityAddTraits(.isHeader)
+                        Spacer(minLength: 0)
+                        onward
+                    }
+                }
                 ViewThatFits(in: .horizontal) {
                     narrowHeader()
                     VStack(alignment: .leading, spacing: 0) {

@@ -1,14 +1,27 @@
 import SwiftUI
 import Observation
 
-/// Names the message a draft answers without keeping its body. The sender wrote these strings.
-struct ReplyTarget: Equatable, Sendable {
+/// Display metadata and a short, read-only quote. Never reuse as editable mail or as a recipient.
+struct ReplyTarget: Equatable, Sendable, CustomStringConvertible {
+    var description: String { "ReplyTarget(<redacted>)" }
+    let key: MailKey
+    let newer: Int
+    #if os(iOS)
+    let excerpt: String
+    #endif
     let sender: String
     /// Nil when it is already shown as the sender.
     let address: String?
     let date: Date
 
-    init?(_ message: MailMessage) {
+    init?(_ message: MailMessage, newer: Int = 0) {
+        self.key = MailKey(accountId: message.accountId, threadId: message.threadId)
+        self.newer = newer
+        #if os(iOS)
+        let part = String(message.body.unicodeScalars.prefix(512))
+        let quote = part.visibleText.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        excerpt = String(quote.prefix(240))
+        #endif
         let name = Self.line(message.senderName), from = Self.line(message.from)
         guard let sender = name ?? from, message.at > 0 else { return nil }
         self.sender = sender
@@ -33,9 +46,6 @@ struct ReplyTarget: Equatable, Sendable {
         return date.formatted(sameYear ? style : style.year())
     }
 
-    // Isolated, so that a name in another direction can't move the date.
-    func summary(_ locale: Locale) -> String { "\u{2068}\(sender)\u{2069} · \(time(locale))" }
-
     func details(_ locale: Locale) -> String {
         let people = [sender, address].compactMap { $0 }.map { "\u{2068}\($0)\u{2069}" }
         let full = Date.FormatStyle(date: .long, time: .shortened, locale: locale)
@@ -54,7 +64,12 @@ final class EditorSession: Identifiable {
     var reading: ReplyReading?
     private(set) var replyVersion: UInt64 = 0
     /// From the last `original()`. Nil until one succeeds, and again after one fails.
-    private(set) var replyTarget: ReplyTarget?
+    private var pinnedTarget: ReplyTarget?
+    var replyTarget: ReplyTarget? {
+        guard let pin = pinnedTarget, draft.id == id, draft.accountId == pin.key.accountId,
+              draft.threadId == pin.key.threadId else { return nil }
+        return pin
+    }
     var expandedHistory: ReplyBoundary?
 
     func observeReplyChanges(_ changes: MailChange) {
@@ -91,7 +106,7 @@ final class EditorSession: Identifiable {
         do {
             let result = try await readOriginal()
             // A read that began before a change must not replace a later one.
-            if version == replyVersion { showTarget(ReplyTarget(result.message)) }
+            if version == replyVersion { showTarget(ReplyTarget(result.message, newer: result.newer)) }
             return result
         } catch {
             if version == replyVersion, !Task.isCancelled, !(error is CancellationError) { showTarget(nil) }
@@ -100,7 +115,7 @@ final class EditorSession: Identifiable {
     }
 
     private func showTarget(_ target: ReplyTarget?) {
-        if replyTarget != target { replyTarget = target }
+        if pinnedTarget != target { pinnedTarget = target }
     }
 
     private func readOriginal() async throws -> ReplySource {

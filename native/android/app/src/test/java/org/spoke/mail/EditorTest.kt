@@ -98,11 +98,16 @@ class EditorTest {
 
     @Test fun typingIsSavedOnceAfterAPause() = runTest {
         val it = reply()
+        assertFalse(it.editor.saved)
         for (text in listOf("T", "Th", "Thanks")) { it.editor.edit { copy(body = text) }; advanceTimeBy(100) }
         assertTrue(it.saves().isEmpty())
+        assertFalse(it.editor.saved)
         advanceTimeBy(300); runCurrent()
         assertEquals(listOf(3L), it.saves().map { save -> save.revision() })
         assertEquals("Thanks", it.stored?.body)
+        assertTrue(it.editor.saved)
+        it.editor.edit { copy(body = "Thanks again") }
+        assertFalse(it.editor.saved)
     }
 
     @Test fun replyShowsTheNewestMailWithoutSendingIt() = runTest {
@@ -163,6 +168,7 @@ class EditorTest {
         it.editor.edit { copy(body = "Keep me") }
         advanceTimeBy(300); runCurrent()
         assertEquals("storage", it.editor.problem)
+        assertFalse(it.editor.saved)
         var closed = false
         it.editor.close { closed = true }; runCurrent()
         assertTrue(it.editor.unsaved && !closed)

@@ -151,7 +151,7 @@ class ConversationTest {
         (-15..-1).forEach { fake.add(it) }
         val old = fake.thread(key).first().copy(body = "Estimate USD 800")
         openResult(old, old.body, "Earlier")
-        header(old.sender, "Expanded").assertIsDisplayed().assert(hasText("Search match"))
+        header(old.sender, "Expanded").assertIsDisplayed().assert(hasText("Earlier match"))
         assertHighlighted(old.body)
         replyToLatest.assertIsDisplayed().assert(hasText("Work"))
         reply.assertDoesNotExist()
@@ -160,8 +160,9 @@ class ConversationTest {
         arrive { add(1) }
         header("Sender -8", "Collapsed").assertIsDisplayed()
         replyToLatest.assertIsDisplayed()
-        rule.onNodeWithText("Latest").performClick()
+        rule.onNodeWithContentDescription("Go to latest message").performClick()
         header("Sender 1", "Expanded").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Go to latest message").assertDoesNotExist()
         rule.onNodeWithText("Latest").assertDoesNotExist()
         replyToLatest.assertDoesNotExist()
         reply.assertIsDisplayed().assert(hasText("Work"))
@@ -177,10 +178,14 @@ class ConversationTest {
         reply.assertIsDisplayed()
         replyToLatest.assertDoesNotExist()
         rule.onNodeWithText("Latest").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Go to latest message").assertDoesNotExist()
         arrive { add(1) }
         rule.onNodeWithText("Account: Work").assertIsDisplayed()
         replyToLatest.assertIsDisplayed().assertIsEnabled()
         rule.onNodeWithText("Forward latest").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Go to latest message").assertIsDisplayed()
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Sender 1"))
+        header("Sender 1", "Expanded").assert(hasText("Latest"))
         rule.onNodeWithText("Body 2").assertDoesNotExist()
     }
 
@@ -191,6 +196,8 @@ class ConversationTest {
         val (old, latest) = fake.thread(key)
         fake.deliver(latest.copy(cc = listOf("studio@example.org")))
         openResult(old.copy(body = "Estimate USD 800"), "Estimate USD 800", "Earlier")
+        rule.onNode(hasText(old.sender) and hasText("Earlier match")).assertIsDisplayed()
+        rule.onNode(hasText(latest.sender) and hasText("Latest")).assertIsDisplayed()
         rule.onNode(hasText("Reply all to latest") and hasClickAction()).assertIsDisplayed()
         rule.onNode(hasContentDescription("More") and hasClickAction()).performClick()
         for (action in listOf("Reply to latest", "Reply all to latest", "Forward latest")) {
@@ -203,6 +210,7 @@ class ConversationTest {
         val latest = fake.install().thread(key).last().copy(body = "🌻\r\nThanks\r\n\r\n> Estimate 800 https://example.org")
         openResult(latest, "Estimate 800", "Estimate")
         assertHighlighted(latest.body)
+        rule.onNodeWithContentDescription("Go to latest message").assertDoesNotExist()
         rule.onNodeWithText("Latest").assertDoesNotExist()
         rule.onNodeWithText("Hide quoted text").performClick()
         rule.onNodeWithText(latest.body).assertDoesNotExist()
@@ -231,6 +239,7 @@ class ConversationTest {
         reply.assertDoesNotExist()
         replyToLatest.assertDoesNotExist()
         rule.onNodeWithText("Latest").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Go to latest message").assertDoesNotExist()
     }
 
     private fun FakeEngine.offer(text: String, version: String = "one", preview: Boolean = true) {

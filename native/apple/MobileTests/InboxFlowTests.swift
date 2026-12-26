@@ -171,6 +171,13 @@ final class InboxFlowTests: XCTestCase {
             let original = try await editor.original()
             XCTAssertEqual(original.message.id, "q2")
             XCTAssertTrue(original.message.body.contains("USD 650"))
+            let source = try XCTUnwrap(editor.replyTarget)
+            XCTAssertEqual(source.key, quote)
+            XCTAssertTrue(source.excerpt.contains("USD 650"))
+            XCTAssertFalse(source.excerpt.contains("USD 800"))
+            XCTAssertFalse(source.excerpt.contains("\n"))
+            XCTAssertFalse(editor.draft.body.contains(source.excerpt))
+            XCTAssertFalse(String(describing: source).contains("650"))
             XCTAssertEqual(editor.draft.accountId, "work")
         }
     }

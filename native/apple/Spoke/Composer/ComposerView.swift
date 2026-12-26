@@ -809,8 +809,60 @@ private struct ComposerContent: View {
             }
             .frame(minHeight: bodyMinimum, idealHeight: bodyMinimum, maxHeight: .infinity)
             attachments(column)
+            #if os(iOS)
+            if let target = host.replyTarget, let show = host.showOriginal, !panelVisible {
+                originalPreview(target, open: show)
+                    .padding(.horizontal, ComposerColumn.margin)
+                    .padding(.bottom, 8)
+            }
+            #endif
         }
     }
+
+    #if os(iOS)
+    // Outside the editor. Selecting this passage opens the pinned source,
+    // including after the draft is resumed or the conversation moves on.
+    private func originalPreview(_ target: ReplyTarget, open: @escaping () -> Void) -> some View {
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: 5) {
+                let layout = typeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+                    : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+                layout {
+                    Text(verbatim: "Message from \u{2068}\(target.sender)\u{2069}")
+                        .fontWeight(.medium).foregroundStyle(MailColor.ink)
+                        .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 6) {
+                        Text(verbatim: target.time(locale)).monospacedDigit()
+                        Image(systemName: "chevron.forward").imageScale(.small).accessibilityHidden(true)
+                    }.layoutPriority(1)
+                }
+                if target.newer > 0 {
+                    Text(target.newer == 1 ? "1 newer message" : "\(target.newer) newer messages")
+                        .fontWeight(.medium).foregroundStyle(MailColor.ink)
+                }
+                if !target.excerpt.isEmpty {
+                    Text(verbatim: target.excerpt)
+                        .font(.subheadline)
+                        .lineLimit(typeSize.isAccessibilitySize ? 2 : 3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(MailColor.read)
+            .padding(.leading, 12)
+            .overlay(alignment: .leading) { Rectangle().fill(MailColor.secondary.opacity(0.5)).frame(width: 2) }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("compose.source")
+        .accessibilityHint("Show the message this draft replies to")
+    }
+    #endif
 
     /// Two scroll views would compete for the pointer if a short reply asked for more than it has.
     private var bodyMinimum: CGFloat {
@@ -903,11 +955,12 @@ private struct ComposerContent: View {
         }
         let content = WrappingLayout(spacing: 9) { parts }
         #else
-        let content = VStack(alignment: .leading, spacing: 2) {
+        let content = WrappingLayout(spacing: 8) {
             Text(verbatim: title ?? "Account not available")
-                .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-            if let mailbox = current?.mailbox {
-                Text(verbatim: "Through " + mailbox).font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            if let current, !current.label.isEmpty, current.label.caseInsensitiveCompare(current.address) != .orderedSame {
+                Text(verbatim: current.mailbox.map { "Through " + $0 } ?? current.label)
+                    .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
             }
         }
         #endif
@@ -917,7 +970,7 @@ private struct ComposerContent: View {
             .padding(.vertical, 4)
             .help(reason)
             .accessibilityLabel("From")
-            .accessibilityValue(Text(verbatim: current?.senderDescription ?? "Account not available"))
+            .accessibilityValue(Text(verbatim: current?.senderWithLabel ?? "Account not available"))
             .accessibilityHint(reason)
     }
 
@@ -1237,12 +1290,8 @@ private struct ComposerContent: View {
         }
         #if os(iOS)
         if let show = host.showOriginal {
-            // A menu shows the second text below the title.
-            Button(action: show) {
-                Text("Show original")
-                if let target = host.replyTarget { Text(verbatim: target.summary(locale)) }
-                Image(systemName: "text.quote")
-            }
+            Button("Show original", systemImage: "text.quote", action: show)
+                .accessibilityValue(Text(verbatim: host.replyTarget?.details(locale) ?? ""))
                 .accessibilityIdentifier("compose.original")
         }
         #endif
@@ -1400,13 +1449,16 @@ private struct ComposerContent: View {
             }
             .disabled(!canEdit)
         }
+        .frame(width: 0, height: 0)
         .opacity(0)
         .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
         .accessibilityHidden(true)
     }
 
     private func shortcut(_ command: ComposerCommand, action: @escaping () -> Void) -> some View {
         Button(command.title, action: action)
+            .accessibilityHidden(true)
             .focusable(false)
             .keyboardShortcut(command.key, modifiers: command.modifiers)
     }

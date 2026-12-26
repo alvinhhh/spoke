@@ -146,7 +146,8 @@ internal class DraftTracking(
     /** Why [shown] is missing or not stored: an error code, or `service` if the mailbox has another image service by now. */
     var problem by mutableStateOf<String?>(null); private set
     val loading get() = shown == null && problem == null
-    private var stored: TrackingSettings? = null
+    private var stored by mutableStateOf<TrackingSettings?>(null)
+    val saved get() = shown != null && shown == stored && problem == null
     private val writing = Mutex()
 
     /** [problem] in words. */

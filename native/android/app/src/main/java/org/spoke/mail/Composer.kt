@@ -118,6 +118,10 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     var discarding by remember(editor, draft.revision) { mutableStateOf(false) }
     var cautions by remember(editor, draft.revision) { mutableStateOf<List<String>?>(null) }
     val enabled = !editor.busy
+    val mailbox = vm.listAccountName(editor.account.id).takeUnless { it.isBlank() || '@' in it }
+    val senderDetail = listOfNotNull(mailbox, if (vm.sample) SAMPLE else null,
+        if (editor.saved && editor.from.isNotEmpty() && vm.trouble(draft.accountId, draft.id) == null) "Saved" else null)
+        .joinToString(" · ")
     if (inserting) {
         Snippets(editor.engine, draft.accountId, modifier, { inserting = false }) { text ->
             if (vm.editor === editor && editor.draft.body == body.text) update(insertSnippet(body, text))
@@ -129,7 +133,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             TopAppBar(navigationIcon = {
                 Action(Icons.Outlined.Close, "Save and close", Modifier.padding(start = 4.dp), enabled) { vm.closeEditor() }
             }, title = {
-                Sender(editor, vm.sample)
+                Sender(editor, senderDetail)
             }, actions = {
                 Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
                 Overflow(listOfNotNull(
@@ -160,6 +164,10 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)) {
+            // At large font sizes the address needs both lines of the toolbar.
+            if (valueColumn() == null && senderDetail.isNotEmpty()) Text(senderDetail,
+                Modifier.padding(horizontal = Edge, vertical = 6.dp), MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall)
             if (!editor.account.sample && editor.from.isNotEmpty() && !editor.from.equals(editor.account.email, true)) {
                 Text("Through ${editor.account.email}", Modifier.padding(horizontal = Edge, vertical = 6.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
@@ -243,7 +251,7 @@ private object AddressSize : TextAutoSize {
 }
 
 /** The sending address stays in view, in full, while the message scrolls. */
-@Composable private fun Sender(editor: Editor, sample: Boolean) {
+@Composable private fun Sender(editor: Editor, detail: String) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val style = MaterialTheme.typography.titleMedium.copy(lineHeight = 1.3.em)
     val status = when {
@@ -258,17 +266,14 @@ private object AddressSize : TextAutoSize {
         Text(buildAnnotatedString {
             if (status == null) withStyle(SpanStyle(quiet)) { append("From ") }
             append(status ?: address)
-        }, Modifier.heightIn(max = 64.dp).semantics {
-            heading()
-            // Large text leaves the bar no second line, so here only a screen reader says it.
-            if (sample) stateDescription = SAMPLE
-        }, autoSize = TextAutoSize.StepBased(10.sp, 16.sp), maxLines = 2, style = style)
+        }, Modifier.heightIn(max = 64.dp).semantics { heading() },
+            autoSize = TextAutoSize.StepBased(10.sp, 16.sp), maxLines = 2, style = style)
         return
     }
     val spoken = status ?: "From $address"
     // As tall as the bar. The address gets what the line above it leaves.
     Column(Modifier.heightIn(max = 64.dp)) {
-        if (sample) Text(SAMPLE, Modifier.padding(start = column - BarText), quiet, style = MaterialTheme.typography.bodySmall,
+        if (detail.isNotEmpty()) Text(detail, Modifier.padding(start = column - BarText), quiet, style = MaterialTheme.typography.bodySmall,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
         // Two texts on screen, one heading for a screen reader.
         HStack(Modifier.clearAndSetSemantics { heading(); text = AnnotatedString(spoken) }) {
@@ -494,7 +499,7 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
     }.padding(start = 16.dp)) {
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
             Heading("Latest message: ${message.byline(clock, now)}")
-            TextButton(onClick = open, enabled = enabled, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("Conversation") }
+            TextButton(onClick = open, enabled = enabled, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("View conversation") }
         }
         SelectionContainer {
             Text(text, Modifier.fillMaxWidth(), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)

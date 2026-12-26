@@ -242,6 +242,7 @@ class RulesTest {
     @Test fun textStaysReadableInEveryPalette() {
         fun contrast(a: Color, b: Color) = listOf(a.luminance(), b.luminance()).sortedDescending().let { (x, y) -> (x + 0.05f) / (y + 0.05f) }
         for ((palette, least) in listOf(LightPalette to 4.5f, DarkPalette to 4.5f, LightContrastPalette to 7f, DarkContrastPalette to 7f)) with(palette.colors) {
+            assertTrue(contrast(onSurface, surface.matchBackground()) >= least)
             // Pages, sheets, menus and dialogs. The last one marks selected rows.
             for (surface in listOf(surface, surfaceContainerLow, surfaceContainer, surfaceContainerHigh, secondaryContainer)) {
                 for (text in listOf(onSurface, onSurfaceVariant, primary, error, palette.unread)) assertTrue(contrast(text, surface) >= least)

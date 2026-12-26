@@ -17,7 +17,8 @@ internal sealed partial class Workspace : Window
 {
     private readonly Vault vault;
     private readonly Grid root = new(), stage = new(), titleBar = new() { Height = 32, Background = new SolidColorBrush(Colors.Transparent) };
-    private readonly InfoBar notice = new() { IsOpen = false, MaxWidth = 640, Margin = new(12, 0, 12, 12) };
+    private readonly InfoBar notice = new() { IsOpen = false, MaxWidth = 640, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Grid footerGuide = new();
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly QuerySlot login = new();
     private readonly UISettings display = new();
@@ -49,7 +50,7 @@ internal sealed partial class Workspace : Window
             root.RowDefinitions.Add(new() { Height = height });
         Place(root, titleBar, 0);
         Place(root, stage, 1);
-        Place(root, notice, 2);
+        Place(root, new Footer(notice, footerGuide), 2);
         // The canvas reaches the top of the window. The empty strip drags it and leaves room for the window buttons.
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(titleBar);
@@ -85,6 +86,53 @@ internal sealed partial class Workspace : Window
         Grid.SetColumn(item, column);
         Grid.SetColumnSpan(item, columns);
         grid.Children.Add(item);
+    }
+
+    // Give short confirmations room beside the shortcut keys without moving the list.
+    // Measure the keys first. A longer notice gets its own line at the full window width.
+    private sealed partial class Footer : Panel
+    {
+        private const double Edge = 12, GuideHeight = 56, MinNoticeWidth = 280;
+        private readonly InfoBar bar;
+        private readonly Grid keys;
+        private double beside, keyHeight;
+
+        public Footer(InfoBar bar, Grid keys)
+        {
+            this.bar = bar;
+            this.keys = keys;
+            Children.Add(bar);
+            Children.Add(keys);
+        }
+
+        protected override Size MeasureOverride(Size available)
+        {
+            keys.Measure(new(available.Width, double.PositiveInfinity));
+            keyHeight = keys.DesiredSize.Height > 0 ? Math.Max(GuideHeight, keys.DesiredSize.Height) : 0;
+            double width = Math.Max(0, available.Width - 2 * Edge);
+            double room = Math.Min(bar.MaxWidth, width - keys.DesiredSize.Width);
+            beside = 0;
+            if (keyHeight > 0 && bar.IsOpen && room >= MinNoticeWidth)
+            {
+                bar.Measure(new(room, double.PositiveInfinity));
+                if (bar.DesiredSize.Height <= keyHeight) beside = room;
+            }
+            if (beside == 0) bar.Measure(new(width, double.PositiveInfinity));
+            double below = beside == 0 && bar.IsOpen ? bar.DesiredSize.Height + Edge : 0;
+            double wanted = beside > 0 ? keys.DesiredSize.Width + beside + 2 * Edge
+                : Math.Max(keys.DesiredSize.Width, bar.IsOpen ? bar.DesiredSize.Width + 2 * Edge : 0);
+            return new(wanted, keyHeight + below);
+        }
+
+        protected override Size ArrangeOverride(Size final)
+        {
+            double start = beside > 0 ? beside + 2 * Edge : 0;
+            keys.Arrange(new(start, 0, Math.Max(0, final.Width - start), keyHeight));
+            bar.Arrange(beside > 0
+                ? new Rect(Edge, 0, beside, keyHeight)
+                : new Rect(Edge, keyHeight, Math.Max(0, final.Width - 2 * Edge), bar.DesiredSize.Height));
+            return final;
+        }
     }
 
     private static StackPanel Column(double spacing, params UIElement[] items)
@@ -315,6 +363,7 @@ internal sealed partial class Workspace : Window
         page.VerticalAlignment = VerticalAlignment.Center;
         AutomationProperties.SetLandmarkType(page, AutomationLandmarkType.Main);
         stage.Children.Clear();
+        PlaceGuide();
         stage.Children.Add(new ScrollViewer { Content = page });
         Title = "Spoke";
     }

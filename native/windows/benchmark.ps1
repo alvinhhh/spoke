@@ -359,6 +359,7 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
         $row['lockWait'] = $lockWait
         $row['active'] = $active
         foreach ($part in 'capture', 'missCapture', 'gap') { $row[$part] = $copies[$part] }
+        $row['drawn'] = $sample.drawnNs - $sample.startNs
         [pscustomobject] $row
     }
     if ($Run.scenario -ceq 'sync') {
@@ -414,6 +415,31 @@ function Get-Summary($Rows) {
                 if ($column -ceq 'hidden') { $line.misses = $values.Count }
             }
             [pscustomobject] $line
+        }
+    }
+}
+
+# Rendered runs after submission to the compositor. Its timestamp cannot prove the
+# picture was still absent. With no missed copy we can only start at the input.
+function Get-ScreenBounds($Rows) {
+    foreach ($group in $Rows | Where-Object trial -GE 0 | Group-Object load, name | Sort-Object Name) {
+        $load, $name = $group.Values
+        $members = $group.Group
+        $hits, $misses = $members.Where({ $null -eq $_.hidden }, 'Split')
+        # Rank both endpoints over the same attempts, including every first-copy hit.
+        $lower = Get-P95 $members.ForEach({ $_.hidden ?? 0L })
+        $upper = Get-P95 $members.visible
+        $limit = Get-Limit $name
+        $result = if ($null -eq $limit) { 'none' }
+            elseif ($upper -lt $limit * 1e6) { 'meets' }
+            elseif ($lower -ge $limit * 1e6) { 'misses' }
+            else { 'overlaps' }
+        [pscustomobject] [ordered]@{
+            load = $load; action = $name; hits = $hits.Count; misses = $misses.Count
+            lower = $lower; upper = $upper; limit = $limit; result = $result
+            drawn = Get-P95 $members.drawn
+            onHit = ($hits.Count -and $null -ne $hits[0].capture) ? (Get-P95 $hits.capture) : $null
+            afterMiss = ($misses.Count -and $null -ne $misses[0].capture) ? (Get-P95 $misses.capture) : $null
         }
     }
 }
@@ -510,12 +536,12 @@ function Read-Receipts([string[]] $Paths) {
     }
 }
 
-# Everything but names, counts and limits is a time.
+# Everything but labels, counts and limits is a time.
 function Format-Lines($Lines) {
     $Lines | ForEach-Object {
         $line = [ordered]@{}
         foreach ($field in $_.PSObject.Properties) {
-            $line[$field.Name] = $field.Name -cin 'load', 'action', 'attempts', 'n', 'limit', 'misses', 'page', 'copy' ? $field.Value : (Format-Time $field.Value)
+            $line[$field.Name] = $field.Name -cin 'load', 'action', 'attempts', 'n', 'limit', 'hits', 'misses', 'result', 'page', 'copy' ? $field.Value : (Format-Time $field.Value)
         }
         [pscustomobject] $line
     } | Format-Table -Property * -AutoSize | Out-String -Width 220
@@ -562,6 +588,16 @@ function Write-Report([object[]] $Items) {
 
     $summary = @(Get-Summary $rows)
     if ($summary.Count -gt 0) {
+        'Input to composed screen, p95 bounds in ms across all measured attempts.'
+        'Lower uses zero for a first-copy hit and the start of the last nonmatching copy for a miss. Upper is visible, including capture.'
+        'Drawn is the p95 from input to the Rendered callback. It runs after frame submission and may follow the screen change.'
+        if ($runs[0].schema -ge 3) {
+            'OnHit and afterMiss give the p95 duration of the first matching copy, split by whether the first copy matched.'
+        }
+        else { 'These receipts have no copy durations. Hits are inferred when hiddenNs equals drawnNs.' }
+        'Meets requires upper below the limit. Misses means lower reached the limit. Overlaps is inconclusive. Comparisons use unrounded times.'
+        'Release checks still require visible below the limit and check storage separately.'
+        Format-Lines (Get-ScreenBounds $rows)
         'The p95 of each action in ms, from the input to a copy of the screen that shows the result.'
         'Every column has its own p95, so the parts do not add up.'
         if ($runs[0].schema -ge 2) {
@@ -801,6 +837,34 @@ function Test-Script {
     $line = & $summarize $run
     Assert-That ($line.n -eq 3 -and $line.misses -eq 2 -and $line.hidden -eq 4000000 -and $line.visible -eq 12000000 -and
         $line.capture -eq 5000000) 'Self-test: one first copy with the result.'
+    $hit = (& $archives $run)[0]
+    $originalStart = $hit.visibleStartNs
+    $hit.visibleStartNs = $hit.drawnNs + 1000000L
+    $mixed = @(Test-Receipt $run $true)
+    $bounds = @(Get-ScreenBounds ($mixed + $sync) | Where-Object action -CEQ 'archive')
+    Assert-That ($bounds.Count -eq 2 -and $bounds[0].load -ceq 'idle' -and $bounds[0].hits -eq 1 -and $bounds[0].misses -eq 2 -and
+        $bounds[0].onHit -eq 8000000 -and $bounds[0].afterMiss -eq 5000000 -and $bounds[0].drawn -eq 3000000 -and
+        $bounds[0].lower -eq 4000000 -and $bounds[0].upper -eq 12000000 -and $bounds[0].result -ceq 'meets' -and
+        $bounds[1].load -ceq 'sync' -and $bounds[1].hits -eq 0 -and $bounds[1].misses -eq 3 -and $null -eq $bounds[1].onHit) 'Self-test: bounds by load.'
+    $hit.visibleStartNs = $originalStart
+
+    # One miss in twenty cannot lift the lower p95. Two can. Compare before rounding.
+    $first = $mixed | Where-Object { $_.name -ceq 'archive' -and $_.trial -eq 0 }
+    $miss = $archive.PSObject.Copy()
+    $miss.load, $miss.trial, $miss.hidden, $miss.visible = 'idle', 1, 100000000L, 108000000L
+    $first.visible = 100000000L
+    $line = Get-ScreenBounds (@($first) * 19 + $miss)
+    Assert-That ($line.lower -eq 0 -and $line.upper -eq 100000000 -and $line.result -ceq 'overlaps') 'Self-test: a miss above p95.'
+    $line = Get-ScreenBounds (@($first) * 18 + $miss + $miss)
+    Assert-That ($line.lower -eq 100000000 -and $line.upper -eq 108000000 -and $line.result -ceq 'misses') 'Self-test: lower at the limit.'
+    $first.visible--
+    $line = Get-ScreenBounds @($first)
+    Assert-That ($line.result -ceq 'meets' -and $null -eq $line.afterMiss) 'Self-test: upper just below the limit.'
+    $first.name = 'typed.update'
+    $first.drawn, $first.visible = 251000000L, 260000000L
+    $line = Get-ScreenBounds @($first)
+    Assert-That ($line.limit -eq 250 -and $line.lower -eq 0 -and $line.result -ceq 'overlaps') 'Self-test: a late callback cannot prove a miss.'
+    Assert-That ((Get-ScreenBounds $idle | Where-Object action -CEQ 'list.inbox').result -ceq 'none') 'Self-test: an action without a limit.'
     $got = @(Get-CopyTimes @(Test-Receipt $run $true)).ForEach({ "$($_.copy) $($_.n) $($_.p95)" }) -join ', '
     $n = @($run.samples | Where-Object trial -GE 0).Count
     Assert-That ($got -ceq "missCapture $($n - 1) 2000000, gap $($n - 1) 1000000, capture $n 5000000") "Self-test: copies are $got."
@@ -827,6 +891,12 @@ function Test-Script {
     $line = $rows | Where-Object name -CEQ 'archive' | Select-Object -Last 1
     Assert-That ($null -eq $line.hidden -and $null -eq $line.capture -and $line.lockWait -eq 2000000 -and $rows[1].hidden -gt 0 -and
         @(Get-CopyTimes $rows).Count -eq 0) 'Self-test: copies in schema 2.'
+    $line = Get-ScreenBounds $legacy | Where-Object action -CEQ 'archive'
+    Assert-That ($line.misses -eq 3 -and $line.lower -eq 4000000 -and $line.upper -eq 12000000 -and
+        $null -eq $line.afterMiss) 'Self-test: schema 1 misses without copy durations.'
+    $line = Get-ScreenBounds $rows | Where-Object action -CEQ 'archive'
+    Assert-That ($line.hits -eq 3 -and $line.lower -eq 0 -and $line.upper -eq 12000000 -and
+        $null -eq $line.onHit) 'Self-test: schema 2 hits without copy durations.'
 
     foreach ($wrong in '1.5', '-1', '"1"', 'null') {
         $reason = try { Assert-Numbers "{`"at`":1,`"endNs`":7,`"startNs`": $wrong}"; 'none' } catch { $_.Exception.Message }
@@ -900,6 +970,8 @@ function Test-Script {
     Assert-That ($text.Contains('restored 1 of 3. p95 restored 2.0 ms, confirmed 25.0 ms.')) 'Self-test: the Undo summary includes a warmup or misses a preview.'
     $text = & $report $late
     Assert-That ($text -cmatch '(?m)^sync +archive +all +3 +100 +5012\.0 ') 'Self-test: the report leaves out a slow attempt.'
+    Assert-That ($text -cmatch '(?m)^load +action +hits +misses +lower +upper +limit +result +drawn +onHit +afterMiss *$' -and
+        $text -cmatch '(?m)^sync +archive +0 +3 +5004\.0 +5012\.0 +100 +misses +3\.0 +5\.0 *$') 'Self-test: the report lacks the screen bounds.'
     Assert-That ($text -cmatch '(?m)^load +action +attempts +n +limit +visible +hidden +misses +capture +stored ' -and
         $text -cmatch '(?m)^sync +archive +all +3 +100 +5012\.0 +5004\.0 +3 +5\.0 ' -and
         $text -cmatch '(?m)^capture +\d+ +5\.0 +5\.0 +5\.0 *$') 'Self-test: the report lacks the copies.'

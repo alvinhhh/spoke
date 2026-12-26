@@ -239,9 +239,13 @@ internal sealed partial class Workspace
                 before = Host();
                 (work, busy) = (BenchmarkScreen.Processors(), self.TotalProcessorTime);
                 if (run.Scenario != "start") await Exercise();
-                if (run.Smoke && run.Scenario == "idle") CheckMenuSelection();
                 Remember("end");
                 after = Host();
+                if (run.Smoke && run.Scenario == "idle")
+                {
+                    CheckMenuSelection();
+                    await CheckReaderCommands();
+                }
             }
             catch (Exception e)
             {
@@ -272,6 +276,34 @@ internal sealed partial class Workspace
                 Environment.ExitCode = failure == null ? 0 : 1;
             }
             finally { await app.Shut(); }
+        }
+
+        // Outside the timed run, change both flags before the list hears
+        // about them. The command names must describe what a click will do.
+        private async Task CheckReaderCommands()
+        {
+            app.timer.Stop();
+            await Settle();
+            await CheckFlags(app.Rows.First());
+            app.look = app.look with { ReadingPane = true };
+            app.Arrange();
+            await Settle(() => app.panes && app.shown?.Thread != null);
+            await CheckFlags(app.Rows.First(row => row.Key != app.shown?.Key));
+        }
+
+        private async Task CheckFlags(Entry row)
+        {
+            if (row.Thread is not ThreadKey key)
+                throw new BenchmarkStop("Expected a conversation in the inbox.");
+            var star = await app.mail.Mutate([key], Mutation.Star(!row.Starred));
+            var read = await app.mail.Mutate([key], Mutation.Read(row.Unread));
+            await app.OpenEntry(row);
+            if (app.Targets is not [var target] || target.Thread != key || target.Starred == row.Starred ||
+                target.Unread == row.Unread || app.star.Label != StarLabel([target]) || app.unread.Label != ReadLabel([target]))
+                throw new BenchmarkStop("The reader commands used stale list flags.");
+            app.Return();
+            await app.mail.Undo(read.ReceiptId);
+            await app.mail.Undo(star.ReceiptId);
         }
 
         // A sync can replace the selection while the person is choosing

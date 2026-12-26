@@ -188,7 +188,7 @@ internal sealed partial class Workspace
         Place(toolbar, tools, 0, 2);
     }
 
-    private readonly Grid guide = new() { Visibility = Visibility.Collapsed };
+    private readonly Grid guide = new() { Visibility = Visibility.Collapsed }, paneGuide = new();
     private readonly StackPanel listKeys = KeyGroup(), moreKeys = KeyGroup(), editKeys = KeyGroup(), resultKeys = KeyGroup();
     private readonly TextBlock replyHint = Theme.Text("Reply", Theme.Secondary);
     private readonly TextBlock submitLabel = Theme.Text("Results", Theme.Secondary);
@@ -260,7 +260,27 @@ internal sealed partial class Workspace
         guide.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle"), VerticalAlignment = VerticalAlignment.Top });
         guide.Children.Add(keys);
         guide.Children.Add(hide);
-        return guide;
+        paneGuide.Children.Add(guide);
+        split.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => PlaceGuide());
+        return paneGuide;
+    }
+
+    // The notice stays in the window even when the list gives way to a message or settings.
+    // In split view keep the shortcuts under the list, independent of the reader.
+    private void PlaceGuide()
+    {
+        bool showingList = (panes || !detail) && MailShown && stage.Children.Contains(desk);
+        footerGuide.Visibility = Shown(showingList);
+        var host = panes ? paneGuide : footerGuide;
+        if (guide.Parent is not Grid current || current == host) return;
+        var focused = guide.XamlRoot != null && HasFocus(guide)
+            ? FocusManager.GetFocusedElement(guide.XamlRoot) as Control : null;
+        current.Children.Remove(guide);
+        host.Children.Add(guide);
+        if (showingList && focused != null)
+        {
+            if (!focused.Focus(FocusState.Keyboard)) FocusList(tryRealized: true);
+        }
     }
 
     private void FillFolders()
@@ -342,6 +362,7 @@ internal sealed partial class Workspace
         // The window became too narrow for both. Keep the side that is in use.
         if (before && !panes) detail = composer != null || (shown != null && HasFocus(readerPane));
         PlacePanes();
+        if (before != panes) UpdateCommands();
         // A zero-width Thumb is still a keyboard target when a row is recycled.
         readerDivider.Visibility = Shown(panes);
         dividerColumn.Width = new(panes ? 9 : 0);
@@ -373,7 +394,9 @@ internal sealed partial class Workspace
         searchScope.Visibility = Shown(searching && units >= 545);
         tools.Visibility = Shown(!searching || units >= 545);
         guide.Margin = new(side, 0, side, 0);
-        guide.Visibility = Shown(look.ShowShortcuts && (searching || place == Inbox) && units >= 480);
+        bool showGuide = look.ShowShortcuts && (searching || place == Inbox) && units >= 480;
+        bool moveFocus = !showGuide ? HasFocus(guide) : (searching || units >= 760) && HasFocus(paletteKey);
+        guide.Visibility = Shown(showGuide);
         moreKeys.Visibility = Shown(!searching && units >= 760);
         paletteKey.Visibility = Shown(!searching && units < 760);
         openKey.Visibility = Shown(!panes && units >= (searching ? 650 : 600));
@@ -381,6 +404,8 @@ internal sealed partial class Workspace
         notes.Margin = new(side + 32, 0, side + 16, 0);
         list.Padding = new(side, 0, side, 24);
         UseLayout(look.Layout(units));
+        if (moveFocus && listPane.Visibility == Visibility.Visible && MailShown && dialog == null)
+            FocusList(tryRealized: true);
         // Each unified row already names the account. Avoid a clipped “All…”
         // alongside the folder when the split divider leaves very little room.
         ShowMailboxNote();
@@ -396,6 +421,7 @@ internal sealed partial class Workspace
     {
         listPane.Visibility = Shown(panes || !detail);
         readerPane.Visibility = Shown(panes || detail);
+        PlaceGuide();
         listColumn.Width = new(panes ? look.ListShare : detail ? 0 : 1, GridUnitType.Star);
         readerColumn.Width = new(panes ? 1 - look.ListShare : detail ? 1 : 0, GridUnitType.Star);
     }

@@ -71,8 +71,13 @@ internal sealed partial class Workspace
     {
         get
         {
-            if (panes || !detail) return list.SelectedItems.OfType<Entry>().ToArray();
-            return shown is Entry open ? [open] : [];
+            if (!panes && detail) return shown is Entry open ? [open] : [];
+            var rows = list.SelectedItems.OfType<Entry>().ToArray();
+            // A thread fetch can be newer than its list row. A new list page
+            // replaces the source object, so it takes precedence again.
+            if (panes && rows is [var row] && shown is { Thread: not null } read &&
+                row.Key == read.Key && ReferenceEquals(row.Source, read.Source)) rows[0] = read;
+            return rows;
         }
     }
     private ThreadKey? Conversation => Targets is [{ Thread: ThreadKey key }] ? key : null;

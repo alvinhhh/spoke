@@ -150,6 +150,9 @@ internal sealed partial class Workspace
             if (!await Read(row, deferStart: true)) return;
         }
         ShowDetail(true);
+        // A full-page reader acts on the loaded messages, whose flags may
+        // already differ from the row that opened them.
+        if (!panes) UpdateCommands();
         if (composer != null) Enter(composer.Body);
         else
         {
@@ -184,7 +187,7 @@ internal sealed partial class Workspace
                     heading.Thread == entry.Thread);
             shown = entry;
             if (!same) reader.Children.Clear();
-            UpdateCommands();
+            if (panes || detail) UpdateCommands();
             int selected = list.SelectedItems.Count;
             if (entry == null || (panes && selected > 1))
             {
@@ -204,7 +207,7 @@ internal sealed partial class Workspace
                 // Even when search opens an earlier match, replies go to the latest non-draft.
                 int newest = Newest(messages);
                 replyAllThread = newest >= 0 && messages[newest].To.Length + messages[newest].Cc.Length > 1 ? key : null;
-                UpdateCommands();
+                if (panes || detail) UpdateCommands();
                 ShowThread(messages, newest, Note(entry));
                 if (!same)
                 {

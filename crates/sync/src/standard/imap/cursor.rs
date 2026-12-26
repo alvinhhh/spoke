@@ -34,6 +34,12 @@ pub(super) struct State {
 pub(super) struct Folder {
     #[serde(rename = "n")]
     pub name: String,
+    /// Role from LIST. An empty role is a regular folder. Old cursors omit it.
+    #[serde(rename = "role", default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// A new, newly populated or renumbered mailbox may contain moved mail.
+    #[serde(rename = "new", default, skip_serializing_if = "is_default")]
+    pub new_destination: bool,
     #[serde(rename = "v", default, skip_serializing_if = "is_default")]
     pub validity: u32,
     #[serde(rename = "x", default, skip_serializing_if = "is_default")]

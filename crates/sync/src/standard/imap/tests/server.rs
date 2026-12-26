@@ -47,6 +47,7 @@ pub struct Folder {
     pub permanent: Option<String>,
     pub read_only: bool,
     pub refused: bool,
+    pub status_failure: Option<&'static str>,
     pub listed: bool,
     /// Tells how many messages it has when it is opened.
     pub counted: bool,
@@ -104,6 +105,7 @@ impl Folder {
             permanent: Some(r"\Seen \Flagged \Deleted \*".into()),
             read_only: false,
             refused: false,
+            status_failure: None,
             listed: true,
             counted: true,
             search: None,
@@ -411,6 +413,9 @@ impl Connection {
                 };
                 if folder.refused {
                     return "NO [NOPERM] not yours".into();
+                }
+                if let Some(error) = folder.status_failure {
+                    return error.into();
                 }
                 let unseen = folder.mail.iter().filter(|m| !m.has("\\Seen")).count();
                 let modseq = if rest.contains("HIGHESTMODSEQ") {

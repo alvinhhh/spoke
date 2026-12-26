@@ -363,7 +363,9 @@ impl<S: Read + Write> Session<S> {
         Ok(found)
     }
 
-    /// Asks for the state of many folders at once.
+    /// Asks for the state of many folders at once. Only the explicit
+    /// NONEXISTENT response code proves a missing mailbox. A plain NO
+    /// can report temporary loss of access, even for an unlisted folder.
     pub fn marks(&mut self, names: &[&str]) -> Result<Vec<Result<Mark>>> {
         let modseq = self.capabilities()?.condstore;
         let items = if modseq {
@@ -382,7 +384,7 @@ impl<S: Read + Write> Session<S> {
                     .map(|(_, mark)| mark));
                 Ok(())
             })?;
-            out[i] = accept(status, Error::NotFound).and_then(|_| mark.ok_or(Error::Protocol));
+            out[i] = accept(status, Error::Server).and_then(|_| mark.ok_or(Error::Protocol));
         }
         for chunk in quoted.chunks(PIPELINE) {
             let mut waiting = HashMap::new();
@@ -401,7 +403,7 @@ impl<S: Read + Write> Session<S> {
                 match self.receive()? {
                     Response::Done(tag, status) => {
                         let i = waiting.remove(&tag).ok_or(Error::Protocol)?;
-                        if let Err(e) = accept(status, Error::NotFound) {
+                        if let Err(e) = accept(status, Error::Server) {
                             out[i] = Err(e);
                         }
                     }
@@ -572,10 +574,13 @@ impl<S: Read + Write> Session<S> {
         mut each: impl FnMut(Item) -> Result<()>,
     ) -> Result<Status> {
         let command = format!("UID FETCH {set} {items}");
+        let body = requested_body(items);
         self.wire.keep = keep.max(NAME_BYTES);
-        let status = self.run(&[Text(&command)], |response| match item(response, false) {
-            Some(item) => each(item),
-            None => Ok(()),
+        let status = self.run(&[Text(&command)], |response| {
+            if let Some(item) = item(response, body.as_deref(), false)? {
+                each(item)?;
+            }
+            Ok(())
         });
         self.wire.keep = NAME_BYTES;
         status
@@ -590,6 +595,7 @@ impl<S: Read + Write> Session<S> {
             "(UID FLAGS)"
         };
         let command = format!("UID FETCH {uid} {fields}");
+        let body = requested_body(fields);
         let mut found = None;
         let status = self.run(&[Text(&command)], |response| {
             match &response {
@@ -603,7 +609,7 @@ impl<S: Read + Write> Session<S> {
                 }
                 _ => return Ok(()),
             }
-            let got = item(response, true).ok_or(Error::Protocol)?;
+            let got = item(response, body.as_deref(), true)?.ok_or(Error::Protocol)?;
             if got.uid == uid {
                 if got.flags.is_none() || found.is_some() {
                     return Err(Error::Protocol);
@@ -625,7 +631,7 @@ impl<S: Read + Write> Session<S> {
         let command = format!("UID STORE {uid} {change}");
         let mut flags = None;
         let status = self.run(&[Text(&command)], |response| {
-            if let Some(item) = item(response, false).filter(|item| item.uid == uid) {
+            if let Some(item) = item(response, None, false)?.filter(|item| item.uid == uid) {
                 flags = item.flags.or(flags.take());
             }
             Ok(())
@@ -744,65 +750,78 @@ fn copy(status: &Status, uid: u32) -> Option<(u32, u32)> {
     (one(source) == Some(uid)).then_some((one(validity)?, one(target)?))
 }
 
-fn item(response: Response, strict: bool) -> Option<Item> {
+/// We request at most one section. The response omits PEEK and must identify
+/// that exact section, so a header or byte range cannot stand in for BODY[].
+fn requested_body(fields: &str) -> Option<String> {
+    let (_, rest) = fields.split_once("BODY.PEEK[")?;
+    let (section, _) = rest.split_once(']')?;
+    Some(format!("BODY[{section}]"))
+}
+
+fn item(response: Response, body: Option<&str>, strict: bool) -> Result<Option<Item>> {
     let Response::Data(mut values) = response else {
-        return None;
+        return Ok(None);
     };
-    if !values.get(1)?.is("FETCH") {
-        return None;
+    if !values.get(1).is_some_and(|v| v.is("FETCH")) {
+        return Ok(None);
     }
-    if strict && (values.len() != 3 || values[0].number::<u32>()? == 0) {
-        return None;
+    if values.len() != 3 || values[0].number::<u32>().is_none_or(|n| n == 0) {
+        return Err(Error::Protocol);
     }
-    let Value::List(list) = values.pop()? else {
-        return None;
+    let Some(Value::List(list)) = values.pop() else {
+        return Err(Error::Protocol);
     };
     let mut item = Item::default();
-    if strict && !list.len().is_multiple_of(2) {
-        return None;
-    }
+    // NIL and oversized literals still consume the one allowed body field.
+    let mut seen_body = false;
     let mut list = list.into_iter();
-    while let (Some(name), Some(value)) = (list.next(), list.next()) {
-        let name = name.text().unwrap_or_default().to_ascii_uppercase();
+    while let Some(name) = list.next() {
+        if !matches!(name, Value::Atom(_)) {
+            return Err(Error::Protocol);
+        }
+        let name = name.text().ok_or(Error::Protocol)?.to_ascii_uppercase();
+        let value = list.next().ok_or(Error::Protocol)?;
         match name.as_str() {
-            "UID" if strict && item.uid != 0 => return None,
+            "UID" if item.uid != 0 => return Err(Error::Protocol),
             "UID" => {
-                item.uid = value.number()?;
-                if item.uid == 0 {
-                    return None;
-                }
+                item.uid = value.number().filter(|&n| n > 0).ok_or(Error::Protocol)?;
             }
+            "FLAGS" if item.flags.is_some() => return Err(Error::Protocol),
             "FLAGS" => {
-                if strict {
-                    let Value::List(flags) = &value else {
-                        return None;
+                let Value::List(flags) = value else {
+                    return Err(Error::Protocol);
+                };
+                let mut names = Vec::with_capacity(flags.len());
+                for flag in flags {
+                    let Value::Atom(bytes) = flag else {
+                        return Err(Error::Protocol);
                     };
-                    if item.flags.is_some()
-                        || flags
-                            .iter()
-                            .any(|f| !matches!(f, Value::Atom(_)) || f.text().is_none())
-                    {
-                        return None;
-                    }
+                    names.push(String::from_utf8(bytes).map_err(|_| Error::Protocol)?);
                 }
-                item.flags = Some(texts(value.list()));
+                item.flags = Some(names);
             }
             "INTERNALDATE" => item.date = value.text().and_then(date),
             "RFC822.SIZE" => item.size = value.number(),
-            _ if name.starts_with("BODY[") => {
-                if strict && (item.body.is_some() || name != "BODY[HEADER.FIELDS (MESSAGE-ID)]") {
-                    return None;
+            _ if name.starts_with("BODY[") || name.starts_with("BODY.PEEK[") => {
+                if seen_body || body != Some(name.as_str()) {
+                    return Err(Error::Protocol);
                 }
-                if let Value::Text(data) = value {
-                    item.body = Some(data);
-                } else if strict {
-                    return None;
+                seen_body = true;
+                match value {
+                    Value::Text(data) => item.body = Some(data),
+                    Value::Skipped if !strict => {}
+                    v if !strict && v.is("NIL") => {}
+                    _ => return Err(Error::Protocol),
                 }
             }
             _ => {}
         }
     }
-    (item.uid > 0).then_some(item)
+    if item.uid == 0 && seen_body {
+        return Err(Error::Protocol);
+    }
+    // Unsolicited FLAGS updates can have just a sequence number.
+    Ok((item.uid > 0).then_some(item))
 }
 
 /// Reads a date such as `17-Jul-1996 02:44:25 -0700`. A short day starts with a space.
@@ -818,4 +837,32 @@ fn date(text: &str) -> Option<i64> {
     );
     let date = OffsetDateTime::parse(&format!("{zero}{text}"), format).ok()?;
     Some(date.unix_timestamp())
+}
+
+#[test]
+fn ordinary_fetch_requires_one_valid_list_when_flags_are_present() {
+    fn parse(line: &[u8]) -> Result<Option<Item>> {
+        item(Wire::new(line).response()?, None, false)
+    }
+
+    for line in [
+        &b"* 1 FETCH (UID 7 FLAGS () flags (\\Deleted))\r\n"[..],
+        b"* 1 FETCH (UID 7 FLAGS NIL)\r\n",
+        b"* 1 FETCH (UID 7 FLAGS (\\Deleted (\\Seen)))\r\n",
+        b"* 1 FETCH (UID 7 FLAGS (\"keyword\"))\r\n",
+        b"* 1 FETCH (UID 7 FLAGS (\\Seen \xff))\r\n",
+    ] {
+        assert!(matches!(parse(line), Err(Error::Protocol)), "{line:?}");
+    }
+
+    assert!(parse(b"* 1 FETCH (FLAGS (\\Seen))\r\n").unwrap().is_none());
+    let update = parse(b"* 1 FETCH (MODSEQ (42) FLAGS (\\Seen $Label1) UID 7)\r\n")
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.uid, 7);
+    assert_eq!(update.flags.unwrap(), [r"\Seen", "$Label1"]);
+    let cleared = parse(b"* 1 FETCH (UID 7 FLAGS () MODSEQ (43))\r\n")
+        .unwrap()
+        .unwrap();
+    assert!(cleared.flags.unwrap().is_empty());
 }

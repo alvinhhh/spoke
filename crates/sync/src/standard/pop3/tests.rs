@@ -647,6 +647,45 @@ fn a_lost_connection_keeps_the_mail_that_arrived() {
 }
 
 #[test]
+fn a_short_retr_is_not_checkpointed_even_with_a_valid_mime_prefix() {
+    let mut server = Maildrop::new("abc");
+    server.step = 1;
+    let full = mail("c") + "Amended price: USD 650.\r\n";
+    server.sizes.insert("c", full.len());
+    server.contents.insert("c", mail("c"));
+
+    let (first, _) = server.page(None, 9);
+    assert!(first.messages.is_empty());
+    assert_eq!(server.commands.last().unwrap(), "RETR 3");
+    let (next, _) = server.page(first.next.as_deref(), 9);
+    assert_eq!(subjects(&next), "ba");
+    let cursor = next.next.unwrap();
+    assert_eq!(
+        server.receive(Some(&cursor), 9, LIMITS),
+        Err(Error::Protocol)
+    );
+    server.contents.insert("c", full);
+    let (retry, coverage) = server.page(Some(&cursor), 9);
+    assert_eq!(subjects(&retry), "c");
+    assert!(retry.messages[0].body.contains("USD 650"));
+    assert!(retry.cursor.is_some() && coverage.is_complete());
+}
+
+#[test]
+fn a_short_retr_after_a_success_does_not_discard_or_replay_that_success() {
+    let mut server = Maildrop::new("abc");
+    // One additional octet is enough. The body contains dot-stuffed lines.
+    server.sizes.insert("b", mail("b").len() + 1);
+    let (page, _) = server.page(None, 9);
+    assert_eq!(subjects(&page), "c");
+    assert_eq!(server.commands.last().unwrap(), "RETR 2");
+    server.sizes.clear();
+    let (final_page, _) = server.page(page.next.as_deref(), 9);
+    assert_eq!(subjects(&final_page), "ba");
+    assert!(final_page.cursor.is_some());
+}
+
+#[test]
 fn a_message_that_breaks_every_session_holds_up_no_other() {
     let mut server = Maildrop::new("abcdef");
     server.broken = vec!["f".into()];
@@ -824,13 +863,18 @@ fn large_messages_show_their_header() {
     server.no_top = false;
     server.sizes.insert("b", 10);
     check(&mut server, &["cb", "a"], "RETR 2");
-    // A server that only claims a large size still gets its message through.
+    // A short RETR in place of TOP still gives us the searchable header.
+    // It cannot establish that we have the full body.
     server.contents.clear();
     server.sizes.insert("b", usize::MAX);
     server.no_top = true;
     let (page, coverage) = server.receive(None, 9, limits).unwrap();
-    assert_eq!(subjects(&page), "cba");
-    assert!(coverage.is_complete() && page.messages[1].body.starts_with(".b"));
+    assert_eq!(subjects(&page), "cb");
+    assert_eq!(coverage.unavailable, 1);
+    assert!(body_unavailable(&page.messages[1]) && page.messages[1].body.is_empty());
+    assert_eq!(server.commands.last().unwrap(), "RETR 2");
+    let (rest, _) = server.receive(page.next.as_deref(), 9, limits).unwrap();
+    assert_eq!(subjects(&rest), "a");
 }
 
 #[test]
@@ -924,4 +968,87 @@ fn mail_without_a_date_uses_the_time_of_its_arrival() {
     let (page, _) = server.page(None, 9);
     let times: Vec<i64> = page.messages.iter().map(|m| m.at).collect();
     assert_eq!(times, [0, NOON, 1_798_111_805]);
+}
+
+#[test]
+fn a_full_retry_list_does_not_hide_recovered_or_older_mail() {
+    for limit in [1, 2, 100] {
+        let mut server = Maildrop::new("abcdefghijklmnopqr");
+        server.refused = server.mail[2..].to_vec();
+        let (first, _) = server.page(None, MAX_RETRY as u16);
+        assert!(first.messages.is_empty());
+        let mut cursor = first.next.unwrap();
+        assert_eq!(State::decode(&cursor).unwrap().retry.len(), MAX_RETRY);
+
+        // Only the next message fails now. It has no slot in the retry list.
+        server.refused = vec!["b".into()];
+        let mut delivered = String::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages <= MAX_RETRY + 3);
+            let (page, coverage) = server.page(Some(&cursor), limit);
+            delivered.push_str(&subjects(&page));
+            assert_eq!(coverage.limited, page.next.is_none());
+            let last = page.next.is_none();
+            cursor = page.next.or(page.cursor).unwrap();
+            let state = State::decode(&cursor).unwrap();
+            assert!(state.retry.len() <= MAX_RETRY);
+            if last {
+                assert_eq!(state.retry, [key("acct", b"b").unwrap()]);
+                break;
+            }
+        }
+        assert_eq!(delivered, "arqponmlkjihgfedc");
+        server.refused.clear();
+        let (last, coverage) = server.page(Some(&cursor), limit);
+        assert_eq!(subjects(&last), "b");
+        assert!(last.cursor.is_some() && coverage.is_complete());
+    }
+}
+
+#[test]
+fn permanent_refusals_allow_older_mail_then_stop_paging() {
+    let mut server = Maildrop::new("abcdefghijklmnopqr");
+    server.refused = server.mail[1..].to_vec();
+    let (first, _) = server.page(None, MAX_RETRY as u16);
+    let (older, _) = server.page(first.next.as_deref(), 1);
+    assert_eq!(subjects(&older), "a");
+    assert_eq!(
+        server.receive(older.next.as_deref(), 1, LIMITS),
+        Err(Error::Server)
+    );
+    assert_eq!(server.commands[5..].len(), MAX_RETRY + 1);
+}
+
+#[test]
+fn an_interrupted_retry_still_rotates_after_an_overflow_refusal() {
+    let mut server = Maildrop::new("abcdefghijklmnopq");
+    server.refused = server.mail.clone();
+    let (first, _) = server.page(None, MAX_RETRY as u16);
+    server.refused = vec!["a".into()];
+    server.broken = vec!["q".into()];
+    let (paused, coverage) = server.page(first.next.as_deref(), 1);
+    assert!(paused.messages.is_empty() && paused.cursor.is_some() && coverage.limited);
+    assert_eq!(server.commands[5..], ["RETR 1", "RETR 17"]);
+    let (recovered, _) = server.page(paused.cursor.as_deref(), 1);
+    assert_eq!(subjects(&recovered), "p");
+    assert!(recovered.next.is_some());
+}
+
+#[test]
+fn a_long_run_of_refusals_still_gives_saved_retries_a_turn() {
+    let mut server = Maildrop::new("abcdefghijklmnop");
+    server.refused = server.mail.clone();
+    let (first, _) = server.page(None, MAX_RETRY as u16);
+    server
+        .mail
+        .extend(Maildrop::new("ABCDEFGHIJKLMNOPQRST").mail);
+    server.refused = server.mail[1..].to_vec();
+
+    // Even the last retry gets a chance, with a bounded number of requests.
+    let (page, _) = server.page(first.cursor.as_deref(), 1);
+    assert_eq!(subjects(&page), "a");
+    assert_eq!(server.commands[5..].len(), 2 * MAX_RETRY);
+    assert!(page.next.is_some());
 }

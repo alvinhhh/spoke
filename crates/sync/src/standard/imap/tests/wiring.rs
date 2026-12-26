@@ -212,6 +212,81 @@ fn a_line_that_never_ends_is_cut_off() {
 }
 
 #[test]
+fn ambiguous_fetches_never_deliver_a_body() {
+    for answer in [
+        "UID 1 UID 2 BODY[] {3}\r\nabc",
+        "UID 1 BODY[] {3}\r\nabc uid 1",
+        "UID 1 BODY[] {3}\r\nabc UID",
+        "UID 1 BODY[] \"first\" body[] \"second\"",
+        "BODY[] NIL UID 1 BODY[] \"second\"",
+        "UID 1 BODY[] \"first\" BODY[] NIL",
+        "UID 1 BODY[HEADER] \"header\"",
+        "UID 1 BODY[]<0> \"partial\"",
+        "UID 1 BODY[] \"whole\" BODY[TEXT] \"text\"",
+        "UID 1 BODY[] \"whole\" BODY.PEEK[] \"second\"",
+        "FLAGS (\\Seen) BODY[] \"unidentified\"",
+        "\"UID\" 1 BODY[] \"unidentified\"",
+    ] {
+        let mut script = Script::new([
+            Says("* OK [CAPABILITY IMAP4rev1] hi\r\n"),
+            Client("S1 LOGIN \"ada\" \"pw\"\r\n"),
+            Says("S1 OK [CAPABILITY IMAP4rev1] hi\r\n"),
+            Client("S2 UID FETCH 1:2 (UID BODY.PEEK[])\r\n"),
+            Says(format!("* 1 FETCH ({answer})\r\nS2 OK done\r\n").leak()),
+        ]);
+        let mut session = Session::start(&mut script, "ada", "pw").unwrap();
+        let result = session.fetch("1:2", "(UID BODY.PEEK[])", 100, |_| {
+            panic!("delivered ambiguous FETCH: {answer}")
+        });
+        assert_eq!(result, Err(Error::Protocol), "{answer}");
+    }
+}
+
+#[test]
+fn bodies_follow_their_uids_in_any_order_among_flag_updates() {
+    let mut script = Script::new([
+        Says("* OK [CAPABILITY IMAP4rev1] hi\r\n"),
+        Client("S1 LOGIN \"ada\" \"pw\"\r\n"),
+        Says("S1 OK [CAPABILITY IMAP4rev1] hi\r\n"),
+        Client("S2 UID FETCH 7:9 (UID BODY.PEEK[])\r\n"),
+        Says(
+            "* 3 FETCH (body[] {3}\r\nabc UID 9)\r\n\
+             * 1 FETCH (FLAGS (\\Seen))\r\n\
+             * 3 FETCH (FLAGS () UID 9)\r\n\
+             * 2 FETCH (UID 8 BODY[] NIL)\r\n\
+             * 1 FETCH (UID 7 BODY[] \"xyz\")\r\nS2 OK done\r\n",
+        ),
+        Client("S3 UID FETCH 8 (UID BODY.PEEK[HEADER])\r\n"),
+        Says("* 2 FETCH (BODY[header] \"header\" UID 8)\r\nS3 OK done\r\n"),
+    ]);
+    let mut session = Session::start(&mut script, "ada", "pw").unwrap();
+    let mut items = Vec::new();
+    session
+        .fetch("7:9", "(UID BODY.PEEK[])", 100, |item| {
+            items.push((item.uid, item.body, item.flags.is_some()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        items,
+        [
+            (9, Some(b"abc".to_vec()), false),
+            (9, None, true),
+            (8, None, false),
+            (7, Some(b"xyz".to_vec()), false),
+        ]
+    );
+    let mut header = None;
+    session
+        .fetch("8", "(UID BODY.PEEK[HEADER])", 100, |item| {
+            header = item.body;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(header, Some(b"header".to_vec()));
+}
+
+#[test]
 fn a_limit_that_leads_nowhere_ends_the_search() {
     let mut script = Script::new([
         Says("* OK [CAPABILITY IMAP4rev1] hi\r\n"),

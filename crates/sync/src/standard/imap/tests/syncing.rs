@@ -387,6 +387,148 @@ fn mail_is_removed_only_if_its_folder_is_really_gone() {
 }
 
 #[test]
+fn an_unlisted_folder_can_temporarily_deny_access_without_losing_mail() {
+    for caps in [MODERN, BASIC] {
+        for status in ["NO [NOPERM] denied", "NO temporarily inaccessible"] {
+            let (server, mut store) = filled(caps);
+            let count = store.mail.len();
+            {
+                let mut server = server.borrow_mut();
+                let archive = server.folder("Archive");
+                archive.listed = false;
+                archive.status_failure = Some(status);
+                server.deliver("INBOX", "New arrival");
+            }
+            let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+            assert!(coverage.limited);
+            assert_eq!(store.mail.len(), count + 1);
+            assert!(store.mail.contains_key(&id("Archive", 13, 1)));
+            {
+                let mut server = server.borrow_mut();
+                let archive = server.folder("Archive");
+                archive.listed = true;
+                archive.status_failure = None;
+            }
+            let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+            assert!(!coverage.limited);
+            assert_eq!(store.received, count + 1);
+            assert_same(&store, &server);
+        }
+    }
+}
+
+#[test]
+fn an_unvisited_new_destination_keeps_the_source_visible_across_pages() {
+    for caps in [MODERN, BASIC] {
+        let (server, mut store) = filled(caps);
+        let subject = store.mail[&id("INBOX", 11, 2)].subject.clone();
+        {
+            let mut server = server.borrow_mut();
+            server.folders.push(Folder::new("Orders", "", 20));
+            server.shift("INBOX", 2, "Orders");
+            server.deliver("Orders", "A later order");
+            server.deliver("INBOX", "A new message");
+        }
+        for round in 0..5 {
+            store.call(Connection::new(&server), 1, false).unwrap();
+            assert!(store.subjects().contains(&subject.as_str()), "page {round}");
+            if store.done {
+                break;
+            }
+        }
+        assert!(store.done);
+        assert!(!store.mail.contains_key(&id("INBOX", 11, 2)));
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn a_move_to_an_empty_folder_keeps_the_source_until_the_older_uid_arrives() {
+    for caps in [MODERN, BASIC] {
+        let (server, mut store) = filled(caps);
+        let source = id("INBOX", 11, 2);
+        let subject = store.mail[&source].subject.clone();
+        {
+            let mut server = server.borrow_mut();
+            server.shift("INBOX", 2, "Trash");
+            server.deliver("Trash", "More recent");
+        }
+        store.call(Connection::new(&server), 1, false).unwrap();
+        assert!(store.subjects().contains(&"More recent"));
+        assert!(store.subjects().contains(&subject.as_str()));
+        store.sync(&server, 1);
+        assert!(!store.mail.contains_key(&source));
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn a_closed_or_partially_listed_destination_cannot_confirm_a_removal() {
+    for caps in [MODERN, BASIC] {
+        let (server, mut store) = filled(caps);
+        let source = id("INBOX", 11, 2);
+        {
+            let mut server = server.borrow_mut();
+            server.folders.push(Folder::new("Orders", "", 20));
+            server.shift("INBOX", 2, "Orders");
+            server.deliver("Orders", "More recent");
+            server.folder("Orders").refused = true;
+        }
+        let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+        assert!(coverage.limited && store.mail.contains_key(&source));
+        {
+            let mut server = server.borrow_mut();
+            let orders = server.folder("Orders");
+            orders.refused = false;
+            orders.search = Some("* SEARCH 2");
+        }
+        let (_, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+        assert!(coverage.limited && store.mail.contains_key(&source));
+        assert!(store.subjects().contains(&"More recent"));
+        server.borrow_mut().folder("Orders").search = None;
+        store.sync(&server, 1);
+        assert!(!store.mail.contains_key(&source));
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn a_changed_special_use_flag_refreshes_old_rows_without_a_status_change() {
+    let server = shared(MODERN);
+    server.borrow_mut().folders.retain(|f| f.name != "Archive");
+    server
+        .borrow_mut()
+        .folders
+        .push(Folder::new("Filed", "", 30));
+    fill(&server, "Filed", 4);
+    let mut store = Store::default();
+    store.sync(&server, 100);
+    let first = id("Filed", 30, 1);
+    assert_eq!(store.mail[&first].folder, "Filed");
+    // Previous releases stored no LIST role. Refresh this folder once
+    // even when STATUS looks unchanged on the first upgraded sync.
+    let mut legacy: serde_json::Value =
+        serde_json::from_str(store.cursor.as_deref().unwrap()).unwrap();
+    for item in legacy["f"].as_array_mut().unwrap() {
+        item.as_object_mut().unwrap().remove("role");
+    }
+    store.cursor = Some(legacy.to_string());
+    for (flag, role) in [(r"\Archive", "archive"), ("", "Filed")] {
+        let previous = store.received;
+        server.borrow_mut().folder("Filed").flags = flag.into();
+        store.sync(&server, 1);
+        assert!(store.mail.values().all(|m| m.folder == role));
+        assert_eq!(store.received, previous + 4);
+        store.sync(&server, 1);
+        assert_eq!(
+            store.received,
+            previous + 4,
+            "the role has not changed again"
+        );
+    }
+}
+
+#[test]
 fn a_wrong_answer_about_one_folder_removes_nothing_and_does_not_stop_the_others() {
     type Lie = fn(&mut Folder);
     let lies: [Lie; 3] = [

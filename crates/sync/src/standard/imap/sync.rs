@@ -160,9 +160,26 @@ impl<S: Read + Write> Run<'_, S> {
         self.limited = listed.len() > MAX_FOLDERS;
         listed.truncate(MAX_FOLDERS);
         let mut known = std::mem::take(&mut self.state.folders);
+        let established = !known.is_empty();
         for mailbox in listed {
-            let at = known.iter().position(|f| f.name == mailbox.name);
-            let folder = at.map_or_else(|| Folder::named(&mailbox.name), |at| known.remove(at));
+            let mut folder = match known.iter().position(|f| f.name == mailbox.name) {
+                Some(at) => known.remove(at),
+                None => Folder {
+                    new_destination: established,
+                    ..Folder::named(&mailbox.name)
+                },
+            };
+            // A special-use flag can change without changing the raw name,
+            // STATUS or any per-message flags. Reclassify in bounded pages.
+            let role = if mailbox.role {
+                mailbox.folder.as_str()
+            } else {
+                ""
+            };
+            if folder.role.as_deref() != Some(role) {
+                folder.stale = folder.have.clone();
+            }
+            folder.role = Some(role.to_owned());
             self.state.folders.push(folder);
             self.now.push(Now {
                 title: mailbox.folder,
@@ -174,9 +191,8 @@ impl<S: Read + Write> Run<'_, S> {
         let mut marks = self.marks()?;
         let missing = self.state.folders.split_off(count);
         for (folder, mark) in missing.into_iter().zip(marks.split_off(count)) {
-            // A server can leave out a folder for a while. Only a refusal to open it
-            // shows that it is gone.
-            if matches!(mark, Err(Error::NotFound | Error::Forbidden)) {
+            // A permission error and a missing LIST entry do not confirm deletion.
+            if matches!(mark, Err(Error::NotFound)) {
                 self.lose(&folder.name, folder.validity, folder.have);
             } else {
                 self.limited = true;
@@ -200,6 +216,11 @@ impl<S: Read + Write> Run<'_, S> {
                 continue;
             };
             let empty = folder.have.is_empty() && folder.want.is_empty();
+            // Until the first UID range is drained, news() cannot tell a
+            // newly moved message from older mail in a formerly empty folder.
+            if empty && mark.messages > 0 && folder.mark.is_some_and(|old| old.messages == 0) {
+                folder.new_destination = true;
+            }
             if mark.messages == 0 && empty {
                 folder.mark = Some(mark);
                 folder.cooldown = 0;
@@ -320,8 +341,11 @@ impl<S: Read + Write> Run<'_, S> {
         self.open = Some(i);
         if self.state.folders[i].validity != now.validity {
             // The server numbered the messages again, so the old IDs mean nothing.
+            let folder = &mut self.state.folders[i];
             let new = Folder {
                 validity: now.validity,
+                role: folder.role.take(),
+                new_destination: folder.new_destination || folder.validity != 0,
                 ..Folder::named(&name)
             };
             let old = std::mem::replace(&mut self.state.folders[i], new);
@@ -350,8 +374,7 @@ impl<S: Read + Write> Run<'_, S> {
         Ok(true)
     }
 
-    /// Finds messages that are new or gone. The full list is only read if the number
-    /// of messages does not add up. Returns whether the server listed all of them.
+    /// Finds messages that are new or gone. Returns whether the list is complete.
     fn compare(&mut self, i: usize, restored: bool) -> Result<bool> {
         let folder = &self.state.folders[i];
         let (validity, name) = (folder.validity, folder.name.clone());
@@ -359,11 +382,38 @@ impl<S: Read + Write> Run<'_, S> {
         let mut all = Uids::default();
         let mut whole = true;
         if self.session.exists > 0 {
-            if let Some(top) = known.max().filter(|_| !restored) {
-                let new = self.above(top, u64::MAX)?;
-                // Without a new message, the matching size can be a coincidence.
-                if !new.is_empty() {
-                    all = known.or(&new);
+            let first = folder.next;
+            if !restored
+                && folder.mark.is_some()
+                && known.max().is_some_and(|top| top < first)
+                && let Some(mark) = self.now[i].mark
+                && mark.validity == validity
+                && mark.messages == self.session.exists
+                && mark.next > first
+                && known.len() < u64::from(mark.messages)
+            {
+                // An expunge can cancel a missing SEARCH hit in the count. A dense
+                // UIDNEXT interval proves we saw every arrival. For sparse UIDs,
+                // cross-check just that interval before trusting the old list.
+                let span = u64::from(mark.next - first);
+                let new = self.above(first - 1, span)?;
+                if known.len() + new.len() == u64::from(mark.messages)
+                    && new.max().is_some_and(|last| last < mark.next)
+                {
+                    let confirmed = new.len() == span
+                        || match self.session.existing(first, mark.next - 1, 0) {
+                            Ok(found) => found == new,
+                            // A refused check can still fall back to a full SEARCH.
+                            Err(Error::Server | Error::Forbidden | Error::Unsupported)
+                                if !self.session.lost =>
+                            {
+                                false
+                            }
+                            Err(e) => return Err(e),
+                        };
+                    if confirmed {
+                        all = known.or(&new);
+                    }
                 }
             }
             if all.len() != u64::from(self.session.exists) {
@@ -768,8 +818,12 @@ impl<S: Read + Write> Run<'_, S> {
         // before it is removed, so it does not disappear in between.
         let mut open = self.state.folders.iter().zip(&self.now);
         if open.any(|(folder, now)| {
-            let changed = now.due && folder.mark.is_some();
-            !now.shut && (changed || !folder.news().is_empty())
+            // SEARCH may return only part of a destination. Even after
+            // every known UID has been fetched, require a confirmed list
+            // before dropping a source that might have moved there.
+            (folder.new_destination
+                && (now.shut || folder.mark.is_none() || !folder.want.is_empty()))
+                || (!now.shut && (now.due || !folder.news().is_empty()))
         }) {
             return false;
         }
@@ -835,7 +889,7 @@ impl<S: Read + Write> Run<'_, S> {
         }
         self.state.covered.clear();
         if healthy && self.inventoried {
-            for (folder, now) in self.state.folders.iter().zip(&self.now) {
+            for (folder, now) in self.state.folders.iter_mut().zip(&self.now) {
                 if !now.shut
                     && !now.due
                     && !now.title.is_empty()
@@ -846,6 +900,7 @@ impl<S: Read + Write> Run<'_, S> {
                     && now.failed.is_empty()
                     && !self.state.gone.iter().any(|gone| gone.name == folder.name)
                 {
+                    folder.new_destination = false;
                     self.state.covered.push(now.title.clone());
                 }
             }

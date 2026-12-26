@@ -250,3 +250,98 @@ fn an_interrupted_folder_gets_another_turn_during_a_long_backfill() {
     store.sync(&server, 100);
     assert_same(&store, &server);
 }
+
+#[test]
+fn an_expunge_cannot_mask_a_truncated_search_at_the_same_modseq() {
+    for reply in ["* SEARCH 3", "* SEARCH 4"] {
+        let server = shared(MODERN);
+        let mut store = Store::default();
+        seed(&server, "INBOX", 2);
+        store.sync(&server, 100);
+        server.borrow_mut().expunge("INBOX", 1);
+        server.borrow_mut().deliver("INBOX", "Third");
+        server.borrow_mut().deliver("INBOX", "Fourth");
+        server.borrow_mut().folder("INBOX").search = Some(reply);
+
+        let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(store.done && coverage.limited);
+        assert!(store.mail.contains_key(&id("INBOX", 11, 1)));
+        let covered = covered_folders(store.cursor.as_deref().unwrap());
+        assert!(!covered.iter().any(|name| name == "inbox"));
+
+        // No further mailbox change will prompt CONDSTORE to revisit this folder.
+        server.borrow_mut().folder("INBOX").search = None;
+        let (ids, coverage) = store.call(Connection::new(&server), 100, false).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(store.done && coverage.is_complete());
+        assert_same(&store, &server);
+    }
+}
+
+#[test]
+fn a_missing_middle_uid_and_an_expunge_are_reconciled_on_the_same_page() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "INBOX", 2);
+    store.sync(&server, 100);
+    server.borrow_mut().expunge("INBOX", 1);
+    seed(&server, "INBOX", 3);
+    let mut io = Connection::new(&server);
+    io.replace_reply = Some(("UID SEARCH", "* SEARCH 3 5\r\n{tag} OK truncated"));
+    let (_, coverage) = store.call(io, 100, false).unwrap();
+    assert!(store.done && coverage.is_complete());
+    assert_same(&store, &server);
+}
+
+#[test]
+fn ordinary_appends_only_check_new_uids_even_when_the_server_skips_numbers() {
+    for next in [3, 9] {
+        let server = shared(MODERN);
+        let mut store = Store::default();
+        seed(&server, "INBOX", 2);
+        store.sync(&server, 100);
+        server.borrow_mut().log.clear();
+        server.borrow_mut().folder("INBOX").next = next;
+        server.borrow_mut().deliver("INBOX", "New");
+        store.sync(&server, 100);
+        assert_same(&store, &server);
+        let server = server.borrow();
+        assert!(!server.log.iter().any(|cmd| cmd.ends_with("UID 1:*")));
+        let checks: Vec<_> = server
+            .log
+            .iter()
+            .filter(|cmd| cmd.starts_with("UID FETCH ") && cmd.ends_with("(UID FLAGS)"))
+            .map(String::as_str)
+            .collect();
+        if next == 3 {
+            assert!(checks.is_empty());
+        } else {
+            assert!(checks.contains(&"UID FETCH 3:9 (UID FLAGS)"));
+            assert!(checks.iter().all(|cmd| cmd.starts_with("UID FETCH 3:")));
+        }
+    }
+}
+
+#[test]
+fn a_refused_sparse_uid_check_falls_back_to_search() {
+    let server = shared(MODERN);
+    let mut store = Store::default();
+    seed(&server, "INBOX", 2);
+    store.sync(&server, 100);
+    server.borrow_mut().folder("INBOX").next = 9;
+    server.borrow_mut().deliver("INBOX", "New");
+    server.borrow_mut().log.clear();
+    let mut io = Connection::new(&server);
+    io.replace_reply = Some(("UID FETCH 3:9 (UID FLAGS)", "{tag} NO unavailable"));
+    let (_, coverage) = store.call(io, 100, false).unwrap();
+    assert!(store.done && coverage.is_complete());
+    assert!(
+        server
+            .borrow()
+            .log
+            .iter()
+            .any(|cmd| cmd.ends_with("UID 1:*"))
+    );
+    assert_same(&store, &server);
+}

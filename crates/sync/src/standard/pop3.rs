@@ -141,7 +141,14 @@ fn load<S: Read + Write>(
     let limits = session.limits;
     let sizes = session.sizes()?;
     let (mut tried, mut bytes, mut moved, mut failure) = (0, 0, false, None);
-    for entry in queue.iter().take(limit) {
+    // A refusal that won't fit in the cursor would head every refresh. On a
+    // stalled page, look past it for a message we can save. Bound the search
+    // even for a large maildrop, and give the saved retries a turn as well.
+    let (new, retries) = queue.split_at(queue.len() - state.retry.len());
+    for entry in new.iter().take(limit.max(MAX_RETRY)).chain(retries) {
+        if tried >= limit && (failure.is_none() || !page.messages.is_empty()) {
+            break;
+        }
         let size = sizes.get(&entry.number).copied().unwrap_or_default();
         let full = size <= limits.message && bytes + size > limits.page;
         let slow = started.elapsed() >= limits.pause;
@@ -170,8 +177,12 @@ fn load<S: Read + Write>(
             state.retry.push(entry.key);
             moved |= !known;
         } else if refused {
+            // Leave this message new. Even if every retry recovers, we need
+            // another page to account for it before reporting full coverage.
             failure = Some(Error::Server);
-            break;
+            if moved || !page.messages.is_empty() {
+                break;
+            }
         }
         if !refused {
             // Returning an error would discard the rotation and start every
@@ -248,6 +259,9 @@ impl State {
 
     /// Returns what is left to load and forgets failed messages that are gone.
     fn queue(&mut self, listed: &[Entry]) -> Vec<Entry> {
+        // Even an oversized input cursor gets only one bounded retry pass.
+        // Any excess messages remain eligible as new mail.
+        self.retry.truncate(MAX_RETRY);
         let find = |key: &Key| listed.iter().find(|entry| entry.key == *key);
         let failed: Vec<Entry> = self.retry.iter().filter_map(find).copied().collect();
         self.retry = failed.iter().map(|entry| entry.key).collect();
@@ -422,6 +436,20 @@ impl<S: Read + Write> Session<S> {
             Err(Error::TooLarge) => {
                 self.over = true;
                 Ok((raw, false))
+            }
+            // LIST counts CRLFs but not the extra dots used on the wire.
+            // Some servers undercount line endings. A shorter RETR, however,
+            // may be a truncated message with a perfectly valid MIME prefix.
+            // Do not issue another command after an unexpected terminator.
+            Ok(()) if !top && raw.len() < size => {
+                if large {
+                    // RETR was the fallback for TOP. Keep only the header,
+                    // exactly as for any other message over the download limit.
+                    self.over = true;
+                    Ok((raw, false))
+                } else {
+                    Err(Error::Protocol)
+                }
             }
             read => read.map(|()| (raw, !top)),
         }

@@ -649,18 +649,21 @@ impl Page {
         }
         self.hidden = hidden;
         let label = self.body.text[link.start..].trim();
+        let start = self.body.text.len();
         if !label.is_empty() {
             if !repeats(label, &link.url) {
                 self.body.text.push_str(" <");
                 self.body.text.push_str(&link.url);
                 self.body.text.push('>');
                 self.linked = self.body.text.len();
+                self.mark(start);
             }
         } else if link.image {
             self.space(Gap::Space);
             for c in link.url.chars() {
                 self.write(c);
             }
+            self.mark(start);
             self.space(Gap::Space);
         }
     }
@@ -687,6 +690,10 @@ impl Page {
                 _ => self.write(c),
             }
         }
+        self.mark(start);
+    }
+
+    fn mark(&mut self, start: usize) {
         let style = self.open.iter().fold(0, |mask, e| mask | e.style);
         self.body.mark(start, style);
     }
@@ -966,4 +973,58 @@ fn reference(text: &str, plain: bool) -> Option<(char, usize)> {
     ];
     let found = common.iter().find(|(name, _)| text.starts_with(name));
     found.filter(|_| plain).map(|&(name, c)| (c, name.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Images, to_text};
+
+    #[test]
+    fn quoted_destination_stays_in_the_quote() {
+        let html = r#"<blockquote>Old <a href="https://old.example/q">quote</a> USD 800</blockquote><a href="https://new.example/r">Reply</a>"#;
+        let (text, runs) = to_text(html, &mut Images::default(), true)
+            .unwrap()
+            .finish();
+        let quote = "Old quote <https://old.example/q> USD 800";
+        assert_eq!(text, format!("{quote}\nReply <https://new.example/r>"));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (runs[0].start, runs[0].length, runs[0].style),
+            (0, quote.len() as u32, 16)
+        );
+    }
+
+    #[test]
+    fn destination_uses_styles_still_open_after_the_label() {
+        let html = r#"😀<blockquote><strong><a href="https://old.example/q"><em>😀</em></a></strong></blockquote><code>After</code>"#;
+        let (text, runs) = to_text(html, &mut Images::default(), true)
+            .unwrap()
+            .finish();
+        let url = "<https://old.example/q>";
+        assert_eq!(text, format!("😀\n😀 {url}\nAfter"));
+        let ranges: Vec<_> = runs
+            .iter()
+            .map(|run| (run.start, run.length, run.style))
+            .collect();
+        let len = url.len() as u32;
+        assert_eq!(
+            ranges,
+            [(3, 2, 16 | 1 | 2), (6, len, 16 | 1), (7 + len, 5, 4)]
+        );
+    }
+
+    #[test]
+    fn quoted_image_link_without_a_label_marks_the_visible_url() {
+        let html = r#"<blockquote><a href="https://old.example/q"><img></a></blockquote>After"#;
+        let (text, runs) = to_text(html, &mut Images::default(), true)
+            .unwrap()
+            .finish();
+        let url = "https://old.example/q";
+        assert_eq!(text, format!("{url}\nAfter"));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (runs[0].start, runs[0].length, runs[0].style),
+            (0, url.len() as u32, 16)
+        );
+    }
 }

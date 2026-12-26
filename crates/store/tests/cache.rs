@@ -245,6 +245,132 @@ fn save_checks_the_selected_file_even_if_the_name_length_and_message_id_match() 
 }
 
 #[test]
+fn complete_revision_with_no_text_replaces_cached_content_and_search_hits() {
+    for attachment_only in [false, true] {
+        let (_dir, mut store) = fixture();
+        let work = store.mailbox_mut("work").unwrap();
+        let mut mail = message("q2");
+        mail.revision = "first".into();
+        mail.body_runs.push(spoke_model::BodyRun {
+            start: 0,
+            length: 2,
+            style: 1,
+        });
+        work.apply(&page(mail.clone()), None).unwrap();
+        assert_eq!(
+            work.list(View::All, "correction", 0, 1, Arc::default())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        mail.revision = "second".into();
+        mail.body.clear();
+        mail.body_runs.clear();
+        if attachment_only {
+            mail.attachments[0].name = "replacement.txt".into();
+            mail.attachments[0].data = "YWJj".into();
+        } else {
+            mail.attachments.clear();
+        }
+        work.apply(&page(mail.clone()), None).unwrap();
+        for query in ["correction", "file:print"] {
+            assert!(
+                work.list(View::All, query, 0, 1, Arc::default())
+                    .unwrap()
+                    .is_empty(),
+                "{query}, attachment_only={attachment_only}"
+            );
+        }
+        let cached = work.message("q2").unwrap();
+        assert!(cached.body.is_empty());
+        assert!(cached.body_runs.is_empty());
+        assert_eq!(work.next_recheck(0).unwrap(), None);
+        if attachment_only {
+            assert_eq!(work.attachment("q2", 0).unwrap(), mail.attachments[0]);
+        } else {
+            assert!(cached.attachments.is_empty());
+            assert_eq!(work.attachment("q2", 0), Err(Error::Unavailable));
+        }
+    }
+}
+
+#[test]
+fn repeated_placeholders_keep_empty_message_headers_until_uid_reuse() {
+    let (_dir, mut store) = fixture();
+    let work = store.mailbox_mut("work").unwrap();
+    let mut original = message("q2");
+    original.body.clear();
+    original.body_runs.clear();
+    original.attachments.clear();
+    original.to = vec!["recipient@test.invalid".into()];
+    work.apply(&page(original.clone()), None).unwrap();
+
+    let mut metadata = original.clone();
+    metadata.labels.push("spoke:body-unavailable".into());
+    metadata.from.clear();
+    metadata.to.clear();
+    metadata.subject.clear();
+    metadata.internet_id.clear();
+    for revision in ["flags", "more-flags"] {
+        metadata.revision = revision.into();
+        metadata.starred = !metadata.starred;
+        work.apply(&page(metadata.clone()), None).unwrap();
+        let cached = work.message("q2").unwrap();
+        assert_eq!(cached.from, original.from);
+        assert_eq!(cached.to, original.to);
+        assert_eq!(cached.subject, original.subject);
+        assert_eq!(cached.internet_id, original.internet_id);
+        assert_eq!(cached.starred, metadata.starred);
+        assert_eq!(cached.revision, metadata.revision);
+        assert!(cached.labels.iter().any(|l| l == "spoke:body-unavailable"));
+    }
+
+    // A different Message-ID invalidates the previous retention marker.
+    metadata.internet_id = "replacement@test.invalid".into();
+    for subject in ["replacement", "updated replacement"] {
+        metadata.subject = subject.into();
+        work.apply(&page(metadata.clone()), None).unwrap();
+        let cached = work.message("q2").unwrap();
+        assert_eq!(cached.internet_id, metadata.internet_id);
+        assert_eq!(cached.subject, subject);
+        assert!(cached.to.is_empty());
+    }
+}
+
+#[test]
+fn complete_new_revision_can_replace_an_attachment_with_zero_bytes() {
+    let (_dir, mut store) = fixture();
+    let work = store.mailbox_mut("work").unwrap();
+    let mut mail = message("q2");
+    mail.body.clear();
+    mail.body_runs.clear();
+    mail.revision = "first".into();
+    mail.attachments[0].data = "YWJj".into();
+    work.apply(&page(mail.clone()), None).unwrap();
+    let view = work.reader_thread("quote").unwrap();
+    let selected = &view[0].attachment_info[0].as_ref().unwrap().version;
+
+    mail.attachments[0].data.clear();
+    let mut partial = mail.clone();
+    partial.revision = "flags".into();
+    partial.labels.push("spoke:body-unavailable".into());
+    work.apply(&page(partial), None).unwrap();
+    assert_eq!(
+        work.selected_attachment("q2", 0, selected).unwrap().data,
+        "YWJj"
+    );
+
+    mail.revision = "second".into();
+    work.apply(&page(mail.clone()), None).unwrap();
+    assert_eq!(work.attachment("q2", 0).unwrap(), mail.attachments[0]);
+    assert_eq!(
+        work.selected_attachment("q2", 0, selected),
+        Err(Error::Conflict)
+    );
+}
+
+#[test]
 fn partial_fetch_is_visible_and_preserves_full_body_and_attachment() {
     let (_dir, mut store) = fixture();
     let work = store.mailbox_mut("work").unwrap();
@@ -257,8 +383,15 @@ fn partial_fetch_is_visible_and_preserves_full_body_and_attachment() {
     assert_eq!(work.attachment("q2", 0).unwrap(), original.attachments[0]);
     metadata.attachments.clear();
     metadata.body.clear();
+    metadata.revision = "flags".into();
+    metadata.unread = !original.unread;
+    metadata.starred = !original.starred;
     metadata.labels.push("spoke:body-unavailable".into());
     work.apply(&page(metadata), None).unwrap();
+    let cached = work.message("q2").unwrap();
+    assert_eq!(cached.body, original.body);
+    assert_ne!(cached.unread, original.unread);
+    assert_ne!(cached.starred, original.starred);
     assert_eq!(
         work.list(View::All, "correction", 0, 1, Arc::default())
             .unwrap()
@@ -572,6 +705,128 @@ fn search_context_applies_the_whole_filter_and_uses_the_newest_matching_message(
         .unwrap();
     assert_eq!(lookup("subject:quote").message_id, "q2");
     assert!(lookup("estimate").earlier);
+}
+
+#[test]
+fn quote_attribution_survives_sentence_clipping_and_preserves_the_latest_preview() {
+    let (_dir, mut store) = fixture();
+    let mut note = message("q1");
+    note.body = "🪷 The corrected price is USD 650.\r\n\r\n \t> Original offer. Price was USD 800.\n\nCost > 100 units.".into();
+    note.subject = "> Estimate".into();
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(&page(note.clone()), None)
+        .unwrap();
+    let readers = store.inbox_readers().unwrap();
+    let search = |q| {
+        readers
+            .pages()
+            .unwrap()
+            .list(None, View::All, q, 0, 0..1, Arc::default())
+            .unwrap()
+            .rows
+            .remove(0)
+    };
+    let row = search("800");
+    let hit = row.search_match.unwrap();
+    assert!(row.preview.contains("650") && !row.preview.contains("800"));
+    assert!(!hit.earlier && hit.quoted && hit.text.starts_with("Price was USD 800."));
+    let range = hit.body_range.as_ref().unwrap();
+    assert_eq!(
+        range.start,
+        note.body
+            .split_once("800")
+            .unwrap()
+            .0
+            .encode_utf16()
+            .count()
+    );
+    assert_eq!(range.length, 3);
+    assert_eq!(serde_json::to_value(&hit).unwrap()["quoted"], true);
+    for term in ["650", "100", "subject:estimate"] {
+        let hit = search(term).search_match.unwrap();
+        assert!(!hit.quoted);
+        assert!(serde_json::to_value(&hit).unwrap().get("quoted").is_none());
+    }
+}
+
+#[test]
+fn search_does_not_mix_corrected_text_with_a_quoted_price() {
+    let (_dir, mut store) = fixture();
+    let mut note = message("q1");
+    let search = |store: &mut Store, term| {
+        store
+            .inbox_readers()
+            .unwrap()
+            .pages()
+            .unwrap()
+            .list(None, View::All, term, 0, 0..1, Arc::default())
+            .unwrap()
+            .rows
+            .remove(0)
+    };
+    for (i, body) in [
+        "USD 650 is correct.\nOn Tue, Dec 22, Maya wrote:\nThe quote is USD 800.",
+        "USD 650 is correct.\r\n---- Original Message ----\r\nThe quote is USD 800.",
+        "USD 650 is correct.\n\nFrom: Maya\nSent: Tuesday\nTo: Alex\nSubject: Quote\n\nThe quote is USD 800.",
+        "USD 650 is correct.\r\nOn Tue, Dec 22, 2026 at 3:00 PM Maya <maya@example.test>\r\nwrote:\r\nThe quote is USD 800.",
+        "-----Original Message-----\nFrom: Maya\n\n> The quote is USD 800.\n\nUse USD 650.",
+        "From: Maya\nDate: 1 May\nSubject: Print estimate\n\n> USD 800\nUse USD 650.",
+        "On Fri, May 1, Maya\n<maya@example.test>\nwrote:\n> USD 800\nUse USD 650.",
+        "From: Maya\nSent: Tuesday\nTo: Alex\nSubject: Quote\nImportance: High\n\n> USD 800\nUse USD 650.",
+        "From: Maya\r\nSent: Tuesday\r\nTo: Alex,\r\n   Morgan\r\nSubject: Quote\r\n\r\n> USD 800\r\nUse USD 650.",
+        "> Price was USD 800?\nNo, the price is USD 650.",
+        "On Fri, May 1, Maya wrote:\r\n> Price was USD 800?\r\nNo, use USD 650.",
+        "🪷 USD 650 is correct.\nThe old price is USD 800.\nI'll call you.",
+        "🪷 On May 1, Maya wrote:\nThe old price is USD 800.\nUse USD 650.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        note.revision = i.to_string();
+        note.body = body.to_owned();
+        note.body_runs.clear();
+        if let Some(start) = body.find("The old price") {
+            let units = body[..start].encode_utf16().count() as u32;
+            note.body_runs = vec![
+                spoke_model::BodyRun {
+                    start: units,
+                    length: 13,
+                    style: 16,
+                },
+                spoke_model::BodyRun {
+                    start: units + 14,
+                    length: 11,
+                    style: 17,
+                },
+            ];
+        }
+        store
+            .mailbox_mut("work")
+            .unwrap()
+            .apply(&page(note.clone()), None)
+            .unwrap();
+        let row = search(&mut store, "800");
+        let old = row.search_match.unwrap();
+        assert!(
+            row.preview.contains("650") && !row.preview.contains("800"),
+            "preview {i}"
+        );
+        assert!(
+            old.quoted && !old.earlier && old.text.contains("800") && !old.text.contains("650"),
+            "old {i}"
+        );
+        assert_eq!(
+            old.body_range.unwrap().start,
+            body[..body.find("800").unwrap()].encode_utf16().count()
+        );
+        let current = search(&mut store, "650").search_match.unwrap();
+        assert!(
+            !current.quoted && current.text.contains("650") && !current.text.contains("800"),
+            "current {i}"
+        );
+    }
 }
 
 #[test]

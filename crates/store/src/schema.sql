@@ -3,7 +3,8 @@ CREATE TABLE IF NOT EXISTS messages (
     sent_at INTEGER NOT NULL, internet_id TEXT NOT NULL,
     sender TEXT NOT NULL, subject TEXT NOT NULL, preview TEXT NOT NULL,
     folder TEXT NOT NULL, unread INTEGER NOT NULL, starred INTEGER NOT NULL,
-    has_files INTEGER NOT NULL, labels TEXT NOT NULL, payload TEXT NOT NULL
+    has_files INTEGER NOT NULL, labels TEXT NOT NULL, payload TEXT NOT NULL,
+    preview_version INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS conversation ON messages(tid,sent_at DESC,uid DESC);
 CREATE INDEX IF NOT EXISTS internet ON messages(internet_id);

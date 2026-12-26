@@ -8,6 +8,10 @@ pub struct SearchMatch {
     pub at: i64,
     pub folder: String,
     pub earlier: bool,
+    /// The first body hit belongs to quoted or forwarded history. This is
+    /// independent of which message matched and survives sentence clipping.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quoted: bool,
     pub field: MatchField,
     pub text: String,
     pub highlights: Vec<MatchRange>,
@@ -95,8 +99,10 @@ impl Mailbox {
         sql.push_str(
             ") WHERE pos=1)
             SELECT uid,sent_at,folder,folder<>'drafts' AND
-            messages.rowid<>(SELECT newest FROM threads WHERE tid=messages.tid),preview,tid",
+            messages.rowid<>(SELECT newest FROM threads WHERE tid=messages.tid),
+            CASE WHEN preview_version=? THEN preview END,tid,chosen.rid",
         );
+        args.push(mail::PREVIEW_VERSION.into());
         let fields: Vec<_> = FIELDS
             .iter()
             .filter(|(_, field, _)| {
@@ -111,6 +117,14 @@ impl Mailbox {
             sql.push_str(&format!(
                 ",substr(CAST(search.{column} AS BLOB),1,{FIELD_BYTES})"
             ));
+        }
+        // Read formatting only for the chosen messages on this page and
+        // only for searches that can match the body.
+        if fields
+            .iter()
+            .any(|(field, _, _)| *field == MatchField::Body)
+        {
+            sql.push_str(",json_extract(messages.payload,'$.bodyRuns') AS runs");
         }
         sql.push_str(" FROM chosen CROSS JOIN messages ON messages.rowid=chosen.rid");
         if !fields.is_empty() {
@@ -131,6 +145,7 @@ impl Mailbox {
                     at: r.get(1)?,
                     folder: r.get(2)?,
                     earlier: r.get(3)?,
+                    quoted: false,
                     text: String::new(),
                     field: MatchField::Body,
                     highlights: vec![],
@@ -139,7 +154,7 @@ impl Mailbox {
                 matcher.remaining = allowance;
                 for (i, &&(field, scope, _)) in fields.iter().enumerate() {
                     let Some(tail) = r
-                        .get_ref(i + 6)?
+                        .get_ref(i + 7)?
                         .as_blob_or_null()
                         .map_err(|_| Error::Storage)?
                     else {
@@ -155,17 +170,28 @@ impl Mailbox {
                     };
                     // Keep room for a subject or an address after a long body.
                     let reserve = (fields.len() - i - 1) * (allowance / 12);
-                    if let Some(found) = matcher.find(scope, value, reserve, cancel)? {
+                    let runs = if field == MatchField::Body {
+                        r.get::<_, Option<String>>("runs")?
+                    } else {
+                        None
+                    };
+                    if let Some(found) =
+                        matcher.find(scope, value, runs.as_deref(), reserve, cancel)?
+                    {
                         source.field = field;
                         source.text = found.text;
                         source.highlights = found.highlights;
                         source.body_range = found.body_range;
+                        source.quoted = found.quoted;
                         break;
                     }
                 }
                 if source.highlights.is_empty() {
-                    source.text =
-                        passage(r.get_ref(4)?.as_str().map_err(|_| Error::Storage)?, &[]).0;
+                    let preview = match r.get::<_, Option<String>>(4)? {
+                        Some(preview) => preview,
+                        None => self.legacy_preview(r.get(6)?)?,
+                    };
+                    source.text = passage(&preview, &[]).0;
                 }
                 *slot = Some(source);
             }
@@ -180,6 +206,7 @@ impl Mailbox {
 // enough to show the first passage. Membership always comes from FTS5.
 struct Passage {
     text: String,
+    quoted: bool,
     highlights: Vec<MatchRange>,
     body_range: Option<MatchRange>,
 }
@@ -213,6 +240,7 @@ impl<'db> Matcher<'db> {
         &mut self,
         field: SearchField,
         text: &str,
+        runs: Option<&str>,
         reserve: usize,
         cancel: &AtomicBool,
     ) -> Result<Option<Passage>> {
@@ -283,7 +311,22 @@ impl<'db> Matcher<'db> {
         let Some(first) = hits.first() else {
             return Ok(None);
         };
-        let (display, highlights) = passage(text, &hits);
+        let (region, quoted) = if field == SearchField::Any {
+            let runs: Vec<spoke_model::BodyRun> = runs.map(parse).transpose()?.unwrap_or_default();
+            crate::mail::preview::passage_region(text, &runs, first.start)
+        } else {
+            (0..text.len(), false)
+        };
+        let (display, highlights) = if region == (0..text.len()) {
+            passage(text, &hits)
+        } else {
+            let relative = hits
+                .iter()
+                .take_while(|hit| hit.start < region.end)
+                .map(|hit| hit.start - region.start..hit.end.min(region.end) - region.start)
+                .collect::<Vec<_>>();
+            passage(&text[region], &relative)
+        };
         let body_range = if field == SearchField::Any {
             let raw = &text[first.clone()];
             highlights.first().and_then(|hit| {
@@ -302,6 +345,7 @@ impl<'db> Matcher<'db> {
         };
         Ok(Some(Passage {
             text: display,
+            quoted,
             highlights,
             body_range,
         }))

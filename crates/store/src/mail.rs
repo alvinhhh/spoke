@@ -93,9 +93,24 @@ fn thread_id(db: &Connection, m: &Message) -> Result<String> {
 }
 
 mod links;
-mod preview;
+pub(crate) mod preview;
 mod text_attachment;
 pub(crate) use preview::draft_excerpt;
+
+pub(crate) const PREVIEW_VERSION: i64 = 1;
+
+fn preview_from_payload(payload: &str) -> serde_json::Result<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Content {
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        body_runs: Vec<spoke_model::BodyRun>,
+    }
+    let content: Content = serde_json::from_str(payload)?;
+    Ok(preview::message_snippet(&content.body, &content.body_runs))
+}
 
 fn classify(m: &Message) -> (&'static str, &'static str) {
     if m.labels.iter().any(|v| {
@@ -162,38 +177,41 @@ pub(crate) fn insert(
     if placeholder && prior.is_some_and(|m| m.auto_submitted) {
         mail.auto_submitted = true;
     }
-    // Complete mail can consist entirely of attachments, or even have no
-    // text and no files. Neither case is evidence of an unfinished fetch.
-    let retained = placeholder
-        && prior.is_some_and(|v| {
-            !v.labels.iter().any(|l| l == "spoke:body-unavailable")
-                || !v.body.is_empty()
-                || !v.attachments.is_empty()
-        });
-    if let Some(prior) = prior.filter(|v| retained || (!v.body.is_empty() && mail.body.is_empty()))
+    // After the first placeholder, only retained_content can distinguish
+    // a complete empty message from one whose headers never arrived.
+    let retained = if let Some(v) = prior.filter(|_| placeholder)
+        && (!v.labels.iter().any(|l| l == "spoke:body-unavailable")
+            || !v.body.is_empty()
+            || !v.attachments.is_empty()
+            || db
+                .prepare_cached("SELECT 1 FROM retained_content WHERE uid=?1")?
+                .exists([&mail.id])?)
     {
+        Some(v)
+    } else {
+        None
+    };
+    if let Some(prior) = retained {
         mail.body.clone_from(&prior.body);
         mail.body_runs.clone_from(&prior.body_runs);
         if mail.attachments.is_empty() {
             mail.attachments.clone_from(&prior.attachments);
         }
-        if placeholder {
-            mail.from.clone_from(&prior.from);
-            mail.to.clone_from(&prior.to);
-            mail.cc.clone_from(&prior.cc);
-            mail.sender_name.clone_from(&prior.sender_name);
-            mail.reply_to.clone_from(&prior.reply_to);
-            mail.subject.clone_from(&prior.subject);
-            mail.remote_images = prior.remote_images;
-            mail.suspected_trackers = prior.suspected_trackers;
-            mail.receipt_requested = prior.receipt_requested;
-            mail.internet_id.clone_from(&prior.internet_id);
-            mail.in_reply_to.clone_from(&prior.in_reply_to);
-            mail.references.clone_from(&prior.references);
-            mail.thread_id.clone_from(&prior.thread_id);
-            if mail.at <= 0 {
-                mail.at = prior.at;
-            }
+        mail.from.clone_from(&prior.from);
+        mail.to.clone_from(&prior.to);
+        mail.cc.clone_from(&prior.cc);
+        mail.sender_name.clone_from(&prior.sender_name);
+        mail.reply_to.clone_from(&prior.reply_to);
+        mail.subject.clone_from(&prior.subject);
+        mail.remote_images = prior.remote_images;
+        mail.suspected_trackers = prior.suspected_trackers;
+        mail.receipt_requested = prior.receipt_requested;
+        mail.internet_id.clone_from(&prior.internet_id);
+        mail.in_reply_to.clone_from(&prior.in_reply_to);
+        mail.references.clone_from(&prior.references);
+        mail.thread_id.clone_from(&prior.thread_id);
+        if mail.at <= 0 {
+            mail.at = prior.at;
         }
     }
     outbox::local_sent::restore_blind_recipients(db, account, &mut mail, prior)?;
@@ -223,10 +241,13 @@ pub(crate) fn insert(
         }
     }
     operations::overlay(db, &mut mail)?;
+    // Same-revision metadata and explicit placeholders may omit bytes.
+    // A complete new revision can replace a matching file with an empty one.
+    let file_source = prior.filter(|v| placeholder || v.revision == mail.revision);
     let mut data = Vec::new();
     for (index, item) in mail.attachments.iter_mut().enumerate() {
         let bytes = if item.data.is_empty()
-            && prior
+            && file_source
                 .and_then(|v| v.attachments.get(index))
                 .is_some_and(|a| a.name == item.name && a.mime == item.mime)
         {
@@ -239,18 +260,37 @@ pub(crate) fn insert(
         };
         data.push(bytes);
     }
-    let preview = preview::snippet(&mail.body);
+    let preview = preview::message_snippet(&mail.body, &mail.body_runs);
     let sender = if mail.sender_name.trim().is_empty() {
         &mail.from
     } else {
         &mail.sender_name
     };
-    let rid:i64=db.prepare_cached("INSERT INTO messages(uid,tid,sent_at,internet_id,sender,subject,preview,folder,unread,starred,has_files,labels,payload)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
-        ON CONFLICT(uid) DO UPDATE SET tid=excluded.tid,sent_at=excluded.sent_at,internet_id=excluded.internet_id,
-        sender=excluded.sender,subject=excluded.subject,preview=excluded.preview,folder=excluded.folder,unread=excluded.unread,
-        starred=excluded.starred,has_files=excluded.has_files,labels=excluded.labels,payload=excluded.payload RETURNING rowid")?
-        .query_row(params![mail.id,mail.thread_id,mail.at,mail.internet_id,sender,mail.subject,preview,mail.folder,mail.unread,mail.starred,!data.is_empty(),json(&mail.labels)?,json(&mail)?],|r|r.get(0))?;
+    // A replacement clears the version in the same statement that changes
+    // the preview. Stamp it in this transaction, after any legacy triggers.
+    let (rid, version): (i64, i64) = db.prepare_cached(
+        "INSERT INTO messages(
+            uid,tid,sent_at,internet_id,sender,subject,preview,folder,unread,
+            starred,has_files,labels,payload,preview_version)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+         ON CONFLICT(uid) DO UPDATE SET
+            tid=excluded.tid,sent_at=excluded.sent_at,internet_id=excluded.internet_id,
+            sender=excluded.sender,subject=excluded.subject,preview=excluded.preview,preview_version=0,
+            folder=excluded.folder,unread=excluded.unread,starred=excluded.starred,
+            has_files=excluded.has_files,labels=excluded.labels,payload=excluded.payload
+         RETURNING rowid,preview_version",
+    )?.query_row(
+        params![
+            mail.id,mail.thread_id,mail.at,mail.internet_id,sender,mail.subject,preview,
+            mail.folder,mail.unread,mail.starred,!data.is_empty(),json(&mail.labels)?,
+            json(&mail)?,PREVIEW_VERSION,
+        ],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    )?;
+    if version != PREVIEW_VERSION {
+        db.prepare_cached("UPDATE messages SET preview_version=?1 WHERE rowid=?2")?
+            .execute(params![PREVIEW_VERSION, rid])?;
+    }
     if !placeholder && old.is_none_or(|m| m.labels.iter().any(|l| l == "spoke:body-unavailable")) {
         crate::rules::observe(db, &mail)?;
     }
@@ -276,7 +316,7 @@ pub(crate) fn insert(
             .execute([&mail.id])?;
         db.prepare_cached("INSERT OR IGNORE INTO missing_content(uid) VALUES(?1)")?
             .execute([&mail.id])?;
-        if retained {
+        if retained.is_some() {
             db.prepare_cached("INSERT OR IGNORE INTO retained_content(uid) VALUES(?1)")?
                 .execute([&mail.id])?;
         }
@@ -802,6 +842,18 @@ impl Mailbox {
             |r| r.get(0),
         )?)
     }
+    // Keep large payloads out of sorts and only fetch them after LIMIT or
+    // when a search hit actually needs the fallback. Use the same snapshot.
+    pub(crate) fn legacy_preview(&self, rid: i64) -> Result<String> {
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT payload FROM messages WHERE rowid=?1")?;
+        let mut rows = stmt.query([rid])?;
+        let row = rows.next()?.ok_or(Error::Storage)?;
+        let payload = row.get_ref(0)?.as_str().map_err(|_| Error::Storage)?;
+        Ok(preview_from_payload(payload)?)
+    }
+
     /// Only bundled messages are eligible. Derive from the current local body,
     /// so a removed message stays removed and a later edit stays intact.
     pub fn refresh_sample_previews(&mut self, ids: &[&str]) -> Result<()> {
@@ -818,11 +870,17 @@ impl Mailbox {
             else {
                 continue;
             };
-            let mail: Message = parse(&payload)?;
-            tx.execute(
-                "UPDATE messages SET preview=?2 WHERE uid=?1 AND preview<>?2",
-                params![id, preview::snippet(&mail.body)],
-            )?;
+            if tx.execute(
+                "UPDATE messages SET preview=?2,preview_version=0
+                 WHERE uid=?1 AND (preview<>?2 OR preview_version<>?3)",
+                params![id, preview_from_payload(&payload)?, PREVIEW_VERSION],
+            )? != 0
+            {
+                tx.execute(
+                    "UPDATE messages SET preview_version=?2 WHERE uid=?1",
+                    params![id, PREVIEW_VERSION],
+                )?;
+            }
         }
         put_setting(&tx, "samplePreviews", "true")?;
         Ok(tx.commit()?)
@@ -898,7 +956,7 @@ mod checkpoint_tests {
         m.origin(&draft, &m.account.email, Some("q2"), 100).unwrap();
         m.save(&draft, 100).unwrap();
         m.db.execute_batch(
-            "UPDATE messages SET preview='Hi Alex,';
+            "UPDATE messages SET preview='Hi Alex,',preview_version=0;
              CREATE TEMP TRIGGER stop_refresh BEFORE UPDATE OF preview ON messages
              WHEN NEW.uid='q1' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
         )
@@ -920,6 +978,14 @@ mod checkpoint_tests {
         assert_eq!(m.get::<bool>("samplePreviews").unwrap(), Some(true));
         assert_eq!(preview(m, "q1"), "Hi Alex,");
         assert_eq!(preview(m, "q2"), "Correction from the printer.");
+        let version: i64 =
+            m.db.query_row(
+                "SELECT preview_version FROM messages WHERE uid='q2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, PREVIEW_VERSION);
         assert_eq!(m.message("q2").unwrap(), before);
         assert_eq!(m.draft("kept").unwrap(), Some(draft));
         assert!(matches!(m.message("missing"), Err(Error::Unavailable)));

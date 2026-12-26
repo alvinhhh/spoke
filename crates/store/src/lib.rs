@@ -173,9 +173,28 @@ fn wal_progress(db: &Connection) -> Option<(u32, u32)> {
 
 fn apply_schema(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("schema.sql"))?;
+    // A constant default leaves existing mail in place. Readers derive old
+    // previews on demand until the message is next synced.
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='preview_version')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.execute_batch(
+            "ALTER TABLE messages ADD COLUMN preview_version INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     rules::install(db)?;
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS missing_content (
+        // Older versions can still read this mailbox. Their UPSERT replaces
+        // the preview without touching its version. Invalidate that stamp
+        // so a later upgrade never treats the old text as a current preview.
+        "CREATE TRIGGER IF NOT EXISTS invalidate_preview AFTER UPDATE OF preview ON messages
+         WHEN new.preview_version<>0 AND new.preview_version=old.preview_version
+         BEGIN
+            UPDATE messages SET preview_version=0 WHERE rowid=new.rowid;
+         END;
+         CREATE TABLE IF NOT EXISTS missing_content (
          uid TEXT PRIMARY KEY REFERENCES messages(uid) ON DELETE CASCADE
     );
     INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM missing_content;

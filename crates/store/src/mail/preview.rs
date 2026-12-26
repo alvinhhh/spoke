@@ -1,3 +1,6 @@
+use spoke_model::BodyRun;
+use std::ops::Range;
+
 const LEAD_CHARS: usize = 2048;
 const PREVIEW_CHARS: usize = 260;
 
@@ -8,9 +11,13 @@ pub(crate) fn draft_excerpt(body: &str) -> String {
     for c in body.chars().take(1024) {
         push_plain(&mut text, c);
     }
-    let lead = text.lines().map(str::trim).take_while(|line| {
-        *line != "--" && !history_separator(line) && !reply_header(line) && !line.starts_with('>')
-    });
+    let end = history_spans(&text, &[], false)
+        .first()
+        .map_or(text.len(), |span| span.start);
+    let lead = text[..end]
+        .lines()
+        .map(str::trim)
+        .take_while(|line| *line != "--");
     lead.flat_map(str::split_whitespace)
         .take(80)
         .collect::<Vec<_>>()
@@ -22,48 +29,250 @@ pub(crate) fn draft_excerpt(body: &str) -> String {
         .to_owned()
 }
 
-/// A bounded plain-text excerpt for collapsed conversation rows.
-pub(super) fn snippet(body: &str) -> String {
-    // MIME conversion has already produced plain text. Interpreting tags or
-    // entities here can hide an address or change the sender's words.
-    let mut text = String::with_capacity(LEAD_CHARS.min(body.len()));
-    for c in body.chars().take(LEAD_CHARS) {
-        push_plain(&mut text, c);
+// HTML blockquotes are stored as UTF-16 styling ranges. Search works with
+// UTF-8 offsets. Convert the sorted runs once, ignoring invalid boundaries
+// and allowing a bounded preview to end in the middle of a long quote.
+fn html_quotes(body: &str, runs: &[BodyRun]) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let (mut byte, mut units) = (0, 0);
+    let mut advance = |to: u32| {
+        while units < to && byte < body.len() {
+            let c = body[byte..].chars().next()?;
+            units += c.len_utf16() as u32;
+            byte += c.len_utf8();
+        }
+        (to == units || byte == body.len()).then_some(byte)
+    };
+    for run in runs.iter().filter(|r| r.style & 16 != 0) {
+        let Some(end) = run.start.checked_add(run.length) else {
+            continue;
+        };
+        if let Some(start) = advance(run.start)
+            && let Some(end) = advance(end)
+            && start < end
+        {
+            spans.push(start..end);
+        }
     }
-    let mut lines = Vec::new();
-    let mut forwarded_headers = false;
-    let mut input = text.lines().peekable();
-    while let Some(line) = input.next() {
-        let line = line.trim();
-        if history_separator(line) {
-            if !lines.is_empty() {
+    spans
+}
+
+struct Line<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+    marked: bool,
+    styled: bool,
+    indented: bool,
+}
+
+// Returns the first content line after the attribution, plus whether this is
+// a forward with no covering note. An Outlook-style header needs both a date
+// and another field, so ordinary prose like "From: the office" stays visible.
+fn attribution(lines: &[Line<'_>]) -> Option<(usize, bool)> {
+    let first = lines.first()?.text;
+    let separator = history_separator(first);
+    let from = first
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("from:"));
+    if separator || from {
+        let mut end = usize::from(separator);
+        let mut sent = false;
+        let mut dated = false;
+        let mut addressed = false;
+        let mut subject = false;
+        for line in lines[end..].iter().take(16) {
+            if line.marked || line.styled {
                 break;
             }
-            forwarded_headers = true;
-            continue;
-        }
-        if forwarded_headers {
-            if line.is_empty() || mail_header(line) {
-                continue;
+            if !mail_header(line.text) {
+                if end > usize::from(separator) && line.indented && lines[end - 1].end == line.start
+                {
+                    end += 1;
+                    continue;
+                }
+                break;
             }
-            forwarded_headers = false;
+            let key = line.text.split_once(':')?.0;
+            sent |= key.eq_ignore_ascii_case("sent");
+            dated |= key.eq_ignore_ascii_case("date");
+            addressed |= key.eq_ignore_ascii_case("to");
+            subject |= key.eq_ignore_ascii_case("subject");
+            end += 1;
         }
-        // Keep unquoted inline replies that occur after a quoted paragraph.
-        if reply_header(line) {
-            if input
-                .clone()
-                .find(|line| !line.trim().is_empty())
-                .is_some_and(|line| line.trim_start().starts_with('>'))
-            {
-                continue;
-            }
-            // Some converters lose quote prefixes. Treat the attribution as
-            // the history boundary when the following text is unmarked.
+        // "From / To / Date" alone is also a common travel itinerary.
+        if separator || (sent && (addressed || subject)) || (dated && subject) {
+            return Some((
+                end,
+                separator && first.to_ascii_lowercase().contains("forwarded"),
+            ));
+        }
+    }
+    if !first.starts_with("On ") {
+        return None;
+    }
+    if reply_header(first) {
+        return Some((1, false));
+    }
+    // Some mailers wrap before the address or "wrote:". Never skip an
+    // empty paragraph, a quoted line, or an arbitrarily long introduction.
+    for (i, next) in lines.iter().take(3).enumerate().skip(1) {
+        if next.start != lines[i - 1].end
+            || lines[i - 1]
+                .text
+                .ends_with(['.', '!', '?', '。', '！', '？'])
+            || next.marked
+            || next.styled
+            || next.end - lines[0].start > 768
+        {
             break;
         }
-        if line.starts_with('>') {
+        if next.text.ends_with("wrote:") {
+            let joined = lines[..=i]
+                .iter()
+                .map(|l| l.text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if reply_header(&joined)
+                && (joined.contains('@') || joined.bytes().any(|c| c.is_ascii_digit()))
+            {
+                return Some((i + 1, false));
+            }
+        }
+    }
+    None
+}
+
+// Keep one interpretation of reply boundaries for list previews and exact
+// search hits. The returned offsets are always in the original UTF-8 body.
+fn history_spans(body: &str, runs: &[BodyRun], preview: bool) -> Vec<Range<usize>> {
+    let mut spans = html_quotes(body, runs);
+    let html_count = spans.len();
+    let mut offset = 0;
+    let mut lines = Vec::new();
+    for raw in body.split_inclusive(['\r', '\n', '\u{2028}', '\u{2029}']) {
+        let start = offset;
+        offset += raw.len();
+        let text = raw.trim();
+        if text.is_empty() {
             continue;
         }
+        let first = offset - raw.trim_start().len();
+        let styled = spans
+            .get(spans.partition_point(|span| span.end <= first))
+            .is_some_and(|span| span.contains(&first));
+        let end = offset + usize::from(raw.ends_with('\r') && body[offset..].starts_with('\n'));
+        lines.push(Line {
+            start,
+            end,
+            text,
+            marked: text.starts_with('>'),
+            indented: first > start,
+            styled,
+        });
+    }
+    let mut pos = 0;
+    while let Some(line) = lines.get(pos) {
+        if line.styled {
+            pos += 1;
+        } else if line.marked {
+            spans.push(line.start..line.end);
+            pos += 1;
+        } else if let Some((count, forward)) = attribution(&lines[pos..]) {
+            let next = lines.get(pos + count);
+            if (preview && pos == 0 && forward) || next.is_some_and(|l| l.marked || l.styled) {
+                spans.push(line.start..next.map_or(body.len(), |l| l.start));
+                pos += count;
+            } else {
+                spans.push(line.start..body.len());
+                break;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    if html_count > 0 {
+        spans.sort_unstable_by_key(|span| span.start);
+    }
+    let mut parts: Vec<Range<usize>> = Vec::new();
+    for span in spans {
+        if let Some(last) = parts.last_mut()
+            && (span.start <= last.end || body[last.end..span.start].trim().is_empty())
+        {
+            last.end = last.end.max(span.end);
+        } else {
+            parts.push(span);
+        }
+    }
+    parts
+}
+
+/// Clip a match at quote boundaries so the correction stays with its author.
+pub(crate) fn passage_region(body: &str, runs: &[BodyRun], hit: usize) -> (Range<usize>, bool) {
+    let mut start = 0;
+    for span in history_spans(body, runs, false) {
+        if hit < span.start {
+            return (start..span.start, false);
+        }
+        if hit < span.end {
+            return (span, true);
+        }
+        start = span.end;
+    }
+    (start..body.len(), false)
+}
+
+#[cfg(test)]
+fn snippet(body: &str) -> String {
+    message_snippet(body, &[])
+}
+
+/// A bounded plain-text excerpt for collapsed conversation rows.
+pub(crate) fn message_snippet(body: &str, runs: &[BodyRun]) -> String {
+    let lead = &body[..body
+        .char_indices()
+        .nth(LEAD_CHARS)
+        .map_or(body.len(), |(i, _)| i)];
+    let spans = history_spans(lead, runs, true);
+    // MIME conversion has already produced plain text. Interpreting tags or
+    // entities here can hide an address or change the sender's words.
+    let mut text = String::with_capacity(lead.len());
+    let mut start = 0;
+    for span in spans {
+        for c in lead[start..span.start].chars() {
+            push_plain(&mut text, c);
+        }
+        text.push('\n');
+        start = span.end;
+    }
+    for c in lead[start..].chars() {
+        push_plain(&mut text, c);
+    }
+    // A forwarded message may be entirely blockquoted. Preserve its first
+    // useful line with explicit attribution rather than showing a blank row
+    // or implying the sender wrote it. Prefer any unquoted reply above.
+    if text.trim().is_empty() {
+        let mut original = lead
+            .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if original
+            .next()
+            .is_some_and(|l| history_separator(l) && l.to_ascii_lowercase().contains("forwarded"))
+        {
+            let mut forwarded = original
+                .map(|l| l.trim_start_matches(['>', ' ', '\t']))
+                .skip_while(|l| l.is_empty() || mail_header(l));
+            if let Some(line) = forwarded.find(|l| !l.is_empty()) {
+                text.push_str("Forwarded: ");
+                for c in line.chars() {
+                    push_plain(&mut text, c);
+                }
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    for line in text.lines() {
         let line = line
             .split_whitespace()
             .filter(|word| word.len() <= 64 || !link(word))
@@ -131,7 +340,18 @@ fn mail_header(line: &str) -> bool {
         return false;
     };
     [
-        "from", "to", "cc", "bcc", "sent", "date", "subject", "reply-to",
+        "from",
+        "to",
+        "cc",
+        "bcc",
+        "sent",
+        "date",
+        "subject",
+        "reply-to",
+        "importance",
+        "priority",
+        "sensitivity",
+        "sender",
     ]
     .iter()
     .any(|header| name.eq_ignore_ascii_case(header))
@@ -335,6 +555,60 @@ mod tests {
         assert_eq!(
             snippet("USD 650 is correct.\nOn Tue, Dec 22, Maya wrote:\nThe quote is USD 800."),
             "USD 650 is correct."
+        );
+    }
+
+    #[test]
+    fn empty_replies_and_ordinary_prose_stay_distinct_from_forwarded_messages() {
+        assert_eq!(
+            snippet("\n-----Original Message-----\nFrom: Maya\n\nThe quote is USD 800."),
+            ""
+        );
+        assert_eq!(
+            snippet("From: Seattle\nTo: Portland\nUSD 650"),
+            "From: Seattle To: Portland USD 650"
+        );
+        assert_eq!(
+            snippet("On Friday, we met.\n\nMaya wrote:\nUse USD 650."),
+            "On Friday, we met. Maya wrote: Use USD 650."
+        );
+        assert_eq!(
+            draft_excerpt("Use USD 650.\nFrom: Maya\nSent: Today\nTo: Alex\nUSD 800"),
+            "Use USD 650."
+        );
+    }
+
+    #[test]
+    fn ordinary_prose_and_itineraries_are_not_wrapped_attributions() {
+        for body in [
+            "On Friday, I confirmed USD 650.\nMaya wrote:\nPlease print 400.",
+            "From: Seattle\nTo: Portland\nDate: Friday\nFreight is USD 650.",
+            "On the train, Maya\nwrote:\nUse USD 650.",
+        ] {
+            assert!(snippet(body).contains("650"));
+            assert!(!passage_region(body, &[], body.find("650").unwrap()).1);
+        }
+    }
+
+    #[test]
+    fn marked_forwards_keep_a_source_when_there_is_no_cover_note() {
+        let header = "Begin forwarded message:\n";
+        let note = "Use USD 650.";
+        let runs = [BodyRun {
+            style: 16,
+            start: header.len() as u32,
+            length: note.len() as u32,
+        }];
+        let forward = format!("{header}{note}");
+        assert_eq!(
+            snippet(&format!("{header}> From: Maya\n> {note}")),
+            "Forwarded: Use USD 650."
+        );
+        assert_eq!(message_snippet(&forward, &runs), "Forwarded: Use USD 650.");
+        assert!(passage_region(&forward, &runs, header.len()).1);
+        assert_eq!(
+            message_snippet(&format!("{forward}\nHold the order."), &runs),
+            "Hold the order."
         );
     }
 

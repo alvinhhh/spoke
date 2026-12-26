@@ -135,6 +135,102 @@ fn checkpoint(query: &str) -> String {
 }
 
 #[test]
+fn legacy_previews_follow_the_newest_message_and_the_matching_message_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    let m = store.mailbox_mut("work").unwrap();
+    let mut older = header("work", "older", "print", 10);
+    older.labels.clear();
+    older.starred = true;
+    let quote = "The old estimate was $800.";
+    older.body = format!("{quote}\nThe revised estimate is $650.");
+    older.body_runs.push(spoke_model::BodyRun {
+        start: 0,
+        length: quote.encode_utf16().count() as u32,
+        style: 16,
+    });
+    let mut latest = header("work", "latest", "print", 20);
+    latest.labels.clear();
+    latest.folder = "inbox".into();
+    latest.body = "Hi Alex,\n\nThe order is confirmed.".into();
+    m.apply(&missing_page(vec![older, latest]), None).unwrap();
+    let before = [m.message("older").unwrap(), m.message("latest").unwrap()];
+    let cached = |m: &Mailbox, uid: &str| -> (String, i64) {
+        m.db.query_row(
+            "SELECT preview,preview_version FROM messages WHERE uid=?1",
+            [uid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(cached(m, "latest"), ("The order is confirmed.".into(), 1));
+    m.db.execute_batch(
+        "DROP TRIGGER invalidate_preview;
+         ALTER TABLE messages DROP COLUMN preview_version;
+         UPDATE messages SET preview='Outdated';",
+    )
+    .unwrap();
+    drop(store);
+
+    for _ in 0..2 {
+        let mut store = Store::open(dir.path(), &[91; 32]).unwrap();
+        let readers = store.inbox_readers().unwrap();
+        let pages = readers.pages().unwrap();
+        let run = |query: &str| {
+            let mut rows = pages
+                .list(Some("work"), View::Inbox, query, 100, 0..10, Arc::default())
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 1);
+            let row = rows.pop().unwrap();
+            assert_eq!(row.preview, "The order is confirmed.");
+            row.search_match
+        };
+        assert!(run("").is_none());
+        let hit = run("is:starred").unwrap();
+        assert_eq!(hit.message_id, "older");
+        assert!(hit.earlier && hit.highlights.is_empty());
+        assert_eq!(hit.text, "The revised estimate is $650.");
+        let hit = run("revised").unwrap();
+        assert_eq!(hit.message_id, "older");
+        assert!(!hit.highlights.is_empty());
+        let m = store.mailbox("work").unwrap();
+        for message in &before {
+            assert_eq!(cached(m, &message.id), ("Outdated".into(), 0));
+            assert_eq!(m.message(&message.id).unwrap(), *message);
+        }
+    }
+
+    let mut store = Store::open(dir.path(), &[91; 32]).unwrap();
+    let m = store.mailbox_mut("work").unwrap();
+    m.apply(&missing_page(vec![before[1].clone()]), None)
+        .unwrap();
+    assert_eq!(cached(m, "latest"), ("The order is confirmed.".into(), 1));
+    assert_eq!(cached(m, "older"), ("Outdated".into(), 0));
+    // An earlier binary can update the same row without knowing about
+    // preview_version. On return, don't trust the leftover stamp.
+    m.db.execute(
+        "UPDATE messages SET preview='Outdated again' WHERE uid='latest'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(cached(m, "latest").1, 0);
+    drop(store);
+    let mut store = Store::open(dir.path(), &[91; 32]).unwrap();
+    let m = store.mailbox_mut("work").unwrap();
+    let rows = m.list(View::Inbox, "", 100, 1, Arc::default()).unwrap();
+    assert_eq!(rows[0].preview, "The order is confirmed.");
+    // Updating an existing row must set its stamp even for an empty preview.
+    let mut empty = before[1].clone();
+    empty.revision.push('2');
+    empty.body.clear();
+    m.apply(&missing_page(vec![empty]), None).unwrap();
+    assert_eq!(cached(m, "latest"), ("".into(), 1));
+    let rows = m.list(View::Inbox, "", 100, 1, Arc::default()).unwrap();
+    assert_eq!(rows[0].preview, "");
+}
+
+#[test]
 fn a_provider_match_cannot_relax_local_filters_or_cross_an_account() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = live_boxes(&dir);
@@ -298,8 +394,14 @@ fn provider_hits_page_once_per_thread_and_retire_on_revision_or_recovery() {
         true,
     )
     .unwrap();
+    m.db.execute(
+        "UPDATE messages SET preview='Outdated',preview_version=0 WHERE uid='new'",
+        [],
+    )
+    .unwrap();
     let first = run(0..1);
     assert!(first.more);
+    assert_eq!(first.rows[0].preview, "I will check.");
     let hit = first.rows[0].search_match.as_ref().unwrap();
     assert_eq!(hit.message_id, "old");
     assert!(hit.earlier);

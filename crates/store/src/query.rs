@@ -227,11 +227,12 @@ impl Filter {
         Ok(f)
     }
 }
-const ROWS: &str = "SELECT t.tid,m.sender,m.subject,m.preview,t.sent_at,t.unread,t.starred,t.total,t.has_files,
+const ROWS: &str = "SELECT t.tid,m.sender,m.subject,CASE WHEN m.preview_version=? THEN m.preview END,
+             t.sent_at,t.unread,t.starred,t.total,t.has_files,
              coalesce(t.corrected,t.category),CASE WHEN t.corrected IS NULL THEN t.reason ELSE 'You chose this group' END,m.folder,
              EXISTS (SELECT 1 FROM origins o JOIN drafts d ON d.id=o.id
                      WHERE o.tid=t.tid AND d.conflict<>3
-                     AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=d.id))
+                     AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=d.id)),t.newest
              ";
 const THREADS: &str = " FROM threads t";
 const ORDER: &str = " ORDER BY t.sent_at DESC,t.tid ASC LIMIT ?";
@@ -317,7 +318,10 @@ impl Mailbox {
                 1..=64 => chronological = false,
                 513 => {
                     let sql = [RECENT, ROWS, THREADS, MATCH_RECENT, ORDER].concat();
-                    let rows = self.read_rows(&sql, params![expression, limit as i64])?;
+                    let rows = self.read_rows(
+                        &sql,
+                        params![mail::PREVIEW_VERSION, expression, limit as i64],
+                    )?;
                     if rows.len() == limit {
                         return Ok(rows);
                     }
@@ -334,7 +338,7 @@ impl Mailbox {
             sql.push_str(" INDEXED BY chronological");
         }
         sql.push_str(" JOIN messages m ON m.rowid=t.newest WHERE ");
-        let mut values: Vec<Value> = vec![];
+        let mut values: Vec<Value> = vec![mail::PREVIEW_VERSION.into()];
         let view = if filter.is_none() { view } else { View::All };
         sql.push_str(match view {
             View::Inbox=>{values.push(now.into());"t.inbox=1 AND t.snooze<=?"},
@@ -375,17 +379,20 @@ impl Mailbox {
 
     fn read_rows(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<Row>> {
         let mut stmt = self.db.prepare_cached(sql)?;
-        let rows = stmt.query_map(values, |r| self.read_row(r))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows = stmt.query_and_then(values, |r| self.read_row(r))?;
+        rows.collect()
     }
 
-    fn read_row(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    fn read_row(&self, r: &rusqlite::Row<'_>) -> Result<Row> {
         Ok(Row {
             account_id: self.account.id.clone(),
             thread_id: r.get(0)?,
             sender: r.get(1)?,
             subject: r.get(2)?,
-            preview: r.get(3)?,
+            preview: match r.get(3)? {
+                Some(preview) => preview,
+                None => self.legacy_preview(r.get(13)?)?,
+            },
             at: r.get(4)?,
             unread: r.get(5)?,
             starred: r.get(6)?,
@@ -461,6 +468,7 @@ impl Mailbox {
         required.metadata(&mut sql, &mut values);
         sql.push_str(") ");
         sql.push_str(ROWS);
+        values.push(mail::PREVIEW_VERSION.into());
         sql.push_str(",h.uid,h.sent_at,h.folder,h.folder<>'drafts' AND h.rid<>t.newest");
         sql.push_str(THREADS);
         sql.push_str(
@@ -470,21 +478,23 @@ impl Mailbox {
         values.push((limit as i64).into());
         self.cancellable(cancel, || {
             let mut stmt = self.db.prepare_cached(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
-                let mut row = self.read_row(r)?;
-                row.search_match = Some(SearchMatch {
-                    message_id: r.get(13)?,
-                    at: r.get(14)?,
-                    folder: r.get(15)?,
-                    earlier: r.get(16)?,
-                    field: MatchField::Provider,
-                    text: format!("{name} match · {missing}"),
-                    highlights: vec![],
-                    body_range: None,
-                });
-                Ok(row)
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            let rows =
+                stmt.query_and_then(rusqlite::params_from_iter(values), |r| -> Result<Row> {
+                    let mut row = self.read_row(r)?;
+                    row.search_match = Some(SearchMatch {
+                        message_id: r.get(14)?,
+                        at: r.get(15)?,
+                        folder: r.get(16)?,
+                        earlier: r.get(17)?,
+                        quoted: false,
+                        field: MatchField::Provider,
+                        text: format!("{name} match · {missing}"),
+                        highlights: vec![],
+                        body_range: None,
+                    });
+                    Ok(row)
+                })?;
+            rows.collect()
         })
     }
 }

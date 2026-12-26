@@ -9,14 +9,25 @@ struct SpokeApp: App {
     private let started = DispatchTime.now().uptimeNanoseconds
     #endif
     #if os(macOS)
+    @AppStorage("showMailboxSidebar") private var mailboxes = true
+    @AppStorage("showContactSidebar") private var contact = true
     @AppStorage("readerBesideList") private var split = false
     #if !SPOKE_BENCHMARK
     @NSApplicationDelegateAdaptor(QuitDelegate.self) private var quit
     @Environment(\.openWindow) private var openWindow
     #endif
     #endif
-    @State private var model = Workspace()
+    @State private var model: Workspace
     @Environment(\.scenePhase) private var phase
+
+    init() {
+        let workspace = Workspace()
+        _model = State(initialValue: workspace)
+        // Install before launch finishes. The development store choice can still be pending.
+        if !MailRun.testHost, MailRun.needsChoice || ReminderAlerts.Store.current != nil {
+            SystemAlertCenter.shared.workspace = workspace
+        }
+    }
 
     var body: some Scene {
         #if os(macOS)
@@ -36,6 +47,12 @@ struct SpokeApp: App {
                     AccountChoices(model: model, shortcuts: true)
                 }
                 CommandGroup(after: .toolbar) {
+                    Toggle("Mailbox sidebar", isOn: $mailboxes)
+                        .keyboardShortcut("b")
+                        .disabled(!model.connected || model.editor != nil || model.sheet != nil)
+                    Toggle("Contact sidebar", isOn: $contact)
+                        .keyboardShortcut(".")
+                        .disabled(!model.connected || model.editor != nil || model.sheet != nil)
                     Toggle("Reading pane", isOn: $split)
                         .keyboardShortcut("2", modifiers: [.command, .option])
                         .disabled(!model.connected || model.editor != nil || model.sheet != nil)
@@ -57,9 +74,16 @@ struct SpokeApp: App {
     }
 
     private var content: some View {
-        RootView()
+        #if !SPOKE_BENCHMARK
+        let tap = phase == .active ? model.readyReminderTap : nil
+        #endif
+        return RootView()
             .environment(model)
             #if !SPOKE_BENCHMARK
+            .task(id: tap) {
+                guard let tap, let alerts = model.alerts, let store = ReminderAlerts.Store.current else { return }
+                await model.openReminderTap(tap, store: store, alerts: alerts)
+            }
             .onOpenURL { if MailRun.usesCredentials { _ = NativeIdentity.handle(url: $0) } }
             .onChange(of: phase) {
                 guard !MailRun.testHost else { return }
@@ -94,10 +118,12 @@ struct SpokeApp: App {
                 return
                 #else
                 #if os(macOS)
-                quit.attach(model) {
+                let showMainWindow = { [openWindow] in
                     NSApp.activate()
                     openWindow(id: "main")
                 }
+                quit.attach(model, showWindow: showMainWindow)
+                model.showReminderWindow = showMainWindow
                 model.syncsForAlerts = phase != .active
                 #endif
                 await model.start(background: phase == .background)

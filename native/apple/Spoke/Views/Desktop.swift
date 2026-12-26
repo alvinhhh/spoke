@@ -25,47 +25,98 @@ struct AccountChoices: View {
     }
 }
 
+struct MessageNavigation: View {
+    @Environment(Workspace.self) private var model
+    let row: MailRow
+
+    var body: some View {
+        if let index = model.rows.firstIndex(where: { $0.id == row.id }) {
+            HStack(spacing: 2) {
+                Text("\(index + 1) of \(model.rows.count)\(model.more ? "+" : "")")
+                    .font(.system(size: 12).monospacedDigit()).fixedSize().padding(.trailing, 5)
+                arrow("Previous  K", "chevron.up", -1).disabled(index == 0)
+                arrow("Next  J", "chevron.down", 1).disabled(index + 1 >= model.rows.count && !model.more)
+            }
+            .foregroundStyle(MailColor.secondary)
+            .disabled(model.selecting || !model.marked.isEmpty)
+        }
+    }
+
+    private func arrow(_ name: String, _ symbol: String, _ delta: Int) -> some View {
+        Button { model.step(delta) } label: {
+            Image(systemName: symbol).font(.system(size: 12, weight: .medium))
+                .frame(width: 27, height: 27).contentShape(Rectangle())
+        }.buttonStyle(QuietButton()).accessibilityLabel(name).help(name)
+    }
+}
+
+struct DesktopColumns: Equatable {
+    static let bar: CGFloat = 44
+    static let sideBySide: CGFloat = 756
+    let left, center, right: CGFloat
+
+    init(width: CGFloat, mailboxes: Bool, contact: Bool, split: Bool = false) {
+        // Keep both tools within reach. In split view, spend additional space on the letter.
+        left = mailboxes ? min(220, max(184, floor(width * (split ? 0.137 : 0.155)))) : 0
+        right = contact ? min(292, max(230, floor(width * (split ? 0.17 : 0.2)))) : 0
+        center = max(0, width - left - right)
+    }
+}
+
 /// The list and the conversation occupy the same window. Keeping the list
 /// mounted while reading preserves its scroll anchor and keyboard selection.
 struct DesktopMail: View {
     @Environment(Workspace.self) private var model
+    @Environment(\.inboxCounts) private var counts
     @Environment(\.locale) private var locale
     @AppStorage("readerBesideList") private var split = false
     @AppStorage("showMailShortcuts") private var showShortcuts = true
     @AppStorage("compactList") private var compact = false
-    @State private var sidebar = false
+    @AppStorage("showMailboxSidebar") private var mailboxes = true
+    @AppStorage("showContactSidebar") private var contact = true
+    @State private var mailboxMenu = false
     @FocusState private var searching: Bool
     @State private var activatingSearch = false
 
     var body: some View {
         let reading = !split && model.readerPresented && model.selectedRow != nil
-        VStack(spacing: 0) {
-            navigation(reading)
-            Rectangle().fill(MailColor.line).frame(height: 0.5)
-            if split {
-                HSplitView {
-                    MailList().frame(minWidth: 315, idealWidth: 368, maxWidth: 430)
-                    ReadingPane().frame(minWidth: 457, maxWidth: .infinity, maxHeight: .infinity)
-                }
-            } else {
-                ZStack {
-                    DesktopInbox(model: model, compact: compact, covered: reading || model.editor?.replyThread != nil)
-                        .allowsHitTesting(!reading)
-                        .accessibilityHidden(reading)
-                    if reading {
-                        GeometryReader { space in
-                            ReadingPane()
-                                .environment(\.inboxColumns, InboxColumns(width: space.size.width, locale: locale,
-                                                              unified: model.accountId == nil ? model.accounts : []))
+        GeometryReader { layout in
+            let columns = DesktopColumns(width: layout.size.width, mailboxes: mailboxes, contact: contact, split: split)
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    if mailboxes {
+                        VStack(spacing: 0) {
+                            HStack(spacing: 3) {
+                                Spacer(minLength: 78)
+                                icon("Commands  ⌘K", "command") { model.sheet = .commands }
+                                mailboxToggle
+                            }
+                            .padding(.trailing, 9)
+                            .frame(height: DesktopColumns.bar)
+                            MailboxSidebar()
                         }
+                        .frame(width: columns.left)
+                        .background(MailColor.sidebar)
+                        .overlay(alignment: .trailing) { sidebarEdge }
+                    }
+                    VStack(spacing: 0) {
+                        navigation(reading, width: columns.center)
+                        mailContent(reading, width: columns.center)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(width: columns.center)
+                    if contact {
+                        ContactSidebar { contact = false }
+                            .frame(width: columns.right)
+                            .overlay(alignment: .leading) { sidebarEdge }
                     }
                 }
+                if showShortcuts && model.marked.isEmpty && !model.selecting {
+                    shortcuts(reading)
+                }
             }
-            if showShortcuts && model.marked.isEmpty && !model.selecting {
-                shortcuts(reading)
-            }
+            .frame(width: layout.size.width, height: layout.size.height)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(MailColor.paper)
         .background(KeyMonitor(model: model))
         .ignoresSafeArea(.container, edges: .top)
@@ -79,7 +130,7 @@ struct DesktopMail: View {
         .onChange(of: model.accountId) {
             searching = false
             activatingSearch = false
-            sidebar = false
+            mailboxMenu = false
         }
         .onChange(of: model.selection) { if model.selection == nil { model.readerPresented = false } }
         .onChange(of: split, initial: true) { old, value in
@@ -88,8 +139,79 @@ struct DesktopMail: View {
         }
     }
 
-    private func navigation(_ reading: Bool) -> some View {
-        HStack(spacing: 6) {
+    private var sidebarEdge: some View {
+        Rectangle().fill(MailColor.line).frame(width: 1).allowsHitTesting(false)
+    }
+
+    private var mailboxToggle: some View {
+        icon((mailboxes ? "Hide" : "Show") + " mailbox sidebar  ⌘B", "sidebar.left") { mailboxes.toggle() }
+            .accessibilityIdentifier("sidebar.toggleMailboxes")
+    }
+
+    @ViewBuilder private func mailContent(_ reading: Bool, width: CGFloat) -> some View {
+        if split {
+            if width >= DesktopColumns.sideBySide {
+                HSplitView {
+                    MailList().frame(minWidth: 308, idealWidth: 336, maxWidth: min(414, max(308, width - 548)))
+                    ReadingPane().frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                VSplitView {
+                    MailList().frame(minHeight: 134, idealHeight: 227)
+                    ReadingPane().frame(maxWidth: .infinity, minHeight: 279, maxHeight: .infinity)
+                }
+            }
+        } else {
+            ZStack {
+                DesktopInbox(model: model, compact: compact, covered: reading || model.editor?.replyThread != nil)
+                    .allowsHitTesting(!reading)
+                    .accessibilityHidden(reading)
+                if reading {
+                    ReadingPane()
+                        .environment(\.inboxColumns, InboxColumns(width: width, locale: locale,
+                                                       unified: model.accountId == nil ? model.accounts : []))
+                }
+            }
+        }
+    }
+
+    private static let splits: [MailView] = [.inbox, .important, .needsReply, .waiting, .newsletters]
+
+    private func tabs(numbers: Bool) -> some View {
+        HStack(spacing: numbers ? 15 : 18) {
+            ForEach(Self.splits) { folder in
+                let active = model.folder == folder
+                Button {
+                    if !active { model.navigate(folder, account: model.accountId) }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(folder.title)
+                            .font(.system(size: 13, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? MailColor.ink : MailColor.muted)
+                        if numbers, let unread = counts?.label(in: folder) {
+                            Text(unread).font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(MailColor.secondary)
+                                .accessibilityLabel("\(unread) unread")
+                        }
+                    }
+                        .lineLimit(1).fixedSize().frame(height: DesktopColumns.bar)
+                        .contentShape(Rectangle())
+                        .overlay(alignment: .bottom) {
+                            if active { Rectangle().fill(MailColor.ink).frame(height: 2) }
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("mail.group." + folder.rawValue)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+    }
+
+    private func navigation(_ reading: Bool, width: CGFloat) -> some View {
+        let hasSearch = activatingSearch || !model.query.isEmpty
+        let inlineTabs = mailboxes && !hasSearch && Self.splits.contains(model.folder)
+        return HStack(spacing: 5) {
+            if !mailboxes { mailboxToggle }
             if reading {
                 Button { model.readerPresented = false } label: {
                     HStack(spacing: 7) {
@@ -100,18 +222,20 @@ struct DesktopMail: View {
                 .buttonStyle(QuietButton()).accessibilityLabel("Back to " + model.heading)
                 .keyboardShortcut(model.editor == nil ? KeyboardShortcut(.escape, modifiers: []) : nil)
                 .help("Back  Esc")
+            } else if inlineTabs && width >= (contact ? 592 : 628) {
+                tabs(numbers: width >= (contact ? 700 : 738)).padding(.leading, 10)
             } else {
-                Button { sidebar.toggle() } label: {
+                Button { mailboxMenu.toggle() } label: {
                     HStack(spacing: 7) {
                         Text(model.heading).font(.system(size: 14, weight: .semibold))
                         Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundStyle(MailColor.secondary)
                     }.padding(.horizontal, 9).frame(height: 30).contentShape(Rectangle())
                 }.buttonStyle(QuietButton()).help("Mailboxes  ⇧⌘M").accessibilityLabel("Mailboxes, " + model.heading)
                     .keyboardShortcut("m", modifiers: [.command, .shift])
-                    .popover(isPresented: $sidebar, arrowEdge: .bottom) {
+                    .popover(isPresented: $mailboxMenu, arrowEdge: .bottom) {
                         Sidebar(isModal: true, includesAccounts: false).frame(width: 240, height: 422)
                     }
-                if model.accounts.count > 1 || model.selectedAccount != nil {
+                if !mailboxes && !hasSearch && (model.accounts.count > 1 || model.selectedAccount != nil) {
                     Menu {
                         AccountChoices(model: model)
                     } label: {
@@ -133,17 +257,16 @@ struct DesktopMail: View {
             InboxActivity().padding(.leading, 4)
             Spacer(minLength: 4)
             if reading, let row = model.selectedRow {
-                if let index = model.rows.firstIndex(where: { $0.id == row.id }) {
-                    Text("\(index + 1) of \(model.rows.count)\(model.more ? "+" : "")")
-                        .monospacedDigit().font(.system(size: 12)).foregroundStyle(MailColor.secondary)
-                    icon("Previous  K", "chevron.up") { model.step(-1) }.disabled(index == 0)
-                    icon("Next  J", "chevron.down") { model.step(1) }.disabled(index + 1 >= model.rows.count && !model.more)
-                    separator
-                }
+                MessageNavigation(row: row)
+                separator
                 ReaderControls(row: row, includesFiling: !showShortcuts || model.selecting || !model.marked.isEmpty)
             } else {
+                if hasSearch, !split, width >= (mailboxes ? 660 : 810), let row = model.selectedRow {
+                    MessageNavigation(row: row)
+                    separator
+                }
                 searchField
-                if !model.outbox.isEmpty {
+                if !mailboxes && !model.outbox.isEmpty {
                     Button { model.sheet = .outbox } label: {
                         Label(String(model.outbox.count), systemImage: "tray.and.arrow.up")
                             .padding(.horizontal, 6).frame(height: 28)
@@ -154,6 +277,8 @@ struct DesktopMail: View {
                     Button("Refresh") { model.reload(); model.refresh() }
                     Button("Commands") { model.sheet = .commands }
                     Divider()
+                    Toggle("Mailbox sidebar", isOn: $mailboxes)
+                    Toggle("Contact sidebar", isOn: $contact)
                     Toggle("Compact rows", isOn: $compact)
                     Toggle("Reading pane", isOn: $split)
                     Toggle("Shortcut bar", isOn: $showShortcuts)
@@ -162,17 +287,23 @@ struct DesktopMail: View {
                 } label: { Image(systemName: "ellipsis").frame(width: 26, height: 28) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(MailColor.secondary)
                     .accessibilityLabel("View options")
+                if !mailboxes {
+                    separator
+                    icon("Compose  C", "square.and.pencil") { model.compose() }
+                        .accessibilityIdentifier("compose")
+                }
+            }
+            if !contact {
                 separator
-                Button { model.compose() } label: {
-                    HStack(spacing: 5) {
-                        KeyCap("C")
-                        Text("Compose").font(.system(size: 13, weight: .medium))
-                    }.frame(height: 30).padding(.horizontal, 8).contentShape(Rectangle())
-                }.buttonStyle(QuietButton()).help("New message  C").accessibilityIdentifier("compose")
+                icon("Show contact sidebar  ⌘.", "sidebar.right") { contact = true }
+                    .accessibilityIdentifier("sidebar.toggleContact")
             }
         }
-        .padding(.leading, 78).padding(.trailing, 12)
-        .frame(height: 34).background(MailColor.paper)
+        .padding(.leading, mailboxes ? 10 : 78).padding(.trailing, 10)
+        .frame(height: DesktopColumns.bar).background(MailColor.paper)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(MailColor.line.opacity(0.68)).frame(height: 0.5).allowsHitTesting(false)
+        }
     }
 
     private var separator: some View {

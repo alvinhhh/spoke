@@ -222,7 +222,9 @@ internal class Mailbox(
         catch (e: Exception) { notice = Notice(e.description()) }
     }
 
-    private var visible = false
+    val inboxCounts = InboxCountStore(engine::inboxCounts)
+    var visible by mutableStateOf(false)
+        private set
     suspend fun foreground() = coroutineScope {
         visible = true
         updateDraftView()
@@ -342,6 +344,8 @@ internal class Mailbox(
     }
     private fun show(next: Page) {
         page = next
+        inboxCounts.version = next.version
+        staleFollowUpRows = emptySet()
         val chosen = selected ?: return
         val visible = next.rows.mapTo(HashSet()) { it.key }
         // Mail that has left the list also leaves the selection.
@@ -391,14 +395,23 @@ internal class Mailbox(
         }
     }
 
+    private fun selectAccount(account: String?) {
+        filter = account
+        val current = followUpNotice ?: return
+        if (account != null && account != current.key.accountId) {
+            if (notice === current.message) notice = null
+            followUpNotice = null
+        }
+    }
+
     fun choose(account: String?, view: Folder = folder) {
         stopProvider()
-        place = Place.Mail; filter = account; folder = view; query = ""; searching = false
+        place = Place.Mail; selectAccount(account); folder = view; query = ""; searching = false
         updateDraftView()
         closeThread(); restart()
     }
     /** Shows one account or all of them, and keeps the view and the search. */
-    fun narrow(account: String?) { stopProvider(); filter = account; updateDraftView(); closeThread(); restart() }
+    fun narrow(account: String?) { stopProvider(); selectAccount(account); updateDraftView(); closeThread(); restart() }
     fun show(next: Place) {
         selected = null
         if (next == Place.Settings) {
@@ -624,7 +637,7 @@ internal class Mailbox(
     fun run(search: SavedSearch) {
         stopProvider()
         if (filter != search.accounts.singleOrNull()) closeThread() else { visit?.clearMatch(); clearCompose() }
-        filter = search.accounts.singleOrNull(); query = search.query
+        selectAccount(search.accounts.singleOrNull()); query = search.query
         updateDraftView()
         restart()
     }
@@ -636,7 +649,9 @@ internal class Mailbox(
     var messages by mutableStateOf(emptyList<Message>()); private set
     var draftOnlySubject by mutableStateOf<String?>(null); private set
     var threadProblem by mutableStateOf<String?>(null); private set
-    var reminders by mutableStateOf(emptyList<Reminder>()); private set
+    var followUps by mutableStateOf(emptyList<FollowUp>()); private set
+    var followUpProblem by mutableStateOf(false); private set
+    private var followUpReader: Job? = null
     var summary by mutableStateOf<Summary?>(null); private set
     var summarizing by mutableStateOf(false); private set
     private var reader: Job? = null
@@ -651,12 +666,24 @@ internal class Mailbox(
         open(ThreadVisit(row.key, terms.isNotBlank(), row.matchFor(terms)))
     }
     fun open(key: ThreadKey) = open(ThreadVisit(key, false, null))
+    suspend fun readContact(source: ContactSource): ContactSelection? {
+        if (contactSource() != source) return null
+        val info = engine.contactContext(source.visit.key) ?: return null
+        return if (contactSource() == source) ContactSelection(source, info) else null
+    }
+
+    fun composeContact(contact: ContactSelection) {
+        if (!contact.canCompose || contact.source != contactSource()) return
+        startEditor(contact.source.owner.id, Mode.new, null, contact = contact)
+    }
+
     private fun open(next: ThreadVisit) { closeThread(); visit = next; loadThread() }
     fun closeThread() {
         clearCompose()
         messageLoader?.cancel(); messageLoad = null
         reader?.cancel(); closeSummary()
-        visit = null; messages = emptyList(); reminders = emptyList(); localLabels = emptyList(); threadProblem = null
+        followUpReader?.cancel(); followUps = emptyList(); followUpProblem = false
+        visit = null; messages = emptyList(); localLabels = emptyList(); threadProblem = null
         draftOnlySubject = null
     }
     fun canLoadMessage(source: ThreadVisit, message: Message): Boolean {
@@ -714,18 +741,113 @@ internal class Mailbox(
                 known.merge(key.accountId, visibleLabels(loaded.flatMap { it.labels }).toSet()) { a, b -> a + b }
                 // The mail can be read without them.
                 localLabels = try { organizer.labels(key) } catch (_: MailError) { emptyList() }
-                reminders = engine.reminders(key.accountId).filter { it.threadId == key.threadId && it.state == "active" }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { threadProblem = e.code }
         }
+        loadFollowUps()
     }
     fun knownLabels(accountId: String) = known[accountId].orEmpty()
-    fun dismiss(reminder: Reminder) {
-        val key = opened ?: return
+
+    fun loadFollowUps() {
+        val current = visit ?: return
+        followUpReader?.cancel()
+        followUpReader = scope.launch {
+            try {
+                val items = engine.followUps(current.key)
+                if (isActive && visit === current) { followUps = items; followUpProblem = false }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (isActive && visit === current) { followUps = emptyList(); followUpProblem = true }
+            }
+        }
+    }
+
+    var changingFollowUps by mutableStateOf(emptySet<ThreadKey>()); private set
+    private var staleFollowUpRows by mutableStateOf(emptySet<ThreadKey>())
+    private class FollowUpNotice(val key: ThreadKey, val message: Notice, val onEditFailure: ((String) -> Unit)?)
+    private var followUpNotice: FollowUpNotice? = null
+    val followUpUndo get() = followUpNotice?.message?.takeIf { it.action != null }
+
+    private fun postFollowUp(key: ThreadKey, message: Notice, onEditFailure: ((String) -> Unit)? = null) {
+        if (filter != null && filter != key.accountId) return
+        followUpNotice = FollowUpNotice(key, message, onEditFailure)
+        notice = message
+    }
+
+    fun canChangeFollowUp(key: ThreadKey, inList: Boolean) =
+        key !in changingFollowUps && (!inList || key !in staleFollowUpRows)
+
+    fun changeFollowUp(key: ThreadKey, item: FollowUp, due: Long? = null) {
+        val inReader = opened == key && item in followUps
+        if (!canChangeFollowUp(key, inList = !inReader)) return
+        if (!inReader && page?.rows.orEmpty().none { it.key == key && it.followUp == item }) return
+        if (due != null && due <= now()) { postFollowUp(key, Notice("Choose a future time.")); return }
+        editFollowUp(key, item, due)
+    }
+
+    private fun editFollowUp(key: ThreadKey, item: FollowUp, due: Long?, undo: String? = null) {
+        if (key in changingFollowUps || removing || account(key.accountId) == null) return
+        if (undo != null) { notice = null; followUpNotice = null }
+        changingFollowUps += key
         work(host.scope) {
-            engine.dismiss(key.accountId, reminder.draftId)
-            alerts?.refresh()
-            if (opened == key) loadThread()
+            try {
+                val result = if (undo == null) engine.changeFollowUp(key, item, due) else engine.undoFollowUp(key.accountId, undo)
+                val expected = if (undo == null && due == null) "dismissed" else "active"
+                when {
+                    result.threadId != key.threadId -> throw MailError("conflict")
+                    result.state == "answered" -> postFollowUp(key, Notice("Already answered"))
+                    result.state != expected -> throw MailError("conflict")
+                    else -> {
+                        // Retire the old revision before unlocking. A failed list refresh
+                        // leaves its row visible for reading, with actions disabled until retry.
+                        if (page?.rows.orEmpty().any { it.key == key && it.followUp?.draftId == item.draftId })
+                            staleFollowUpRows += key
+                        if (opened == key) followUps = followUps.filterNot { it.draftId == item.draftId }
+                        val deadline = if (undo == null) due else item.due
+                        if (deadline != null && deadline > now()) host.schedule(sample, deadline)
+                        if (undo == null) offerFollowUpUndo(key, item, due, result.receipt)
+                    }
+                }
+            } catch (e: MailError) {
+                val problem = when {
+                    e.code == "conflict" || e.code == "unavailable" -> "This follow-up has changed."
+                    undo != null -> "Couldn’t undo the follow-up change."
+                    else -> e.description()
+                }
+                val keepUndo = followUpNotice?.takeIf { it.key == key && it.message === notice }?.onEditFailure
+                if (keepUndo == null) postFollowUp(key, Notice(problem)) else keepUndo(problem)
+            } finally {
+                changingFollowUps -= key
+                reload()
+                if (opened == key) loadFollowUps()
+                alerts?.refresh()
+            }
+        }
+    }
+
+    private fun offerFollowUpUndo(key: ThreadKey, item: FollowUp, due: Long?, receipt: String?) {
+        val text = if (due == null) "Follow-up done" else "Follow-up rescheduled"
+        if (receipt.isNullOrBlank()) { postFollowUp(key, Notice(text)); return }
+        val expires = host.elapsed() + 30
+        lateinit var latest: Notice
+        fun showOffer(label: String, busy: Boolean = false) {
+            lateinit var offer: Notice
+            offer = Notice(label, "Undo") {
+                if (notice === offer && host.elapsed() < expires) {
+                    editFollowUp(key, item, null, receipt)
+                    // The snackbar dismisses the tapped notice even when the thread is busy.
+                    if (notice === offer) showOffer(label, busy = true)
+                }
+            }
+            latest = offer
+            if (busy) postFollowUp(key, offer) { problem -> showOffer("$problem Undo the previous change?") }
+            else postFollowUp(key, offer)
+        }
+        showOffer(text)
+        scope.launch {
+            delay(30_000)
+            if (notice === latest) notice = null
+            if (followUpUndo === latest) followUpNotice = null
         }
     }
 
@@ -917,7 +1039,8 @@ internal class Mailbox(
         if (account(accountId)?.usesGmailSenders == true) startEditor(accountId, mode, null, choose = true)
     }
 
-    private fun startEditor(accountId: String, mode: Mode, sender: String?, fresh: Boolean = false, reviewed: Draft? = null, choose: Boolean = false) {
+    private fun startEditor(accountId: String, mode: Mode, sender: String?, fresh: Boolean = false, reviewed: Draft? = null,
+                            choose: Boolean = false, contact: ContactSelection? = null) {
         // A tap on a saved draft owns the editor until that read finishes.
         if (editor != null || openingDraft?.isActive == true || removing) return
         val account = account(accountId) ?: return
@@ -926,11 +1049,12 @@ internal class Mailbox(
         clearCompose(keepReminder = true)
         val version = composeVersion
         fun current() = scope.isActive && version == composeVersion && editor == null &&
-            this.account(accountId) == account && (key == null || opened == key)
+            this.account(accountId) == account && (key == null || opened == key) &&
+            (contact == null || contact.source == contactSource())
         fun ask(options: List<String>) {
             if (!current()) return
             senderChoice = SenderChoice(options, newMessage = mode == Mode.new) {
-                if (current() && it in options) compose(accountId, mode, it)
+                if (current() && it in options) startEditor(accountId, mode, it, contact = contact)
             }
         }
         prepareEditor(version) {
@@ -943,8 +1067,13 @@ internal class Mailbox(
             try {
                 val reply = if (!fresh && key != null && (mode == Mode.reply || mode == Mode.replyAll))
                     engine.beginReply(key, mode, sender) else null
-                val draft = reply?.draft ?: engine.compose(accountId, mode, key?.threadId, sender)
+                val created = reply?.draft ?: engine.compose(accountId, mode, key?.threadId, sender)
                 if (!current()) return@prepareEditor
+                val draft = if (contact == null) created else {
+                    if (created.threadId != null || created.to.isNotBlank() || created.cc.isNotBlank() || created.bcc.isNotBlank())
+                        throw MailError("conflict")
+                    created.copy(to = contact.info.email)
+                }
                 // An envelope can change while the recipient warning is on screen.
                 if (reviewed != null && (reply?.resumed != true || reviewed != draft)) throw MailError("conflict")
                 val other = reply?.otherReply

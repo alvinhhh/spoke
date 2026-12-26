@@ -47,13 +47,13 @@ import kotlinx.coroutines.launch
 
 /** Mail, drafts or the outbox, under the one heading that leads to all of them. [mail] keeps its position while a thread is open. */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun ListPane(vm: Mailbox, mail: LazyListState, messages: SnackbarHostState, split: Boolean, modifier: Modifier = Modifier) {
+@Composable internal fun ListPane(vm: Mailbox, mail: LazyListState, messages: SnackbarHostState, split: Boolean,
+                                  modifier: Modifier, choose: (() -> Unit)?) {
     val clock = rememberClock()
     val selecting = vm.selected != null
     val starting = vm.searching && vm.terms.isEmpty()
     val list = if (vm.place == Place.Mail) mail else key(vm.place) { rememberLazyListState() }
     val filters = remember(vm) { Filters(vm) }
-    var choosingMailbox by rememberSaveable { mutableStateOf(false) }
     var shown by rememberSaveable { mutableStateOf(vm.listing.toString()) }
     LaunchedEffect(vm.listing) {
         val current = vm.listing.toString()
@@ -61,11 +61,11 @@ import kotlinx.coroutines.launch
     }
     Scaffold(modifier, topBar = {
         Bar(list.canScrollBackward && !starting, 0.dp) {
-            if (selecting) SelectionTitle(vm) else if (vm.searching) SearchField(vm, filters) else ListTitle(vm) { choosingMailbox = true }
+            if (selecting) SelectionTitle(vm) else if (vm.searching) SearchField(vm, filters) else ListTitle(vm, choose)
         }
     }, bottomBar = {
         if (selecting) SelectionActions(vm)
-        else if (!vm.searching) ListActions(vm) { choosingMailbox = true }
+        else if (!vm.searching) ListActions(vm, choose)
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         PullToRefreshBox(vm.sync.refreshing, vm::refresh,
             Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
@@ -74,7 +74,6 @@ import kotlinx.coroutines.launch
             else LazyColumn(Modifier.fillMaxSize(), list) { if (vm.place == Place.Drafts) drafts(vm, clock) else outbox(vm, clock) }
         }
     }
-    if (choosingMailbox) Mailboxes(vm) { choosingMailbox = false }
     filters.date?.let { filter ->
         DayDialog("Search", clock.at(vm.now()).toLocalDate(), dismiss = { filters.date = null }) { filters.date = null; vm.narrowSearch(filter + it) }
     }
@@ -84,7 +83,7 @@ import kotlinx.coroutines.launch
 @Composable private fun Rows(vm: Mailbox, list: LazyListState, clock: Clock, split: Boolean) {
     val rows = vm.page?.rows.orEmpty()
     val now = vm.minute
-    val sections = remember(rows, clock, now) { rows.groupBy { clock.place(it.at, now).first } }
+    val sections = remember(rows, clock, now) { rows.groupBy { it.followUp?.section(now) ?: clock.place(it.at, now).first } }
     // Someone at the top sees new mail arrive. Someone further down keeps their place.
     val first = rows.firstOrNull()?.key
     val previous = remember { arrayOf(first) }
@@ -156,17 +155,18 @@ private fun LazyListScope.end(vm: Mailbox) {
 // Heading
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun ListTitle(vm: Mailbox, choose: () -> Unit) {
+@Composable private fun ListTitle(vm: Mailbox, choose: (() -> Unit)?) {
     val mail = vm.place == Place.Mail
     var preview by remember { mutableStateOf(false) }
     if (mail && preview) PreviewChoice(vm) { preview = false }
     TopAppBar(expandedHeight = 56.dp, title = {
-        HStack(Modifier.clip(MaterialTheme.shapes.small).clickable(onClickLabel = "Choose an account or mailbox", role = Role.Button, onClick = choose)
-            .semantics { heading() }.heightIn(min = 48.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        val title = if (choose == null) Modifier else Modifier.clip(MaterialTheme.shapes.small)
+            .clickable(onClickLabel = "Choose an account or mailbox", role = Role.Button, onClick = choose)
+        HStack(title.semantics(mergeDescendants = true) { heading() }.heightIn(min = 48.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(if (mail) vm.folder.title else vm.place.name, Modifier.weight(1f, fill = false),
                 style = MaterialTheme.typography.titleLarge.copy(fontSize = 20.sp, lineHeight = 1.25.em),
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.padding(start = 4.dp).size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (choose != null) Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.padding(start = 4.dp).size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }, actions = {
         if (mail) Action(Icons.Outlined.Search, "Search", onClick = vm::openSearch)
@@ -189,13 +189,16 @@ private fun LazyListScope.end(vm: Mailbox) {
 }
 
 /** Accounts with their full addresses, then every place mail can be, then every way to look at it. */
-@Composable private fun Mailboxes(vm: Mailbox, dismiss: () -> Unit) = Sheet(dismiss) { leave ->
+@Composable internal fun Mailboxes(vm: Mailbox, dismiss: () -> Unit) = Sheet(dismiss) { leave ->
     if (vm.accounts.size > 1) {
         AccountChoices(vm, leave)
         HorizontalDivider(Modifier.padding(horizontal = Edge, vertical = 8.dp))
     }
+    val counts = visibleInboxCounts(vm)
     @Composable fun Folders(vararg folders: Folder) = folders.forEach { folder ->
-        Cell(folder.title, vm.place == Place.Mail && vm.folder == folder) { leave { vm.choose(vm.filter, folder) } }
+        Cell(folder.title, vm.place == Place.Mail && vm.folder == folder, unread = counts?.forFolder(folder)) {
+            leave { vm.choose(vm.filter, folder) }
+        }
     }
     Columns({
         Folders(Folder.inbox)
@@ -205,14 +208,15 @@ private fun LazyListScope.end(vm: Mailbox) {
     }, {
         Folders(Folder.unread, Folder.starred, Folder.snoozed, Folder.important, Folder.needsReply, Folder.waiting, Folder.newsletters, Folder.reminders)
     })
+    InboxCountNote(counts)
 }
 
-@Composable private fun ListActions(vm: Mailbox, choose: () -> Unit) = Surface {
+@Composable private fun ListActions(vm: Mailbox, choose: (() -> Unit)?) = Surface {
     Column {
         HorizontalDivider()
         HStack(Modifier.navigationBarsPadding().fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Action(Icons.Outlined.Menu, "Mailboxes", onClick = choose)
+            if (choose != null) Action(Icons.Outlined.Menu, "Mailboxes", onClick = choose)
             Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
                 AccountSwitch(vm)
             }
@@ -384,12 +388,22 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
             }) {
             // The box itself has a 2dp margin, so its edge meets the text edge.
             if (selecting) Checkbox(chosen, onCheckedChange = null, Modifier.padding(start = Edge - 2.dp, top = 6.dp))
-            Entry(vm, row.accountId, row.sender, row.subject.ifBlank { "No subject" }, Modifier.padding(start = start, end = Edge),
-                if (settings.preview == InboxPreview.None) null else row.previewFor(match), clock.place(row.at, now).second, clock.full(row.at),
-                row.unread, row.count, row.hasAttachments, row.starred, dot = !selecting,
-                hasDraft = (row.hasDraft || row.folder == "drafts" && vm.terms.isNotBlank()) && match?.folder != "drafts",
-                searchPreview = searchPreview, previewLines = settings.preview.lines, earlierMatchTime = earlier,
-                latestTime = row.labelsLatest(match))
+            val item = row.followUp
+            val sender = item?.recipient?.takeIf { it.isNotBlank() } ?: row.sender
+            val time = if (item == null) clock.place(row.at, now).second else ""
+            val fullTime = if (item == null) clock.full(row.at) else buildString {
+                append("${item.section(now)}, ${clock.full(item.due)}")
+                if (item.count > 1) append(", ${item.count} follow-ups")
+            }
+            Column(Modifier.padding(start = start, end = Edge)) {
+                Entry(vm, row.accountId, sender, row.subject.ifBlank { "No subject" }, Modifier,
+                    if (settings.preview == InboxPreview.None) null else row.previewFor(match), time, fullTime,
+                    row.unread, row.count, row.hasAttachments, row.starred, dot = !selecting,
+                    hasDraft = (row.hasDraft || row.folder == "drafts" && vm.terms.isNotBlank()) && match?.folder != "drafts",
+                    searchPreview = searchPreview, previewLines = settings.preview.lines, earlierMatchTime = earlier,
+                    latestTime = item == null && row.labelsLatest(match))
+                if (item != null) FollowUpLine(vm, row.key, item, clock, inList = true)
+            }
         }
     }
 }

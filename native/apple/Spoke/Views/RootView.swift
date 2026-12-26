@@ -240,6 +240,24 @@ struct Emblem: View {
     }
 }
 
+#if os(iOS)
+/// Side columns take space only while the list and reader stay comfortable.
+/// Their widths follow the text size, so large text gives the space back to mail.
+struct TabletColumns: Equatable {
+    private static let listShare: CGFloat = 0.42
+    let showsSidebar, contactFits: Bool
+    let list: CGFloat
+
+    init(width: CGFloat, sidebar: CGFloat, contact: CGFloat, wantsContact: Bool) {
+        func fits(_ room: CGFloat) -> Bool { room * (1 - Self.listShare) >= 440 }
+        showsSidebar = fits(width - sidebar)
+        let room = showsSidebar ? width - sidebar : width
+        contactFits = showsSidebar && fits(room - contact)
+        list = min(390, (contactFits && wantsContact ? room - contact : room) * Self.listShare)
+    }
+}
+#endif
+
 struct MailColumns: View {
     @Environment(Workspace.self) var model
     #if os(iOS)
@@ -247,11 +265,15 @@ struct MailColumns: View {
     @State private var splitEntry: MailKey?
     @State private var returnToInbox = false
     @State private var splitRequest: UInt64 = 0
+    @AppStorage("showContactSidebar") private var showsContact = true
+    @ScaledMetric(relativeTo: .body) private var sidebarWidth: CGFloat = 232
+    @ScaledMetric(relativeTo: .body) private var contactWidth: CGFloat = 288
     #endif
     var body: some View {
         #if os(macOS)
         let replying = model.editor?.replyThread != nil
         DesktopMail()
+            .modifier(InboxCountSource())
             .disabled(replying)
             .allowsHitTesting(!replying)
             .accessibilityHidden(replying)
@@ -264,13 +286,27 @@ struct MailColumns: View {
         #else
         GeometryReader { g in
             let split = size == .regular && g.size.width >= 780
+            let sidebar = max(232, sidebarWidth), contact = max(288, contactWidth)
+            let columns = TabletColumns(width: g.size.width, sidebar: sidebar, contact: contact, wantsContact: showsContact)
             HStack(spacing: 0) {
+                if split && columns.showsSidebar {
+                    Sidebar().modifier(InboxCountSource()).frame(width: sidebar)
+                        .ignoresSafeArea(.keyboard)
+                        .accessibilityElement(children: .contain).accessibilityLabel("Mailboxes")
+                    Divider()
+                }
                 MailStack(model: model, split: split, reading: !split && model.mobileThread)
-                    .frame(width: split ? min(390, g.size.width * 0.42) : nil)
+                    .frame(width: split ? columns.list : nil)
                     .ignoresSafeArea()
                 if split {
                     Divider()
                     ReadingPane().id(model.selection)
+                        .environment(\.contactPane, columns.contactFits ? $showsContact : nil)
+                    if columns.contactFits && showsContact {
+                        Divider()
+                        MobileContact(close: { showsContact = false }).frame(width: contact)
+                            .ignoresSafeArea(.keyboard)
+                    }
                 }
             }
             .onChange(of: split, initial: true) { previous, split in
@@ -313,6 +349,7 @@ struct AccountMark: View {
 
 struct Sidebar: View {
     @Environment(Workspace.self) var model
+    @Environment(\.inboxCounts) private var counts
     @Environment(\.dismiss) var dismiss
     @AppStorage("showGroups") var groups = false
     @AppStorage("showBoxes") var boxes = true
@@ -373,9 +410,10 @@ struct Sidebar: View {
         if isModal { dismiss() }
     }
     private func location(_ view: MailView) -> some View {
-        nav(view.title, icon: view.icon, selected: model.folder == view && model.query.isEmpty) { choose(view, model.accountId) }
+        nav(view.title, icon: view.icon, selected: model.folder == view && model.query.isEmpty,
+            unread: counts?.label(in: view)) { choose(view, model.accountId) }
     }
-    private func nav(_ text: String, icon: String, selected: Bool = false, count: Int = 0, action: @escaping () -> Void) -> some View {
+    private func nav(_ text: String, icon: String, selected: Bool = false, count: Int = 0, unread: String? = nil, action: @escaping () -> Void) -> some View {
         line(selected: selected, action: {
             #if os(macOS)
             if isModal { dismiss() }
@@ -386,7 +424,12 @@ struct Sidebar: View {
                 Image(systemName: icon).frame(width: 18).foregroundStyle(selected ? ComposerStyle.accent : .secondary)
                 Text(text).lineLimit(1)
                 Spacer(minLength: 1)
-                if count > 0 { Text(String(count)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+                if let unread {
+                    Text(unread).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .accessibilityLabel("\(unread) unread")
+                } else if count > 0 {
+                    Text(String(count)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
             }
         }
     }

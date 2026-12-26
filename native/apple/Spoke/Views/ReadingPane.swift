@@ -73,8 +73,18 @@ struct ReadingPane: View {
                 VStack(spacing: 0) {
                     #if os(iOS)
                     if !model.mobileThread {
-                        HStack { Spacer(); ReaderControls(row: row) }.padding(.horizontal, 14)
+                        HStack(spacing: 6) { Spacer(); ReaderControls(row: row); ContactButton() }.padding(.horizontal, 14)
                         Divider()
+                    }
+                    #endif
+                    #if os(macOS)
+                    if split {
+                        HStack(spacing: 6) {
+                            MessageNavigation(row: row)
+                            Spacer()
+                            ReaderControls(row: row, besideList: true)
+                        }
+                        .padding(.horizontal, 22).frame(height: 40)
                     }
                     #endif
                     conversation(row)
@@ -146,16 +156,16 @@ struct ReadingPane: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityAddTraits(.isHeader)
                     #if os(macOS)
-                    if split {
-                        HStack(alignment: .top, spacing: 12) {
+                    subject
+                    #else
+                    if model.mobileThread {
+                        HStack(alignment: .top, spacing: 8) {
                             subject
-                            ReaderControls(row: row, besideList: true).fixedSize()
+                            ContactButton().padding(.vertical, -8).padding(.trailing, -10)
                         }
                     } else {
                         subject
                     }
-                    #else
-                    subject
                     #endif
                     if let account = model.currentAccount, account.id == row.accountId {
                         let direct = visible.last?.to.contains(where: { $0.caseInsensitiveCompare(account.email) == .orderedSame }) == true
@@ -169,6 +179,7 @@ struct ReadingPane: View {
                             .padding(.top, 6)
                             .accessibilityLabel("Mailbox " + account.email)
                     }
+                    ReaderFollowUps(row: row)
                     if row.hasDraft == true {
                         Button { model.openThreadDraft(row.id) } label: {
                             Label("Open draft", systemImage: "square.and.pencil")
@@ -272,7 +283,8 @@ struct ReadingPane: View {
                         ReplyTools(row: row).padding(.top, 7)
                     } else if !split && !model.hasNewMessage && !delivered.isEmpty {
                         Button { MailCommand.reply.run(in: model) } label: {
-                            Label(row.replyLabel, systemImage: "arrowshape.turn.up.left")
+                            let account = model.accounts.count > 1 ? MailAccount.inboxLabels(model.accounts)[row.accountId] : nil
+                            Label(row.replyLabel + (account.map { " · " + $0 } ?? ""), systemImage: "arrowshape.turn.up.left")
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(MailColor.ink)
                                 .padding(.horizontal, 7).frame(height: 30).contentShape(Rectangle())
@@ -285,10 +297,10 @@ struct ReadingPane: View {
                     #endif
                 }
                 #if os(macOS)
-                .padding(.top, 22).padding(.bottom, split ? 24 : 60)
+                .padding(.top, split ? 10 : 22).padding(.bottom, split ? 24 : 60)
                 .frame(maxWidth: 640, alignment: .leading)
-                .padding(.leading, columns?.subject ?? 32)
-                .padding(.trailing, columns?.trailing ?? 32)
+                .padding(.leading, columns?.subject ?? 24)
+                .padding(.trailing, columns?.trailing ?? 24)
                 .frame(maxWidth: .infinity, alignment: columns == nil ? .center : .leading)
                 #else
                 .padding(.top, 15).padding(.horizontal, 21).padding(.bottom, 32)
@@ -676,7 +688,7 @@ struct ReplyTools: View {
     private var actions: some View {
         HStack(spacing: 0) {
             let account = model.accounts.first { $0.id == row.accountId }
-            let label = !besideList && model.accounts.count > 1 ? MailAccount.inboxLabels(model.accounts)[row.accountId] : nil
+            let label = model.accounts.count > 1 ? MailAccount.inboxLabels(model.accounts)[row.accountId] : nil
             let latest = model.messages.last { $0.folder != "drafts" }
             action(row.replyLabel + (label.map { " · " + $0 } ?? ""), icon: "arrowshape.turn.up.left", id: "reply") {
                 model.compose(.reply)

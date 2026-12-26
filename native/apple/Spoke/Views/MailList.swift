@@ -123,8 +123,8 @@ struct InboxEntry: Identifiable {
     let id: ID
     let index: Int
 
-    static func items(_ rows: [MailRow], calendar: Calendar = .current) -> [Self] {
-        let groups = InboxDateGroup.group(rows, calendar: calendar)
+    static func items(_ rows: [MailRow], calendar: Calendar = .current, now: Date = Date()) -> [Self] {
+        let groups = InboxDateGroup.group(rows, calendar: calendar, now: now)
         var items = [Self]()
         items.reserveCapacity(rows.count + groups.count)
         for group in groups {
@@ -146,6 +146,7 @@ struct MailList: View {
     @AppStorage("trailingAction") var trailingAction = SwipeCommand.archive
     @FocusState private var search: Bool
     @State private var searchOpen = false
+    @State private var now = Date()
     #if os(iOS)
     var showsReadingPane = false
     #endif
@@ -179,7 +180,9 @@ struct MailList: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ComposerStyle.surface)
+        .followUpClock(model.rows, now: $now)
         #if os(iOS)
+        .onChange(of: searchOpen, initial: true) { model.editingSearch = searchOpen }
         .onChange(of: model.accountId) { search = false; searchOpen = false }
         .onChange(of: model.folder) { search = false; searchOpen = false }
         .onChange(of: model.searchFocus, initial: true) {
@@ -201,7 +204,7 @@ struct MailList: View {
                 let pageQuery = model.query
                 #if os(iOS)
                 // Rows show the time. Keep their day in view when scrolling or returning to a hit.
-                ForEach(InboxDateGroup.group(page)) { group in
+                ForEach(InboxDateGroup.group(page, now: now)) { group in
                     Section {
                         ForEach(group.rows.indices.map { InboxEntry(id: .conversation(page[$0].id), index: $0) }) { entry in
                             let row = page[entry.index]
@@ -218,7 +221,7 @@ struct MailList: View {
                         }
                     } header: {
                         if let first = group.rows.first {
-                            InboxDay(row: first, first: group.rows.startIndex == 0)
+                            InboxDay(row: first, first: group.rows.startIndex == 0, now: now)
                                 .padding(.leading, InboxRowInsets.senderInset(selecting: model.selecting))
                                 .padding(.trailing, InboxRowInsets.trailing)
                                 .textCase(nil)
@@ -228,8 +231,9 @@ struct MailList: View {
                     }
                 }
                 #else
-                ForEach(InboxEntry.items(page)) { entry in
+                ForEach(InboxEntry.items(page, now: now)) { entry in
                     entryView(entry, row: page[entry.index], query: pageQuery)
+                        .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 }
@@ -243,7 +247,7 @@ struct MailList: View {
             .environment(\.defaultMinListRowHeight, 0)
             #if os(macOS)
             .environment(\.splitInboxLabels, model.accountId == nil && model.accounts.count > 1
-                         ? MailAccount.inboxLabels(model.accounts) : [:])
+                         ? MailAccount.inboxMarks(model.accounts) : [:])
             .onChange(of: model.selection) {
                 if let key = model.selection { scroll.scrollTo(InboxEntry.ID.conversation(key)) }
             }
@@ -276,7 +280,7 @@ struct MailList: View {
     private func entryView(_ entry: InboxEntry, row: MailRow, query: String) -> some View {
         switch entry.id {
         case .heading:
-            InboxDay(row: row, first: entry.index == 0)
+            InboxDay(row: row, first: entry.index == 0, now: now)
                 #if os(iOS)
                 .padding(.leading, InboxRowInsets.senderInset(selecting: model.selecting))
                 .padding(.trailing, InboxRowInsets.trailing)
@@ -329,7 +333,8 @@ struct MailList: View {
                 model.selectConversation(row.id, besideList: showsReadingPane)
                 #endif
             } label: {
-                ConversationLabel(row: row, account: account, previewLines: compact ? 0 : previewLines)
+                ConversationLabel(row: row, account: account, previewLines: compact ? 0 : previewLines,
+                                  due: row.followUp?.isDue(at: now) == true)
                     .equatable()
                     #if os(iOS)
                     .padding(.leading, model.selecting ? 0 : InboxRowInsets.leading)
@@ -343,7 +348,7 @@ struct MailList: View {
             .accessibilityAddTraits(checked || selected ? .isSelected : [])
         }
         #if os(macOS)
-        .padding(.leading, 8).padding(.trailing, 22).padding(.vertical, compact ? 9 : 10)
+        .padding(.leading, 14).padding(.trailing, 16).padding(.vertical, compact ? 9 : 10)
         #endif
         .background((selected || checked) ? MailColor.selected : Color.clear)
         #if os(iOS)
@@ -535,16 +540,25 @@ struct ConversationLabel: View, Equatable {
     // Keep action closures on the current row. Only skip unchanged label
     // content when a sync page updates a different conversation.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.row == rhs.row && lhs.account == rhs.account && lhs.previewLines == rhs.previewLines
+        lhs.row == rhs.row && lhs.account == rhs.account && lhs.previewLines == rhs.previewLines && lhs.due == rhs.due
     }
 
     let row: MailRow
     let account: MailAccount?
     let previewLines: Int
+    let due: Bool
     #if os(macOS)
     @Environment(\.splitInboxLabels) private var labels
     #endif
     @Environment(\.dynamicTypeSize) private var textSize
+
+    init(row: MailRow, account: MailAccount?, previewLines: Int, due: Bool = false) {
+        self.row = row
+        self.account = account
+        self.previewLines = previewLines
+        self.due = due
+    }
+
     private var large: Bool { textSize.isAccessibilitySize }
     private var showsLatest: Bool { row.searchMatch?.showsLatest(in: row) == true }
 
@@ -569,14 +583,14 @@ struct ConversationLabel: View, Equatable {
             #if os(iOS)
             mobileSummary
             #else
+            identity
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(row.sender).font(.body.weight(row.unread ? .semibold : .regular))
+                    Text(row.listName).font(.body.weight(row.unread ? .semibold : .regular))
                         .lineLimit(large ? nil : 1).truncationMode(.tail)
                     if row.count > 1 {
                         Text("\(row.count)").monospacedDigit().font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
                     }
-                    if !large { identity }
                     Spacer(minLength: 3)
                     if !large { indicators.fixedSize() }
                 }
@@ -611,7 +625,7 @@ struct ConversationLabel: View, Equatable {
                             .font(.subheadline).foregroundStyle(MailColor.secondary)
                     }
                 }
-                if large { HStack { identity; Spacer(minLength: 0); indicators.fixedSize() } }
+                if large { HStack { Spacer(minLength: 0); indicators.fixedSize() } }
             }
             #endif
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -729,7 +743,7 @@ struct ConversationLabel: View, Equatable {
     }
 
     private var sender: some View {
-        Text(row.sender)
+        Text(row.listName)
             .font(.callout.weight(row.unread ? .semibold : .regular))
             .foregroundStyle(MailColor.ink)
             .lineLimit(large ? nil : 1)
@@ -771,12 +785,10 @@ struct ConversationLabel: View, Equatable {
     #else
     @ViewBuilder private var identity: some View {
         if let account, let label = labels[account.id] {
-            Text(verbatim: label).font(.system(size: 11.5, weight: .medium))
+            Text(verbatim: label).font(.system(size: 11, weight: .medium))
                 .foregroundStyle(account.provider == .graph ? MailColor.work : MailColor.personal)
-                .lineLimit(large ? nil : 1).truncationMode(.middle)
-                .frame(maxWidth: large || account.sample ? nil : 112, alignment: .leading)
-                .layoutPriority(1)
-                .help(account.email).accessibilityHidden(true)
+                .frame(minWidth: 14).fixedSize()
+                .help(account.inboxAccessibilityName).accessibilityHidden(true)
         }
     }
     #endif
@@ -796,19 +808,20 @@ struct ConversationLabel: View, Equatable {
     }
 
     private var time: some View {
-        let date = row.date
+        let date = row.listDate
         let stamp = timestamp(date)
-        let spoken = Text(date, format: .dateTime.year().month(.wide).day().hour().minute())
+        let spoken = row.followUp.map { Text(verbatim: $0.status(due: due)) }
+            ?? Text(date, format: .dateTime.year().month(.wide).day().hour().minute())
         let compare = showsLatest
         return (compare ? Text("Latest \(stamp)") : stamp)
             .accessibilityLabel(compare ? Text("Latest \(spoken)") : spoken)
-            .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary)
+            .font(.caption.monospacedDigit()).foregroundStyle(due ? MailColor.ink : MailColor.secondary)
     }
 
     private func timestamp(_ date: Date) -> Text {
         #if os(macOS)
         let calendar = Calendar.autoupdatingCurrent
-        if !calendar.isDateInToday(date) {
+        if row.followUp == nil && !calendar.isDateInToday(date) {
             if calendar.isDate(date, equalTo: .now, toGranularity: .year) {
                 return Text(date, format: .dateTime.month(.abbreviated).day())
             }

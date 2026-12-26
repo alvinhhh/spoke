@@ -138,6 +138,37 @@ class SampleSmokeTest {
         engine.discard("work", saved.id)
         assertTrue(marked().isEmpty())
         assertEquals("unavailable", failure { engine.openDraft("work", saved.id) })
+
+        checkSampleFollowUps()
+    }
+
+    private suspend fun checkSampleFollowUps() {
+        val delivery = ThreadKey("work", "delivery")
+        val cake = ThreadKey("personal", "cake")
+        suspend fun rows() = engine.list(view = Folder.reminders).rows
+        suspend fun listed(): FollowUp {
+            val current = rows()
+            assertEquals(listOf(delivery, cake), current.map { it.key })
+            val item = requireNotNull(current.first().followUp)
+            assertEquals("courier@port.example", item.recipient)
+            assertEquals(item, engine.followUps(delivery).single())
+            return item
+        }
+
+        val original = listed()
+        assertEquals("Upcoming", original.section(System.currentTimeMillis() / 1000))
+        val laterDue = original.due + 3600
+        val later = engine.changeFollowUp(delivery, original, laterDue)
+        assertEquals(laterDue, listed().due)
+        engine.undoFollowUp(delivery.accountId, requireNotNull(later.receipt))
+        val restored = listed()
+        assertEquals(original.due, restored.due)
+
+        val done = engine.changeFollowUp(delivery, restored, null)
+        assertEquals(cake, rows().single().key)
+        assertTrue(engine.followUps(delivery).isEmpty())
+        engine.undoFollowUp(delivery.accountId, requireNotNull(done.receipt))
+        assertEquals(original.due, listed().due)
     }
 
     @Test fun linkReviewUsesOnlyTheOriginalWorkMessage() = runBlocking {

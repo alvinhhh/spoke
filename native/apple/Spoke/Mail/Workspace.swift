@@ -10,12 +10,16 @@ struct Notice: Identifiable {
 @MainActor @Observable
 final class Workspace {
     enum Screen: String, Identifiable {
-        case folders, commands, options, autoLabels, drafts, threadDrafts, outbox, chooseFrom, snooze, label, saved, ai, connect, servers
+        case folders, commands, options, autoLabels, related, drafts, threadDrafts, outbox, chooseFrom, snooze, followUp, label, saved, ai, connect, servers
         var id: String { rawValue }
     }
     var engine: MailEngine? {
         didSet {
             if engine !== oldValue {
+                if oldValue != nil {
+                    pendingReminderTap = nil
+                    alerts = nil
+                }
                 resetOnlineSearch()
                 invalidateDraftVisit()
                 messageTask?.cancel()
@@ -24,6 +28,7 @@ final class Workspace {
                 discardGeneration &+= 1
                 clearDiscardNotice()
                 forgetDiscards { _ in true }
+                forgetFollowUps()
             }
         }
     }
@@ -44,6 +49,8 @@ final class Workspace {
                 invalidateDraftVisit()
                 messageTask?.cancel()
                 messageLoadIssue = nil
+                threadFollowUps = nil
+                followUpRefresh &+= 1
             }
             if let session = editor, oldValue.contains(session.account), !accounts.contains(session.account) {
                 discardGeneration &+= 1
@@ -93,6 +100,7 @@ final class Workspace {
             pendingRead = nil
             refreshAfterRead = nil
             updateSelectedRow()
+            if threadFollowUps != nil { threadFollowUps = nil }
             threadFailure = nil
             messageTask?.cancel()
             messageLoadIssue = nil
@@ -227,6 +235,10 @@ final class Workspace {
         return searchCoverageIncomplete ? "No matches on this device" : "No matches"
     }
     var snoozeKeys = [MailKey]()
+    var followUpTarget: FollowUpTarget?
+    var threadFollowUps: ThreadFollowUps?
+    /// Asks an open reader to read its follow-ups again.
+    private(set) var followUpRefresh: UInt64 = 0
     var selecting = false
     var drafts: [MailDraftRow] = []
     var moreDrafts = false
@@ -241,11 +253,13 @@ final class Workspace {
     private(set) var replyListAccount: String?
     private var listAccount: String? { replyListAccount ?? accountId }
     @ObservationIgnored private var sheetGeneration: UInt64 = 0
+    var relatedThread: ContactThread?
     var sheet: Screen? {
         didSet {
             guard oldValue != sheet else { return }
             invalidateDraftVisit()
             sheetGeneration &+= 1
+            if oldValue == .related { relatedThread = nil }
             if oldValue == .chooseFrom { senderChoices.removeAll() }
             guard oldValue == .drafts || oldValue == .outbox else { return }
             sideGeneration &+= 1
@@ -315,6 +329,7 @@ final class Workspace {
     @ObservationIgnored var showsSplitReader = false {
         didSet { if showsSplitReader != oldValue && sheet != .threadDrafts { invalidateDraftVisit() } }
     }
+    var readerVisible: Bool { mobileThread || readerPresented || showsSplitReader }
     private var waitingMessages: [MailMessage]?
     var hasNewMessage: Bool { waitingMessages != nil }
 
@@ -359,8 +374,8 @@ final class Workspace {
     var savedSearches: [String: String] = [:]
     var sourceID: String?
     var searchFocus = false
-    #if os(macOS)
     var editingSearch = false
+    #if os(macOS)
 
     /// Leave one layer at a time. In split view the reader is always visible.
     func escapeInbox() -> Bool {
@@ -401,6 +416,7 @@ final class Workspace {
         let anchor: MailKey?
         var discard: DiscardedDraft? = nil
         var discardRequested = false
+        var followUp: FollowUpEdit? = nil
         func applies(to scope: String?) -> Bool {
             guard let scope else { return true }
             return accounts == [scope]
@@ -424,7 +440,10 @@ final class Workspace {
     @ObservationIgnored private var pendingRead: MailKey?
     @ObservationIgnored private var refreshAfterRead: MailKey?
     @ObservationIgnored private var scopeGeneration: UInt64 = 0 {
-        didSet { invalidateDraftVisit() }
+        didSet {
+            invalidateDraftVisit()
+            closeFollowUpTime()
+        }
     }
     @ObservationIgnored private var previousSearchFocus: MailRow?
     @ObservationIgnored private var previousPageSize = 0
@@ -446,9 +465,10 @@ final class Workspace {
     // Only the change feed can acknowledge updates to the open conversation.
     // A newer list snapshot alone does not refresh its body.
     @ObservationIgnored private var observedChanges: UInt64 = 0
+    private(set) var countsVersion: UInt64 = 0
     @ObservationIgnored private var lastRefresh = Date.distantPast
     @ObservationIgnored private var initializing = false
-    @ObservationIgnored private var removingAccount = false
+    private var removingAccount = false
     @ObservationIgnored private var changingAddress = false
 
     @ObservationIgnored private var alertSync = AlertSync()
@@ -502,7 +522,7 @@ final class Workspace {
             engine = instance
             pairing = PairingCenter(engine: instance)
             alerts = ReminderAlerts.Store.current.map {
-                ReminderAlerts(engine: instance, center: SystemAlertCenter(), store: $0) { [weak self] due, shown in
+                ReminderAlerts(engine: instance, center: SystemAlertCenter.shared, store: $0) { [weak self] due, shown in
                     self?.freshen(due: due, shown: shown) ?? []
                 }
             }
@@ -673,7 +693,69 @@ final class Workspace {
     }
     #endif
 
-    func navigate(_ view: MailView, account: String?, search: String = "") {
+    private var pendingReminderTap: ReminderTap?
+    @ObservationIgnored private var receivedReminderIDs = Set<String>()
+    #if os(macOS)
+    @ObservationIgnored var showReminderWindow: (() -> Void)?
+    #endif
+
+    func receiveReminderTap(_ tap: ReminderTap) {
+        if let store = ReminderAlerts.Store.current, store != tap.store { return }
+        guard tap.expires > .now,
+              receivedReminderIDs.insert(tap.store.prefix + tap.id).inserted else { return }
+        pendingReminderTap = tap
+        #if os(macOS)
+        // A closed window has no foreground view task. Reopen it only after validation.
+        if showReminderWindow != nil, let store = ReminderAlerts.Store.current, let alerts,
+           !NSApp.windows.contains(where: { $0.canBecomeMain && $0.isVisible && !$0.isMiniaturized }) {
+            Task { await openReminderTap(tap, store: store, alerts: alerts) }
+        }
+        #endif
+        Task { [weak self] in
+            try? await Task.sleep(until: tap.expires, clock: .continuous)
+            if self?.pendingReminderTap == tap { self?.pendingReminderTap = nil }
+        }
+    }
+
+    // SwiftUI cancels the lookup if a modal opens or the scene leaves the foreground.
+    // On return the same unexpired tap requires another fresh lookup.
+    var readyReminderTap: ReminderTap? {
+        guard let tap = pendingReminderTap, tap.expires > .now,
+              !loading, !initializing, connected, !working, !signingIn, !removingAccount, !changingAddress,
+              editor == nil, pendingEditor == nil, sheet == nil, afterSheet == nil, failure == nil,
+              replyReview == nil, threadDraftIssue == nil, !searchFocus, !editingSearch, query.isEmpty,
+              !selecting, marked.isEmpty else { return nil }
+        return tap
+    }
+
+    func openReminderTap(_ tap: ReminderTap, store: ReminderAlerts.Store, alerts: ReminderAlerts) async {
+        guard !Task.isCancelled, readyReminderTap == tap, let session = engine else { return }
+        guard tap.store == store else { pendingReminderTap = nil; return }
+        let scope = scopeGeneration, mailboxes = accounts
+        let saved = await waitForEdits()
+        guard !Task.isCancelled, readyReminderTap == tap else { return }
+        let target = saved ? await alerts.mailbox(for: tap, accounts: mailboxes) : nil
+        guard !Task.isCancelled, readyReminderTap == tap else { return }
+        pendingReminderTap = nil
+        guard let target, engine === session, accounts == mailboxes, scopeGeneration == scope,
+              !hasPendingEdits else { return }
+        // Reader previews, link review and file panels can present outside Workspace.sheet.
+        #if os(macOS)
+        guard NSApp.modalWindow == nil, !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
+        #else
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard !scenes.contains(where: { $0.keyWindow?.rootViewController?.presentedViewController != nil }) else { return }
+        #endif
+        navigate(.reminders, account: target, dueOnly: true)
+        #if os(macOS)
+        showReminderWindow?()
+        #endif
+    }
+
+    private(set) var dueOnly = false
+
+    func navigate(_ view: MailView, account: String?, search: String = "", dueOnly: Bool = false) {
+        self.dueOnly = dueOnly
         scopeGeneration &+= 1
         pendingEnd = nil
         departing.removeAll()
@@ -717,7 +799,7 @@ final class Workspace {
         guard query != input else { return }
         scopeGeneration &+= 1
         pendingEnd = nil
-        departing.removeAll()
+        if !departing.isEmpty { departing.removeAll() }
         if query.isEmpty {
             previousPageSize = rows.count
             #if os(iOS)
@@ -737,10 +819,10 @@ final class Workspace {
         query = input
         summary = nil
         threadTask?.cancel()
-        marked.removeAll()
+        if !marked.isEmpty { marked.removeAll() }
         selection = nil
-        messages = []
-        rows = []
+        if !messages.isEmpty { messages = [] }
+        if !rows.isEmpty { rows = [] }
         let anchor = input.isEmpty ? previousSearchFocus?.id : nil
         reload(searchChange: true, focus: anchor)
     }
@@ -778,18 +860,23 @@ final class Workspace {
         #endif
         let request = MailWindow(accountId: accountId, view: folder, query: query,
                                  visible: returning ? max(previousPageSize, rows.count) : rows.count,
-                                 adding: adding, retaining: retain)
+                                 adding: adding, retaining: retain, dueOnly: dueOnly)
         let deadline: ContinuousClock.Instant? = searchChange && !query.isEmpty ? .now.advanced(by: .milliseconds(15)) : nil
-        fetching = true
+        if !fetching { fetching = true }
         loadTask = engine.read(request, after: deadline) { [weak self] (response: Result<MailPage, Error>) in
             guard let self else { return }
             defer {
                 if expected == sequence {
-                    fetching = false
-                    if needsReload { reload() }
-                    else if let end = pendingEnd {
-                        pendingEnd = nil
-                        reachedEnd(end)
+                    // Keep the list busy across consecutive reads. Only the
+                    // last snapshot can decide whether to load another page.
+                    if needsReload {
+                        reload()
+                    } else {
+                        fetching = false
+                        if let end = pendingEnd {
+                            pendingEnd = nil
+                            reachedEnd(end)
+                        }
                     }
                 }
             }
@@ -804,16 +891,24 @@ final class Workspace {
                 }
                 if adding != nil {
                     let seen = Set(rows.map(\.id))
-                    rows.append(contentsOf: page.rows.filter { !seen.contains($0.id) })
+                    let fresh = page.rows.filter { !seen.contains($0.id) }
+                    if !fresh.isEmpty { rows.append(contentsOf: fresh) }
                 } else if rows != page.rows {
                     rows = page.rows
                 }
                 more = page.more
                 incomplete = page.incomplete
                 offline = page.offline
-                if !departing.isEmpty { departing.formIntersection(rows.map(\.id)) }
-                if !marked.isEmpty { marked.formIntersection(rows.map(\.id)) }
-                if let key = selection, !rows.contains(where: { $0.id == key }) {
+                if !departing.isEmpty {
+                    let remaining = departing.intersection(rows.lazy.map(\.id))
+                    if remaining.count != departing.count { departing = remaining }
+                }
+                if !marked.isEmpty {
+                    let remaining = marked.intersection(rows.lazy.map(\.id))
+                    if remaining.count != marked.count { marked = remaining }
+                }
+                // Both rows and selection update selectedRow synchronously.
+                if selection != nil && selectedRow == nil {
                     threadTask?.cancel()
                     selection = nil
                     messages = []
@@ -870,8 +965,12 @@ final class Workspace {
         messageGeneration += 1
         let generation = messageGeneration
         preparationTask?.cancel()
-        if selection != key { messages = []; summary = nil; sourceID = nil }
-        selection = key
+        if selection != key {
+            if !messages.isEmpty { messages = [] }
+            summary = nil
+            sourceID = nil
+            selection = key
+        }
         pendingRead = key
         refreshAfterRead = nil
         if threadFailure != nil { threadFailure = nil }
@@ -917,24 +1016,24 @@ final class Workspace {
             }
             // Do not swap the paragraph under someone's finger when a reply
             // arrives. A removal or replacement still takes effect immediately.
-            if mobileThread || readerPresented || showsSplitReader,
+            if readerVisible,
                let old = messages.last(where: { $0.folder != "drafts" }),
                let new = result.last(where: { $0.folder != "drafts" }),
                old.id != new.id,
                let lastRead = result.lastIndex(where: { $0.id == old.id }),
                result[lastRead].folder != "drafts",
                result[lastRead...].contains(where: { $0.id == new.id && $0.folder != "drafts" }) {
-                let previous = Array(result[...lastRead])
-                if messages != previous { messages = previous }
+                let previous = result[...lastRead]
+                if !messages.elementsEqual(previous) { messages = Array(previous) }
                 waitingMessages = result
                 summary = nil
-                preparedReplies[key] = nil
+                if preparedReplies[key] != nil { preparedReplies[key] = nil }
                 return
             }
             if waitingMessages != nil { waitingMessages = nil }
             if messages != result {
                 summary = nil
-                preparedReplies[key] = nil
+                if preparedReplies[key] != nil { preparedReplies[key] = nil }
                 messages = result
             }
             prepareReplies()
@@ -1205,6 +1304,105 @@ final class Workspace {
                  receipt: receipt.receipt)
     }
 
+    /// True until the list shows the result, so a second press can't send the same revision again.
+    func isChanging(_ followUp: FollowUp, in key: MailKey) -> Bool {
+        undoEntries.contains {
+            guard let edit = $0.followUp, edit.key == key else { return false }
+            return edit.revision == followUp.revision || undoing.contains($0.token)
+        }
+    }
+
+    func refreshFollowUps() { followUpRefresh &+= 1 }
+
+    /// The list on screen is out of date for this draft. Its controls wait for the next one.
+    private func settleFollowUp(_ draftId: String, in key: MailKey, done: Bool = false) {
+        guard selection == key else { return }
+        var known = threadFollowUps ?? ThreadFollowUps(key: key)
+        known.settling.insert(draftId)
+        if done { known.items?.removeAll { $0.draftId == draftId } }
+        threadFollowUps = known
+        refreshFollowUps()
+    }
+
+    private func closeFollowUpTime() {
+        guard followUpTarget != nil else { return }
+        followUpTarget = nil
+        if sheet == .followUp { sheet = nil }
+    }
+
+    /// Receipts only work in the store that gave them out.
+    private func forgetFollowUps() {
+        let edits = undoEntries.filter { $0.followUp != nil }
+        undoEntries.removeAll { $0.followUp != nil }
+        if let receipt = notice?.receipt, edits.contains(where: { $0.id == receipt }) { notice = nil }
+        closeFollowUpTime()
+        threadFollowUps = nil
+        refreshFollowUps()
+    }
+
+    /// Shares the edit queue, so an immediate Undo waits for the receipt it needs.
+    func changeFollowUp(_ followUp: FollowUp, in key: MailKey, to time: Date?, using send: @escaping FollowUp.Send) {
+        guard let engine, !removingAccount, !changingAddress, accounts.contains(where: { $0.id == key.accountId }),
+              !isChanging(followUp, in: key) else { return }
+        let index = rows.firstIndex { $0.id == key }
+        let scope = scopeGeneration
+        let entry = UndoEntry(id: nil, accounts: [key.accountId], anchor: selection == key ? key : nil,
+                              followUp: FollowUpEdit(key: key, draftId: followUp.draftId,
+                                                     revision: followUp.revision, send: send))
+        undoEntries.append(entry)
+        let previous = editTask
+        editTask = Task {
+            await previous?.value
+            defer { undoEntries.removeAll { $0.token == entry.token && $0.id == nil } }
+            @MainActor func current() -> Bool {
+                engine === self.engine && accounts.contains { $0.id == key.accountId }
+                    && undoEntries.contains { $0.token == entry.token }
+            }
+            guard current() else { return }
+            let deadline = ContinuousClock.now.advanced(by: FollowUpEdit.lifetime)
+            do {
+                let receipt = try await followUp.change(in: key, to: time, using: send)
+                guard current() else { return }
+                // The engine keeps one receipt for each draft, so an earlier one no longer works.
+                let replaced = undoEntries.filter {
+                    $0.token != entry.token && $0.id != nil && !undoing.contains($0.token)
+                        && $0.followUp?.key == key && $0.followUp?.draftId == followUp.draftId
+                }
+                undoEntries.removeAll { old in replaced.contains { $0.token == old.token } }
+                if let shown = notice?.receipt, replaced.contains(where: { $0.id == shown }) { notice = nil }
+                guard let pending = undoEntries.firstIndex(where: { $0.token == entry.token }) else { return }
+                undoEntries[pending].id = receipt
+                undoEntries[pending].followUp?.deadline = deadline
+                settleFollowUp(followUp.draftId, in: key, done: time == nil)
+                trimUndoHistory()
+                expireFollowUp(entry.token, receipt: receipt, at: deadline)
+                checkAlerts()
+                guard scope == scopeGeneration else { refreshVisiblePage(); return }
+                reload(preferred: index)
+                announce(time.map { "Follow-up moved to " + $0.composerText } ?? "Follow-up done",
+                         receipt: receipt, for: FollowUpEdit.lifetime)
+            } catch {
+                guard engine === self.engine else { return }
+                editFailures &+= 1
+                settleFollowUp(followUp.draftId, in: key)
+                if (error as? MailFailure)?.code == "conflict" {
+                    checkAlerts()
+                    refreshVisiblePage()
+                }
+                if scope == scopeGeneration { show(error) }
+            }
+        }
+    }
+
+    private func expireFollowUp(_ token: UUID, receipt: String, at deadline: ContinuousClock.Instant) {
+        Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard let self, !undoing.contains(token) else { return }
+            undoEntries.removeAll { $0.token == token }
+            if notice?.receipt == receipt { notice = nil }
+        }
+    }
+
     func undoLast(_ id: String? = nil) {
         guard let engine else { return }
         undoLast(id) { try await engine.call($0, lane: .write) }
@@ -1235,22 +1433,45 @@ final class Workspace {
             defer { undoing.remove(token) }
             guard engine === self.engine,
                   let entry = undoEntries.first(where: { $0.token == token }), let receipt = entry.id else { return }
+            if let key = entry.followUp?.key, !accounts.contains(where: { $0.id == key.accountId }) { return }
             do {
                 if let saved = entry.discard {
                     try await restoreDiscard(saved, token: token, engine: engine, using: recover)
                     return
                 }
-                try await engine.perform(.init(op: "undo", receipt: receipt))
+                var answered = false
+                if let edit = entry.followUp { answered = try await edit.undo(receipt) == .answered }
+                else { try await engine.perform(.init(op: "undo", receipt: receipt)) }
                 guard engine === self.engine else { return }
                 undoEntries.removeAll { $0.token == entry.token }
                 if notice?.receipt == receipt { notice = nil }
+                if let edit = entry.followUp {
+                    settleFollowUp(edit.draftId, in: edit.key)
+                    checkAlerts()
+                }
                 if scope == scopeGeneration {
+                    if answered { announce("A reply arrived. No follow-up is needed.") }
                     if let anchor = entry.anchor { departing.remove(anchor) }
                     reload(focus: version == selectionVersion ? entry.anchor : nil)
                 } else { refreshVisiblePage() }
             } catch {
                 if engine === self.engine, undoEntries.contains(where: { $0.token == token }) {
                     editFailures &+= 1
+                    if let edit = entry.followUp, let deadline = edit.deadline {
+                        let refused = (error as? MailFailure)?.code == "conflict"
+                        if refused || deadline <= .now {
+                            undoEntries.removeAll { $0.token == token }
+                            if notice?.receipt == receipt { notice = nil }
+                            settleFollowUp(edit.draftId, in: edit.key)
+                            checkAlerts()
+                            refreshVisiblePage()
+                        }
+                        if scope == scopeGeneration {
+                            if refused { failure = "This follow-up changed or the time to undo has passed." }
+                            else { show(error) }
+                        }
+                        return
+                    }
                     if let saved = entry.discard {
                         if let visible = notice?.receipt, visible != receipt {
                             // Keep the newer Undo button attached to its own action.
@@ -1289,7 +1510,7 @@ final class Workspace {
         else { reload() }
     }
 
-    func announce(_ text: String, receipt: String? = nil) {
+    func announce(_ text: String, receipt: String? = nil, for time: Duration = .seconds(6)) {
         noticeTask?.cancel()
         notice = Notice(message: text, receipt: receipt)
         #if os(iOS)
@@ -1299,7 +1520,7 @@ final class Workspace {
         }
         #endif
         noticeTask = Task {
-            try? await Task.sleep(for: .seconds(6))
+            try? await Task.sleep(for: time)
             if !Task.isCancelled { notice = nil }
         }
     }
@@ -1396,23 +1617,31 @@ extension Workspace {
         try await present(draft)
     }
 
-    func applyChanges() async throws {
-        guard let engine else { return }
+    /// Returns whether this poll requested a refresh of the visible page.
+    @discardableResult
+    func applyChanges() async throws -> Bool {
+        guard let engine else { return false }
         let cursor = observedChanges
         let delta: MailChange = try await engine.call(.init(op: "changes", since: cursor))
-        guard engine === self.engine, cursor == observedChanges, delta.version != cursor else { return }
+        guard engine === self.engine, cursor == observedChanges, delta.version != cursor else { return false }
         observedChanges = delta.version
+        if delta.reset || (delta.draftMarkersOnly != true && !delta.keys.isEmpty) { countsVersion &+= 1 }
         // A reply reopened from Drafts can belong to a different thread than the selection.
         editor?.observeReplyChanges(delta)
         if delta.reset || accountId == nil || delta.keys.contains(where: { $0.accountId == accountId }) {
             refreshVisiblePage()
+            if let key = selection, delta.reset || delta.keys.contains(where: { $0.accountId == key.accountId }) {
+                refreshFollowUps()
+            }
             if let key = selection, delta.affectsMessages(in: key) {
                 // A page that arrived during the first read still counts.
                 // Coalesce updates without repeatedly cancelling an open.
                 if pendingRead == key { refreshAfterRead = key }
                 else { open(key) }
             }
+            return true
         }
+        return false
     }
 
     func tick(allowRefresh: Bool = true) async {
@@ -1532,8 +1761,10 @@ extension Workspace {
                         let data = try await access.sync(account, background: background, engine: engine)
                         if data.more && !background { next.append(account) } else { alertSync.finished(account.id) }
                         syncIssues[account.id] = data.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
-                        try await applyChanges()
-                        if !data.more || data.changed == 0 { refreshVisiblePage() }
+                        // Even an empty final page can change coverage, but a
+                        // refresh for this same sync result already includes it.
+                        let requestedPage = try await applyChanges()
+                        if !requestedPage && (!data.more || data.changed == 0) { refreshVisiblePage() }
                         try await updateFailures(account)
                     } catch {
                         if Task.isCancelled { return }
@@ -1558,8 +1789,8 @@ extension Workspace {
 
     private func resetOnlineSearch() {
         remoteTask?.cancel()
-        onlinePages.removeAll()
-        onlineRequest = nil
+        if !onlinePages.isEmpty { onlinePages.removeAll() }
+        if onlineRequest != nil { onlineRequest = nil }
     }
 
     func remoteSearch(more: Bool = false) {
@@ -1718,6 +1949,21 @@ extension Workspace {
 
     func canOpenThreadDraft(_ key: MailKey) -> Bool {
         selectedRow?.hasDraft == true && sheet == nil && readyForThreadDraft(key)
+    }
+
+    func contactVisit(for key: MailKey) -> ContactVisit? {
+        guard let engine, let row = selectedRow, row.id == key, !departing.contains(key),
+              accountId == nil || accountId == key.accountId,
+              let account = currentAccount, account.id == key.accountId,
+              !removingAccount, !changingAddress else { return nil }
+        return ContactVisit(store: ObjectIdentifier(engine), account: account, key: key,
+                            selection: selectionVersion, sender: row.sender, at: row.at, count: row.count)
+    }
+
+    func canActOnContact(_ visit: ContactVisit) -> Bool {
+        contactVisit(for: visit.key) == visit && !selecting && marked.isEmpty && !signingIn &&
+            editor == nil && pendingEditor == nil && replyReview == nil && threadDraftIssue == nil &&
+            sheet == nil && afterSheet == nil && failure == nil
     }
 
     private func readyForThreadDraft(_ key: MailKey) -> Bool {

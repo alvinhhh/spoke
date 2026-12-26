@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -66,7 +67,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** One pane, or the list beside the thread once both have room. */
+/** Keep one list and one reader call site as the window changes width. */
 @Composable private fun Window(vm: Mailbox) {
     val messages = remember { SnackbarHostState() }
     val mail = rememberLazyListState()
@@ -77,8 +78,6 @@ class MainActivity : ComponentActivity() {
     BackHandler(vm.inside, vm::back)
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
         contentAlignment = Alignment.TopCenter) {
-        val split = maxWidth >= 840.dp
-        val large = maxWidth >= 1200.dp
         val page = Modifier.widthIn(max = ReadingWidth)
         when {
             vm.removing -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Waiting("Removing the account") }
@@ -87,16 +86,41 @@ class MainActivity : ComponentActivity() {
             editor != null -> key(editor) { Composer(vm, editor, messages, page) }
             vm.place == Place.Settings -> SettingsPage(vm, messages, page)
             labeling != null -> LabelsPage(vm, labeling, messages, page)
-            split -> HStack(Modifier.fillMaxSize()) {
-                ListPane(vm, mail, messages, true, Modifier.width(if (large) 412.dp else 360.dp))
-                VerticalDivider()
-                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = if (opened == null) Alignment.Center else Alignment.TopCenter) {
-                    if (opened != null) key(vm.visit) { Conversation(vm, opened, page, back = null) }
-                    else Text("No message selected", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
+            else -> {
+                val layout = mailLayout(maxWidth)
+                val split = layout.list != null
+                var choosingMailbox by rememberSaveable { mutableStateOf(false) }
+                val choose = { choosingMailbox = true }
+                HStack(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Center) {
+                    if (layout.navigation != null) {
+                        MailboxSidebar(vm, layout.navigation, choose)
+                        VerticalDivider()
+                    }
+                    if (split || opened == null) {
+                        ListPane(vm, mail, messages, split, layout.list?.let { Modifier.width(it) } ?: page,
+                            choose = if (layout.navigation == null) choose else null)
+                    }
+                    if (split) VerticalDivider()
+                    if (split || opened != null) {
+                        Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                            if (opened == null) {
+                                Text("No message selected", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodyLarge)
+                            } else key(vm.visit) {
+                                CompositionLocalProvider(LocalContactPaneVisible provides (layout.contact != null)) {
+                                    Conversation(vm, opened, page, messages = if (split) null else messages,
+                                        back = if (split) null else vm::closeThread)
+                                }
+                            }
+                        }
+                    }
+                    if (layout.contact != null) {
+                        VerticalDivider()
+                        ContactPane(vm, Modifier.width(layout.contact).fillMaxHeight())
+                    }
                 }
+                if (choosingMailbox) Mailboxes(vm) { choosingMailbox = false }
             }
-            opened != null -> key(vm.visit) { Conversation(vm, opened, page, messages, vm::closeThread) }
-            else -> ListPane(vm, mail, messages, false, page)
         }
     }
     Notices(vm, messages)
@@ -108,10 +132,16 @@ class MainActivity : ComponentActivity() {
     val notice = vm.notice
     LaunchedEffect(notice) {
         if (notice == null) return@LaunchedEffect
-        val result = messages.showSnackbar(notice.text, notice.action,
-            duration = if (notice.action == null) SnackbarDuration.Short else SnackbarDuration.Long)
-        if (vm.notice === notice) vm.notice = null
+        val result = messages.showSnackbar(notice.text, notice.action, duration = when {
+            notice === vm.followUpUndo -> SnackbarDuration.Indefinite
+            notice.action == null -> SnackbarDuration.Short
+            else -> SnackbarDuration.Long
+        })
+        if (vm.notice !== notice) return@LaunchedEffect
+        // A follow-up receipt is valid only while its original offer is still showing.
+        if (notice !== vm.followUpUndo) vm.notice = null
         if (result == SnackbarResult.ActionPerformed) notice.perform()
+        if (vm.notice === notice) vm.notice = null
     }
 }
 

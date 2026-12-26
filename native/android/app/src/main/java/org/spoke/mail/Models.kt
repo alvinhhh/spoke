@@ -67,6 +67,7 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val preview: String, val at: Long, val unread: Boolean, val starred: Boolean,
     val count: Int, val hasAttachments: Boolean, val category: String, val reason: String,
     val folder: String, val hasDraft: Boolean = false, val searchMatch: SearchMatch? = null,
+    val followUp: FollowUp? = null,
 ) {
     val key get() = ThreadKey(accountId, threadId)
     internal fun matchFor(terms: String) = searchMatch?.takeIf {
@@ -194,7 +195,12 @@ enum class Group(val title: String) {
     val failed: Int, val localAI: Boolean, val retryAfter: Long? = null, val outgoingError: String? = null,
     val lostEdits: Int = 0, val addressChange: AddressChange? = null,
 )
-@Serializable data class Reminder(val draftId: String, val threadId: String, val due: Long, val state: String)
+@Serializable data class FollowUp(
+    val draftId: String, val revision: String, val due: Long, val recipient: String? = null, val count: Int = 1,
+) {
+    override fun toString() = "FollowUp(<redacted>)"
+}
+@Serializable internal class FollowUpResult(val threadId: String, val state: String, val receipt: String? = null)
 
 /** Only a visible draft list or conversation picker requests the excerpt. The message and files load on open. */
 @Serializable data class DraftRow(

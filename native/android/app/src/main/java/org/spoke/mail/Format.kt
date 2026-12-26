@@ -80,6 +80,10 @@ internal fun Message.byline(clock: Clock, now: Long) = "\u2068$sender\u2069, ${c
 
 internal data class TimeOption(val title: String, val at: Long)
 private fun LocalDate.hour(hour: Int, zone: ZoneId) = atTime(hour, 0).atZone(zone).toEpochSecond()
+internal fun followUpTimes(now: ZonedDateTime) = listOf(
+    TimeOption("In an hour", now.plusHours(1).toEpochSecond()),
+    TimeOption("Tomorrow morning", now.toLocalDate().plusDays(1).hour(8, now.zone)),
+)
 /** Suggested times for sending later and for snoozing. */
 internal fun laterTimes(now: ZonedDateTime): List<TimeOption> = buildList {
     val today = now.toLocalDate()

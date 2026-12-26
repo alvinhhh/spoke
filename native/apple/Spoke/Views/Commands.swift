@@ -2,7 +2,7 @@ import Accessibility
 import SwiftUI
 
 enum MailCommand: String, CaseIterable, Identifiable {
-    case compose, reply, replyAll, forward, replyFrom, replyAllFrom, forwardFrom, archive, star, read, snooze, trash, move, undo, search, next, previous, summarize, drafts, outbox, all, settings, help
+    case compose, reply, replyAll, forward, replyFrom, replyAllFrom, forwardFrom, archive, star, read, snooze, followUpDone, followUpLater, trash, move, undo, search, next, previous, summarize, drafts, outbox, all, settings, help
     var id: String { rawValue }
     var spec: (String, String, String) {
         switch self {
@@ -17,6 +17,8 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .star: return ("Toggle star", "star", "S")
         case .read: return ("Mark read or unread", "envelope", "U")
         case .snooze: return ("Snooze", "clock", "H")
+        case .followUpDone: return ("Follow-up done", "checkmark", "D")
+        case .followUpLater: return ("Follow up later…", "bell", "T")
         case .trash: return ("Move to Trash", "trash", "⌘⌫")
         case .move: return ("Move or label", "folder", "L")
         case .undo: return ("Undo last action", "arrow.uturn.backward", "Z")
@@ -86,6 +88,8 @@ enum MailCommand: String, CaseIterable, Identifiable {
                 $0.folder != "drafts" && $0.accountId == selected.accountId && $0.threadId == selected.threadId
             } && (model.marked.isEmpty || model.marked == [selected])
         case .archive, .star, .read, .snooze, .move, .trash: return !model.activeKeys.isEmpty
+        case .followUpDone, .followUpLater:
+            return model.commandFollowUp != nil
         case .undo: return model.canUndo
         case .next, .previous: return !model.rows.isEmpty
         default: return true
@@ -109,6 +113,8 @@ enum MailCommand: String, CaseIterable, Identifiable {
             let read = targets(model).contains { $0.unread }
             model.perform(.read(read), label: read ? "Marked read" : "Marked unread")
         case .snooze: model.snoozeKeys = model.activeKeys; model.sheet = .snooze
+        case .followUpDone: if let target = model.commandFollowUp { model.changeFollowUp(target) }
+        case .followUpLater: if let target = model.commandFollowUp { model.chooseFollowUpTime(target) }
         case .trash: model.perform(.trash, label: "Moved to Trash")
         case .move: model.sheet = .label
         case .undo: model.undoLast()
@@ -215,6 +221,9 @@ struct Palette: View {
         var commands = MailCommand.allCases
         if !MailCommand.replyFrom.available(in: model) {
             commands.removeAll { $0 == .replyFrom || $0 == .replyAllFrom || $0 == .forwardFrom }
+        }
+        if !MailCommand.followUpDone.available(in: model) {
+            commands.removeAll { $0 == .followUpDone || $0 == .followUpLater }
         }
         #if os(macOS)
         if model.activeKeys.count == 1 {

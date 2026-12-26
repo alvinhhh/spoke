@@ -1,5 +1,6 @@
 #if os(macOS)
 import SwiftUI
+import Observation
 import XCTest
 @testable import Spoke
 
@@ -1548,6 +1549,26 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(added.rows.last?.id, rows[480].id)
     }
 
+    func testOpeningMailAndRefiningSearchDoNotInvalidateEmptyCollections() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let other = try XCTUnwrap(mail.rows.first { $0.id != mail.selection })
+        withObservationTracking {
+            _ = mail.preparedReplies
+            _ = mail.marked
+            _ = mail.onlineControls
+        } onChange: {
+            XCTFail("Opening local mail and typing should leave empty caches and marks alone")
+        }
+        mail.open(other.id)
+        try await ready { mail.messages.last?.threadId == other.threadId }
+        mail.search("filing")
+        mail.search("filing renewal")
+        try await ready { !mail.fetching && mail.messages.last?.threadId == "renewal" }
+        await mail.engine?.shutdown()
+    }
+
     func testAListRefreshCannotConsumeTheChangeForAnOpenConversation() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1561,12 +1582,14 @@ final class InboxWindowTests: XCTestCase {
         let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: [key], action: .star(expected)), lane: .write)
         mail.reload()
         try await ready { !mail.fetching && mail.selectedRow?.starred == expected }
-        try await mail.applyChanges()
+        let requested = try await mail.applyChanges()
+        XCTAssertTrue(requested)
         try await ready { !mail.fetching && !mail.messages.isEmpty && mail.messages.contains(where: \.starred) == expected }
         XCTAssertTrue(mail.readerPresented)
         XCTAssertEqual(mail.selection, key)
         XCTAssertTrue(mail.messages.allSatisfy { $0.accountId == key.accountId && $0.threadId == key.threadId })
-        try await mail.applyChanges()
+        let repeated = try await mail.applyChanges()
+        XCTAssertFalse(repeated)
         XCTAssertFalse(mail.fetching, "A second poll should not reload the same change")
         await engine.shutdown()
     }
@@ -1800,7 +1823,7 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(InboxPreview.fit("Breakdown. Confirm delivery?", font: font, width: width), "Breakdown…")
     }
 
-    func testInboxClockLeavesRoomForTheWholeTimeAndCheckbox() throws {
+    func testInboxClockLeavesRoomForTheWholeTime() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
         let font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
@@ -1810,8 +1833,7 @@ final class InboxWindowTests: XCTestCase {
                 let instant = Date(timeIntervalSince1970: Double(hour * 3600 + 59 * 60))
                 let text = instant.formatted(column.format)
                 let width = (text as NSString).size(withAttributes: [.font: font]).width
-                XCTAssertGreaterThanOrEqual(column.checkbox - width, 12, "\(locale) \(text)")
-                XCTAssertGreaterThanOrEqual(column.sender - column.checkbox, 24)
+                XCTAssertGreaterThanOrEqual(column.width, width, "\(locale) \(text)")
             }
         }
     }
@@ -1821,30 +1843,45 @@ final class InboxWindowTests: XCTestCase {
                                   name: "Alex", aliases: [], signature: "", sample: false)
         let other = MailAccount(id: "b", provider: .imap, email: "alex@personal.example",
                                 name: "Alex", aliases: [], signature: "", sample: false)
-        for width in [CGFloat(660), 760, 910, 1216, 1560] {
-            for locale in ["en_US", "en_GB", "zh_TW", "ko_KR"] {
-                let columns = InboxColumns(width: width, locale: Locale(identifier: locale))
-                XCTAssertGreaterThanOrEqual(columns.sender - columns.time, columns.clock.width + 24)
-                XCTAssertGreaterThanOrEqual(columns.senderWidth, 112)
-                XCTAssertGreaterThan(width - columns.subject - columns.trailing, 320)
-                let single = InboxColumns(width: width, locale: Locale(identifier: locale), unified: [account])
+        let accounts = [account, other]
+        let marks = MailAccount.inboxMarks(accounts)
+        XCTAssertEqual(marks, ["a": "S", "b": "P"])
+        XCTAssertTrue(MailAccount.inboxMarks([account]).isEmpty)
+        let sameInitial = MailAccount(id: "c", provider: .imap, email: "alex@school.example",
+                                      name: "Alex", aliases: [], signature: "", sample: false)
+        XCTAssertEqual(MailAccount.inboxMarks(accounts + [sameInitial]), ["a": "1", "b": "P", "c": "3"])
+        for width in [CGFloat(540), 660, 795, 910, 1216, 1560, 1900] {
+            for identifier in ["en_US", "en_GB", "zh_TW", "ko_KR"] {
+                let locale = Locale(identifier: identifier)
+                let reader = InboxColumns(width: width, locale: locale, unified: accounts)
+                XCTAssertEqual(reader.sender - reader.time, reader.clock.width + 26)
+                XCTAssertEqual(reader.sender + reader.readerSenderWidth + reader.afterSender, reader.subject)
+                XCTAssertGreaterThan(width - reader.subject - reader.trailing, 136)
+
+                let single = InboxListColumns(width: width, locale: locale, accountCount: 1)
+                let unified = InboxListColumns(width: width, locale: locale, accountCount: marks.count)
                 XCTAssertEqual(single.accountWidth, 0)
-                let unified = InboxColumns(width: width, locale: Locale(identifier: locale), unified: [account, other])
-                XCTAssertEqual(unified.sender, columns.sender)
-                XCTAssertEqual(unified.subject, columns.subject + unified.accountWidth)
-                XCTAssertEqual(unified.sender + unified.readerSenderWidth + unified.afterSender, unified.subject)
-                XCTAssertEqual(unified.marginDates, width >= 1216)
-                if unified.marginDates {
-                    XCTAssertGreaterThanOrEqual(unified.leading - unified.dateInset, 64)
-                }
-                XCTAssertGreaterThan(width - unified.subject - unified.trailing - 48, 136)
-                XCTAssertGreaterThanOrEqual(unified.accountWidth, 85)
+                XCTAssertEqual(unified.accountWidth, 24)
+                XCTAssertEqual(unified.sender - single.sender, unified.accountWidth)
+                XCTAssertEqual(unified.subject - single.subject, unified.accountWidth)
+                XCTAssertGreaterThanOrEqual(single.sender, 26)
+                XCTAssertLessThanOrEqual(unified.leading + unified.sender, 62)
+                XCTAssertGreaterThanOrEqual(unified.senderWidth, 112)
+                XCTAssertGreaterThan(unified.subject, unified.sender + unified.senderWidth)
                 let content = width - unified.leading - unified.trailing
+                let time = unified.time(in: content)
+                XCTAssertEqual(time + unified.clock.width, content)
+                XCTAssertEqual(time, single.time(in: content))
+                let end = unified.textEnd(in: content, starred: true, attachment: true, tools: false)
+                XCTAssertEqual(time - end, 2 * InboxListColumns.iconSlot + 12)
+                XCTAssertGreaterThan(end - unified.subject, width >= 795 ? 425 : 210)
                 let actions = unified.hoverActions(in: content)
                 XCTAssertEqual(actions.upperBound, content)
                 XCTAssertEqual(actions, single.hoverActions(in: content))
-                XCTAssertEqual(actions.upperBound - actions.lowerBound, InboxColumns.toolWidth * 4)
-                XCTAssertGreaterThan(actions.lowerBound + unified.leading - unified.subject, 100)
+                XCTAssertEqual(actions.upperBound - actions.lowerBound, InboxListColumns.toolWidth * 4)
+                let hoveredEnd = unified.textEnd(in: content, starred: true, attachment: true, tools: true)
+                XCTAssertLessThan(hoveredEnd, actions.lowerBound)
+                XCTAssertGreaterThan(hoveredEnd - unified.subject, 200)
             }
         }
     }
@@ -1861,15 +1898,15 @@ final class InboxWindowTests: XCTestCase {
 
     func testReusedInboxControlKeepsTheRightAccountAndAccessibilityActions() throws {
         let button = ConversationLine.RowButton(frame: NSRect(x: 0, y: 0, width: 800, height: 32))
-        let clock = ConversationLine.ClockColumn(locale: Locale(identifier: "en_US"))
+        let columns = InboxListColumns(width: 800, locale: Locale(identifier: "en_US"), accountCount: 2)
         var invoked: [String] = []
         func display(_ account: String, marked: Bool) {
             let row = MailRow(accountId: account, threadId: "quote", sender: "Maya", subject: "Estimate",
                               preview: "USD 650", at: 1, unread: !marked, starred: false, count: 1,
                               hasAttachments: false, category: "", reason: "", folder: "inbox")
             button.show(ConversationLine(
-                content: .init(row: row, clock: clock, time: "09:41", account: account,
-                               senderWidth: 125, accountWidth: 64, showTools: false, showCheckbox: marked),
+                content: .init(row: row, columns: columns, time: "09:41", account: account,
+                               showTools: false, showCheckbox: marked),
                 title: "Maya, Estimate, " + account, status: marked ? "" : "Unread", help: account,
                 selected: false, marked: marked, open: { invoked.append(account + " open") },
                 mark: { invoked.append(account + " mark") }, run: { invoked.append(account + " " + $0.rawValue) }))
@@ -1898,7 +1935,7 @@ final class InboxWindowTests: XCTestCase {
     }
 
     func testReusedConversationLineOnlyDrawsTheCurrentPreview() throws {
-        let clock = ConversationLine.ClockColumn(locale: Locale(identifier: "en_US"))
+        let columns = InboxListColumns(width: 635, locale: Locale(identifier: "en_US"), accountCount: 1)
         let line = ConversationLine.Line(frame: .zero)
         let first = String(repeating: "Earlier quote 800. ", count: 9)
         let second = String(repeating: "Correction 650. ", count: 9)
@@ -1909,8 +1946,8 @@ final class InboxWindowTests: XCTestCase {
             row.searchMatch = match
             let height = 32 + (match?.showsLatest(in: row) == true ? Int(InboxLayout.comparisonHeight) : 0)
             line.frame = NSRect(x: 0, y: 0, width: width, height: height)
-            line.content = .init(row: row, clock: clock, time: "09:41", account: nil, senderWidth: 125,
-                                 accountWidth: 0, showTools: tools, showCheckbox: false)
+            line.content = .init(row: row, columns: columns, time: "09:41", account: nil,
+                                 showTools: tools, showCheckbox: false)
             let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
                 bytesPerRow: width * 4, bitsPerPixel: 32))
@@ -1969,8 +2006,8 @@ final class InboxWindowTests: XCTestCase {
                     searchMatch: [1, 3, 4, 6].contains(index) ? match : nil)
         }
         let days = InboxDateGroup.group(rows)
-        let normal = InboxLayout(days: days, compact: false, marginDates: true)
-        let small = InboxLayout(days: days, compact: true, marginDates: false)
+        let normal = InboxLayout(days: days, compact: false)
+        let small = InboxLayout(days: days, compact: true)
         for layout in [normal, small] {
             var y: CGFloat = 0
             for (day, group) in days.enumerated() {
@@ -1980,11 +2017,11 @@ final class InboxWindowTests: XCTestCase {
                     XCTAssertEqual(layout.origin(of: index, day: day), y)
                     let height = layout.rowHeight + (rows[index].searchMatch == nil ? 0 : InboxLayout.comparisonHeight)
                     XCTAssertEqual(layout.height(of: index), height)
-                    let rect = CGRect(x: 0, y: y - layout.pinnedHeight, width: 1120,
-                                      height: height + layout.pinnedHeight)
+                    let rect = CGRect(x: 0, y: y - layout.heading, width: 1120,
+                                      height: height + layout.heading)
                     XCTAssertEqual(layout.visibleRows(day: day, in: rect), index..<(index + 1))
                     let shown = layout.reveal(index, in: CGRect(x: 0, y: 0, width: 1120, height: 146))
-                    XCTAssertGreaterThanOrEqual(y, shown + layout.pinnedHeight)
+                    XCTAssertGreaterThanOrEqual(y, shown + layout.heading)
                     XCTAssertLessThanOrEqual(y + height, shown + 146)
                     y += height
                 }
@@ -1995,10 +2032,11 @@ final class InboxWindowTests: XCTestCase {
         // original match was almost entirely above the window.
         var changed = rows
         changed[1].searchMatch = nil
-        let next = InboxLayout(days: InboxDateGroup.group(changed), compact: true, marginDates: false)
-        let view = CGRect(x: 0, y: normal.origin(of: 1, day: 0) + normal.height(of: 1) - 4, width: 780, height: 110)
+        let next = InboxLayout(days: InboxDateGroup.group(changed), compact: true)
+        let view = CGRect(x: 0, y: normal.origin(of: 1, day: 0) - normal.heading + normal.height(of: 1) - 4,
+                          width: 780, height: 110)
         let top = try XCTUnwrap(next.anchoredTop(from: normal, in: view))
-        XCTAssertLessThan(top + next.pinnedHeight, next.origin(of: 2, day: 0))
+        XCTAssertLessThan(top + next.heading, next.origin(of: 2, day: 0))
     }
 
     func testInboxVisibleRowsAndPinnedHeadingsAcrossDayBoundaries() throws {
@@ -2014,42 +2052,40 @@ final class InboxWindowTests: XCTestCase {
             rows.append(row)
         }
         let days = InboxDateGroup.group(rows, calendar: calendar)
-        let narrow = InboxLayout(days: days, compact: true, marginDates: false)
-        let wide = InboxLayout(days: days, compact: false, marginDates: true)
+        let narrow = InboxLayout(days: days, compact: true)
+        let wide = InboxLayout(days: days, compact: false)
         let deep = CGRect(x: 0, y: narrow.start(37), width: 680, height: 180)
         let adjusted = try XCTUnwrap(wide.anchoredTop(from: narrow, in: deep))
-        XCTAssertEqual(wide.origin(of: 111, day: 37) - adjusted, 0)
+        XCTAssertEqual(wide.origin(of: 111, day: 37) - adjusted, wide.heading)
         let restored = try XCTUnwrap(narrow.anchoredTop(from: wide, in:
             CGRect(x: 0, y: adjusted, width: 1216, height: 180)))
         XCTAssertEqual(restored, deep.minY)
         let covered = CGRect(x: 0, y: 27, width: 680, height: 54)
         XCTAssertEqual(narrow.visibleRows(day: 0, in: covered), 1..<2)
         XCTAssertEqual(narrow.visibleRows(day: 0, in: covered.offsetBy(dx: 0, dy: -0.5)), 0..<2)
-        XCTAssertEqual(wide.visibleRows(day: 0, in: covered), 0..<3)
+        XCTAssertEqual(wide.visibleRows(day: 0, in: covered), 0..<2)
         for compact in [false, true] {
-            for margin in [false, true] {
-                let layout = InboxLayout(days: days, compact: compact, marginDates: margin)
-                let heading: CGFloat = margin ? 14 : 27
-                let height: CGFloat = compact ? 27 : 32
-                let section = heading + 3 * height
-                XCTAssertEqual(layout.height, section * 40)
-                XCTAssertEqual(layout.day(at: layout.height), days.count)
-                XCTAssertEqual(layout.day(at: section * 37 - 0.5), 36)
-                XCTAssertEqual(layout.day(at: section * 37), 37)
-                var clip = CGRect(x: 0, y: section * 37, width: 800, height: heading)
-                XCTAssertTrue(layout.visibleRows(day: 37, in: clip).isEmpty)
-                clip.size.height += height
-                XCTAssertEqual(layout.visibleRows(day: 37, in: clip), 111..<112)
-                clip.origin.y += 0.5
-                XCTAssertEqual(layout.visibleRows(day: 37, in: clip), 111..<113)
-                clip.size.height = 180
-                XCTAssertEqual(layout.reveal(0, in: clip), 0)
-                for index in [119, 77, 3, 4, 2, 0] {
-                    clip.origin.y = layout.reveal(index, in: clip)
-                    let y = layout.origin(of: index, day: index / 3)
-                    XCTAssertGreaterThanOrEqual(y - clip.minY, heading)
-                    XCTAssertLessThanOrEqual(y + height, clip.maxY)
-                }
+            let layout = InboxLayout(days: days, compact: compact)
+            let heading: CGFloat = 27
+            let height: CGFloat = compact ? 27 : 32
+            let section = heading + 3 * height
+            XCTAssertEqual(layout.height, section * 40)
+            XCTAssertEqual(layout.day(at: layout.height), days.count)
+            XCTAssertEqual(layout.day(at: section * 37 - 0.5), 36)
+            XCTAssertEqual(layout.day(at: section * 37), 37)
+            var clip = CGRect(x: 0, y: section * 37, width: 800, height: heading)
+            XCTAssertTrue(layout.visibleRows(day: 37, in: clip).isEmpty)
+            clip.size.height += height
+            XCTAssertEqual(layout.visibleRows(day: 37, in: clip), 111..<112)
+            clip.origin.y += 0.5
+            XCTAssertEqual(layout.visibleRows(day: 37, in: clip), 111..<113)
+            clip.size.height = 180
+            XCTAssertEqual(layout.reveal(0, in: clip), 0)
+            for index in [119, 77, 3, 4, 2, 0] {
+                clip.origin.y = layout.reveal(index, in: clip)
+                let y = layout.origin(of: index, day: index / 3)
+                XCTAssertGreaterThanOrEqual(y - clip.minY, heading)
+                XCTAssertLessThanOrEqual(y + height, clip.maxY)
             }
         }
     }
@@ -2462,6 +2498,27 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testDesktopSidebarsKeepTheSelectedMessageInView() {
+        for width: CGFloat in [916, 1024, 1200, 1280, 1440, 1920] {
+            let full = DesktopColumns(width: width, mailboxes: true, contact: true)
+            let rightOnly = DesktopColumns(width: width, mailboxes: false, contact: true)
+            let leftOnly = DesktopColumns(width: width, mailboxes: true, contact: false)
+            let focus = DesktopColumns(width: width, mailboxes: false, contact: false)
+            XCTAssertGreaterThanOrEqual(full.left, 184)
+            XCTAssertGreaterThanOrEqual(full.right, 230)
+            XCTAssertGreaterThanOrEqual(full.center, width >= 1280 ? DesktopColumns.sideBySide : 500)
+            XCTAssertEqual(full.left + full.center + full.right, width)
+            XCTAssertEqual(rightOnly.center, full.center + full.left)
+            XCTAssertEqual(leftOnly.center, full.center + full.right)
+            XCTAssertEqual(focus.center, width)
+            let split = DesktopColumns(width: width, mailboxes: true, contact: true, split: true)
+            XCTAssertGreaterThanOrEqual(split.center, full.center)
+            if width >= 1280 {
+                XCTAssertGreaterThanOrEqual(split.center, 850)
+            }
+        }
+    }
+
     func testNativeInboxAndReader() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2501,11 +2558,13 @@ final class InboxWindowTests: XCTestCase {
         settings.set(true, forKey: "readerBesideList")
         window.contentViewController = NSHostingController(rootView:
             RootView().environment(mail).defaultAppStorage(settings))
-        window.setContentSize(NSSize(width: 1024, height: 604))
+        window.setContentSize(NSSize(width: 916, height: 570))
+        try await record(window, "split-narrow")
+        window.setContentSize(NSSize(width: 1350, height: 805))
         try await record(window, "split")
         window.appearance = NSAppearance(named: .darkAqua)
         try await record(window, "split-dark")
-        window.setContentSize(NSSize(width: 1216, height: 772))
+        window.setContentSize(NSSize(width: 1280, height: 805))
         window.appearance = NSAppearance(named: .aqua)
         mail.search("filing renewal")
         try await ready { !mail.fetching && mail.rows.count == 1 && mail.messages.last?.threadId == "renewal" }

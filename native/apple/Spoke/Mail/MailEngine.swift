@@ -144,7 +144,7 @@ final class MailEngine: @unchecked Sendable {
         case .read:
             switch (command as? MailRequest)?.op {
             case "thread": queue = conversations
-            case "list": queue = pages
+            case "list", "inboxCounts": queue = pages
             default: queue = reads
             }
         case .write: queue = writes

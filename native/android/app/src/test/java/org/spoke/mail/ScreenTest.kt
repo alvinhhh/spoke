@@ -81,6 +81,29 @@ class ScreenTest {
         row("Winter seed exchange").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
     }
 
+    @Test fun followUpActionsLeaveTheRowTapForOpeningMail() {
+        val key = ThreadKey("work", "quote")
+        val recipient = "client@example.org"
+        start { fake.install().followUps[key] = listOf(FollowUp("sent", "revision", NOW - 10, recipient)) }
+        tap("Inbox")
+        rule.onNode(hasText("Reminders") and hasClickAction()).performScrollTo().performClick()
+        rule.onNode(hasText("Overdue") and isHeading()).assertIsDisplayed()
+        quote.assert(hasText(recipient) and hasContentDescription("Overdue", substring = true))
+        rule.onNode(hasContentDescription("Reschedule follow-up, $recipient", substring = true) and hasClickAction()).performClick()
+        shown("Pick a date and time")
+        shown("Tomorrow morning")
+        tap("In an hour")
+        rule.onNode(hasText("Upcoming") and isHeading()).assertIsDisplayed()
+        assertTrue(fake.operations("thread").isEmpty())
+        assertEquals(NOW + 3600, fake.followUps.getValue(key).single().due)
+        quote.performClick()
+        shown("Follow up with $recipient")
+        tap("Done")
+        rule.onNodeWithText("Follow up with $recipient").assertDoesNotExist()
+        tap("Undo")
+        shown("Follow up with $recipient")
+    }
+
     @Test fun threadCountAndDraftStatusAreSeparate() {
         start {
             val row = Row("work", "quote", "Maya Patel", "Revised quote", "", NOW, true, false, 2, false,

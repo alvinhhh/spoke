@@ -113,6 +113,8 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     var backToMatch by rememberSaveable(visit, matchId, earlier) { mutableStateOf(false) }
     var revealId by remember(visit, matchId, earlier) { mutableStateOf<String?>(null) }
     val more = remember(key) { MoreState() }
+    val docked = LocalContactPaneVisible.current
+    var contact by remember(visit, docked) { mutableStateOf(false) }
     var allow by remember(key) { mutableStateOf(false) }
     val context = LocalContext.current
     if (draftOnly == null) PrepareReply(vm, vm.writing, account, key)
@@ -148,6 +150,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     Item(if (unread) "Mark read" else "Mark unread") { vm.act(target, Mutation.read(unread)) },
                     Item(if (starred) "Remove star" else "Star") { vm.act(target, Mutation.star(!starred)) },
                     Item("Snooze") { more.snoozing = true },
+                    if (!docked) Item("Contact") { if (vm.visit === visit) contact = true } else null,
                 ) + moveItems(vm, target) + labelItem(vm, listOf(account.id), more) + listOfNotNull(
                     if (account.usesGmailSenders) Item("${replyLabels.reply} from another address…", delivered != null) { vm.chooseAddress(account.id, Mode.reply) } else null,
                     if (account.usesGmailSenders) Item("${replyLabels.replyAll} from another address…", delivered != null) { vm.chooseAddress(account.id, Mode.replyAll) } else null,
@@ -188,12 +191,10 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     for ((kind, labels) in listOf("Labels" to visibleLabels(thread.flatMap { it.labels }), "Auto-labels" to local))
                         if (labels.isNotEmpty()) Text("$kind: ${labels.joinToString()}", Modifier.padding(top = 4.dp),
                             MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-                    vm.reminders.forEach { reminder ->
-                        HStack(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Reminder ${clock.full(reminder.due)} if no one replies", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                            TextButton(onClick = { vm.dismiss(reminder) }) { Text("Remove") }
-                        }
+                    vm.followUps.forEach { item ->
+                        key(item.draftId) { FollowUpLine(vm, key, item, clock, inList = false) }
                     }
+                    if (vm.followUpProblem) Problem("Couldn’t load follow-ups.", action = "Try again", perform = vm::loadFollowUps)
                     vm.threadProblem?.let { Problem(MailError(it).description) }
                     if (draftOnly != null) Text("No sent or received messages.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     else if (thread.isEmpty() && vm.threadProblem == null) Waiting()
@@ -222,6 +223,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
         key(dialog) { ThreadDraftQuestion(vm, clock, dialog) }
     }
     MoreDialogs(vm, target, more)
+    if (contact && !docked && visit?.key == key) ContactSheet(vm) { contact = false }
     if (more.grouping && row != null) Choice("Group", listOf<Pair<Group?, String>>(null to "Automatic") + Group.entries.map { it to it.title },
         Group.entries.find { it.name == row.category }, row.reason.ifBlank { null }?.let { "Now: $it" }, { more.grouping = false }) { vm.classify(key, it) }
     if (allow) AllowSuggestions(vm, account, { allow = false }) { vm.summarize() }

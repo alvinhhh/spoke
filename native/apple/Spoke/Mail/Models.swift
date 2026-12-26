@@ -121,6 +121,7 @@ struct MailRow: Codable, Hashable, Identifiable, Sendable {
     var category, reason, folder: String
     var hasDraft: Bool? = nil
     var searchMatch: SearchMatch? = nil
+    var followUp: FollowUp? = nil
     var replyLabel: String {
         if searchMatch?.earlier == true { return "Reply to latest" }
         return hasDraft == true ? "Reply or resume draft" : "Reply"
@@ -390,7 +391,8 @@ struct MailFilters: Decodable, Sendable {
 }
 
 enum MailView: String, Codable, CaseIterable, Identifiable, Sendable {
-    case inbox, starred, snoozed, sent, reminders, all, archive, trash, important, needsReply, waiting, newsletters
+    // The engine's `followUps` view has every active follow-up. Its `reminders` view only has those due.
+    case inbox, starred, snoozed, sent, reminders = "followUps", all, archive, trash, important, needsReply, waiting, newsletters
     var id: String { rawValue }
     var title: String {
         switch self {

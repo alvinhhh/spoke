@@ -27,39 +27,58 @@ enum InboxPreview {
     }
 }
 
-/// The list and the full-width reader share their time, sender and subject
-/// positions. Leave more room for the message on small windows.
+/// The reader and inline reply keep the envelope clock before the sender.
 struct InboxColumns: Equatable {
     let clock: ConversationLine.ClockColumn
-    let leading, trailing, senderWidth, accountWidth: CGFloat
-    var time: CGFloat { leading + ConversationLine.ClockColumn.inset }
-    var sender: CGFloat { leading + clock.sender }
-    var afterSender: CGFloat { Self.gap }
-    var marginDates: Bool { leading >= 76 }
-    var dateInset: CGFloat { max(12, leading - 65) }
-    // The reader can use the mailbox column for a longer sender name.
-    var readerSenderWidth: CGFloat { senderWidth + accountWidth }
+    let leading, trailing, readerSenderWidth: CGFloat
+    var time: CGFloat { leading + 12 }
+    var sender: CGFloat { time + clock.width + 26 }
+    var afterSender: CGFloat { 16 }
     var subject: CGFloat { sender + readerSenderWidth + afterSender }
-    static let toolWidth: CGFloat = 29
-    static let toolsWidth = toolWidth * 4
-
-    func hoverActions(in width: CGFloat) -> Range<CGFloat> {
-        let edge = max(0, width)
-        return max(0, edge - Self.toolsWidth)..<edge
-    }
-    static let gap: CGFloat = 16
 
     init(width: CGFloat, locale: Locale, unified: [MailAccount] = []) {
         clock = .init(locale: locale)
         let extra = max(0, floor((width - 1390) * 0.5))
         leading = max(extra, min(78, max(10, floor((width - 860) * 0.23))))
         trailing = max(extra, 10) + 14
-        // Use one mailbox column for the page. Changing account on adjacent rows
-        // should never move the subject or displace a keyboard action.
+        let accountWidth: CGFloat
         if unified.count < 2 { accountWidth = 0 }
         else if unified.allSatisfy({ $0.sample }) { accountWidth = 65 }
         else { accountWidth = max(85, min(120, floor(width * 0.11))) }
-        senderWidth = min(134, max(112, floor(width * 0.15)))
+        readerSenderWidth = min(134, max(112, floor(width * 0.15))) + accountWidth
+    }
+}
+
+/// The list clock sits at the trailing edge. All offsets except the outer
+/// insets are relative to the row button, including its hover controls.
+struct InboxListColumns: Equatable {
+    let clock: ConversationLine.ClockColumn
+    let leading, trailing, senderWidth, accountWidth: CGFloat
+    static let checkboxWidth: CGFloat = 26
+    static let toolWidth: CGFloat = 29
+    static let toolsWidth = toolWidth * 4
+    static let iconSlot: CGFloat = 19
+
+    init(width: CGFloat, locale: Locale, accountCount: Int) {
+        clock = .init(locale: locale)
+        leading = min(12, max(4, floor(width * 0.01)))
+        trailing = leading + 12
+        accountWidth = accountCount < 2 ? 0 : 24 + 7 * CGFloat(max(0, String(accountCount).count - 2))
+        senderWidth = min(196, max(112, floor(width * 0.18)))
+    }
+
+    var sender: CGFloat { Self.checkboxWidth + accountWidth }
+    var subject: CGFloat { sender + senderWidth + 14 }
+    func time(in width: CGFloat) -> CGFloat { width - clock.width }
+
+    func textEnd(in width: CGFloat, starred: Bool, attachment: Bool, tools: Bool) -> CGFloat {
+        if tools { return hoverActions(in: width).lowerBound - 8 }
+        return time(in: width) - 12 - (starred ? Self.iconSlot : 0) - (attachment ? Self.iconSlot : 0)
+    }
+
+    func hoverActions(in width: CGFloat) -> Range<CGFloat> {
+        let edge = max(0, width)
+        return max(0, edge - Self.toolsWidth)..<edge
     }
 }
 
@@ -77,16 +96,11 @@ extension EnvironmentValues {
 /// accessibility, and its text columns share a single baseline.
 @MainActor
 struct ConversationLine {
-    /// A clock can start with a day period or end with one. Keep its full label and
-    /// the hit area of the checkbox clear of the gutter in both cases.
+    /// Reserve space for the day period on either side of the digits.
     struct ClockColumn: Equatable {
-        static let inset: CGFloat = 12
         fileprivate static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
         let format: Date.FormatStyle
         let width: CGFloat
-        let textInset: CGFloat
-        var checkbox: CGFloat { Self.inset + width }
-        var sender: CGFloat { checkbox + 26 }
 
         init(locale: Locale, calendar: Calendar = .current) {
             let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
@@ -98,18 +112,17 @@ struct ConversationLine {
             }
             let textWidth = ceil(widths.max() ?? 54)
             width = max(40, textWidth + 2)
-            textInset = width - textWidth
         }
     }
 
     struct Content: Equatable {
         let row: MailRow
-        let clock: ClockColumn
+        let columns: InboxListColumns
         let time: String
         let account: String?
-        let senderWidth, accountWidth: CGFloat
         let showTools, showCheckbox: Bool
         var graphAccount = false
+        var due = false
     }
 
     let content: Content
@@ -198,15 +211,14 @@ struct ConversationLine {
         }
 
         private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        private static let metadataFont = NSFont.systemFont(ofSize: 12, weight: .regular)
-        private static let accountFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+        private static let accountFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         private static let work = NSColor(MailColor.work)
         private static let personal = NSColor(MailColor.personal)
         private static let previewFont = NSFont.systemFont(ofSize: 12.5)
         private static let statusFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        private static let subject = NSFont.systemFont(ofSize: 13.5)
-        private static let medium = NSFont.systemFont(ofSize: 13.5, weight: .medium)
-        private static let strong = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        private static let subject = NSFont.systemFont(ofSize: 13)
+        private static let medium = NSFont.systemFont(ofSize: 13, weight: .medium)
+        private static let strong = NSFont.systemFont(ofSize: 13, weight: .semibold)
         private static let ink = NSColor(MailColor.ink)
         private static let read = NSColor(MailColor.read)
         private static let muted = NSColor(MailColor.muted)
@@ -216,7 +228,7 @@ struct ConversationLine {
         private static let star = symbol("star.fill", NSColor(MailColor.flag))
         private static let left = paragraph(.left)
         private static let right = paragraph(.right)
-        private static let address = paragraph(.left, .byTruncatingMiddle)
+        private static let centered = paragraph(.center)
         private static let draft = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
 
         private static func paragraph(_ alignment: NSTextAlignment, _ mode: NSLineBreakMode = .byTruncatingTail) -> NSParagraphStyle {
@@ -301,7 +313,7 @@ struct ConversationLine {
             context.scaleBy(x: 1, y: -1)
             context.textMatrix = .identity
             context.textPosition = .zero
-            Self.muted.setFill()
+            Self.secondary.setFill()
             CTLineDraw(line, context)
             context.restoreGState()
             context.textMatrix = matrix
@@ -317,55 +329,60 @@ struct ConversationLine {
             let center = bounds.midY - step
             let baseline = (center + 4.5).rounded()
             func text(_ value: String, _ x: CGFloat, _ width: CGFloat, _ font: NSFont,
-                      _ color: NSColor, _ paragraph: NSParagraphStyle? = nil) {
+                      _ color: NSColor, _ paragraph: NSParagraphStyle? = nil, at y: CGFloat? = nil) {
                 guard width > 0, !value.isEmpty else { return }
-                let rect = NSRect(x: x, y: baseline - font.ascender, width: width, height: ceil(font.ascender - font.descender + 1))
+                let rect = NSRect(x: x, y: (y ?? baseline) - font.ascender, width: width,
+                                  height: ceil(font.ascender - font.descender + 1))
                 (value as NSString).draw(in: rect, withAttributes: [
                     .font: font, .foregroundColor: color, .paragraphStyle: paragraph ?? Self.left
                 ])
             }
 
-            text(content.time, ClockColumn.inset, content.clock.width, ClockColumn.timeFont, Self.muted, Self.right)
+            let columns = content.columns
             if row.unread && !content.showCheckbox {
                 Self.focus.setFill()
-                NSBezierPath(ovalIn: NSRect(x: content.clock.checkbox + 10, y: center - 3, width: 6, height: 6)).fill()
+                let x = InboxListColumns.checkboxWidth / 2
+                NSBezierPath(ovalIn: NSRect(x: x - 3, y: center - 3, width: 6, height: 6)).fill()
+            }
+            if let account = content.account, columns.accountWidth > 0 {
+                let tint = content.graphAccount ? Self.work : Self.personal
+                let mark = NSRect(x: InboxListColumns.checkboxWidth, y: center - 8,
+                                  width: columns.accountWidth - 8, height: 16)
+                let y = center + Self.accountFont.capHeight / 2
+                text(account, mark.minX, mark.width, Self.accountFont, tint, Self.centered, at: y.rounded())
             }
             let senderFont = row.unread ? Self.strong : Self.subject
-            let senderX = content.clock.sender
-            var senderWidth = content.senderWidth
+            let senderX = columns.sender
+            var senderWidth = columns.senderWidth
             if row.count > 1 {
                 let count = String(row.count)
                 let size = ceil((count as NSString).size(withAttributes: [.font: Self.countFont]).width)
                 senderWidth -= size + 5
-                let occupied = min(senderWidth, ceil((row.sender as NSString).size(withAttributes: [.font: senderFont]).width))
+                let occupied = min(senderWidth, ceil((row.listName as NSString).size(withAttributes: [.font: senderFont]).width))
                 text(count, senderX + occupied + 5, size, Self.countFont, Self.secondary)
             }
-            text(row.sender, senderX, senderWidth, senderFont, color)
+            text(row.listName, senderX, senderWidth, senderFont, color)
 
-            // Give the mailbox a fixed column beside the sender. Hover actions
-            // stay at the same edge in both a single mailbox and All accounts.
-            let nameEnd = senderX + content.senderWidth
-            if let account = content.account, content.accountWidth > 0 {
-                text(account, nameEnd + 8, content.accountWidth - 8, Self.accountFont,
-                     content.graphAccount ? Self.work : Self.personal, Self.address)
-            }
-            var start = nameEnd + content.accountWidth + InboxColumns.gap
-            let slot: CGFloat = 21
-            let marksEnd = bounds.maxX
+            var start = columns.subject
+            let right = columns.textEnd(in: bounds.width, starred: row.starred,
+                                        attachment: row.hasAttachments, tools: content.showTools)
             if !content.showTools {
-                func accessory(_ image: NSImage?, offset: CGFloat) {
+                let time = columns.time(in: bounds.width)
+                text(content.time, time, columns.clock.width, ClockColumn.timeFont,
+                     content.due ? Self.ink : Self.muted, Self.right)
+                var edge = time - 6
+                func accessory(_ image: NSImage?) {
                     guard let image else { return }
-                    let rect = NSRect(x: (marksEnd - offset - image.size.width * 0.5).rounded(),
+                    let slot = InboxListColumns.iconSlot
+                    let rect = NSRect(x: (edge - (slot + image.size.width) / 2).rounded(),
                                       y: center - image.size.height * 0.5,
                                       width: image.size.width, height: image.size.height)
                     image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                    edge -= slot
                 }
-                if row.starred { accessory(Self.star, offset: slot * 0.5) }
-                if row.hasAttachments { accessory(Self.attachment, offset: slot * 1.5) }
+                if row.starred { accessory(Self.star) }
+                if row.hasAttachments { accessory(Self.attachment) }
             }
-
-            let icons = row.hasAttachments ? slot * 2 : (row.starred ? slot : 0)
-            let right = marksEnd - (content.showTools ? InboxColumns.toolsWidth : icons) - 6
             if row.hasDraft == true {
                 let label = "Draft"
                 let width = ceil((label as NSString).size(withAttributes: [.font: Self.draft]).width)
@@ -381,9 +398,8 @@ struct ConversationLine {
             if compare {
                 // The two prices must not compete with the subject or hover actions.
                 // Keep their left edge stable when the mouse crosses the row.
-                let column = nameEnd + content.accountWidth + InboxColumns.gap
-                let x = marksEnd - column >= 570 ? column : senderX
-                let width = marksEnd - x - 6
+                let x = bounds.width - columns.subject >= 570 ? columns.subject : senderX
+                let width = bounds.width - x - 6
                 guard width > 0 else { return }
                 let label = "Latest  ·  "
                 let labelWidth = ceil((label as NSString).size(withAttributes: [.font: Self.previewFont]).width)

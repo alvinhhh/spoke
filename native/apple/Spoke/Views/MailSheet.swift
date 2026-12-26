@@ -40,14 +40,16 @@ struct MailSheet: View {
     var body: some View {
         switch screen {
         case .commands: Palette()
-        case .folders: SheetFrame("Mailboxes", done: close) { Sidebar(isModal: true) }
+        case .folders: SheetFrame("Mailboxes", done: close) { Sidebar(isModal: true).modifier(InboxCountSource()) }
         case .options: SettingsPane()
         case .servers: ServerSetup(existing: model.serverAccount)
         case .connect: SheetFrame("Add account", done: close) { ConnectionPane() }
         case .drafts: SheetFrame("Drafts", done: close) { DraftList() }
         case .threadDrafts: ThreadDraftSheet()
+        case .related: SheetFrame("Conversation", done: close) { RelatedConversation() }
         case .outbox: queue
         case .snooze: snooze
+        case .followUp: FollowUpTime()
         case .chooseFrom: chooseFrom
         case .label: move
         case .autoLabels:
@@ -218,5 +220,58 @@ struct SavedSearches: View {
             do { try await model.saveSearch(name: name, filter: query); self.name = "" }
             catch { model.show(error) }
         }
+    }
+}
+
+private struct RelatedConversation: View {
+    @Environment(Workspace.self) private var model
+    @State private var messages: [MailMessage]?
+    @State private var failed = false
+    @State private var attempt = 0
+
+    var body: some View {
+        Group {
+            if let thread = model.relatedThread, let visit = thread.visit,
+               visit == model.contactVisit(for: visit.key) {
+                Group {
+                    if let messages, let latest = messages.first {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 18) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(verbatim: latest.subject.isEmpty ? "(No subject)" : latest.subject)
+                                        .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                                    Text(verbatim: visit.account.email).font(.callout).foregroundStyle(MailColor.muted)
+                                }
+                                ForEach(messages) { record in
+                                    Divider()
+                                    MessageCard(record: record, reviewsLinks: true)
+                                }
+                            }.padding(22)
+                        }
+                        .accessibilityIdentifier("contact.conversation")
+                    } else if failed {
+                        Button("Retry opening conversation") { attempt += 1 }
+                    } else if messages == nil {
+                        ProgressView("Opening conversation")
+                    } else {
+                        unavailable
+                    }
+                }
+                .task(id: attempt) {
+                    failed = false
+                    do { messages = try await model.relatedMessages(thread) }
+                    catch { if !Task.isCancelled { failed = true } }
+                }
+            } else {
+                unavailable
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 560, idealWidth: 680, minHeight: 360, idealHeight: 520)
+        #endif
+    }
+
+    private var unavailable: some View {
+        ContentUnavailableView("Conversation unavailable", systemImage: "envelope")
     }
 }

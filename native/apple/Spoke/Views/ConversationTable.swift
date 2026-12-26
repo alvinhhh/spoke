@@ -2,14 +2,16 @@ import SwiftUI
 
 extension MailRow {
     var day: Date { Calendar.current.startOfDay(for: date) }
-    var dayName: String {
+    var dayName: String { dayName(locale: .autoupdatingCurrent) }
+
+    func dayName(locale: Locale) -> String {
         let c = Calendar.current
         if c.isDateInToday(date) { return "Today" }
         if c.isDateInYesterday(date) { return "Yesterday" }
         if c.isDate(date, equalTo: Date(), toGranularity: .year) {
-            return date.formatted(.dateTime.weekday(.wide).month(.abbreviated).day())
+            return date.formatted(.dateTime.locale(locale).weekday(.wide).month(.abbreviated).day())
         }
-        return date.formatted(.dateTime.year().month(.abbreviated).day())
+        return date.formatted(.dateTime.locale(locale).year().month(.abbreviated).day())
     }
 }
 
@@ -19,7 +21,8 @@ struct InboxDateGroup: Identifiable {
     let id: Date
     let rows: ArraySlice<MailRow>
 
-    static func group(_ rows: [MailRow], calendar: Calendar = .current) -> [Self] {
+    static func group(_ rows: [MailRow], calendar: Calendar = .current, now: Date = Date()) -> [Self] {
+        if rows.first?.followUp != nil { return followUps(rows, calendar: calendar, now: now) }
         var groups = [Self]()
         var start = rows.startIndex
         while start < rows.endIndex {
@@ -36,8 +39,9 @@ struct InboxDateGroup: Identifiable {
 struct InboxDay: View {
     let row: MailRow
     let first: Bool
+    let now: Date
     var body: some View {
-        Text(row.dayName)
+        Text(row.followUp?.dayName(at: now) ?? row.dayName)
             #if os(macOS)
             .font(.system(size: 12, weight: .medium)).padding(.top, first ? 18 : 26).padding(.bottom, 9)
             #else
@@ -127,6 +131,27 @@ extension MailAccount {
         return sample ? "\(shortName), \(email)" : email
     }
 
+    /// Use the account menu's number when a letter alone would be ambiguous.
+    /// Compute these once per account change, never while scrolling.
+    static func inboxMarks(_ accounts: [MailAccount]) -> [String: String] {
+        guard accounts.count > 1 else { return [:] }
+        let labels = inboxLabels(accounts)
+        let initials = labels.compactMapValues { label -> String? in
+            guard let letter = label.first(where: { $0.isLetter }) else { return nil }
+            return String(letter.uppercased().prefix(1))
+        }
+        let groups = Dictionary(grouping: initials.values, by: { $0 })
+        var marks = [String: String]()
+        for (index, account) in accounts.enumerated() {
+            if let letter = initials[account.id], groups[letter]?.count == 1 {
+                marks[account.id] = letter
+            } else {
+                marks[account.id] = String(index + 1)
+            }
+        }
+        return marks
+    }
+
     static func inboxLabels(_ accounts: [MailAccount]) -> [String: String] {
         let parsed = accounts.compactMap { account -> (id: String, local: String, domain: String)? in
             guard !account.sample, let at = account.email.lastIndex(of: "@") else { return nil }
@@ -154,6 +179,7 @@ struct ConversationTable: View {
     @Environment(Workspace.self) private var model
     @Environment(\.locale) private var locale
     let compact: Bool
+    @State private var now = Date()
     static let headingHeight: CGFloat = 27
 
     var body: some View {
@@ -164,10 +190,11 @@ struct ConversationTable: View {
                     .font(.title3).foregroundStyle(MailColor.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                InboxViewport(model: model, compact: compact, locale: locale)
+                InboxViewport(model: model, compact: compact, locale: locale, now: now)
             }
             if model.selecting || !model.marked.isEmpty { SelectionTools() }
         }
+        .followUpClock(model.rows, now: $now)
     }
 }
 
@@ -184,15 +211,17 @@ private struct InboxViewport: NSViewRepresentable {
     let selecting, more, compact, editingSearch: Bool
     let query: String
     let locale: Locale
+    let now: Date
     #if SPOKE_BENCHMARK
     let victim: MailKey?
     #endif
     @Environment(\.isEnabled) var enabled
 
-    init(model: Workspace, compact: Bool, locale: Locale) {
+    init(model: Workspace, compact: Bool, locale: Locale, now: Date) {
         self.model = model
         self.compact = compact
         self.locale = locale
+        self.now = now
         rows = model.rows
         accounts = model.accounts
         accountId = model.accountId
@@ -225,18 +254,17 @@ private struct InboxViewport: NSViewRepresentable {
 struct InboxLayout {
     let days: [InboxDateGroup]
     let count: Int
-    let rowHeight, heading, pinnedHeight: CGFloat
+    let rowHeight: CGFloat
+    let heading = ConversationTable.headingHeight
     // Ordinary mail keeps its fixed-height path. Only search results that
     // need a comparison add two lines to the running height.
     static let comparisonHeight: CGFloat = 38
     private let extras: [CGFloat]
 
-    init(days: [InboxDateGroup], compact: Bool, marginDates: Bool) {
+    init(days: [InboxDateGroup], compact: Bool) {
         self.days = days
         count = days.last?.rows.endIndex ?? 0
         rowHeight = compact ? 27 : 32
-        heading = marginDates ? 14 : ConversationTable.headingHeight
-        pinnedHeight = marginDates ? 0 : heading
         var offsets = [CGFloat]()
         var total: CGFloat = 0
         for group in days {
@@ -290,7 +318,7 @@ struct InboxLayout {
         }
         // The full-width heading obscures the rows beneath it. Keep partially
         // visible rows, but leave covered buttons out of the focus and AX trees.
-        let visibleTop = min(rect.maxY, rect.minY + pinnedHeight)
+        let visibleTop = min(rect.maxY, rect.minY + heading)
         if extras.isEmpty {
             return clamp(floor((visibleTop - top) / rowHeight))..<clamp(ceil((rect.maxY - top) / rowHeight))
         }
@@ -310,12 +338,12 @@ struct InboxLayout {
 
     /// Preserve the first surviving conversation's position. A reader at the
     /// top should see incoming mail immediately. A scrolled reader should not
-    /// lose their place when a day moves into or out of the date margin.
+    /// lose their place when the density or search results change.
     func anchoredTop(from old: InboxLayout, in rect: CGRect) -> CGFloat? {
         guard rect.minY > 0 else { return nil }
         var offsets = [MailKey: CGFloat]()
         func adjusted(_ y: CGFloat, at index: Int) -> CGFloat {
-            pinnedHeight + (y < 0 ? y * height(of: index) : y)
+            heading + (y < 0 ? y * height(of: index) : y)
         }
         var day = old.day(at: rect.minY)
         while day < old.days.count && old.start(day) < rect.maxY {
@@ -323,7 +351,7 @@ struct InboxLayout {
                 let key = old.days[day].rows[index].id
                 // Measure from the unobscured edge so repeated width changes
                 // cannot bring another row into view and move the anchor.
-                let y = old.origin(of: index, day: day) - rect.minY - old.pinnedHeight
+                let y = old.origin(of: index, day: day) - rect.minY - old.heading
                 let offset = y < 0 ? y / old.height(of: index) : y
                 // Most updates leave the first visible row at the same index.
                 if offsets.isEmpty, days.indices.contains(day), days[day].rows.indices.contains(index),
@@ -373,8 +401,8 @@ private final class InboxScroll: NSScrollView {
     private let document = InboxDocument(frame: .zero)
     private var page: InboxViewport?
     private var displayed: InboxViewport?
-    private var columns: InboxColumns?
-    private var labels = [String: String]()
+    private var columns: InboxListColumns?
+    private var marks = [String: String]()
     private var displayedLayout: InboxLayout?
     private var rows = [MailKey: InboxRow]()
     private var headings = [Date: NSHostingView<DayHeading>]()
@@ -424,19 +452,19 @@ private final class InboxScroll: NSScrollView {
         let width = contentView.bounds.width
         let previous = displayed
         let accountsChanged = previous?.accounts != page.accounts || previous?.accountId != page.accountId
-        if accountsChanged { labels = MailAccount.inboxLabels(page.accounts) }
+        if accountsChanged { marks = page.accountId == nil ? MailAccount.inboxMarks(page.accounts) : [:] }
         if accountsChanged || document.frame.width != width || previous?.locale != page.locale {
-            columns = InboxColumns(width: width, locale: page.locale, unified: page.accountId == nil ? page.accounts : [])
+            columns = InboxListColumns(width: width, locale: page.locale, accountCount: marks.count)
         }
         guard let columns else { return }
-        let rowsChanged = previous?.rows != page.rows
+        // Only follow-ups advance the clock. It can move rows between their groups.
+        let rowsChanged = previous?.rows != page.rows || previous?.now != page.now
         let layout: InboxLayout
-        if !rowsChanged, previous?.compact == page.compact, let old = displayedLayout,
-           (old.pinnedHeight == 0) == columns.marginDates {
+        if !rowsChanged, previous?.compact == page.compact, let old = displayedLayout {
             layout = old
         } else {
-            let days = rowsChanged ? InboxDateGroup.group(page.rows) : displayedLayout?.days ?? []
-            layout = InboxLayout(days: days, compact: page.compact, marginDates: columns.marginDates)
+            let days = rowsChanged ? InboxDateGroup.group(page.rows, now: page.now) : displayedLayout?.days ?? []
+            layout = InboxLayout(days: days, compact: page.compact)
         }
         let priorBounds = renderedBounds ?? contentView.bounds
         let footerHeight: CGFloat = page.more ? 68 : 0
@@ -449,18 +477,18 @@ private final class InboxScroll: NSScrollView {
                   let selection = page.selection, let index = page.rows.firstIndex(where: { $0.id == selection }) {
             reveal = layout.reveal(index, in: contentView.bounds)
         } else if let old = displayedLayout, previous?.accountId == page.accountId,
-                  rowsChanged || old.heading != layout.heading || old.rowHeight != layout.rowHeight {
+                  rowsChanged || old.rowHeight != layout.rowHeight {
             reveal = layout.anchoredTop(from: old, in: priorBounds)
             // Keep new arrivals in sight at the top. Otherwise move the anchor
             // only as far as needed to keep a fully visible selection in view.
             if priorBounds.minY > 0 || previous?.rows.first?.id == page.rows.first?.id,
                let selection = page.selection, let frame = rows[selection]?.frame,
-               frame.minY >= priorBounds.minY + old.pinnedHeight, frame.maxY <= priorBounds.maxY,
+               frame.minY >= priorBounds.minY + old.heading, frame.maxY <= priorBounds.maxY,
                let index = page.rows.firstIndex(where: { $0.id == selection }),
                let day = layout.days.firstIndex(where: { $0.rows.indices.contains(index) }) {
                 let y = layout.origin(of: index, day: day)
                 let bottom = y + layout.height(of: index) - contentView.bounds.height
-                reveal = min(y - layout.pinnedHeight, max(reveal ?? priorBounds.minY, bottom))
+                reveal = min(y - layout.heading, max(reveal ?? priorBounds.minY, bottom))
             }
         }
         if let reveal {
@@ -474,7 +502,7 @@ private final class InboxScroll: NSScrollView {
         render(page, layout: layout, columns: columns, rect: rect, footerHeight: footerHeight)
     }
 
-    private func render(_ page: InboxViewport, layout: InboxLayout, columns: InboxColumns,
+    private func render(_ page: InboxViewport, layout: InboxLayout, columns: InboxListColumns,
                         rect: CGRect, footerHeight: CGFloat) {
         let width = rect.width
         let days = layout.days
@@ -483,7 +511,7 @@ private final class InboxScroll: NSScrollView {
         var pointer: NSPoint?
         if let window, window.isVisible, NSApp.isActive {
             let point = document.convert(window.mouseLocationOutsideOfEventStream, from: nil)
-            if rect.contains(point), point.y >= rect.minY + layout.pinnedHeight { pointer = point }
+            if rect.contains(point), point.y >= rect.minY + layout.heading { pointer = point }
         }
         var sections = [(day: Int, range: Range<Int>)]()
         var day = layout.day(at: rect.minY)
@@ -501,14 +529,13 @@ private final class InboxScroll: NSScrollView {
         for (day, range) in sections {
             let group = days[day]
             guard let first = group.rows.first else { continue }
-            let title = DayHeading(row: first, columns: columns, locale: page.locale)
+            let title = DayHeading(row: first, leading: columns.leading + 12, trailing: columns.trailing,
+                                   locale: page.locale, now: page.now)
             let header = headings[group.id] ?? NSHostingView(rootView: title)
             if header.rootView != title { header.rootView = title }
             if header.superview == nil { header.sizingOptions = [] }
-            let height = columns.marginDates ? layout.rowHeight : layout.heading
-            let y = max(rect.minY, layout.start(day)) + (columns.marginDates ? layout.heading : 0)
-            let frame = CGRect(x: 0, y: min(y, layout.start(day + 1) - height),
-                               width: columns.marginDates ? columns.time - 6 : width, height: height)
+            let y = min(max(rect.minY, layout.start(day)), layout.start(day + 1) - layout.heading)
+            let frame = CGRect(x: 0, y: y, width: width, height: layout.heading)
             if header.frame != frame { header.frame = frame }
             headings[group.id] = header
             order.append(header)
@@ -518,9 +545,10 @@ private final class InboxScroll: NSScrollView {
                 let view = rows[row.id] ?? spare.popLast() ?? InboxRow(frame: .zero)
                 let frame = NSRect(x: 0, y: layout.origin(of: index, day: day), width: width, height: layout.height(of: index))
                 if view.frame != frame { view.frame = frame }
-                view.show(TableEntry(model: page.model, row: row, columns: columns,
+                view.show(TableEntry(model: page.model, row: row, due: row.followUp?.isDue(at: page.now) == true,
+                                     columns: columns,
                                      account: page.accounts.first { $0.id == row.accountId },
-                                     label: columns.accountWidth > 0 ? labels[row.accountId] : nil,
+                                     accountMark: marks[row.accountId],
                                      selecting: page.selecting, selected: !page.selecting && page.selection == row.id,
                                      marked: page.marked.contains(row.id), enabled: page.enabled,
                                      focused: page.selection == row.id && !page.editingSearch),
@@ -566,37 +594,23 @@ private struct InboxFooter: View {
 
 private struct DayHeading: View, Equatable {
     let row: MailRow
-    let columns: InboxColumns
+    let leading, trailing: CGFloat
     let locale: Locale
+    let now: Date
 
     var body: some View {
-        if columns.marginDates {
-            let calendar = Calendar.current
-            let label = if calendar.isDateInToday(row.date) || calendar.isDateInYesterday(row.date) {
-                row.dayName
-            } else if calendar.isDate(row.date, equalTo: Date(), toGranularity: .year) {
-                row.date.formatted(.dateTime.locale(locale).month(.abbreviated).day())
-            } else {
-                row.date.formatted(.dateTime.locale(locale).year(.twoDigits).month(.twoDigits).day(.twoDigits))
-            }
-            Text(label)
+        HStack(spacing: 10) {
+            Text(row.followUp?.dayName(at: now, locale: locale) ?? row.dayName(locale: locale))
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(MailColor.secondary)
-                .lineLimit(1).minimumScaleFactor(0.85)
-                .frame(width: columns.time - columns.dateInset - 6, alignment: .leading)
-                .padding(.leading, columns.dateInset)
-                .accessibilityLabel(row.dayName).accessibilityAddTraits(.isHeader)
-                .allowsHitTesting(false)
-        } else {
-            Text(row.dayName)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(MailColor.secondary)
+                .lineLimit(1).layoutPriority(1)
                 .accessibilityAddTraits(.isHeader)
-                .padding(.leading, columns.time + columns.clock.textInset)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(maxHeight: .infinity)
-                .background(MailColor.paper)
+            Spacer(minLength: 0)
         }
+        .padding(.top, 5)
+        .padding(.leading, leading).padding(.trailing, trailing)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(MailColor.paper)
     }
 }
 
@@ -604,23 +618,24 @@ private struct DayHeading: View, Equatable {
 private struct TableEntry {
     let model: Workspace
     let row: MailRow
-    let columns: InboxColumns
+    let due: Bool
+    let columns: InboxListColumns
     let account: MailAccount?
-    let label: String?
-    private var clock: ConversationLine.ClockColumn { columns.clock }
+    let accountMark: String?
     let selecting, selected, marked, enabled, focused: Bool
 
     func matches(_ other: Self) -> Bool {
         model === other.model && selected == other.selected && focused == other.focused && marked == other.marked
-            && selecting == other.selecting && enabled == other.enabled && label == other.label
-            && columns == other.columns && account == other.account && row == other.row
+            && selecting == other.selecting && enabled == other.enabled && accountMark == other.accountMark
+            && columns == other.columns && account == other.account && row == other.row && due == other.due
     }
 
     private var rowTitle: String {
         let subject = row.subject.isEmpty ? "(No subject)" : row.subject
         let compare = row.searchMatch?.showsLatest(in: row) == true
-        let latest = compare ? "Latest message, " + row.date.formatted() + ", " + row.preview : row.date.formatted()
-        return [row.sender, subject, account?.inboxAccessibilityName ?? "", latest, row.searchMatch?.spoken ?? ""]
+        let latest = compare ? "Latest message, " + row.date.formatted() + ", " + row.preview
+            : row.followUp?.status(due: due) ?? row.date.formatted()
+        return [row.listName, subject, account?.inboxAccessibilityName ?? "", latest, row.searchMatch?.spoken ?? ""]
             .filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
@@ -635,11 +650,10 @@ private struct TableEntry {
     }
 
     func line(tools: Bool, checkbox: Bool) -> ConversationLine {
-        ConversationLine(content: .init(row: row, clock: clock, time: row.date.formatted(clock.format),
-                                        account: label, senderWidth: columns.senderWidth,
-                                        accountWidth: columns.accountWidth, showTools: tools, showCheckbox: checkbox,
-                                        graphAccount: account?.provider == .graph),
-                         title: rowTitle, status: rowStatus, help: account?.email ?? row.sender,
+        ConversationLine(content: .init(row: row, columns: columns, time: row.listDate.formatted(columns.clock.format),
+                                        account: accountMark, showTools: tools, showCheckbox: checkbox,
+                                        graphAccount: account?.provider == .graph, due: due),
+                         title: rowTitle, status: rowStatus, help: account?.inboxAccessibilityName ?? row.sender,
                          selected: selected, marked: marked, open: open, mark: mark,
                          run: { $0.run(row, in: model) })
     }
@@ -702,10 +716,10 @@ private struct InboxControls: View {
             Button(action: entry.mark) {
                 Image(systemName: marked ? "checkmark.square.fill" : "square")
                     .font(.system(size: 13)).foregroundStyle(marked ? MailColor.focus : MailColor.secondary)
-                    .frame(width: 26).frame(maxHeight: .infinity).contentShape(Rectangle())
+                    .frame(width: InboxListColumns.checkboxWidth).frame(maxHeight: .infinity).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).accessibilityLabel((marked ? "Deselect " : "Select ") + row.sender)
-            .padding(.leading, entry.columns.clock.checkbox).frame(maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(.plain).accessibilityLabel((marked ? "Deselect " : "Select ") + row.listName)
+            .frame(maxWidth: .infinity, alignment: .leading)
             if tools {
                 HStack(spacing: 0) {
                     tool(.read, row.unread ? "Mark read" : "Mark unread")
@@ -723,7 +737,7 @@ private struct InboxControls: View {
     private func tool(_ action: SwipeCommand, _ label: String) -> some View {
         Button { action.run(row, in: entry.model) } label: {
             Image(systemName: action.icon(row)).font(.system(size: 13))
-                .frame(width: InboxColumns.toolWidth, height: 27).contentShape(Rectangle())
+                .frame(width: InboxListColumns.toolWidth, height: 27).contentShape(Rectangle())
         }.buttonStyle(QuietButton()).accessibilityLabel(label).help(label)
     }
 }
@@ -765,8 +779,7 @@ private final class InboxRow: NSView {
         if let controls, entry.row.searchMatch?.showsLatest(in: entry.row) != true ||
             local.y >= InboxLayout.comparisonHeight {
             let x = local.x - controls.frame.minX
-            let check = entry.columns.clock.checkbox
-            if (check..<(check + 26)).contains(x) ||
+            if (0..<InboxListColumns.checkboxWidth).contains(x) ||
                 (controls.rootView.tools && entry.columns.hoverActions(in: controls.frame.width).contains(x)) {
                 return controls.hitTest(local)
             }
@@ -826,12 +839,11 @@ private final class InboxRow: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let entry, entry.selected || entry.marked else { return }
-        let inset = entry.columns.marginDates ? entry.columns.leading : 0
         NSColor(MailColor.inboxSelection).setFill()
-        NSRect(x: inset, y: 0, width: bounds.width - inset, height: bounds.height).fill()
+        bounds.fill()
         if entry.selected && entry.focused {
             NSColor(MailColor.ink).setFill()
-            NSRect(x: inset, y: 0, width: 3, height: bounds.height).fill()
+            NSRect(x: 0, y: 0, width: 3, height: bounds.height).fill()
         }
     }
 

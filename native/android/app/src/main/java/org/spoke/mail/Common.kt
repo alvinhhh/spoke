@@ -263,7 +263,8 @@ internal val CellInset = Modifier.fillMaxWidth().padding(horizontal = Edge - 12.
     }
 }
 /** One place to go to. */
-@Composable internal fun Cell(title: String, current: Boolean = false, count: Int = 0, detail: String? = null, onClick: () -> Unit) {
+@Composable internal fun Cell(title: String, current: Boolean = false, count: Int = 0, detail: String? = null,
+                              unread: InboxCount? = null, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     HStack(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).background(if (current) colors.secondaryContainer else Color.Transparent)
         .clickable(role = Role.Button, onClick = onClick).semantics { selected = current }.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 4.dp),
@@ -272,6 +273,7 @@ internal val CellInset = Modifier.fillMaxWidth().padding(horizontal = Edge - 12.
             Text(title, style = MaterialTheme.typography.bodyLarge)
             if (detail != null) Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
         }
+        if (unread != null) UnreadCount(unread)
         if (count > 0) Text("$count", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
         if (current) Icon(Icons.Outlined.Check, null, Modifier.size(20.dp))
     }

@@ -1,0 +1,92 @@
+import Foundation
+
+struct ContactVisit: Equatable, Sendable {
+    let store: ObjectIdentifier
+    let account: MailAccount
+    let key: MailKey
+    let selection: UInt64
+    let sender: String
+    let at: Int64
+    let count: Int
+}
+
+struct ContactThread: Decodable, Equatable, Sendable, Identifiable {
+    let threadId, subject: String
+    let at: Int64
+    let unread: Bool
+    var id: String { threadId }
+    var visit: ContactVisit?
+    private enum CodingKeys: String, CodingKey { case threadId, subject, at, unread }
+}
+
+struct MailContact: Decodable, Equatable, Sendable {
+    let name, email: String
+    var recent: [ContactThread]
+    let followUps: [FollowUp]
+    var visit: ContactVisit?
+    private enum CodingKeys: String, CodingKey { case name, email, recent, followUps }
+}
+
+extension Workspace {
+    func contactContext(_ key: MailKey) async throws -> MailContact? {
+        guard let engine, let visit = contactVisit(for: key), !Task.isCancelled else { return nil }
+        let request = MailRequest(op: "contactContext", accountId: key.accountId, threadId: key.threadId)
+        guard var contact: MailContact = try await engine.extensionOptionalCall(request),
+              !Task.isCancelled, visit == contactVisit(for: key) else { return nil }
+        // The wire format scopes related IDs to the request. Keep that scope
+        // even if a button outlives the selection that supplied its label.
+        contact.visit = visit
+        for index in contact.recent.indices { contact.recent[index].visit = visit }
+        return contact
+    }
+
+    func openRelated(_ thread: ContactThread, for key: MailKey) {
+        guard let visit = thread.visit, visit.key == key, !thread.threadId.isEmpty,
+              !working, canActOnContact(visit) else { return }
+        relatedThread = thread
+        sheet = .related
+    }
+
+    // A contact may have last written thousands of messages ago. Fetch only
+    // that conversation and leave the active query and scroll position alone.
+    func relatedMessages(_ thread: ContactThread) async throws -> [MailMessage] {
+        guard let engine, let visit = thread.visit, sheet == .related, relatedThread == thread,
+              contactVisit(for: visit.key) == visit else { return [] }
+        let rows: [MailMessage] = try await engine.call(.init(op: "thread", accountId: visit.key.accountId,
+                                                              threadId: thread.threadId))
+        try Task.checkCancellation()
+        guard sheet == .related, relatedThread == thread, contactVisit(for: visit.key) == visit,
+              rows.allSatisfy({ $0.accountId == visit.key.accountId && $0.threadId == thread.threadId })
+        else { return [] }
+        return rows.reversed().filter { $0.folder != "drafts" }
+    }
+
+    func writeTo(_ contact: MailContact, for key: MailKey) {
+        guard let visit = contact.visit, visit.key == key, let engine, !working, canActOnContact(visit) else { return }
+        let recipient = Recipient(contact.email)
+        guard recipient.isValid, recipient.address == contact.email else { show(MailFailure(code: "invalid")); return }
+        let account = visit.account
+        working = true
+        Task {
+            defer { working = false }
+            do {
+                guard canActOnContact(visit) else { return }
+                var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: account.id,
+                    mode: .new, sender: account.email), lane: .write)
+                guard canActOnContact(visit) else { return }
+                guard draft.accountId == account.id, draft.threadId == nil, draft.revision == 0,
+                      !draft.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      draft.to.isEmpty, draft.cc.isEmpty, draft.bcc.isEmpty else {
+                    throw MailFailure(code: "conflict")
+                }
+                draft.to = recipient.address
+                try await present(draft, existing: false, selectionAtStart: visit.selection,
+                                  expectedSender: account.email) {
+                    guard self.canActOnContact(visit) else { throw CancellationError() }
+                }
+            } catch {
+                if canActOnContact(visit) { show(error, fallback: "Couldn’t start a new message.") }
+            }
+        }
+    }
+}

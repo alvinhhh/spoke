@@ -31,7 +31,8 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val draftSenders = mutableMapOf<String, String>()
     val outbox = linkedMapOf<String, Outbox>()
     val issues = mutableMapOf<String, DeliveryIssues>()
-    val reminders = mutableListOf<Pair<String, Reminder>>()
+    val followUps = mutableMapOf<ThreadKey, List<FollowUp>>()
+    private val followUpReceipts = mutableMapOf<String, Triple<ThreadKey, List<FollowUp>, List<FollowUp>>>()
     val assisted = mutableSetOf<String>()
     /** Answers a sync of the given mailbox. */
     var sync: (String) -> SyncResult = { SyncResult(more = false, changed = 0) }
@@ -351,10 +352,37 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             JsonNull
         }
         "searches" -> json(searches[request.text("accountId")].orEmpty())
-        "reminders" -> json(reminders.filter { it.first == request.text("accountId") }.map { it.second })
-        "dismiss" -> { reminders.removeAll { it.second.draftId == request.text("draftId") }; JsonNull }
+        "followUp" -> followUp(request)
         "tracking" -> tracking.answer(request)
         else -> throw MailError("invalid")
+    }
+
+    private fun followUp(request: JsonObject): JsonElement {
+        val action = request.text("action")
+        if (action == "undo") {
+            val receipt = request.text("receipt")
+            val (key, before, after) = followUpReceipts[receipt] ?: throw MailError("conflict")
+            if (key.accountId != request.text("accountId") || followUps[key] != after) throw MailError("conflict")
+            followUpReceipts.remove(receipt)
+            followUps[key] = before
+            changed(listOf(key))
+            return json(FollowUpResult(key.threadId, "active"))
+        }
+        val key = request.thread()
+        val before = followUps[key].orEmpty()
+        if (action == "list") return json(before.sortedBy { it.due })
+        val item = before.singleOrNull { it.draftId == request.text("draftId") && it.revision == request.text("revision") }
+            ?: throw MailError("conflict")
+        val receipt = "follow-up-${++ids}"
+        val after = when (action) {
+            "dismiss" -> before - item
+            "reschedule" -> before - item + item.copy(due = request.long("due"), revision = "r$ids")
+            else -> throw MailError("invalid")
+        }
+        followUpReceipts[receipt] = Triple(key, before, after)
+        followUps[key] = after
+        changed(listOf(key))
+        return json(FollowUpResult(key.threadId, if (action == "dismiss") "dismissed" else "active", receipt))
     }
 
     private fun route(email: String): MailSettings {
@@ -404,16 +432,20 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
                 "unread" -> thread.any { it.unread }
                 "snoozed" -> asleep
                 "sent", "trash", "archive", "spam" -> thread.any { it.folder == view }
-                "reminders" -> reminders.any { it.first == key.accountId && it.second.threadId == key.threadId && it.second.due <= now() }
+                "followUps" -> !followUps[key].isNullOrEmpty()
                 else -> category == view
             }
             if (!shown || request.maybe("accountId").let { it != null && it != key.accountId }) null
             else Row(key.accountId, key.threadId, last.sender, last.subject, last.body.take(260).replace(Regex("\\s+"), " "), last.at,
                 thread.any { it.unread }, thread.any { it.starred }, thread.size, thread.any { it.attachments.isNotEmpty() },
                 category, if (key in groups) "You chose this group" else "The latest message contains a question", last.folder,
-                hasDraft = drafts.values.any { it.key == key && it.id !in outbox })
-        }.sortedByDescending { it.at }
-        return json(Page(rows.drop(offset).take(limit), rows.size > offset + limit, incomplete, offline = false, version = history.size + 1L))
+                hasDraft = drafts.values.any { it.key == key && it.id !in outbox },
+                followUp = if (view == "followUps") followUps.getValue(key).let { items ->
+                    items.minBy { it.due }.copy(count = items.size)
+                } else null)
+        }
+        val ordered = if (view == "followUps") rows.sortedBy { it.followUp!!.due } else rows.sortedByDescending { it.at }
+        return json(Page(ordered.drop(offset).take(limit), rows.size > offset + limit, incomplete, offline = false, version = history.size + 1L))
     }
 
     fun mutate(keys: List<ThreadKey>, action: JsonObject): JsonElement {

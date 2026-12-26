@@ -154,8 +154,9 @@ final class SearchMatchTests: XCTestCase {
         let width = 765, height = 36
         let row = inboxRow(preview: preview, match: match)
         let line = ConversationLine.Line(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        line.content = .init(row: row, clock: .init(locale: Locale(identifier: "en_US")), time: "09:41", account: nil,
-                             senderWidth: 125, accountWidth: 0, showTools: false, showCheckbox: false)
+        line.content = .init(row: row, columns: InboxListColumns(width: CGFloat(width), locale: Locale(identifier: "en_US"),
+                                                            accountCount: 1), time: "09:41", account: nil,
+                             showTools: false, showCheckbox: false)
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
             bytesPerRow: width * 4, bitsPerPixel: 32))

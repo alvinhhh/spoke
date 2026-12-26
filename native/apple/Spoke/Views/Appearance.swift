@@ -8,7 +8,7 @@ enum MailColor {
     static let personal = adaptive(0x7F5433, 0xE5BC94)
     static let field = adaptive(0xF4F3F0, 0x252627)
     static let fieldHint = adaptive(0x686966, 0xA6A8A7)
-    static let sidebar = adaptive(0xFBFBFC, 0x202125)
+    static let sidebar = adaptive(0xF7F7F5, 0x1F2021)
     static let inboxSelection = adaptive(0xEAE9E5, 0x343737)
     static let searchHighlight = adaptive(0xF7E6AF, 0x684E1D)
     static let selected = adaptive(0xEEEBE5, 0x303131)

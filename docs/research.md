@@ -13,6 +13,12 @@ We read individual reviews, issue discussions and a hands-on test. This is a sma
 
 Store descriptions, promotional copy and automatically generated review summaries were excluded from the user observations. The highest priority is reliable retrieval and reversible actions across mailboxes. Personalized wording is useful only after those basics work.
 
+## Desktop navigation
+
+[Slashy’s inbox views](https://help.slashy.com/features/email/inbox-views) keep mailbox navigation on the left and give each sidebar its own shortcut. [Superhuman’s Contact Pane](https://help.superhuman.com/hc/en-us/articles/46005778939789-Contact-Pane) puts recent exchanges beside the message. [Split Inbox](https://help.superhuman.com/hc/en-us/articles/46005619081101-Default-Split-Inbox) groups mail so the list stays easy to scan.
+
+In Spoke, the left side switches accounts and folders. Inbox groups sit above the list. The right side reads the selected contact’s history from the receiving mailbox. Press J between the two messages from Maya Patel in the sample. Both the older conversations and the address for a new message change with the selection. The reader can replace the list or share the middle column. Either sidebar can be hidden while reading.
+
 ## Product comparisons
 
 These are descriptions from the projects. They help identify features and setup costs. They do not measure quality, performance or market share.

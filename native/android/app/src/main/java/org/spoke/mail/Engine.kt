@@ -144,9 +144,10 @@ internal class Engine internal constructor(
     private fun JsonObjectBuilder.draft(id: String, draftId: String) { account(id); put("draftId", draftId) }
     suspend fun accounts() = request<List<Account>>("accounts")
     suspend fun sample() = request<List<Account>>("sample", edits)
+    suspend fun inboxCounts(accountId: String? = null) = request<InboxCounts>("inboxCounts") { account(accountId) }
     suspend fun list(accountId: String? = null, view: Folder = Folder.inbox, query: String = "",
                      limit: Int = 50, offset: Int = 0) = request<Page>("list") {
-        account(accountId); put("view", view.name); put("query", query)
+        account(accountId); put("view", if (view == Folder.reminders) "followUps" else view.name); put("query", query)
         put("limit", limit); put("offset", offset)
     }.also { page ->
         if (accountId != null && page.rows.any { it.accountId != accountId }) throw MailError("wrongAccount")
@@ -517,7 +518,17 @@ internal class Engine internal constructor(
     suspend fun saveSearch(id: String, name: String, query: String?) = request<Unit>("saveSearch", edits) {
         account(id); put("name", name); if (query != null) put("query", query)
     }
-    suspend fun reminders(id: String) = request<List<Reminder>>("reminders") { account(id) }
+    suspend fun followUps(key: ThreadKey) = request<List<FollowUp>>("followUp") {
+        put("action", "list"); thread(key)
+    }
+    suspend fun changeFollowUp(key: ThreadKey, item: FollowUp, due: Long?) = request<FollowUpResult>("followUp", edits) {
+        put("action", if (due == null) "dismiss" else "reschedule"); thread(key)
+        put("draftId", item.draftId); put("revision", item.revision)
+        if (due != null) put("due", due)
+    }
+    suspend fun undoFollowUp(accountId: String, receipt: String) = request<FollowUpResult>("followUp", edits) {
+        put("action", "undo"); account(accountId); put("receipt", receipt)
+    }
     suspend fun alertList() = request<AlertList>("reminderAlerts") { put("action", "list") }
     suspend fun setAlerts(accountId: String, enabled: Boolean) = request<Unit>("reminderAlerts", edits) {
         put("action", "set"); account(accountId); put("enabled", enabled)
@@ -525,5 +536,4 @@ internal class Engine internal constructor(
     suspend fun acknowledgeAlert(accountId: String, id: String, revision: String) = request<Unit>("reminderAlerts", edits) {
         put("action", "acknowledge"); account(accountId); put("id", id); put("revision", revision)
     }
-    suspend fun dismiss(id: String, draftId: String) = request<Unit>("dismiss", edits) { draft(id, draftId) }
 }

@@ -18,7 +18,11 @@ If prompted, choose **Try sample inbox** or **Open sample mail**. The two accoun
 
 On a phone, open **Revised quote for the print run** and tap **Reply**. Check that the sender is the Work address. Open the conversation from the draft to compare Maya’s second message (USD 650) with her first (USD 800). Return to the draft and close it to save your text.
 
-On a desktop, try these shortcuts from the inbox.
+On desktop, the left sidebar lists accounts and folders. Select the two messages from Maya Patel with J and K. The right sidebar shows recent conversations from Work or Personal, depending on which message is selected. Open an older message, then close it to return to the same list. On phones, open a message and choose Contact.
+
+Use Command+B and Command+period on Mac or Ctrl+B and Ctrl+period on Windows to toggle the left and right sidebars. In a narrow window, a sidebar may open over the list.
+
+Try these shortcuts from the inbox.
 
 1. Press J and K to navigate, E to archive and Z to undo. Open commands with Command+K on Mac or Ctrl+K on Windows.
 2. Press / to search all accounts for `filing renewal`. The newsletter still appears. Clear the search and return to the inbox.
@@ -27,7 +31,8 @@ On a desktop, try these shortcuts from the inbox.
 5. Close the saved reply. The thread shows **Draft**. Press R again to continue. If you changed recipients, choose whether to keep that draft or start another reply.
    When there are [multiple drafts](gallery.md#saved-drafts), choose one by its text and recipients. Check the sending address, To, Cc and Bcc before editing.
 6. Schedule a sample reply and press R again. Choose **Open Outbox** to find and cancel it.
-7. Enable local templates for Work. Try a suggestion and open the linked source. Applying it changes only the draft.
+7. Open **Follow-ups** on Mac or **Reminders** on Windows. Find **Delivery window for proofs** in Work. Move the reminder to a different time or mark it done. Press Z to undo.
+8. Enable local templates for Work. Try a suggestion and open the linked source. Applying it changes only the draft.
 
 ## Connect a mailbox
 

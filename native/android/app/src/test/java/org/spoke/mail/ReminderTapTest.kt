@@ -69,8 +69,8 @@ class ReminderTapTest {
         fake.install(sample = false)
         app.host.settings = Settings(sample = false)
         alerts(due)
-        fake.reminders += "work" to Reminder("one", "quote", NOW, "due")
-        fake.reminders += "personal" to Reminder("two", "weekend", NOW, "due")
+        fake.followUps[ThreadKey("work", "quote")] = listOf(FollowUp("one", "1", NOW))
+        fake.followUps[ThreadKey("personal", "weekend")] = listOf(FollowUp("two", "1", NOW))
         Robolectric.buildActivity(MainActivity::class.java, tap("spoke.follow-up.live.$id")).setup().use {
             ShadowLooper.idleMainLooper()
             val vm = it.get().shell().mailbox!!
@@ -79,7 +79,7 @@ class ReminderTapTest {
             assertEquals(listOf(ThreadKey("work", "quote")), vm.page!!.rows.map { row -> row.key })
             val first = fake.operations("list").first()
             assertEquals(JsonPrimitive("work"), first["accountId"])
-            assertEquals(JsonPrimitive("reminders"), first["view"])
+            assertEquals(JsonPrimitive("followUps"), first["view"])
             vm.back()
             it.recreate()
             assertEquals(Folder.inbox, it.get().shell().mailbox!!.folder)

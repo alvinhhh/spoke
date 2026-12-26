@@ -34,8 +34,34 @@ struct ReminderAlertList: Decodable, Sendable {
         }
     }
 
-    private static func isOpaque(_ value: String) -> Bool {
+    fileprivate static func isOpaque(_ value: String) -> Bool {
         value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+}
+
+/// A notification is a one-shot hint, never a mailbox address or a command to open a store.
+struct ReminderTap: Equatable, Sendable {
+    let store: ReminderAlerts.Store
+    let id: String
+    let expires: ContinuousClock.Instant
+
+    init?(action: String, identifier: String, now: ContinuousClock.Instant = .now) {
+        guard action == UNNotificationDefaultActionIdentifier,
+              let store = ReminderAlerts.Store.allCases.first(where: { identifier.hasPrefix($0.prefix) }) else { return nil }
+        let id = String(identifier.dropFirst(store.prefix.count))
+        guard ReminderAlertList.isOpaque(id) else { return nil }
+        self.store = store
+        self.id = id
+        expires = now.advanced(by: .seconds(120))
+    }
+
+    func mailbox(in list: ReminderAlertList, accounts: [MailAccount]) -> String? {
+        // An acknowledged group remains valid even though notify is now false.
+        guard list.isValid, let box = list.mailboxes.first(where: { $0.enabled && $0.id == id }),
+              !box.accountId.isEmpty else { return nil }
+        let matches = accounts.filter { $0.id == box.accountId }
+        guard matches.count == 1, matches.first?.sample == (store == .sample) else { return nil }
+        return box.accountId
     }
 }
 
@@ -117,7 +143,7 @@ struct AlertSync {
 @MainActor @Observable
 final class ReminderAlerts {
     /// Stores share one notification center, so each only touches alerts with its own prefix.
-    enum Store: String {
+    enum Store: String, CaseIterable {
         case mail, development, sample
 
         static var current: Store? {
@@ -347,6 +373,22 @@ final class ReminderAlerts {
         return list
     }
 
+    func mailbox(for tap: ReminderTap, accounts: [MailAccount]) async -> String? {
+        // Queue behind dismissals and reschedules. Never trust the posting cache.
+        guard tap.store.prefix == prefix else { return nil }
+        // Activation also starts a refresh. Re-read once if it crossed this lookup.
+        for _ in 0..<2 {
+            let start = epoch
+            guard !closed, !Task.isCancelled, tap.expires > .now,
+                  let list = try? await snapshot(on: .write), !closed else { return nil }
+            guard start == epoch else { continue }
+            guard let account = tap.mailbox(in: list, accounts: accounts),
+                  !leaving.contains(account), choices[account]?.on != false else { return nil }
+            return account
+        }
+        return nil
+    }
+
     /// Returns true if the list went out of date on the way.
     private func pass() async throws -> Bool {
         let start = epoch
@@ -445,6 +487,9 @@ final class ReminderAlerts {
 
 @MainActor
 final class SystemAlertCenter: NSObject, AlertCenter, UNUserNotificationCenterDelegate {
+    // The system holds its delegate weakly, including before the first window appears.
+    static let shared = SystemAlertCenter()
+    weak var workspace: Workspace?
     nonisolated static let namespace = "org.spoke.followup."
     private let center = UNUserNotificationCenter.current()
 
@@ -491,6 +536,11 @@ final class SystemAlertCenter: NSObject, AlertCenter, UNUserNotificationCenterDe
     func withdraw(_ identifiers: [String]) {
         center.removePendingNotificationRequests(withIdentifiers: identifiers)
         center.removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        guard let tap = ReminderTap(action: response.actionIdentifier, identifier: response.notification.request.identifier) else { return }
+        await MainActor.run { workspace?.receiveReminderTap(tap) }
     }
 
     // Without this the system stays silent while Spoke is in front.

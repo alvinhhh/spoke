@@ -2,7 +2,17 @@
 
 An unpackaged x64 WinUI 3 app on .NET 11. The interface is C# with native Windows controls. The shared Rust library owns mail state and provider operations.
 
-A [Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/51791565709/job/160113896938) built the MSVC engine and ZIP, passed 132 contract and 162 native checks, opened the corrected quote and restored sample selection after a restart. The portable benchmark checks and unsigned MSIX packaging test passed. Notification delivery, saved-account credentials, accessibility and installation still need an interactive Windows PC.
+## Run from source
+
+Open an x64 Visual Studio developer shell with the C++ build tools, Windows SDK, Rust MSVC, Perl, PowerShell 7.4 or later and .NET 11. From the repository root, run
+
+```powershell
+pwsh -NoProfile -File native/windows/run.ps1
+```
+
+This builds the engine and opens a self-contained app. Add `-BuildOnly` to print the executable path without starting it. Close Spoke before rebuilding. To make a ZIP with the full package checks, use the commands below.
+
+A [Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/51996547375/job/160766623647) built the MSVC engine and ZIP, passed 244 contract and 284 native checks, opened the corrected quote and restored sample selection after a restart. Notification delivery, saved-account credentials, accessibility and installation still need an interactive Windows PC.
 
 ## Build the package
 

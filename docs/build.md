@@ -7,12 +7,10 @@
 On an Apple silicon Mac, install Rust with rustup, Xcode with command line tools, and XcodeGen. The initial build downloads open-source dependencies. From the repository root, run
 
 ```sh
-scripts/build-rust.sh macos
-SPOKE_SAMPLE=1 scripts/build-apple.sh macos Release
-open target/apple-sample-Release/Build/Products/Release/Spoke.app
+scripts/run-macos.sh --sample
 ```
 
-This sample uses a temporary mailbox and skips Keychain. Quitting resets the sample, including its drafts. When you launch the ordinary Mac development build, choose **Try sample inbox** for the same temporary store or **Open saved mail** to use the login Keychain and keep drafts between launches. Rebuilding an ad hoc signed copy can cause macOS to ask for access again.
+This sample uses a temporary mailbox and skips Keychain. Quitting resets the sample, including its drafts. Run `scripts/run-macos.sh --build-only` to build the ordinary app and print its path, or `scripts/run-macos.sh` to launch it. In the ordinary build, choose **Try sample inbox** for the same temporary store or **Open saved mail** to use the login Keychain and keep drafts between launches. Rebuilding an ad hoc signed copy can cause macOS to ask for access again.
 
 ## Sample walkthrough
 
@@ -27,6 +25,7 @@ On a desktop, try these shortcuts from the inbox.
 3. Search for `800`. Open **Revised quote for the print run** and find the matching price above the USD 650 correction. On Mac, press Option+Command+Down to jump to the latest message. Press R and check the Work address. On Mac, type below the message or press Shift+Command+E to expand or collapse the editor.
 4. Choose **Show original** (Shift+Command+O on Mac, Ctrl+Shift+O on Windows) to check the price or save `print-quote.txt`. Saving the file leaves it out of the reply. **Review conversation** on Mac and **Show conversation** on Windows show earlier messages on this device.
 5. Close the saved reply. The thread shows **Draft**. Press R again to continue. If you changed recipients, choose whether to keep that draft or start another reply.
+   When there are [multiple drafts](gallery.md#saved-drafts), choose one by its text and recipients. Check the sending address, To, Cc and Bcc before editing.
 6. Schedule a sample reply and press R again. Choose **Open Outbox** to find and cancel it.
 7. Enable local templates for Work. Try a suggestion and open the linked source. Applying it changes only the draft.
 
@@ -46,7 +45,7 @@ Build on macOS or Linux with JDK 21, SDK 36, NDK 28.2.13676358 and cargo-ndk. Se
 
 ## Windows
 
-The Windows app uses .NET 11 and WinUI 3. On an x64 Visual Studio developer shell with the MSVC Rust toolchain, Perl and the Windows SDK, run `pwsh -NoProfile -File native/windows/build-engine.ps1`. Follow the [Windows instructions](../native/windows/README.md) to package with the matching DLL. For MSIX packaging and signing, see [Windows installation](windows-installation.md).
+The Windows app uses .NET 11 and WinUI 3. With an x64 Visual Studio developer shell, the MSVC Rust toolchain, Perl, the Windows SDK and PowerShell 7.4 or later, run `pwsh -NoProfile -File native/windows/run.ps1`. Append `-BuildOnly` to skip launch. Follow the [Windows instructions](../native/windows/README.md) to package with the matching DLL. For MSIX packaging and signing, see [Windows installation](windows-installation.md).
 
 ## Check a checkout
 

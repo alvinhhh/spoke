@@ -654,16 +654,14 @@ internal class Mailbox(
                 try {
                     val view = draftView
                     val id = view?.accountId
-                    val nextDrafts = engine.draftRows(id, includePreview = view != null)
-                    val nextOutbox = engine.outbox()
-                    val nextIssues = accounts.associate { it.id to engine.deliveryIssues(it.id) }
+                    val overview = engine.mailboxOverview(id, includePreview = view != null)
                     ensureActive()
                     if (boxesChanged) continue
                     // A filtered read leaves the counts for other mailboxes intact.
-                    drafts = if (id == null) nextDrafts else
-                        (nextDrafts + drafts.filter { it.accountId != id }).sortedByDescending { it.updated }
-                    outbox = nextOutbox
-                    issues = nextIssues
+                    drafts = if (id == null) overview.drafts else
+                        (overview.drafts + drafts.filter { it.accountId != id }).sortedByDescending { it.updated }
+                    outbox = overview.outbox
+                    issues = overview.delivery
                     boxProblem = null
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) { ensureActive(); boxProblem = e.code }

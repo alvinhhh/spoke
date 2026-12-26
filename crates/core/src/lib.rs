@@ -14,6 +14,7 @@ mod endpoint;
 mod handoff;
 mod oauth;
 mod online;
+mod overview;
 mod pairing;
 mod request;
 mod sample;
@@ -779,37 +780,35 @@ impl Engine {
                 state.draft_changed(&recovered);
                 return value(&recovered);
             }
+            MailboxOverview {
+                account_id,
+                draft_account_id,
+                include_preview,
+                limit,
+                offset,
+            } => {
+                return value(&state.overview(
+                    account_id.as_deref(),
+                    draft_account_id.as_deref(),
+                    include_preview,
+                    limit,
+                    offset,
+                    &cancel,
+                )?);
+            }
             DraftRows {
                 account_id,
                 include_preview,
                 limit,
                 offset,
             } => {
-                let limit = limit.unwrap_or(100);
-                let offset = offset.unwrap_or(0);
-                if !(1..=200).contains(&limit) || offset > 10_000 {
-                    return Err(Error::Invalid);
-                }
-                let mut rows = vec![];
-                for m in state.boxes(account_id.as_deref())? {
-                    rows.extend(m.draft_rows(offset + limit + 1)?);
-                    check(&cancel)?;
-                }
-                rows.sort_unstable_by(|a, b| {
-                    b.updated
-                        .cmp(&a.updated)
-                        .then_with(|| a.account_id.cmp(&b.account_id))
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-                let n = rows.len();
-                let window = &mut rows[offset.min(n)..(offset + limit).min(n)];
-                if include_preview {
-                    for row in window.iter_mut() {
-                        check(&cancel)?;
-                        row.preview = state.store.mailbox(&row.account_id)?.draft_preview(row)?;
-                    }
-                }
-                return Ok(json!({"rows":window,"more":n>offset+limit}));
+                return value(&state.draft_page(
+                    account_id.as_deref(),
+                    include_preview,
+                    limit,
+                    offset,
+                    &cancel,
+                )?);
             }
             OpenDraft {
                 account_id,
@@ -837,10 +836,10 @@ impl Engine {
                 );
             }
             DeliveryIssues { account_id } => {
-                let m = state.store.mailbox(&account_id)?;
-                return Ok(
-                    json!({"drafts":m.draft_troubles()?,"uncertain":m.uncertain_sends()?,"earlier":m.earlier_sends()?}),
-                );
+                return value(&overview::DeliveryIssues::read(
+                    state.store.mailbox(&account_id)?,
+                    &cancel,
+                )?);
             }
             Abandon {
                 account_id,

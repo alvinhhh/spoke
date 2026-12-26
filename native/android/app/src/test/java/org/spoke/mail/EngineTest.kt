@@ -405,6 +405,44 @@ class EngineTest {
         engine.close()
     }
 
+    @Test fun overviewPagesOnlyTheSelectedDraftsAndKeepsOtherAccountsDeliveryWarnings() = runBlocking {
+        val fake = FakeEngine().install()
+        val engine = Engine(fake, 1)
+        repeat(401) { fake.drafts["d$it"] = Draft("d$it", "work", body = "Line\n$it", revision = 1) }
+        fake.drafts["home"] = Draft("home", "personal", body = "Home", revision = 1)
+        val queued = Outbox("personal", "sent", "Subject", NOW, "uncertain", "ticket")
+        fake.outbox["sent"] = queued
+        val issues = DeliveryIssues(emptyList(), listOf(UncertainSend("personal", "sent", "id", false)), emptyList())
+        fake.issues["personal"] = issues
+        val view = engine.mailboxOverview("work", includePreview = true)
+        assertEquals((400 downTo 0).map { "Line $it" }, view.drafts.map { it.preview })
+        assertEquals(listOf(queued), view.outbox)
+        assertEquals(issues, view.delivery["personal"])
+        val first = fake.operations("mailboxOverview").single()
+        assertFalse("accountId" in first)
+        assertEquals(JsonPrimitive("work"), first["draftAccountId"])
+        val rest = fake.operations("draftRows")
+        assertEquals(listOf(200, 400), rest.map { it.getValue("offset").jsonPrimitive.int })
+        assertTrue(rest.all { it["accountId"] == JsonPrimitive("work") })
+        assertTrue(fake.calls.all { it["limit"] == JsonPrimitive(200) && it["includePreview"] == JsonPrimitive(true) })
+        assertEquals(3, fake.calls.size)
+        engine.close()
+    }
+
+    @Test fun overviewRejectsMismatchedAccountsAndStripsUnrequestedPreviews() = runBlocking {
+        val row = DraftRow("d", "work", 5, "Subject", "Pat", false, "Private")
+        var issues = DeliveryIssues(emptyList(), emptyList(), emptyList())
+        val engine = Engine(Fake {
+            val overview = MailboxOverview(DraftPage(listOf(row), false), mapOf("work" to issues), emptyList())
+            ok(Json.encodeToJsonElement(overview).toString())
+        }, 1)
+        assertNull(engine.mailboxOverview().drafts.single().preview)
+        assertEquals("wrongAccount", runCatching { engine.mailboxOverview("personal", true) }.exceptionOrNull()?.code)
+        issues = issues.copy(uncertain = listOf(UncertainSend("personal", "d", "id", false)))
+        assertEquals("wrongAccount", runCatching { engine.mailboxOverview() }.exceptionOrNull()?.code)
+        engine.close()
+    }
+
     @Test fun staleSearchCannotPublishAfterCancellation() = runBlocking {
         val release = CountDownLatch(1)
         val fake = Fake { request ->

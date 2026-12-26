@@ -168,3 +168,75 @@ fn draft_pages_omit_body_and_files_and_refuse_queued_edits() {
     assert!(call(open).is_err());
     assert_eq!(call(json!({"op":"draftRows"})).unwrap()["rows"], json!([]));
 }
+
+#[test]
+fn mailbox_overview_keeps_pages_and_delivery_state_in_their_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let run = |input| call(&app, input).unwrap();
+    run(json!({"op":"sample"}));
+    for account in ["work", "personal"] {
+        run(json!({"op":"saveSearch","accountId":account,"name":"Saved","query":account}));
+        let mut draft = run(json!({"op":"compose","mode":"new","accountId":account}));
+        draft["body"] = json!(format!("{account} unsent text"));
+        draft["to"] = json!("test@example.org");
+        draft["subject"] = json!(format!("{account} subject"));
+        draft["revision"] = json!(1);
+        run(json!({"op":"save","draft":draft}));
+    }
+    let both = run(json!({"op":"mailboxOverview","limit":1}));
+    let next = run(json!({"op":"mailboxOverview","limit":1,"offset":1}));
+    assert_eq!(both["drafts"]["more"], true);
+    assert_eq!(next["drafts"]["more"], false);
+    assert_ne!(
+        both["drafts"]["rows"][0]["accountId"],
+        next["drafts"]["rows"][0]["accountId"]
+    );
+    assert_eq!(both["searches"], json!({}));
+    assert!(!both.to_string().contains("unsent text"));
+    assert!(!next.to_string().contains("unsent text"));
+    for account in ["work", "personal"] {
+        assert_eq!(
+            both["delivery"][account],
+            run(json!({"op":"deliveryIssues","accountId":account}))
+        );
+        let only = run(json!({"op":"mailboxOverview","accountId":account,"includePreview":true}));
+        assert_eq!(only["delivery"].as_object().unwrap().len(), 1);
+        assert_eq!(only["searches"], json!({"Saved":account}));
+        assert_eq!(
+            only["drafts"],
+            run(json!({"op":"draftRows","accountId":account,"includePreview":true}))
+        );
+        assert_eq!(
+            only["drafts"]["rows"][0]["preview"],
+            format!("{account} unsent text")
+        );
+        let narrowed =
+            run(json!({"op":"mailboxOverview","draftAccountId":account,"includePreview":true}));
+        assert_eq!(narrowed["delivery"], both["delivery"]);
+        assert_eq!(narrowed["drafts"], only["drafts"]);
+    }
+    let rows = run(json!({"op":"draftRows","accountId":"personal"}));
+    let draft =
+        run(json!({"op":"openDraft","accountId":"personal","draftId":rows["rows"][0]["id"]}));
+    run(json!({"op":"queue","draft":draft}));
+    let batch = run(json!({"op":"mailboxOverview","draftAccountId":"work"}));
+    assert_eq!(batch["outbox"], run(json!({"op":"outbox"})));
+    assert_eq!(batch["outbox"][0]["accountId"], "personal");
+    let work = run(json!({"op":"mailboxOverview","accountId":"work"}));
+    assert_eq!(work["outbox"], json!([]));
+    assert!(!work.to_string().contains("personal subject"));
+    assert_eq!(
+        call(
+            &app,
+            json!({"op":"mailboxOverview","accountId":"work","draftAccountId":"personal"})
+        ),
+        Err(Error::WrongAccount)
+    );
+    for q in [
+        json!({"op":"mailboxOverview","limit":0}),
+        json!({"op":"mailboxOverview","offset":10_001}),
+    ] {
+        assert_eq!(call(&app, q), Err(Error::Invalid));
+    }
+}

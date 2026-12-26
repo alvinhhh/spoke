@@ -160,7 +160,7 @@ struct MailPage: Decodable, Sendable {
 }
 struct MailReceipt: Decodable, Sendable { let receipt: String; let changed: Int }
 struct MailChange: Decodable, Sendable { let keys: [MailKey]; let version: UInt64; let reset: Bool }
-struct MailQueue: Decodable, Identifiable, Sendable {
+struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
     let draftId, accountId, subject, state, ticket: String
     let due: Int64
     var id: String { ticket }
@@ -169,7 +169,7 @@ struct MailQueue: Decodable, Identifiable, Sendable {
     }
     var date: Date { Date(timeIntervalSince1970: Double(due)) }
 }
-struct MailDraftRow: Decodable, Identifiable, Sendable {
+struct MailDraftRow: Decodable, Equatable, Identifiable, Sendable {
     let id, accountId, subject, to: String
     let revision, updated: Int64
     let hasAttachments: Bool
@@ -193,21 +193,38 @@ struct MailDraftRow: Decodable, Identifiable, Sendable {
         }
     }
 }
-struct DraftPage: Decodable, Sendable {
+struct DraftPage: Decodable, Equatable, Sendable {
     let rows: [MailDraftRow]
     let more: Bool
 }
-struct DeliveryIssues: Decodable, Sendable {
-    struct Problem: Decodable, Sendable {
+struct MailboxOverview: Decodable, Sendable {
+    let drafts: DraftPage
+    let outbox: [MailQueue]
+    let delivery: [String: DeliveryIssues]
+    let searches: [String: String]
+
+    func validate(scope: String?, accounts: [String], previews: Bool) throws {
+        let allowed = Set(scope.map { [$0] } ?? accounts)
+        guard allowed.isSubset(of: accounts),
+              Set(delivery.keys) == allowed,
+              delivery.allSatisfy({ id, issues in issues.uncertain.allSatisfy { $0.accountId == id } }),
+              drafts.rows.allSatisfy({ allowed.contains($0.accountId) && (previews || $0.preview == nil) }),
+              outbox.allSatisfy({ allowed.contains($0.accountId) }),
+              scope != nil || searches.isEmpty else { throw MailFailure(code: "wrongAccount") }
+    }
+}
+
+struct DeliveryIssues: Decodable, Equatable, Sendable {
+    struct Problem: Decodable, Equatable, Sendable {
         let draftId, state: String
         let retryAt: Int64
     }
-    struct Unconfirmed: Decodable, Sendable {
+    struct Unconfirmed: Decodable, Equatable, Sendable {
         let accountId, draftId, internetId, subject: String
         let attemptedAt: Int64
         let replied: Bool
     }
-    struct Earlier: Decodable, Sendable {
+    struct Earlier: Decodable, Equatable, Sendable {
         let draftId, internetId: String
         let sentAt: Int64
         let unchanged: Bool

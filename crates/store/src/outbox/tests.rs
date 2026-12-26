@@ -1192,6 +1192,29 @@ mod evidence_of_sending {
     }
 
     #[test]
+    fn cancelled_warning_scan_does_not_report_partial_success() {
+        let mut m = mailbox();
+        for id in ["one", "two", "three"] {
+            let d = reminding(id);
+            compose(&m, &d);
+            let job = pick_up(&mut m, &d, 100);
+            m.settle(&job, SendOutcome::Failed).unwrap();
+            m.cancel(id).unwrap();
+            receive(&mut m, copy(&job.internet_id, id, 111));
+        }
+        let mut checks = 0;
+        let stopped = m.earlier_sends_until(|| {
+            checks += 1;
+            checks == 3
+        });
+        assert_eq!(stopped, Err(Error::Cancelled));
+        assert_eq!(checks, 3);
+        let complete = m.earlier_sends().unwrap();
+        assert_eq!(complete.len(), 3);
+        assert!(complete.iter().all(|warning| warning.unchanged));
+    }
+
+    #[test]
     fn never_consumes_a_later_edit() {
         for outcome in [SendOutcome::Unknown, SendOutcome::Failed] {
             for proof_first in [true, false] {

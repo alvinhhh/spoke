@@ -45,6 +45,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | identity | accountId, draft | The sending address bound to this draft. Confirm it belongs to the account before enabling Send. |
 | save | draft:Draft, expectedRevision?:Long | Persisted Draft. Increment revision on every edit. |
 | recoverDraft | draft:Draft, sender:String | Save a separate unscheduled copy and return the persisted Draft. |
+| mailboxOverview | accountId?, draftAccountId?, limit?, offset?, includePreview?:Bool | {drafts:DraftPage,delivery:Map<AccountId,DeliveryIssues>,outbox:Outbox[],searches:Map<String,String>} |
 | draftRows | accountId?, limit?, offset?, includePreview?:Bool | {rows:DraftRow[],more:Bool} |
 | openDraft | accountId, draftId | Draft |
 | drafts | accountId? | Draft[] |
@@ -109,6 +110,8 @@ If `recipientsChanged` is true, obtain a decision before opening the saved reply
 A Gmail or Microsoft provider profile can return `addressChanged` for the original subject after a rename. Interactive sign-in is required to create the offer. Fetch `status` for that mailbox. If `addressChange` is present, display `previousAddress` and `newAddress` together. Only on explicit confirmation send `confirmAddress` with that same `accountId`, `previousAddress`, `newAddress` and `challenge`. The offer expires at `expiresAt`, 15 minutes after verification. Retry `syncBusy` once sync ends. A conflict needs a fresh sign-in. Reload the accounts and From addresses before reconnecting.
 
 Queued messages stop for review. Uncertain attempts remain on hold until reconciled. The old address is excluded from reply-all recipients on older correspondence. It gives no current send-as rights. For a self-copy from a previous identity with no matching Sent evidence, the composer leaves recipients empty for manual addressing. A new owner of that address receives a separate encrypted mailbox.
+
+`mailboxOverview` reads the first draft page, delivery warnings and queue together. An `accountId` restricts the entire response to that mailbox. Saved searches are empty in the unified view. Use `draftAccountId` to narrow just the drafts while reading a unified queue. The two IDs must agree when both are present. The page has the same limits and preview rules as `draftRows`. Use `draftRows` to continue paging.
 
 `draftRows` returns the draft and account IDs, revision, modification time, subject, To and flags for Cc, Bcc and attachments. For a visible Drafts page, request `includePreview: true` to add an optional one-line excerpt of up to 160 characters. Keep it out of background reads and drop it when leaving the list. No attachment contents or copied addresses are included. Use `openDraft` for the full draft and check the revision against the version displayed before acting on a row. Resolve its sender with `identity`. A `chooseSender` response requires an explicit authorized sender on a new compose call. Use `signature` to update future drafts.
 

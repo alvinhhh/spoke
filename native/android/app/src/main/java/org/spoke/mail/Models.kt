@@ -176,6 +176,10 @@ enum class Group(val title: String) {
     override fun toString() = "DraftRow(<redacted>)"
 }
 @Serializable data class DraftPage(val rows: List<DraftRow>, val more: Boolean)
+/** The first page on the wire, then all draft rows after pagination. */
+@Serializable internal class MailboxOverview<D>(
+    val drafts: D, val delivery: Map<String, DeliveryIssues>, val outbox: List<Outbox>,
+)
 /** Why the newest version of a draft is not at the provider: conflict, missing, rejected, unconfirmed or retrying. */
 @Serializable data class DraftTrouble(val draftId: String, val state: String)
 /** A send that may have been delivered. [replied] means that a recipient has answered it. */

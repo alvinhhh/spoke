@@ -1041,6 +1041,15 @@ impl Mailbox {
     }
     /// Drafts to warn about before they are sent again.
     pub fn earlier_sends(&self) -> Result<Vec<EarlierSend>> {
+        self.earlier_sends_until(|| false)
+    }
+
+    /// Do not load and fingerprint the rest of the drafts after leaving a mailbox.
+    /// An interrupted read must never stand in for the complete list of warnings.
+    pub fn earlier_sends_until(
+        &self,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<EarlierSend>> {
         let mut stmt=self.db.prepare(
             "SELECT a.draft,a.internet_id,a.sent_at,a.revision=d.revision,f.content FROM attempts a JOIN drafts d ON d.id=a.draft
              LEFT JOIN attempt_content f ON f.internet_id=a.internet_id
@@ -1055,12 +1064,18 @@ impl Mailbox {
         let mut found = Vec::new();
         let mut fingerprints = std::collections::HashMap::new();
         while let Some(row) = rows.next()? {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
             let draft_id: String = row.get(0)?;
             let unchanged = if let Some(expected) = row.get::<_, Option<String>>(4)? {
                 let actual = match fingerprints.entry(draft_id.clone()) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
                         let d = self.draft(&draft_id)?.ok_or(Error::Unavailable)?;
+                        if cancelled() {
+                            return Err(Error::Cancelled);
+                        }
                         e.insert(fingerprint::of(&d))
                     }
                 };

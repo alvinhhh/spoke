@@ -53,6 +53,28 @@ final class InboxWindowTests: XCTestCase {
         return mail
     }
 
+    func testOverviewRejectsMismatchedDeliveryKeysAndUnexpectedDraftPreviews() throws {
+        let work = DeliveryIssues(drafts: [], uncertain: [], earlier: [])
+        let foreign = DeliveryIssues(drafts: [], uncertain: [.init(
+            accountId: "personal", draftId: "same", internetId: "delayed@example.org",
+            subject: "Personal", attemptedAt: 123, replied: false
+        )], earlier: [])
+        let draft = MailDraftRow(
+            id: "same", accountId: "work", subject: "Quote", to: "maya@paper.example",
+            revision: 1, updated: 123, hasAttachments: false, hasCc: nil, hasBcc: nil, preview: "For review"
+        )
+        func read(_ issues: [String: DeliveryIssues], previews: Bool = true) throws {
+            let snapshot = MailboxOverview(drafts: .init(rows: [draft], more: false),
+                outbox: [], delivery: issues, searches: [:])
+            try snapshot.validate(scope: "work", accounts: ["work", "personal"], previews: previews)
+        }
+        XCTAssertNoThrow(try read(["work":work]))
+        XCTAssertThrowsError(try read(["work":work], previews: false))
+        XCTAssertThrowsError(try read(["work":foreign]))
+        XCTAssertThrowsError(try read(["personal":foreign]))
+        XCTAssertThrowsError(try read(["work":work, "personal":foreign]))
+    }
+
     func testSavingAFileRequiresTheVersionInTheReader() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

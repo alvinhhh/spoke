@@ -967,24 +967,18 @@ extension Workspace {
         let all = accounts.map(\.id)
         sideGeneration += 1
         let generation = sideGeneration
-        let loaded: DraftPage = try await engine.call(.init(op: "draftRows", accountId: mailbox, includePreview: previews))
-        var issues: [String: DeliveryIssues] = [:]
-        for id in all where scope == nil || scope == id {
-            let report: DeliveryIssues = try await engine.call(.init(op: "deliveryIssues", accountId: id))
-            issues[id] = report
-        }
-        let queued: [MailQueue] = try await engine.call(.init(op: "outbox", accountId: mailbox))
-        var searches = [String: String]()
-        if let scope {
-            searches = try await engine.call(.init(op: "searches", accountId: scope))
-        }
+        let overview: MailboxOverview = try await engine.call(.init(
+            op: "mailboxOverview", accountId: mailbox, includePreview: previews
+        ))
         guard engine === self.engine, scope == accountId, mailbox == listAccount, previews == showingExcerpts,
               accounts.map(\.id) == all, generation == sideGeneration else { return }
-        drafts = loaded.rows
-        moreDrafts = loaded.more
-        delivery = issues
-        outbox = queued.sorted { $0.due < $1.due }
-        savedSearches = searches
+        try overview.validate(scope: mailbox, accounts: all, previews: previews)
+        if overview.drafts.rows != drafts { drafts = overview.drafts.rows }
+        moreDrafts = overview.drafts.more
+        if delivery != overview.delivery { delivery = overview.delivery }
+        let queued = overview.outbox.sorted { $0.due < $1.due }
+        if queued != outbox { outbox = queued }
+        savedSearches = scope == nil ? [:] : overview.searches
     }
 
     func nextDrafts() async throws {

@@ -389,15 +389,43 @@ class MailboxTest {
         vm.search("renewal", 400)
         advanceTimeBy(350); runCurrent()
         assertTrue(host.fake.operations("list").isEmpty())
-        assertTrue(host.fake.operations("draftRows").isEmpty())
+        assertTrue(host.fake.operations("mailboxOverview").isEmpty())
         advanceTimeBy(100); runCurrent()
         assertEquals("renewal", vm.terms)
         assertEquals(1, host.fake.operations("list").size)
-        assertEquals(1, host.fake.operations("draftRows").size)
+        assertEquals(1, host.fake.operations("mailboxOverview").size)
         repeat(3) { vm.afterSync() }
         advanceTimeBy(350); runCurrent()
         assertEquals(2, host.fake.operations("list").size)
-        assertEquals(2, host.fake.operations("draftRows").size)
+        assertEquals(2, host.fake.operations("mailboxOverview").size)
+    }
+
+    @Test fun aFailedContinuationKeepsThePreviousDraftsOutboxAndWarningsTogether() = runTest {
+        val host = testHost()
+        host.fake.drafts["old"] = Draft("old", "work", revision = 1)
+        host.fake.issues["work"] = DeliveryIssues(listOf(DraftTrouble("old", "conflict")), emptyList(), emptyList())
+        val vm = open(host)
+        val first = host.fake.operations("mailboxOverview").single()
+        assertFalse("accountId" in first || "draftAccountId" in first)
+        assertTrue(host.fake.operations("draftRows").isEmpty())
+        assertTrue(host.fake.operations("deliveryIssues").isEmpty())
+        assertTrue(host.fake.operations("outbox").isEmpty())
+
+        repeat(200) { host.fake.drafts["d$it"] = Draft("d$it", "work", revision = 1) }
+        host.fake.issues.clear()
+        host.fake.outbox["later"] = Outbox("personal", "later", "Scheduled", NOW + 100, "queued", "send-1")
+        host.fake.failures["draftRows"] = "storage"
+        vm.loadBoxes(); runCurrent()
+        assertEquals("storage", vm.boxProblem)
+        assertEquals(listOf("old"), vm.drafts.map { it.id })
+        assertTrue(vm.outbox.isEmpty())
+        assertEquals("conflict", vm.trouble("work", "old"))
+        host.fake.failures.clear()
+        vm.loadBoxes(); runCurrent()
+        assertNull(vm.boxProblem)
+        assertEquals(201, vm.drafts.size)
+        assertEquals("later", vm.outbox.single().draftId)
+        assertNull(vm.trouble("work", "old"))
     }
 
     @Test fun aChangeDuringADraftReadIsNotLostOrRepeatedForEachPage() = runTest {
@@ -406,14 +434,20 @@ class MailboxTest {
         val vm = open(host)
         host.fake.calls.clear()
         io.holding = true
+        repeat(201) { host.fake.drafts["d$it"] = Draft("d$it", "work", revision = 1) }
         vm.loadBoxes(); runCurrent()
-        io.step(); runCurrent() // draft rows returned, outbox still pending
+        io.step(); runCurrent() // Overview returned, second page still pending.
         host.fake.drafts["new"] = Draft("new", "work", revision = 1)
         repeat(5) { vm.loadBoxes() }
+        io.step(); runCurrent()
+        assertTrue(vm.drafts.isEmpty())
         io.resume(); runCurrent()
-        assertEquals(listOf("new"), vm.drafts.map { it.id })
+        assertEquals(202, vm.drafts.size)
+        assertEquals("new", vm.drafts.first().id)
+        assertEquals(2, host.fake.operations("mailboxOverview").size)
         assertEquals(2, host.fake.operations("draftRows").size)
-        assertEquals(2, host.fake.operations("outbox").size)
+        assertTrue(host.fake.operations("outbox").isEmpty())
+        assertTrue(host.fake.operations("deliveryIssues").isEmpty())
         assertNull(vm.boxProblem)
     }
 
@@ -493,7 +527,7 @@ class MailboxTest {
         val vm = open(host)
         val window = launch { vm.foreground() }
         runCurrent()
-        assertTrue(host.fake.operations("draftRows").all { "includePreview" !in it })
+        assertTrue(host.fake.operations("mailboxOverview").all { it["includePreview"] == JsonPrimitive(false) })
         vm.show(Place.Drafts); runCurrent()
         val rows = vm.shownDrafts.associateBy { it.id }
         assertEquals("Work, Pat, Cc, Proofs, First idea, Tuesday", rows.getValue("d1").spokenLabel("Work", "Tuesday"))
@@ -506,7 +540,7 @@ class MailboxTest {
         assertEquals(second, vm.editor?.draft)
         assertTrue(vm.drafts.all { it.preview == null })
         vm.loadBoxes(); runCurrent()
-        assertFalse("includePreview" in host.fake.operations("draftRows").last())
+        assertEquals(JsonPrimitive(false), host.fake.operations("mailboxOverview").last()["includePreview"])
         vm.closeEditor(save = false); runCurrent()
         assertEquals("Second idea", vm.shownDrafts.first { it.id == "d2" }.preview)
         window.cancelAndJoin()
@@ -518,27 +552,27 @@ class MailboxTest {
         host.fake.outbox["later"] = Outbox("work", "later", "Scheduled", NOW + 100, "queued", "send-1")
         val vm = open(host)
         vm.narrow("work"); vm.show(Place.Drafts); runCurrent()
-        assertTrue(host.fake.operations("draftRows").all { "includePreview" !in it })
+        assertTrue(host.fake.operations("mailboxOverview").all { it["includePreview"] == JsonPrimitive(false) })
         fun hidden() = assertTrue(vm.drafts.all { it.preview == null })
         fun shown(account: String) {
             assertEquals(listOf("Draft $account"), vm.drafts.mapNotNull { it.preview })
-            assertEquals(JsonPrimitive(account), host.fake.operations("draftRows").last()["accountId"])
+            assertEquals(JsonPrimitive(account), host.fake.operations("mailboxOverview").last()["draftAccountId"])
         }
         val window = launch { vm.foreground() }
         runCurrent(); shown("work")
-        val reads = host.fake.operations("draftRows").size
+        val reads = host.fake.operations("mailboxOverview").size
         advanceTimeBy(3000); runCurrent()
-        assertEquals(reads, host.fake.operations("draftRows").size)
+        assertEquals(reads, host.fake.operations("mailboxOverview").size)
         vm.narrow("personal"); hidden(); runCurrent(); shown("personal")
         vm.show(Place.Settings); hidden(); runCurrent()
         vm.back(); runCurrent(); shown("personal")
         window.cancelAndJoin(); hidden()
         vm.loadBoxes(); runCurrent(); hidden()
-        assertFalse("includePreview" in host.fake.operations("draftRows").last())
+        assertEquals(JsonPrimitive(false), host.fake.operations("mailboxOverview").last()["includePreview"])
         val again = launch { vm.foreground() }
         runCurrent(); shown("personal")
         vm.showStuck(); hidden(); runCurrent()
-        assertFalse("includePreview" in host.fake.operations("draftRows").last())
+        assertEquals(JsonPrimitive(false), host.fake.operations("mailboxOverview").last()["includePreview"])
         assertEquals(2, vm.shownDrafts.size)
         again.cancelAndJoin()
     }
@@ -552,15 +586,15 @@ class MailboxTest {
         vm.narrow("work"); runCurrent()
         io.holding = true
         vm.show(Place.Drafts); runCurrent()
-        io.step(); runCurrent() // Work rows are in memory, waiting on the outbox.
-        assertEquals(JsonPrimitive("work"), host.fake.operations("draftRows").last()["accountId"])
+        io.step() // Work rows returned, but the main dispatcher has not applied them.
+        assertEquals(JsonPrimitive("work"), host.fake.operations("mailboxOverview").last()["draftAccountId"])
         vm.narrow("personal"); runCurrent()
         io.resume(); runCurrent()
         assertEquals(listOf("Draft personal"), vm.drafts.mapNotNull { it.preview })
         io.holding = true
         val stale = vm.shownDrafts.single()
         vm.loadBoxes(); runCurrent()
-        io.step(); runCurrent()
+        io.step()
         vm.edit(stale); runCurrent()
         host.fake.drafts["new"] = Draft("new", "work", body = "Other account", revision = 1)
         vm.back()
@@ -568,7 +602,7 @@ class MailboxTest {
         io.resume(); runCurrent()
         assertTrue(vm.drafts.all { it.preview == null })
         assertEquals(setOf("work", "personal", "new"), vm.drafts.map { it.id }.toSet())
-        assertFalse("includePreview" in host.fake.operations("draftRows").last())
+        assertEquals(JsonPrimitive(false), host.fake.operations("mailboxOverview").last()["includePreview"])
         vm.edit(stale); runCurrent()
         assertNull(vm.editor)
         assertNull(vm.boxProblem)

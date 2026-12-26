@@ -30,6 +30,7 @@ internal static class LibraryTests
         ("saved reply in sample mail", "beginReply", SavedReply),
         // The field that arrived together with previews.
         ("draft previews in sample mail", "hasBcc", DraftPreviews),
+        ("mailbox overview in sample mail", "mailboxOverview", Overview),
         ("unseen draft versions in sample mail", "expectedRevision", UnseenVersions),
         ("original of a reply in sample mail", "replySource", Original),
         ("conversation of a reply in sample mail", "replyConversation", ReplyConversationTests.Native),
@@ -375,6 +376,31 @@ internal static class LibraryTests
         DraftRow first = rows.Single(r => r.Id == yes.Id), second = rows.Single(r => r.Id == no.Id);
         That(first.Subject == second.Subject && first.To == second.To && first.Preview.StartsWith("Tuesday works.") && !first.Preview.Contains('\n') &&
             second.Preview == "Tuesday is full.", "The preview tells two replies apart");
+    }
+
+    private static async Task Overview()
+    {
+        await using var store = await Store.Sample();
+        var mail = store.Mail;
+        var draft = await mail.Save((await Reply(store)) with { Revision = 1, Body = "Tuesday works.", Bcc = "archive@northwind.example" });
+        await mail.Save((await mail.Compose("personal")) with { Revision = 1, Body = "At home" });
+        var queued = await mail.Queue((await Reply(store, "launch")) with { Revision = 1, SendAt = Now + 3600 });
+        await mail.SaveSearch("work", "Files", "has:attachment");
+        var rows = (await mail.Drafts()).Rows;
+        store.Engine.Clear();
+        var all = await mail.Overview(limit: 1);
+        That(store.Engine.Calls is [{ Op: "mailboxOverview" }] && all.Delivery.Keys.ToHashSet().SetEquals(["work", "personal"]) &&
+            all.Searches.Count == 0 && all.Outbox.Single() == queued, "Both accounts in one read, without combining searches");
+        var next = await mail.Overview(limit: 1, offset: 1);
+        That(all.Drafts.More && !next.Drafts.More && all.Drafts.Rows.Concat(next.Drafts.Rows).SequenceEqual(rows) &&
+            rows.All(row => row.Preview == ""), "Each page follows the draft list order without text by default");
+        var work = await mail.Overview("work", includePreview: true);
+        That(work.Drafts.Rows is [{ Preview: "Tuesday works.", HasBcc: true } row] && row.Id == draft.Id && !work.Drafts.More &&
+            work.Delivery.Keys.Single() == "work" && work.Searches["Files"] == "has:attachment" && work.Outbox.Single() == queued,
+            "A mailbox includes its own preview, delivery state, searches and outbox");
+        var home = await mail.Overview("personal");
+        That(home.Drafts.Rows is [{ AccountId: "personal", Preview: "" }] && home.Delivery.Keys.Single() == "personal" &&
+            home.Searches.Count == 0 && home.Outbox.Length == 0, "The other mailbox contains no work data");
     }
 
     private static async Task Races()

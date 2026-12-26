@@ -140,6 +140,14 @@ pub enum Request {
         draft: Draft,
         sender: String,
     },
+    MailboxOverview {
+        account_id: Option<String>,
+        draft_account_id: Option<String>,
+        #[serde(default)]
+        include_preview: bool,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    },
     DraftRows {
         account_id: Option<String>,
         #[serde(default)]

@@ -68,9 +68,15 @@ public sealed record DraftRow(string AccountId, string Id, long Revision, string
     public override string ToString() => "DraftRow(<redacted>)";
 }
 public sealed record DraftPage(DraftRow[] Rows, bool More);
+public sealed record MailboxOverview([property: JsonRequired] DraftPage Drafts,
+    [property: JsonRequired] Dictionary<string, DeliveryIssues> Delivery, [property: JsonRequired] Outgoing[] Outbox,
+    [property: JsonRequired] Dictionary<string, string> Searches)
+{
+    public override string ToString() => "MailboxOverview(<redacted>)";
+}
 // The state is conflict, missing, rejected, unconfirmed or retrying. The last two settle without the user.
 public sealed record DraftTrouble(string DraftId, string State);
-public sealed record UncertainSend(string DraftId, string InternetId);
+public sealed record UncertainSend(string DraftId, string InternetId, string? AccountId = null);
 public sealed record EarlierSend(string DraftId, long? SentAt = null);
 public sealed record DeliveryIssues(DraftTrouble[] Drafts, UncertainSend[] Uncertain, EarlierSend[] Earlier)
 {

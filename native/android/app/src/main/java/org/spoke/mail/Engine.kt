@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
 private val excerptBreaks = Regex("""[\p{Z}\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+""")
+private const val DRAFT_PAGE_SIZE = 200
 
 /** Enforce the wire limit in Unicode scalars, even for a malformed response. */
 private fun draftExcerpt(text: String): String? {
@@ -252,12 +253,27 @@ internal class Engine internal constructor(
         if (it.id.isBlank() || it.id == draft.id || it != draft.copy(id = it.id, threadId = it.threadId,
                 sendAt = null, remindAt = null, revision = 1)) throw MailError("internal")
     }
+    /** Only the draft list follows the view filter. Delivery warnings cover every account. */
+    suspend fun mailboxOverview(draftAccountId: String? = null, includePreview: Boolean = false): MailboxOverview<List<DraftRow>> {
+        val overview = request<MailboxOverview<DraftPage>>("mailboxOverview") {
+            if (draftAccountId != null) put("draftAccountId", draftAccountId)
+            put("includePreview", includePreview)
+            put("limit", DRAFT_PAGE_SIZE)
+        }
+        if (overview.delivery.any { (id, issues) -> issues.uncertain.any { it.accountId != id } })
+            throw MailError("wrongAccount")
+        val rows = draftRows(draftAccountId, includePreview, overview.drafts)
+        return MailboxOverview(rows, overview.delivery, overview.outbox)
+    }
     /** Every draft that is not waiting to be sent, newest first. */
-    suspend fun draftRows(accountId: String? = null, includePreview: Boolean = false): List<DraftRow> {
+    suspend fun draftRows(accountId: String? = null, includePreview: Boolean = false) =
+        draftRows(accountId, includePreview, null)
+
+    private suspend fun draftRows(accountId: String?, includePreview: Boolean, firstPage: DraftPage?): List<DraftRow> {
         val rows = mutableListOf<DraftRow>()
         do {
-            val page = request<DraftPage>("draftRows") {
-                account(accountId); put("limit", 200); put("offset", rows.size)
+            val page = if (firstPage != null && rows.isEmpty()) firstPage else request<DraftPage>("draftRows") {
+                account(accountId); put("limit", DRAFT_PAGE_SIZE); put("offset", rows.size)
                 if (includePreview) put("includePreview", true)
             }
             for (row in page.rows) {

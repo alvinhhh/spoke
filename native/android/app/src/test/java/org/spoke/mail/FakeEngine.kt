@@ -158,14 +158,16 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             if (drafts[draft.id] != draft) request.checkRevision(draft.id)
             json(save(draft))
         }
-        "draftRows" -> {
-            val account = request.maybe("accountId")
-            val preview = request["includePreview"] == JsonPrimitive(true)
-            json(DraftPage(waiting().asReversed().filter { account == null || it.accountId == account }.map {
-                DraftRow(it.id, it.accountId, now(), it.subject, it.to, it.attachments.isNotEmpty(),
-                    it.body.takeIf { preview }, it.cc.isNotBlank(), it.bcc.isNotBlank(), it.revision)
-            }, more = false))
+        "mailboxOverview" -> {
+            val scope = request.maybe("accountId")
+            buildJsonObject {
+                put("drafts", json(request.draftPage(request.maybe("draftAccountId") ?: scope)))
+                put("delivery", json(accounts.filter { scope == null || it.id == scope }.associate { it.id to delivery(it.id) }))
+                put("outbox", json(outbox.values.filter { scope == null || it.accountId == scope }))
+                put("searches", buildJsonObject {})
+            }
         }
+        "draftRows" -> json(request.draftPage(request.maybe("accountId")))
         "openDraft" -> json(waiting().find { it.id == request.text("draftId") } ?: throw MailError("unavailable"))
         "keepLocal" -> { settle(request); json(drafts.getValue(request.text("draftId"))) }
         "retryDraft" -> { settle(request); JsonNull }
@@ -175,7 +177,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             if (id in outbox) throw MailError("conflict")
             settle(request); drafts -= id; retired += id; JsonNull
         }
-        "deliveryIssues" -> json(issues[account(request.text("accountId")).id] ?: DeliveryIssues(emptyList(), emptyList(), emptyList()))
+        "deliveryIssues" -> json(delivery(account(request.text("accountId")).id))
         "queue" -> {
             val draft = request.draft()
             request.checkRevision(draft.id)
@@ -364,6 +366,17 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         return json(Receipt(id, count))
     }
 
+    private fun delivery(id: String) = issues[id] ?: DeliveryIssues(emptyList(), emptyList(), emptyList())
+    private fun JsonObject.draftPage(accountId: String?): DraftPage {
+        val preview = this["includePreview"] == JsonPrimitive(true)
+        val offset = this["offset"]?.jsonPrimitive?.int ?: 0
+        val limit = getValue("limit").jsonPrimitive.int
+        val remaining = waiting().asReversed().filter { accountId == null || it.accountId == accountId }.drop(offset)
+        return DraftPage(remaining.take(limit).map {
+            DraftRow(it.id, it.accountId, now(), it.subject, it.to, it.attachments.isNotEmpty(),
+                it.body.takeIf { preview }, it.cc.isNotBlank(), it.bcc.isNotBlank(), it.revision)
+        }, more = remaining.size > limit)
+    }
     private fun waiting() = drafts.values.filter { it.id !in outbox }
     private fun settle(request: JsonObject) {
         issues.computeIfPresent(request.text("accountId")) { _, was -> was.copy(drafts = was.drafts.filterNot { it.draftId == request.text("draftId") }) }

@@ -15,6 +15,7 @@ internal static class ContractTests
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
         ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
+        ("mailbox overview and account boundaries", Overview),
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
         ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
@@ -376,6 +377,50 @@ internal static class ContractTests
         await mail.Drafts("w", 20, 40, includePreview: true);
         That(asked is ["""{"op":"draftRows","accountId":"w","limit":20,"offset":40}""",
             """{"op":"draftRows","accountId":"w","limit":20,"offset":40,"includePreview":true}"""], "Text is read only on request");
+    }
+
+    private static async Task Overview()
+    {
+        var row = new DraftRow("w", "d1", 3, "Quote", "kim@client.example", Start, true, "Hi", HasBcc: true);
+        var work = new MailboxOverview(new([row], true),
+            new() { ["w"] = new([new("d1", "missing")], [new("d2", "<m2@work.example>", "w")], [new("d1", Start)]) },
+            [new("w", "d2", "Terms", Start, "uncertain", "ticket")], new() { ["Files"] = "has:attachment" });
+        var response = work;
+        var engine = new Recorder(new Script().On("mailboxOverview", _ => response));
+        await using var mail = new Mail(engine);
+        var scoped = await mail.Overview("w", 20, 40, includePreview: true);
+        That(scoped.Drafts.More && scoped.Drafts.Rows.Single() == row && scoped.Outbox.Single() == work.Outbox[0] &&
+            scoped.Searches["Files"] == "has:attachment", "The page, preview, ticket and saved search arrive together");
+        That(scoped.Delivery["w"] is { Uncertain: [{ DraftId: "d2", InternetId: "<m2@work.example>" }], Earlier: [{ DraftId: "d1", SentAt: Start }] },
+            "Uncertain and earlier sends keep their identifiers");
+
+        response = work with { Searches = [], Delivery = new(work.Delivery) { ["h"] = new([new("d1", "conflict")], [], []) },
+            Drafts = new([row with { Preview = "" }, row with { AccountId = "h", Preview = "" }], false) };
+        var all = await mail.Overview();
+        That(all.Delivery["w"].Draft("d1") == "missing" && all.Delivery["h"].Draft("d1") == "conflict",
+            "Two drafts with the same ID keep their own account's warning");
+        await Canceled(mail.Overview(ct: new CancellationToken(true)));
+        That(engine.Calls.Select(call => call.Request.GetRawText()).ToArray() is
+            ["""{"op":"mailboxOverview","accountId":"w","limit":20,"offset":40,"includePreview":true}""",
+             """{"op":"mailboxOverview","limit":50,"offset":0}"""], "One request per read, with previews only on request");
+
+        foreach (var mixed in new[]
+        {
+            work with { Drafts = all.Drafts },
+            work with { Delivery = all.Delivery },
+            work with { Delivery = [] },
+            work with { Delivery = new() { ["w"] = new([], [new("d2", "<m2@work.example>", "h")], []) } },
+            work with { Outbox = [work.Outbox[0] with { AccountId = "h" }] }
+        })
+        {
+            response = mixed;
+            await Fails("wrongAccount", () => mail.Overview("w", includePreview: true));
+        }
+        response = work;
+        await Fails("wrongAccount", () => mail.Overview("w")); // Unrequested preview
+        await Fails("wrongAccount", () => mail.Overview(includePreview: true)); // Unscoped saved search
+        response = all with { Delivery = work.Delivery };
+        await Fails("wrongAccount", () => mail.Overview()); // Draft outside the delivery map
     }
 
     private static Task GroupedPages()

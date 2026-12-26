@@ -287,6 +287,20 @@ public sealed partial class Mail : IAsyncDisposable
         if (!copy.Matches(expected)) throw new MailException("conflict");
         return copy;
     }
+    public async Task<MailboxOverview> Overview(string? accountId = null, int limit = 50, int offset = 0, CancellationToken ct = default,
+        bool includePreview = false)
+    {
+        var overview = await Call<MailboxOverview>(new { op = "mailboxOverview", accountId, limit, offset,
+            includePreview = includePreview ? true : (bool?)null }, ct).ConfigureAwait(false);
+        // The delivery map has one entry per mailbox, including those with no warnings.
+        bool Allowed(string id) => overview.Delivery.ContainsKey(id);
+        if ((accountId == null ? overview.Searches.Count != 0 : overview.Delivery.Count != 1 || !Allowed(accountId)) ||
+            overview.Delivery.Any(pair => pair.Value.Uncertain.Any(send => send.AccountId != pair.Key)) ||
+            overview.Drafts.Rows.Any(row => !Allowed(row.AccountId) || !includePreview && !string.IsNullOrEmpty(row.Preview)) ||
+            overview.Outbox.Any(item => !Allowed(item.AccountId)))
+            throw new MailException("wrongAccount");
+        return overview;
+    }
     public Task<DraftPage> Drafts(string? accountId = null, int limit = 50, int offset = 0, CancellationToken ct = default,
         bool includePreview = false) =>
         // Left out unless wanted, so that a plain read stays the same request.

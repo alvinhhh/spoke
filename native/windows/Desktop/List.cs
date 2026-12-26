@@ -347,13 +347,14 @@ internal sealed partial class Workspace
         switch (current.Kind)
         {
             case Kind.Drafts:
+                var draftAccount = AccountId;
+                var overview = await mail.Overview(draftAccount, Math.Min(count, 200), offset, ct, includePreview: true);
                 var states = new Dictionary<(string, string), string>();
-                foreach (var account in Scope.ToArray())
-                    foreach (var draft in (await mail.DeliveryIssues(account.Id, ct)).Drafts) states[(account.Id, draft.DraftId)] = draft.State;
-                DraftPage drafts;
-                do
+                foreach (var (id, issues) in overview.Delivery)
+                    foreach (var draft in issues.Drafts) states[(id, draft.DraftId)] = draft.State;
+                var drafts = overview.Drafts;
+                while (true)
                 {
-                    drafts = await mail.Drafts(AccountId, Math.Min(count - entries.Count, 200), offset + entries.Count, ct, includePreview: true);
                     foreach (var draft in drafts.Rows)
                     {
                         var note = states.GetValueOrDefault((draft.AccountId, draft.Id)) switch
@@ -365,7 +366,9 @@ internal sealed partial class Workspace
                             draft.To != "" ? Flat(draft.To) : "No recipient", Named(draft.Subject), line.Detail, line.Time,
                             Files: draft.HasAttachments, Spoken: note != "" ? $"{Attention}, {line.Edited}" : line.Edited));
                     }
-                } while (drafts.More && drafts.Rows.Length > 0 && entries.Count < count);
+                    if (!drafts.More || drafts.Rows.Length == 0 || entries.Count >= count) break;
+                    drafts = await mail.Drafts(draftAccount, Math.Min(count - entries.Count, 200), offset + entries.Count, ct, includePreview: true);
+                }
                 return ([.. entries.OrderBy(e => e.Heading != Attention)], drafts.More, null);
             case Kind.Outbox:
                 string[] order = [Attention, "Waiting", "Sent"];

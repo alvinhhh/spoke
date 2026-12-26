@@ -35,6 +35,8 @@ internal sealed partial class App : Application, IXamlMetadataProvider
             name == "spoke" ? NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "spoke.dll")) : 0);
 #if SPOKE_BENCHMARK
         if (!BenchmarkRun.Read(Environment.GetCommandLineArgs()[1..])) return;
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            BenchmarkRun.Fault("runtime", args.ExceptionObject as Exception);
 #endif
         WinRT.ComWrappersSupport.InitializeComWrappers();
         Start(context =>
@@ -47,6 +49,10 @@ internal sealed partial class App : Application, IXamlMetadataProvider
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+#if SPOKE_BENCHMARK
+        // Record callback failures without marking a failed launch handled.
+        UnhandledException += (_, args) => BenchmarkRun.Fault("WinUI", args.Exception);
+#endif
         Theme.Apply(Resources);
 #if SPOKE_BENCHMARK
         var root = BenchmarkRun.Current.Root;

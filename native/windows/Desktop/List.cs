@@ -660,7 +660,7 @@ internal sealed partial class Workspace
         private readonly bool below;
         private readonly TextRun? title, detail;
         private TextBlock? match, latest;
-        public const string Passage = "SearchPassage";
+        public const string Passage = "SearchPassage", Latest = "LatestPreview";
         private double scale, inset;
         private bool? compact, bold, files, starred, showMailbox, showPreview;
 
@@ -678,7 +678,7 @@ internal sealed partial class Workspace
             // passage and padding even when it comes back for ordinary mail.
             inset = cell.Padding.Top;
             match = cell.Children.OfType<TextBlock>().FirstOrDefault(line => line.Name == Passage);
-            if (match != null) latest = cell.Children.OfType<TextBlock>().FirstOrDefault(line => line.Name == "LatestPreview");
+            if (match != null) latest = cell.Children.OfType<TextBlock>().FirstOrDefault(line => line.Name == Latest);
             preview = cell.FindName("Preview") as TextBlock;
             below = preview != null && cell.ColumnDefinitions.Count == 5;
             if (preview == null)
@@ -732,7 +732,8 @@ internal sealed partial class Workspace
                     cell.RowDefinitions.Add(new() { Height = GridLength.Auto });
                     latest = new TextBlock
                     {
-                        Name = "LatestPreview", Style = Theme.Get<Style>("RowNoteStyle"),
+                        // Row styles belong to the list's template dictionary.
+                        Name = Latest, Style = match.Style,
                         TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.WordEllipsis,
                         Margin = new(0, 2, 0, 0)
                     };

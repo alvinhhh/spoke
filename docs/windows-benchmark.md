@@ -2,6 +2,10 @@
 
 How to measure Spoke for Windows on 50,000 synthetic messages, and what the numbers mean. The mailbox, the names and the sync are those of the [core benchmark](benchmark.md).
 
+The warm-up reuses the same row for a search result, an ordinary message and the result again. It checks that the latest preview appears above the earlier match, uses the list style and clears when the row changes. A missing or misplaced preview fails the run.
+
+A failure before the timing report is written can leave a diagnostic in the temporary benchmark folder. The runner prints the exception type, code and local method names. It omits the exception message and arguments. A launch without a report fails even if the process returns zero.
+
 ## Cached opens and visible changes
 
 The [26 December run on b4ee06f](https://github.com/alvinhhh/spoke/actions/runs/51982030681/job/160724398434) measured the first screen copy containing the result in a 960 × 670 window at 100% and 64 Hz. The virtual machine ran Windows Server 2025 on four logical AMD EPYC 9V74 processors with 16 GB RAM and Hyper-V Video. Windows animations were off. Build `a084c56f`, fixture `842f6e55`, 50,000 messages, no network.

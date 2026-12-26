@@ -133,8 +133,12 @@ function Measure-Launch([string] $Folder, [string] $Name, [string] $Scenario, [s
     if (Test-Path -LiteralPath "$store/pictures") {
         [IO.Compression.ZipFile]::CreateFromDirectory("$store/pictures", [IO.Path]::ChangeExtension($Receipt, 'zip'))
     }
-    if ($code -eq 0) { return }
-    $reason = (Test-Path -LiteralPath $Receipt) ? (Get-Content -Raw -LiteralPath $Receipt | ConvertFrom-Json).failure : 'It left no receipt.'
+    if ($code -eq 0 -and (Test-Path -LiteralPath $Receipt)) { return }
+    $reason = if (Test-Path -LiteralPath "$store/fault.txt") {
+        Get-Content -Raw -LiteralPath "$store/fault.txt"
+    } elseif (Test-Path -LiteralPath $Receipt) {
+        (Get-Content -Raw -LiteralPath $Receipt | ConvertFrom-Json).failure
+    } else { 'It left no receipt.' }
     throw "The launch failed (exit code $code). $reason"
 }
 

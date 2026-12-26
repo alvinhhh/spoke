@@ -70,6 +70,24 @@ internal sealed record BenchmarkRun(string Root, string Scenario, bool Smoke, bo
         File.WriteAllText(Path.Combine(root, Marker), JsonSerializer.Serialize(new { messages = 2 * perAccount, fixture = Fixture }, Json));
     }
 
+    // An exception in a WinUI callback may end the process before the receipt.
+    // Keep only the fault code and method names, without messages, paths or arguments.
+    public static void Fault(string source, Exception? error)
+    {
+        try
+        {
+            using var file = new FileStream(Path.Combine(Current.Root, "fault.txt"), FileMode.CreateNew, FileAccess.Write);
+            using var writer = new StreamWriter(file);
+            writer.WriteLine(source);
+            if (error == null) return;
+            writer.WriteLine($"{error.GetType().Name} 0x{error.HResult:X8}");
+            foreach (var frame in new StackTrace(error, false).GetFrames().Take(32))
+                if (frame.GetMethod() is { DeclaringType: { } owner } method && owner.Assembly == typeof(BenchmarkRun).Assembly)
+                    writer.WriteLine($"{owner.Name}.{method.Name}");
+        }
+        catch (Exception) { } // Preserve the first failure, including a failure to write.
+    }
+
     // Messages of other exceptions can name folders, so only their type and place go into a receipt.
     public static string Describe(Exception e) => e switch
     {
@@ -281,6 +299,11 @@ internal sealed partial class Workspace
                 await File.WriteAllTextAsync(Path.Combine(run.Root, "receipt.json"), JsonSerializer.Serialize(receipt, BenchmarkRun.Json));
                 Environment.ExitCode = failure == null ? 0 : 1;
             }
+            catch (Exception e)
+            {
+                BenchmarkRun.Fault("receipt", e);
+                Environment.ExitCode = 1;
+            }
             finally { await app.Shut(); }
         }
 
@@ -450,6 +473,13 @@ internal sealed partial class Workspace
             var hit = app.Rows.First();
             if (hit.Match == null || app.list.ContainerFromItem(hit) is not ListViewItem { ContentTemplateRoot: Grid cell } item)
                 throw new BenchmarkStop("Missing realized passage for recycling.");
+            // Force the comparison even if the first hit is already the newest
+            // message. The following two binds must not duplicate or leak it.
+            var comparison = hit with { Preview = "Updated estimate for the print run" };
+            app.Fill(item, comparison);
+            app.list.UpdateLayout();
+            if (PassageProblem(comparison, cell, out _) is string fault)
+                throw new BenchmarkStop($"Comparison row: {fault}.");
             var ordinary = hit with { Match = null, Context = "" };
             app.rowParts.Clear();
             app.Fill(item, ordinary);
@@ -748,12 +778,27 @@ internal sealed partial class Workspace
         private static string? PassageProblem(Entry row, Grid cell, out TextBlock? passage)
         {
             passage = null;
+            TextBlock? latest = null;
             foreach (var candidate in cell.Children.OfType<TextBlock>())
             {
+                if (candidate.Name == RowParts.Latest)
+                {
+                    if (latest != null) return "duplicate latest preview";
+                    latest = candidate;
+                }
                 if (candidate.Name != RowParts.Passage) continue;
                 if (passage != null) return "duplicate match";
                 passage = candidate;
             }
+            if (row.Match != null && row.Preview.Length > 0)
+            {
+                if (latest is not { Visibility: Visibility.Visible, ActualWidth: > 0, ActualHeight: > 0, Style: not null })
+                    return "hidden or unstyled latest preview";
+                if (latest.Text != "Latest · " + row.Preview) return "latest preview text";
+                if (passage == null || Grid.GetRow(latest) + 1 != Grid.GetRow(passage)) return "latest preview position";
+            }
+            else if (latest != null && (latest.Visibility != Visibility.Collapsed || latest.Text.Length != 0))
+                return "stale latest preview";
             if (row.Match is not SearchMatch match)
             {
                 if (passage == null) return null;
@@ -774,7 +819,7 @@ internal sealed partial class Workspace
             if (app.lines)
             {
                 if (subject.Inlines.Count < 2 || (subject.Inlines[0] as TextRun)?.Text != row.Subject ||
-                    (subject.Inlines[1] as TextRun)?.Text != row.CountSuffix + (row.Preview.Length > 0 ? "  " + row.Preview : "")) return "inline text";
+                    (subject.Inlines[1] as TextRun)?.Text != row.CountSuffix + (row.Match == null && row.Preview.Length > 0 ? "  " + row.Preview : "")) return "inline text";
             }
             else if (subject.Text != row.Subject + row.CountSuffix) return "subject text";
             if (trial is { Lines: { } lines, Place: { } crop })

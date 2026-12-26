@@ -14,7 +14,7 @@ struct ReminderAlertRequest: Encodable, Sendable {
 }
 
 struct ReminderAlertList: Decodable, Sendable {
-    struct Mailbox: Decodable, Sendable {
+    struct Mailbox: Decodable, Equatable, Sendable {
         let accountId: String
         let enabled: Bool
         let id, revision: String?
@@ -81,6 +81,14 @@ struct AlertSync {
     private func isStale(_ account: String, after age: Duration, _ now: ContinuousClock.Instant) -> Bool {
         guard !refused.contains(account) else { return false }
         return attempts[account].map { now - $0 >= age } ?? true
+    }
+
+    /// Expiration can interrupt the tick or stop between mailboxes. Reconcile withdrawals
+    /// and recent attempts, leaving unvisited mailboxes for the next refresh.
+    @MainActor
+    static func afterBackgroundTick(alerts: ReminderAlerts?, refresh: @MainActor () async -> Void) async {
+        if !Task.isCancelled { await refresh() }
+        await alerts?.reconcile()
     }
 
     /// Returns false if it left the provider alone. Throws once `limit` has passed.
@@ -157,6 +165,7 @@ final class ReminderAlerts {
     /// only needs recording, even if the app quit before that.
     @ObservationIgnored private var held = Set<String>()
     @ObservationIgnored private var pausedUntil: ContinuousClock.Instant?
+    @ObservationIgnored private var retryPost = [String: ContinuousClock.Instant]()
     /// Gets the mailboxes about to alert and those with an alert, and returns the ones that must
     /// wait for a sync. It may start that sync, but doesn't wait. Reconcile again when it ends.
     @ObservationIgnored private let freshen: @MainActor (_ due: Set<String>, _ shown: Set<String>) -> Set<String>
@@ -203,6 +212,7 @@ final class ReminderAlerts {
                 let answer = await center.requestPermission()
                 permission = answer
                 pausedUntil = nil
+                retryPost.removeAll()
                 guard choices[account] == choice else { return }
                 guard answer == .allowed else {
                     choices[account] = nil
@@ -237,6 +247,7 @@ final class ReminderAlerts {
     func refreshPermission() async {
         if !enabled.isEmpty || !refused.isEmpty {
             pausedUntil = nil
+            retryPost.removeAll()
             let current = await center.permission()
             permission = current
             if current == .allowed { refused.removeAll() }
@@ -263,7 +274,7 @@ final class ReminderAlerts {
     func close() {
         closed = true
         // Too late to look whether it worked. The next launch sweeps what is left.
-        let names = shown.union(unconfirmed)
+        let names = shown.union(held).union(unconfirmed).union(retryPost.keys)
         if !names.isEmpty { center.withdraw(names.sorted()) }
         shown.removeAll()
         unconfirmed.removeAll()
@@ -281,6 +292,23 @@ final class ReminderAlerts {
     func endChecking(_ account: String) {
         checking.remove(account)
         epoch += 1
+    }
+
+    /// A previous launch may have quit after removing the last account. Only a
+    /// successful pass with no outstanding withdrawals puts the empty store to rest.
+    @discardableResult
+    func checkEmptyStore() -> Task<Void, Never>? {
+        guard !idle, !closed, running == nil else { return nil }
+        return Task { await reconcile() }
+    }
+
+    /// A later mailbox can outlast the freshness window or the background task.
+    /// Check completed attempts without delaying the next mailbox.
+    @discardableResult
+    func betweenMailboxes(_ account: String, in batch: [MailAccount], continuing: [MailAccount] = []) -> Task<Void, Never>? {
+        guard !continuing.contains(where: { $0.id == account }),
+              batch.last?.id != account || !continuing.isEmpty else { return nil }
+        return Task { await reconcile() }
     }
 
     private func changed() {
@@ -313,25 +341,33 @@ final class ReminderAlerts {
         await task.value
     }
 
+    private func snapshot(on lane: MailEngine.Lane) async throws -> ReminderAlertList {
+        let list: ReminderAlertList = try await engine.extensionCall(ReminderAlertRequest(action: .list), lane: lane)
+        guard list.isValid else { throw MailFailure(code: "invalid") }
+        return list
+    }
+
     /// Returns true if the list went out of date on the way.
     private func pass() async throws -> Bool {
         let start = epoch
-        let list: ReminderAlertList = try await engine.extensionCall(ReminderAlertRequest(action: .list), lane: .read)
-        guard list.isValid else { throw MailFailure(code: "invalid") }
+        let list = try await snapshot(on: .read)
         guard start == epoch else { return true }
         enabled = Set(list.mailboxes.filter(\.enabled).map(\.accountId))
         loaded = true
 
-        if !swept {
+        if !swept || !shown.isEmpty {
+            // Clearing an alert ends reply polling for it. Keep its acceptance receipt
+            // even if recording it with the engine failed or delivery is still in flight.
             let found = await center.identifiers()
-            held = Set(found.filter { $0.hasPrefix(prefix) })
-            shown.formUnion(held)
+            shown = Set(found.filter { $0.hasPrefix(prefix) })
+            held.formUnion(shown)
             swept = true
             guard start == epoch, !closed else { return true }
         }
         let live = Set(list.mailboxes.compactMap(\.id).map { prefix + $0 })
+        let obsolete = held.union(unconfirmed).union(retryPost.keys).subtracting(live)
         held.formIntersection(live)
-        let obsolete = shown.union(unconfirmed).subtracting(live)
+        retryPost = retryPost.filter { live.contains($0.key) && $0.value > .now }
         unconfirmed = obsolete
         if !obsolete.isEmpty {
             shown.subtract(obsolete)
@@ -343,7 +379,7 @@ final class ReminderAlerts {
         }
 
         let candidates = list.mailboxes.filter { box in
-            guard box.notify, let id = box.id, !held.contains(prefix + id) else { return false }
+            guard box.notify, let id = box.id, !held.contains(prefix + id), retryPost[prefix + id] == nil else { return false }
             return !checking.contains(box.accountId) && !leaving.contains(box.accountId) && choices[box.accountId]?.on != false
         }
         // Don't sync for an alert that can't be shown.
@@ -358,17 +394,29 @@ final class ReminderAlerts {
         for box in list.mailboxes where box.notify {
             guard let id = box.id, let revision = box.revision else { continue }
             if !held.contains(prefix + id) {
-                guard !checking.contains(box.accountId), !waiting.contains(box.accountId), await canPost() else { continue }
+                guard allowed, candidates.contains(box), !waiting.contains(box.accountId), await canPost() else { continue }
                 guard start == epoch, !closed else { return true }
                 guard !leaving.contains(box.accountId), choices[box.accountId]?.on != false else { continue }
+                // Undo, dismissal and rescheduling can commit without a sync. Queue behind
+                // local writes after the last system wait and check the exact due revision.
+                let latest = try await snapshot(on: .write)
+                guard start == epoch, !closed else { return true }
+                guard !leaving.contains(box.accountId), choices[box.accountId]?.on != false else { continue }
+                guard latest.mailboxes.contains(box) else {
+                    stale = true
+                    continue
+                }
                 // It may have been shown even if the system reports a failure.
                 shown.insert(prefix + id)
                 do { try await center.post(prefix + id) } catch {
-                    pause()
-                    continue
+                    if !(await center.identifiers()).contains(prefix + id) {
+                        retryPost[prefix + id] = .now.advanced(by: .seconds(60))
+                        continue
+                    }
                 }
                 held.insert(prefix + id)
                 if closed { center.withdraw([prefix + id]) }
+                if start != epoch { return true }
             }
             do {
                 let request = ReminderAlertRequest(action: .acknowledge, accountId: box.accountId, id: id, revision: revision)

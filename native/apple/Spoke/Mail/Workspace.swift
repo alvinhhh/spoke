@@ -456,8 +456,6 @@ final class Workspace {
     @ObservationIgnored private var refreshNext = false
     /// Set while ticks, and so the usual refresh, are paused but Spoke keeps running.
     @ObservationIgnored var syncsForAlerts = false
-    /// This run syncs every mailbox itself, and may be out of time for more.
-    @ObservationIgnored var refreshingInBackground = false
 
     @ObservationIgnored private var retryRequired = false
 
@@ -511,7 +509,12 @@ final class Workspace {
             try await loadAccounts()
             if accounts.isEmpty && MailRun.sample { try await installSample() }
             failure = nil
-            if !accounts.isEmpty { reload(); if !background { refresh() } }
+            if accounts.isEmpty {
+                alerts?.checkEmptyStore()
+            } else {
+                reload()
+                if !background { refresh() }
+            }
             // An inaccessible old token must not block offline access.
             if MailRun.usesCredentials { Task { try? await access.reconcile(engine: instance) } }
         } catch {
@@ -1415,8 +1418,7 @@ extension Workspace {
     func tick(allowRefresh: Bool = true) async {
         guard let engine, !ticking else { return }
         guard !accounts.isEmpty else {
-            // The alert of the last removed account may still be on screen.
-            if allowRefresh, alerts?.isWithdrawing == true { checkAlerts() }
+            if allowRefresh, !initializing, !removingAccount { alerts?.checkEmptyStore() }
             return
         }
         ticking = true
@@ -1448,13 +1450,12 @@ extension Workspace {
     }
 
     /// Returns the mailboxes whose alert waits for a sync. In front, that is the next refresh.
-    private func freshen(due: Set<String>, shown: Set<String>) -> Set<String> {
-        guard let engine, !refreshingInBackground else { return [] }
+    func freshen(due: Set<String>, shown: Set<String>) -> Set<String> {
         let connected = accounts.filter { !$0.sample }
         let ids = Set(connected.map(\.id))
         let plan = alertSync.plan(due: due.intersection(ids), shown: shown.intersection(ids))
         let targets = connected.filter { plan.pull.contains($0.id) }
-        if syncsForAlerts, !targets.isEmpty, syncTask == nil, !removingAccount, !changingAddress {
+        if syncsForAlerts, !targets.isEmpty, syncTask == nil, !removingAccount, !changingAddress, let engine {
             pullForAlerts(targets, engine: engine)
         }
         return plan.hold
@@ -1478,6 +1479,7 @@ extension Workspace {
                     if Task.isCancelled { break }
                     alertSync.finished(account.id, failure: (error as? MailFailure)?.code)
                 }
+                alerts?.betweenMailboxes(account.id, in: targets)
             }
             syncTask = nil
             pullingForAlerts = false
@@ -1540,6 +1542,7 @@ extension Workspace {
                         syncIssues[account.id] = failure?.errorDescription ?? "Couldn’t refresh this account. Try again."
                         refreshVisiblePage()
                     }
+                    alerts?.betweenMailboxes(account.id, in: todo, continuing: next)
                 }
                 todo = next
                 guard !next.isEmpty else { break }

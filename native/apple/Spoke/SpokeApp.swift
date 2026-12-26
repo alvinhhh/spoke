@@ -133,15 +133,11 @@ extension Workspace {
         defer { scheduleRefresh(afterFailedStart: engine == nil) }
         await start(background: true)
         guard engine != nil, !Task.isCancelled else { return }
-        refreshingInBackground = true
-        defer { refreshingInBackground = false }
         await tick(allowRefresh: false)
-        if !Task.isCancelled {
+        await AlertSync.afterBackgroundTick(alerts: alerts) {
             refresh(background: true)
             await waitForRefresh()
         }
-        // Last, because the refresh may have brought a reply. Runs even if time ran out.
-        await alerts?.reconcile()
     }
 }
 #endif

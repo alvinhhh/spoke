@@ -17,13 +17,28 @@ internal sealed partial class Workspace
     private async Task ShowSettings()
     {
         if (!await Leave()) return;
+        var owner = mail;
         var close = IconButton("\uE72B", "Back", "Esc");
         close.Click += async (_, _) => await Run(CloseSettings);
         var name = Theme.Text("Settings", Theme.Heading);
         name.VerticalAlignment = VerticalAlignment.Center;
         var page = Column(28, Line(close, name));
         page.Padding = new(16, 8, 16, 32);
-        foreach (var account in accounts) page.Children.Add(await MailboxSettings(account));
+        // The visible page can still accept a switch change while this one loads.
+        var sections = new List<StackPanel>();
+        CancellationToken preferencesChanged;
+        do
+        {
+            preferencesChanged = alerts?.PreferencesChanged ?? default;
+            sections.Clear();
+            foreach (var account in accounts)
+            {
+                sections.Add(await MailboxSettings(account));
+                if (owner != mail || closing) return;
+                if (preferencesChanged.IsCancellationRequested) break;
+            }
+        } while (preferencesChanged.IsCancellationRequested);
+        foreach (var mailbox in sections) page.Children.Add(mailbox);
         page.Children.Add(Connections());
         page.Children.Add(Column(8, Theme.Text("View", Theme.Strong),
             Toggle("Reading pane beside the list", look.ReadingPane, on => Restyle(look with { ReadingPane = on }), "Shown when the window is wide enough."),
@@ -98,20 +113,24 @@ internal sealed partial class Workspace
         return row;
     }
 
-    private Grid Toggle(string title, bool on, Func<bool, Task> set, string detail = "")
+    private Grid Toggle(string title, bool on, Func<bool, Task> set, string detail = "") =>
+        Toggle(title, new ToggleSetting(on, set), detail);
+
+    private Grid Toggle(string title, ToggleSetting setting, string detail, Action<bool>? settled = null)
     {
-        var toggle = new ToggleSwitch { IsOn = on, MinWidth = 0 };
+        var toggle = new ToggleSwitch { IsOn = setting.Saved, MinWidth = 0 };
         AutomationProperties.SetName(toggle, title);
         bool resetting = false;
         toggle.Toggled += async (_, _) =>
         {
             if (resetting) return;
-            bool done = false;
-            await Run(async () => { await set(toggle.IsOn); done = true; });
-            if (done) return;
-            // Show what is really in effect.
+            var requested = toggle.IsOn;
+            await Run(() => setting.Set(requested));
+            if (setting.Saving) return;
+            settled?.Invoke(setting.Saved);
+            if (toggle.IsOn == setting.Saved) return;
             resetting = true;
-            toggle.IsOn = !toggle.IsOn;
+            toggle.IsOn = setting.Saved;
             resetting = false;
         };
         return Setting(title, detail, toggle);

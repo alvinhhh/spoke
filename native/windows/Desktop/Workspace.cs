@@ -70,7 +70,18 @@ internal sealed partial class Workspace : Window
         root.SizeChanged += (_, _) => Arrange();
         root.Loaded += async (_, _) => { if (mail == null && opening.IsCompleted) await Start(); };
         display.TextScaleFactorChanged += (_, _) => DispatcherQueue.TryEnqueue(() => { Arrange(); Redraw(); });
-        timer.Tick += (_, _) => { _ = Run(Poll); _ = Run(Sync); CheckAlerts(); };
+        timer.Tick += (_, _) =>
+        {
+            if (accounts.Length == 0)
+            {
+                if (alerts?.NeedsCleanup != true) timer.Stop();
+                else if (alerts.Done.IsCompleted) CheckAlerts();
+                return;
+            }
+            _ = Run(Poll);
+            _ = Run(Sync);
+            CheckAlerts();
+        };
         NetworkChange.NetworkAvailabilityChanged += Reconnected;
         Activated += (_, e) => Focused(e.WindowActivationState != WindowActivationState.Deactivated);
         AppWindow.Closing += async (_, e) =>
@@ -336,6 +347,7 @@ internal sealed partial class Workspace : Window
             return;
         }
         var previous = mail;
+        var previousAlerts = alerts;
         Stop();
         work = new();
         (mail, accounts, sample) = (next.Mail, next.Accounts, next.Sample);
@@ -348,6 +360,7 @@ internal sealed partial class Workspace : Window
         {
             // A cancelled sign-in may still be removing the account from the old store.
             await EndSignIn();
+            if (previousAlerts != null) await previousAlerts.DrainWrites();
             await previous.DisposeAsync();
         }
         await Home();
@@ -436,9 +449,10 @@ internal sealed partial class Workspace : Window
     {
         if (accounts.Length == 0)
         {
-            // The timer does not run here, and a removed mailbox can have left an alert.
-            CheckAlerts();
             Welcome();
+            // Welcome stops the mail timer. Retry a failed withdrawal or late post until the store is clear.
+            CheckAlerts();
+            if (!closing && alerts?.NeedsCleanup == true) timer.Start();
             return;
         }
         if (!stage.Children.Contains(desk))
@@ -568,7 +582,7 @@ internal sealed partial class Workspace : Window
                     if (editor.Session.RecoveryChanged) OfferSeparateCopy(editor.Session);
                 }
             }
-            if (stage.Children.Contains(desk)) timer.Start();
+            if (stage.Children.Contains(desk) || (accounts.Length == 0 && alerts?.NeedsCleanup == true)) timer.Start();
             return;
         }
         root.IsHitTestVisible = false;
@@ -577,6 +591,9 @@ internal sealed partial class Workspace : Window
         // A sign-in that already reached the engine either finishes or removes its account first.
         foreach (var task in new[] { opening, signing, modelChange, pairingWindow })
             try { await task; } catch (Exception) { }
+        // An in-flight switch may have installed another store while shutdown waited.
+        alerts?.Stop();
+        if (alerts != null) await alerts.DrainWrites();
         if (mail != null) await mail.DisposeAsync();
         // A mailbox that was just removed still has its stored sign-in to delete.
         try { await removing; } catch (Exception) { }
@@ -729,7 +746,7 @@ internal sealed partial class Workspace : Window
         var updated = await owner.Accounts();
         if (owner != mail || closed) return;
         accounts = updated;
-        CheckAlerts();
+        if (!closing) _ = alerts?.AccountsChanged();
         bool Gone(string? id) => id != null && accounts.All(a => a.Id != id);
         if (Gone(composer?.Account.Id)) CloseComposer();
         if (accounts.Length == 0 || !stage.Children.Contains(desk)) { await Home(); return; }

@@ -9,6 +9,11 @@ internal static class ReminderAlertTests
     [
         ("alert requests and opt-in", Requests), ("alert answers are checked as a whole", Validation),
         ("one alert, acknowledged once", Posting), ("interrupted alert is not posted again", Interrupted),
+        ("alert acknowledgment failures stay local", IndependentAcknowledgments),
+        ("alert switch writes in order", SwitchWrites), ("alert disabled during a Windows request", DisableDuringCheck),
+        ("queued opt-out at store close", DrainPreferences), ("alert invalidated before delivery", BeforeDelivery),
+        ("alert switch during settings rebuild", RebuildPreferences), ("refresh during alert delivery", ReplyBeforeDelivery),
+        ("last mailbox cleanup retries", LastMailbox),
         ("stale alert acknowledgment", Conflicts), ("obsolete alerts leave the open store only", Withdrawal),
         ("no registration without need", Registration), ("alerts refused by Windows", Denied),
         ("replaced reminder notice", Replaced), ("alert after refresh", Freshness), ("refresh during alert registration", MidCheck),
@@ -36,24 +41,41 @@ internal static class ReminderAlertTests
         public readonly HashSet<string> Marked = [];
         public readonly List<string> Posts = [];
         public AlertAccess Access = AlertAccess.Ready;
-        public bool Broken, Refuses, PostingPreviously;
+        public bool Broken, Refuses, PostingPreviously, CannotForget;
         public int Opened, Reads, Attempts;
         public Task? Hold;
         public Action? Opening;
+        public Func<Task>? BeforeOpen, BeforeRead, BeforeShow;
 
         public void Put(string store, string id) { Shown.Add((store, id)); Marked.Add(store); }
         public bool Posting(string store) => PostingPreviously || Hold is { IsCompleted: false } && Attempts > 0;
         public Task<bool> MayHold(string store) => Task.FromResult(Marked.Contains(store));
-        public Task Forget(string store) { Marked.Remove(store); return Task.CompletedTask; }
-        public Task<AlertAccess> Open() { Opened++; Opening?.Invoke(); return Task.FromResult(Access); }
-        public Task<string[]> Current(string store)
+        public Task Forget(string store)
+        {
+            if (CannotForget) throw new IOException();
+            Marked.Remove(store);
+            return Task.CompletedTask;
+        }
+        public async Task<AlertAccess> Open()
+        {
+            Opened++;
+            Opening?.Invoke();
+            if (BeforeOpen != null) await BeforeOpen();
+            return Access;
+        }
+        public async Task<string[]> Current(string store)
         {
             Reads++;
-            return Broken ? throw new InvalidOperationException() : Task.FromResult(Shown.Where(s => s.Store == store).Select(s => s.Id).ToArray());
+            if (BeforeRead != null) await BeforeRead();
+            if (Broken) throw new InvalidOperationException();
+            return Shown.Where(s => s.Store == store).Select(s => s.Id).ToArray();
         }
-        public async Task<bool> Show(string store, string id)
+        public async Task<bool> Show(string store, string id, CancellationToken validity)
         {
             Attempts++;
+            if (BeforeShow != null) await BeforeShow();
+            if (validity.IsCancellationRequested) return false;
+            // Hold models a request already handed to Windows.
             if (Hold != null) await Hold;
             if (Broken) throw new InvalidOperationException();
             if (Refuses) return false;
@@ -76,7 +98,7 @@ internal static class ReminderAlertTests
         public object[] Mailboxes = [Mailbox("work")];
         public string[] Accounts = ["work"];
         public string? AcknowledgeError;
-        public Action<JsonElement>? Acknowledging;
+        public Action<JsonElement>? Acknowledging, Setting;
         public bool Busy;
         public int Told, Untold;
         public readonly Port Port = new();
@@ -91,7 +113,7 @@ internal static class ReminderAlertTests
                 switch (request.GetProperty("action").GetString())
                 {
                     case "list": return new { mailboxes = Mailboxes };
-                    case "set": return null;
+                    case "set": Setting?.Invoke(request); return null;
                     default:
                         Acknowledging?.Invoke(request);
                         if (AcknowledgeError is string code) throw new MailException(code);
@@ -191,6 +213,204 @@ internal static class ReminderAlertTests
         other.AcknowledgeError = null;
         await other.Alerts.Reconcile();
         That(other.Port.Posts.Count == 1 && other.Requests("acknowledge").Length == 2 && other.Told == 0, "A failed acknowledgment is repeated without another alert");
+    }
+
+    private static async Task IndependentAcknowledgments()
+    {
+        foreach (var error in new[] { "storage", "conflict" })
+        {
+            var work = Mailbox("work", id: A, revision: R1, notify: true);
+            await using var desk = new Desk { Accounts = ["work", "home"],
+                Mailboxes = [work, Mailbox("home", id: B, revision: R2, notify: true)] };
+            desk.Acknowledging = request =>
+            {
+                if (request.GetProperty("id").GetString() == A) throw new MailException(error);
+                desk.Mailboxes = [work, Mailbox("home", id: B, revision: R2)];
+            };
+            await desk.Alerts.Reconcile();
+            var calls = desk.Requests("acknowledge");
+            That(desk.Port.Posts.SequenceEqual([A, B]) && calls.Count(r => r.GetProperty("id").GetString() == B) == 1,
+                "One failed acknowledgment does not block the other mailbox");
+            That(calls.Length == (error == "conflict" ? 4 : 2), "Only conflicts retry immediately, with a bound");
+            desk.Port.Shown.Clear();
+            desk.Acknowledging = null;
+            await desk.Alerts.Reconcile();
+            That(desk.Requests("acknowledge").Length == calls.Length + 1 && desk.Port.Posts.Count == 2 && desk.Told == 0,
+                "Retry only the missing acknowledgment after dismissal");
+        }
+    }
+
+    private static async Task SwitchWrites()
+    {
+        foreach (bool firstFails in new[] { false, true })
+        foreach (bool secondFails in new[] { false, true })
+        {
+            var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var writes = new List<bool>();
+            var setting = new ToggleSetting(false, on =>
+            {
+                writes.Add(on);
+                return on ? first.Task : second.Task;
+            });
+            var enable = setting.Set(true);
+            var disable = setting.Set(false);
+            That(setting.Saving && writes.SequenceEqual([true]), "The second change waits for the first write");
+            if (firstFails) first.SetException(new MailException("storage")); else first.SetResult();
+            if (firstFails) await Fails("storage", () => enable); else await enable;
+            That(setting.Saving && setting.Saved == !firstFails, "Do not reset a switch while the next write is pending");
+            if (secondFails) second.SetException(new MailException("storage")); else second.SetResult();
+            if (secondFails) await Fails("storage", () => disable); else await disable;
+            That(!setting.Saving && setting.Saved == (!firstFails && secondFails) && writes.SequenceEqual([true, false]),
+                "The last successful write determines the switch");
+        }
+    }
+
+    private static async Task DrainPreferences()
+    {
+        foreach (bool rebuild in new[] { false, true })
+        {
+            await using var desk = new Desk();
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var resume = new ManualResetEventSlim();
+            desk.Setting = request =>
+            {
+                if (!request.GetProperty("enabled").GetBoolean()) return;
+                entered.TrySetResult();
+                if (!resume.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+            };
+            var setting = desk.Alerts.Preference("work", false);
+            var enable = setting.Set(true);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var latest = rebuild ? desk.Alerts.Preference("work", true) : setting;
+            var disable = latest.Set(false);
+            desk.Alerts.Stop();
+            var drain = desk.Alerts.DrainWrites();
+            try
+            {
+                That(!drain.IsCompleted && latest.Saving, "Closing waits for the queued opt-out");
+                try { await setting.Set(true); That(false, "An old switch cannot write after stop"); }
+                catch (ObjectDisposedException) { }
+            }
+            finally { resume.Set(); }
+            await drain.WaitAsync(TimeSpan.FromSeconds(5));
+            That(disable.IsCompletedSuccessfully && !latest.Saving && !latest.Saved, "Drained before disposal");
+            await Task.WhenAll(enable, disable);
+            That(desk.Requests("set").Select(r => r.GetProperty("enabled").GetBoolean()).SequenceEqual([true, false])
+                && desk.Requests("list").Length == 0, "Both changes commit in order without starting another check");
+        }
+    }
+
+    private static async Task RebuildPreferences()
+    {
+        await using var desk = new Desk();
+        var visible = desk.Alerts.Preference("work", true);
+        desk.Setting = request => desk.Mailboxes = [Mailbox("work", request.GetProperty("enabled").GetBoolean())];
+        var page = desk.Alerts.PreferencesChanged;
+        That(await desk.Alerts.Enabled("work"), "The replacement page initially reads on");
+        // The old page is still visible while the remaining controls load.
+        await visible.Set(false);
+        That(page.IsCancellationRequested, "The replacement cannot install its stale switch");
+        var retry = desk.Alerts.PreferencesChanged;
+        That(!await desk.Alerts.Enabled("work") && !retry.IsCancellationRequested, "The rebuilt switch shows the saved opt-out");
+        await desk.Alerts.Done;
+    }
+
+    private static async Task BeforeDelivery()
+    {
+        foreach (var change in new[] { "disable", "remove", "close" })
+        {
+            await using var desk = new Desk { Mailboxes = [Mailbox("work", id: A, revision: R1, notify: true)] };
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            desk.Port.BeforeShow = () => { entered.TrySetResult(); return resume.Task; };
+            var check = desk.Alerts.Reconcile();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (change == "disable")
+            {
+                desk.Setting = _ => desk.Mailboxes = [Mailbox("work", false)];
+                await desk.Alerts.Set("work", false);
+            }
+            else if (change == "remove")
+            {
+                (desk.Accounts, desk.Mailboxes) = ([], []);
+                _ = desk.Alerts.AccountsChanged();
+            }
+            else desk.Alerts.Stop();
+            resume.SetResult();
+            await check;
+            That(desk.Port.Attempts == 1 && desk.Port.Posts.Count == 0 && desk.Requests("acknowledge").Length == 0
+                && desk.Told == 0, $"No handoff or fallback after {change} during marker cleanup");
+        }
+    }
+
+    private static async Task DisableDuringCheck()
+    {
+        foreach (bool reading in new[] { false, true })
+        foreach (var access in new[] { AlertAccess.Ready, AlertAccess.Blocked })
+        foreach (bool failed in new[] { false, true })
+        {
+            await using var desk = new Desk { Mailboxes = [Mailbox("work", id: A, revision: R1, notify: true)] };
+            desk.Port.Access = access;
+            // A marker without a visible notification forces Current without an intervening withdrawal.
+            if (reading) desk.Port.Marked.Add("live");
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task Pause() { entered.TrySetResult(); return resume.Task; }
+            if (reading) desk.Port.BeforeRead = Pause; else desk.Port.BeforeOpen = Pause;
+            desk.Setting = request =>
+            {
+                if (failed) throw new MailException("storage");
+                desk.Mailboxes = [Mailbox("work", request.GetProperty("enabled").GetBoolean())];
+            };
+            var check = desk.Alerts.Reconcile();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (failed) await Fails("storage", () => desk.Alerts.Set("work", false));
+            else await desk.Alerts.Set("work", false);
+            resume.SetResult();
+            await check;
+            That(desk.Requests("list").Length == 2, "Always reread after the write");
+            if (failed)
+            {
+                var delivered = access == AlertAccess.Ready;
+                That(desk.Port.Attempts == (delivered ? 1 : 0) && desk.Requests("acknowledge").Length == desk.Port.Attempts &&
+                    desk.Told == (delivered ? 0 : 1), "A failed disable leaves delivery enabled");
+                continue;
+            }
+            That(desk.Port.Attempts == 0 && desk.Requests("acknowledge").Length == 0 && desk.Told == 0,
+                "A disabled mailbox never posts, acknowledges or falls back from the old snapshot");
+            That(desk.Port.Shown.Count == 0 && desk.Port.Marked.Count == 0, "The new snapshot still clears the marker");
+        }
+    }
+
+    private static async Task LastMailbox()
+    {
+        await using var desk = new Desk { Mailboxes = [Mailbox("work", id: A, revision: R1, notify: true)] };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        desk.Port.BeforeOpen = () => { entered.TrySetResult(); return resume.Task; };
+        desk.Port.Put("live", C);
+        var check = desk.Alerts.Reconcile();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        desk.Accounts = [];
+        desk.Mailboxes = [];
+        desk.Port.Broken = true;
+        _ = desk.Alerts.AccountsChanged();
+        resume.SetResult();
+        await check;
+        That(desk.Alerts.NeedsCleanup && desk.Told == 0 && desk.Port.Attempts == 0, "Removal cancels delivery and a failed read needs another tick");
+        desk.Port.Broken = false;
+        desk.Port.PostingPreviously = true;
+        await desk.Alerts.Reconcile();
+        That(desk.Alerts.NeedsCleanup && desk.Port.Shown.Count == 0, "A pending post keeps cleanup running");
+        desk.Port.Put("live", B);
+        desk.Port.PostingPreviously = false;
+        desk.Port.CannotForget = true;
+        await desk.Alerts.Reconcile();
+        That(desk.Alerts.NeedsCleanup && desk.Port.Shown.Count == 0 && desk.Port.Marked.Contains("live"), "A late post is withdrawn and its marker retried");
+        desk.Port.CannotForget = false;
+        await desk.Alerts.Reconcile();
+        That(!desk.Alerts.NeedsCleanup && desk.Port.Marked.Count == 0, "The welcome screen can stop the timer");
     }
 
     private static async Task Conflicts()
@@ -356,6 +576,38 @@ internal static class ReminderAlertTests
         desk.Mailboxes = [Mailbox("work"), Mailbox("home", id: B, revision: R2)];
         await desk.Alerts.Reconcile();
         That(desk.Port.Posts.SequenceEqual([B]), "No later alert for a thread that got a reply");
+    }
+
+    private static async Task ReplyBeforeDelivery()
+    {
+        foreach (bool answered in new[] { true, false })
+        {
+            int revision = 0;
+            Func<string, bool> Snapshot()
+            {
+                int prior = revision;
+                return _ => prior == revision;
+            }
+            await using var desk = new Desk(recent: Snapshot) { Mailboxes = [Mailbox("work", id: A, revision: R1, notify: true)] };
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            desk.Port.BeforeShow = () => { entered.TrySetResult(); return resume.Task; };
+            var check = desk.Alerts.Reconcile();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            revision++;
+            desk.Mailboxes = [answered ? Mailbox("work") : Mailbox("work", id: A, revision: R2, notify: true)];
+            _ = desk.Alerts.Reconcile();
+            resume.SetResult();
+            await check;
+            var acknowledgments = desk.Requests("acknowledge");
+            That(desk.Told == 0 && desk.Requests("list").Length == 2, "Recheck without a stale in-window notice");
+            if (answered)
+                That(desk.Port.Attempts == 1 && desk.Port.Posts.Count == 0 && acknowledgments.Length == 0,
+                    "A reply during marker cleanup prevents delivery, even briefly");
+            else
+                That(desk.Port.Attempts == 2 && desk.Port.Posts.SequenceEqual([A]) && acknowledgments.Length == 1
+                    && acknowledgments[0].GetProperty("revision").GetString() == R2, "Only the refreshed reminder is delivered and acknowledged");
+        }
     }
 
     private static async Task WhilePosting()

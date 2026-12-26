@@ -2144,6 +2144,267 @@ fn awaited(folders: &[&str]) -> (Fixture, Mail) {
 }
 
 #[test]
+fn a_filed_reply_cancels_the_reminder_before_the_folder_pass_finishes() {
+    let (mut f, answer) = awaited(&[INBOX, ARCHIVE, SENT]);
+    let answer = answer.moved(ARCHIVE);
+    f.know(&answer);
+    let ready = f.alert();
+    assert_eq!(ready["notify"], true);
+    f.expect([
+        news(INBOX, "1", &[], "2"),
+        news(ARCHIVE, "1", &[answer.state()], "2"),
+    ]);
+
+    // No nextLink for Inbox. The archived answer has its own delta feed.
+    assert_eq!(f.sync().unwrap()["more"], true);
+    f.restart();
+    let waiting = f.alert();
+    assert_eq!(waiting["id"], ready["id"]);
+    assert_eq!(waiting["revision"], ready["revision"]);
+    assert_eq!(waiting["notify"], false);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    assert!(f.alert()["id"].is_null());
+    f.settle();
+    f.done();
+    assert_eq!(
+        f.ask(json!({"op":"reminders"})).unwrap()[0]["state"],
+        "answered"
+    );
+}
+
+#[test]
+fn a_missing_folder_does_not_release_an_alert_ahead_of_a_healthy_folder() {
+    let (f, answer) = awaited(&[INBOX, ARCHIVE, SENT, FILINGS]);
+    let answer = answer.moved(FILINGS);
+    f.know(&answer);
+    f.expect([news(FILINGS, "1", &[answer.state()], "2")]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    f.server().broken = Some((ARCHIVE, 403, "ErrorAccessDenied"));
+    assert_eq!(f.sync().unwrap()["partial"], true);
+    assert_eq!(f.alert()["notify"], false);
+    f.settle();
+    f.done();
+    assert!(f.alert()["id"].is_null());
+}
+
+#[test]
+fn unfinished_history_and_a_failed_folder_do_not_hold_a_completed_inbox() {
+    let (f, _) = awaited(&[INBOX, ARCHIVE, SENT]);
+    f.tune(|sync| {
+        sync.streams[1].cursor = None;
+        sync.streams[1].next = Some(skip(ARCHIVE, "years"));
+        sync.streams[2].failures = 1;
+    });
+    assert_eq!(f.sync().unwrap()["more"], true);
+    assert_eq!(f.alert()["notify"], true);
+    f.done();
+}
+
+#[test]
+fn a_resumed_inbox_check_visits_earlier_folders_after_the_rotation_wraps() {
+    let (mut f, answer) = awaited(&[INBOX, ARCHIVE, SENT, TRASH]);
+    let answer = answer.moved(ARCHIVE);
+    f.know(&answer);
+    f.sync().unwrap();
+    f.sync().unwrap();
+    // The phone sleeps after Archive. A rule files the reply while it sleeps.
+    f.tune(|sync| {
+        assert_eq!(sync.turn, 2);
+        sync.last_inbox_check -= 120;
+        for start in sync
+            .streams
+            .iter_mut()
+            .filter_map(|s| s.pending_since.as_mut())
+        {
+            *start -= 120;
+        }
+    });
+    f.restart();
+    let start = f.server().calls.len();
+    f.expect([news(ARCHIVE, "1", &[answer.state()], "2")]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    assert_eq!(f.alert()["notify"], false);
+    f.sync().unwrap();
+    assert_eq!(f.sync().unwrap()["more"], true);
+    f.restart();
+    assert_eq!(f.alert()["notify"], false);
+    assert_eq!(f.sync().unwrap()["more"], false);
+    f.done();
+    assert_eq!(
+        f.feeds(start),
+        [
+            delta(INBOX, "1"),
+            delta(SENT, "1"),
+            delta(TRASH, "1"),
+            delta(ARCHIVE, "1")
+        ]
+    );
+    assert!(f.alert()["id"].is_null());
+}
+
+#[test]
+fn a_single_page_replacement_inbox_does_not_skip_filed_answers() {
+    let (f, answer) = awaited(&[INBOX, ARCHIVE, SENT]);
+    let answer = answer.moved(ARCHIVE);
+    f.know(&answer);
+    f.expect([
+        step(
+            Method::GET,
+            delta(INBOX, "1"),
+            error(410, "SyncStateNotFound"),
+        ),
+        holds(INBOX, &[]),
+        news(ARCHIVE, "1", &[answer.state()], "2"),
+    ]);
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    assert_eq!(f.alert()["notify"], false);
+    f.settle();
+    f.done();
+    assert!(f.alert()["id"].is_null());
+}
+
+#[test]
+fn losing_a_priority_feed_keeps_the_next_regular_folder_in_line() {
+    let (f, answer) = awaited(&[INBOX, ARCHIVE, SENT, TRASH, FILINGS]);
+    let answer = answer.moved(ARCHIVE);
+    f.know(&answer);
+    f.tune(|sync| {
+        let stream = &mut sync.streams[3];
+        assert_eq!(stream.cursor, Some(delta(TRASH, "1")));
+        stream.cursor = None;
+        stream.change_started = Some(now());
+    });
+    let start = f.server().calls.len();
+    f.expect([
+        step(
+            Method::GET,
+            listing(TRASH),
+            error(404, "ErrorFolderNotFound"),
+        ),
+        news(ARCHIVE, "1", &[answer.state()], "2"),
+    ]);
+    f.check(SyncMode::ReceiveOnly).unwrap();
+    assert_eq!(
+        &f.feeds(start)[..2],
+        [delta(INBOX, "1"), delta(ARCHIVE, "1")]
+    );
+    f.done();
+    assert!(f.alert()["id"].is_null());
+}
+
+fn sleep_between_checks(f: &mut Fixture) {
+    f.restart();
+    f.tune(|sync| {
+        sync.last_inbox_check -= 120;
+        for stream in &mut sync.streams {
+            if let Some(at) = &mut stream.pending_since {
+                *at -= 120;
+            }
+            if let Some(at) = &mut stream.checked_at {
+                *at -= 120;
+            }
+        }
+    });
+}
+
+#[test]
+fn spare_pages_after_a_suspension_pick_up_a_newly_filed_reply() {
+    let (mut f, answer) = awaited(&[INBOX, ARCHIVE, SENT]);
+    let answer = answer.moved(ARCHIVE);
+    f.know(&answer);
+    f.tune(|sync| {
+        for number in 0..6 {
+            let folder = format!("project{number}");
+            sync.streams.push(Stream {
+                cursor: Some(delta(&folder, "1")),
+                folder,
+                ..Default::default()
+            });
+        }
+    });
+    // Eight non-Inbox folders. The next wake crosses the end of the rotation.
+    for _ in 0..2 {
+        assert_eq!(f.check(SyncMode::ReceiveOnly).unwrap()["more"], true);
+        sleep_between_checks(&mut f);
+    }
+    // Archive was already checked last wake. Only one folder is outstanding.
+    // The reminder becomes due now, after delivery of the reply to Archive.
+    f.expect([news(ARCHIVE, "1", &[answer.state()], "2")]);
+    let start = f.server().calls.len();
+    let result = f.check(SyncMode::ReceiveOnly).unwrap();
+    assert_eq!(result["more"], false);
+    assert!(f.alert()["id"].is_null(), "a reply was already available");
+    assert!(f.feeds(start).len() <= 8);
+    f.done();
+}
+
+#[test]
+fn a_quiet_mailbox_larger_than_one_wake_finishes_after_sleep() {
+    for extra in [6, 14, 27] {
+        let (mut f, _) = awaited(&[INBOX, ARCHIVE, SENT]);
+        f.tune(|sync| {
+            for number in 0..extra {
+                let folder = format!("project{number}");
+                sync.streams.push(Stream {
+                    cursor: Some(delta(&folder, "1")),
+                    folder,
+                    ..Default::default()
+                });
+            }
+        });
+        let start = f.server().calls.len();
+        // One Inbox and at most seven folder deltas per wake. Account for
+        // one fresh check of folders already visited before a suspension.
+        let max_wakes = (2 * (extra + 2_usize)).div_ceil(7);
+        let mut more = true;
+        for _ in 0..max_wakes {
+            sleep_between_checks(&mut f);
+            let result = f.check(SyncMode::ReceiveOnly).unwrap();
+            assert_eq!(result["incomplete"], false);
+            more = result["more"] == true;
+            if !more {
+                break;
+            }
+        }
+        assert!(
+            !more,
+            "a quiet mailbox with {extra} extra folders never finished"
+        );
+        let feeds = f.feeds(start);
+        for number in 0..extra {
+            assert!(feeds.contains(&delta(&format!("project{number}"), "1")));
+        }
+        // An alert that just became due still gets one bounded wait when
+        // the available pages could not cover every stale folder.
+        assert_eq!(f.alert()["notify"], false);
+        f.mailbox(|m| assert!(alert_for_mailbox(m, now() + 45).unwrap().notify));
+        f.done();
+    }
+}
+
+#[test]
+fn a_quiet_folder_pass_releases_the_alert_on_completion_or_timeout() {
+    let (mut f, _) = awaited(&[INBOX, ARCHIVE, SENT]);
+    let ready = f.alert();
+    assert_eq!(f.sync().unwrap()["more"], true);
+    assert_eq!(f.alert()["notify"], false);
+    let hold = f.mailbox(|m| m.get::<Hold>(ALERT_HOLD)).unwrap().unwrap();
+    f.restart();
+    assert_eq!(f.sync().unwrap()["more"], true);
+    assert_eq!(f.alert()["notify"], false);
+    f.mailbox(|m| {
+        assert!(alert_for_mailbox(m, hold.since + 45).unwrap().notify);
+        m.set("offline", &true).unwrap();
+        assert!(alert_for_mailbox(m, now()).unwrap().notify);
+        m.set("offline", &false).unwrap();
+    });
+    assert_eq!(f.sync().unwrap()["more"], false);
+    f.done();
+    assert_eq!(f.alert(), ready);
+}
+
+#[test]
 fn a_reply_on_a_later_delta_page_cancels_an_unannounced_follow_up() {
     let (mut f, answer) = awaited(&[INBOX, SENT]);
     let ready = f.alert();
@@ -2348,6 +2609,9 @@ fn only_a_healthy_feed_of_new_mail_holds_an_alert() {
     f.tune(|sync| {
         sync.turn = 1;
         sync.streams[1].cursor = None;
+        // Isolate Inbox retries. A healthy, unchecked Sent feed would have
+        // a separate reason to defer the alert during this pass.
+        sync.streams[2].failures = 1;
     });
     f.sync().unwrap();
     assert_eq!(f.alert()["notify"], true);

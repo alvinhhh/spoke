@@ -37,11 +37,7 @@ internal sealed class WindowsAlerts(string folder) : IAlertPort
     public Task Forget(string store)
     {
         if (clearing.TryGetValue(store, out var old) && !old.IsCompleted) return old;
-        return clearing[store] = Task.Run(() =>
-        {
-            try { File.Delete(Marker(store)); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        });
+        return clearing[store] = Task.Run(() => File.Delete(Marker(store)));
     }
 
     public Task<AlertAccess> Open() => opening.IsCompleted ? opening = Task.Run(() => Register()) : opening;
@@ -90,23 +86,27 @@ internal sealed class WindowsAlerts(string folder) : IAlertPort
             (await AppNotificationManager.Default.GetAllAsync()).Where(n => n.Group == store).Select(n => n.Tag).ToArray());
     }
 
-    public Task<bool> Show(string store, string id)
+    public Task<bool> Show(string store, string id, CancellationToken validity)
     {
         if (posting.TryGetValue((store, id), out var active) && !active.IsCompleted) return active;
         var prior = clearing.GetValueOrDefault(store, Task.CompletedTask);
         return posting[(store, id)] = Task.Run(async () =>
         {
-            try { await prior; return Deliver(store, id); }
+            // Wait for deletion to finish. Deliver rewrites the marker even if deletion failed.
+            await prior.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            try { return !validity.IsCancellationRequested && Deliver(store, id, validity); }
             catch (Exception) { return false; }
         });
     }
 
-    private bool Deliver(string store, string id)
+    private bool Deliver(string store, string id, CancellationToken validity)
     {
         File.WriteAllBytes(Marker(store), []);
         var alert = new AppNotificationBuilder().AddText("Follow-up due").AddText("Open Reminders to review.").BuildNotification();
         (alert.Group, alert.Tag) = (store, id);
-        AppNotificationManager.Default.Show(alert);
+        var manager = AppNotificationManager.Default;
+        if (validity.IsCancellationRequested) return false;
+        manager.Show(alert);
         return alert.Id != 0;
     }
 
@@ -190,10 +190,14 @@ internal sealed partial class Workspace
         try { enabled = await current.Enabled(account.Id); }
         catch (MailException) { return Setting(name, "Unavailable"); }
         var note = Theme.Text("", Theme.Secondary);
+        int revision = 0;
         async Task ShowAccess()
         {
             // Asking registers the app with Windows, so it waits until alerts are on.
+            if (current != alerts || closing) return;
+            var request = ++revision;
             var access = enabled ? await current.Access() : AlertAccess.Ready;
+            if (request != revision || current != alerts || closing) return;
             SetNote(note, !enabled ? "" : access switch
             {
                 AlertAccess.Blocked => "Notifications for Spoke are turned off in Windows. Due follow-ups show in this window instead.",
@@ -202,12 +206,13 @@ internal sealed partial class Workspace
                 _ => ""
             });
         }
-        var row = Toggle(name, enabled, async on =>
+        var row = Toggle(name, current.Preference(account.Id, enabled),
+            "A Windows notification when a follow-up is due, without mail details. Spoke must be open.", on =>
         {
-            await current.Set(account.Id, on);
+            if (current != alerts || closing || enabled == on) return;
             enabled = on;
             _ = ShowAccess();
-        }, "A Windows notification when a follow-up is due, without mail details. Spoke must be open.");
+        });
         _ = ShowAccess();
         return Column(4, row, note);
     }

@@ -66,6 +66,7 @@ final class ReminderAlertTests: XCTestCase {
         XCTAssertEqual(sent, [
             ["op": "reminderAlerts", "action": "set", "accountId": "work", "enabled": true],
             ["op": "reminderAlerts", "action": "list"],
+            ["op": "reminderAlerts", "action": "list"],
             ["op": "reminderAlerts", "action": "acknowledge", "accountId": "work", "id": first, "revision": old],
         ])
     }
@@ -124,6 +125,27 @@ final class ReminderAlertTests: XCTestCase {
         await alerts.reconcile()
         XCTAssertEqual(center.visible, [name(first)])
         XCTAssertTrue(center.posts.isEmpty)
+    }
+
+    func testClearingAnAlertStopsPollingButKeepsItsPendingReceipt() async {
+        var shown = [Set<String>]()
+        alerts = ReminderAlerts(engine: engine, center: center, store: .mail) { _, visible in
+            shown.append(visible)
+            return []
+        }
+        due(first, old)
+        engine.failures["acknowledge"] = MailFailure(code: "storage")
+        await alerts.reconcile()
+        await alerts.reconcile()
+        center.visible.removeAll()
+        engine.failures.removeAll()
+        await alerts.reconcile()
+        XCTAssertEqual(shown, [[], ["work"], []])
+        XCTAssertEqual(center.posts, [name(first)])
+        XCTAssertEqual(engine.boxes["work"]?.acknowledged, old)
+        let calls = center.log.count
+        await alerts.reconcile()
+        XCTAssertEqual(center.log.count, calls)
     }
 
     func testNewlyDueMailReplacesTheAlertAndADismissedOneIsWithdrawn() async {
@@ -271,6 +293,21 @@ final class ReminderAlertTests: XCTestCase {
         XCTAssertEqual(engine.count("acknowledge"), 1)
     }
 
+    func testARefusedPostDoesNotBlockAnotherMailbox() async {
+        due(first, old, in: "home")
+        due(second, old)
+        center.onPost = { [self] in
+            center.refusal = center.posts.last == name(first) ? MailFailure(code: "internal") : nil
+        }
+        await alerts.reconcile()
+        center.onPost = nil
+        await alerts.reconcile()
+        XCTAssertEqual(center.posts, [name(first), name(second)])
+        XCTAssertEqual(center.visible, [name(second)])
+        XCTAssertNil(engine.boxes["home"]?.acknowledged)
+        XCTAssertEqual(engine.boxes["work"]?.acknowledged, old)
+    }
+
     func testAStaleAcknowledgementReadsTheListAgain() async {
         due(first, old)
         center.onPost = { [self] in
@@ -281,14 +318,14 @@ final class ReminderAlertTests: XCTestCase {
         // Part of what was due is settled. The alert on screen still stands for the rest.
         XCTAssertEqual(center.posts, [name(first)])
         XCTAssertEqual(engine.boxes["work"]?.acknowledged, new)
-        XCTAssertEqual(engine.count("list"), 2)
+        XCTAssertEqual(engine.count("list"), 3)
     }
 
     func testPersistentConflictsStop() async {
         due(first, old)
         engine.failures["acknowledge"] = MailFailure(code: "conflict")
         await alerts.reconcile()
-        XCTAssertEqual(engine.count("list"), 4)
+        XCTAssertEqual(engine.count("list"), 5)
         XCTAssertEqual(center.posts, [name(first)])
     }
 
@@ -337,6 +374,34 @@ final class ReminderAlertTests: XCTestCase {
     }
 
     // MARK: Withdrawals the system has not confirmed
+
+    func testRestartWithoutAccountsRetriesTheSweepUntilTheSystemConfirmsRemoval() async {
+        let other = name(second, .sample)
+        center.visible = [name(first), other]
+        center.ignoredWithdrawals = 1
+        engine.failures["list"] = MailFailure(code: "storage")
+        await alerts.checkEmptyStore()?.value
+        XCTAssertTrue(center.log.isEmpty)
+        XCTAssertFalse(alerts.loaded)
+
+        engine.failures.removeAll()
+        await alerts.checkEmptyStore()?.value
+        XCTAssertTrue(alerts.isWithdrawing)
+        XCTAssertEqual(center.visible, [name(first), other])
+        await alerts.checkEmptyStore()?.value
+        XCTAssertEqual(center.visible, [other])
+        XCTAssertEqual(center.withdrawals, [[name(first)], [name(first)]])
+        XCTAssertFalse(alerts.isWithdrawing)
+        XCTAssertNil(alerts.checkEmptyStore())
+        XCTAssertEqual(engine.count("list"), 3)
+    }
+
+    func testRestartWithoutAccountsOrNotificationsSweepsOnce() async {
+        await alerts.checkEmptyStore()?.value
+        XCTAssertNil(alerts.checkEmptyStore())
+        XCTAssertEqual(engine.count("list"), 1)
+        XCTAssertEqual(center.log, ["identifiers"])
+    }
 
     func testAnUnconfirmedWithdrawalIsRepeatedUntilTheAlertIsGone() async {
         due(first, old)
@@ -392,6 +457,48 @@ final class ReminderAlertTests: XCTestCase {
     }
 
     // MARK: Syncing first
+
+    func testForegroundRefreshPostsBeforeTheNextMailboxOutlastsTheFreshnessWindow() async {
+        let batch = [account(id: "home"), account()]
+        due(first, old, in: "home")
+        due(second, old)
+        var sync = AlertSync()
+        var now = ContinuousClock.now
+        alerts = ReminderAlerts(engine: engine, center: center, store: .mail) { due, shown in
+            sync.plan(due: due, shown: shown, at: now).hold
+        }
+        // Work was recent enough to alert, but a new check may bring a reply.
+        sync.finished("work", at: now)
+        alerts.beginChecking("home")
+        sync.finished("home", at: now)
+        alerts.endChecking("home")
+        let interim = alerts.betweenMailboxes("home", in: batch)
+        alerts.beginChecking("work")
+        await interim?.value
+        XCTAssertEqual(center.posts, [name(first)])
+        XCTAssertEqual(engine.boxes["home"]?.acknowledged, old)
+        XCTAssertNil(engine.boxes["work"]?.acknowledged)
+
+        now = now.advanced(by: .seconds(121))
+        sync.finished("work", at: now)
+        alerts.endChecking("work")
+        XCTAssertEqual(sync.plan(due: ["home", "work"], shown: [], at: now).hold, ["home"])
+        await alerts.reconcile()
+        XCTAssertEqual(center.posts, [name(first), name(second)])
+    }
+
+    func testOnlyCompletedAttemptsWithMoreMailboxesNeedAnInterimPass() async {
+        let home = account(id: "home"), work = account()
+        let batch = [home, work]
+        XCTAssertNil(alerts.betweenMailboxes("work", in: [work]))
+        XCTAssertNil(alerts.betweenMailboxes("work", in: batch))
+        XCTAssertNil(alerts.betweenMailboxes("home", in: batch, continuing: [home]))
+        XCTAssertTrue(engine.sent.isEmpty)
+
+        due(second, old)
+        await alerts.betweenMailboxes("work", in: batch, continuing: [home])?.value
+        XCTAssertEqual(center.posts, [name(second)])
+    }
 
     func testANewAlertWaitsForASyncAndAReplySettlesIt() async {
         due(first, old, in: "home")
@@ -538,12 +645,187 @@ final class ReminderAlertTests: XCTestCase {
         } catch { XCTAssertTrue(error is CancellationError) }
     }
 
-    private func account(sample: Bool = false) -> MailAccount {
-        MailAccount(id: "work", provider: .gmail, email: "alex@northwind.example", name: "Alex", aliases: [],
+    private func account(id: String = "work", sample: Bool = false) -> MailAccount {
+        MailAccount(id: id, provider: .gmail, email: "alex@northwind.example", name: "Alex", aliases: [],
                     signature: "", sample: sample)
     }
 
     // MARK: Races
+
+    func testExpirationDuringTickWithdrawsObsoleteAlertsWithoutPostingUnverifiedMail() async {
+        let workspace = Workspace()
+        workspace.accounts = [account()]
+        alerts = ReminderAlerts(engine: engine, center: center, store: .mail) { due, shown in
+            workspace.freshen(due: due, shown: shown)
+        }
+        center.visible = [name(first)]
+        due(second, new)
+        let tick = Gate()
+        let background = Task {
+            await tick.wait()
+            await AlertSync.afterBackgroundTick(alerts: alerts) { XCTFail("Expired before refresh") }
+        }
+        await tick.reached()
+        background.cancel()
+        tick.open()
+        await background.value
+        XCTAssertEqual(center.withdrawals, [[name(first)]])
+        XCTAssertTrue(center.posts.isEmpty)
+        XCTAssertEqual(engine.count("acknowledge"), 0)
+    }
+
+    func testBackgroundRefreshPostsBeforeExpirationDuringTheNextMailbox() async {
+        let batch = [account(id: "home"), account()]
+        due(first, old, in: "home")
+        due(second, old)
+        var sync = AlertSync()
+        var now = ContinuousClock.now
+        alerts = ReminderAlerts(engine: engine, center: center, store: .mail) { due, shown in
+            sync.plan(due: due, shown: shown, at: now).hold
+        }
+        let stalled = Gate()
+        let background = Task {
+            await AlertSync.afterBackgroundTick(alerts: alerts) {
+                sync.finished("home", at: now)
+                let interim = alerts.betweenMailboxes("home", in: batch)
+                alerts.beginChecking("work")
+                defer { alerts.endChecking("work") }
+                await interim?.value
+                await stalled.wait()
+            }
+        }
+        await stalled.reached()
+        XCTAssertEqual(center.posts, [name(first)])
+        XCTAssertEqual(engine.boxes["home"]?.acknowledged, old)
+        XCTAssertNil(engine.boxes["work"]?.acknowledged)
+
+        background.cancel()
+        // Time can pass while suspended before cleanup gets to run.
+        now = now.advanced(by: .seconds(121))
+        stalled.open()
+        await background.value
+        XCTAssertEqual(center.posts, [name(first)])
+        XCTAssertEqual(engine.count("acknowledge"), 1)
+    }
+
+    func testExpirationBetweenMailboxesOnlyReleasesTheAttemptedOne() async {
+        due(first, old, in: "home")
+        due(second, old)
+        var sync = AlertSync()
+        alerts = ReminderAlerts(engine: engine, center: center, store: .mail) { due, shown in
+            sync.plan(due: due, shown: shown).hold
+        }
+        let between = Gate()
+        let background = Task {
+            await AlertSync.afterBackgroundTick(alerts: alerts) {
+                sync.finished("home", failure: "offline")
+                await between.wait()
+                if !Task.isCancelled { sync.finished("work") }
+            }
+        }
+        await between.reached()
+        background.cancel()
+        between.open()
+        await background.value
+        XCTAssertEqual(center.posts, [name(first)])
+        XCTAssertNil(engine.boxes["work"]?.acknowledged)
+        sync.finished("work")
+        await alerts.reconcile()
+        XCTAssertEqual(center.posts, [name(first), name(second)])
+    }
+
+    private func suspendFinalPermission() -> Gate {
+        let permission = Gate()
+        // The first check decides whether to sync. The second precedes delivery.
+        center.onPermission = { [self] in center.onPermission = { await permission.wait() } }
+        return permission
+    }
+
+    func testDismissalDuringFinalPermissionDoesNotPostOrBlockAnotherMailbox() async {
+        due(first, old, in: "home")
+        due(second, old)
+        let permission = suspendFinalPermission()
+        let running = Task { await alerts.reconcile() }
+        await permission.reached()
+        engine.boxes["home"] = .init(enabled: true)
+        permission.open()
+        await running.value
+        XCTAssertEqual(center.posts, [name(second)])
+        XCTAssertEqual(engine.count("acknowledge"), 1)
+        XCTAssertEqual(engine.boxes["work"]?.acknowledged, old)
+    }
+
+    func testReschedulingDuringFinalPermissionOnlyPostsTheReplacement() async {
+        due(first, old)
+        let permission = suspendFinalPermission()
+        let running = Task { await alerts.reconcile() }
+        await permission.reached()
+        due(second, new)
+        permission.open()
+        await running.value
+        XCTAssertEqual(center.posts, [name(second)])
+        XCTAssertEqual(engine.boxes["work"]?.acknowledged, new)
+    }
+
+    func testUndoDuringFinalPermissionCanLeaveOnlyAlreadyAcknowledgedMail() async {
+        due(first, old)
+        let permission = suspendFinalPermission()
+        let running = Task { await alerts.reconcile() }
+        await permission.reached()
+        engine.boxes["work"] = .init(enabled: true, id: first, revision: new, acknowledged: new)
+        permission.open()
+        await running.value
+        XCTAssertTrue(center.posts.isEmpty)
+        XCTAssertEqual(engine.count("acknowledge"), 0)
+    }
+
+    func testOptOutDuringFinalPermissionPreventsDelivery() async {
+        due(first, old)
+        let permission = suspendFinalPermission(), saved = Gate()
+        engine.onSet = { saved.signal() }
+        let running = Task { await alerts.reconcile() }
+        await permission.reached()
+        let off = alerts.set(false, for: "work")
+        await saved.reached()
+        permission.open()
+        await off.value
+        await running.value
+        XCTAssertFalse(alerts.isOn("work"))
+        XCTAssertTrue(center.posts.isEmpty)
+        XCTAssertEqual(engine.count("acknowledge"), 0)
+    }
+
+    func testDismissalWhilePostingWithdrawsAnAcceptedAlert() async {
+        due(first, old)
+        let post = Gate()
+        center.onPost = { await post.wait() }
+        let running = Task { await alerts.reconcile() }
+        await post.reached()
+        engine.boxes["work"] = .init(enabled: true)
+        post.open()
+        await running.value
+        XCTAssertEqual(center.withdrawals, [[name(first)]])
+        XCTAssertTrue(center.visible.isEmpty)
+        XCTAssertNil(engine.boxes["work"]?.acknowledged)
+    }
+
+    func testOptOutCommittedDuringDeliveryWithdrawsTheLatePost() async {
+        due(first, old)
+        let post = Gate(), saved = Gate()
+        center.onPost = { await post.wait() }
+        engine.onSet = { saved.signal() }
+        let running = Task { await alerts.reconcile() }
+        await post.reached()
+        let off = alerts.set(false, for: "work")
+        await saved.reached()
+        post.open()
+        await off.value
+        await running.value
+        XCTAssertFalse(alerts.isOn("work"))
+        XCTAssertEqual(center.withdrawals, [[name(first)]])
+        XCTAssertTrue(center.visible.isEmpty)
+        XCTAssertNil(engine.boxes["work"]?.acknowledged)
+    }
 
     func testRequestsDuringAPassShareOneMore() async {
         due(first, old)
@@ -557,7 +839,7 @@ final class ReminderAlertTests: XCTestCase {
         await running.value
         for task in more { await task.value }
         XCTAssertEqual(center.posts, [name(first)])
-        XCTAssertLessThanOrEqual(engine.count("list"), 3)
+        XCTAssertLessThanOrEqual(engine.count("list"), 4)
     }
 
     func testAnAccountRemovedWhileItsAlertIsPostedLeavesNothingBehind() async {
@@ -629,8 +911,9 @@ private final class Gate {
     private var isOpen = false, isReached = false
 
     func open() { isOpen = true }
+    func signal() { isReached = true }
     func wait() async {
-        isReached = true
+        signal()
         await poll { self.isOpen }
     }
     func reached() async { await poll { self.isReached } }
@@ -652,7 +935,7 @@ private final class FakeCenter: AlertCenter {
     var refusal: Error?
     var visible = Set<String>()
     var onPrompt: (() async -> Void)?
-    var onPermission: (() -> Void)?
+    var onPermission: (() async -> Void)?
     var onPost: (() async -> Void)?
     /// The system can still list an alert after it was asked to remove it.
     var ignoredWithdrawals = 0
@@ -662,7 +945,7 @@ private final class FakeCenter: AlertCenter {
 
     func permission() async -> AlertPermission {
         log.append("permission")
-        onPermission?()
+        await onPermission?()
         return status
     }
 
@@ -704,6 +987,7 @@ private final class FakeMail: AccountEngine {
 
     var boxes = [String: Box]()
     var failures = [String: Error]()
+    var onSet: (() -> Void)?
     /// Acknowledgements that fail, by mailbox.
     var refused = [String: Error]()
     var retryAfter: Int64?
@@ -750,12 +1034,13 @@ private final class FakeMail: AccountEngine {
             box.enabled = request["enabled"] as? Bool ?? false
         } else {
             if let failure = refused[account] { throw failure }
-            guard box.id == request["id"] as? String, box.revision == request["revision"] as? String else {
+            guard box.enabled, box.id == request["id"] as? String, box.revision == request["revision"] as? String else {
                 throw MailFailure(code: "conflict")
             }
             box.acknowledged = box.revision
         }
         boxes[account] = box
+        if action == "set" { onSet?() }
         return [String: Any]()
     }
 }

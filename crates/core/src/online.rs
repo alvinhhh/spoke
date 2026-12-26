@@ -24,6 +24,13 @@ struct Stream {
     rounds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     change_started: Option<i64>,
+    // An Inbox delta only covers that folder. A rule can move a reply into
+    // another folder before we see it. Remember which feeds still need a poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_since: Option<i64>,
+    // Last completed Graph page, including the initial listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_at: Option<i64>,
     #[serde(default)]
     failures: u8,
 }
@@ -65,6 +72,7 @@ enum Slot {
     Inbox,
     Live,
     Rotation,
+    Spare,
 }
 impl Slot {
     /// One check has eight pages. Two always go to the rotation, so that a feed
@@ -104,9 +112,19 @@ impl SyncState {
         match slot {
             Slot::Inbox => self.streams.iter().position(|s| s.folder == "inbox"),
             Slot::Live => self.live(turn),
+            Slot::Spare => self.stale_folder(),
             Slot::Rotation => None,
         }
-        .unwrap_or(turn)
+        .unwrap_or_else(|| self.unchecked_after_wrap().unwrap_or(turn))
+    }
+
+    // A new Inbox check can interrupt a rotation after earlier folders have
+    // already had their turn. Finish those feeds after wrapping back to Inbox.
+    fn unchecked_after_wrap(&self) -> Option<usize> {
+        if self.turn != 0 {
+            return None;
+        }
+        self.streams.iter().position(|s| s.pending_since.is_some())
     }
 
     /// The inbox first, then the feed that started last. An older one may be
@@ -127,10 +145,65 @@ impl SyncState {
             })
     }
 
+    fn begin_folder_pass(&mut self, clock: i64) {
+        // A borrowed check shortly after the last one continues the same
+        // pass. After a long suspension earlier folders need a fresh check.
+        if self
+            .streams
+            .iter()
+            .any(|s| s.pending_since.is_some_and(|at| settle_window(at, clock)))
+        {
+            return;
+        }
+        // Each wake starts with Inbox. After wrapping, only renew the wait
+        // for the folders still outstanding. Reopening the entire pass on
+        // every wake would prevent larger accounts from ever reaching rest.
+        let finishing = self.unchecked_after_wrap().is_some();
+        for stream in &mut self.streams {
+            if finishing && stream.pending_since.is_none() {
+                continue;
+            }
+            // Paged deltas have their own wait. Initial backfill and broken
+            // feeds keep their turn but must not hold up an alert.
+            stream.pending_since = (stream.folder != "inbox"
+                && stream.cursor.is_some()
+                && stream.next.is_none()
+                && stream.failures == 0)
+                .then_some(clock);
+        }
+    }
+
+    // A wake may finish a rotation that started before the device slept.
+    // Use any leftover pages for the oldest checks, without reopening the
+    // rotation. A large, quiet mailbox must still reach more=false.
+    fn stale_folder(&self) -> Option<usize> {
+        let inbox = self.streams.iter().find(|s| s.folder == "inbox")?;
+        if inbox.failures != 0 || inbox.cursor.is_none() {
+            return None;
+        }
+        self.streams
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.folder != "inbox"
+                    && s.failures == 0
+                    && s.cursor.is_some()
+                    && s.next.is_none()
+                    && s.pending_since.is_none()
+                    && self
+                        .last_inbox_check
+                        .saturating_sub(s.checked_at.unwrap_or_default())
+                        >= SETTLE_SECONDS
+            })
+            .min_by_key(|(_, s)| s.checked_at)
+            .map(|(index, _)| index)
+    }
+
     fn more(&self, graph: bool) -> bool {
         (graph && self.discovered == 0 && self.retry_discovery == 0)
             || self.streams.iter().any(|stream| {
-                stream.failures == 0 && (stream.cursor.is_none() || stream.next.is_some())
+                stream.pending_since.is_some()
+                    || (stream.failures == 0 && (stream.cursor.is_none() || stream.next.is_some()))
             })
             || self.turn != 0
     }
@@ -220,9 +293,9 @@ pub(super) fn record_result(
     Ok(())
 }
 
-// More work may mean years of older mail or just another outgoing edit. Only
-// a live change feed with a continuation suggests a reply may be on its way,
-// or a new listing that replaces an expired one and still carries its start.
+// More work may mean years of older mail or just another outgoing edit.
+// A change feed with a continuation or a replacement for an expired cursor
+// can still deliver replies. Graph also tracks the pass across folders.
 fn change_start(previous: Option<i64>, live: bool, more: bool, clock: i64) -> Option<i64> {
     (more && (live || previous.is_some())).then(|| previous.unwrap_or(clock))
 }
@@ -292,9 +365,9 @@ fn settling(m: &Mailbox, clock: i64) -> Result<bool> {
     // A reply can have been moved by another client before we see it. Any fresh
     // feed may bring it, whatever an older one is still doing.
     Ok(m.get::<SyncState>("sync")?.is_some_and(|sync| {
-        sync.streams
-            .iter()
-            .any(|s| (s.live() || s.relisting()) && recent(s.change_started))
+        sync.streams.iter().any(|s| {
+            recent(s.pending_since) || ((s.live() || s.relisting()) && recent(s.change_started))
+        }) || (settle_window(sync.last_inbox_check, clock) && sync.stale_folder().is_some())
     }))
 }
 
@@ -577,21 +650,33 @@ impl Engine {
             if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(500) {
                 break;
             }
-            let poll = match (page, mode) {
-                (_, SyncMode::ReceiveOnly) => Poll::ReceiveOnly(Slot::of(page)),
-                (0, _) => Poll::Wake,
-                _ => Poll::Continue(Slot::of(page)),
+            let (poll, failures) = if result["more"] == true {
+                let poll = match (page, mode) {
+                    (_, SyncMode::ReceiveOnly) => Poll::ReceiveOnly(Slot::of(page)),
+                    (0, _) => Poll::Wake,
+                    _ => Poll::Continue(Slot::of(page)),
+                };
+                let failures = content_failures(self.lock()?.store.mailbox(&a.id)?, poll)?;
+                (poll, failures)
+            } else {
+                if a.provider != Provider::Graph
+                    || !self
+                        .lock()?
+                        .store
+                        .mailbox(&a.id)?
+                        .get::<SyncState>("sync")?
+                        .is_some_and(|sync| sync.stale_folder().is_some())
+                {
+                    break;
+                }
+                (Poll::ReceiveOnly(Slot::Spare), 0)
             };
-            let failures = content_failures(self.lock()?.store.mailbox(&a.id)?, poll)?;
             client.set_content_retry(failures >= 2);
             result = match self.pull_page(a, client, None, cancel, poll) {
                 Err(Error::Cancelled) if !cancel.load(Ordering::Acquire) => break,
                 other => other?,
             };
             changed += result["changed"].as_u64().ok_or(Error::Internal)?;
-            if result["more"] != true {
-                break;
-            }
         }
         result["changed"] = json!(changed);
         Ok(result)
@@ -677,7 +762,7 @@ impl Engine {
         let previous = cursor.turn % cursor.streams.len();
         let i = cursor.index(poll);
         // A priority poll borrows a slot. Resume the interrupted rotation.
-        let next_turn = if i == previous {
+        let next_turn = if i == previous && cursor.unchecked_after_wrap().is_none() {
             (i + 1) % cursor.streams.len()
         } else {
             previous
@@ -693,6 +778,8 @@ impl Engine {
         if stream.folder == "inbox" {
             cursor.last_inbox_check = now();
         }
+        // Only successful pages and handled errors save this new state.
+        stream.pending_since = None;
         let page = match fetched {
             Ok(p) => p,
             Err(Remote::Expired) => {
@@ -714,7 +801,9 @@ impl Engine {
                 // A deleted folder has no continuation. Other folders must
                 // continue, even if a mailbox move is still propagating.
                 let gone = cursor.streams.remove(i);
-                cursor.turn = i % cursor.streams.len().max(1);
+                // A priority poll can remove a folder on either side of
+                // the next regular one. Keep that folder in line.
+                cursor.turn = (previous - usize::from(i < previous)) % cursor.streams.len().max(1);
                 let mut state = self.lock()?;
                 state.mark_incomplete(id)?;
                 let m = state.store.mailbox(id)?;
@@ -763,6 +852,10 @@ impl Engine {
                 .mailbox(id)?
                 .mark_gap(Some(&stream.folder))?;
         }
+        let check_folders = graph
+            && stream.folder == "inbox"
+            && stream.next.is_none()
+            && (stream.cursor.is_some() || stream.change_started.is_some());
         stream.failures = 0;
         stream.change_started = change_start(
             stream.change_started,
@@ -774,6 +867,12 @@ impl Engine {
         if stream.next.is_none() {
             stream.cursor = Some(page.cursor.clone().ok_or(Error::Unavailable)?);
             stream.rounds = stream.rounds.saturating_add(1);
+            if graph {
+                stream.checked_at = Some(now());
+            }
+        }
+        if check_folders {
+            cursor.begin_folder_pass(now());
         }
         cursor.turn = next_turn;
         let more = cursor.more(graph);

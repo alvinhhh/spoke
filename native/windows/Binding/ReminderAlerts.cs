@@ -42,6 +42,35 @@ public sealed partial class Mail
 
 public enum AlertAccess { Ready, Blocked, Elevated, Unsupported }
 
+// A switch may change again while its previous write is in flight. Commit in input
+// order and restore only the last successful value once all writes have finished.
+public sealed class ToggleSetting(bool initial, Func<bool, Task> save)
+{
+    private Task pending = Task.CompletedTask;
+    public bool Saved { get; private set; } = initial;
+    public bool Saving => !pending.IsCompleted;
+
+    // A store can own the queue so it survives rebuilding the settings page.
+    internal Func<Func<Task>, Task>? Enqueue { get; init; }
+
+    public Task Set(bool value)
+    {
+        async Task Save()
+        {
+            await save(value);
+            Saved = value;
+        }
+        return pending = Enqueue != null ? Enqueue(Save) : Write(pending, Save);
+    }
+
+    internal static async Task Write(Task previous, Func<Task> save)
+    {
+        try { await previous; }
+        catch (Exception) { } // The previous caller reports its own error.
+        await save();
+    }
+}
+
 // The notifications of Windows. The tests substitute it. Only an opaque ID and the name of the store pass through here.
 public interface IAlertPort
 {
@@ -54,8 +83,8 @@ public interface IAlertPort
     // Registers the app if that has not happened yet.
     Task<AlertAccess> Open();
     Task<string[]> Current(string store);
-    // Whether Windows accepted it.
-    Task<bool> Show(string store, string id);
+    // Check validity again at the handoff to Windows, even after a timeout.
+    Task<bool> Show(string store, string id, CancellationToken validity);
     Task Withdraw(string store, string id);
     Task Close();
 }
@@ -76,14 +105,23 @@ public sealed class ReminderAlerts(Mail mail, bool sample, IAlertPort port, Func
     // WaitAsync can time out without stopping a post. Keep that request across checks,
     // even across a dismissal, until Windows has finished adding it to the notification center.
     private readonly Dictionary<string, Task<bool>> posting = [];
+    private Action? recheckPosts;
     private bool again, stopped;
+    private CancellationTokenSource validity = new();
+    private Task writes = Task.CompletedTask;
+    private int changing;
 
     public Task Done { get; private set; } = Task.CompletedTask;
+    // On the welcome screen only cleanup needs a timer. A post can outlive its mailbox.
+    public bool NeedsCleanup => !stopped && (!Done.IsCompleted || settled is not { Count: 0 });
 
     // Any number of calls during one check lead to a single further check.
     public Task Reconcile()
     {
         if (stopped) return Task.CompletedTask;
+        // A sync can finish while Windows is waiting for marker cleanup. Check the
+        // mailbox on the dispatcher now, before the queued pass can run.
+        recheckPosts?.Invoke();
         again = true;
         return Done.IsCompleted ? Done = Run() : Done;
     }
@@ -92,15 +130,72 @@ public sealed class ReminderAlerts(Mail mail, bool sample, IAlertPort port, Func
     public void NoticeReplaced() => told.Clear();
 
     // The store is closing. What Windows shows stays until it opens again.
-    public void Stop() => stopped = true;
-
-    public async Task<bool> Enabled(string accountId) =>
-        (await mail.ReminderAlerts()).SingleOrDefault(a => a.AccountId == accountId)?.Enabled ?? throw new MailException("wrongAccount");
-
-    public async Task Set(string accountId, bool enabled)
+    public void Stop()
     {
-        await mail.SetReminderAlerts(accountId, enabled);
-        _ = Reconcile();
+        if (stopped) return;
+        stopped = true;
+        validity.Cancel();
+        validity.Dispose();
+    }
+
+    // Only local preference writes need the store. A Windows request may never finish.
+    public async Task DrainWrites()
+    {
+        try { await writes; }
+        catch (Exception) { } // The switch reports its own error.
+    }
+
+    private void Invalidate()
+    {
+        if (stopped) return;
+        validity.Cancel();
+        validity.Dispose();
+        validity = new();
+    }
+
+    // A settings page can still be loading other controls after Enabled returns.
+    public CancellationToken PreferencesChanged => validity.Token;
+
+    public async Task<bool> Enabled(string accountId)
+    {
+        // A switch on the old page can still change while its replacement loads.
+        while (!stopped)
+        {
+            var before = validity;
+            await DrainWrites();
+            if (stopped) break;
+            var all = await mail.ReminderAlerts();
+            if (before == validity && !stopped)
+                return all.SingleOrDefault(a => a.AccountId == accountId)?.Enabled ?? throw new MailException("wrongAccount");
+        }
+        throw new ObjectDisposedException(nameof(ReminderAlerts));
+    }
+
+    public Task Set(string accountId, bool enabled) => Enqueue(() => mail.SetReminderAlerts(accountId, enabled));
+
+    public ToggleSetting Preference(string accountId, bool initial) =>
+        new(initial, enabled => mail.SetReminderAlerts(accountId, enabled)) { Enqueue = this.Enqueue };
+
+    // Accept every input immediately, including changes from a rebuilt settings page.
+    // Stop closes admission but leaves the whole accepted queue free to finish.
+    private Task Enqueue(Func<Task> save)
+    {
+        if (stopped) throw new ObjectDisposedException(nameof(ReminderAlerts));
+        Invalidate();
+        changing++;
+        return writes = Write(writes, save);
+    }
+
+    private async Task Write(Task previous, Func<Task> save)
+    {
+        try { await ToggleSetting.Write(previous, save); }
+        finally { if (--changing == 0) _ = Reconcile(); }
+    }
+
+    public Task AccountsChanged()
+    {
+        Invalidate();
+        return Reconcile();
     }
 
     // For a mailbox with alerts turned on, because asking Windows registers the app.
@@ -124,10 +219,13 @@ public sealed class ReminderAlerts(Mail mail, bool sample, IAlertPort port, Func
     // False if the follow-ups changed on the way and have to be read again.
     private async Task<bool> Check()
     {
+        if (changing != 0) return true;
+        var snapshot = validity.Token;
+        bool Obsolete() => snapshot.IsCancellationRequested;
         var current = replySnapshot?.Invoke();
         bool Eligible(string account) => sample || current?.Invoke(account) != false;
         var due = (await mail.ReminderAlerts()).Where(a => a.Id != null).ToArray();
-        if (stopped) return true;
+        if (Obsolete()) return true;
         var ids = due.Select(a => a.Id!).ToHashSet();
         foreach (var (id, result) in posting.Where(pair => pair.Value.IsCompleted).ToArray())
         {
@@ -143,11 +241,11 @@ public sealed class ReminderAlerts(Mail mail, bool sample, IAlertPort port, Func
         if (!writing && news.Length == 0 && settled?.SetEquals(ids) == true) return true;
         settled = null;
         bool holds = await Try(() => port.MayHold(store), true);
-        if (stopped) return true;
+        if (Obsolete()) return true;
         if (news.Length == 0 && !holds) { if (posting.Count == 0 && !writing) settled = ids; return true; }
 
         var access = await Access();
-        if (stopped) return true;
+        if (Obsolete()) return true;
         string[]? shown = access is AlertAccess.Elevated or AlertAccess.Unsupported ? null
             : holds ? await Try<string[]?>(async () => await port.Current(store), null) : [];
         // Read even during a slow post so answered follow-ups in other mailboxes
@@ -155,42 +253,47 @@ public sealed class ReminderAlerts(Mail mail, bool sample, IAlertPort port, Func
         bool clean = shown != null && !writing;
         foreach (var id in (shown ?? []).Where(id => !ids.Contains(id)).Distinct())
         {
-            if (stopped) return true;
+            if (Obsolete()) return true;
             clean &= await Try(async () => { await port.Withdraw(store, id); return true; }, false);
         }
 
         var missed = new List<string>();
+        bool conflict = false;
         foreach (var alert in news)
         {
-            if (stopped) return true;
+            if (Obsolete()) return true;
             if (!Eligible(alert.AccountId)) continue;
             var id = alert.Id!;
             if (!accepted.Contains(id) && shown?.Contains(id) != true)
             {
-                if (access != AlertAccess.Ready || shown == null || !await Post(id))
+                if (access != AlertAccess.Ready || shown == null || !await Post(id, snapshot, () => Eligible(alert.AccountId)))
                 {
                     missed.Add(id);
                     continue;
                 }
             }
             accepted.Add(id);
-            if (stopped) return true;
-            try { await mail.AcknowledgeReminderAlert(alert); }
-            catch (MailException e) when (e.Code == "conflict") { return false; }
+            if (Obsolete()) return true;
             Untell(other => other == id);
+            if (!Eligible(alert.AccountId)) continue;
+            try { await mail.AcknowledgeReminderAlert(alert); }
+            // Keep the accepted ID for the retry and let the other mailboxes finish.
+            catch (MailException e) when (e.Code == "conflict") { conflict = true; }
+            catch (Exception) { clean = false; }
         }
-        if (stopped) return true;
+        if (Obsolete()) return true;
         if (missed.Count > 0)
             foreach (var alert in news)
                 if (!Eligible(alert.AccountId)) missed.Remove(alert.Id!);
         if (missed.Any(id => !told.Contains(id)) && tell()) told.UnionWith(missed);
+        if (conflict) return false;
         if (!clean || missed.Count > 0 || posting.Count > 0) return true;
         if (ids.Count == 0) await port.Forget(store).WaitAsync(limit);
         settled = ids;
         return true;
     }
 
-    private async Task<bool> Post(string id)
+    private async Task<bool> Post(string id, CancellationToken snapshot, Func<bool> eligible)
     {
         if (posting.ContainsKey(id)) return false;
         var response = Submit();
@@ -205,8 +308,19 @@ public sealed class ReminderAlerts(Mail mail, bool sample, IAlertPort port, Func
 
         async Task<bool> Submit()
         {
-            try { return await port.Show(store, id); }
+            // Keep validating even if WaitAsync times out before the handoff.
+            using var delivery = CancellationTokenSource.CreateLinkedTokenSource(snapshot);
+            void Recheck()
+            {
+                if (delivery.IsCancellationRequested) return;
+                try { if (eligible()) return; }
+                catch (Exception) { } // A failed freshness check cannot authorize delivery.
+                delivery.Cancel();
+            }
+            recheckPosts += Recheck;
+            try { return await port.Show(store, id, delivery.Token); }
             catch (Exception) { return false; }
+            finally { recheckPosts -= Recheck; }
         }
     }
 

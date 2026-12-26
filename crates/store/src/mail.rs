@@ -404,6 +404,8 @@ impl Mailbox {
     }
 
     fn apply_page(&mut self, page: &Page, source: PageSource<'_>) -> Result<Vec<String>> {
+        #[cfg(feature = "benchmark")]
+        let start = std::time::Instant::now();
         let supersedes = match source {
             PageSource::PartialImap { supersedes, .. } => supersedes,
             _ => None,
@@ -524,7 +526,11 @@ impl Mailbox {
         if let Some(incomplete) = incomplete {
             put_setting(&tx, "incomplete", &json(&incomplete)?)?;
         }
+        #[cfg(feature = "benchmark")]
+        let commit = std::time::Instant::now();
         tx.commit()?;
+        #[cfg(feature = "benchmark")]
+        crate::benchmark::record(start, commit);
         Ok(touched.into_iter().collect())
     }
     pub fn thread(&self, tid: &str) -> Result<Vec<Message>> {

@@ -1,6 +1,7 @@
 #if SPOKE_BENCHMARK
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Spoke;
 
@@ -67,9 +68,16 @@ public sealed class BenchmarkCall
 }
 
 public sealed record BenchmarkSeed(int Messages, int PageSize, long Anchor, bool DebugAssertions);
+public sealed record BenchmarkPageTiming(
+    [property: JsonRequired] ulong PrepareNs,
+    [property: JsonRequired] ulong TransactionNs,
+    [property: JsonRequired] uint? WalFrames,
+    [property: JsonRequired] uint? WalCopied,
+    [property: JsonRequired] uint? AutomaticAt);
+
 // A page of older mail. The commit times are 0 from an engine that cannot read the performance counter.
 public sealed record BenchmarkFill(string AccountId, int Next, int Messages, bool DebugAssertions, long CommitStartNs, long CommitEndNs,
-    long WaitNs, long HoldNs, long StartNs = 0, long EndNs = 0);
+    long WaitNs, long HoldNs, long StartNs = 0, long EndNs = 0, BenchmarkPageTiming? PageTiming = null);
 
 public sealed partial class Mail
 {

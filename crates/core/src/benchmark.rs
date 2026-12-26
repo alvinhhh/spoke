@@ -170,7 +170,9 @@ impl Engine {
         let commit_start = uptime_ns();
         online::commit_page(&mut state, id, &page, &cursor, true)?;
         let commit_end = uptime_ns();
-        let inserted = state.store.mailbox(id)?.count()? - count;
+        let mailbox = state.store.mailbox(id)?;
+        let page_timing = mailbox.take_page_timing().ok_or(Error::Internal)?;
+        let inserted = mailbox.count()? - count;
         if inserted != PAGE as i64 {
             return Err(Error::Internal);
         }
@@ -185,7 +187,7 @@ impl Engine {
         hold += timer.elapsed();
         Ok(json!({"accountId":id,"next":start+PAGE,"messages":inserted,
                   "debugAssertions":cfg!(debug_assertions),"commitStartNs":commit_start,"commitEndNs":commit_end,
-                  "waitNs":wait.as_nanos() as u64, "holdNs":hold.as_nanos() as u64}))
+                  "pageTiming":page_timing, "waitNs":wait.as_nanos() as u64, "holdNs":hold.as_nanos() as u64}))
     }
 }
 
@@ -245,6 +247,14 @@ mod tests {
                 assert!(receipt["commitStartNs"].as_u64().unwrap() > 0);
                 assert!(receipt["commitEndNs"].as_u64() > receipt["commitStartNs"].as_u64());
             }
+            let timing = &receipt["pageTiming"];
+            let prepare = timing["prepareNs"].as_u64().unwrap();
+            let transaction = timing["transactionNs"].as_u64().unwrap();
+            assert!(prepare > 0 && transaction > 0);
+            assert!(prepare + transaction <= receipt["holdNs"].as_u64().unwrap());
+            assert!(timing["walFrames"].as_u64().is_some());
+            assert!(timing["walCopied"].as_u64() <= timing["walFrames"].as_u64());
+            assert!(timing["automaticAt"].as_u64().unwrap() > 0);
             assert!(receipt["holdNs"].as_u64().unwrap() > 0);
             assert!(receipt["waitNs"].as_u64().is_some());
             let state = engine.lock().unwrap();

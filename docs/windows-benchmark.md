@@ -4,27 +4,32 @@ How to measure Spoke for Windows on 50,000 synthetic messages, and what the numb
 
 ## Input to screen with background writes
 
-The [50,000-message run](https://github.com/alvinhhh/spoke/actions/runs/51872779345/job/160373672319) used `356d4cd`, build `600436b8` and fixture `0f9adae5`. The Windows Server 2025 VM reported an AMD EPYC 9V74, four logical processors, 16 GB RAM and Hyper-V Video. Each workload had one launch in a 960 × 670 window at 100% scaling and 64 Hz, with animations off. The second launch processed 2,562 simulated sync pages. Both used local copies of the encrypted fixture.
+The [26 December run](https://github.com/alvinhhh/spoke/actions/runs/51936382588/job/160576772120) used source `9de8194`, build `4ec6e583` and fixture `21ed34a3`. The Windows Server 2025 VM reported an AMD EPYC 7763, four logical processors, 16 GB RAM and Hyper-V Video. Each workload had one launch in a 960 × 670 window at 100% scaling and 64 Hz, with animations off. Both used local copies of the encrypted fixture. This is a development profile. Qualification still requires a Windows PC.
 
-| Input to the first matching screen copy, p95 in ms | Attempts per launch | Idle | With sync |
+| Input to first matching screen copy, p95 in ms | Attempts per launch | Idle | With sync |
 |---|---:|---:|---:|
-| Single message | 24 | 90.6 | 101.7 |
-| Typical thread | 24 | 89.8 | 94.8 |
-| Medium thread | 24 | 98.0 | 91.2 |
-| Long thread | 24 | 91.9 | 98.6 |
-| Longest thread | 24 | 100.9 | 106.3 |
-| Archive, 50 rows | 120 | 93.8 | 109.2 |
-| Archive, 200 rows | 120 | 107.5 | 103.6 |
-| Undo, 50 rows | 120 | 96.5 | 107.5 |
-| Undo, 200 rows | 120 | 103.0 | 105.7 |
-| Slowest submitted search | 20 per query | 135.0 | 132.8 |
-| Typed search | 120 | 145.3 | 146.9 |
+| Single message | 24 | 91.5 | 106.7 |
+| Typical thread | 24 | 96.5 | 106.4 |
+| Medium thread | 24 | 95.8 | 85.2 |
+| Long thread | 24 | 95.4 | 97.6 |
+| Longest thread | 24 | 116.9 | 95.3 |
+| Archive, 50 rows | 120 | 93.5 | 103.9 |
+| Archive, 200 rows | 120 | 104.7 | 108.8 |
+| Undo, 50 rows | 120 | 91.1 | 94.8 |
+| Undo, 200 rows | 120 | 96.4 | 96.5 |
+| Slowest submitted search | 20 per query | 143.1 | 145.8 |
+| Typed search | 120 | 179.6 | 188.6 |
 
-Both search paths met 250 ms. The longest thread missed 100 ms in both launches. Archive and Undo also missed 100 ms with 200 rows and during sync. The first matching inbox took 1,484.5 ms idle and 1,260.1 ms during sync after the launch request. Peak working sets were 237 and 264 MB. These results describe a VM with screen capture overhead. A physical PC still needs testing.
+The first inbox took 1,115.3 ms idle and 1,023.4 ms during sync. Peak working sets reached 229 and 258 MB. Search met 250 ms. Some opens and archive actions missed 100 ms. A screen copy of the paged archive result took 45.3 ms during sync at p95. The visible time includes that cost.
 
-During sync, the longest thread took 3.7 ms in Rust, 2.9 ms at the bridge, 1.6 ms to decode, 27.0 ms to apply and 77.5 ms to reach the captured screen. The last stage includes the screen copy, which took 43.9 ms. For typed search, the delay before the call was 49.1 ms, engine 10.8 ms, bridge 0.3 ms, decode 0.2 ms, apply 21.5 ms and screen 70.6 ms. Each stage is a separate p95.
+| Input to durable change, p95 in ms | Idle | With sync |
+|---|---:|---:|
+| Archive, 50 rows | 15.7 | 232.3 |
+| Archive, 200 rows | 19.2 | 257.7 |
+| Undo, 50 rows | 11.3 | 24.7 |
+| Undo, 200 rows | 10.8 | 206.5 |
 
-All 480 Undo attempts restored a row. With 50 rows, model restoration took 13.7 ms idle and 13.8 ms during sync. Confirmation took 278.0 ms and 398.5 ms. With 200 rows, restoration took 15.9 and 15.8 ms, confirmation 285.8 and 489.5 ms. The earlier [shorter typing delay run](https://github.com/alvinhhh/spoke/actions/runs/51846452905/job/160288999366) recorded 256.0 and 253.1 ms for typed search. Both the VM processor and the fixture changed.
+The 2,849 backfill commits took 12.6 ms at the median, 281.0 ms at p95 and 1,026.7 ms at most. During sync with 200 rows loaded, the p95 wait for the writer lock on Archive reached 237.5 ms. A row disappearing promptly does not establish that the write met its target.
 
 ### Previous run
 
@@ -177,6 +182,8 @@ A sync may refresh the reader again while the screen settles. For a thread, the 
 The report also shows `lockWait` and `active` for the complete engine calls that served each action. These diagnostics can extend past the first visible update. `lockWait` measures time waiting for the relevant store lock. List and thread calls now acquire separate read locks. `active` is elapsed engine time minus that wait, including database I/O and time off CPU. Undo adds the durations of its write and its list refresh. Archive includes its write even when it finishes after the row disappears. Keep these two columns separate from the visible phases below.
 
 The sync table covers every backfill page, including warm-up. It gives sample count, p50, p95 and maximum in milliseconds for lock acquisition, lock hold time and the page commit. A page can take the lock more than once. Hold includes the commit and the checks either side of it. Commit timing requires a shared clock. A missing interval contributes no sample to that row.
+
+When available, the sync table also splits work inside the write transaction into preparation and the final SQLite commit. Preparation includes indexing and thread updates. The commit includes any automatic checkpoint. Immediately after the write, a read-only [NOOP query](https://www.sqlite.org/c3ref/wal_checkpoint_v2.html) reports the number of log frames and how many have reached the database. The report groups commits by whether the log reached the automatic threshold with every frame copied. That shows a correlation. It cannot identify which operation copied the frames. Older receipts omit the split.
 
 **Looking at the screen.** The app copies the place of the result before the input, and again for every picture that Windows composes after the frame, until nothing has moved for 150 ms. The last copy is the final picture. Only what stands out from the background and was not there before counts as the result. A copy shows it when it is at least halfway from the old picture to the final one, and so are all later copies. A place that stays blank, unchanged or in motion ends the launch without a result.
 

@@ -24,6 +24,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test --locked -p spoke-store -p spoke-core --features spoke-core/benchmark --lib benchmark::
       - run: cargo test --locked -p spoke-plan -p spoke-bridge --features spoke-bridge/callback-probe -- probe
       - run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
       - run: python3 -B native/apple/MailTests/test_benchmark_report.py

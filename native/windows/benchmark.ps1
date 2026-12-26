@@ -176,6 +176,25 @@ function Get-HostKey($At) {
     $At | Select-Object -Property * -ExcludeProperty uptimeSeconds, battery, saver, remote, debugger | ConvertTo-Json -Compress
 }
 
+function Assert-PageTiming($Timing, [long] $Window) {
+    foreach ($field in 'prepareNs', 'transactionNs', 'walFrames', 'walCopied', 'automaticAt') {
+        $property = $Timing.PSObject.Properties[$field]
+        if (-not $property) { throw "Missing $field in pageTiming." }
+        $value = $property.Value
+        $counter = $field -notlike '*Ns'
+        if ($counter -and $null -eq $value) { continue }
+        if (($value -isnot [long] -and $value -isnot [int]) -or $value -lt 0 -or ($counter -and $value -gt [uint32]::MaxValue)) {
+            throw "Invalid $field in pageTiming."
+        }
+    }
+    if (($null -eq $Timing.walFrames) -ne ($null -eq $Timing.walCopied) -or $Timing.walCopied -gt $Timing.walFrames) {
+        throw 'Inconsistent WAL frame counts in pageTiming.'
+    }
+    if ($Timing.prepareNs -gt $Window -or $Timing.transactionNs -gt $Window - $Timing.prepareNs) {
+        throw 'Preparation and transaction exceed the page write interval.'
+    }
+}
+
 # When the engine wrote each page of older mail. Empty if its clock was not the one of the app.
 function Get-Commits($Run) {
     $pages = @($Run.backfill)
@@ -187,6 +206,7 @@ function Get-Commits($Run) {
     $previous = $Run.openedNs
     $clocks = @($pages | Where-Object { $_.commitStartNs -gt 0 }).Count
     Assert-That ($clocks -in 0, $pages.Count) 'Only some pages say when they were written.'
+    $timed = $null -ne $pages[0].PSObject.Properties['pageTiming']?.Value
     for ($i = 0; $i -lt $pages.Count; $i++) {
         $page = $pages[$i]
         if ($page.accountId -cne ('work', 'personal')[$i % 2] -or $page.messages -ne 12 -or $page.next -ne 25000 + 12 * (1 + ($i -shr 1)) -or
@@ -195,6 +215,12 @@ function Get-Commits($Run) {
             throw "The times of page $($i + 1) contradict each other."
         }
         $previous = $page.endNs
+        $timing = $page.PSObject.Properties['pageTiming']?.Value
+        Assert-That ($timed -eq ($null -ne $timing)) 'Only some pages have pageTiming.'
+        if ($timed) {
+            $window = $clocks ? ($page.commitEndNs - $page.commitStartNs) : ($page.endNs - $page.startNs)
+            Assert-PageTiming $timing $window
+        }
         if ($clocks -eq 0) { continue }
         if ($page.startNs -gt $page.commitStartNs -or $page.commitStartNs -ge $page.commitEndNs -or $page.commitEndNs -gt $page.endNs) {
             throw "Page $($i + 1) was written outside its call."
@@ -580,6 +606,20 @@ function Get-PageTimes($Runs) {
         hold = @($pages.ForEach({ $_.holdNs }))
         commit = @($pages.Where({ $_.commitStartNs -gt 0 }).ForEach({ $_.commitEndNs - $_.commitStartNs }))
     }
+    $timed = @($pages.Where({ $null -ne $_.PSObject.Properties['pageTiming']?.Value }))
+    if ($timed.Count) {
+        Assert-That ($timed.Count -eq $pages.Count) 'Only some sync launches have pageTiming.'
+        $times.prepare = @($timed.ForEach({ $_.pageTiming.prepareNs }))
+        $times.transaction = @($timed.ForEach({ $_.pageTiming.transactionNs }))
+        foreach ($group in 'at threshold, copied', 'other', 'unknown') { $times[$group] = [Collections.Generic.List[long]]::new() }
+        foreach ($page in $timed) {
+            $t = $page.pageTiming
+            $group = if ($null -eq $t.walFrames -or $null -eq $t.automaticAt) { 'unknown' }
+                elseif ($t.automaticAt -gt 0 -and $t.walFrames -ge $t.automaticAt -and $t.walCopied -eq $t.walFrames) { 'at threshold, copied' }
+                else { 'other' }
+            $times[$group].Add($t.transactionNs)
+        }
+    }
     Get-Spread page $times
 }
 
@@ -643,6 +683,7 @@ function Write-Report([object[]] $Items) {
             (Get-HostKey $run.startHost) -ceq (Get-HostKey $runs[0].startHost)) 'The receipts are from different builds, computers or settings.'
     }
     Assert-That (@($runs.enteredNs | Select-Object -Unique).Count -eq $runs.Count) 'A launch appears twice.'
+    $pageTimes = @(Get-PageTimes $runs)
     $flags = [string[]] @($runs | ForEach-Object { Get-Flags $_ } | Select-Object -Unique)
     $at = $runs[0].startHost
     $Smoke ? 'Smoke run. It measures nothing useful.' : '50,000 synthetic messages.'
@@ -721,9 +762,12 @@ function Write-Report([object[]] $Items) {
             'This engine does not say when it wrote a page of the sync, so nobody knows which attempts met one.'
         }
     }
-    $pageTimes = @(Get-PageTimes $runs)
     if ($pageTimes.Count -gt 0) {
         'Sync pages in ms, including warm-up. Wait and hold measure the engine lock. Commit covers the page write.'
+        if ($pageTimes.page -ccontains 'transaction') {
+            'Prepare ends when the transaction commit begins. Transaction measures the commit call. The last three rows group that time by WAL state.'
+            '"at threshold, copied" means the WAL reached or exceeded the enabled automatic checkpoint threshold and all frames were copied. Correlation only.'
+        }
         Format-Lines $pageTimes
     }
     if ($Csv) { $rows | Export-Csv -LiteralPath $Csv -NoClobber }
@@ -869,6 +913,64 @@ function Test-Observer {
         $reason = try { [void] @(Test-Receipt $bad $true); 'none' } catch { $_.Exception.Message }
         Assert-That ($reason.Contains($case[0])) "Self-test: expected $($case[0]), got $reason."
     }
+}
+
+function Test-PageTiming($Report) {
+    $run = New-ObserverReceipt
+    $legacy = & $Report $run
+    Assert-That (-not $legacy.Contains('transaction')) 'Self-test: invented page timing in a schema 5 receipt.'
+    foreach ($page in $run.backfill) { $page | Add-Member -NotePropertyName pageTiming -NotePropertyValue $null }
+    [void] @(Test-Receipt $run $true)
+    for ($n = 0; $n -lt $run.backfill.Count; $n++) {
+        $page = $run.backfill[$n]
+        $page.commitEndNs += 200000L
+        $page.pageTiming = [pscustomobject]@{
+            prepareNs = 200000L; transactionNs = (30 - $n) * 100000L
+            walFrames = 1000 + $n; walCopied = 1000 + $n; automaticAt = 1000
+        }
+        $t = $page.pageTiming
+        if ($n -in 20, 21) { $t.walCopied-- }
+        if ($n -in 22, 23) { $t.walFrames = $t.walCopied = 999 }
+        if ($n -in 24, 25) { $t.automaticAt = 0 }
+        if ($n -in 26, 27) { $t.walFrames = $t.walCopied = $null }
+        if ($n -in 28, 29) { $t.automaticAt = $null }
+    }
+    $run = $run | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+    $text = & $Report $run
+    foreach ($expected in 'commit +30 +3\.2 +3\.2 +3\.2', 'prepare +30 +0\.2 +0\.2 +0\.2', 'transaction +30 +1\.5 +2\.9 +3\.0',
+        'at threshold, copied +20 +2\.0 +2\.9 +3\.0', 'other +6 +0\.7 +1\.0 +1\.0', 'unknown +4 +0\.2 +0\.4 +0\.4') {
+        Assert-That ($text -cmatch "(?m)^$expected *`$") "Self-test: the report lacks '$expected'."
+    }
+    $reason = try { [void] @(Get-PageTimes @($run, (New-ObserverReceipt))); 'none' } catch { $_.Exception.Message }
+    Assert-That ($reason.Contains('Only some sync launches')) "Self-test: mixed page timing gave '$reason'."
+    $first = $run.backfill[0] | ConvertTo-Json
+    foreach ($case in @(
+        ('Only some pages', { $args[0].PSObject.Properties.Remove('pageTiming') }),
+        ('Only some pages', { $args[0].pageTiming = $null }),
+        ('Missing prepareNs', { $args[0].pageTiming = 'bad' }),
+        ('Missing transactionNs', { $args[0].pageTiming.PSObject.Properties.Remove('transactionNs') }),
+        ('Invalid prepareNs', { $args[0].pageTiming.prepareNs = $null }),
+        ('Invalid prepareNs', { $args[0].pageTiming.prepareNs = -1L }),
+        ('Invalid transactionNs', { $args[0].pageTiming.transactionNs = '1' }),
+        ('exceed the page write', { $args[0].pageTiming.transactionNs++ }),
+        ('Missing walCopied', { $args[0].pageTiming.PSObject.Properties.Remove('walCopied') }),
+        ('Invalid walFrames', { $args[0].pageTiming.walFrames = 1.5 }),
+        ('Invalid walCopied', { $args[0].pageTiming.walCopied = $false }),
+        ('Invalid automaticAt', { $args[0].pageTiming.automaticAt = 4294967296L }),
+        ('Inconsistent WAL', { $args[0].pageTiming.walCopied++ }),
+        ('Inconsistent WAL', { $args[0].pageTiming.walFrames = $null })
+    )) {
+        $run.backfill[0] = $first | ConvertFrom-Json
+        & $case[1] $run.backfill[0]
+        $reason = try { [void] @(Get-Commits $run); 'none' } catch { $_.Exception.Message }
+        Assert-That ($reason.Contains($case[0])) "Self-test: expected $($case[0]), got $reason."
+    }
+    $run.backfill[0] = $first | ConvertFrom-Json
+    foreach ($page in $run.backfill) { $page.commitStartNs = $page.commitEndNs = 0L }
+    [void] @(Test-Receipt $run $true)
+    $run.backfill[0].pageTiming.transactionNs = 8000000L
+    $reason = try { [void] @(Get-Commits $run); 'none' } catch { $_.Exception.Message }
+    Assert-That ($reason.Contains('exceed the page write')) "Self-test: timing outside the call gave '$reason'."
 }
 
 function Test-Script {
@@ -1125,6 +1227,7 @@ function Test-Script {
         $lines = Write-Report @(@{ Name = 'made-up'; Run = $args[0]; Json = $args[0] | ConvertTo-Json -Depth 6 })
         ($lines -join "`n").Replace("`r", '')
     }
+    Test-PageTiming $report
     $measured = New-PreviewReceipt
     foreach ($field in 'restoredNs', 'confirmedNs', 'drawnNs', 'hiddenNs', 'hiddenEndNs', 'visibleStartNs', 'visibleNs', 'settledNs') {
         $measured.samples[18].$field = $measured.samples[18].startNs + ($measured.samples[6].$field - $measured.samples[6].startNs)

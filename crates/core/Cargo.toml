@@ -8,7 +8,7 @@ rust-version.workspace = true
 [features]
 # Replaces OpenAI and the OS credential store with what a test supplies. Never enable it in an app.
 synthetic-chatgpt = []
-benchmark = ["dep:spoke-mail-fixture", "dep:libc"]
+benchmark = ["dep:spoke-mail-fixture", "dep:libc", "spoke-store/benchmark"]
 
 [dependencies]
 serde.workspace = true

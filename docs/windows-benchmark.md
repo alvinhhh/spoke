@@ -4,27 +4,27 @@ How to measure Spoke for Windows on 50,000 synthetic messages, and what the numb
 
 ## Input to screen with background writes
 
-The [25 December run with a shorter typing delay](https://github.com/alvinhhh/spoke/actions/runs/51846452905/job/160288999366) used `bda70e2`, build `bdb3e8e0` and fixture `634dde15`. One launch per workload on a Windows Server 2025 VM, AMD EPYC 7763, four logical processors, 16 GB RAM, Hyper-V Video, 960 × 670, 100% scaling, 64 Hz, animations off. Each launch used a local copy of 50,000 synthetic messages. No mail service was involved.
+The [50,000-message run](https://github.com/alvinhhh/spoke/actions/runs/51872779345/job/160373672319) used `356d4cd`, build `600436b8` and fixture `0f9adae5`. The Windows Server 2025 VM reported an AMD EPYC 9V74, four logical processors, 16 GB RAM and Hyper-V Video. Each workload had one launch in a 960 × 670 window at 100% scaling and 64 Hz, with animations off. The second launch processed 2,562 simulated sync pages. Both used local copies of the encrypted fixture.
 
 | Input to the first matching screen copy, p95 in ms | Attempts per launch | Idle | With sync |
 |---|---:|---:|---:|
-| Single message | 24 | 83.5 | 112.8 |
-| Typical thread | 24 | 95.1 | 108.8 |
-| Medium thread | 24 | 83.0 | 96.3 |
-| Long thread | 24 | 97.9 | 93.3 |
-| Longest thread | 24 | 102.5 | 119.2 |
-| Archive, 50 rows | 120 | 105.4 | 106.3 |
-| Archive, 200 rows | 120 | 104.1 | 102.0 |
-| Undo, 50 rows | 120 | 109.2 | 105.4 |
-| Undo, 200 rows | 120 | 111.7 | 109.3 |
-| Slowest submitted search | 20 per query | 169.9 | 187.7 |
-| Typed search | 120 | 256.0 | 253.1 |
+| Single message | 24 | 90.6 | 101.7 |
+| Typical thread | 24 | 89.8 | 94.8 |
+| Medium thread | 24 | 98.0 | 91.2 |
+| Long thread | 24 | 91.9 | 98.6 |
+| Longest thread | 24 | 100.9 | 106.3 |
+| Archive, 50 rows | 120 | 93.8 | 109.2 |
+| Archive, 200 rows | 120 | 107.5 | 103.6 |
+| Undo, 50 rows | 120 | 96.5 | 107.5 |
+| Undo, 200 rows | 120 | 103.0 | 105.7 |
+| Slowest submitted search | 20 per query | 135.0 | 132.8 |
+| Typed search | 120 | 145.3 | 146.9 |
 
-The first screen appeared after 1,011.8 ms idle and 942.3 ms with sync. Peak working sets were 236 and 269 MB. The VM still misses the 100 ms open and action target and 250 ms typed search target. Measuring a physical display remains necessary.
+Both search paths met 250 ms. The longest thread missed 100 ms in both launches. Archive and Undo also missed 100 ms with 200 rows and during sync. The first matching inbox took 1,484.5 ms idle and 1,260.1 ms during sync after the launch request. Peak working sets were 237 and 264 MB. These results describe a VM with screen capture overhead. A physical PC still needs testing.
 
-For typed search with sync, the delay before the call was 52.0 ms at p95, engine 25.5 ms, bridge 0.3 ms, decode 0.2 ms, applying results 124.5 ms and screen 80.5 ms. The screen time includes 42.6 ms for the first matching copy. With the longest thread under sync, the engine took 4.3 ms, bridge 2.9 ms, decode 1.4 ms, applying the thread 22.9 ms and screen 78.5 ms. Each number is a separate percentile.
+During sync, the longest thread took 3.7 ms in Rust, 2.9 ms at the bridge, 1.6 ms to decode, 27.0 ms to apply and 77.5 ms to reach the captured screen. The last stage includes the screen copy, which took 43.9 ms. For typed search, the delay before the call was 49.1 ms, engine 10.8 ms, bridge 0.3 ms, decode 0.2 ms, apply 21.5 ms and screen 70.6 ms. Each stage is a separate p95.
 
-All 480 Undo operations restored a row. For 50 rows, time to restore the model was 17.2 ms idle and 16.6 ms with sync. Confirmation took 284.6 ms and 500.0 ms. For 200 rows, restoration took 19.1 and 18.9 ms, confirmation 288.6 and 544.1 ms. The fixtures differ between runs, so the effect of changing the typing delay cannot be isolated here.
+All 480 Undo attempts restored a row. With 50 rows, model restoration took 13.7 ms idle and 13.8 ms during sync. Confirmation took 278.0 ms and 398.5 ms. With 200 rows, restoration took 15.9 and 15.8 ms, confirmation 285.8 and 489.5 ms. The earlier [shorter typing delay run](https://github.com/alvinhhh/spoke/actions/runs/51846452905/job/160288999366) recorded 256.0 and 253.1 ms for typed search. Both the VM processor and the fixture changed.
 
 ### Previous run
 
@@ -164,6 +164,10 @@ The list has 200 rows for `.paged` and 50 otherwise. Every attempt has these tim
 
 The targets apply to `visible`. For archive and undo, `stored` must meet the same limit.
 
+**Screen observer (schema 5).** `drawnNs` marks the Rendered callback before the UI check. `readyNs` follows the successful check and precedes the signal to the observer. The report gives input to `ready`, the callback work (`uiCheck`), the delay until copying begins (`handoff`) and the full time from ready to visible (`observer`). `firstCopyStartNs` and `firstCopyEndNs` bracket the first post-check capture, whether it matched or missed.
+
+`firstMatchIndex` starts at 1. `hitRate` is the percentage of measured attempts matching on copy 1 for each action and load. On misses, `retry` spans the first copy’s end through the matching copy’s end, including cumulative `dwmFlushNs` waits before the match. Later waits for stability are excluded. The final copy must start at least 150 ms after the first stable copy ends. Older receipts omit these diagnostics. All capture costs through the match remain in `visible`.
+
 **Restoring a row.** In a single-pane inbox, pressing Z after one completed archive can put the row back from memory. This requires the same mailbox, query and neighbors, in order. The preview keeps any edits to the surviving rows. A pending write, changed list, open message or multiple selection uses the ordinary refresh. The write still goes through the queue. A failed write retracts the preview and reports the failure.
 
 Schema 4 records the instant the row was restored and a separate confirmation time. The benchmark checks selection and order through each redraw and refresh, then compares the final inbox with the actual page from a read issued after the write. It records `confirmed` only after the screen and the mailbox settle. That includes the deliberate wait for a stable image. The report counts how often each Undo path ran. Only a verified restoration may precede its database result. Older receipts keep the original check that the list arrived before the redraw.
@@ -175,6 +179,8 @@ The report also shows `lockWait` and `active` for the complete engine calls that
 The sync table covers every backfill page, including warm-up. It gives sample count, p50, p95 and maximum in milliseconds for lock acquisition, lock hold time and the page commit. A page can take the lock more than once. Hold includes the commit and the checks either side of it. Commit timing requires a shared clock. A missing interval contributes no sample to that row.
 
 **Looking at the screen.** The app copies the place of the result before the input, and again for every picture that Windows composes after the frame, until nothing has moved for 150 ms. The last copy is the final picture. Only what stands out from the background and was not there before counts as the result. A copy shows it when it is at least halfway from the old picture to the final one, and so are all later copies. A place that stays blank, unchanged or in motion ends the launch without a result.
+
+For search, the capture starts in the subject column identified before the input. The first four rows, or all rows if fewer, must have the expected subjects and matching passages. Only pixels on those text lines can prove that results appeared. Otherwise a keyboard focus outline moving down by one line could resemble a previous result. The full strip must remain within two gray levels of the final copy for 150 ms. A timeout reports the number of changed pixels, old-image similarity and displacement without recording the query or the message text.
 
 **Parts.** They add up to `visible` for each attempt. Percentiles do not add up.
 
@@ -279,6 +285,10 @@ Times ending in `Ns` are nanoseconds on the performance counter, except the dura
 **Memory** is the working set after the start, after the warm-up and at the end, its peak, the private memory and the managed heap. It includes the measurement. `MB to measure` is what its pictures hold.
 
 `returned` marks an archive whose row was in the list again for a moment. From its code, a page of the sync could cause that if it reloads the list before the change is stored.
+
+### Archive and Undo diagnostics
+
+For each action the receipt can include a `layout` record. It gives the list height at input and first draw, whether a notice was already open, and the times the first notice appeared and a refreshed page began and finished merging. A zero timestamp means that event did not occur before the window settled. The report counts resizes and how often these events preceded drawing or copying the result. Compare these counts when diagnosing a slow action. They do not change the timing window, sample set or release criteria.
 
 ## Limits
 

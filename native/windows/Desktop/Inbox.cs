@@ -479,10 +479,10 @@ internal sealed partial class Workspace
         // Don't take focus back from a control the user has moved to since then.
         if (root.XamlRoot is not XamlRoot host) return;
         var oldFocus = FocusManager.GetFocusedElement(host);
-        var focusVersion = results.FocusVersion;
+        var position = results.Position(listInput);
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (closing || focusVersion != results.FocusVersion || dialog != null || !MailShown || listPane.Visibility != Visibility.Visible ||
+            if (closing || position != results.Position(listInput) || dialog != null || !MailShown || listPane.Visibility != Visibility.Visible ||
                 !Equals(root.XamlRoot, host) ||
                 !Equals(oldFocus, FocusManager.GetFocusedElement(host)) || FocusedRow != null) return;
             if (Rows.FirstOrDefault(r => r.Key == entry.Key) is not Entry rowToFocus) return;

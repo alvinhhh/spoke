@@ -8,7 +8,7 @@ namespace Spoke.Desktop;
 // Why a launch cannot count, in words for the person at the computer.
 internal sealed class BenchmarkStop(string reason) : Exception(reason);
 
-// One input and what must appear. The window sets Received and Drawn, the thread of the input sets the rest.
+// One input and what must appear. The window records receipt, frame and observer handoff.
 internal sealed class BenchmarkTrial(string name, Func<bool> goal)
 {
     public string Name => name;
@@ -21,7 +21,7 @@ internal sealed class BenchmarkTrial(string name, Func<bool> goal)
     public RectInt32? Place;
     public List<BenchmarkSight.Band>? Lines;
     public VirtualKey Key;
-    public long Start, Received, Drawn;
+    public long Start, Received, Drawn, ReadyNs;
     public MailPage? Page;
     public Message? Newest;
     public readonly ManualResetEventSlim Ready = new();
@@ -29,7 +29,9 @@ internal sealed class BenchmarkTrial(string name, Func<bool> goal)
 
 // The last copy without the result ran from Hidden to HiddenEnd, the first one with it from VisibleStart to Visible.
 // If the very first copy shows the result, no copy missed it: HiddenEnd is 0 and Hidden only repeats the time of the frame.
-internal sealed record BenchmarkView(long Hidden, long HiddenEnd, long VisibleStart, long Visible, long Settled, int Copies, int Ink, double Alike, byte[]? Picture);
+internal sealed record BenchmarkView(long Hidden, long HiddenEnd, long VisibleStart, long Visible, long Settled,
+    long FirstCopyStart, long FirstCopyEnd, int FirstMatchIndex, long DwmFlushNs, long FinalCopyStart, long FinalCopyEnd,
+    int Copies, int Ink, double Alike, byte[]? Picture);
 
 // Sends input as a keyboard does and looks at the screen, on a thread of its own. A busy window delays neither.
 internal sealed class BenchmarkScreen(nint window)
@@ -81,32 +83,42 @@ internal sealed class BenchmarkScreen(nint window)
             var place = trial.Place!.Value;
             frame ??= new(screen, place);
             int count = place.Width * place.Height;
-            var times = new List<(long Start, long End)>();
-            long still = 0;
+            var times = new List<(long Start, long End, long FlushNs)>();
+            long stillEnd = 0, flushNs = 0;
             while (true)
             {
                 // At most one copy for each picture that Windows puts together.
-                if (times.Count > 0) Marshal.ThrowExceptionForHR(DwmFlush());
+                if (times.Count > 0)
+                {
+                    long before = BenchmarkClock.Now;
+                    int result = DwmFlush();
+                    flushNs += BenchmarkClock.Now - before;
+                    Marshal.ThrowExceptionForHR(result);
+                }
                 var picture = Picture(times.Count + 1, place);
-                times.Add(frame.Copy(picture, pixels));
-                var (start, end) = times[^1];
-                if (times.Count == 1 || !BenchmarkSight.Still(picture, pictures[times.Count - 1], count)) still = start;
-                if (end - still >= Rest && sight.Find(old ? pictures[0] : null, pictures.GetRange(1, times.Count), place.Width, place.Height, slide, trial.Lines)
-                    is BenchmarkSight.Found found && end - times[found.Settled].Start >= Rest)
+                var (start, end) = frame.Copy(picture, pixels);
+                // The match is known only after settling. Keep the cumulative wait at each copy.
+                times.Add((start, end, flushNs));
+                if (times.Count == 1 || !BenchmarkSight.Still(picture, pictures[times.Count - 1], count)) stillEnd = end;
+                // Neither bounding capture contributes to the quiet interval.
+                long quiet = Math.Max(0, start - stillEnd);
+                if (quiet >= Rest && sight.Find(old ? pictures[0] : null, pictures.GetRange(1, times.Count), place.Width, place.Height, slide, trial.Lines)
+                    is BenchmarkSight.Found found && start - times[found.Settled].End >= Rest)
                 {
                     Clear(place);
-                    var (hidden, hiddenEnd) = found.Visible == 0 ? (trial.Drawn, 0) : times[found.Visible - 1];
-                    var (visibleStart, visible) = times[found.Visible];
+                    var (hidden, hiddenEnd, _) = found.Visible == 0 ? (trial.Drawn, 0L, 0L) : times[found.Visible - 1];
+                    var (visibleStart, visible, wait) = times[found.Visible];
                     return new(hidden, hiddenEnd, visibleStart, visible, times[found.Settled].End,
+                        times[0].Start, times[0].End, found.Visible + 1, wait, start, end,
                         times.Count, found.Ink, found.Alike, keep ? Bitmap(place, old, found.Visible + 1, times.Count) : null);
                 }
                 if (end - trial.Drawn > Restless)
                 {
                     // Measure the last picture even if the strip was never still.
                     var last = sight.Find(old ? pictures[0] : null, pictures.GetRange(1, times.Count), place.Width, place.Height, slide, trial.Lines);
-                    long final = last == null ? 0 : (end - times[last.Value.Settled].Start) / Millisecond;
+                    long final = last == null ? 0 : Math.Max(0, start - times[last.Value.Settled].End) / Millisecond;
                     throw new BenchmarkStop($"{trial.Name}: its place on the screen stayed blank, unchanged or in motion. " +
-                        $"Copies={times.Count}, quiet={(end - still) / Millisecond} ms, final={final} ms, ink={sight.LastInk}, " +
+                        $"Copies={times.Count}, quiet={quiet / Millisecond} ms, final={final} ms, ink={sight.LastInk}, " +
                         $"aligned={sight.LastAligned:F3}, alike={sight.LastAlike:F3}, shift={sight.LastShift}, bands={trial.Lines?.Count}.");
                 }
             }

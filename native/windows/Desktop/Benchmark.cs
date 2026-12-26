@@ -86,11 +86,13 @@ internal sealed partial class Workspace
     // Drives the ordinary window from outside: keys, and the screen. The code of the window only tells it which page fills the list.
     private sealed partial class Benchmark
     {
-        // Times are absolute, on the performance counter. EngineNs and CommandWaitNs are durations.
+        // Times are absolute on the performance counter except engine, lock and DwmFlush durations.
         private sealed record Step(string Op, int? Limit, long IssuedNs, long StartedNs, long EncodedNs, long ReturnedNs, long DecodedNs,
             long EngineNs, long CommandWaitNs);
         private sealed record Sample(string Name, int Serial, int Trial, string Target, long StartNs, long ReceivedNs, long DrawnNs, long HiddenNs,
             long HiddenEndNs, long VisibleStartNs, long VisibleNs, long SettledNs, long RestoredNs, long ConfirmedNs,
+            long ReadyNs, long FirstCopyStartNs, long FirstCopyEndNs, int FirstMatchIndex, long DwmFlushNs,
+            long FinalCopyStartNs, long FinalCopyEndNs,
             int Copies, int Ink, double Alike, bool Returned, Step[] Calls, LayoutTrace? Layout);
 
         // Diagnostic only. Neither the frame predicate nor the clock depends on this.
@@ -219,6 +221,7 @@ internal sealed partial class Workspace
                 current.Newest = (app.reader.Children[^1] as Letter)?.Message;
             current.Place ??= Beside(app.list, 200);
             (current.Drawn, drawn) = (now, true);
+            current.ReadyNs = BenchmarkClock.Now;
             current.Ready.Set();
         }
 
@@ -243,6 +246,7 @@ internal sealed partial class Workspace
                 after = Host();
                 if (run.Smoke && run.Scenario == "idle")
                 {
+                    await CheckSearchPosition();
                     CheckMenuSelection();
                     await CheckReaderCommands();
                 }
@@ -263,7 +267,7 @@ internal sealed partial class Workspace
                 double all = end.All - work.All, others = end.Used - work.Used - (self.TotalProcessorTime - busy).Ticks;
                 var receipt = new
                 {
-                    schema = 4, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
+                    schema = 5, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
                     messages = 2 * (run.Smoke ? BenchmarkFixture.SmokePerAccount : BenchmarkFixture.PerAccount),
                     warmups = run.Smoke ? SmokeWarm : Warm, rounds = run.Smoke ? SmokeRounds : Rounds,
                     build = run.Build, fixture = BenchmarkRun.Fixture, managedDebug = ManagedDebug,
@@ -276,6 +280,37 @@ internal sealed partial class Workspace
                 Environment.ExitCode = failure == null ? 0 : 1;
             }
             finally { await app.Shut(); }
+        }
+
+        // Replay the late movement of a grouped list after its first frame,
+        // then a deliberate scroll. Neither belongs to a timing sample.
+        private async Task CheckSearchPosition()
+        {
+            app.timer.Stop();
+            await Do(() => app.Find(BenchmarkFixture.Common.Query));
+            if (ListScroller(app.list) is not ScrollViewer viewer || viewer.ScrollableHeight < 56)
+                throw new BenchmarkStop("The search has no space to scroll.");
+            await Task.Delay(70);
+            if (app.endPositioning == null) throw new BenchmarkStop("The first results lost their layout guard.");
+            bool moved = false;
+            void Changed(object? sender, ScrollViewerViewChangedEventArgs e) => moved |= viewer.VerticalOffset > 0.5;
+            viewer.ViewChanged += Changed;
+            try
+            {
+                viewer.ChangeView(null, 28, null, true);
+                await Settle(() => moved && viewer.VerticalOffset < 0.5);
+            }
+            finally { viewer.ViewChanged -= Changed; }
+
+            // Use the same input version as a wheel or touch on the list.
+            app.listInput++;
+            viewer.ChangeView(null, 56, null, true);
+            await Settle(() => viewer.VerticalOffset > 28);
+            await Task.Delay(550);
+            if (viewer.VerticalOffset <= 28)
+                throw new BenchmarkStop("Initial layout overrode a later scroll.");
+            await Do(app.CloseSearch);
+            Expect(BenchmarkFixture.Inbox);
         }
 
         // Outside the timed run, change both flags before the list hears
@@ -513,6 +548,8 @@ internal sealed partial class Workspace
             };
             samples.Add(new(current.Name, samples.Count + 1, round, target, current.Start, current.Received, current.Drawn,
                 view.Hidden, view.HiddenEnd, view.VisibleStart, view.Visible, view.Settled, restored, confirmed,
+                current.ReadyNs, view.FirstCopyStart, view.FirstCopyEnd, view.FirstMatchIndex, view.DwmFlushNs,
+                view.FinalCopyStart, view.FinalCopyEnd,
                 view.Copies, view.Ink, Math.Round(view.Alike, 3), returned,
                 [.. needed.Select(c => new Step(c.Op, c.Limit, c.Issued, c.Started, c.Encoded, c.Returned, c.Decoded, c.Engine, c.CommandWait))], layout));
             layout = null;

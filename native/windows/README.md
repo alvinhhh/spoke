@@ -70,6 +70,7 @@ You can press E several times in a row. The selection advances after each archiv
 | / | Search |
 | Ctrl+Enter | Send |
 | Ctrl+Shift+K | Insert a snippet |
+| Ctrl+Shift+H | Compare messages above a reply or return to the draft. In a small window, open the conversation in a dialog. |
 | Ctrl+Shift+O | Show the original message during a reply |
 | Ctrl+Shift+M | Ask a model in a sample draft |
 | Ctrl+Shift+L | Write on this PC in a [packaged install](../../docs/device-model.md) |

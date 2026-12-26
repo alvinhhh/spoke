@@ -124,8 +124,15 @@ internal static class ContractTests
             "The replacement page can focus results once for the same search");
         That(!search.TakeInitialPosition(false) && search.TakeInitialPosition(true),
             "An empty local page leaves the first result position for incoming matches");
-        That(!search.Select(store, accounts, Work.Id, "quote") && !search.TakeInitialPosition(true),
-            "Refreshing the same results must not scroll back to the top");
+        var initial = search.Position(42);
+        That(!search.Select(store, accounts, Work.Id, "quote") && !search.TakeInitialPosition(true) &&
+             search.Position(42) == initial, "Sync keeps a pending first layout but cannot start another one");
+        That(search.Position(43) != initial, "A wheel, key or touch prevents a late scroll correction");
+        search.SelectionChanged();
+        That(search.Position(42) != initial, "A later selection cancels first-row positioning");
+        var selected = search.Position(42);
+        search.CancelFocus();
+        That(search.Position(42) != selected, "Moving focus cancels queued first-row layout work");
         search.Pages.Finish(update);
         search.RequestFocus(searching: false);
         That(!search.TakeFocus(searching: true), "Opening search keeps the next key in the box");

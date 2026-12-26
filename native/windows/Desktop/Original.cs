@@ -15,17 +15,82 @@ internal sealed partial class Workspace
     private const double OriginalGap = 8;
 
     // What stands above a draft. Without the message, the notice says why.
-    private sealed record Answered(Message? Message, TextBlock Notice);
+    private sealed record Answered(Message? Message, TextBlock Notice, StackPanel Content, int Earlier);
 
     // Brings back what was hidden above the draft. If it is there already, or has no room, it opens in full.
     private Task ShowOriginal()
     {
+        if (composer is { HistoryRead: not null } reviewing)
+        {
+            StopHistory(reviewing);
+            FitOriginal();
+        }
         if (composer is not Editing { Hidden: true, Fits: true, Answered: not null } open) return ShowSources(false);
         open.Hidden = false;
         FitOriginal();
         return Task.CompletedTask;
     }
-    private Task ShowConversation() => ShowSources(true);
+
+    // When there is room above the draft, compare messages there without
+    // unmounting the text box or taking over the entire window.
+    private Task ShowConversation()
+    {
+        if (dialog != null || composer is not Editing open || open.Session.Current is not { ThreadId: string thread } draft)
+            return Task.CompletedTask;
+        if (open.HistoryRead != null)
+        {
+            StopHistory(open);
+            FitOriginal();
+            Enter(open.Body);
+            return Task.CompletedTask;
+        }
+        if (!open.Fits || open.Hidden || open.Answered is not Answered context)
+            return ShowSources(true);
+
+        var store = mail;
+        var key = new ThreadKey(draft.AccountId, thread);
+        var reads = open.HistoryRead = new CancellationTokenSource();
+        var token = reads.Token;
+        bool Current() => !token.IsCancellationRequested && !closing && store == mail && composer == open &&
+            open.HistoryRead == reads && open.Session.Current is var now && now.Id == draft.Id &&
+            now.AccountId == key.AccountId && now.ThreadId == key.ThreadId;
+
+        var (content, note, load) = ConversationPages(store, key, draft.Id, context.Message, null, Current, token);
+        var reload = Action("Reload conversation", () =>
+        {
+            if (!Current()) return Task.CompletedTask;
+            StopHistory(open);
+            return ShowConversation();
+        }, quiet: true);
+        reload.Visibility = Visibility.Collapsed;
+        AutomationProperties.SetLiveSetting(reload, AutomationLiveSetting.Polite);
+        open.HistoryRefresh = reload;
+        reader.Children.Clear();
+        reader.Children.Add(Column(0, note, reload, content));
+        open.ShowHistory(true);
+        AutomationProperties.SetName(reading, "Conversation, newest message first");
+        // Start the read before focusing its loading indicator. The return
+        // button stays available even if reading the first page takes a while.
+        _ = Run(load);
+        Enter(reading);
+        reading.ChangeView(null, 0, null, true);
+        return Task.CompletedTask;
+    }
+
+    private void StopHistory(Editing open)
+    {
+        if (open.HistoryRead is not { } reads) return;
+        open.HistoryRead = null;
+        open.HistoryRefresh = null;
+        reads.Cancel();
+        reads.Dispose();
+        open.ShowHistory(false);
+        if (composer != open) return;
+        reader.Children.Clear();
+        if (open.Answered is Answered context) reader.Children.Add(context.Content);
+        AutomationProperties.SetName(reading, "Message being answered");
+        open.Placed = false;
+    }
 
     private Task ToggleOriginal()
     {
@@ -37,6 +102,13 @@ internal sealed partial class Workspace
 
     private void ClearSourceCounts(Editing open)
     {
+        if (open.HistoryRead != null)
+        {
+            bool inside = HasFocus(reading);
+            StopHistory(open);
+            FitOriginal();
+            if (inside && dialog == null && !closing && reading.Visibility == Visibility.Visible) Enter(reading);
+        }
         open.SourceLookup++;
         open.NameConversation(null);
         if (open.Answered is { Message: not null, Notice: var note } && note.Text.Length > 0) SetNote(note, "");
@@ -84,10 +156,23 @@ internal sealed partial class Workspace
         if (open.Answered is Answered before && (before.Message is Message old && message != null ? Same(old, message) : before.Message == message))
         {
             // Rewriting the same words would make a screen reader repeat them.
-            if (before.Notice.Text != notice) SetNote(before.Notice, notice);
+            if (before.Notice.Text != notice || before.Earlier != (original?.Earlier ?? 0))
+            {
+                if (before.Notice.Text != notice) SetNote(before.Notice, notice);
+                open.Answered = before with { Earlier = original?.Earlier ?? 0 };
+                // Preserve expanded messages, scroll and keyboard focus. A
+                // background sync must never redirect a keystroke into the draft.
+                if (open.HistoryRefresh is Button refresh)
+                {
+                    refresh.Content = "Conversation changed. Reload";
+                    refresh.Visibility = Visibility.Visible;
+                }
+                else FitOriginal();
+            }
             return;
         }
         bool inside = HasFocus(reading);
+        StopHistory(open);
         var note = Theme.Text("");
         AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
         SetNote(note, notice);
@@ -106,7 +191,7 @@ internal sealed partial class Workspace
         reader.Children.Clear();
         reader.Children.Add(content);
         AutomationProperties.SetName(reading, "Message being answered");
-        (open.Answered, open.Placed) = (new(message, note), false);
+        (open.Answered, open.Placed) = (new(message, note, content, original?.Earlier ?? 0), false);
         FitOriginal();
         if (inside && reading.Visibility == Visibility.Visible) Enter(reading);
     }
@@ -125,6 +210,7 @@ internal sealed partial class Workspace
 
         // The focus must not go with it.
         if (!show && HasFocus(reading)) open.Body.Focus(FocusState.Programmatic);
+        if (!show) StopHistory(open);
         (reading.Visibility, edge.Visibility) = (Shown(show), Shown(show));
         double tallest = height - OriginalGap;
         if (show && Math.Abs(reading.MaxHeight - tallest) >= 1) reading.MaxHeight = tallest;
@@ -163,7 +249,8 @@ internal sealed partial class Workspace
             using var reads = CancellationTokenSource.CreateLinkedTokenSource(source.Token);
             var viewer = new ContentDialog { CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close };
             var answered = original != null ? OriginalPage(original, Current) : SourcePage(Column(4, Theme.Text(missing)), "Original message unavailable");
-            var (messages, note, load) = ConversationPages(store, key, draft.Id, original == null, viewer, Current, reads.Token);
+            var (content, note, load) = ConversationPages(store, key, draft.Id, original?.Message, viewer, Current, reads.Token);
+            var messages = SourcePage(content, "Conversation, newest message first");
             var threadView = Column(8, note, messages);
             // Both stay in the dialog, which keeps what was unfolded and how far each was scrolled.
             var views = new Grid();
@@ -239,10 +326,11 @@ internal sealed partial class Workspace
         foreach (var row in AttachmentRows(message, current)) content.Children.Add(row);
     }
 
-    // What is stored of the conversation, newest first. It only reads, and never points out a message as the original.
-    // Nothing is read before the first Load. The dialog cancels the token when it closes.
-    private (ScrollViewer Page, InfoBar Note, Func<Task> Load) ConversationPages(Mail store, ThreadKey key, string draftId, bool unknown,
-        ContentDialog viewer, Func<bool> current, CancellationToken ct)
+    // Messages on this device, newest first. Identify the reply target only
+    // when its identity and revision agree with the confirmed original.
+    // Nothing is read before the first Load. Leaving either presentation cancels its reads.
+    private (StackPanel Content, InfoBar Note, Func<Task> Load) ConversationPages(Mail store, ThreadKey key, string draftId, Message? original,
+        ContentDialog? viewer, Func<bool> current, CancellationToken ct)
     {
         bool Live() => !ct.IsCancellationRequested && current();
 
@@ -251,24 +339,31 @@ internal sealed partial class Workspace
         var count = Theme.Text("", Theme.Secondary);
         AutomationProperties.SetLiveSetting(count, AutomationLiveSetting.Polite);
         var content = Column(12);
-        if (unknown) content.Children.Add(Theme.Text("The original message couldn’t be identified."));
-        var page = SourcePage(content, "Conversation, newest message first");
+        if (original == null) content.Children.Add(Theme.Text("The original message couldn’t be identified."));
+        bool inline = viewer == null;
+        if (inline)
+        {
+            content.Spacing = 4;
+            rows.Spacing = 4;
+            content.Margin = new(0, 8, 0, 0);
+        }
 
         Button next = null!;
         Message? last = null;
         async Task Load()
         {
             if (ct.IsCancellationRequested) return;
-            if (!current()) { viewer.Hide(); return; }
+            if (!current()) { viewer?.Hide(); return; }
             var before = count.Text;
             Say(note, "");
+            count.Visibility = Visibility.Visible;
             count.Text = "Loading messages…";
             ConversationPage result;
             try { result = await store.ReplyConversation(key, draftId, last, ct); }
             catch (Exception e)
             {
                 if (ct.IsCancellationRequested) return;
-                if (!current()) { viewer.Hide(); return; }
+                if (!current()) { viewer?.Hide(); return; }
                 // The place to go on is no longer valid, so the next attempt begins at the newest message.
                 if (e is MailException { Code: "conversationChanged" or "wrongAccount" }) last = null;
                 count.Text = before;
@@ -278,23 +373,27 @@ internal sealed partial class Workspace
                 return;
             }
             if (ct.IsCancellationRequested) return;
-            if (!current()) { viewer.Hide(); return; }
+            if (!current()) { viewer?.Hide(); return; }
 
             // Starting over takes out the rows, and the focus with them.
-            bool focused = next.FocusState != FocusState.Unfocused || last == null && rows.Children.Count > 0;
+            bool focused = next.FocusState != FocusState.Unfocused;
             if (last == null) rows.Children.Clear();
-            var added = result.Messages.Select((m, i) => ConversationRow(m, last == null && i == 0, Live)).ToArray();
+            var added = result.Messages.Select((m, i) => inline
+                ? (FrameworkElement)InlineSource(m, last == null && i == 0,
+                    original != null && m.Id == original.Id && m.Revision == original.Revision, Live)
+                : ConversationRow(m, last == null && i == 0, Live)).ToArray();
             foreach (var row in added) rows.Children.Add(row);
             last = result.Messages[^1];
             int total = rows.Children.Count;
             count.Text = (total == 1 ? "1 message" : $"{total} messages") + (result.More ? " shown, newest first" : " on this device, newest first");
+            count.Visibility = Shown(!inline || result.More);
             next.Content = "Show older messages";
             // The first of the new messages is the place to read on. The button can disappear, so the focus moves before that.
             if (focused)
             {
-                page.UpdateLayout();
-                if (FocusManager.FindFirstFocusableElement(added[0]) is Control first) first.Focus(FocusState.Programmatic);
-                else page.Focus(FocusState.Programmatic);
+                rows.UpdateLayout();
+                if (added[0] is Control row) row.Focus(FocusState.Programmatic);
+                else if (FocusManager.FindFirstFocusableElement(added[0]) is Control first) first.Focus(FocusState.Programmatic);
             }
             next.Visibility = result.More ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -303,7 +402,54 @@ internal sealed partial class Workspace
         next = Action("", Load);
         next.Visibility = Visibility.Collapsed;
         foreach (var item in new UIElement[] { count, rows, next }) content.Children.Add(item);
-        return (page, note, Load);
+        return (content, note, Load);
+    }
+
+    // A compact header keeps the two amounts, dates or other details a
+    // correspondent corrected in view together. Only expand full text on demand.
+    private StackPanel InlineSource(Message message, bool newest, bool parent, Func<bool> current)
+    {
+        var fold = new Disclosure();
+        AutomationProperties.SetHeadingLevel(fold, AutomationHeadingLevel.Level2);
+        var panel = Column(4, fold);
+        string position = newest ? "Newest" : "Earlier";
+        var details = new List<string> { position };
+        if (message.Attachments.Length > 0) details.Add(Files(message.Attachments.Length));
+        var heading = Head(message, string.Join(" · ", details.Append(Soon(message.At))), parent);
+        if (parent) details.Add("Replying to");
+        AutomationProperties.SetHeadingLevel(heading.Children[0], AutomationHeadingLevel.None);
+        var excerpt = Excerpt(message.Body);
+        var preview = Theme.Text(excerpt, Theme.Secondary);
+        preview.MaxLines = 1;
+        preview.TextWrapping = TextWrapping.Wrap;
+        preview.TextTrimming = TextTrimming.CharacterEllipsis;
+        var label = Column(2, heading, preview);
+        if (message.Labels.Contains("spoke:body-unavailable"))
+        {
+            const string warning = "Part of this message is unavailable.";
+            label.Children.Insert(1, Theme.Text(warning));
+            details.Add(warning);
+        }
+        var summary = string.Join(", ", details) + ", " + Sender(message) + ", " + When(message.At);
+        fold.Show(label, summary + ", " + excerpt);
+        fold.Click += (_, _) =>
+        {
+            if (!current()) return;
+            fold.Expanded = !fold.Expanded;
+            preview.Visibility = Shown(!fold.Expanded);
+            AutomationProperties.SetName(fold, fold.Expanded ? summary : summary + ", " + excerpt);
+            if (!fold.Expanded)
+            {
+                while (panel.Children.Count > 1) panel.Children.RemoveAt(1);
+                return;
+            }
+            var full = Column(4, ModelText(Named(message.Subject)), Theme.Text("To " + string.Join(", ", message.To), Theme.Secondary));
+            if (message.Cc.Length > 0) full.Children.Add(Theme.Text("Cc " + string.Join(", ", message.Cc), Theme.Secondary));
+            AddText(full, message, () => current() && fold.Expanded);
+            full.Margin = new(24, 0, 0, 12);
+            panel.Children.Add(full);
+        };
+        return panel;
     }
 
     private Expander ConversationRow(Message message, bool expanded, Func<bool> current)

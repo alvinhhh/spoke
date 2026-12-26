@@ -180,14 +180,14 @@ internal sealed partial class Workspace
         };
         list.ItemTemplate = (DataTemplate)list.Resources[template];
         if (focused == null || root.XamlRoot is not XamlRoot host) return;
-        var before = (windowInput, listInput, results.Generation, results.FocusVersion, results.SelectionVersion);
+        var before = (windowInput, results.Position(listInput));
         DispatcherQueue.TryEnqueue(() =>
         {
             // A resize can span several layout passes. Never undo a keystroke,
             // click, new selection, account change or search in the meantime.
             if (closing || dialog != null || !MailShown || !stage.Children.Contains(desk) ||
                 listPane.Visibility != Visibility.Visible || !Equals(host, root.XamlRoot) ||
-                before != (windowInput, listInput, results.Generation, results.FocusVersion, results.SelectionVersion) ||
+                before != (windowInput, results.Position(listInput)) ||
                 HasFocus(readerPane) || Typing() || FocusedRow?.Key == focused.Key) return;
             if (Rows.FirstOrDefault(row => row.Key == focused.Key) is Entry current) FocusList(current);
         });
@@ -211,26 +211,67 @@ internal sealed partial class Workspace
         return null;
     }
 
-    // The grouped panel can restore an old anchor when its new containers
-    // are measured. Correct it after focus and once the first layout has rendered.
+    // The grouped panel can apply a queued ScrollIntoView after the first
+    // frame, hiding the date or even the first match. Watch only this initial
+    // layout. A wheel, key, touch, new selection or different page wins.
+    private Action? endPositioning;
+
     private void StartResults()
     {
-        long generation = results.Generation, input = listInput;
+        endPositioning?.Invoke();
+        if (!list.IsLoaded || Rows.FirstOrDefault() is not Entry first) return;
+        var before = results.Position(listInput);
+        list.UpdateLayout();
+        if (ListScroller(list) is not ScrollViewer viewer) return;
+        var expiry = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        bool queued = false, done = false;
+
+        void Stop()
+        {
+            if (done) return;
+            done = true;
+            endPositioning = null;
+            CompositionTarget.Rendered -= FirstFrame;
+            viewer.ViewChanged -= Moved;
+            expiry.Stop();
+            expiry.Tick -= Expired;
+        }
+        void Expired(object? sender, object args)
+        {
+            // The final offset may have arrived on the tick that ends this layout.
+            Position();
+            Stop();
+        }
         void Position()
         {
-            if (closing || generation != results.Generation || input != listInput || !MailShown ||
-                listPane.Visibility != Visibility.Visible || !list.IsLoaded) return;
-            list.UpdateLayout();
-            if (ListScroller(list) is { VerticalOffset: > 0 } viewer)
-                viewer.ChangeView(null, 0, null, true);
+            queued = false;
+            if (done) return;
+            if (closing || before != results.Position(listInput) || !MailShown || dialog != null ||
+                listPane.Visibility != Visibility.Visible || !list.IsLoaded || Rows.FirstOrDefault()?.Key != first.Key ||
+                FocusedRow is Entry focus && focus.Key != first.Key)
+            {
+                Stop();
+                return;
+            }
+            if (viewer.VerticalOffset > 0) viewer.ChangeView(null, 0, null, true);
+        }
+        void Moved(object? sender, ScrollViewerViewChangedEventArgs e)
+        {
+            // Don't scroll recursively from a ViewChanged callback.
+            if (!queued && !e.IsIntermediate && viewer.VerticalOffset > 0)
+                queued = DispatcherQueue.TryEnqueue(Position);
         }
         void FirstFrame(object? sender, object args)
         {
             CompositionTarget.Rendered -= FirstFrame;
             Position();
         }
-        Position();
+        endPositioning = Stop;
+        viewer.ViewChanged += Moved;
         CompositionTarget.Rendered += FirstFrame;
+        expiry.Tick += Expired;
+        expiry.Start();
+        Position();
     }
 
     private void Clear(bool replaceView) => Quietly(() =>
@@ -263,6 +304,7 @@ internal sealed partial class Workspace
     {
         bool mailboxChanged = !results.InMailbox(mail, accounts, AccountId);
         if (!results.Select(mail, accounts, AccountId, Query, reset)) return false;
+        endPositioning?.Invoke();
         archived = null;
         restoring = null;
         if (mailboxChanged) SetSearches([]);
@@ -336,6 +378,7 @@ internal sealed partial class Workspace
             // refresh an open conversation or invalidate a prepared reply.
             int known = append ? Rows.Count() : 0;
             restore = results.RestoreSelection(selection, restore);
+            if (append || restore != null) endPositioning?.Invoke();
             bool inboxRefresh = !replaced && !append && !panes && !detail && current == Inbox && query.Length == 0;
 #if SPOKE_BENCHMARK
             benchmark.MergingPage();

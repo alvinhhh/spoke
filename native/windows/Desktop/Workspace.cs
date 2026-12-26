@@ -488,6 +488,7 @@ internal sealed partial class Workspace : Window
     {
         if (closing || finishing || unsavedSnippet?.Invoke() == true) return;
         closing = true;
+        endPositioning?.Invoke();
         var editor = composer;
         bool editable = editor?.Pane.IsEnabled == true;
         if (editor != null) editor.Pane.IsEnabled = false;

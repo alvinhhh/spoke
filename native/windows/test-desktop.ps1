@@ -289,7 +289,7 @@ function Open-Reply([switch] $Keyboard) {
     # The signature has this name too, but only inside the message field.
     Wait-Until 'the name beside the sending address' $StepSeconds { $script:ui.Shows($text, 'Alex Chen') }
     Wait-Until 'the work mailbox beside the sending address' $StepSeconds { $script:ui.Shows($text, 'Mailbox Work') }
-    Wait-Until 'the sample send action' $StepSeconds { $script:ui.Shows($button, 'Simulate send') }
+    Wait-Until 'Send disabled for a signature alone' $StepSeconds { $script:ui.Disabled('Simulate send') }
 
     # The editor loads more after it opens, which can move its fields. The picture waits until they stay in place.
     $still = @{ Layout = $null; Clock = $null }
@@ -303,7 +303,13 @@ function Open-Reply([switch] $Keyboard) {
         }
         return $still.Clock.Elapsed.TotalSeconds -ge 2
     }
-    Wait-Until 'the original above the editor, with no overlap' $StepSeconds { $script:ui.ReplyFollowsOriginal() }
+    $fields = $still.Layout.Split(' ')
+    for ($i = 1; $i -lt 4; $i++) {
+        $top = [double[]] $fields[$i - 1].Split(',')
+        $bottom = [double[]] $fields[$i].Split(',')
+        if ($top[1] + $top[3] -gt $bottom[1] + 1) { throw 'From, To, Subject and Message must use separate lines.' }
+    }
+    Wait-Until 'the original above the editor, with no overlap' $StepSeconds { $script:ui.ReplyBelow('Message being answered') }
     if (-not $Keyboard) { Save-Screenshot 'reply' }
     Wait-Until 'the reply to stay addressed to Maya from the work address' $StepSeconds {
         $script:ui.Writes($from, 'maya@paper.example', "Re: $subject")
@@ -342,14 +348,24 @@ function Test-ReplySources {
 
     # One step from the reply to both quotes.
     Wait-Until 'the button that shows the conversation' $StepSeconds { $script:ui.Press('Show conversation') }
-    Wait-Until 'the corrected quote in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $corrected) }
-    Wait-Until 'the earlier message to unfold' $StepSeconds { $script:ui.UnfoldAll($conversation, 'Maya Patel <maya@paper.example>') }
-    Wait-Until 'the first estimate in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $estimate) }
+    Wait-Until 'the two quote previews above the draft' $StepSeconds {
+        $script:ui.ComparesQuotes($conversation) -and $script:ui.ReplyBelow($conversation)
+    }
     Save-Screenshot 'conversation'
+    Wait-Until 'both messages to unfold' $StepSeconds { $script:ui.UnfoldAll($conversation, 'Maya Patel <maya@paper.example>') }
+    Wait-Until 'the corrected quote in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $corrected) }
+    Wait-Until 'the first estimate in the conversation' $StepSeconds { $script:ui.AreaHolds($conversation, $estimate) }
     Assert-BackInReply $conversation
 
+    Wait-Until 'Ctrl+Shift+H in the reply' $StepSeconds { $script:ui.ReplyShortcut($true) }
+    Wait-Until 'both prices when opened from the keyboard' $StepSeconds { $script:ui.ComparesQuotes($conversation) }
+    Wait-Until 'the button that returns to the draft' $StepSeconds { $script:ui.Press('Back to draft') }
+    Wait-Until 'body focus after Back to draft' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', "Re: $subject")
+    }
+
     # The original is the corrected quote alone. With it already above the draft, the keys open it in full.
-    Wait-Until 'Ctrl+Shift+O in the reply' $StepSeconds { $script:ui.ShowOriginal() }
+    Wait-Until 'Ctrl+Shift+O in the reply' $StepSeconds { $script:ui.ReplyShortcut($false) }
     Wait-Until 'the corrected quote as the original' $StepSeconds { $script:ui.AreaHolds($original, $corrected) }
     if ($script:ui.AreaHolds($original, $estimate)) { throw 'The original also shows the first estimate.' }
     Save-Screenshot 'original'

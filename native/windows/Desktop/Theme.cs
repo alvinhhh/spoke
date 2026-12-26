@@ -83,34 +83,38 @@ internal static class Theme
         </ResourceDictionary>
         """;
 
-    // Used only by the mail list. Selection is a neutral fill there. In High Contrast the rows keep the window colors,
-    // so quieter text stays readable, and the system's selection mark shows instead.
+    // The native presenter paints selection, including when a container is reused.
+    // Keyboard focus has its own outline: Ctrl+arrow can move it without changing the command targets.
+    // High Contrast keeps the system selection mark and window colors so secondary text stays readable.
     internal const string RowsXaml = """
         <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
           <ResourceDictionary.ThemeDictionaries>
             <ResourceDictionary x:Key="Light">
-              <Thickness x:Key="RowFocusOuter">3,0,0,0</Thickness>
+              <Thickness x:Key="RowFocusOuter">1</Thickness>
               <Thickness x:Key="RowFocusInner">0</Thickness>
-              <Thickness x:Key="RowFocusMargin">0,3,0,3</Thickness>
+              <Thickness x:Key="RowFocusMargin">-1</Thickness>
+              <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="#90000000" />
               <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">False</x:Boolean>
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#12000000" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#17000000" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#0D000000" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#18000000" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#1E000000" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#23000000" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="Dark">
-              <Thickness x:Key="RowFocusOuter">3,0,0,0</Thickness>
+              <Thickness x:Key="RowFocusOuter">1</Thickness>
               <Thickness x:Key="RowFocusInner">0</Thickness>
-              <Thickness x:Key="RowFocusMargin">0,3,0,3</Thickness>
+              <Thickness x:Key="RowFocusMargin">-1</Thickness>
+              <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="#90FFFFFF" />
               <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">False</x:Boolean>
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#18FFFFFF" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#1FFFFFFF" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#14FFFFFF" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#20FFFFFF" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#27FFFFFF" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#2DFFFFFF" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="HighContrast">
               <Thickness x:Key="RowFocusOuter">2</Thickness>
               <Thickness x:Key="RowFocusInner">1</Thickness>
               <Thickness x:Key="RowFocusMargin">-3</Thickness>
+              <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">True</x:Boolean>
               <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="{ThemeResource SystemColorWindowColor}" />
@@ -127,6 +131,8 @@ internal static class Theme
               <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPressedBrush" Color="{ThemeResource SystemColorHighlightColor}" />
             </ResourceDictionary>
           </ResourceDictionary.ThemeDictionaries>
+          <CornerRadius x:Key="ListViewItemCornerRadius">0</CornerRadius>
+          <CornerRadius x:Key="ListViewItemSelectionIndicatorCornerRadius">0</CornerRadius>
           <Style x:Key="RowStyle" TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
             <Setter Property="Padding" Value="16,0,16,0" />
             <Setter Property="FocusVisualPrimaryThickness" Value="{ThemeResource RowFocusOuter}" />

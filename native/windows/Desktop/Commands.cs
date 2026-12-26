@@ -35,9 +35,15 @@ internal sealed partial class Workspace
         // The scroll viewer can hand Tab to the toolbar if its content fits.
         // Start at the search result or the first folded message. Once
         // inside the conversation, use normal tab order in both directions.
-        if (e.Key == VirtualKey.Tab && !ctrl && !shift && !alt && MailShown && composer == null &&
+        if (e.Key == VirtualKey.Tab && !ctrl && !shift && !alt && MailShown &&
             Equals(FocusManager.GetFocusedElement(root.XamlRoot), reading))
         {
+            if (composer != null)
+            {
+                if (composer.HistoryRead != null && FocusManager.FindFirstFocusableElement(reader) is Control first)
+                    e.Handled = first.Focus(FocusState.Keyboard);
+                return;
+            }
             var earlier = Found?.Fold ?? reader.Children.OfType<History>().FirstOrDefault()?.Toggle ??
                           reader.Children.OfType<Letter>().FirstOrDefault()?.Fold;
             if (earlier?.Focus(FocusState.Keyboard) == true) { e.Handled = true; return; }
@@ -58,6 +64,8 @@ internal sealed partial class Workspace
     // Esc, Alt+Left and the mouse's back button all go one step back from whatever is open.
     private Func<Task>? StepBack()
     {
+        if (composer is { HistoryRead: not null } open && (!panes || HasFocus(reading) || HasFocus(open.Pane)))
+            return ShowConversation;
         if (Writing) return SaveAndClose;
         if (!MailShown) return CloseSettings;
         if (detail && !panes) return Do(Return);
@@ -74,6 +82,7 @@ internal sealed partial class Workspace
             (VirtualKey.K, false) => Palette,
             (VirtualKey.K, true) when composer != null => InsertSnippet,
             (VirtualKey.O, true) when composer?.Session.Current.ThreadId != null => ShowOriginal,
+            (VirtualKey.H, true) when composer?.Session.Current.ThreadId != null => ShowConversation,
             (VirtualKey.L, true) when composer != null && WindowsWriter.Packaged => WriteOnDevice,
             (VirtualKey.M, true) when composer?.Account.Sample == true => AskModel,
             (VirtualKey.F, false) when !Writing => OpenSearch,
@@ -86,7 +95,9 @@ internal sealed partial class Workspace
         // An open list of suggestions closes first, by itself.
         if (key == VirtualKey.Escape)
             return searching && search.IsSuggestionListOpen && HasFocus(search) ? null : StepBack();
-        if (Typing() || Writing || !MailShown) return null;
+        // Reading a quote above a draft is part of composing. In split view
+        // the row commands would otherwise act on a different conversation.
+        if (Typing() || Writing || !MailShown || composer != null && HasFocus(reading)) return null;
         if (key == VirtualKey.Enter) return FocusedRow is Entry row ? () => OpenEntry(row) : null;
         if (key == VirtualKey.Down && !shift) return Selected == null && FocusedRow != null ? () => Navigate(1) : null;
         if (key == VirtualKey.Delete) return HasFocus(list) || HasFocus(readerPane) ? Trash : null;
@@ -187,7 +198,7 @@ internal sealed partial class Workspace
             if (composer.Session.Current.ThreadId != null)
             {
                 commands.Insert(1, ("Show original", "Ctrl+Shift+O", ShowOriginal));
-                commands.Insert(2, ("Show conversation", "", ShowConversation));
+                commands.Insert(2, (composer.HistoryRead == null ? "Show conversation" : "Back to draft", "Ctrl+Shift+H", ShowConversation));
             }
             if (WindowsWriter.Packaged) commands.Insert(2, ("Write on this PC…", "Ctrl+Shift+L", WriteOnDevice));
             if (composer.Account.Sample) commands.Insert(2, ("Ask a model…", "Ctrl+Shift+M", AskModel));

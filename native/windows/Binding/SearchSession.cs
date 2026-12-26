@@ -19,6 +19,11 @@ public sealed class SearchSession
     public ThreadKey[]? RestoreSelection(long origin, ThreadKey[]? selection) =>
         origin == SelectionVersion ? selection : null;
 
+    // A container can be measured again after it has taken focus. Pending
+    // layout work belongs to the same list, selection and input gesture.
+    public (long Generation, long Selection, long Focus, long Input) Position(long input) =>
+        (Generation, SelectionVersion, FocusVersion, input);
+
     // An edit can be followed by an empty page before a provider or sync
     // returns matches. Only the first populated page starts at the top.
     private bool startAtTop;

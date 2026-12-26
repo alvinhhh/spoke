@@ -445,12 +445,13 @@ internal sealed partial class Workspace
     private static string Sender(Message message) => message.SenderName.Length > 0 && message.SenderName != message.From
         ? $"{message.SenderName} <{message.From}>" : message.From;
 
-    private static Grid Head(Message message, string time)
+    private static Grid Head(Message message, string time, bool replyTarget = false)
     {
         var head = new Grid { ColumnSpacing = 12 };
         head.ColumnDefinitions.Add(new());
         head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        Place(head, Theme.Text(Sender(message), Theme.Strong), 0);
+        var sender = Sender(message);
+        Place(head, Theme.Text(replyTarget ? "Replying to " + sender : sender, Theme.Strong), 0);
         var timestamp = Theme.Text(time, Theme.Secondary);
         var full = When(message.At);
         AutomationProperties.SetName(timestamp, full);

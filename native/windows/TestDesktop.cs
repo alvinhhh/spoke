@@ -90,6 +90,15 @@ public sealed class SpokeTestWindow
         });
     }
 
+    public bool Disabled(string button)
+    {
+        return Try(delegate
+        {
+            var element = Find(Button, n => n == button, true);
+            return element != null && !(bool)element.GetCurrentPropertyValue(IsEnabled);
+        });
+    }
+
     public bool Press(string button)
     {
         return Try(delegate
@@ -321,7 +330,7 @@ public sealed class SpokeTestWindow
         });
     }
 
-    public bool ShowOriginal()
+    public bool ReplyShortcut(bool conversation)
     {
         return Try(delegate
         {
@@ -329,9 +338,10 @@ public sealed class SpokeTestWindow
             if (editor == null) return false;
             var body = Find(editor, Edit, n => n == "Message", true);
             if (body == null) return false;
+            ushort key = conversation ? 'H' : 'O';
             return SendKeys(body, new[] {
                 new Input { Type = 1, Key = 0x11 }, new Input { Type = 1, Key = 0x10 },
-                new Input { Type = 1, Key = 'O' }, new Input { Type = 1, Key = 'O', Flags = 2 },
+                new Input { Type = 1, Key = key }, new Input { Type = 1, Key = key, Flags = 2 },
                 new Input { Type = 1, Key = 0x10, Flags = 2 }, new Input { Type = 1, Key = 0x11, Flags = 2 }
             });
         });
@@ -350,6 +360,31 @@ public sealed class SpokeTestWindow
         });
     }
 
+    // The two figures must be available together before either row is opened.
+    public bool ComparesQuotes(string area)
+    {
+        return Try(delegate
+        {
+            foreach (var place in Areas(area))
+            {
+                var newest = First(place, ExpandCollapseState, 0, e => Visible(e) && Named(e, "Newest, ") &&
+                    Named(e, "Replying to") && Named(e, "1 attachment") && Named(e, "USD 650"));
+                var earlier = First(place, ExpandCollapseState, 0, e => Visible(e) && Named(e, "Earlier, ") &&
+                    !Named(e, "Replying to") && Named(e, "USD 800"));
+                if (newest == null || earlier == null) continue;
+                var panel = (double[])place.GetCurrentPropertyValue(BoundingRectangle);
+                var first = (double[])newest.GetCurrentPropertyValue(BoundingRectangle);
+                var second = (double[])earlier.GetCurrentPropertyValue(BoundingRectangle);
+                if (first[1] >= panel[1] - 1 && first[1] + first[3] <= second[1] + 1 &&
+                    second[1] + second[3] <= panel[1] + panel[3] + 1) return true;
+                Problem = "The two quote previews overlap or do not fit in the conversation.";
+                return false;
+            }
+            Problem = "Both distinct quote previews and the reply target must be visible.";
+            return false;
+        });
+    }
+
     // True once every message from this sender is unfolded in the named area. Until then each call unfolds one.
     public bool UnfoldAll(string area, string sender)
     {
@@ -357,10 +392,12 @@ public sealed class SpokeTestWindow
         {
             foreach (var place in Areas(area))
             {
-                // The newest message starts unfolded, and all of them arrive together.
-                if (First(place, ExpandCollapseState, 1, e => Named(e, sender)) == null) continue;
                 var folded = First(place, ExpandCollapseState, 0, e => Named(e, sender));
-                if (folded == null) return true;
+                if (folded == null)
+                {
+                    if (First(place, ExpandCollapseState, 1, e => Named(e, sender)) != null) return true;
+                    continue;
+                }
                 var pattern = folded.GetCurrentPattern(ExpandCollapsePattern) as IUIAutomationExpandCollapsePattern;
                 if (pattern == null) Problem = "The folded message cannot be unfolded through UI Automation.";
                 else
@@ -393,19 +430,19 @@ public sealed class SpokeTestWindow
 
     // Both areas must be on screen and separate. A matching string in the
     // original cannot stand in for a visible address in the editor.
-    public bool ReplyFollowsOriginal()
+    public bool ReplyBelow(string name)
     {
         return Try(delegate
         {
             var editor = Editor();
             if (editor == null) return false;
             var rect = (double[])editor.GetCurrentPropertyValue(BoundingRectangle);
-            foreach (var area in Areas("Message being answered"))
+            foreach (var area in Areas(name))
             {
                 var original = (double[])area.GetCurrentPropertyValue(BoundingRectangle);
                 if (original[1] + original[3] <= rect[1] + 1) return true;
             }
-            Problem = "The original does not appear above the editor.";
+            Problem = name + " does not appear above the editor.";
             return false;
         });
     }

@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Data;
+using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Storage.Pickers;
@@ -15,10 +16,12 @@ internal sealed partial class Workspace
 {
     private sealed record Editing(DraftSession Session, Account Account, Entry? Origin, ScrollViewer Pane, Grid Layout, TextBox Body,
         StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote,
-        Border Space, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, TextBlock State)
+        Border Space, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, Action<bool> ShowHistory, TextBlock State)
     {
         // The message above the draft, whether the window has room for it, and whether someone hid it.
         public Answered? Answered { get; set; }
+        public CancellationTokenSource? HistoryRead { get; set; }
+        public Button? HistoryRefresh { get; set; }
         public long SourceLookup { get; set; }
         public bool Fits { get; set; }
         public bool Hidden { get; set; }
@@ -182,7 +185,7 @@ internal sealed partial class Workspace
         var trouble = new StackPanel { Spacing = 4, Margin = new(0, 4, 0, 8), Visibility = Visibility.Collapsed };
         var senderNote = DialogNote();
         Place(form, Column(0, senderNote, trouble), 0, 0, 3);
-        var fromName = Caption("From", 1);
+        Caption("From", 1);
         var address = Theme.Text(session.FromLine(account));
         address.TextWrapping = TextWrapping.Wrap;
         var from = Line(address);
@@ -195,16 +198,13 @@ internal sealed partial class Workspace
         if (accounts.Length > 1 && labels.TryGetValue(account.Id, out var label) &&
             !string.IsNullOrWhiteSpace(label) && !label.Equals(account.Email, StringComparison.OrdinalIgnoreCase))
         {
-            var mailbox = Theme.Text(label, Theme.Secondary);
+            var mailbox = Theme.Text(label);
+            mailbox.FontWeight = FontWeights.SemiBold;
             mailbox.VerticalAlignment = VerticalAlignment.Center;
             AutomationProperties.SetName(mailbox, "Mailbox " + label);
             from.Children.Add(mailbox);
         }
-        var inlineFrom = Theme.Text("From", Theme.Secondary);
-        inlineFrom.Visibility = Visibility.Collapsed;
-        inlineFrom.VerticalAlignment = VerticalAlignment.Center;
-        from.Children.Insert(0, inlineFrom);
-        from.Margin = new(0, 8, 0, 8);
+        from.Margin = new(0, 5, 0, 5);
         from.VerticalAlignment = VerticalAlignment.Center;
         Place(form, from, 1, 1, 2);
 
@@ -230,17 +230,27 @@ internal sealed partial class Workspace
         Name(original, "Show original", "Ctrl+Shift+O");
         original.Content = Theme.Icon("");
         var conversation = Action("Conversation", ShowConversation, quiet: true);
-        Name(conversation, "Show conversation", "");
+        Name(conversation, "Show conversation", "Ctrl+Shift+H");
         var conversationText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13 };
         conversation.Content = conversationText;
+        bool showingHistory = false;
+        ReplySource? sourceInfo = null;
         void NameConversation(ReplySource? source)
         {
-            var label = source?.ConversationLabel ?? "Conversation";
+            sourceInfo = source;
+            var label = showingHistory ? "Back to draft" : source?.ConversationLabel ?? "Conversation";
             if (conversationText.Text == label) return;
             conversationText.Text = label;
-            var help = source?.ConversationHelp ?? "Opens the conversation, newest first.";
+            var help = showingHistory ? "Return to the reply." : source?.ConversationHelp ?? "Opens the conversation, newest first.";
+            Name(conversation, showingHistory ? "Back to draft" : "Show conversation", showingHistory ? "Esc" : "Ctrl+Shift+H");
             AutomationProperties.SetHelpText(conversation, help);
-            ToolTipService.SetToolTip(conversation, help);
+            ToolTipService.SetToolTip(conversation, Hint(help, showingHistory ? "Esc" : "Ctrl+Shift+H"));
+        }
+        void ShowHistory(bool show)
+        {
+            showingHistory = show;
+            original.Visibility = Shown(!show);
+            NameConversation(sourceInfo);
         }
         NameConversation(null);
         var sources = new Grid { ColumnSpacing = 2, Visibility = Shown(draft.ThreadId != null) };
@@ -278,8 +288,9 @@ internal sealed partial class Workspace
         body.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
         // Keep the focus mark in the margin so the caret and the text never move.
         space.Margin = new(-8, 0, 0, 0);
+        // The subject has the same color, and keeps it while the signature below is muted.
         space.SetBinding(Border.BorderBrushProperty, new Binding
-            { Source = body, Path = new(nameof(Control.Foreground)) });
+            { Source = subject, Path = new(nameof(Control.Foreground)) });
         body.GotFocus += (_, _) => space.BorderThickness = new(2, 0, 0, 0);
         body.LostFocus += (_, _) => space.BorderThickness = new(0);
         if (draft.ThreadId != null) ReplyCue(form, body, session, account.Signature);
@@ -299,54 +310,26 @@ internal sealed partial class Workspace
             original.Content = Theme.Icon(visible ? "" : "");
         }
 
-        // A plain reply keeps the editable subject and a single address line.
-        // The same text boxes stay mounted when the window narrows, so their
-        // undo history, caret positions and accessibility names survive.
-        bool copiesShown = false, inline = false;
-        bool plain = draft.ThreadId != null && draft.Subject.StartsWith("Re:", StringComparison.OrdinalIgnoreCase)
-            && draft.To.Length <= 34 && System.Net.Mail.MailAddress.TryCreate(draft.To, out var one) && one.Address == draft.To
-            && session.Sender.Equals(account.Email, StringComparison.OrdinalIgnoreCase)
-            && account.Email.Length + SenderName(session, account).Length + account.Name.Length <= 65;
-        void PlaceAddresses()
+        // Keep the sending and receiving addresses aligned even in a wide
+        // reply. Nothing moves between rows when a recipient is edited.
+        if (draft.ThreadId != null)
         {
-            bool next = plain && !copiesShown && session.Current.ThreadId != null && to.Text == draft.To
-                && form.ActualWidth / display.TextScaleFactor >= 720;
-            if (next == inline) return;
-            inline = next;
-            fromName.Visibility = subjectName.Visibility = Shown(!inline);
-            inlineFrom.Visibility = Shown(inline);
-            Grid.SetRow(topic, inline ? 1 : 5);
-            Grid.SetColumn(topic, inline ? 0 : 1);
-            Grid.SetColumnSpan(topic, inline ? 3 : 2);
-            Grid.SetRow(from, inline ? 2 : 1);
-            Grid.SetColumn(from, inline ? 2 : 1);
-            Grid.SetColumnSpan(from, inline ? 1 : 2);
-            Grid.SetColumnSpan(recipient, inline ? 1 : 2);
-            to.BorderThickness = subject.BorderThickness = new(0, 0, 0, inline ? 0 : 1);
-            subject.FontSize = inline ? 17 : 16;
+            to.BorderThickness = subject.BorderThickness = new(0, 0, 0, 1);
+            subject.FontSize = 17;
         }
         void Copies(bool show)
         {
-            copiesShown = show;
             foreach (var item in new FrameworkElement[] { ccName, cc, bccName, bcc }) item.Visibility = Shown(show);
             copies.Visibility = Shown(!show);
-            PlaceAddresses();
         }
         copies.Click += (_, _) => { Copies(true); cc.Focus(FocusState.Programmatic); };
         Copies(draft.Cc.Length + draft.Bcc.Length > 0);
-        bool narrow = false;
-        to.TextChanged += (_, _) => PlaceAddresses();
         form.SizeChanged += (_, e) =>
         {
             double width = e.NewSize.Width / display.TextScaleFactor;
+            sendKeys.Visibility = Shown(width >= 620);
             bool small = width < 500;
-            if (narrow != width < 620)
-            {
-                narrow = !narrow;
-                sendKeys.Visibility = Shown(!narrow);
-            }
             if (small != (copies.Content is FontIcon)) copies.Content = small ? Theme.Icon("") : "Cc, Bcc";
-            PlaceAddresses();
         };
 
         var files = Column(4);
@@ -411,6 +394,16 @@ internal sealed partial class Workspace
         var bar = Toolbar();
         var close = IconButton("\uE72B", "Save and close", "Esc");
         close.Click += async (_, _) => await Run(SaveAndClose);
+        // Closing a new draft that was never edited keeps nothing, so the hint promises no save yet.
+        bool? wasNew = null;
+        void HintClose()
+        {
+            bool unwritten = !session.Stored && !session.Dirty;
+            if (wasNew == unwritten) return;
+            wasNew = unwritten;
+            ToolTipService.SetToolTip(close, Hint(unwritten ? "Close" : "Save and close", "Esc"));
+            AutomationProperties.SetHelpText(close, unwritten ? "There’s no draft to save yet." : "");
+        }
         // Let longer failure messages wrap beside the close button.
         var status = new Grid { ColumnSpacing = 8 };
         status.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -446,7 +439,6 @@ internal sealed partial class Workspace
             {
                 body.PlaceholderText = "";
                 sources.Visibility = Visibility.Collapsed;
-                PlaceAddresses();
                 bar.SecondaryCommands.Remove(handoff);
                 ArrangeComposer();
             }
@@ -457,6 +449,7 @@ internal sealed partial class Workspace
         // The one accented button here. A command bar has none of its own, so it carries a standard one.
         var send = Action(sendLabel, Send);
         send.Style = Theme.Get<Style>("AccentButtonStyle");
+        send.Resources = (ResourceDictionary)XamlReader.Load(DisabledSendXaml);
         send.Padding = new(12, 2, 12, 2);
         Name(send, sendLabel, "Ctrl+Enter");
         var face = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -467,6 +460,7 @@ internal sealed partial class Workspace
         bool? wasEmpty = null;
         void AllowSend()
         {
+            HintClose();
             bool empty = session.Current.IsEmptyReply(account.Signature);
             if (!empty && state.Text == NothingToSend) state.Text = session.Dirty ? "Saving…" : SavedState(session);
             // During recovery the parent disables all controls, including Send.
@@ -506,7 +500,7 @@ internal sealed partial class Workspace
         space.SizeChanged += (_, _) => FitOriginal();
         AutomationProperties.SetName(pane, "Message editor");
         var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote,
-            space, NameOriginal, NameConversation, state);
+            space, NameOriginal, NameConversation, ShowHistory, state);
         // Follow the original in both visual and keyboard order. The editor gets focus on open.
         Grid.SetRow(pane, 2);
         readerPane.Children.Insert(readerPane.Children.IndexOf(edge), pane);
@@ -522,8 +516,63 @@ internal sealed partial class Workspace
         await ShowTrouble(editing);
     }
 
-    // Empty for a new draft that was never written to the store.
-    private static string SavedState(DraftSession session) => session.SavedInStore ? "Draft saved" : "";
+    // Empty for a new draft that was never written to the store. After a failed discard, the stored version may be another one.
+    private static string SavedState(DraftSession session) => session.SavedInStore ? "Draft saved"
+        : session.Stored && !session.Dirty ? "Save not confirmed" : "";
+
+    // The standard disabled accent button is white on pale gray in the light theme, which is hard to read and still looks filled.
+    // An outline with quieter text can't be taken for the button that sends. High Contrast uses its own color for disabled text.
+    private const string DisabledSendXaml = """
+        <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+          <ResourceDictionary.ThemeDictionaries>
+            <ResourceDictionary x:Key="Light">
+              <SolidColorBrush x:Key="AccentButtonBackgroundDisabled" Color="Transparent" />
+              <SolidColorBrush x:Key="AccentButtonForegroundDisabled" Color="#9E000000" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushDisabled" Color="#37000000" />
+            </ResourceDictionary>
+            <ResourceDictionary x:Key="Dark">
+              <SolidColorBrush x:Key="AccentButtonBackgroundDisabled" Color="Transparent" />
+              <SolidColorBrush x:Key="AccentButtonForegroundDisabled" Color="#C5FFFFFF" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushDisabled" Color="#37FFFFFF" />
+            </ResourceDictionary>
+            <ResourceDictionary x:Key="HighContrast">
+              <SolidColorBrush x:Key="AccentButtonBackgroundDisabled" Color="{ThemeResource SystemColorWindowColor}" />
+              <SolidColorBrush x:Key="AccentButtonForegroundDisabled" Color="{ThemeResource SystemColorGrayTextColor}" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushDisabled" Color="{ThemeResource SystemColorGrayTextColor}" />
+            </ResourceDictionary>
+          </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+        """;
+
+    // The message text in each state of its box. Written and Untouched are the WinUI primary and secondary text colors.
+    // High Contrast has a single text color, so nothing is muted there.
+    private const string MessageInkXaml = """
+        <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+          <ResourceDictionary.ThemeDictionaries>
+            <ResourceDictionary x:Key="Light">
+              <Color x:Key="Written">#E4000000</Color>
+              <Color x:Key="Untouched">#9E000000</Color>
+              <SolidColorBrush x:Key="TextControlForeground" Color="#E4000000" />
+              <SolidColorBrush x:Key="TextControlForegroundPointerOver" Color="#E4000000" />
+              <SolidColorBrush x:Key="TextControlForegroundFocused" Color="#E4000000" />
+            </ResourceDictionary>
+            <ResourceDictionary x:Key="Dark">
+              <Color x:Key="Written">#FFFFFFFF</Color>
+              <Color x:Key="Untouched">#C5FFFFFF</Color>
+              <SolidColorBrush x:Key="TextControlForeground" Color="#FFFFFFFF" />
+              <SolidColorBrush x:Key="TextControlForegroundPointerOver" Color="#FFFFFFFF" />
+              <SolidColorBrush x:Key="TextControlForegroundFocused" Color="#FFFFFFFF" />
+            </ResourceDictionary>
+            <ResourceDictionary x:Key="HighContrast">
+              <SolidColorBrush x:Key="TextControlForeground" Color="{ThemeResource SystemColorWindowTextColor}" />
+              <SolidColorBrush x:Key="TextControlForegroundPointerOver" Color="{ThemeResource SystemColorWindowTextColor}" />
+              <SolidColorBrush x:Key="TextControlForegroundFocused" Color="{ThemeResource SystemColorWindowTextColor}" />
+            </ResourceDictionary>
+          </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+        """;
 
     private static void ReplyCue(Grid form, TextBox body, DraftSession session, string signature)
     {
@@ -549,12 +598,34 @@ internal sealed partial class Workspace
         AutomationProperties.SetAccessibilityView(cue, AccessibilityView.Raw);
         Place(form, cue, 6, 0, 3);
 
+        // The signature is as quiet as the hint until something is written. From then on it is part of the message. Only the color
+        // changes, so the text stays editable. The brushes change in place because a visual state keeps the one it started with.
+        var ink = (ResourceDictionary)XamlReader.Load(MessageInkXaml);
+        body.Resources.MergedDictionaries.Add(ink);
+        bool muted = false;
+        void Mute(bool mute)
+        {
+            if (muted == mute) return;
+            muted = mute;
+            foreach (var theme in new[] { "Light", "Dark" })
+            {
+                var colors = (ResourceDictionary)ink.ThemeDictionaries[theme];
+                foreach (var state in new[] { "", "PointerOver", "Focused" })
+                    ((SolidColorBrush)colors["TextControlForeground" + state]).Color = (Windows.UI.Color)colors[mute ? "Untouched" : "Written"];
+            }
+        }
+
         // Like a placeholder, it depends only on what is there now. Focus, a click, spelling marks and a selection
         // that comes and goes raise the same events as an edit, and must not remove it for good.
         ScrollViewer? scroll = null;
         bool composing = false, scrolled = false, pristine = true;
-        void Update() => cue.Visibility = Shown(pristine && scroll != null && !composing && !scrolled &&
-            body.SelectionStart == 0 && body.SelectionLength == 0 && body.PlaceholderText.Length > 0);
+        void Update()
+        {
+            bool untouched = pristine && !composing && body.PlaceholderText.Length > 0;
+            Mute(untouched);
+            cue.Visibility = Shown(untouched && scroll != null && !scrolled && body.SelectionStart == 0 && body.SelectionLength == 0);
+        }
+        Update();
         // The template, and with it the scroller, exists once the box has a size.
         body.SizeChanged += (_, _) =>
         {
@@ -752,6 +823,7 @@ internal sealed partial class Workspace
         suggestions.Cancel();
         handoffs.Cancel();
         originals.Cancel();
+        StopHistory(composer!);
         composer!.Autosave.Stop();
         var session = composer.Session;
         if (session.Stored) seen[(session.Current.AccountId, session.Current.Id)] = session.Saved;
@@ -794,7 +866,7 @@ internal sealed partial class Workspace
         if (composer is not Editing open) return;
         if (!await Leave()) return;
         bool kept = open.Session.Stored;
-        await Finish(open.Origin, kept && place.Kind != Kind.Drafts ? "Draft saved." : null, reload: kept);
+        await Finish(open.Origin, open.Session.SavedInStore && place.Kind != Kind.Drafts ? "Draft saved." : null, reload: kept);
     }
 
     private static readonly string NothingToSend = new MailException("emptyReply").Message;

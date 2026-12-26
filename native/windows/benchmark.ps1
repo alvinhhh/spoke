@@ -267,6 +267,52 @@ function Split-Sample($Sample, [int] $Schema) {
     $parts
 }
 
+# The first copy follows the UI check. Every retry waits for DwmFlush.
+# The match index is one-based and excludes the picture taken before input.
+function Assert-Observer($Sample) {
+    $name = $Sample.name
+    foreach ($field in 'startNs', 'receivedNs', 'drawnNs', 'readyNs', 'firstCopyStartNs', 'firstCopyEndNs',
+        'hiddenNs', 'hiddenEndNs', 'visibleStartNs', 'visibleNs', 'settledNs', 'finalCopyStartNs', 'finalCopyEndNs',
+        'copies', 'firstMatchIndex', 'dwmFlushNs') {
+        $property = $Sample.PSObject.Properties[$field]
+        if (-not $property -or ($property.Value -isnot [long] -and $property.Value -isnot [int]) -or $property.Value -lt 0) {
+            throw "Invalid $field for $name."
+        }
+    }
+    $index, $begin, $end = $Sample.firstMatchIndex, $Sample.firstCopyStartNs, $Sample.firstCopyEndNs
+    if ($Sample.drawnNs -gt $Sample.readyNs -or $Sample.readyNs -gt $begin -or $begin -ge $end -or
+        $index -lt 1 -or $index -ge $Sample.copies -or $Sample.copies -gt [int]::MaxValue -or
+        ($Sample.settledNs -gt $Sample.visibleNs -and $index -eq $Sample.copies - 1)) {
+        throw "Invalid first copy or match index for $name."
+    }
+    if ($index -eq 1) {
+        if ($Sample.hiddenEndNs -ne 0 -or $begin -ne $Sample.visibleStartNs -or $end -ne $Sample.visibleNs -or $Sample.dwmFlushNs -ne 0) {
+            throw "Invalid first-copy hit for $name."
+        }
+    }
+    else {
+        # With one miss the first and last miss must be the same copy.
+        # With several, exclude the last miss itself from the possible wait.
+        $available = $Sample.visibleStartNs - $Sample.hiddenEndNs
+        if ($index -eq 2) {
+            if ($begin -ne $Sample.hiddenNs -or $end -ne $Sample.hiddenEndNs) { throw "Invalid single miss for $name." }
+        }
+        else {
+            # Each unrecorded intermediate copy took at least one nanosecond.
+            $earlier = $Sample.hiddenNs - $end - ($index - 3)
+            if ($earlier -lt 0 -or $Sample.hiddenEndNs -eq 0) { throw "Invalid earlier copies for $name." }
+            $available += $earlier
+        }
+        if ($Sample.dwmFlushNs -gt $available) {
+            throw "Invalid DwmFlush time for $name."
+        }
+    }
+    if ($Sample.finalCopyStartNs - $Sample.settledNs -lt 150000000L -or $Sample.finalCopyEndNs -le $Sample.finalCopyStartNs -or
+        ($Sample.restoredNs -gt 0 -and $Sample.confirmedNs -lt $Sample.finalCopyEndNs)) {
+        throw "Invalid quiet interval or confirmation for $name."
+    }
+}
+
 # The copies of the screen around the result: the last one without it, the first one with it, and the time between them.
 # If the first copy shows it, none was seen without it. HiddenNs then repeats the frame, which is no such evidence, so hidden stays empty.
 function Get-Copies($Sample, [int] $Schema) {
@@ -292,7 +338,8 @@ function Get-Copies($Sample, [int] $Schema) {
 
 # Refuses a receipt that is incomplete, contradicts itself or comes from another kind of build. Returns its attempts.
 function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Compact) {
-    Assert-That ($Run.schema -in 1, 2, 3, 4 -and $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
+    Assert-That (($Run.schema -is [int] -or $Run.schema -is [long]) -and $Run.schema -in 1, 2, 3, 4, 5 -and
+        $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
     Assert-That ($null -eq $Run.failure) "The launch failed. $($Run.failure)"
     Assert-That ($Run.scenario -cin 'idle', 'sync', 'start') 'The scenario is unknown.'
     Assert-That ($Run.smoke -eq $Small) ($Small ? 'It is not a smoke run.' : 'It is a smoke run. Read it with -Smoke.')
@@ -325,6 +372,10 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
         $preview = $Run.schema -ge 4 -and $sample.restoredNs -gt 0
         $previous = $preview ? $sample.confirmedNs : $sample.settledNs
         $copies = Get-Copies $sample $Run.schema
+        if ($Run.schema -ge 5) {
+            Assert-Observer $sample
+            if (-not $preview) { $previous = $sample.finalCopyEndNs }
+        }
         # Keep command durations separate from visible phases. A write can
         # finish after the screen changes, and Undo needs two calls.
         $lockWait = $active = $null
@@ -360,6 +411,16 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
         $row['active'] = $active
         foreach ($part in 'capture', 'missCapture', 'gap') { $row[$part] = $copies[$part] }
         $row['drawn'] = $sample.drawnNs - $sample.startNs
+        if ($Run.schema -ge 5) {
+            $row['ready'] = $sample.readyNs - $sample.startNs
+            $row['uiCheck'] = $sample.readyNs - $sample.drawnNs
+            $row['handoff'] = $sample.firstCopyStartNs - $sample.readyNs
+            $row['firstCopy'] = $sample.firstCopyEndNs - $sample.firstCopyStartNs
+            $row['firstMatchIndex'] = $sample.firstMatchIndex
+            $row['dwmFlush'] = $sample.dwmFlushNs
+            $row['retry'] = $sample.visibleNs - $sample.firstCopyEndNs
+            $row['observer'] = $sample.visibleNs - $sample.readyNs
+        }
         [pscustomobject] $row
     }
     if ($Run.scenario -ceq 'sync') {
@@ -440,6 +501,27 @@ function Get-ScreenBounds($Rows) {
             drawn = Get-P95 $members.drawn
             onHit = ($hits.Count -and $null -ne $hits[0].capture) ? (Get-P95 $hits.capture) : $null
             afterMiss = ($misses.Count -and $null -ne $misses[0].capture) ? (Get-P95 $misses.capture) : $null
+        }
+    }
+}
+
+function Get-ObserverTimes($Rows) {
+    foreach ($group in $Rows | Where-Object trial -GE 0 | Group-Object load, name | Sort-Object Name) {
+        $load, $name = $group.Values
+        $members = $group.Group
+        $hits, $misses = $members.Where({ $_.firstMatchIndex -eq 1 }, 'Split')
+        [pscustomobject] [ordered]@{
+            load = $load; action = $name; n = $members.Count; hits = $hits.Count
+            hitRate = ($hits.Count / $members.Count).ToString('0.0%', [cultureinfo]::InvariantCulture)
+            matchIndex = Get-P95 $members.firstMatchIndex
+            ready = Get-P95 $members.ready
+            uiCheck = Get-P95 $members.uiCheck
+            handoff = Get-P95 $members.handoff
+            firstCopy = Get-P95 $members.firstCopy
+            observer = Get-P95 $members.observer
+            misses = $misses.Count
+            retry = $misses.Count ? (Get-P95 $misses.retry) : $null
+            dwmFlush = $misses.Count ? (Get-P95 $misses.dwmFlush) : $null
         }
     }
 }
@@ -536,12 +618,12 @@ function Read-Receipts([string[]] $Paths) {
     }
 }
 
-# Everything but labels, counts and limits is a time.
+# Everything but labels, counts, rates and limits is a time.
 function Format-Lines($Lines) {
     $Lines | ForEach-Object {
         $line = [ordered]@{}
         foreach ($field in $_.PSObject.Properties) {
-            $line[$field.Name] = $field.Name -cin 'load', 'action', 'attempts', 'n', 'limit', 'hits', 'misses', 'result', 'page', 'copy' ? $field.Value : (Format-Time $field.Value)
+            $line[$field.Name] = $field.Name -cin 'load', 'action', 'attempts', 'n', 'limit', 'hits', 'misses', 'hitRate', 'matchIndex', 'result', 'page', 'copy' ? $field.Value : (Format-Time $field.Value)
         }
         [pscustomobject] $line
     } | Format-Table -Property * -AutoSize | Out-String -Width 220
@@ -598,6 +680,13 @@ function Write-Report([object[]] $Items) {
         'Meets requires upper below the limit. Misses means lower reached the limit. Overlaps is inconclusive. Comparisons use unrounded times.'
         'Release checks still require visible below the limit and check storage separately.'
         Format-Lines (Get-ScreenBounds $rows)
+        if ($runs[0].schema -ge 5) {
+            'Screen observer, p95 in ms. HitRate counts first-copy matches across all measured attempts. MatchIndex is the p95 copy number, starting at 1.'
+            'Ready runs from input through the UI check. UiCheck starts at drawn. Handoff ends when the first copy begins. Observer runs from ready to visible.'
+            'FirstCopy includes hits and misses. For misses only, retry runs from the first copy end through visible and includes the cumulative DwmFlush wait.'
+            Format-Lines (Get-ObserverTimes $rows)
+        }
+        else { 'Observer timings and match indices were not recorded in these receipts.' }
         'The p95 of each action in ms, from the input to a copy of the screen that shows the result.'
         'Every column has its own p95, so the parts do not add up.'
         if ($runs[0].schema -ge 2) {
@@ -709,8 +798,82 @@ function New-PreviewReceipt {
     $run
 }
 
+function New-ObserverReceipt {
+    $run = New-PreviewReceipt
+    $run.schema = 5
+    foreach ($step in $run.samples) {
+        $step | Add-Member -NotePropertyMembers @{
+            readyNs = $step.drawnNs + 500000L
+            firstCopyStartNs = $step.hiddenNs; firstCopyEndNs = $step.hiddenEndNs
+            firstMatchIndex = 2; dwmFlushNs = 750000L
+            finalCopyStartNs = $step.settledNs + 150000000L; finalCopyEndNs = $step.settledNs + 155000000L
+        }
+        if ($step.restoredNs) { $step.confirmedNs = $step.finalCopyEndNs + 1 }
+    }
+    $hit, $single, $multiple = $run.samples.Where({ $_.name -ceq 'archive' -and $_.trial -ge 0 })
+    $hit.firstMatchIndex = 1
+    $hit.hiddenNs, $hit.hiddenEndNs, $hit.dwmFlushNs = $hit.drawnNs, 0L, 0L
+    $hit.firstCopyStartNs, $hit.firstCopyEndNs = $hit.visibleStartNs, $hit.visibleNs
+    # A matching copy may be the first stable one. Only the final copy need follow it.
+    $single.copies = 3
+    $single.settledNs = $single.visibleNs
+    $multiple.firstMatchIndex = 3
+    $multiple.firstCopyStartNs, $multiple.firstCopyEndNs = $multiple.readyNs, ($multiple.readyNs + 200000L)
+    $multiple.dwmFlushNs = 1260000L
+    $run
+}
+
+function Test-Observer {
+    $run = New-ObserverReceipt
+    $rows = @(Test-Receipt ($run | ConvertTo-Json -Depth 6 | ConvertFrom-Json) $true)
+    $line = Get-ObserverTimes $rows | Where-Object action -CEQ 'archive'
+    Assert-That ($line.n -eq 3 -and $line.hits -eq 1 -and $line.hitRate -ceq '33.3%' -and $line.matchIndex -eq 3 -and
+        $line.ready -eq 3500000 -and $line.uiCheck -eq 500000 -and $line.handoff -eq 3500000 -and
+        $line.firstCopy -eq 5000000 -and $line.observer -eq 8500000 -and $line.misses -eq 2 -and
+        $line.retry -eq 8300000 -and $line.dwmFlush -eq 1260000) 'Self-test: observer timing or hit rate.'
+    $hit = $rows[17]
+    $line = Get-ObserverTimes @($hit)
+    Assert-That ($line.hitRate -ceq '100.0%' -and $null -eq $line.retry -and $null -eq $line.dwmFlush -and
+        $hit.retry -eq 0 -and $hit.dwmFlush -eq 0 -and $hit.visible -eq 12000000 -and
+        $hit.screen -eq $hit.uiCheck + $hit.handoff + $hit.firstCopy + $hit.retry) 'Self-test: first-copy hit.'
+    $line = Get-ObserverTimes @($rows[23])
+    Assert-That ($line.hitRate -ceq '0.0%' -and $line.retry -eq 6000000 -and $line.dwmFlush -eq 750000) 'Self-test: single miss.'
+    foreach ($case in @(
+        ('Invalid readyNs', 0, { $args[0].PSObject.Properties.Remove('readyNs') }),
+        ('Invalid firstCopyStartNs', 1, { $args[0].firstCopyStartNs = $null }),
+        ('Invalid firstCopyEndNs', 1, { $args[0].firstCopyEndNs = '15' }),
+        ('Invalid firstMatchIndex', 1, { $args[0].firstMatchIndex = 2.5 }),
+        ('Invalid dwmFlushNs', 1, { $args[0].dwmFlushNs = -1 }),
+        ('Invalid finalCopyEndNs', 1, { $args[0].PSObject.Properties.Remove('finalCopyEndNs') }),
+        ('Invalid first copy', 1, { $args[0].readyNs = $args[0].drawnNs - 1 }),
+        ('Invalid first copy', 1, { $args[0].readyNs = $args[0].firstCopyStartNs + 1 }),
+        ('Invalid first copy', 1, { $args[0].firstCopyEndNs = $args[0].firstCopyStartNs }),
+        ('Invalid first copy', 1, { $args[0].firstMatchIndex = 0 }),
+        ('Invalid first copy', 1, { $args[0].firstMatchIndex = $args[0].copies }),
+        ('Invalid first copy', 1, { $args[0].copies = 3 }),
+        ('Invalid first-copy hit', 17, { $args[0].dwmFlushNs = 1 }),
+        ('Invalid first-copy hit', 17, { $args[0].firstCopyEndNs-- }),
+        ('Invalid first-copy hit', 1, { $args[0].firstMatchIndex = 1 }),
+        ('Invalid single miss', 17, { $args[0].firstMatchIndex = 2 }),
+        ('Invalid single miss', 1, { $args[0].firstCopyStartNs++ }),
+        ('Invalid earlier copies', 29, { $args[0].firstCopyEndNs = $args[0].hiddenNs + 1 }),
+        ('Invalid DwmFlush time', 1, { $args[0].dwmFlushNs = 1000001L }),
+        ('Invalid DwmFlush time', 29, { $args[0].dwmFlushNs = 1300001L }),
+        ('Invalid quiet interval', 1, { $args[0].finalCopyStartNs-- }),
+        ('Invalid quiet interval', 1, { $args[0].finalCopyEndNs = $args[0].finalCopyStartNs }),
+        ('Invalid quiet interval', 6, { $args[0].confirmedNs = $args[0].finalCopyEndNs - 1 }),
+        ('before the one before', 1, { $args[0].finalCopyEndNs = $args[1].samples[2].startNs + 1 })
+    )) {
+        $bad = New-ObserverReceipt
+        & $case[2] ($bad.samples[$case[1]]) $bad
+        $reason = try { [void] @(Test-Receipt $bad $true); 'none' } catch { $_.Exception.Message }
+        Assert-That ($reason.Contains($case[0])) "Self-test: expected $($case[0]), got $reason."
+    }
+}
+
 function Test-Script {
     $script:made = 0L
+    Test-Observer
     $idle = @(Test-Receipt (New-Receipt idle) $true)
     $sync = @(Test-Receipt (New-Receipt sync) $true)
     [void] @(Test-Receipt (New-Receipt start) $true)
@@ -968,6 +1131,9 @@ function Test-Script {
     }
     $text = & $report $measured
     Assert-That ($text.Contains('restored 1 of 3. p95 restored 2.0 ms, confirmed 25.0 ms.')) 'Self-test: the Undo summary includes a warmup or misses a preview.'
+    Assert-That ($text.Contains('Observer timings and match indices were not recorded') -and -not $text.Contains('hitRate')) 'Self-test: invented legacy observer data.'
+    $text = & $report (New-ObserverReceipt)
+    Assert-That ($text -cmatch '(?m)^sync +archive +3 +1 +33\.3% +3 +3\.5 +0\.5 +3\.5 +5\.0 +8\.5 +2 +8\.3 +1\.3 *$') 'Self-test: observer report.'
     $text = & $report $late
     Assert-That ($text -cmatch '(?m)^sync +archive +all +3 +100 +5012\.0 ') 'Self-test: the report leaves out a slow attempt.'
     Assert-That ($text -cmatch '(?m)^load +action +hits +misses +lower +upper +limit +result +drawn +onHit +afterMiss *$' -and

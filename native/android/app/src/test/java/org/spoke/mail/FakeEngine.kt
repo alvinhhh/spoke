@@ -22,6 +22,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val accounts = mutableListOf<Account>()
     val messages = mutableListOf<Message>()
     val drafts = linkedMapOf<String, Draft>()
+    val changedRecipients = mutableSetOf<String>()
     private val recoveries = mutableMapOf<String, Pair<JsonObject, Draft>>()
     private val retired = mutableSetOf<String>()
     private val discarded = mutableMapOf<Pair<String, String>, Pair<String?, Boolean>>()
@@ -219,6 +220,23 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             }
         }
         "draftRows" -> json(request.draftPage(request.maybe("accountId")))
+        "threadDraftRows" -> {
+            val key = request.thread()
+            json(request.draftPage(key.accountId, key.threadId))
+        }
+        "openThreadDraft" -> {
+            val key = request.thread()
+            val id = request.text("draftId")
+            val draft = drafts[id] ?: throw MailError("conflict")
+            val single = request["requireSingle"]?.jsonPrimitive?.booleanOrNull ?: throw MailError("invalid")
+            val issues = delivery(key.accountId)
+            if (draft.key != key || draft.revision != request.long("expectedRevision") || id in outbox ||
+                single && waiting().count { it.key == key } != 1 ||
+                issues.drafts.any { it.draftId == id && it.state == "unconfirmed" } ||
+                issues.uncertain.any { it.draftId == id }) throw MailError("conflict")
+            json(ReplyStart(draft, resumed = true, recipientsChanged = id in changedRecipients,
+                replyContext = ReplyContext(draftSenders[id] ?: account(key.accountId).email, true, draft.body)))
+        }
         "openDraft" -> json(waiting().find { it.id == request.text("draftId") } ?: throw MailError("unavailable"))
         "keepLocal" -> { settle(request); json(drafts.getValue(request.text("draftId"))) }
         "retryDraft" -> { settle(request); JsonNull }
@@ -427,14 +445,19 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     }
 
     private fun delivery(id: String) = issues[id] ?: DeliveryIssues(emptyList(), emptyList(), emptyList())
-    private fun JsonObject.draftPage(accountId: String?): DraftPage {
+    private fun JsonObject.draftPage(accountId: String?, threadId: String? = null): DraftPage {
         val preview = this["includePreview"] == JsonPrimitive(true)
         val offset = this["offset"]?.jsonPrimitive?.int ?: 0
-        val limit = getValue("limit").jsonPrimitive.int
-        val remaining = waiting().asReversed().filter { accountId == null || it.accountId == accountId }.drop(offset)
+        val limit = this["limit"]?.jsonPrimitive?.int ?: 100
+        if (limit !in 1..200 || offset !in 0..10_000) throw MailError("invalid")
+        val remaining = waiting().asReversed().filter {
+            (accountId == null || it.accountId == accountId) && (threadId == null || it.threadId == threadId)
+        }.drop(offset)
         return DraftPage(remaining.take(limit).map {
             DraftRow(it.id, it.accountId, now(), it.subject, it.to, it.attachments.isNotEmpty(),
-                it.body.takeIf { preview }, it.cc.isNotBlank(), it.bcc.isNotBlank(), it.revision)
+                it.body.takeIf { preview }, it.cc.isNotBlank(), it.bcc.isNotBlank(), it.revision,
+                it.cc.takeIf { text -> threadId != null && preview && text.isNotBlank() },
+                it.bcc.takeIf { text -> threadId != null && preview && text.isNotBlank() })
         }, more = remaining.size > limit)
     }
     private fun waiting() = drafts.values.filter { it.id !in outbox }

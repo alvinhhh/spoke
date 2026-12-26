@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -17,6 +18,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material3.*
@@ -44,6 +46,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 
 /** The widest comfortable column of text. Every page on a large window is this wide, bars included, so their edges agree. */
 internal val ReadingWidth = 640.dp
@@ -163,7 +167,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             })
         }
     }, bottomBar = {
-        if (draftOnly == null) ReplyBar(vm, account, delivered, replyLabels, hasDraft = row?.hasDraft == true)
+        if (draftOnly == null) ReplyBar(vm, account, delivered, replyLabels, visit?.takeIf { row?.hasDraft == true && it.key == key })
     }, snackbarHost = { messages?.let { SnackbarHost(it) } }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), list, PaddingValues(bottom = 24.dp)) {
             item("subject") {
@@ -209,10 +213,153 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             if (draftOnly == null) preparedReply(vm, vm.writing, key, clock)
         }
     }
+    vm.threadDraftDialog?.takeIf { it.source.visit === visit && it.source.owner == account }?.let { dialog ->
+        key(dialog) { ThreadDraftQuestion(vm, clock, dialog) }
+    }
     MoreDialogs(vm, target, more)
     if (more.grouping && row != null) Choice("Group", listOf<Pair<Group?, String>>(null to "Automatic") + Group.entries.map { it to it.title },
         Group.entries.find { it.name == row.category }, row.reason.ifBlank { null }?.let { "Now: $it" }, { more.grouping = false }) { vm.classify(key, it) }
     if (allow) AllowSuggestions(vm, account, { allow = false }) { vm.summarize() }
+}
+
+/** Keep actions visible while reading a long list. In a short window let everything scroll together. */
+@Composable private fun DraftDialog(
+    title: String, dismiss: () -> Unit, actions: @Composable FlowRowScope.() -> Unit, content: LazyListScope.() -> Unit,
+) {
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.padding(16.dp).widthIn(max = 520.dp).fillMaxWidth(),
+            shape = AlertDialogDefaults.shape, color = AlertDialogDefaults.containerColor) {
+            BoxWithConstraints {
+                val compact = maxHeight < 340.dp * LocalDensity.current.fontScale
+                val buttons = @Composable {
+                    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                        itemVerticalAlignment = Alignment.CenterVertically, content = actions)
+                }
+                Column {
+                    LazyColumn(Modifier.weight(1f, fill = false)) {
+                        item {
+                            Text(title, Modifier.padding(horizontal = 20.dp).padding(top = 20.dp, bottom = 12.dp)
+                                .semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
+                        }
+                        content()
+                        if (compact) item { buttons() }
+                    }
+                    if (!compact) buttons()
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun ThreadDraftQuestion(vm: Mailbox, clock: Clock, dialog: ThreadDraftDialog) {
+    val cancel = { vm.dismissThreadDraft(dialog) }
+    val type = MaterialTheme.typography
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    val inset = Modifier.padding(horizontal = 20.dp)
+    when (dialog) {
+        is ThreadDraftDialog.Choice -> DraftDialog("Start another reply?", cancel, actions = {
+            TextButton(onClick = cancel) { Text("Cancel") }
+            TextButton(onClick = dialog.startNew) { Text("New reply") }
+            FilledTonalButton(onClick = { vm.continueThreadDraft(dialog) }) { Text("Open saved reply") }
+        }) {
+            item { Text("This conversation has a saved reply.", inset, color = quiet, style = type.bodyMedium) }
+        }
+        is ThreadDraftDialog.Picker -> DraftDialog("Choose a draft", cancel, actions = {
+            TextButton(onClick = cancel) { Text("Cancel") }
+            if (dialog.offset > 0) TextButton(onClick = { vm.pageThreadDrafts(dialog, false) }) { Text("Previous") }
+            if (dialog.page.more) TextButton(onClick = { vm.pageThreadDrafts(dialog, true) }) { Text("Next") }
+        }) {
+            val rows = dialog.page.rows
+            val shared = rows.first().takeIf { first -> rows.all { it.subject == first.subject } }
+            item {
+                Column(inset.padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    if (shared != null) Text(shared.title, style = type.titleMedium)
+                    Text("Account: ${dialog.source.owner.email}", color = quiet, style = type.bodyMedium)
+                }
+            }
+            itemsIndexed(rows, key = { _, row -> row.id }) { _, row ->
+                HorizontalDivider(inset)
+                ThreadDraftRow(row, shared == null, clock.brief(row.updated, vm.minute), clock.full(row.updated)) {
+                    vm.pickThreadDraft(dialog, row)
+                }
+            }
+        }
+        is ThreadDraftDialog.Review -> {
+            val back = if (dialog.pickerOffset == null) null else ({ vm.backToThreadDrafts(dialog) })
+            DraftDialog("Check saved recipients", back ?: cancel, actions = {
+                TextButton(onClick = cancel) { Text("Cancel") }
+                if (back != null) TextButton(onClick = back) { Text("Back to picker") }
+                FilledTonalButton(onClick = { vm.acceptThreadDraft(dialog) }) { Text("Edit draft") }
+            }) {
+                val reply = dialog.reply
+                val draft = reply.draft
+                item {
+                    Column(inset, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val reason = when {
+                            reply.replyContext?.parentVerified == false -> "Couldn’t compare these addresses with the latest message."
+                            reply.recipientsChanged -> "The saved recipients differ from a new reply."
+                            else -> null
+                        }
+                        if (reason != null) Text(reason, color = quiet, style = type.bodyMedium)
+                        Text(draft.subject.ifBlank { "No subject" }, Modifier.padding(top = 4.dp), style = type.titleMedium)
+                        Text("From: ${dialog.sender}", color = quiet, style = type.bodyMedium)
+                        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                        Text("To: ${draft.to.ifBlank { "None" }}", style = type.bodyMedium)
+                        if (draft.cc.isNotBlank()) Text("Cc: ${draft.cc}", style = type.bodyMedium)
+                        if (draft.bcc.isNotBlank()) Text("Bcc: ${draft.bcc}", style = type.bodyMedium)
+                        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                        reply.savedPreview()?.let { DraftBodyPreview(it) }
+                        DraftTimestamp(clock.brief(dialog.row.updated, vm.minute), clock.full(dialog.row.updated),
+                            draft.attachments.isNotEmpty())
+                    }
+                }
+            }
+        }
+        is ThreadDraftDialog.Conflict -> DraftDialog("Couldn’t open this draft", cancel, actions = {
+            TextButton(onClick = cancel) { Text("Cancel") }
+            TextButton(onClick = { vm.checkThreadDraft(dialog, Place.Drafts) }) { Text("Open Drafts") }
+            TextButton(onClick = { vm.checkThreadDraft(dialog, Place.Outbox) }) { Text("Open Outbox") }
+        }) {
+            item { Text("Check Drafts for changes or Outbox for delivery status.", inset, color = quiet, style = type.bodyMedium) }
+        }
+    }
+}
+
+@Composable private fun ThreadDraftRow(row: DraftRow, showSubject: Boolean, time: String, fullTime: String, open: () -> Unit) {
+    val type = MaterialTheme.typography
+    val to = "To: ${row.to.ifBlank { "None" }}"
+    val cc = row.ccPreview?.let { "Cc: $it" } ?: "Cc recipients".takeIf { row.hasCc }
+    val bcc = row.bccPreview?.let { "Bcc: $it" } ?: "Bcc recipients".takeIf { row.hasBcc }
+    val subject = row.title.takeIf { showSubject }
+    // Timestamp and attachment descriptions merge into this button separately.
+    val spoken = listOfNotNull(subject, to, cc, bcc, row.preview)
+    Column(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Open draft", onClick = open)
+        .semantics { contentDescription = spoken.joinToString(", ") }
+        .padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        if (subject != null) Text(subject, style = type.titleMedium)
+        Text(to, style = type.titleSmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        for (line in listOfNotNull(cc, bcc))
+            Text(line, color = MaterialTheme.colorScheme.primary, style = type.bodyMedium,
+                maxLines = 3, overflow = TextOverflow.Ellipsis)
+        row.preview?.let { DraftBodyPreview(it) }
+        DraftTimestamp(time, fullTime, row.hasAttachments)
+    }
+}
+
+@Composable private fun DraftBodyPreview(text: String) {
+    Text(text, Modifier.padding(top = 3.dp), style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+}
+
+@Composable private fun DraftTimestamp(time: String, fullTime: String, files: Boolean) {
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    HStack(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (files) Icon(Symbols.Attach, "Has files", Modifier.size(16.dp), tint = quiet)
+        Text(time, Modifier.clearAndSetSemantics { contentDescription = fullTime }, color = quiet,
+            style = MaterialTheme.typography.labelMedium)
+    }
 }
 
 /** A plain bar at thumb height. Its content stays in the page's column, and wraps when the text is large. */
@@ -224,7 +371,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     }
 }
 
-@Composable private fun ReplyBar(vm: Mailbox, account: Account, latest: Message?, labels: ReplyLabels, hasDraft: Boolean) {
+@Composable private fun ReplyBar(vm: Mailbox, account: Account, latest: Message?, labels: ReplyLabels, draftVisit: ThreadVisit?) {
     val quiet = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
     val name = if (vm.accounts.size > 1) vm.listAccountName(account.id) else ""
     // An address or large text would crowd the button or be cut off, so the name gets a line of its own.
@@ -242,10 +389,11 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
         }
         if (latest != null && !latest.directTo(account)) TextButton(colors = quiet, onClick = { vm.compose(account.id, Mode.replyAll) }) { Text(labels.replyAll) }
         TextButton(colors = quiet, enabled = latest != null, onClick = { vm.compose(account.id, Mode.forward) }) { Text(labels.forward) }
-        // Only the engine knows whether this thread's draft belongs to a particular reply.
-        if (hasDraft) Text("Saved draft", Modifier.padding(horizontal = Edge - 12.dp)
-            .clearAndSetSemantics { contentDescription = "Saved draft in this conversation" },
-            color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
+        if (draftVisit != null) TextButton(enabled = latest != null && !vm.openingThreadDraft,
+            onClick = { vm.openThreadDraft(draftVisit) }) {
+            Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp))
+            Text("Open draft", Modifier.padding(start = 8.dp))
+        }
     }
 }
 

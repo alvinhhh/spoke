@@ -333,9 +333,15 @@ class ScreenTest {
             .performScrollTo().assertIsDisplayed().assert(isHeading()).assertHasClickAction()
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
             .assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
-        assertEquals("View conversation", header.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        assertEquals("Show original", header.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
         return header
     }
+
+    private fun conversationLink() = rule.onNode(SemanticsMatcher("View conversation") {
+        it.config.getOrNull(SemanticsActions.OnClick)?.label == "View conversation"
+    }).performScrollTo().assertIsDisplayed().assertHasClickAction()
+        .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+        .assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
 
     @Test fun signatureOnlyReplyHintStaysOutOfTheDraft() {
         start()
@@ -363,11 +369,14 @@ class ScreenTest {
         field("Message").performTextInput("Hold this quote")
         idle(500)
         shown("Work"); shown("Sample mail · Draft saved")
-        val header = latestHeader("Maya Patel").getUnclippedBoundsInRoot()
+        val header = latestHeader("Maya Patel")
+        val link = conversationLink()
+        assertTrue(link.getUnclippedBoundsInRoot().top >= header.getUnclippedBoundsInRoot().bottom)
         val body = rule.onNode(hasText("The new quote is USD 650", substring = true)).assertHasClickAction()
         assertEquals("Show original", body.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
         body.assertHeightIsAtLeast(48.dp)
-        body.getUnclippedBoundsInRoot().left.assertIsEqualTo(header.left, "latest message left edge", 1.dp)
+        assertEquals(header.fetchSemanticsNode().id, body.fetchSemanticsNode().id)
+        body.getUnclippedBoundsInRoot().left.assertIsEqualTo(link.getUnclippedBoundsInRoot().left, "latest message left edge", 1.dp)
         body.performScrollTo().assertIsDisplayed()
         field("Message").assert(hasText("The new quote is USD 650", substring = true).not())
         body.performClick()
@@ -378,7 +387,7 @@ class ScreenTest {
         assertTrue(fake.operations("attachment").isEmpty())
     }
 
-    @Test fun latestHeaderWrapsAndOpensTheConversationAtTheLargestTextSize() {
+    @Test fun latestHeaderWrapsAndHasASeparateConversationLinkAtTheLargestTextSize() {
         RuntimeEnvironment.setFontScale(2f)
         val sender = "Maya Patel from the ceramics studio"
         val key = ThreadKey("personal", "weekend")
@@ -394,7 +403,9 @@ class ScreenTest {
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
         assertTrue(layouts.single().lineCount > 1)
         assertFalse(layouts.single().hasVisualOverflow)
-        header.performClick()
+        val link = conversationLink().assert(hasText("Review conversation"))
+        assertTrue(link.getUnclippedBoundsInRoot().top >= header.getUnclippedBoundsInRoot().bottom)
+        link.performClick()
         shown("Conversation on this device")
         assertEquals("personal", fake.operations("replyConversation").single().getValue("accountId").jsonPrimitive.content)
     }
@@ -409,10 +420,12 @@ class ScreenTest {
         body.performTextReplacement("Hold the quote until Friday?")
         val selection = androidx.compose.ui.text.TextRange(5)
         body.performTextInputSelection(selection)
-        val reference = rule.onNode(hasText("Replying to", substring = true) and hasText("Maya Patel", substring = true) and
-            hasText("View 1 newer message"))
-        reference.performScrollTo().assertIsDisplayed().assertHasClickAction()
-        rule.onNode(hasText("USD 800", substring = true) and hasClickAction()).assertExists()
+        val original = rule.onNode(hasText("Replying to an earlier message", substring = true) and
+            hasText("Maya Patel", substring = true) and hasText("USD 800", substring = true))
+        original.performScrollTo().assertIsDisplayed().assertHasClickAction()
+        assertEquals("Show original", original.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        val reference = conversationLink().assert(hasText("View 1 newer message"))
+        assertTrue(reference.getUnclippedBoundsInRoot().top >= original.getUnclippedBoundsInRoot().bottom)
         rule.onNodeWithText("USD 650", substring = true).assertDoesNotExist()
         val reads = fake.operations("replySource")
         assertTrue(reads.isNotEmpty())

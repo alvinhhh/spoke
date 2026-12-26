@@ -92,6 +92,16 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
     }
 }
 
+internal class ThreadDraftSource(val visit: ThreadVisit, val owner: Account)
+
+internal sealed class ThreadDraftDialog(val source: ThreadDraftSource) {
+    class Choice(source: ThreadDraftSource, val startNew: () -> Unit) : ThreadDraftDialog(source)
+    class Picker(source: ThreadDraftSource, val page: DraftPage, val offset: Int) : ThreadDraftDialog(source)
+    class Review(source: ThreadDraftSource, val row: DraftRow, val pickerOffset: Int?, val reply: ReplyStart,
+                 val sender: String) : ThreadDraftDialog(source)
+    class Conflict(source: ThreadDraftSource) : ThreadDraftDialog(source)
+}
+
 /** Everything on screen for one open store. */
 internal class Mailbox(
     private val host: Host, private val engine: Engine, private val scope: CoroutineScope,
@@ -99,6 +109,7 @@ internal class Mailbox(
 ) {
     companion object {
         const val PAGE = 50
+        private const val PICKER_PAGE = 20
         private const val CHUNK = 200
         private const val BATCH = 500
         private const val POLL = 2500L
@@ -182,6 +193,7 @@ internal class Mailbox(
             watch()
         } finally {
             visible = false
+            cancelThreadDraft()
             updateDraftView()
         }
     }
@@ -598,6 +610,7 @@ internal class Mailbox(
     fun organize(accountId: String) {
         val account = account(accountId) ?: return
         val thread = opened?.takeIf { it.accountId == accountId && place != Place.Settings }
+        cancelThreadDraft()
         labeling = Labeling(organizer, scope, account, thread, { notice = it }, { reload(); loadThread() }) { receipt, keys ->
             if (opened in keys) closeThread()
             if (receipt.changed > 0) notice = Notice(if (receipt.changed == 1) "Archived" else "${receipt.changed} threads archived", "Undo") { undo(listOf(receipt)) }
@@ -635,6 +648,16 @@ internal class Mailbox(
     private data class DraftView(val accountId: String?)
     private var draftView: DraftView? = null
     private var openingDraft: Job? = null
+    private var threadDraftRead by mutableStateOf<Job?>(null)
+    val openingThreadDraft get() = threadDraftRead != null
+    var threadDraftDialog by mutableStateOf<ThreadDraftDialog?>(null); private set
+
+    private fun cancelThreadDraft() {
+        threadDraftDialog = null
+        threadDraftRead?.cancel()
+        threadDraftRead = null
+    }
+
     private fun updateDraftView(refresh: Boolean = false) {
         val next = if (visible && place == Place.Drafts && editor == null) DraftView(filter) else null
         if (next != draftView) {
@@ -684,6 +707,7 @@ internal class Mailbox(
     // Invalidate late results and dialog callbacks even if the same thread is reopened.
     private fun clearCompose() {
         composeVersion++
+        cancelThreadDraft()
         senderChoice = null
         savedReply = null
         otherReply = null
@@ -727,7 +751,13 @@ internal class Mailbox(
                 // An envelope can change while the recipient warning is on screen.
                 if (reviewed != null && (reply?.resumed != true || reviewed != draft)) throw MailError("conflict")
                 val other = reply?.otherReply
-                if (other != null) {
+                if (other == OtherReply.drafts) {
+                    val source = ThreadDraftSource(visit ?: return@work, account)
+                    if (source.current()) threadDraftDialog = ThreadDraftDialog.Choice(source) {
+                        if (current() && source.current() && threadDraftDialog?.source === source)
+                            startEditor(accountId, mode, sender, fresh = true)
+                    }
+                } else if (other != null) {
                     otherReply = OtherReplyChoice(other,
                         open = {
                             if (current()) {
@@ -754,9 +784,123 @@ internal class Mailbox(
             }
         }
     }
-    fun edit(row: DraftRow) {
-        if (editor != null || removing) return
-        if (row.preview != null && (draftView == null || row !in drafts)) return
+
+    private fun ThreadDraftSource.current() = scope.isActive && this@Mailbox.visit === visit && place == Place.Mail &&
+        labeling == null && setup == null && editor == null && !removing && account(owner.id) == owner &&
+        (filter == null || filter == owner.id)
+
+    fun openThreadDraft(source: ThreadVisit) {
+        val owner = account(source.key.accountId) ?: return
+        val target = ThreadDraftSource(source, owner)
+        if (!target.current() || openingThreadDraft || threadDraftDialog != null || openingDraft?.isActive == true) return
+        clearCompose()
+        readThreadDraft(target)
+    }
+
+    fun dismissThreadDraft(dialog: ThreadDraftDialog) {
+        if (threadDraftDialog === dialog) cancelThreadDraft()
+    }
+
+    fun continueThreadDraft(choice: ThreadDraftDialog.Choice) {
+        if (threadDraftDialog !== choice || !choice.source.current()) return
+        clearCompose()
+        readThreadDraft(choice.source)
+    }
+
+    fun backToThreadDrafts(review: ThreadDraftDialog.Review) {
+        val offset = review.pickerOffset ?: return
+        if (threadDraftDialog === review && review.source.current()) readThreadDraft(review.source, offset = offset)
+    }
+
+    fun pageThreadDrafts(picker: ThreadDraftDialog.Picker, forward: Boolean) {
+        if (threadDraftDialog !== picker || !picker.source.current()) return
+        val offset = if (forward && picker.page.more) picker.offset + picker.page.rows.size
+            else if (!forward && picker.offset > 0) maxOf(0, picker.offset - PICKER_PAGE) else return
+        readThreadDraft(picker.source, offset = offset)
+    }
+
+    fun pickThreadDraft(picker: ThreadDraftDialog.Picker, row: DraftRow) {
+        if (threadDraftDialog === picker && picker.source.current() && row in picker.page.rows)
+            readThreadDraft(picker.source, offset = picker.offset, selected = row)
+    }
+
+    fun acceptThreadDraft(review: ThreadDraftDialog.Review) {
+        if (threadDraftDialog === review && review.source.current())
+            readThreadDraft(review.source, offset = review.pickerOffset, selected = review.row, review = review)
+    }
+
+    fun checkThreadDraft(conflict: ThreadDraftDialog.Conflict, destination: Place) {
+        if (threadDraftDialog !== conflict || !conflict.source.current()) return
+        if (destination == Place.Drafts || destination == Place.Outbox) show(destination)
+    }
+
+    private fun readThreadDraft(target: ThreadDraftSource, offset: Int? = null, selected: DraftRow? = null,
+                                review: ThreadDraftDialog.Review? = null) {
+        val key = target.visit.key
+        // Consume this specific dialog before starting IO. A delayed tap cannot act on the next page.
+        threadDraftDialog = null
+        threadDraftRead = scope.launch(start = CoroutineStart.LAZY) {
+            val read = coroutineContext.job
+            fun current() = read.isActive && threadDraftRead === read && target.current()
+            try {
+                if (!current()) return@launch
+                // Only the initial read can identify a sole draft. A picker page always needs a tap.
+                val row = if (selected == null && offset == null) {
+                    val first = engine.threadDraftRows(key)
+                    if (!current()) return@launch
+                    if (first.rows.isEmpty()) throw MailError("conflict")
+                    first.rows.singleOrNull()?.takeUnless { first.more }
+                } else selected
+                if (row == null) {
+                    val start = offset ?: 0
+                    if (start > 10_000) throw MailError("conflict")
+                    val page = engine.threadDraftRows(key, PICKER_PAGE, start, includePreview = true)
+                    if (!current()) return@launch
+                    if (page.rows.isEmpty()) throw MailError("conflict")
+                    threadDraftDialog = ThreadDraftDialog.Picker(target, page, start)
+                    return@launch
+                }
+                val reply = engine.openThreadDraft(key, row, requireSingle = offset == null)
+                if (!current()) return@launch
+                val draft = reply.draft
+                if (review != null && (review.reply.draft != draft || review.reply.replyContext != reply.replyContext ||
+                    review.reply.recipientsChanged != reply.recipientsChanged)) throw MailError("conflict")
+                var sender = reply.replyContext?.sender
+                if (review != null || reply.recipientsChanged || draft.cc.isNotBlank() || draft.bcc.isNotBlank()) {
+                    // Older engines report the saved From address through identity.
+                    sender = sender ?: engine.identity(draft)
+                    if (!current()) return@launch
+                    if (sender.isBlank()) throw MailError("conflict")
+                    if (review == null) {
+                        threadDraftDialog = ThreadDraftDialog.Review(target, row, offset, reply, sender)
+                        return@launch
+                    }
+                    if (review.sender != sender) throw MailError("conflict")
+                }
+                threadDraftRead = null
+                edit(target.owner, draft, expectedSender = sender)
+            } catch (e: MailError) {
+                if (!current()) return@launch
+                if (e.code == "conflict" || e.code == "unavailable") {
+                    threadDraftDialog = ThreadDraftDialog.Conflict(target)
+                    reload(); loadBoxes()
+                } else notice = Notice(e.description)
+            } finally {
+                if (threadDraftRead === read) threadDraftRead = null
+            }
+        }
+        threadDraftRead?.start()
+    }
+
+    fun edit(row: DraftRow, fromList: Boolean = false) {
+        if (editor != null || removing || account(row.accountId) == null) return
+        // A list tap stays bound to its window even if the draft has no body to preview.
+        val view = draftView
+        if ((fromList || row.preview != null) && view == null) return
+        val checkList = fromList || place == Place.Drafts || view != null
+        fun current() = !checkList || (place == Place.Drafts && view === draftView &&
+            (filter == null || filter == row.accountId) && row in drafts)
+        if (!current()) return
         val (id, accountId) = row
         clearCompose()
         val version = composeVersion
@@ -765,6 +909,7 @@ internal class Mailbox(
             val draft = engine.openDraft(accountId, id)
             if (!currentCoroutineContext().isActive || version != composeVersion || editor != null || removing) return@work
             openingDraft = null
+            if (!current()) return@work
             if (row.revision != null && row.revision != draft.revision) {
                 loadBoxes()
                 throw MailError("conflict")
@@ -971,7 +1116,10 @@ internal class Mailbox(
 
     /** Adds a mailbox at its own mail servers, or takes a new app password for [expected]. */
     fun connectServers(expected: Account? = null) {
-        if (signingIn == null && !sample) setup = Setup(host, engine, scope, expected) { setup = null; connected(it) }
+        if (signingIn == null && !sample) {
+            cancelThreadDraft()
+            setup = Setup(host, engine, scope, expected) { setup = null; connected(it) }
+        }
     }
     private suspend fun connected(account: Account) {
         accounts = engine.accounts()

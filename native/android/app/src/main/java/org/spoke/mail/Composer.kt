@@ -686,28 +686,12 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
         val width = 2.dp.toPx()
         drawRect(line, Offset(if (layoutDirection == LayoutDirection.Ltr) 0f else size.width - width, 0f), Size(width, size.height))
     }.padding(start = 16.dp)) {
-        HStack(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                .clickable(enabled = enabled, role = Role.Button, onClickLabel = "View conversation") { open(ReplyView.Conversation) }
-                .padding(vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Heading(if (reply.newer == 0) "Latest from $byline" else "Replying to $byline")
-                Text(reply.conversationAction(editor.conversationAction), style = MaterialTheme.typography.labelLarge,
-                    color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null,
-                tint = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
-        }
-        val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
         Column(Modifier.fillMaxWidth().heightIn(min = 48.dp)
             .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Show original") { open(ReplyView.Original) }
-            .padding(vertical = 4.dp), verticalArrangement = Arrangement.Center) {
+            .padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Heading(if (reply.newer == 0) "Latest from $byline" else "Replying to an earlier message from $byline")
             reply.bodyWarning?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            Text(reply.excerpt, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodyMedium, maxLines = if (typing) 5 else 8, overflow = TextOverflow.Ellipsis)
+            Text(reply.excerpt, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
         }
         val count = message.attachments.size
         if (count == 1) MessageFiles(vm, message, inset = 0.dp)
@@ -719,10 +703,19 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
                 Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
                 Icon(Symbols.Attach, null, Modifier.size(20.dp))
                 Text(if (expanded) label else safeFileName(message.attachments.first().name), Modifier.weight(1f),
-                    style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    style = MaterialTheme.typography.bodyMedium, maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
                 if (!expanded) Text("+${count - 1}", style = MaterialTheme.typography.labelLarge)
             }
             if (expanded) MessageFiles(vm, message, inset = 0.dp)
+        }
+        val actionColor = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+        HStack(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = "View conversation") { open(ReplyView.Conversation) }
+            .padding(vertical = 4.dp), Arrangement.spacedBy(4.dp), Alignment.CenterVertically) {
+            Text(reply.conversationAction(editor.conversationAction), Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.labelLarge, color = actionColor)
+            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null,
+                modifier = Modifier.size(20.dp), tint = actionColor)
         }
     }
 }

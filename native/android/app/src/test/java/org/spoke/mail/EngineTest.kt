@@ -172,6 +172,80 @@ class EngineTest {
         engine.close()
     }
 
+    @Test fun threadDraftPagesValidateBoundsVersionsAndPreviewText() = runBlocking {
+        val key = ThreadKey("work", "quote")
+        val copies = "📎".repeat(500) + "…"
+        val row = DraftRow("held", "work", NOW, "Notes", "", false, preview = " One\n\u202etwo ", revision = 3,
+            hasCc = true, hasBcc = true, ccPreview = copies, bccPreview = " Hidden\n\u202ecopy ")
+        var page = DraftPage(listOf(row), false)
+        val engine = Engine(Fake { ok(Json.encodeToJsonElement(page).toString()) }, 1)
+        val hidden = engine.threadDraftRows(key).rows.single()
+        assertNull(hidden.preview)
+        assertNull(hidden.ccPreview)
+        assertNull(hidden.bccPreview)
+        val visible = engine.threadDraftRows(key, 200, 10_000, true).rows.single()
+        assertEquals("One two", visible.preview)
+        assertEquals(copies, visible.ccPreview)
+        assertEquals("Hidden copy", visible.bccPreview)
+        assertFalse(visible.toString().contains("Hidden"))
+        assertNull(engine.draftRows("work", true).single().bccPreview)
+        page = DraftPage(listOf(row.copy(ccPreview = copies + "…", bccPreview = "x".repeat(501))), false)
+        val oversized = engine.threadDraftRows(key, includePreview = true).rows.single()
+        assertNull(oversized.ccPreview)
+        assertNull(oversized.bccPreview)
+        for ((limit, offset) in listOf(0 to 0, 201 to 0, 1 to -1, 1 to 10_001)) {
+            assertTrue(runCatching { engine.threadDraftRows(key, limit, offset, true) }.isFailure)
+        }
+        for (bad in listOf(DraftPage(emptyList(), true), DraftPage(listOf(row, row), false),
+            DraftPage(listOf(row.copy(id = " ")), false), DraftPage(listOf(row.copy(revision = null)), false),
+            DraftPage(listOf(row.copy(revision = -1)), false))) {
+            page = bad
+            assertEquals("conflict", runCatching { engine.threadDraftRows(key) }.exceptionOrNull()?.code)
+        }
+        engine.close()
+    }
+
+    @Test fun threadDraftReadsRejectMismatchedRowsAndDrafts() = runBlocking {
+        val key = ThreadKey("work", "quote")
+        val row = DraftRow("held", "work", NOW, "Notes", "", false, revision = 3)
+        val draft = Draft("held", "work", "quote", revision = 3)
+        var opened = ReplyStart(draft, true, false)
+        var reads = 0
+        val engine = Engine(Fake { request ->
+            if (request["op"] == JsonPrimitive("threadDraftRows")) {
+                ok(Json.encodeToJsonElement(DraftPage(listOf(row, row.copy(accountId = "personal")), false)).toString())
+            } else {
+                reads++
+                ok(Json.encodeToJsonElement(opened).toString())
+            }
+        }, 1)
+        assertEquals("wrongAccount", runCatching { engine.threadDraftRows(key) }.exceptionOrNull()?.code)
+        for (bad in listOf(row.copy(accountId = "personal"), row.copy(revision = null), row.copy(revision = -1), row.copy(id = ""))) {
+            assertTrue(runCatching { engine.openThreadDraft(key, bad, requireSingle = true) }.exceptionOrNull() is MailError)
+        }
+        assertEquals(0, reads)
+        val context = ReplyContext("alias@example.org", false, "Visible\nexcerpt")
+        opened = ReplyStart(draft, true, true, replyContext = context)
+        val received = engine.openThreadDraft(key, row, true)
+        assertEquals(context.sender, received.replyContext!!.sender)
+        assertFalse(received.replyContext.parentVerified)
+        assertEquals("Visible excerpt", received.savedPreview())
+        assertFalse(received.replyContext.toString().contains(context.sender))
+        assertFalse(received.replyContext.toString().contains("Visible"))
+        for (bad in listOf(draft.copy(id = "other"), draft.copy(accountId = "personal"),
+            draft.copy(threadId = "other"), draft.copy(threadId = null), draft.copy(revision = 4))) {
+            opened = ReplyStart(bad, true, false)
+            assertEquals(if (bad.revision == 4L) "conflict" else "wrongAccount",
+                runCatching { engine.openThreadDraft(key, row, requireSingle = true) }.exceptionOrNull()?.code)
+        }
+        for (bad in listOf(ReplyStart(draft, false, false), ReplyStart(draft, true, false, OtherReply.drafts),
+            ReplyStart(draft, true, false, replyContext = ReplyContext("", true, "")))) {
+            opened = bad
+            assertEquals("conflict", runCatching { engine.openThreadDraft(key, row, requireSingle = false) }.exceptionOrNull()?.code)
+        }
+        engine.close()
+    }
+
     @Test fun recoveredDraftMustBeANewUnscheduledCopyWithTheSameOrNoThread() = runBlocking {
         val old = Draft("old", "work", "quote", to = "pat@example.org", cc = "cc@example.org", bcc = "bcc@example.org",
             subject = "Proofs", body = "Changes", attachments = listOf(Attachment("a.txt", "text/plain", "QQ==")),

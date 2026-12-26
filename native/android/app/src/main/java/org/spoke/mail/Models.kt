@@ -109,8 +109,12 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val sendAt: Long? = null, val remindAt: Long? = null, val revision: Long = 0,
 ) { val key get() = threadId?.let { ThreadKey(accountId, it) } }
 @Serializable internal enum class OtherReply { drafts, outbox, uncertain, withdrawn }
+@Serializable internal data class ReplyContext(val sender: String, val parentVerified: Boolean, val preview: String) {
+    override fun toString() = "ReplyContext(<redacted>)"
+}
 @Serializable internal class ReplyStart(
     val draft: Draft, val resumed: Boolean, val recipientsChanged: Boolean, val otherReply: OtherReply? = null,
+    val replyContext: ReplyContext? = null,
 )
 @Serializable internal data class ReplySource(val message: Message, val newer: Int, val earlier: Int = 0) {
     val notice get() = when (newer) {
@@ -179,10 +183,11 @@ enum class Group(val title: String) {
 )
 @Serializable data class Reminder(val draftId: String, val threadId: String, val due: Long, val state: String)
 
-/** Only a visible Drafts list requests the excerpt. The message and files load on open. */
+/** Only a visible draft list or conversation picker requests the excerpt. The message and files load on open. */
 @Serializable data class DraftRow(
     val id: String, val accountId: String, val updated: Long, val subject: String, val to: String, val hasAttachments: Boolean,
     val preview: String? = null, val hasCc: Boolean = false, val hasBcc: Boolean = false, val revision: Long? = null,
+    val ccPreview: String? = null, val bccPreview: String? = null,
 ) {
     override fun toString() = "DraftRow(<redacted>)"
 }

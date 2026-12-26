@@ -18,9 +18,16 @@ private val excerptBreaks = Regex("""[\p{Z}\p{Cc}\u061c\u200e\u200f\u202a-\u202e
 private const val DRAFT_PAGE_SIZE = 200
 
 /** Enforce the wire limit in Unicode scalars, even for a malformed response. */
-private fun draftExcerpt(text: String): String? {
-    if (text.length > 320 || text.codePointCount(0, text.length) > 160) return null
+private fun draftExcerpt(text: String, limit: Int = 160): String? {
+    if (text.length > 2 * limit || text.codePointCount(0, text.length) > limit) return null
     return text.replace(excerptBreaks, " ").trim().ifEmpty { null }
+}
+
+/** Older engines return only the draft. Keep the fallback bounded even for a long message. */
+internal fun ReplyStart.savedPreview(): String? {
+    val text = replyContext?.preview ?: draft.body
+    val end = text.offsetByCodePoints(0, minOf(160, text.codePointCount(0, minOf(text.length, 320))))
+    return draftExcerpt(text.substring(0, end))
 }
 
 internal interface Bridge {
@@ -293,7 +300,8 @@ internal class Engine internal constructor(
             for (row in page.rows) {
                 if (accountId != null && row.accountId != accountId) throw MailError("wrongAccount")
                 val preview = if (includePreview) row.preview?.let(::draftExcerpt) else null
-                rows += if (preview == row.preview) row else row.copy(preview = preview)
+                rows += if (preview == row.preview && row.ccPreview == null && row.bccPreview == null) row
+                    else row.copy(preview = preview, ccPreview = null, bccPreview = null)
             }
         } while (page.more && page.rows.isNotEmpty() && rows.size <= 10_000)
         return rows.distinctBy { it.accountId to it.id }
@@ -303,6 +311,36 @@ internal class Engine internal constructor(
             if (it.accountId != id || it.id != draftId) throw MailError("wrongAccount")
         }
     suspend fun openDraft(id: String, draftId: String) = stored("openDraft", id, draftId)
+    suspend fun threadDraftRows(key: ThreadKey, limit: Int = 2, offset: Int = 0, includePreview: Boolean = false): DraftPage {
+        require(limit in 1..200 && offset in 0..10_000)
+        val page = request<DraftPage>("threadDraftRows") {
+            thread(key); put("limit", limit); put("offset", offset); put("includePreview", includePreview)
+        }
+        if (page.rows.any { it.accountId != key.accountId }) throw MailError("wrongAccount")
+        if (page.rows.size > limit || page.more && page.rows.isEmpty() ||
+            page.rows.distinctBy { it.id }.size != page.rows.size) throw MailError("conflict")
+        return page.copy(rows = page.rows.map { row ->
+            if (row.id.isBlank() || row.revision == null || row.revision < 0) throw MailError("conflict")
+            // The picker can receive 500 characters plus a trailing ellipsis.
+            fun copies(value: String?) = if (includePreview && value != null)
+                draftExcerpt(value, if (value.endsWith('…')) 501 else 500) else null
+            row.copy(preview = if (includePreview) row.preview?.let(::draftExcerpt) else null,
+                ccPreview = copies(row.ccPreview), bccPreview = copies(row.bccPreview))
+        })
+    }
+    suspend fun openThreadDraft(key: ThreadKey, row: DraftRow, requireSingle: Boolean): ReplyStart {
+        if (row.accountId != key.accountId) throw MailError("wrongAccount")
+        val revision = row.revision ?: throw MailError("conflict")
+        if (row.id.isBlank() || revision < 0) throw MailError("conflict")
+        return request<ReplyStart>("openThreadDraft") {
+            thread(key); put("draftId", row.id); expected(revision); put("requireSingle", requireSingle)
+        }.also {
+            if (it.draft.key != key || it.draft.id != row.id) throw MailError("wrongAccount")
+            if (!it.resumed || it.otherReply != null || it.draft.revision != revision ||
+                it.replyContext?.sender?.isBlank() == true ||
+                it.replyContext?.parentVerified == false && !it.recipientsChanged) throw MailError("conflict")
+        }
+    }
     /** Uploads this version as an additional draft and leaves the other device's version alone. */
     suspend fun keepLocal(id: String, draftId: String) = stored("keepLocal", id, draftId, edits)
     suspend fun retryDraft(id: String, draftId: String) = request<Unit>("retryDraft", edits) { draft(id, draftId) }

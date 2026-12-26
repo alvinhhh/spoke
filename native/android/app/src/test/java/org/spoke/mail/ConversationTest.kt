@@ -58,7 +58,7 @@ class ConversationTest {
     private fun header(sender: String, state: String) = rule.onNode(hasText(sender) and hasClickAction() and hasStateDescription(state))
     private val reply get() = rule.onNode(hasText("Reply") and hasClickAction())
     private val replyToLatest get() = rule.onNode(hasText("Reply to latest") and hasClickAction())
-    private val savedDraft get() = rule.onNodeWithContentDescription("Saved draft in this conversation")
+    private val openDraft get() = rule.onNodeWithText("Open draft")
     private val goToLatest get() = rule.onNodeWithContentDescription("Go to latest message")
     private val backToMatch get() = rule.onNodeWithContentDescription("Back to earlier match")
     private fun arrive(change: FakeEngine.() -> Unit) {
@@ -89,10 +89,8 @@ class ConversationTest {
         reply.assertIsDisplayed().assertTextEquals("Reply", "Work").assert(!hasContentDescription("Reply", substring = true))
         rule.onNodeWithText("Reply all").assertDoesNotExist()
         rule.onNodeWithText("Account: Work").assertDoesNotExist()
-        savedDraft.assertIsDisplayed().assertHasNoClickAction().assert(!hasText("Saved draft"))
-        val button = reply.getBoundsInRoot()
-        val status = savedDraft.getBoundsInRoot()
-        assertTrue(status.top >= button.top && status.bottom <= button.bottom)
+        openDraft.assertIsDisplayed().assertHasClickAction().assertIsEnabled()
+        rule.onNodeWithText("Saved draft").assertDoesNotExist()
         reply.performClick()
         rule.waitForIdle()
         val request = fake.operations("beginReply").single()
@@ -101,10 +99,151 @@ class ConversationTest {
         assertEquals("other@example.org", fake.drafts.getValue("held").to)
     }
 
+    @Test fun openDraftShowsTheSavedMessageWithEditableRecipients() {
+        val held = Draft("held", key.accountId, key.threadId, to = "other@example.org", cc = "copy@example.org",
+            bcc = "private@example.org", body = "Check these prices.", revision = 4)
+        open { drafts[held.id] = held }
+        openDraft.assertIsEnabled().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Check saved recipients").assertIsDisplayed()
+        rule.onNodeWithText("To: ${held.to}").assertIsDisplayed()
+        rule.onNodeWithText("Cc: ${held.cc}").assertIsDisplayed()
+        rule.onNodeWithText("Bcc: ${held.bcc}").assertIsDisplayed()
+        rule.onNodeWithText("Sample mail · Draft saved").assertDoesNotExist()
+        rule.onNodeWithText("New reply").assertDoesNotExist()
+        rule.onNodeWithText("Edit draft").performClick()
+        rule.waitForIdle()
+        assertEquals(2, fake.operations("openThreadDraft").size)
+        rule.onNodeWithText("Sample mail · Draft saved").assertIsDisplayed()
+        rule.onNodeWithText("From alex@northwind.example", substring = true).assertIsDisplayed()
+        for ((label, value) in listOf("To" to held.to, "Cc" to held.cc, "Bcc" to held.bcc, "Message" to held.body)) {
+            rule.onNode(hasContentDescription(label) and hasSetTextAction()).assertIsEnabled().assert(hasText(value))
+        }
+        assertTrue(fake.operations("beginReply").isEmpty())
+        assertTrue(fake.operations("compose").isEmpty())
+    }
+
+    @Test fun chooseByPreviewWithinThisConversationAndReviewOnlyTheSelectedDraft() {
+        val held = Draft("held", key.accountId, key.threadId, to = "saved@example.org", subject = "Saved quote",
+            body = "First offer", revision = 2)
+        open {
+            drafts[held.id] = held
+            changedRecipients += held.id
+            drafts["other"] = held.copy(id = "other", body = "Second offer", cc = "copy@example.org", bcc = "private@example.org",
+                attachments = listOf(Attachment("one.txt", "text/plain")))
+            drafts["different"] = held.copy(id = "different", threadId = "different", body = "Another thread")
+            drafts["personal"] = held.copy(id = "personal", accountId = "personal", body = "Another account")
+        }
+        openDraft.performClick()
+        rule.onNodeWithText("Choose a draft").assertIsDisplayed()
+        rule.onNodeWithText(held.subject).assertIsDisplayed().assertHasNoClickAction()
+        rule.onNodeWithText("Account: alex@northwind.example").assertIsDisplayed()
+        rule.onNodeWithText("Another thread").assertDoesNotExist()
+        rule.onNodeWithText("Another account").assertDoesNotExist()
+        rule.onNodeWithText("Bcc: private@example.org").assertHasClickAction()
+        rule.onNodeWithText("Cc: copy@example.org").assert(hasText("Second offer"))
+        rule.onNodeWithContentDescription("Has files", substring = true).assert(hasText("Second offer"))
+        rule.onNodeWithText("Second offer").assertHasClickAction()
+        rule.onNodeWithText("First offer").performClick()
+        rule.onNodeWithText("Check saved recipients").assertIsDisplayed()
+        rule.onNodeWithText("To: ${held.to}").assertIsDisplayed()
+        rule.onNodeWithText(held.subject).assertIsDisplayed()
+        rule.onNodeWithText("First offer").assertIsDisplayed()
+        rule.onNodeWithText("From: alex@northwind.example").assertIsDisplayed()
+        rule.onNodeWithText("Back to picker").performClick()
+        rule.onNodeWithText("Second offer").assertHasClickAction()
+        rule.onNodeWithText("First offer").performClick()
+        rule.onNodeWithText("Edit draft").performClick()
+        rule.waitForIdle()
+        rule.onNode(hasContentDescription("Message") and hasSetTextAction()).assert(hasText(held.body))
+        val calls = fake.operations("openThreadDraft")
+        assertEquals(3, calls.size)
+        assertTrue(calls.all { it["draftId"] == JsonPrimitive("held") && it["requireSingle"] == JsonPrimitive(false) })
+        for (op in listOf("openDraft", "beginReply", "compose", "queue", "save")) assertTrue(fake.operations(op).isEmpty())
+    }
+
+    @Test fun anotherReplyOffersTheThreadPickerAndKeepsDistinctSubjects() {
+        open {
+            val draft = Draft("held", key.accountId, key.threadId, subject = "Re: Quote", body = "First offer", revision = 2)
+            drafts[draft.id] = draft
+            drafts["other"] = draft.copy(id = "other", subject = "Re: Quote update", body = "Second offer")
+            answers["beginReply"] = Json.encodeToJsonElement(ReplyStart(
+                Draft("new", key.accountId, key.threadId), false, false, OtherReply.drafts))
+        }
+        reply.performClick()
+        rule.onNodeWithText("New reply").assertIsDisplayed().assertHasClickAction()
+        rule.onNodeWithText("Open saved reply").performClick()
+        rule.onNodeWithText("Re: Quote").assert(hasText("First offer"))
+        rule.onNodeWithText("Re: Quote update").assert(hasText("Second offer"))
+        rule.onNodeWithText("Cancel").performClick()
+        reply.assertIsDisplayed()
+        assertTrue(fake.operations("compose").isEmpty())
+        assertTrue(fake.operations("openThreadDraft").isEmpty())
+    }
+
+    @Test fun unverifiedParentShowsOnlyTheSavedContextAndScrollableRecipientsAtLargeType() {
+        RuntimeEnvironment.setFontScale(2f)
+        val held = Draft("held", key.accountId, key.threadId, subject = "Saved quote", body = "Private footer",
+            to = "saved@example.org", cc = "copy@example.org", bcc = "hidden@example.org", revision = 2)
+        val context = ReplyContext("studio@northwind.example", false, "Saved excerpt")
+        open {
+            drafts[held.id] = held
+            answers["openThreadDraft"] = Json.encodeToJsonElement(ReplyStart(held, true, true, replyContext = context))
+        }
+        openDraft.performClick()
+        rule.onNodeWithText("Couldn’t compare these addresses with the latest message.").assertIsDisplayed()
+        rule.onNodeWithText("The saved recipients differ from a new reply.").assertDoesNotExist()
+        rule.onNodeWithText("From: ${context.sender}").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Bcc: ${held.bcc}").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText(context.preview).performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText(held.body).assertDoesNotExist()
+        rule.onNodeWithText("Back to picker").assertDoesNotExist()
+        rule.onNodeWithText("Edit draft").assertIsDisplayed()
+        rule.onNodeWithText("Cancel").assertIsDisplayed().performClick()
+        reply.assertIsDisplayed()
+    }
+
+    @Test fun draftPickerPagesStayInTheThreadAndCloseOnRotation() {
+        open {
+            repeat(21) {
+                drafts["option$it"] = Draft("option$it", key.accountId, key.threadId, body = "Option $it", revision = 3)
+            }
+        }
+        openDraft.performClick()
+        rule.onNodeWithText("Option 20").assertIsDisplayed()
+        rule.onNodeWithText("Next").performClick()
+        rule.onNodeWithText("Option 0").assertIsDisplayed()
+        rule.onNodeWithText("Next").assertDoesNotExist()
+        rule.onNodeWithText("Previous").performClick()
+        rule.onNodeWithText("Option 20").assertIsDisplayed()
+        activity.recreate(); rule.waitForIdle()
+        rule.onNodeWithText("Choose a draft").assertDoesNotExist()
+        openDraft.assertIsDisplayed().assertIsEnabled()
+        assertTrue(fake.operations("openThreadDraft").isEmpty())
+    }
+
+    @Test fun aStalePickerRowOffersDraftsAndOutbox() {
+        val held = Draft("held", key.accountId, key.threadId, body = "Old version", revision = 2)
+        open {
+            drafts[held.id] = held
+            drafts["other"] = held.copy(id = "other", body = "Another option")
+        }
+        openDraft.performClick()
+        rule.onNodeWithText("Old version").assertIsDisplayed()
+        fake.drafts[held.id] = held.copy(body = "Update", revision = 3)
+        rule.onNodeWithText("Old version").performClick()
+        rule.onNodeWithText("Couldn’t open this draft").assertIsDisplayed()
+        rule.onNodeWithText("Open Drafts").assertHasClickAction()
+        rule.onNodeWithText("Open Outbox").performClick()
+        rule.onNodeWithText("Nothing waiting to send").assertIsDisplayed()
+        assertTrue(fake.operations("openDraft").isEmpty())
+        assertTrue(fake.operations("compose").isEmpty())
+    }
+
     @Test fun aDraftInAnotherMailboxDoesNotChangeTheReplyAction() {
         open { drafts["held"] = Draft("held", "personal", key.threadId) }
         reply.assertIsDisplayed()
-        savedDraft.assertDoesNotExist()
+        openDraft.assertDoesNotExist()
     }
 
     @Test fun replyAllDependsOnCompleteAddresses() {
@@ -297,7 +436,7 @@ class ConversationTest {
         openResult(old.copy(body = "Estimate USD 800"), "Estimate USD 800", "Earlier", hasDraft = true)
         rule.onNode(hasText(old.sender) and hasText("Earlier match")).assertIsDisplayed()
         rule.onNode(hasText(latest.sender) and hasText("Latest")).assertIsDisplayed()
-        savedDraft.assertIsDisplayed().assertHasNoClickAction()
+        openDraft.assertIsDisplayed().assertHasClickAction().assertIsEnabled()
         replyToLatest.assertIsDisplayed()
         rule.onNode(hasText("Reply all to latest") and hasClickAction()).assertIsDisplayed()
         rule.onNode(hasContentDescription("More") and hasClickAction()).performClick()
@@ -334,7 +473,7 @@ class ConversationTest {
         fake.messages.clear()
         openResult(latest, latest.body, "Draft", hasDraft = true)
         rule.onNodeWithText("Draft").assertIsDisplayed()
-        savedDraft.assertDoesNotExist()
+        openDraft.assertDoesNotExist()
         rule.onNodeWithText(latest.subject).assertIsDisplayed()
         rule.onNodeWithText("No sent or received messages.").assertIsDisplayed()
         rule.onNodeWithText(latest.body).assertDoesNotExist()
@@ -465,7 +604,7 @@ class ConversationTest {
         }
         rule.onNodeWithText("Account: $address").assertIsDisplayed()
         reply.assertIsDisplayed().assert(hasText(address, substring = true).not())
-        savedDraft.assertIsDisplayed()
+        openDraft.assertIsDisplayed().assertIsEnabled()
     }
 
     @Test fun replyBarStaysUsableAtTheLargestTextSize() {
@@ -474,7 +613,7 @@ class ConversationTest {
         rule.onNodeWithText("Account: Work").assertIsDisplayed()
         reply.assertIsDisplayed()
         rule.onNode(hasText("Forward") and hasClickAction()).assertIsDisplayed()
-        savedDraft.assertIsDisplayed()
+        openDraft.assertIsDisplayed().assertIsEnabled()
     }
 
     @Test fun oneMailboxNeedsNoName() {

@@ -609,6 +609,270 @@ class MailboxTest {
         window.cancelAndJoin()
     }
 
+    @Test fun anEmptyPreviewCannotBypassTheDraftListOrAccountFilter() = runTest {
+        val host = testHost()
+        host.fake.drafts["held"] = Draft("held", "work", revision = 3)
+        val vm = open(host)
+        val window = launch { vm.foreground() }
+        vm.show(Place.Drafts); runCurrent()
+        val row = vm.shownDrafts.single()
+        assertNull(row.preview)
+        vm.narrow("personal"); runCurrent()
+        assertTrue(row in vm.drafts)
+        vm.edit(row); runCurrent()
+        vm.narrow("work"); runCurrent()
+        vm.edit(row.copy(revision = 2)); runCurrent()
+        vm.back(); runCurrent()
+        vm.edit(row, fromList = true); runCurrent()
+        assertNull(vm.editor)
+        assertTrue(host.fake.operations("openDraft").isEmpty())
+        vm.show(Place.Drafts); runCurrent()
+        vm.edit(vm.shownDrafts.single()); runCurrent()
+        assertEquals("held", vm.editor?.draft?.id)
+        window.cancelAndJoin()
+    }
+
+    @Test fun lastPageStillRequiresSelectionAndOnlyItsOwnRowsCanOpen() = runTest {
+        val host = testHost()
+        val held = Draft("held", "work", "quote", body = "First", bcc = "private@example.org", revision = 3)
+        host.fake.drafts[held.id] = held
+        repeat(20) { host.fake.drafts["d$it"] = held.copy(id = "d$it", body = "Option $it") }
+        host.fake.drafts["elsewhere"] = held.copy(id = "elsewhere", threadId = "another")
+        host.fake.drafts["private"] = held.copy(id = "private", accountId = "personal")
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        val source = vm.visit!!
+        vm.openThreadDraft(source); runCurrent()
+        val first = vm.threadDraftDialog as ThreadDraftDialog.Picker
+        assertEquals(20, first.page.rows.size)
+        assertEquals("Option 19", first.page.rows.first().preview)
+        vm.pageThreadDrafts(first, true); runCurrent()
+        val last = vm.threadDraftDialog as ThreadDraftDialog.Picker
+        assertEquals("First", last.page.rows.single().preview)
+        assertFalse(last.page.more)
+        assertEquals(Json.parseToJsonElement("""{"op":"threadDraftRows","accountId":"work","threadId":"quote","limit":20,"offset":20,"includePreview":true}"""),
+            host.fake.operations("threadDraftRows").last())
+        vm.pickThreadDraft(first, first.page.rows.first())
+        vm.pickThreadDraft(last, first.page.rows.first()); runCurrent()
+        assertTrue(host.fake.operations("openThreadDraft").isEmpty())
+        vm.pageThreadDrafts(last, false); runCurrent()
+        val back = vm.threadDraftDialog as ThreadDraftDialog.Picker
+        assertEquals(first.page, back.page)
+        vm.pageThreadDrafts(back, true); runCurrent()
+        val current = vm.threadDraftDialog as ThreadDraftDialog.Picker
+        repeat(2) { vm.pickThreadDraft(current, current.page.rows.single()) }
+        runCurrent()
+        assertNull(vm.editor)
+        val review = vm.threadDraftDialog as ThreadDraftDialog.Review
+        assertEquals(held, review.reply.draft)
+        vm.backToThreadDrafts(review); runCurrent()
+        val returned = vm.threadDraftDialog as ThreadDraftDialog.Picker
+        assertEquals(20, returned.offset)
+        assertEquals(last.page, returned.page)
+        vm.acceptThreadDraft(review)
+        vm.pickThreadDraft(returned, returned.page.rows.single()); runCurrent()
+        val confirmed = vm.threadDraftDialog as ThreadDraftDialog.Review
+        repeat(2) { vm.acceptThreadDraft(confirmed) }
+        runCurrent()
+        assertEquals(held, vm.editor?.draft)
+        assertSame(source, vm.visit)
+        assertNull(vm.filter)
+        assertEquals(Place.Mail, vm.place)
+        val calls = host.fake.operations("openThreadDraft")
+        assertEquals(3, calls.size)
+        assertTrue(calls.all { it == calls.first() })
+        assertEquals(JsonPrimitive(false), calls.first()["requireSingle"])
+        for (op in listOf("openDraft", "beginReply", "compose", "save", "queue")) assertTrue(host.fake.operations(op).isEmpty())
+    }
+
+    @Test fun recipientReviewRechecksTheExactDraftAndSoleRowBeforeEditing() = runTest {
+        for (change in listOf("to", "cc", "bcc", "body", "sender", "parent", "comparison", "extra", "cancel")) {
+            val host = testHost()
+            val held = Draft("held", "work", "quote", to = "first@example.org", revision = 7)
+            host.fake.drafts[held.id] = held
+            host.fake.changedRecipients += held.id
+            val vm = open(host)
+            vm.open(quote); runCurrent()
+            vm.openThreadDraft(vm.visit!!); runCurrent()
+            val review = vm.threadDraftDialog as ThreadDraftDialog.Review
+            assertTrue(review.reply.recipientsChanged)
+            when (change) {
+                "to" -> host.fake.drafts[held.id] = held.copy(to = "second@example.org")
+                "cc" -> host.fake.drafts[held.id] = held.copy(cc = "copy@example.org")
+                "bcc" -> host.fake.drafts[held.id] = held.copy(bcc = "secret@example.org")
+                "body" -> host.fake.drafts[held.id] = held.copy(body = "Updated")
+                "sender" -> host.fake.draftSenders[held.id] = "another@example.org"
+                "parent" -> host.fake.answers["openThreadDraft"] = Json.encodeToJsonElement(
+                    ReplyStart(held, true, true, replyContext = review.reply.replyContext!!.copy(parentVerified = false)))
+                "comparison" -> host.fake.changedRecipients.remove(held.id)
+                "extra" -> host.fake.drafts["extra"] = held.copy(id = "extra")
+                "cancel" -> vm.dismissThreadDraft(review)
+            }
+            vm.acceptThreadDraft(review); runCurrent()
+            assertNull(vm.editor)
+            val calls = host.fake.operations("openThreadDraft")
+            assertEquals(if (change == "cancel") 1 else 2, calls.size)
+            assertTrue(calls.all { it["requireSingle"] == JsonPrimitive(true) })
+            if (change == "cancel") assertNull(vm.threadDraftDialog)
+            else assertTrue(vm.threadDraftDialog is ThreadDraftDialog.Conflict)
+        }
+    }
+
+    @Test fun stalePickerAndRecipientReviewCannotFollowNavigationOrRotation() = runTest {
+        for (change in listOf("account", "reopen", "rotate", "settings")) {
+            val host = testHost()
+            val held = Draft("held", "work", "quote", cc = "copy@example.org")
+            host.fake.drafts[held.id] = held
+            host.fake.drafts["second"] = held.copy(id = "second")
+            val vm = open(host)
+            val window = launch { vm.foreground() }
+            vm.open(quote); runCurrent()
+            vm.openThreadDraft(vm.visit!!); runCurrent()
+            val picker = vm.threadDraftDialog as ThreadDraftDialog.Picker
+            vm.pickThreadDraft(picker, picker.page.rows.first()); runCurrent()
+            val review = vm.threadDraftDialog as ThreadDraftDialog.Review
+            when (change) {
+                "account" -> vm.narrow("personal")
+                "reopen" -> vm.open(quote)
+                "rotate" -> window.cancelAndJoin()
+                "settings" -> { vm.show(Place.Settings); vm.back() }
+            }
+            vm.acceptThreadDraft(review)
+            vm.pickThreadDraft(picker, picker.page.rows.first()); runCurrent()
+            assertNull(vm.threadDraftDialog)
+            assertNull(vm.editor)
+            assertEquals(1, host.fake.operations("openThreadDraft").size)
+            window.cancelAndJoin()
+        }
+    }
+
+    @Test fun threadDraftOpensOnlyTheSavedVersionInTheReceivingMailbox() = runTest {
+        val host = testHost()
+        val held = Draft("held", "work", "quote", to = "other@example.org", body = "Private notes",
+            attachments = listOf(Attachment("one.txt", "text/plain", "MQ==")), revision = 0)
+        host.fake.drafts[held.id] = held
+        host.fake.drafts["other"] = held.copy(id = "other", accountId = "personal")
+        host.fake.drafts["later"] = held.copy(id = "later", threadId = "later")
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        val source = vm.visit!!
+        vm.openThreadDraft(source); vm.openThreadDraft(source); runCurrent()
+        assertEquals(Json.parseToJsonElement("""{"op":"threadDraftRows","accountId":"work","threadId":"quote","limit":2,"offset":0,"includePreview":false}"""),
+            host.fake.operations("threadDraftRows").single())
+        assertEquals(Json.parseToJsonElement("""{"op":"openThreadDraft","accountId":"work","threadId":"quote","draftId":"held","expectedRevision":0,"requireSingle":true}"""),
+            host.fake.operations("openThreadDraft").single())
+        val editor = vm.editor!!
+        assertEquals(held, editor.draft)
+        assertEquals("alex@northwind.example", editor.from)
+        assertTrue(editor.saved)
+        assertFalse(editor.untouched)
+        assertFalse(vm.openingThreadDraft)
+        for (op in listOf("openDraft", "compose", "beginReply", "save", "queue")) assertTrue(host.fake.operations(op).isEmpty())
+        editor.edit { copy(to = "changed@example.org") }
+        vm.closeEditor(); runCurrent()
+        assertEquals(JsonPrimitive(0L), host.fake.operations("save").single()["expectedRevision"])
+        assertSame(source, vm.visit)
+    }
+
+    @Test fun noMatchFailureOrAmbiguityNeverStartsANewMessage() = runTest {
+        val host = testHost()
+        val held = Draft("held", "work", "quote", revision = 7)
+        host.fake.drafts[held.id] = held
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        fun attempt() {
+            vm.notice = null
+            vm.openThreadDraft(vm.visit!!); runCurrent()
+            assertNull(vm.editor)
+            assertFalse(vm.openingThreadDraft)
+        }
+        host.fake.drafts.clear()
+        attempt()
+        vm.dismissThreadDraft(vm.threadDraftDialog as ThreadDraftDialog.Conflict)
+        assertTrue(host.fake.operations("openThreadDraft").isEmpty())
+        host.fake.drafts[held.id] = held
+        for (op in listOf("threadDraftRows", "openThreadDraft")) {
+            host.fake.failures[op] = "storage"
+            attempt()
+            assertEquals(MailError("storage").description, vm.notice?.text)
+            host.fake.failures.clear()
+        }
+        host.fake.drafts["also"] = held.copy(id = "also")
+        attempt()
+        assertEquals(Place.Mail, vm.place)
+        assertNull(vm.filter)
+        val picker = vm.threadDraftDialog as ThreadDraftDialog.Picker
+        assertEquals(listOf("also", "held"), picker.page.rows.map { it.id })
+        vm.dismissThreadDraft(picker)
+        vm.pickThreadDraft(picker, picker.page.rows.first()); runCurrent()
+        assertEquals(1, host.fake.operations("openThreadDraft").size)
+        for (op in listOf("openDraft", "compose", "beginReply", "save", "queue")) assertTrue(host.fake.operations(op).isEmpty())
+    }
+
+    @Test fun aRevisionOrDeliveryChangeBetweenListingAndOpeningRequiresReview() = runTest {
+        val io = GatedDispatcher()
+        val host = TestHost(backgroundScope, io) { 0 }
+        val held = Draft("held", "work", "quote", revision = 7)
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        for (change in listOf("edit", "queued", "uncertain", "unconfirmed", "additional")) {
+            host.fake.issues.clear()
+            host.fake.drafts[held.id] = held
+            host.fake.outbox.clear()
+            vm.notice = null
+            io.holding = true
+            vm.openThreadDraft(vm.visit!!); runCurrent()
+            io.step(); runCurrent()
+            when (change) {
+                "edit" -> host.fake.drafts[held.id] = held.copy(revision = 8)
+                "queued" -> host.fake.outbox[held.id] = Outbox("work", held.id, "Later", NOW, "queued", "send")
+                "uncertain" -> host.fake.issues["work"] = DeliveryIssues(emptyList(),
+                    listOf(UncertainSend("work", held.id, "id", false)), emptyList())
+                "unconfirmed" -> host.fake.issues["work"] = DeliveryIssues(listOf(DraftTrouble(held.id, "unconfirmed")),
+                    emptyList(), emptyList())
+                "additional" -> host.fake.drafts["also"] = held.copy(id = "also")
+            }
+            io.resume(); runCurrent()
+            assertNull(vm.editor)
+            val conflict = vm.threadDraftDialog as ThreadDraftDialog.Conflict
+            vm.dismissThreadDraft(conflict)
+            vm.checkThreadDraft(conflict, Place.Outbox)
+            assertEquals(Place.Mail, vm.place)
+        }
+        assertEquals(5, host.fake.operations("openThreadDraft").size)
+        for (op in listOf("openDraft", "compose", "beginReply", "save", "queue", "cancelSend", "abandon"))
+            assertTrue(host.fake.operations(op).isEmpty())
+    }
+
+    @Test fun neitherThreadDraftReadCanFollowAChangedVisitWindowOrEditor() = runTest {
+        for (second in listOf(false, true)) for (change in listOf("reopen", "account", "rotate", "editor")) {
+            val io = GatedDispatcher()
+            val host = TestHost(backgroundScope, io) { 0 }
+            host.fake.drafts["held"] = Draft("held", "work", "quote", revision = 2)
+            val vm = open(host)
+            val window = launch { vm.foreground() }
+            vm.open(quote); runCurrent()
+            val source = vm.visit!!
+            io.holding = true
+            vm.openThreadDraft(source); runCurrent()
+            if (second) { io.step(); runCurrent() }
+            assertTrue(vm.openingThreadDraft)
+            if (change == "rotate") window.cancelAndJoin() else io.step()
+            when (change) {
+                "reopen" -> { vm.closeThread(); vm.open(quote); vm.openThreadDraft(source) }
+                "account" -> vm.narrow("personal")
+                "editor" -> vm.compose("personal", Mode.new)
+            }
+            io.resume(); runCurrent()
+            assertFalse(vm.openingThreadDraft)
+            assertEquals(if (change == "editor") "personal" else null, vm.editor?.draft?.accountId)
+            assertNull(vm.notice)
+            if (!second) assertTrue(host.fake.operations("openThreadDraft").isEmpty())
+            assertEquals(if (change == "rotate" && !second) 0 else 1, host.fake.operations("threadDraftRows").size)
+            window.cancelAndJoin()
+        }
+    }
+
     @Test fun draftsAndOutboxFollowTheChosenAccount() = runTest {
         val host = testHost()
         host.fake.install()
@@ -1251,8 +1515,58 @@ class MailboxTest {
             Draft("preview", "work", "quote"), resumed = false, recipientsChanged = false, otherReply = reason))
     }
 
+    @Test fun anotherSavedReplyOpensInPlaceOrStartsFreshWithTheChosenSender() = runTest {
+        for (fresh in listOf(false, true)) {
+            val host = testHost()
+            val vm = open(host)
+            val held = Draft("held", "work", "quote", body = "Saved", revision = 2)
+            host.fake.drafts[held.id] = held
+            host.fake.warnAbout(OtherReply.drafts)
+            vm.open(quote); runCurrent()
+            val visit = vm.visit
+            val sender = "studio@northwind.example"
+            vm.compose("work", Mode.replyAll, sender); runCurrent()
+            val choice = vm.threadDraftDialog as ThreadDraftDialog.Choice
+            if (fresh) choice.startNew() else vm.continueThreadDraft(choice)
+            choice.startNew(); vm.continueThreadDraft(choice); runCurrent()
+            assertSame(visit, vm.visit)
+            assertNull(vm.filter)
+            assertNull(vm.threadDraftDialog)
+            if (fresh) {
+                assertNotEquals(held.id, vm.editor!!.draft.id)
+                val request = host.fake.operations("compose").single()
+                assertEquals(JsonPrimitive(sender), request["sender"])
+                assertEquals(JsonPrimitive("replyAll"), request["mode"])
+                assertTrue(host.fake.operations("threadDraftRows").isEmpty())
+            } else {
+                assertEquals(held, vm.editor!!.draft)
+                assertEquals(1, host.fake.operations("openThreadDraft").size)
+                assertTrue(host.fake.operations("compose").isEmpty())
+            }
+            assertEquals(held, host.fake.drafts[held.id])
+        }
+    }
+
+    @Test fun legacyReviewReadsTheActualSenderAgainBeforeEditing() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val held = Draft("held", "work", "quote", cc = "copy@example.org", body = "Saved", revision = 2)
+        host.fake.drafts[held.id] = held
+        host.fake.answers["openThreadDraft"] = Json.encodeToJsonElement(ReplyStart(held, true, false))
+        host.fake.draftSenders[held.id] = "studio@northwind.example"
+        vm.open(quote); runCurrent()
+        vm.openThreadDraft(vm.visit!!); runCurrent()
+        val review = vm.threadDraftDialog as ThreadDraftDialog.Review
+        assertEquals("studio@northwind.example", review.sender)
+        assertEquals(held.body, review.reply.savedPreview())
+        host.fake.draftSenders.clear()
+        vm.acceptThreadDraft(review); runCurrent()
+        assertTrue(vm.threadDraftDialog is ThreadDraftDialog.Conflict)
+        assertNull(vm.editor)
+    }
+
     @Test fun anotherReplyOpensOnlyTheRelevantAccountAndFolder() = runTest {
-        for ((reason, destination) in listOf(OtherReply.drafts to Place.Drafts, OtherReply.outbox to Place.Outbox,
+        for ((reason, destination) in listOf(OtherReply.outbox to Place.Outbox,
             OtherReply.uncertain to Place.Outbox, OtherReply.withdrawn to Place.Drafts)) {
             val host = testHost()
             val vm = open(host)

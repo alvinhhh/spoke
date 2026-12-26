@@ -46,8 +46,8 @@ internal val DraftRow.copies get() = when {
     hasBcc -> "Bcc"
     else -> null
 }
-private val DraftRow.recipient get() = to.ifBlank { copies ?: "No recipient" }
-private val DraftRow.title get() = subject.ifBlank { "No subject" }
+internal val DraftRow.recipient get() = to.ifBlank { copies ?: "No recipient" }
+internal val DraftRow.title get() = subject.ifBlank { "No subject" }
 
 internal fun DraftRow.spokenLabel(account: String?, time: String) = listOfNotNull(
     account, recipient, copies?.takeIf { to.isNotBlank() }, title, preview, time, "Has files".takeIf { hasAttachments },
@@ -62,7 +62,7 @@ internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
             val fullTime = clock.full(draft.updated)
             val account = vm.listAccountName(draft.accountId)
             Entry(vm, draft.accountId, draft.recipient, draft.title,
-                Modifier.clickable(onClickLabel = "Edit draft", role = Role.Button) { vm.edit(draft) }
+                Modifier.clickable(onClickLabel = "Edit draft", role = Role.Button) { vm.edit(draft, fromList = true) }
                     .padding(horizontal = Edge)
                     .clearAndSetSemantics {
                         // Android reads only the first text item. Keep the row in one utterance.

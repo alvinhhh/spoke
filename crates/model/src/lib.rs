@@ -80,6 +80,9 @@ pub struct Message {
     pub remote_images: u32,
     pub suspected_trackers: u32,
     pub receipt_requested: bool,
+    /// RFC 3834. Automatic mail stays visible, but does not answer a follow-up.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_submitted: bool,
     pub revision: String,
 }
 

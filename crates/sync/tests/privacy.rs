@@ -3,6 +3,31 @@ use mail_parser::MessageParser;
 use spoke_model::{Account, Attachment, Draft, Message, Provider};
 use spoke_sync::{DeliveryOptions, Error, outgoing, outgoing_with_options, parse_mime};
 
+#[test]
+fn auto_submission_uses_only_the_outer_header_and_handles_extensions() {
+    for (fields, expected) in [
+        ("", false),
+        ("Subject: Automatic reply: on leave\r\n", false),
+        ("Auto-Submitted: No (manual); x=auto-generated\r\n", false),
+        ("Auto-Submitted: (note (a\\)b))\r\n\tNO\r\n", false),
+        ("auto-submitted:\tAUTO-Replied; owner=\"no\"\r\n", true),
+        ("Auto-Submitted: (system)\r\n  auto-generated\r\n", true),
+        ("Auto-Submitted: X-job; id=42\r\n", true),
+        (
+            "Auto-Submitted: auto-replied\r\nAuto-Submitted: no\r\n",
+            true,
+        ),
+        ("X-Auto-Response-Suppress: All\r\n", false),
+    ] {
+        let source = format!("From: pat@example.test\r\n{fields}\r\nAuto-Submitted: auto-replied");
+        let msg = parse_mime(source.as_bytes()).unwrap();
+        assert_eq!(msg.auto_submitted, expected, "{fields}");
+        assert_eq!(msg.body, "Auto-Submitted: auto-replied");
+    }
+    let nested = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nAuto-Submitted: auto-replied\r\n\r\nText\r\n--x--\r\n";
+    assert!(!parse_mime(nested).unwrap().auto_submitted);
+}
+
 fn html(body: &str) -> Message {
     parse_mime(format!("Content-Type: text/html; charset=utf-8\r\n\r\n{body}").as_bytes()).unwrap()
 }

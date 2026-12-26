@@ -218,6 +218,7 @@ fn same(db: &Connection, a: &Message, b: &Message) -> Result<bool> {
         || a.reply_to != b.reply_to
         || a.bcc != b.bcc
         || a.in_reply_to != b.in_reply_to
+        || a.auto_submitted != b.auto_submitted
         || a.references != b.references
         || a.subject != b.subject
         || a.body != b.body
@@ -276,6 +277,7 @@ pub(crate) fn retire_duplicate(
         || a.sender_name != b.sender_name
         || a.body_runs != b.body_runs
         || a.receipt_requested != b.receipt_requested
+        || a.auto_submitted != b.auto_submitted
         || a.remote_images != b.remote_images
         || a.suspected_trackers != b.suspected_trackers
         || !same(db, &a, &b)?

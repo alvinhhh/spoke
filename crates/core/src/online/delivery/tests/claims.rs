@@ -119,62 +119,103 @@ fn losing_the_source_of_a_replacement_requires_an_explicit_decision() {
     }
 }
 
+/// The original is waiting locally. Only its recovered copy has reached
+/// the remote Drafts folder, where a different client can send it.
+fn uploaded_child(f: &Fixture) -> Draft {
+    let original = f.draft();
+    f.queue(&original);
+    f.mailbox(|m| m.recover_draft(original.clone(), ME, now() - 20))
+        .unwrap();
+    f.engine
+        .as_ref()
+        .unwrap()
+        .push_changes(&f.account.id, &f.client(), &Cancel::default())
+        .unwrap();
+    assert_eq!(f.server().drafts(), 1);
+    assert_eq!(f.server().sends(), 0);
+    original
+}
+
 #[test]
-fn partial_proof_of_a_source_send_can_never_release_the_replacement() {
-    for missing_body in [false, true] {
-        for during_send in [false, true] {
-            each(|mut f| {
-                let source = f.uploaded();
-                let copy = f
-                    .mailbox(|m| m.recover_draft(source.clone(), ME, now()))
-                    .unwrap();
-                f.queue(&copy);
+fn the_original_checks_its_uploaded_child_before_submitting() {
+    for sent in [false, true] {
+        each(|mut f| {
+            let original = uploaded_child(&f);
+            if sent {
                 f.server().change(Change::Sent);
-                let deliver = || {
-                    let item = f.server().items[0].clone();
-                    let meta = if f.server().graph {
-                        item.graph()
+            }
+            f.restart();
+            f.push().unwrap();
+            assert_eq!(f.server().sends(), usize::from(!sent));
+            if sent {
+                assert_eq!(f.state().as_deref(), Some("failed"));
+                assert_eq!(f.mailbox(|m| m.draft(&original.id)), Ok(Some(original)));
+            }
+        });
+    }
+}
+
+#[test]
+fn partial_proof_of_a_related_send_can_never_release_the_other_draft() {
+    for child_sent in [false, true] {
+        for missing_body in [false, true] {
+            for during_send in [false, true] {
+                each(|mut f| {
+                    let waiting = if child_sent {
+                        uploaded_child(&f)
                     } else {
-                        item.gmail()
+                        let source = f.uploaded();
+                        let copy = f.mailbox(|m| m.recover_draft(source, ME, now())).unwrap();
+                        f.queue(&copy);
+                        copy
                     };
-                    let mut sent = f.client().message(meta["id"].as_str().unwrap()).unwrap();
-                    assert!(!sent.bcc.is_empty());
-                    if missing_body {
-                        sent.body.clear();
-                        sent.labels.push("spoke:body-unavailable".into());
-                    } else {
-                        sent.bcc.clear();
-                    }
-                    f.mailbox(|m| {
-                        m.apply(
-                            &Page {
-                                messages: vec![sent],
-                                ..Page::default()
-                            },
-                            None,
-                        )
-                    })
-                    .unwrap();
-                    f.server().items.clear();
-                };
-                if during_send {
-                    f.engine
-                        .as_ref()
-                        .unwrap()
-                        .send_next_with(&f.account.id, &f.client(), &Cancel::default(), |_| {
-                            deliver();
-                            Ok(Default::default())
+                    f.server().change(Change::Sent);
+                    let deliver = || {
+                        let item = f.server().items[0].clone();
+                        let meta = if f.server().graph {
+                            item.graph()
+                        } else {
+                            item.gmail()
+                        };
+                        let mut sent = f.client().message(meta["id"].as_str().unwrap()).unwrap();
+                        assert!(!sent.bcc.is_empty());
+                        if missing_body {
+                            sent.body.clear();
+                            sent.labels.push("spoke:body-unavailable".into());
+                        } else {
+                            sent.bcc.clear();
+                        }
+                        f.mailbox(|m| {
+                            m.apply(
+                                &Page {
+                                    messages: vec![sent],
+                                    ..Page::default()
+                                },
+                                None,
+                            )
                         })
                         .unwrap();
-                } else {
-                    deliver();
-                    f.restart();
-                    f.push().unwrap();
-                }
-                assert_eq!(f.server().sends(), 0);
-                assert_eq!(f.state().as_deref(), Some("uncertain"));
-                assert_eq!(f.mailbox(|m| m.draft(&copy.id)), Ok(Some(copy)));
-            });
+                        f.server().items.clear();
+                    };
+                    if during_send {
+                        f.engine
+                            .as_ref()
+                            .unwrap()
+                            .send_next_with(&f.account.id, &f.client(), &Cancel::default(), |_| {
+                                deliver();
+                                Ok(Default::default())
+                            })
+                            .unwrap();
+                    } else {
+                        deliver();
+                        f.restart();
+                        f.push().unwrap();
+                    }
+                    assert_eq!(f.server().sends(), 0);
+                    assert_eq!(f.state().as_deref(), Some("uncertain"));
+                    assert_eq!(f.mailbox(|m| m.draft(&waiting.id)), Ok(Some(waiting)));
+                });
+            }
         }
     }
 }

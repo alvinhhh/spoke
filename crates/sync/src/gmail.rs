@@ -22,7 +22,8 @@ const FOLDERS: [(&str, &str); 5] = [
     ("SENT", "sent"),
 ];
 /// Enough to list, search and thread a message without its content.
-const ENVELOPE: [&str; 10] = [
+const ENVELOPE: [&str; 11] = [
+    "Auto-Submitted",
     "From",
     "To",
     "Cc",

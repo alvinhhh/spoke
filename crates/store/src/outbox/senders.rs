@@ -41,15 +41,47 @@ pub(super) fn link_copy(db: &Connection, source: &str, copy: &str, now: i64) -> 
     remember_sources(db, copy, now)
 }
 
-/// The original can be uploaded or replaced after an offline copy was
-/// made. Re-read the lineage when a replacement is claimed, including
-/// mailboxes that did not record IDs until after their first upload.
-pub(super) fn remember_sources(db: &Connection, copy: &str, now: i64) -> Result<()> {
-    let mut query = db.prepare_cached(
-        "SELECT s.draft FROM draft_sources link
-         JOIN draft_copies s ON s.draft=link.source JOIN drafts d ON d.id=s.draft
-         WHERE link.copy=?1 AND (d.remote IS NOT NULL OR s.busy<>0 OR s.doubt<>0)",
+/// link_copy stores every ancestor, even after an intermediate draft is
+/// discarded. For delivery evidence also include their other descendants.
+/// Keep the links themselves directional for provider draft ownership.
+/// The argument is a SQL column or parameter, never a draft ID.
+pub(super) fn family(id: &'static str) -> String {
+    format!(
+        "WITH ancestors(id) AS (SELECT {id} UNION ALL SELECT source FROM draft_sources WHERE copy={id})
+         SELECT id FROM ancestors UNION ALL SELECT copy FROM draft_sources WHERE source IN ancestors"
+    )
+}
+
+/// A second worker must not race a live submission, even if the provider's
+/// Sent index is still empty. Also catch old queues and retries that missed
+/// the confirmation while they had a lease. Leave other due work eligible.
+pub(super) fn hold_duplicates(db: &Connection, owner: &str, now: i64) -> Result<()> {
+    db.execute(
+        &format!(
+            "UPDATE outbox SET state='failed'
+             WHERE state='queued' AND owner=?1 AND due<=?2 AND EXISTS (
+                SELECT 1 FROM attempts a JOIN attempt_content c USING(internet_id)
+                JOIN attempt_content pending ON pending.internet_id=outbox.internet_id
+                LEFT JOIN outbox other ON other.internet_id=a.internet_id
+                WHERE a.draft IN ({}) AND a.draft<>outbox.id AND c.content=pending.content
+                AND (a.sent_at IS NOT NULL OR other.state IN ('sending','uncertain'))
+             )",
+            family("outbox.id")
+        ),
+        params![owner, now],
     )?;
+    Ok(())
+}
+
+/// Any member of the family can acquire a provider draft while another
+/// one waits offline. Remember possible sends without changing ownership.
+pub(super) fn remember_sources(db: &Connection, copy: &str, now: i64) -> Result<()> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT s.draft FROM draft_copies s JOIN drafts d ON d.id=s.draft
+         WHERE s.draft<>?1 AND s.draft IN ({})
+           AND (d.remote IS NOT NULL OR s.busy<>0 OR s.doubt<>0)",
+        family("?1")
+    ))?;
     let sources = query.query_map([copy], |row| row.get::<_, String>(0))?;
     for source in sources {
         evidence::expect(db, &source?, now)?;
@@ -63,23 +95,30 @@ pub(super) fn matching_sources(
     db: &Connection,
     d: &Draft,
     sent: bool,
+    mut history: Option<&mut checks::History>,
 ) -> Result<Vec<(String, String, i64)>> {
-    let mut statement = db.prepare_cached(
-        "SELECT s.content,a.internet_id,s.sender,coalesce(w.first_pickup,a.started) FROM attempts a
+    let mut statement = db.prepare_cached(&format!(
+        "SELECT s.content,a.internet_id,s.sender,coalesce(w.first_pickup,a.started),h.cursor FROM attempts a
         JOIN attempt_content s USING(internet_id)
         LEFT JOIN delivery_windows w USING(internet_id)
-        WHERE (a.draft IN (SELECT source FROM draft_sources WHERE copy=?1)
-          OR (a.draft=?1 AND a.revision>=0 AND EXISTS (
+        LEFT JOIN gmail_send_history h USING(internet_id)
+        WHERE a.draft IN ({}) AND (a.draft<>?1 OR (a.revision>=0 AND EXISTS (
               SELECT 1 FROM origins o WHERE o.id=?1 AND o.sender<>s.sender COLLATE NOCASE)))
         AND a.started IS NOT NULL AND (a.sent_at IS NOT NULL)=?2
         ORDER BY a.started DESC,a.internet_id",
-    )?;
+        family("?1")
+    ))?;
     let mut rows = statement.query(params![d.id, sent])?;
     let mut content = None;
     let mut found = Vec::new();
     while let Some(row) = rows.next()? {
         let expected: String = row.get(0)?;
         if *content.get_or_insert_with(|| fingerprint::of(d)) == expected {
+            if let Some(history) = history.as_deref_mut()
+                && let Some(cursor) = row.get::<_, Option<String>>(4)?
+            {
+                history.insert(row.get(1)?, cursor);
+            }
             found.push((row.get(1)?, row.get(2)?, row.get(3)?));
         }
     }
@@ -87,7 +126,7 @@ pub(super) fn matching_sources(
 }
 
 pub(super) fn copy_already_sent(db: &Connection, d: &Draft) -> Result<bool> {
-    Ok(!matching_sources(db, d, true)?.is_empty())
+    Ok(!matching_sources(db, d, true, None)?.is_empty())
 }
 
 impl Mailbox {

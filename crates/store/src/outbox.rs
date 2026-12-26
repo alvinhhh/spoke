@@ -64,8 +64,8 @@ pub struct Delivery {
     /// The provider's copy of the draft, which any other client can send or change. Look at it right
     /// before the message is submitted, and report `Missing` or `Conflict` instead if that happened.
     pub copy: Option<DraftCopy>,
-    /// Message-ID, From and pickup time for attempts with the same contents before
-    /// a sender change. Reconcile these even when the source was deleted.
+    /// Message-ID, From and pickup time for matching attempts on related
+    /// drafts or before a sender change, even after a draft was deleted.
     pub earlier_submissions: Vec<(String, String, i64)>,
     /// Lost provider copies that may have been sent by another client.
     /// Each has a Message-ID and, on Graph, possibly an immutable item ID.
@@ -502,6 +502,15 @@ impl Mailbox {
         if let Some(a) = evidence::attempt(&tx, &internet_id)?
             && a.sent_at.is_some()
         {
+            // Only a fresh scheduling choice can rearm a dismissed follow-up.
+            // Replayed delivery evidence and an unchanged date must leave it dismissed.
+            if let Some(next) = d.remind_at {
+                tx.execute(
+                    "UPDATE reminders SET state='active' WHERE draft=?1 AND parent=?2
+                        AND state='dismissed' AND due<>?3",
+                    params![d.id, internet_id, next],
+                )?;
+            }
             evidence::deliver(&tx, self.account.provider, &a, None)?;
             state = "submitted";
         }
@@ -605,6 +614,9 @@ impl Mailbox {
             return Ok(None);
         };
         if uncertain.is_some() {
+            // Removing the uncertain row would let a scheduled relative
+            // escape the guard in claim() before its provider copy arrives.
+            evidence::hold_copies(&tx, id, &internet_id)?;
             tx.execute(
                 "UPDATE copy_reviews SET acknowledged=1 WHERE draft=?1",
                 [id],
@@ -632,6 +644,7 @@ impl Mailbox {
                 now.saturating_sub(LEASE)
             ],
         )?;
+        senders::hold_duplicates(&tx, &self.generation, now)?;
         let row = tx
             .query_row(
                 "SELECT o.payload,o.internet_id,s.sender,s.parent,a.started FROM outbox o JOIN origins s ON s.id=o.id
@@ -695,10 +708,11 @@ impl Mailbox {
         )?;
         let copy = drafts::copy(&tx, &self.account, &draft.id)?;
         let checks = checks::load(&tx, &draft.id)?;
-        let earlier_submissions = senders::matching_sources(&tx, &draft, false)?;
         senders::remember_sources(&tx, &draft.id, now)?;
         let missing_copies = drafts::missing_copies(&tx, &self.account, &draft.id)?;
-        let history = checks::prior_history(&tx, &draft.id)?;
+        let mut history = checks::prior_history(&tx, &draft.id)?;
+        let earlier_submissions =
+            senders::matching_sources(&tx, &draft, false, Some(&mut history))?;
         let (parent, headers) = parents::find(&tx, &draft.id, parent)?;
         tx.commit()?;
         Ok(Some(Delivery {
@@ -728,17 +742,26 @@ impl Mailbox {
         }
         let tx = self.db.transaction()?;
         let active = tx.query_row(
-            "SELECT EXISTS (
-             SELECT 1 FROM outbox o JOIN attempts a USING(internet_id)
-             WHERE o.id=?1 AND o.internet_id=?2 AND o.owner=?3 AND a.claim=?4
-             AND a.draft=o.id AND o.state='sending' AND a.sent_at IS NULL AND a.started>=?5
-             AND NOT EXISTS (
-                SELECT 1 FROM attempts proof JOIN attempt_content original USING(internet_id)
-                JOIN attempt_content pending ON pending.content=original.content
-                WHERE pending.internet_id=o.internet_id AND proof.sent_at IS NOT NULL AND
-                (proof.draft=o.id OR proof.draft IN (SELECT source FROM draft_sources WHERE copy=o.id))
-             ))",
-            params![job.draft.id, job.internet_id, self.generation, job.claim, now.saturating_sub(LEASE)],
+            &format!(
+                "SELECT EXISTS (
+                 SELECT 1 FROM outbox o JOIN attempts a USING(internet_id)
+                 WHERE o.id=?1 AND o.internet_id=?2 AND o.owner=?3 AND a.claim=?4
+                 AND a.draft=o.id AND o.state='sending' AND a.sent_at IS NULL AND a.started>=?5
+                 AND NOT EXISTS (
+                    SELECT 1 FROM attempts proof JOIN attempt_content original USING(internet_id)
+                    JOIN attempt_content pending ON pending.content=original.content
+                    WHERE pending.internet_id=o.internet_id AND proof.sent_at IS NOT NULL
+                    AND proof.draft IN ({})
+                 ))",
+                senders::family("?1")
+            ),
+            params![
+                job.draft.id,
+                job.internet_id,
+                self.generation,
+                job.claim,
+                now.saturating_sub(LEASE)
+            ],
             |r| r.get::<_, bool>(0),
         )?;
         if active && let Some(candidate) = checks::review_needed(&tx, job)? {
@@ -753,7 +776,7 @@ impl Mailbox {
             // request prepared against an obsolete set of possible copies.
             senders::remember_sources(&tx, &job.draft.id, now)?;
             let copies = drafts::missing_copies(&tx, &self.account, &job.draft.id)?;
-            let attempts = senders::matching_sources(&tx, &job.draft, false)?;
+            let attempts = senders::matching_sources(&tx, &job.draft, false, None)?;
             if copies.iter().any(|item| !job.missing_copies.contains(item))
                 || attempts
                     .iter()
@@ -1052,16 +1075,13 @@ impl Mailbox {
         &self,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Vec<EarlierSend>> {
-        let mut stmt=self.db.prepare(
-            "SELECT a.draft,a.internet_id,a.sent_at,a.revision=d.revision,f.content FROM attempts a JOIN drafts d ON d.id=a.draft
-             LEFT JOIN attempt_content f ON f.internet_id=a.internet_id
-             WHERE a.sent_at IS NOT NULL AND d.conflict<>3
-             UNION ALL
-             SELECT d.id,a.internet_id,a.sent_at,0,f.content FROM draft_sources s
-             JOIN attempts a ON a.draft=s.source JOIN drafts d ON d.id=s.copy
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT d.id,a.internet_id,a.sent_at,a.draft=d.id AND a.revision=d.revision,f.content
+             FROM drafts d JOIN attempts a ON a.draft IN ({})
              LEFT JOIN attempt_content f ON f.internet_id=a.internet_id
              WHERE a.sent_at IS NOT NULL AND d.conflict<>3 ORDER BY 3,2",
-        )?;
+            senders::family("d.id")
+        ))?;
         let mut rows = stmt.query([])?;
         let mut found = Vec::new();
         let mut fingerprints = std::collections::HashMap::new();

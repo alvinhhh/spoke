@@ -3,6 +3,7 @@
 use super::*;
 use spoke_model::{Account, Page, Provider};
 
+mod copies;
 mod model;
 mod rename;
 
@@ -1445,6 +1446,112 @@ mod evidence_of_sending {
     }
 
     #[test]
+    fn a_new_date_on_a_delivered_draft_rearms_only_a_dismissed_reminder() {
+        for (next, answered, expected) in [
+            (99_999, false, "dismissed"),
+            (200_000, false, "active"),
+            (200_000, true, "answered"),
+        ] {
+            let mut m = mailbox();
+            let d = reminding("d");
+            compose(&m, &d);
+            let job = pick_up(&mut m, &d, 100);
+            m.settle(&job, SendOutcome::Unknown).unwrap();
+            m.abandon("d", &job.internet_id, true).unwrap();
+            receive(&mut m, copy(&job.internet_id, "t", 111));
+            m.dismiss("d").unwrap();
+            if answered {
+                receive(
+                    &mut m,
+                    Message {
+                        in_reply_to: job.internet_id.clone(),
+                        ..message("actual", "t", MAYA, "inbox", 150)
+                    },
+                );
+            }
+            let rescheduled = Draft {
+                revision: 2,
+                remind_at: Some(next),
+                ..d
+            };
+            assert_eq!(m.queue(&rescheduled, 200).unwrap().state, "submitted");
+            assert!(m.claim(999_999).unwrap().is_none());
+            receive(&mut m, copy(&job.internet_id, "t", 111));
+            reopen(&m);
+            assert_eq!(state(&m, "d").as_deref(), Some(expected));
+            if expected == "active" {
+                assert_eq!(m.reminders().unwrap()[0].due, next);
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_replies_never_cancel_waiting_even_when_ingested_before_sent() {
+        for path in ["thread", "references", "in-reply-to"] {
+            for early in [true, false] {
+                let mut m = mailbox();
+                let d = reminding("d");
+                compose(&m, &d);
+                let job = pick_up(&mut m, &d, 100);
+                let mut reply = message(
+                    "vacation",
+                    if path == "thread" { "t" } else { "elsewhere" },
+                    MAYA,
+                    "inbox",
+                    200,
+                );
+                reply.auto_submitted = true;
+                match path {
+                    "thread" => (),
+                    "references" => reply.references.push(job.internet_id.clone()),
+                    _ => reply.in_reply_to = job.internet_id.clone(),
+                }
+                if early {
+                    receive(&mut m, reply.clone());
+                }
+                receive(&mut m, copy(&job.internet_id, "t", 111));
+                if !early {
+                    receive(&mut m, reply.clone());
+                }
+                // A later header-only refresh can omit Auto-Submitted,
+                // including for an earlier message whose body was empty.
+                let mut partial = reply.clone();
+                partial.labels.push("spoke:body-unavailable".into());
+                partial.auto_submitted = false;
+                partial.revision = "2".into();
+                receive(&mut m, partial);
+                reopen(&m);
+                receive(&mut m, copy(&job.internet_id, "t", 111));
+                assert_eq!(
+                    state(&m, "d").as_deref(),
+                    Some("active"),
+                    "{path} early={early}"
+                );
+                assert!(
+                    !m.db
+                        .query_row(
+                            "SELECT replied FROM attempts WHERE internet_id=?1",
+                            [&job.internet_id],
+                            |row| row.get::<_, bool>(0)
+                        )
+                        .unwrap()
+                );
+                reply.auto_submitted = false;
+                reply.id = "actual".into();
+                reply.internet_id = "actual@paper.example".into();
+                reply.at += 100;
+                receive(&mut m, reply);
+                reopen(&m);
+                assert_eq!(
+                    state(&m, "d").as_deref(),
+                    Some("answered"),
+                    "{path} early={early}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_dismissed_reminder_stays_dismissed() {
         let mut m = mailbox();
         let d = reminding("d");
@@ -1533,6 +1640,74 @@ mod another_client {
         let theirs = edited(&first(), "their text");
         let p = m.account.provider;
         receive(m, listed(p, version, mid, &theirs));
+    }
+
+    #[test]
+    fn finding_a_sent_child_review_matches_feed_discovery() {
+        for p in BOTH {
+            for via_lookup in [true, false] {
+                let mut m = mailbox();
+                m.account.provider = p;
+                let original = first();
+                compose(&m, &original);
+                m.queue(&original, 100).unwrap();
+                let child = m
+                    .recover_draft(edited(&original, "new text"), ME, 101)
+                    .unwrap();
+                let upload = m.claim_draft(110).unwrap().unwrap();
+                assert_eq!(upload.delivery.draft.id, child.id);
+                let mid = &upload.delivery.internet_id;
+                m.settle_draft(&upload, DraftOutcome::Saved(&reference(p, 1)), 111)
+                    .unwrap();
+                let message = sent(p, mid, &child);
+                if via_lookup {
+                    let job = m.claim(121).unwrap().unwrap();
+                    assert_eq!(job.draft.id, original.id);
+                    m.settle_found_copy(&job, mid, &message).unwrap();
+                } else {
+                    receive(&mut m, message);
+                }
+                reopen(&m);
+                assert_eq!(waiting(&m), ["uncertain"], "{p:?} lookup={via_lookup}");
+                assert_eq!(m.cancel(&original.id), Err(Error::Uncertain));
+                assert!(m.claim(9999).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn definitively_unwritten_child_cannot_block_the_original() {
+        for p in BOTH {
+            for outcome in [DraftOutcome::Rejected, DraftOutcome::Retry { at: 400 }] {
+                for queued_first in [true, false] {
+                    let mut m = mailbox();
+                    m.account.provider = p;
+                    let original = first();
+                    compose(&m, &original);
+                    if queued_first {
+                        m.queue(&original, 100).unwrap();
+                    }
+                    let child = m
+                        .recover_draft(edited(&original, "new text"), ME, 99)
+                        .unwrap();
+                    let upload = m.claim_draft(110).unwrap().unwrap();
+                    assert_eq!(upload.delivery.draft.id, child.id);
+                    if !queued_first {
+                        m.queue(&original, 111).unwrap();
+                    }
+                    m.discard(&child.id).unwrap();
+                    m.settle_draft(&upload, outcome, 112).unwrap();
+                    reopen(&m);
+                    let send = m.claim(130).unwrap().unwrap();
+                    assert_eq!(send.draft.id, original.id);
+                    assert!(
+                        send.missing_copies.is_empty(),
+                        "{p:?} queued={queued_first}"
+                    );
+                    assert!(m.may_submit(&send, 131).unwrap());
+                }
+            }
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ fn gmail_metadata(id: &str) -> Result<Response> {
         json!({"id":id,"threadId":"thread","historyId":"9","internalDate":"5000","labelIds":["INBOX","STARRED","Label_4"],"snippet":"not the whole text",
         "payload":{"headers":[
             {"name":"From","value":"Zoë Last <zoe@example.test>"},
+            {"name":"Auto-Submitted","value":"auto-replied; x=y"},
             {"name":"to","value":"me@example.test, lee@example.test"},
             {"name":"CC","value":"ops@example.test"},
             {"name":"Bcc","value":"audit@example.test"},
@@ -48,6 +49,7 @@ fn person(name: &str, address: &str) -> Value {
 
 fn graph_headers(id: &str) -> Value {
     json!({"id":id,"subject":"Résumé ✓","from":person("Zoë Last","zoe@example.test"),
+        "internetMessageHeaders":[{"name":"auto-SUBMITTED","value":"auto-replied; x=y"}],
         "toRecipients":[person("Me","me@example.test"),person("Lee","lee@example.test")],
         "ccRecipients":[person("Ops","ops@example.test")],"replyTo":[person("Desk","desk@example.test")]})
 }
@@ -121,6 +123,8 @@ fn an_unreadable_gmail_message_does_not_stop_sync_or_search() {
         assert_eq!(page.cursor.as_deref(), expected);
         assert_eq!(page.next.is_some(), n % 3 != 1);
         assert_placeholder(&page.messages[0]);
+        assert!(page.messages[0].auto_submitted);
+        assert!(!page.messages[1].auto_submitted);
         assert_eq!(page.messages[0].folder, "inbox");
         assert_eq!(page.messages[0].bcc, ["audit@example.test"]);
         assert_eq!(page.messages[0].in_reply_to, "first@example.test");
@@ -131,6 +135,7 @@ fn an_unreadable_gmail_message_does_not_stop_sync_or_search() {
         let metadata = &requests[requests.len() - 2];
         assert_eq!(queries(metadata, "format"), ["metadata"]);
         assert!(queries(metadata, "metadataHeaders").contains(&"Subject".into()));
+        assert!(queries(metadata, "metadataHeaders").contains(&"Auto-Submitted".into()));
     }
 }
 
@@ -164,11 +169,18 @@ fn an_unreadable_graph_message_does_not_stop_sync_or_search() {
             client.search("subject", None, 10).unwrap()
         };
         assert_placeholder(&page.messages[0]);
+        assert!(page.messages[0].auto_submitted);
+        assert!(!page.messages[1].auto_submitted);
         assert_eq!(page.messages[0].folder, "inbox");
         assert_eq!(page.messages[1].body, "Readable");
         assert!(page.removed.is_empty());
         assert_eq!(page.cursor.as_deref(), (n % 2 == 0).then_some(DELTA));
-        script.done();
+        let requests = script.done();
+        assert!(
+            queries(requests.last().unwrap(), "$select")
+                .iter()
+                .any(|fields| fields.split(',').any(|f| f == "internetMessageHeaders"))
+        );
     }
 }
 

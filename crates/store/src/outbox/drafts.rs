@@ -345,18 +345,18 @@ pub(super) fn missing_copies(
     if local_only(account) {
         return Ok(Vec::new());
     }
-    let mut query = db.prepare_cached(
+    let mut query = db.prepare_cached(&format!(
         "SELECT a.internet_id,i.remote,coalesce(i.sender,o.sender,r.sender),a.draft,
             coalesce(i.created,o.created,a.started,0),a.draft<>?1 AND coalesce(v.acknowledged,0)=0,
             coalesce(v.acknowledged,0)
          FROM attempts a LEFT JOIN draft_copy_refs i USING(internet_id)
          LEFT JOIN origins o ON o.id=a.draft LEFT JOIN retired_senders r ON r.draft=a.draft
          LEFT JOIN copy_reviews v ON v.draft=?1 AND v.candidate=a.internet_id
-         WHERE (a.draft=?1 OR a.draft IN (SELECT source FROM draft_sources WHERE copy=?1))
+         WHERE a.draft IN ({})
          AND a.revision<0 AND a.sent_at IS NULL
          AND NOT EXISTS (SELECT 1 FROM draft_copies s WHERE s.draft=?1 AND s.internet_id=a.internet_id
                          AND coalesce(s.rejected,-1)<>?2)
-         ORDER BY a.started DESC,a.internet_id",
+         ORDER BY a.started DESC,a.internet_id", senders::family("?1")),
     )?;
     let mut rows = query.query(params![draft, MISSING])?;
     let mut copies = Vec::new();
@@ -410,7 +410,7 @@ pub(super) fn interrupted(db: &Connection, started_before: i64) -> Result<()> {
 /// copy before its replacement reaches the outbox.
 fn remember_if_copied(db: &Connection, source: &str, now: i64) -> Result<()> {
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM draft_sources WHERE source=?1)",
+        "SELECT EXISTS(SELECT 1 FROM draft_sources WHERE source=?1 OR copy=?1)",
         [source],
         |r| r.get::<_, bool>(0),
     )? {
@@ -578,7 +578,20 @@ impl Mailbox {
         let buried = state == TOMBSTONE;
         let lost = !buried && refused == Some(MISSING);
         let waiting = job.reconcile && !job.conclusive;
-        if buried || matches!(outcome, DraftOutcome::Unknown) {
+        if !stored
+            && job.doubt == 0
+            && !job.check
+            && !job.discard
+            && matches!(outcome, DraftOutcome::Rejected | DraftOutcome::Retry { .. })
+        {
+            // A relative may have queued while this first upload was in
+            // flight. The provider definitively wrote nothing. Keep any
+            // independent Sent proof, even if the editor was discarded.
+            tx.execute(
+                "DELETE FROM attempts WHERE internet_id=?1 AND revision<0 AND sent_at IS NULL",
+                [&job.delivery.internet_id],
+            )?;
+        } else if buried || matches!(outcome, DraftOutcome::Unknown) {
             remember_if_copied(&tx, &d.id, now)?;
         }
         if !lost && let DraftOutcome::Saved(_) = outcome {

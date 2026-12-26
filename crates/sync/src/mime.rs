@@ -17,6 +17,32 @@ const MAX_ID: usize = 900;
 const MAX_REFERENCES: usize = 16 * 1024;
 const RECEIPT: &str = "Disposition-Notification-To";
 
+/// RFC 3834 also permits extension keywords. Only "no" indicates a manual
+/// submission. Ignore parameters and never infer this from subject text.
+pub(super) fn automatic(value: &[u8]) -> bool {
+    let mut depth = 0;
+    let mut escaped = false;
+    for (index, &b) in value.iter().enumerate() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match b {
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b'\\' if depth > 0 => escaped = true,
+            _ if depth > 0 || b.is_ascii_whitespace() => {}
+            _ => {
+                let keyword = value[index..]
+                    .split(|b| matches!(b, b';' | b'(') || b.is_ascii_whitespace())
+                    .next()
+                    .unwrap_or_default();
+                return !keyword.is_empty() && !keyword.eq_ignore_ascii_case(b"no");
+            }
+        }
+    }
+    false
+}
+
 /// Text output for native plain-text controls. Never pass it to an HTML renderer.
 pub fn html_to_text(html: &str) -> String {
     html::to_text(html, &mut html::Images::default(), true)
@@ -102,6 +128,7 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
     let (body, attachments) = mail.content(&mut images)?;
     let (body, body_runs) = body.finish();
     let receipt_requested = mail.receipt_requested;
+    let auto_submitted = mail.auto_submitted;
     let mail = &mail.headers;
     let from = mail.from().and_then(|a| a.first());
     let reply_to = mail.reply_to().and_then(|a| a.first());
@@ -134,6 +161,7 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
         remote_images: images.remote,
         suspected_trackers: images.suspected,
         receipt_requested,
+        auto_submitted,
         ..Default::default()
     })
 }

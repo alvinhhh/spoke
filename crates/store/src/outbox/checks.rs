@@ -20,10 +20,10 @@ pub(super) fn load(db: &Connection, draft: &str) -> Result<Checks> {
 pub(super) type History = HashMap<String, String>;
 
 pub(super) fn prior_history(db: &Connection, draft: &str) -> Result<History> {
-    let mut query = db.prepare_cached(
+    let mut query =
+        db.prepare_cached(&format!(
         "SELECT h.internet_id,h.cursor FROM attempts a JOIN gmail_send_history h USING(internet_id)
-         WHERE a.draft=?1 OR a.draft IN (SELECT source FROM draft_sources WHERE copy=?1)",
-    )?;
+         WHERE a.draft IN ({})", senders::family("?1")))?;
     Ok(query
         .query_map([draft], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
@@ -156,15 +156,18 @@ impl Mailbox {
 /// transient failure will put the current version back in front of the user.
 pub(super) fn changed_copy(db: &Connection, earlier: &evidence::Attempt) -> Result<()> {
     db.execute(
-        "INSERT INTO copy_reviews(draft,candidate,sent,acknowledged)
+        &format!(
+            "INSERT INTO copy_reviews(draft,candidate,sent,acknowledged)
          SELECT o.id,?2,1,0 FROM outbox o
          WHERE o.state IN ('queued','sending','uncertain')
-           AND (o.id=?1 OR o.id IN (SELECT copy FROM draft_sources WHERE source=?1))
+           AND o.id IN ({})
            AND NOT EXISTS (
              SELECT 1 FROM attempt_content original JOIN attempt_content pending USING(content)
              WHERE original.internet_id=?2 AND pending.internet_id=o.internet_id
            )
          ON CONFLICT(draft,candidate) DO UPDATE SET sent=1,acknowledged=0",
+            senders::family("?1")
+        ),
         params![earlier.draft, earlier.internet_id],
     )?;
     db.execute(
@@ -194,25 +197,31 @@ pub(super) fn review_needed(db: &Connection, job: &Delivery) -> Result<Option<St
     if let Some(candidate) = unreviewed_send(db, &job.draft.id)? {
         return Ok(Some(candidate));
     }
-    let mut query = db.prepare_cached(
-        "SELECT a.internet_id,c.content FROM attempts a
+    let mut query = db.prepare_cached(&format!(
+        "SELECT a.internet_id,c.content,a.revision FROM attempts a
          LEFT JOIN attempt_content c USING(internet_id)
          LEFT JOIN copy_reviews v ON v.draft=?1 AND v.candidate=a.internet_id
-         WHERE (a.draft=?1 OR a.draft IN (SELECT source FROM draft_sources WHERE copy=?1))
-         AND a.revision<0 AND a.sent_at IS NOT NULL
+         WHERE a.draft IN ({})
+         AND a.sent_at IS NOT NULL
          AND NOT (coalesce(v.sent,0) AND coalesce(v.acknowledged,0))
          ORDER BY a.sent_at DESC,a.internet_id",
-    )?;
+        senders::family("?1")
+    ))?;
     let mut rows = query.query([&job.draft.id])?;
     let mut visible = None;
     let mut expected = None;
     while let Some(row) = rows.next()? {
         let actual: Option<String> = row.get(1)?;
         let id: String = row.get(0)?;
-        // The local lookup has released its claim before inserting the hit.
-        // Require the same review as a new feed event during that claim.
+        // Finding a child in Sent can confirm its own content and promote
+        // its revision. The parent still needs to compare that content with
+        // its own. Ignore other confirmed sends from before this claim.
+        let checked = job.missing_copies.iter().any(|copy| copy.internet_id == id);
+        if !checked && row.get::<_, i64>(2)? >= 0 {
+            continue;
+        }
         if actual.is_none()
-            || (job.missing_copies.iter().any(|copy| copy.internet_id == id)
+            || (checked
                 && actual.as_ref()
                     != Some(expected.get_or_insert_with(|| fingerprint::of(&job.draft))))
             || (!job.draft.bcc.is_empty()

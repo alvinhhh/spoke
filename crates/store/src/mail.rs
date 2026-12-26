@@ -155,6 +155,10 @@ pub(crate) fn insert(
             && mail.folder != "drafts"
             && (mail.internet_id.is_empty() || v.internet_id == mail.internet_id)
     });
+    // Even a message with an empty body may have had Auto-Submitted.
+    if placeholder && prior.is_some_and(|m| m.auto_submitted) {
+        mail.auto_submitted = true;
+    }
     if let Some(prior) =
         prior.filter(|v| !v.body.is_empty() && (placeholder || mail.body.is_empty()))
     {

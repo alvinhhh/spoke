@@ -69,7 +69,8 @@ const STATE: [&str; 7] = [
     "bccRecipients",
 ];
 /// Loaded only for a message whose content is unavailable.
-const ENVELOPE: &str = "id,subject,from,sender,toRecipients,ccRecipients,replyTo";
+const ENVELOPE: &str =
+    "id,subject,from,sender,toRecipients,ccRecipients,replyTo,internetMessageHeaders";
 const DRAFT: &str = "id,isDraft,changeKey,parentFolderId";
 const DRAFT_CONTENT: &str = "id,isDraft,changeKey,parentFolderId,conversationId,from,sender,replyTo,subject,body,toRecipients,ccRecipients,bccRecipients";
 /// Mail emptied from Deleted Items stays readable by ID in this hidden folder.
@@ -453,6 +454,18 @@ impl<T: Transport> Client<T> {
                 .next()
                 .unwrap_or_default(),
             subject: text(&v["subject"]),
+            auto_submitted: v["internetMessageHeaders"]
+                .as_array()
+                .is_some_and(|headers| {
+                    headers.iter().any(|h| {
+                        h["name"]
+                            .as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("Auto-Submitted"))
+                            && h["value"]
+                                .as_str()
+                                .is_some_and(|value| crate::mime::automatic(value.as_bytes()))
+                    })
+                }),
             ..Default::default()
         })
     }

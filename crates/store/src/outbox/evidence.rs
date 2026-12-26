@@ -357,7 +357,7 @@ pub(super) fn copy_sent(
         "UPDATE attempts SET tid=?1,sent_at=?2,confirmed=1 WHERE internet_id=?3",
         params![m.thread_id, m.at, a.internet_id],
     )?;
-    hold_copies(db, a)
+    hold_copies(db, &a.draft, &a.internet_id)
 }
 /// A cached message as the draft it was, to compare the two. `None` if parts of it are missing. Its
 /// files have their own table.
@@ -385,16 +385,19 @@ pub(super) fn content(db: &Connection, m: &Message) -> Result<Option<Draft>> {
     }))
 }
 
-fn hold_copies(db: &Connection, a: &Attempt) -> Result<()> {
-    // A late confirmation can overturn what was known when the user
-    // copied the draft. Hold a waiting copy for review, even after restart.
+pub(super) fn hold_copies(db: &Connection, draft: &str, internet_id: &str) -> Result<()> {
+    // Neither late confirmation nor withdrawing an uncertain send authorizes
+    // another queued copy to go out, even after restart.
     db.execute(
+        &format!(
             "UPDATE outbox SET state='failed' WHERE state='queued'
-             AND id IN (SELECT copy FROM draft_sources WHERE source=?1)
+             AND id<>?1 AND id IN ({})
              AND EXISTS(SELECT 1 FROM attempt_content original JOIN attempt_content pending USING(content)
                          WHERE original.internet_id=?2 AND pending.internet_id=outbox.internet_id)",
-            params![a.draft,a.internet_id],
-        )?;
+            senders::family("?1")
+        ),
+        params![draft, internet_id],
+    )?;
     Ok(())
 }
 
@@ -414,7 +417,7 @@ pub(super) fn deliver(
         "UPDATE attempts SET tid=?1,sent_at=?2,confirmed=?3,claim=NULL WHERE internet_id=?4",
         params![tid, at, copy.is_some() || a.confirmed, a.internet_id],
     )?;
-    hold_copies(db, a)?;
+    hold_copies(db, &a.draft, &a.internet_id)?;
     // No row matches when the user has taken the message back or queued a newer version.
     if db.execute(
         "UPDATE outbox SET state='submitted',payload='' WHERE internet_id=?1 AND state<>'submitted'",
@@ -529,6 +532,11 @@ fn reply_parent(db: &Connection, id: &str) -> Result<Option<Attempt>> {
 /// A reply comes from someone the message was sent to. Its headers name the message whatever the
 /// clocks say. Only a reply without any headers is matched by thread and time.
 fn answer(db: &Connection, m: &Message) -> Result<()> {
+    // Vacation notices often reference the original and use the recipient's
+    // address. Exclude them during both live ingest and out-of-order replay.
+    if m.auto_submitted {
+        return Ok(());
+    }
     let senders = address::addresses(&m.from);
     let intended = |people: &[String]| senders.iter().any(|s| people.contains(s));
     let headers = std::iter::once(&m.in_reply_to)

@@ -38,6 +38,7 @@ const RECIPIENTS: [&str; 3] = ["To", "Cc", "Bcc"];
 pub(super) struct Entity<'a> {
     pub headers: Headers<'static>,
     pub receipt_requested: bool,
+    pub auto_submitted: bool,
     body: &'a [u8],
 }
 
@@ -58,7 +59,7 @@ impl<'a> Entity<'a> {
 
     fn read(raw: &'a [u8], single: &[&[(&str, usize)]], lists: &[&str]) -> Result<Self> {
         let (head, body) = split(raw);
-        let (block, receipt_requested) = relevant(head, single, lists);
+        let (block, receipt_requested, auto_submitted) = relevant(head, single, lists);
         let headers = MessageParser::new()
             .parse_headers(&block)
             .ok_or(Error::Protocol)?
@@ -67,6 +68,7 @@ impl<'a> Entity<'a> {
             headers,
             body,
             receipt_requested,
+            auto_submitted,
         })
     }
 
@@ -123,7 +125,7 @@ fn split(raw: &[u8]) -> (&[u8], &[u8]) {
 
 /// Copies the wanted fields. Encoded words are costly to retry when malformed,
 /// so single fields are capped and recipients are read one at a time.
-fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> (Vec<u8>, bool) {
+fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> (Vec<u8>, bool, bool) {
     // The header reader returns nothing for an empty block.
     let mut block = b"MIME-Version: 1.0\r\n".to_vec();
     let mut add = |name: &str, value: &[u8], limit: usize| {
@@ -134,6 +136,7 @@ fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> (Vec<u8
     };
     let mut found: Vec<(&str, usize, &[u8])> = Vec::new();
     let mut receipt: Option<&[u8]> = None;
+    let mut automatic = false;
     let mut room = MAX_RECIPIENTS;
     let mut rest = head;
     while !rest.is_empty() {
@@ -147,7 +150,9 @@ fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> (Vec<u8
             continue;
         };
         let known = |wanted: &str| name.eq_ignore_ascii_case(wanted.as_bytes());
-        if !lists.is_empty() && known(RECEIPT) {
+        if !lists.is_empty() && known("Auto-Submitted") {
+            automatic |= super::automatic(value);
+        } else if !lists.is_empty() && known(RECEIPT) {
             // RFC 8098 allows one request in the message header. Never retain
             // a return address or treat the request as permission to reply.
             receipt = Some(if receipt.is_none() { value } else { b"" });
@@ -168,7 +173,7 @@ fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> (Vec<u8
     for (name, limit, value) in found {
         add(name, value, limit);
     }
-    (block, receipt.is_some_and(valid_request))
+    (block, receipt.is_some_and(valid_request), automatic)
 }
 
 fn valid_request(value: &[u8]) -> bool {

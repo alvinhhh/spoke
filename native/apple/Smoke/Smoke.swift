@@ -24,6 +24,16 @@ import Foundation
         precondition(Set(all.rows.map(\.id)).count == all.rows.count)
         let messages: [MailMessage] = try await engine!.call(.init(op: "thread", accountId: id.accountId, threadId: id.threadId))
         precondition(messages.last!.body.contains("650"))
+        let older: MailPage = try await engine!.call(.init(op: "list", query: "800"))
+        guard let row = older.rows.first, row.id == id, let match = row.searchMatch,
+              let original = messages.first, match.earlierMessage(in: messages, for: id) == original.id,
+              let amount = match.bodyHit(in: original, for: id) else {
+            preconditionFailure("Missing earlier search result")
+        }
+        precondition(match.text.hasPrefix("The first estimate for 400 copies of Field Notes is USD 800."))
+        precondition((original.body as NSString).substring(with: amount) == "800")
+        precondition(!match.text.contains("650") && row.preview.contains("650"))
+        precondition(match.bodyHit(in: messages.last!, for: id) == nil)
         let found: MailPage = try await engine!.call(.init(op: "list", query: "filing renewal"))
         precondition(found.rows.first?.id == MailKey(accountId: "personal", threadId: "renewal"))
         let receipt: MailReceipt = try await engine!.call(.init(op: "mutate", keys: [id], action: .archive), lane: .write)

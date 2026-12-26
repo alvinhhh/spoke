@@ -825,7 +825,9 @@ fn passage_keeps_words_intact_and_handles_nulls_and_a_split_utf8_tail() {
         .unwrap();
     let hit = page.rows[0].search_match.as_ref().unwrap();
     assert!(!hit.text.contains('\0'));
-    assert!(!hit.text.contains("…timate"));
-    assert!(hit.text.contains("USD 800"));
+    assert_eq!(
+        hit.text,
+        "The first estimate for 400 copies of Field Notes is USD 800."
+    );
     assert_eq!(hit.highlights.len(), 1);
 }

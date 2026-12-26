@@ -305,22 +305,47 @@ impl<'db> Matcher<'db> {
     }
 }
 
+// Keep the beginning of a nearby sentence. "The first estimate for ..."
+// can change the meaning of an amount shown beside the current subject.
+// Bound the look-behind even for a mail body consisting of one long word.
+fn passage_start(text: &str, first: usize) -> (usize, bool) {
+    let mut units = 0;
+    let mut fallback = first;
+    let mut after_space = false;
+    for (i, ch) in text[..first].char_indices().rev() {
+        if matches!(
+            ch,
+            '\n' | '\r' | '\0' | '\u{2028}' | '\u{2029}' | '。' | '！' | '？'
+        ) || (after_space && matches!(ch, '.' | '!' | '?'))
+        {
+            return (i + ch.len_utf8(), false);
+        }
+        units += ch.len_utf16();
+        if units > 64 {
+            break;
+        }
+        if units <= 44 {
+            fallback = i;
+        }
+        after_space = ch.is_whitespace();
+        if i == 0 {
+            return (0, false);
+        }
+    }
+    if text[..fallback].ends_with(char::is_alphanumeric)
+        && text[fallback..].starts_with(char::is_alphanumeric)
+        && let Some(space) = text[fallback..first].find(char::is_whitespace)
+    {
+        fallback += space;
+    }
+    (fallback, fallback != 0)
+}
+
 fn passage(text: &str, hits: &[Range<usize>]) -> (String, Vec<MatchRange>) {
     let first = hits.first().map_or(0, |hit| hit.start);
-    let mut from = text[..first]
-        .char_indices()
-        .rev()
-        .nth(43)
-        .map_or(0, |(i, _)| i);
-    if from > 0
-        && text[..from].ends_with(char::is_alphanumeric)
-        && text[from..].starts_with(char::is_alphanumeric)
-        && let Some(space) = text[from..first].find(char::is_whitespace)
-    {
-        from += space;
-    }
+    let (from, clipped) = passage_start(text, first);
     let mut display = String::new();
-    if from != 0 {
+    if clipped {
         display.push('…');
     }
     let mut units = display.encode_utf16().count();
@@ -343,7 +368,7 @@ fn passage(text: &str, hits: &[Range<usize>]) -> (String, Vec<MatchRange>) {
             || ch.is_control()
             || matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
         {
-            space = units > usize::from(from != 0);
+            space = units > usize::from(clipped);
             continue;
         }
         if units + usize::from(space) + ch.len_utf16() >= MAX_UNITS {
@@ -374,4 +399,38 @@ fn passage(text: &str, hits: &[Range<usize>]) -> (String, Vec<MatchRange>) {
         });
     }
     (display, highlights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_sentence_keeps_context_and_utf16_positions() {
+        for (prefix, expected) in [
+            ("Hi Alex,\r\n\r\n", "The first offer was €6.50 per box — "),
+            (
+                "We ordered paper.  ",
+                "The first offer was €6.50 per box — ",
+            ),
+            ("先月。", "🪷 新しい金額は "),
+        ] {
+            let text = format!("{prefix}{expected}800 units.");
+            let start = text.find("800").unwrap();
+            let (excerpt, hits) = passage(&text, std::slice::from_ref(&(start..start + 3)));
+            assert_eq!(excerpt, format!("{expected}800 units."));
+            assert_eq!(hits[0].start, expected.encode_utf16().count());
+            assert_eq!(hits[0].length, 3);
+        }
+    }
+
+    #[test]
+    fn no_nearby_sentence_still_leaves_room_for_the_search_term() {
+        let text = format!("{}verylongword needle", "🪷 ".repeat(1000));
+        let first = text.find("needle").unwrap();
+        let (excerpt, hits) = passage(&text, std::slice::from_ref(&(first..text.len())));
+        assert!(excerpt.starts_with('…'));
+        assert!(excerpt.ends_with("verylongword needle"));
+        assert!(hits[0].start <= 45);
+    }
 }

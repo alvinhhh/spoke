@@ -379,7 +379,8 @@ fn search_shows_the_earlier_estimate_but_reply_stays_on_the_correction() {
     assert_eq!(context["earlier"], true);
     assert_eq!(context["field"], "body");
     let text = context["text"].as_str().unwrap();
-    assert!(text.contains("USD 800") && !text.contains("650"));
+    assert!(text.starts_with("The first estimate for 400 copies of Field Notes is USD 800."));
+    assert!(!text.contains("650"));
     assert!(context["at"].as_i64().unwrap() < latest["at"].as_i64().unwrap());
     let start = context["highlights"][0]["start"].as_u64().unwrap() as usize;
     assert_eq!(context["highlights"][0]["length"], 3);

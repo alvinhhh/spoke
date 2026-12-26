@@ -1,8 +1,13 @@
 import SwiftUI
 
-enum ReplyReading: String, Identifiable {
-    case original, conversation
+enum ReplyReading: Hashable, Identifiable {
+    case original, conversation, earlier(ReplyBoundary)
     var id: Self { self }
+
+    var before: ReplyBoundary? {
+        if case let .earlier(boundary) = self { return boundary }
+        return nil
+    }
 }
 
 struct ReplyBoundary: Hashable, Sendable {
@@ -96,8 +101,8 @@ struct ReplyReader: View {
         SheetFrame(mode == .original ? "Original message" : "Conversation", done: { dismiss() }) {
             switch mode {
             case .original: original
-            case .conversation:
-                ReplyConversation(session: session)
+            case .conversation, .earlier:
+                ReplyConversation(session: session, before: mode.before)
                     .safeAreaInset(edge: .top, spacing: 0) {
                         HStack {
                             Button("Show original") { mode = .original }
@@ -187,6 +192,11 @@ private struct ReplyConversation: View {
     @State private var version: UInt64?
     @State private var path: [ReplyBoundary] = []
     @State private var attempt = 0
+
+    init(session: EditorSession, before: ReplyBoundary?) {
+        self.session = session
+        _path = State(initialValue: before.map { [$0] } ?? [])
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -280,3 +290,142 @@ private struct ReplyConversation: View {
         attempt += 1
     }
 }
+
+#if os(iOS)
+/// A single received text file. The version refers to the cached attachment, never a local path.
+struct ReceivedPreview: Hashable, Sendable, Identifiable, CustomStringConvertible {
+    let key: MailKey
+    let message, version, name: String
+    var id: Self { self }
+    var description: String { "ReceivedPreview(<redacted>)" }
+}
+
+/// This sits below the editable body and stays out of the outgoing message.
+struct ReplyExcerpt: View {
+    let target: ReplyTarget
+    let open: () -> Void
+    let review: (() -> Void)?
+    let availableHeight: CGFloat
+
+    @Environment(EditorSession.self) private var session: EditorSession?
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.locale) private var locale
+    @State private var preview: ReceivedPreview?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: open) {
+                VStack(alignment: .leading, spacing: 5) {
+                    let layout = typeSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+                        : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+                    layout {
+                        Text(verbatim: "Message from \u{2068}\(target.sender)\u{2069}")
+                            .fontWeight(.medium).foregroundStyle(MailColor.ink)
+                            .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 6) {
+                            Text(verbatim: target.time(locale)).monospacedDigit()
+                            Image(systemName: "chevron.forward").imageScale(.small).accessibilityHidden(true)
+                        }.layoutPriority(1)
+                    }
+                    if !target.excerpt.isEmpty {
+                        Text(verbatim: target.excerpt)
+                            .font(.subheadline)
+                            .lineLimit(typeSize.isAccessibilitySize ? 2 : (availableHeight < 540 ? 3 : 6))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .foregroundStyle(MailColor.read)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("compose.source")
+            .accessibilityHint("Show the message this draft replies to")
+            if target.attachmentCount > 0 || target.newer > 0 || target.earlier > 0 {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) { references }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 0) { references }
+                }
+                .fontWeight(.medium)
+                .foregroundStyle(MailColor.ink)
+            }
+        }
+        .buttonStyle(.plain)
+        .font(.footnote)
+        .multilineTextAlignment(.leading)
+        .padding(.leading, 12)
+        .overlay(alignment: .leading) { Rectangle().fill(MailColor.secondary.opacity(0.5)).frame(width: 2) }
+        .fixedSize(horizontal: false, vertical: true)
+        .sheet(item: $preview) { file in
+            if let session { ReceivedPreviewSheet(file: file, session: session) }
+        }
+    }
+
+    @ViewBuilder private var references: some View {
+        if target.attachmentCount > 0 {
+            let name = target.attachmentName ?? (target.attachmentCount == 1 ? "1 attachment" : "\(target.attachmentCount) attachments")
+            let file = session == nil ? nil : target.preview
+            Button {
+                if let file { preview = file } else { open() }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: file == nil ? "paperclip" : "doc.text.magnifyingglass")
+                    Text(verbatim: name).lineLimit(2).truncationMode(.middle)
+                }
+                .frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel(Text(verbatim: (file == nil ? "Show " : "Preview ") + name))
+            .accessibilityIdentifier("compose.receivedFile")
+        }
+        if let review, target.newer > 0 || target.earlier > 0 {
+            let label = target.newer > 0
+                ? (target.newer == 1 ? "1 newer message" : "\(target.newer) newer messages")
+                : (target.earlier == 1 ? "1 earlier message" : "\(target.earlier) earlier messages")
+            Button {
+                if let session, target.newer == 0, session.replyTarget == target {
+                    session.reading = .earlier(target.boundary)
+                } else { review() }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: target.newer > 0 ? "arrow.up.message" : "clock.arrow.circlepath")
+                    Text(verbatim: label)
+                }
+                .frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityHint("Review conversation")
+            .accessibilityIdentifier("compose.related")
+        }
+    }
+}
+
+private struct ReceivedPreviewSheet: View {
+    let file: ReceivedPreview
+    let session: EditorSession
+    @State private var text: String?
+    @State private var failed = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Group {
+            if let text, session.replyTarget?.preview == file {
+                TextAttachmentPreview(filename: file.name, text: text)
+            } else {
+                SheetFrame(file.name, done: { dismiss() }) {
+                    if failed || session.replyTarget?.preview != file {
+                        Text("Can’t preview this file. Open the original message to check the attachment.")
+                            .padding()
+                    } else {
+                        ProgressView("Opening attachment…")
+                    }
+                }
+            }
+        }
+        .task(id: file) {
+            do { text = try await session.previewReceived(file) }
+            catch { if !Task.isCancelled { failed = true } }
+        }
+    }
+}
+#endif

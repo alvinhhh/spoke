@@ -212,6 +212,8 @@ internal static class LibraryTests
         var latest = (await store.Mail.Thread(Quote)).Last(m => m.Folder != "drafts");
         var original = await store.Mail.ReplySource(Quote, draft.Id);
         That(original.Newer == 0 && original.Message.Id == latest.Id && original.Message.Body == latest.Body, "A reply that isn't saved yet has its original");
+        That(original.Earlier > 0 && original.Message.Body.Contains("650") && original.ConversationLabel == $"Conversation · {original.Earlier} earlier",
+            "The corrected quote points back to the earlier estimate");
         var part = original.Message.FileAt(0);
         That(part is { Bytes: > 0 } && part == latest.FileAt(0) && original.Message.Attachments[0].Data == "",
             "The original has file references but no file contents");

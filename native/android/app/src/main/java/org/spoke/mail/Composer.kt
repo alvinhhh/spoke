@@ -42,6 +42,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -89,7 +90,11 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
 }
 
 @Composable internal fun Composer(vm: Mailbox, editor: Editor, messages: SnackbarHostState, modifier: Modifier = Modifier) =
-    ComposerSelection { ComposerPage(vm, editor, messages, modifier) }
+    ComposerSelection {
+        BoxWithConstraints(modifier, propagateMinConstraints = true) {
+            ComposerPage(vm, editor, messages, maxWidth)
+        }
+    }
 
 @Composable private fun ComposerSelection(content: @Composable () -> Unit) {
     val accent = LocalPalette.current.unread
@@ -98,7 +103,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun ComposerPage(vm: Mailbox, editor: Editor, messages: SnackbarHostState, modifier: Modifier) {
+@Composable private fun ComposerPage(vm: Mailbox, editor: Editor, messages: SnackbarHostState, width: Dp) {
     val draft = editor.draft
     val clock = rememberClock()
     val scroll = rememberScrollState()
@@ -125,12 +130,19 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         if (editor.saved && editor.from.isNotEmpty() && vm.trouble(draft.accountId, draft.id) == null) "Draft saved" else null)
         .joinToString(" · ")
     if (inserting) {
-        Snippets(editor.engine, draft.accountId, modifier, { inserting = false }) { text ->
+        Snippets(editor.engine, draft.accountId, Modifier, { inserting = false }) { text ->
             if (vm.editor === editor && editor.draft.body == body.text) update(insertSnippet(body, text))
         }
         return
     }
-    Scaffold(modifier.imePadding(), topBar = {
+    val suggestion = if (draft.threadId == null) "Suggest text" else "Suggest reply"
+    val delivery = if (vm.sample) "Simulate send" else if (draft.sendAt != null) "Schedule" else "Send"
+    val attachBelow = editor.assist == Assist.Closed && editor.pairedWriter == null &&
+        editor.writer == null && editor.deviceWriter == null && measureAttachmentSpace(width, suggestion, delivery)
+    @Composable fun Attach() {
+        Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
+    }
+    Scaffold(Modifier.imePadding(), topBar = {
         Bar(scroll.canScrollBackward) {
             TopAppBar(navigationIcon = {
                 Action(Icons.Outlined.Close, if (editor.recoveryPending) "Close" else "Save and close",
@@ -138,7 +150,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             }, title = {
                 Sender(editor, senderDetail)
             }, actions = {
-                Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
+                if (!attachBelow) Attach()
                 Overflow(listOfNotNull(
                     if (draft.threadId != null) Item("Review conversation") { reading = ReplyView.Conversation } else null,
                     if (draft.threadId != null) Item("Show original") { reading = ReplyView.Original } else null,
@@ -159,7 +171,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             })
         }
     }, bottomBar = {
-        ComposerActions(vm, editor) {
+        ComposerActions(vm, editor, suggestion, delivery, { if (attachBelow) Attach() }) {
             val missing = vm.trouble(draft.accountId, draft.id) == "missing"
             val found = draft.cautions() + listOfNotNull(vm.earlier(draft)?.let {
                 "${if (it.unchanged) "This message" else "An earlier version"} was already sent ${clock.full(it.sentAt)}."
@@ -204,7 +216,9 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             if (comparison != null) Text("Current draft", Modifier.padding(start = Edge, top = 12.dp),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Body(editor, body, enabled, comparison?.draft, ::update)
-            if (draft.threadId != null) Latest(editor.latest, clock, vm.minute, enabled) { reading = ReplyView.Conversation }
+            if (draft.threadId != null) Latest(editor.latest, editor.conversationAction, clock, vm.minute, enabled) {
+                reading = ReplyView.Conversation
+            }
         }
     }
 
@@ -531,9 +545,9 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
  * What the thread says now, to read while writing. It is not sent along, so it stays outside the message field.
  * The line beside it sets it apart from the signature above.
  */
-@Composable private fun Latest(message: Message?, clock: Clock, now: Long, enabled: Boolean, open: () -> Unit) {
+@Composable private fun Latest(message: Message?, action: String, clock: Clock, now: Long, enabled: Boolean, open: () -> Unit) {
     if (message == null) {
-        TextButton(onClick = open, enabled = enabled, modifier = Modifier.padding(start = Edge - 12.dp)) { Text("Review conversation") }
+        TextButton(onClick = open, enabled = enabled, modifier = Modifier.padding(start = Edge - 12.dp)) { Text(action) }
         return
     }
     val text = remember(message.body) { splitQuote(message.body).first }
@@ -549,7 +563,11 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Heading("Latest message: ${message.byline(clock, now)}", Modifier.weight(1f))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Heading("Latest message: ${message.byline(clock, now)}")
+                Text(action, style = MaterialTheme.typography.labelLarge,
+                    color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null,
                 tint = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
         }
@@ -570,8 +588,28 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
     HorizontalDivider(Modifier.padding(horizontal = Edge))
 }
 
+private fun PaddingValues.horizontal() = calculateLeftPadding(LayoutDirection.Ltr) + calculateRightPadding(LayoutDirection.Ltr)
+
+@Composable private fun measureAttachmentSpace(width: Dp, suggestion: String, delivery: String): Boolean {
+    val measurer = rememberTextMeasurer()
+    val style = MaterialTheme.typography.labelLarge
+    val density = LocalDensity.current
+    fun label(text: String) = with(density) { measurer.measure(text, style, softWrap = false).size.width.toDp() }
+    val available = width - WindowInsets.navigationBars.asPaddingValues().horizontal()
+    return attachmentFits(available, label(suggestion), label(delivery))
+}
+
+/** Keep Attach in the top bar if it would push Send onto another line. */
+internal fun attachmentFits(available: Dp, suggestion: Dp, delivery: Dp): Boolean {
+    fun button(label: Dp, padding: PaddingValues) = (label + padding.horizontal()).coerceAtLeast(ButtonDefaults.MinWidth)
+    // ActionBar's 12 dp insets plus MainButton's extra insets total two page margins.
+    return available >= Edge * 2 + 48.dp + 8.dp +
+        button(suggestion, ButtonDefaults.TextButtonContentPadding) + button(delivery, ButtonDefaults.ContentPadding)
+}
+
 /** One filled button at a time: whatever moves this message forward. */
-@Composable private fun ComposerActions(vm: Mailbox, editor: Editor, send: () -> Unit) {
+@Composable private fun ComposerActions(vm: Mailbox, editor: Editor, suggestion: String, delivery: String,
+                                        attach: @Composable () -> Unit, send: () -> Unit) {
     editor.pairedWriter?.let {
         PairingBar(it, editor::stopWriting)
         return
@@ -592,11 +630,13 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
     ActionBar(Arrangement.SpaceBetween) {
         when (editor.assist) {
             Assist.Closed -> {
-                TextButton(enabled = editor.canStartWriting, onClick = {
-                    if (account.id in vm.assisted) editor.ask() else allow = true
-                }) { Text(if (editor.draft.threadId == null) "Suggest text" else "Suggest reply") }
-                MainButton(if (vm.sample) "Simulate send" else if (editor.draft.sendAt != null) "Schedule" else "Send", edge,
-                    editor.canStartWriting && !editor.tracking.loading, send)
+                HStack(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    attach()
+                    TextButton(enabled = editor.canStartWriting, onClick = {
+                        if (account.id in vm.assisted) editor.ask() else allow = true
+                    }) { Text(suggestion) }
+                }
+                MainButton(delivery, edge, editor.canStartWriting && !editor.tracking.loading, send)
             }
             Assist.Asking -> {
                 TextButton(onClick = editor::dismiss) { Text("Cancel") }

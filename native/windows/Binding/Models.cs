@@ -128,14 +128,35 @@ public sealed record ReplyWarning(bool Outbox, string Text)
         _ => throw new MailException("native")
     };
 }
-// The message a reply answers, and how many arrived in its conversation since. Both have to be there, so that a missing count
-// is not taken for none.
-public sealed record ReplySource([property: JsonRequired] Message Message, [property: JsonRequired] int Newer)
+// Older engines supply only the original and the required newer count.
+public sealed record ReplySource([property: JsonRequired] Message Message, [property: JsonRequired] int Newer, int Earlier = 0)
 {
     [JsonIgnore] public string NewerNotice => Newer switch
     {
         <= 0 => "", 1 => "1 newer message in this conversation", _ => $"{Newer} newer messages in this conversation"
     };
+    [JsonIgnore] public string ConversationLabel => (Earlier, Newer) switch
+    {
+        (> 0, > 0) => $"Conversation · {Earlier} earlier, {Newer} newer",
+        (> 0, _) => $"Conversation · {Earlier} earlier",
+        (_, > 0) => $"Conversation · {Newer} newer",
+        _ => "Conversation"
+    };
+    [JsonIgnore] public string ConversationHelp
+    {
+        get
+        {
+            static string Count(int count, string when) => $"{count} {when} " + (count == 1 ? "message" : "messages");
+            var counts = (Earlier, Newer) switch
+            {
+                (> 0, > 0) => $"{Count(Earlier, "earlier")} and {Count(Newer, "newer")}. ",
+                (> 0, _) => Count(Earlier, "earlier") + ". ",
+                (_, > 0) => Count(Newer, "newer") + ". ",
+                _ => ""
+            };
+            return counts + "Opens the conversation, newest first.";
+        }
+    }
 }
 // Some stored messages of a reply's conversation, newest first. Both have to be there, so that older messages are never left out silently.
 public sealed record ConversationPage([property: JsonRequired] Message[] Messages, [property: JsonRequired] bool More)

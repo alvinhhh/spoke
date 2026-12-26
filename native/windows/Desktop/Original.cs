@@ -35,20 +35,50 @@ internal sealed partial class Workspace
         return Task.CompletedTask;
     }
 
-    // Reads the exact message the draft answers, which need not be the newest. Reading it again changes only what differs,
-    // so a selection and the scroll position stay.
+    private void ClearSourceCounts(Editing open)
+    {
+        open.SourceLookup++;
+        open.NameConversation(null);
+        if (open.Answered is { Message: not null, Notice: var note } && note.Text.Length > 0) SetNote(note, "");
+    }
+
     private async Task ShowAnswered(Editing open)
     {
         if (composer != open || open.Session.Current is not { ThreadId: string thread } draft) return;
+        try { await ReadOriginal(open, mail, new(draft.AccountId, thread), draft.Id, default); }
+        // Keep the existing message. The dialog reports the problem to whoever asks for more.
+        catch (MailException) { }
+    }
+
+    // The dialog and the inline preview can look up the same draft concurrently.
+    // Only the latest lookup may change the counts or the message above the draft.
+    private async Task<(ReplySource? Original, string Missing)> ReadOriginal(Editing open, Mail store, ThreadKey key,
+        string draftId, CancellationToken ct)
+    {
+        long lookup = ++open.SourceLookup;
+        bool Current() => !closing && store == mail && composer == open && lookup == open.SourceLookup &&
+            open.Session.Current is var now && now.Id == draftId && now.AccountId == key.AccountId && now.ThreadId == key.ThreadId;
         ReplySource? original = null;
         var missing = "";
-        try { original = await mail.ReplySource(new(draft.AccountId, thread), draft.Id); }
+        try { original = await store.ReplySource(key, draftId, ct); }
         // No other message may stand in for it.
         catch (MailException e) when (e.Code is "originalGone" or "originalChanged") { missing = e.Message; }
-        // What is there stays. The dialog reports the problem to whoever asks for more.
-        catch (MailException) { return; }
-        if (composer != open || open.Session.Current is var now && (now.Id != draft.Id || now.ThreadId != thread)) return;
+        catch
+        {
+            if (Current()) ClearSourceCounts(open);
+            throw;
+        }
+        if (Current())
+        {
+            open.NameConversation(original);
+            DisplayAnswered(open, original, missing);
+        }
+        return (original, missing);
+    }
 
+    // Change only what differs, so a selection and the scroll position stay.
+    private void DisplayAnswered(Editing open, ReplySource? original, string missing)
+    {
         var message = original?.Message;
         var notice = original?.NewerNotice ?? missing;
         if (open.Answered is Answered before && (before.Message is Message old && message != null ? Same(old, message) : before.Message == message))
@@ -127,11 +157,7 @@ internal sealed partial class Workspace
             open.Session.Current is var now && now.Id == draft.Id && now.AccountId == key.AccountId && now.ThreadId == key.ThreadId;
         try
         {
-            ReplySource? original = null;
-            var missing = "";
-            try { original = await store.ReplySource(key, draft.Id, source.Token); }
-            // An older version may not have stored which message was answered. No other message may stand in for it.
-            catch (MailException e) when (e.Code is "originalGone" or "originalChanged") { missing = e.Message; }
+            var (original, missing) = await ReadOriginal(open, store, key, draft.Id, source.Token);
             if (!Current() || dialog != null) return;
 
             using var reads = CancellationTokenSource.CreateLinkedTokenSource(source.Token);

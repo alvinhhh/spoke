@@ -7,17 +7,31 @@ struct ReplyTarget: Equatable, Sendable, CustomStringConvertible {
     let key: MailKey
     let newer: Int
     #if os(iOS)
+    let earlier: Int
+    let boundary: ReplyBoundary
     let excerpt: String
+    let attachmentCount: Int
+    let attachmentName: String?
+    let preview: ReceivedPreview?
     #endif
     let sender: String
     /// Nil when it is already shown as the sender.
     let address: String?
     let date: Date
 
-    init?(_ message: MailMessage, newer: Int = 0) {
+    init?(_ message: MailMessage, newer: Int = 0, earlier: Int = 0) {
         self.key = MailKey(accountId: message.accountId, threadId: message.threadId)
         self.newer = newer
         #if os(iOS)
+        self.earlier = earlier
+        boundary = ReplyBoundary(message)
+        attachmentCount = message.attachments.count
+        attachmentName = attachmentCount == 1 ? Self.line(message.attachments[0].name) : nil
+        if let name = attachmentName, let file = message.file(at: 0), file.canPreviewText == true {
+            preview = ReceivedPreview(key: key, message: message.id, version: file.version, name: name)
+        } else {
+            preview = nil
+        }
         let part = String(message.body.unicodeScalars.prefix(512))
         let quote = part.visibleText.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         excerpt = String(quote.prefix(240))
@@ -153,13 +167,27 @@ final class EditorSession: Identifiable {
         do {
             let result = try await readOriginal()
             // A read that began before a change must not replace a later one.
-            if version == replyVersion { showTarget(ReplyTarget(result.message, newer: result.newer)) }
+            if version == replyVersion { showTarget(ReplyTarget(result.message, newer: result.newer, earlier: result.earlier)) }
             return result
         } catch {
             if version == replyVersion, !Task.isCancelled, !(error is CancellationError) { showTarget(nil) }
             throw error
         }
     }
+
+    #if os(iOS)
+    // This is a reference to the received file. No bytes enter the editable draft.
+    func previewReceived(_ file: ReceivedPreview) async throws -> String {
+        let version = replyVersion
+        guard replyTarget?.preview == file else { throw MailFailure(code: "conflict") }
+        let result: AttachmentPreview = try await engine.call(
+            .init(op: "previewAttachment", accountId: file.key.accountId, messageId: file.message,
+                  index: 0, fileVersion: file.version), lane: .read)
+        try Task.checkCancellation()
+        guard replyVersion == version, replyTarget?.preview == file else { throw MailFailure(code: "conflict") }
+        return result.text
+    }
+    #endif
 
     private func showTarget(_ target: ReplyTarget?) {
         if pinnedTarget != target { pinnedTarget = target }
@@ -894,6 +922,9 @@ struct ComposeHost: View {
                             discard: { _ in session.finish(discard: true, in: workspace) },
                             openSource: session.showSource))
                 .id(session.id)
+                #if os(iOS)
+                .environment(session)
+                #endif
         }
         .disabled(session.busy)
         .environment(\.composeDelivery, ComposeDelivery(

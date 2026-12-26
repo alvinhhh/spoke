@@ -227,6 +227,50 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testReplyReferencesStayOnTheReceivingAccountAndOutsideTheDraft() async throws {
+        try await withInbox { mail, _ in
+            let editor = try await reply(to: quote, in: mail)
+            let saved = editor.draft
+            let original = try await editor.original()
+            let source = try XCTUnwrap(editor.replyTarget)
+            XCTAssertTrue(source.excerpt.contains("Friday?"))
+            XCTAssertEqual(source.earlier, 1)
+            XCTAssertEqual(source.newer, 0)
+            XCTAssertEqual(source.boundary, ReplyBoundary(original.message))
+            let route = ReplyReading.earlier(source.boundary)
+            let page = try await editor.conversation(before: route.before)
+            XCTAssertEqual(page.messages.map(\.id), ["q1"])
+            XCTAssertTrue(page.messages[0].body.contains("USD 800"))
+            let file = try XCTUnwrap(source.preview)
+            XCTAssertEqual(file.name, "print-quote.txt")
+            XCTAssertFalse(String(describing: file).contains("print-quote"))
+            let text = try await editor.previewReceived(file)
+            XCTAssertEqual(text.trimmingCharacters(in: .whitespacesAndNewlines), "400 copies — USD 650")
+            for other in [
+                ReceivedPreview(key: weekend, message: file.message, version: file.version, name: file.name),
+                ReceivedPreview(key: file.key, message: "q1", version: file.version, name: file.name),
+                ReceivedPreview(key: file.key, message: file.message, version: "changed", name: file.name)
+            ] {
+                do {
+                    _ = try await editor.previewReceived(other)
+                    XCTFail("Opened an attachment outside the verified reply")
+                } catch let error as MailFailure {
+                    XCTAssertEqual(error.code, "conflict")
+                }
+            }
+            XCTAssertEqual(editor.draft, saved)
+            for size in [DynamicTypeSize.large, .accessibility3] {
+                let passage = ReplyExcerpt(target: source, open: {}, review: {}, availableHeight: 610)
+                    .environment(editor)
+                    .environment(\.dynamicTypeSize, size)
+                let host = UIHostingController(rootView: passage)
+                let fit = host.sizeThatFits(in: CGSize(width: 262, height: 3000))
+                XCTAssertLessThanOrEqual(fit.width, 263)
+                XCTAssertGreaterThan(fit.height, 88)
+            }
+        }
+    }
+
     func testOnlyTheLastLocallyCheckedEditCanReplaceAReply() async throws {
         try await withInbox { mail, _ in
             try await mail.setLocal(true, for: "work")

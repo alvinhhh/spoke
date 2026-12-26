@@ -114,6 +114,7 @@ internal class Editor(
 
     /** The newest mail in the draft's thread, to read while writing. A reply can answer an earlier one. */
     var latest by mutableStateOf<Message?>(null); private set
+    var conversationAction by mutableStateOf("Review conversation"); private set
 
     private suspend fun <T> readReply(read: suspend (ThreadKey, String) -> T): T {
         val basis = draft
@@ -564,18 +565,26 @@ internal class Editor(
     suspend fun threadChanged() {
         val key = draft.key ?: return
         fun received(messages: List<Message>) = messages.filter { it.folder != "drafts" }
-        fun content(messages: List<Message>) = received(messages).map { listOf(it.id, it.from, it.subject, it.body) }
-        val now = try { engine.thread(key) } catch (_: MailError) { emptyList() }
-        val revisions = received(now).map { it.id to it.revision }
+        fun content(messages: List<Message>) = messages.map { listOf(it.id, it.from, it.subject, it.body) }
+        val now = try { received(engine.thread(key)) } catch (_: MailError) { emptyList() }
+        val revisions = now.map { it.id to it.revision }
         if (threadRevisions != null && revisions != threadRevisions) {
             writer?.changed()
             deviceWriter?.changed()
             pairedWriter?.changed()
         }
         threadRevisions = revisions
-        latest = received(now).lastOrNull()
+        latest = now.lastOrNull()
+        // This window can omit older mail. Only advertise what we have seen.
+        val files = now.any { it.attachments.isNotEmpty() }
+        conversationAction = when {
+            now.size > 1 && files -> "View earlier messages and attachments"
+            now.size > 1 -> "View earlier messages"
+            files -> "View message and attachments"
+            else -> "Review conversation"
+        }
         val current = review ?: return
-        if (content(now) != content(current.thread) && current.stale == null) current.stale = "This thread has changed."
+        if (content(now) != content(received(current.thread)) && current.stale == null) current.stale = "This thread has changed."
     }
 
     /** Puts the reviewed text in the draft. The engine checks it and stores the result in one step. */

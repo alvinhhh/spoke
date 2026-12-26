@@ -15,10 +15,11 @@ internal sealed partial class Workspace
 {
     private sealed record Editing(DraftSession Session, Account Account, Entry? Origin, ScrollViewer Pane, Grid Layout, TextBox Body,
         StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote,
-        Border Space, Action<bool> NameOriginal, TextBlock State)
+        Border Space, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, TextBlock State)
     {
         // The message above the draft, whether the window has room for it, and whether someone hid it.
         public Answered? Answered { get; set; }
+        public long SourceLookup { get; set; }
         public bool Fits { get; set; }
         public bool Hidden { get; set; }
         public bool Placed { get; set; }
@@ -230,16 +231,43 @@ internal sealed partial class Workspace
         original.Content = Theme.Icon("");
         var conversation = Action("Conversation", ShowConversation, quiet: true);
         Name(conversation, "Show conversation", "");
-        var sources = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Visibility = Shown(draft.ThreadId != null) };
-        sources.Children.Add(conversation);
-        sources.Children.Add(original);
+        var conversationText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13 };
+        conversation.Content = conversationText;
+        void NameConversation(ReplySource? source)
+        {
+            var label = source?.ConversationLabel ?? "Conversation";
+            if (conversationText.Text == label) return;
+            conversationText.Text = label;
+            var help = source?.ConversationHelp ?? "Opens the conversation, newest first.";
+            AutomationProperties.SetHelpText(conversation, help);
+            ToolTipService.SetToolTip(conversation, help);
+        }
+        NameConversation(null);
+        var sources = new Grid { ColumnSpacing = 2, Visibility = Shown(draft.ThreadId != null) };
+        sources.ColumnDefinitions.Add(new());
+        sources.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        Place(sources, conversation, 0);
+        Place(sources, original, 0, 1);
         var topic = new Grid { ColumnSpacing = 8 };
+        topic.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        topic.RowDefinitions.Add(new() { Height = GridLength.Auto });
         topic.ColumnDefinitions.Add(new());
         topic.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         form.Children.Remove(subject);
         Place(topic, subject, 0);
         Place(topic, sources, 0, 1);
         Place(form, topic, 5, 1, 2);
+        // Reserve space for the subject and the original toggle even with long counts or larger text.
+        topic.SizeChanged += (_, e) =>
+        {
+            bool below = e.NewSize.Width / display.TextScaleFactor < 500;
+            Grid.SetColumnSpan(subject, below ? 2 : 1);
+            Grid.SetRow(sources, below ? 1 : 0);
+            Grid.SetColumn(sources, below ? 0 : 1);
+            Grid.SetColumnSpan(sources, below ? 2 : 1);
+            sources.MaxWidth = below ? e.NewSize.Width : e.NewSize.Width * 0.6;
+            subjectName.VerticalAlignment = below && sources.Visibility == Visibility.Visible ? VerticalAlignment.Top : VerticalAlignment.Center;
+        };
         // Always as tall as the free space, also while the text is limited to less.
         var space = new Border();
         Place(form, space, 6, 0, 3);
@@ -316,7 +344,6 @@ internal sealed partial class Workspace
             {
                 narrow = !narrow;
                 sendKeys.Visibility = Shown(!narrow);
-                conversation.Content = narrow ? Theme.Icon("") : "Conversation";
             }
             if (small != (copies.Content is FontIcon)) copies.Content = small ? Theme.Icon("") : "Cc, Bcc";
             PlaceAddresses();
@@ -411,6 +438,7 @@ internal sealed partial class Workspace
         session.Copied += () =>
         {
             if (composer?.Session != session) return;
+            ClearSourceCounts(composer);
             ShowDetails();
             state.Text = session.Dirty ? "Saving…" : SavedState(session);
             bool detached = draft.ThreadId != null && session.Current.ThreadId == null;
@@ -461,7 +489,7 @@ internal sealed partial class Workspace
         space.SizeChanged += (_, _) => FitOriginal();
         AutomationProperties.SetName(pane, "Message editor");
         var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote,
-            space, NameOriginal, state);
+            space, NameOriginal, NameConversation, state);
         // Follow the original in both visual and keyboard order. The editor gets focus on open.
         Grid.SetRow(pane, 2);
         readerPane.Children.Insert(readerPane.Children.IndexOf(edge), pane);

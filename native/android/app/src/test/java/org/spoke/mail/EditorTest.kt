@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -128,6 +129,43 @@ class EditorTest {
         assertNull(fresh.latest)
         assertEquals("unavailable", runCatching { fresh.original() }.exceptionOrNull()?.code)
         assertTrue(host.fake.operations("replySource").isEmpty())
+    }
+
+    @Test fun attachMovesDownOnlyWhenBothButtonLabelsFitBesideIt() {
+        // Suggest reply and Simulate send on a phone, in a narrow pane and at larger font sizes.
+        assertTrue(attachmentFits(411.dp, 84.dp, 87.dp))
+        assertFalse(attachmentFits(320.dp, 84.dp, 87.dp))
+        assertTrue(attachmentFits(320.dp, 84.dp, 32.dp))
+        assertFalse(attachmentFits(411.dp, 150.dp, 160.dp))
+        assertTrue(attachmentFits(600.dp, 150.dp, 160.dp))
+    }
+
+    @Test fun conversationActionUsesOnlyTheNonDraftMailInTheCurrentWindow() = runTest {
+        val fixture = reply()
+        val editor = fixture.editor
+        val fake = fixture.fake
+        val latest = checkNotNull(editor.latest).copy(attachments = emptyList())
+        val earlier = latest.copy(id = "earlier", at = latest.at - 1)
+        val draft = latest.copy(id = "draft", folder = "drafts", attachments = listOf(file))
+        val before = fake.calls.size
+        suspend fun window(vararg messages: Message) {
+            fake.answers["thread"] = Json.encodeToJsonElement(messages.toList())
+            editor.threadChanged()
+        }
+
+        window(earlier.copy(attachments = listOf(file)), latest, draft)
+        assertEquals(latest, editor.latest)
+        assertEquals("View earlier messages and attachments", editor.conversationAction)
+        window(earlier, latest, draft)
+        assertEquals("View earlier messages", editor.conversationAction)
+        window(latest.copy(attachments = listOf(file)))
+        assertEquals("View message and attachments", editor.conversationAction)
+        window(latest, draft)
+        assertEquals("Review conversation", editor.conversationAction)
+        window(draft)
+        assertNull(editor.latest)
+        assertEquals("Review conversation", editor.conversationAction)
+        assertEquals(List(5) { "thread" }, fake.calls.drop(before).map { it.getValue("op").jsonPrimitive.content })
     }
 
     @Test fun originalIsReadOnlyOnRequestAndNeverFallsBackToTheLatestMessage() = runTest {

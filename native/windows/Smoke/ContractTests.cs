@@ -1197,7 +1197,7 @@ internal static class ContractTests
     {
         const string text = "<img src=\"https://images.example/a.png\"> Can you confirm?";
         var asked = new List<string>();
-        Func<object> answer = () => new ReplySource(NewMessage("m1", text), 1);
+        Func<object> answer = () => new { message = NewMessage("m1", text), newer = 1 };
         await using var mail = new Mail(new Script().On("replySource", r => { asked.Add(r.GetRawText()); return answer(); }));
         Task<ReplySource> Read() => mail.ReplySource(new("w", "t"), "d1");
 
@@ -1208,6 +1208,19 @@ internal static class ContractTests
         That(original.NewerNotice == "1 newer message in this conversation", "One newer message");
         That((original with { Newer = 0 }).NewerNotice == "" && (original with { Newer = 3 }).NewerNotice == "3 newer messages in this conversation",
             "None and several");
+        That(original.Earlier == 0 && original.ConversationLabel == "Conversation · 1 newer" &&
+            original.ConversationHelp == "1 newer message. Opens the conversation, newest first.", "Older replies without an earlier count");
+        answer = () => new { message = NewMessage("m1", text), newer = 0, earlier = 1 };
+        var corrected = await Read();
+        That(corrected.Earlier == 1 && corrected.NewerNotice == "" && corrected.ConversationLabel == "Conversation · 1 earlier" &&
+            corrected.ConversationHelp == "1 earlier message. Opens the conversation, newest first.", "The earlier quote is reachable without a newer warning");
+        var both = corrected with { Earlier = 2, Newer = 3 };
+        That(both.ConversationLabel == "Conversation · 2 earlier, 3 newer" &&
+            both.ConversationHelp == "2 earlier messages and 3 newer messages. Opens the conversation, newest first.",
+            "Each direction counts only its own messages");
+        var alone = corrected with { Earlier = 0 };
+        That(alone.ConversationLabel == "Conversation" && alone.ConversationHelp == "Opens the conversation, newest first.",
+            "No counts when the original stands alone");
 
         foreach (var foreign in new[] { NewMessage("m1") with { AccountId = "h" }, NewMessage("m1") with { ThreadId = "other" }, NewMessage("") })
         {
@@ -1222,17 +1235,27 @@ internal static class ContractTests
         await Fails("originalChanged", Read);
         answer = () => new ReplySource(NewMessage("m1"), -1);
         await Fails("originalChanged", Read);
+        answer = () => new ReplySource(NewMessage("m1"), 0, -1);
+        await Fails("originalChanged", Read);
         answer = () => throw new MailException("unavailable");
         await Fails("originalGone", Read);
         answer = () => throw new MailException("conflict");
         await Fails("originalChanged", Read);
         answer = () => throw new MailException("storage");
         await Fails("storage", Read);
-        answer = () => new { message = NewMessage("m1") };
-        bool refused = false;
-        try { await Read(); }
-        catch (JsonException) { refused = true; }
-        That(refused, "A missing count is not taken for none");
+        foreach (var invalid in new object[]
+        {
+            new { message = NewMessage("m1"), earlier = 1 },
+            new { message = NewMessage("m1"), newer = 0, earlier = 1.5 },
+            new { message = NewMessage("m1"), newer = 0, earlier = (long)int.MaxValue + 1 }
+        })
+        {
+            answer = () => invalid;
+            bool refused = false;
+            try { await Read(); }
+            catch (JsonException) { refused = true; }
+            That(refused, "A missing newer count or malformed earlier count is refused");
+        }
     }
 
     // Stores drafts by revision and binds one proposal, as applySuggestion is specified. Both follow only the revision that is stored.

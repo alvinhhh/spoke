@@ -1076,14 +1076,31 @@ struct MessageAttachments: View {
         let name = HStack(spacing: 9) {
             Image(systemName: canPreview ? "doc.text.magnifyingglass" : "doc")
                 .foregroundStyle(MailColor.secondary)
-            Text(verbatim: metadata.name).multilineTextAlignment(.leading)
+            let label = Text(verbatim: metadata.name).multilineTextAlignment(.leading)
                 .lineLimit(2).truncationMode(.middle).foregroundStyle(MailColor.read)
             #if os(iOS)
-            Spacer(minLength: 0)
-            #endif
+            let details = textSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                : AnyLayout(HStackLayout(spacing: 9))
+            details {
+                VStack(alignment: .leading, spacing: 2) {
+                    label
+                    if let file {
+                        Text(file.displaySize).font(.caption).foregroundStyle(MailColor.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if canPreview {
+                    Text("Preview").fontWeight(.semibold).foregroundStyle(MailColor.ink)
+                        .fixedSize(horizontal: !textSize.isAccessibilitySize, vertical: true)
+                }
+            }
+            #else
+            label
             if let file {
                 Text(file.displaySize).font(.caption).foregroundStyle(MailColor.secondary).fixedSize()
             }
+            #endif
         }
         .touchTarget().contentShape(Rectangle())
         return layout {

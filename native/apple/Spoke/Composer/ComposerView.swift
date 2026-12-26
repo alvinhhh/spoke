@@ -418,7 +418,7 @@ private struct ComposerContent: View {
             ScrollView {
                 FillingLayout(minHeight: height) {
                     VStack(spacing: 0) {
-                        message(column)
+                        message(column, height: height)
                         if panelVisible, let panelHeight {
                             ComposerRule()
                             panel
@@ -804,7 +804,7 @@ private struct ComposerContent: View {
         .id(ComposerField.subject)
     }
 
-    private func message(_ column: ComposerColumn) -> some View {
+    private func message(_ column: ComposerColumn, height: CGFloat) -> some View {
         VStack(spacing: 0) {
             notices
                 .padding(.leading, noticeLeading(column) - ComposerColumn.margin)
@@ -838,58 +838,13 @@ private struct ComposerContent: View {
             attachments(column)
             #if os(iOS)
             if let target = host.replyTarget, let show = host.showOriginal, !panelVisible {
-                originalPreview(target, open: show)
+                ReplyExcerpt(target: target, open: show, review: host.reviewConversation, availableHeight: height)
                     .padding(.horizontal, ComposerColumn.margin)
                     .padding(.bottom, 8)
             }
             #endif
         }
     }
-
-    #if os(iOS)
-    // Outside the editor. Selecting this passage opens the pinned source,
-    // including after the draft is resumed or the conversation moves on.
-    private func originalPreview(_ target: ReplyTarget, open: @escaping () -> Void) -> some View {
-        Button(action: open) {
-            VStack(alignment: .leading, spacing: 5) {
-                let layout = typeSize.isAccessibilitySize
-                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
-                    : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
-                layout {
-                    Text(verbatim: "Message from \u{2068}\(target.sender)\u{2069}")
-                        .fontWeight(.medium).foregroundStyle(MailColor.ink)
-                        .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 6) {
-                        Text(verbatim: target.time(locale)).monospacedDigit()
-                        Image(systemName: "chevron.forward").imageScale(.small).accessibilityHidden(true)
-                    }.layoutPriority(1)
-                }
-                if target.newer > 0 {
-                    Text(target.newer == 1 ? "1 newer message" : "\(target.newer) newer messages")
-                        .fontWeight(.medium).foregroundStyle(MailColor.ink)
-                }
-                if !target.excerpt.isEmpty {
-                    Text(verbatim: target.excerpt)
-                        .font(.subheadline)
-                        .lineLimit(typeSize.isAccessibilitySize ? 2 : 3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .font(.footnote)
-            .foregroundStyle(MailColor.read)
-            .padding(.leading, 12)
-            .overlay(alignment: .leading) { Rectangle().fill(MailColor.secondary.opacity(0.5)).frame(width: 2) }
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("compose.source")
-        .accessibilityHint("Show the message this draft replies to")
-    }
-    #endif
 
     /// Two scroll views would compete for the pointer if a short reply asked for more than it has.
     private var bodyMinimum: CGFloat {

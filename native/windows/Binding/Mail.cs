@@ -214,7 +214,7 @@ public sealed partial class Mail : IAsyncDisposable
         catch (MailException e) when (e.Code == "conflict") { throw new MailException("originalChanged"); }
         if (source.Message is not { Id.Length: > 0 } message || message.AccountId != key.AccountId || message.ThreadId != key.ThreadId)
             throw new MailException("wrongAccount");
-        if (!Reviewable(message) || source.Newer < 0) throw new MailException("originalChanged");
+        if (!Reviewable(message) || source.Newer < 0 || source.Earlier < 0) throw new MailException("originalChanged");
         return source;
     }
     // The stored messages around a reply, newest first and without drafts. It also works for a reply whose original is unknown, and never

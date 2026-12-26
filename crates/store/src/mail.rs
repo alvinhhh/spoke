@@ -26,7 +26,7 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_match: Option<SearchMatch>,
 }
-/// Only the reader needs sizes and file versions. Keep these out of provider
+/// Only the reader needs file versions and web links. Keep these out of provider
 /// payloads, message identity, suggestions and shared context.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +35,8 @@ pub struct ReaderMessage {
     pub message: Message,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachment_info: Vec<Option<AttachmentInfo>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub web_links: Vec<links::WebLink>,
 }
 
 #[derive(Serialize)]
@@ -90,6 +92,7 @@ fn thread_id(db: &Connection, m: &Message) -> Result<String> {
         .clone())
 }
 
+mod links;
 mod preview;
 mod text_attachment;
 pub(crate) use preview::draft_excerpt;
@@ -159,8 +162,15 @@ pub(crate) fn insert(
     if placeholder && prior.is_some_and(|m| m.auto_submitted) {
         mail.auto_submitted = true;
     }
-    if let Some(prior) =
-        prior.filter(|v| !v.body.is_empty() && (placeholder || mail.body.is_empty()))
+    // Complete mail can consist entirely of attachments, or even have no
+    // text and no files. Neither case is evidence of an unfinished fetch.
+    let retained = placeholder
+        && prior.is_some_and(|v| {
+            !v.labels.iter().any(|l| l == "spoke:body-unavailable")
+                || !v.body.is_empty()
+                || !v.attachments.is_empty()
+        });
+    if let Some(prior) = prior.filter(|v| retained || (!v.body.is_empty() && mail.body.is_empty()))
     {
         mail.body.clone_from(&prior.body);
         mail.body_runs.clone_from(&prior.body_runs);
@@ -188,10 +198,20 @@ pub(crate) fn insert(
     }
     outbox::local_sent::restore_blind_recipients(db, account, &mut mail, prior)?;
     if account.provider == spoke_model::Provider::Pop3
-        && let Some(prior) = prior
+        && let Some(prior) = prior.or_else(|| {
+            old.filter(|v| {
+                v.id == mail.id
+                    && v.account_id == mail.account_id
+                    && v.folder != "drafts"
+                    && mail.folder != "drafts"
+                    && v.internet_id.is_empty()
+                    && v.labels.iter().any(|l| l == "spoke:body-unavailable")
+            })
+        })
     {
-        // POP3 has no per-message folders or flags. Replaying a UIDL after
-        // reconnect must not move archived mail back into the inbox.
+        // POP3 only gives us a UIDL. Preserve local flags even if a partial
+        // message first acquires a Message-ID during this download. This
+        // exception does not allow old content or attachments to be reused.
         mail.folder.clone_from(&prior.folder);
         mail.starred = prior.starred;
         mail.unread = prior.unread;
@@ -246,10 +266,39 @@ pub(crate) fn insert(
     db.prepare_cached("INSERT OR REPLACE INTO search(rowid,sender,recipients,subject,body,filename) VALUES(?1,?2,?3,?4,?5,?6)")?
         .execute(params![rid,format!("{} {}",mail.from,sender),format!("{} {}",mail.to.join(" "),mail.cc.join(" ")),mail.subject,mail.body,mail.attachments.iter().map(|a|a.name.as_str()).collect::<Vec<_>>().join(" ")])?;
     if placeholder {
+        if old.is_some() && prior.is_none() {
+            // Drafts are mutable. A replacement or a different message at
+            // the same provider ID cannot inherit any evidence about text.
+            db.prepare_cached("DELETE FROM missing_content WHERE uid=?1")?
+                .execute([&mail.id])?;
+        }
         db.prepare_cached("INSERT OR IGNORE INTO recheck(uid) VALUES(?1)")?
             .execute([&mail.id])?;
         db.prepare_cached("INSERT OR IGNORE INTO missing_content(uid) VALUES(?1)")?
             .execute([&mail.id])?;
+        if retained {
+            db.prepare_cached("INSERT OR IGNORE INTO retained_content(uid) VALUES(?1)")?
+                .execute([&mail.id])?;
+        }
+        if let Some(before) = prior.filter(|v| {
+            !v.internet_id.is_empty()
+                && v.internet_id == mail.internet_id
+                && v.revision != mail.revision
+                && v.thread_id == mail.thread_id
+                && v.from == mail.from
+                && v.subject == mail.subject
+                && v.at == mail.at
+                && v.to == mail.to
+                && v.cc == mail.cc
+                && v.labels.iter().any(|l| l == "spoke:body-unavailable")
+        }) {
+            // Provider revisions also change on read, star and folder
+            // updates. Carry the hit only from the exact prior revision.
+            db.prepare_cached(
+                "UPDATE provider_matches SET revision=?3 WHERE uid=?1 AND revision=?2",
+            )?
+            .execute(params![mail.id, before.revision, mail.revision])?;
+        }
     } else if old.is_some() {
         db.prepare_cached("DELETE FROM recheck WHERE uid=?1")?
             .execute([&mail.id])?;
@@ -303,6 +352,10 @@ type Supersedes<'a> = &'a dyn Fn(&str, &str) -> bool;
 
 enum PageSource<'a> {
     Import(Option<(&'a str, &'a str)>),
+    Search {
+        checkpoint: &'a str,
+        append: bool,
+    },
     Sync {
         cursor: &'a str,
         complete: bool,
@@ -359,6 +412,35 @@ impl Mailbox {
         self.apply_page(page, PageSource::Import(checkpoint))
     }
 
+    /// Rechecked after a body download, deletion or sync removes the last
+    /// placeholder. Unlike a provider result ceiling, this can clear locally.
+    pub fn pending_search_hits(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT EXISTS(SELECT 1 FROM provider_matches)", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    /// The current search, its missing-content hits and its continuation
+    /// advance together. Only an actual provider page can supply these hits.
+    pub fn apply_search(
+        &mut self,
+        page: &Page,
+        checkpoint: &str,
+        append: bool,
+    ) -> Result<Vec<String>> {
+        if self.account.sample
+            || !matches!(
+                self.account.provider,
+                spoke_model::Provider::Gmail | spoke_model::Provider::Graph
+            )
+        {
+            return Err(Error::Invalid);
+        }
+        self.apply_page(page, PageSource::Search { checkpoint, append })
+    }
+
     /// Resolve a missing MOVE mapping only after seeing possible duplicates.
     pub fn apply_sync(&mut self, page: &Page, state: &str, complete: bool) -> Result<Vec<String>> {
         self.apply_page(
@@ -412,6 +494,12 @@ impl Mailbox {
         };
         let (checkpoint, covered, end_of_pass, incomplete) = match source {
             PageSource::Import(checkpoint) => (checkpoint, Some(&[][..]), false, None),
+            PageSource::Search { checkpoint, .. } => (
+                Some(("remoteSearch", checkpoint)),
+                Some(&[][..]),
+                false,
+                None,
+            ),
             PageSource::Sync { cursor, complete } => (
                 Some(("sync", cursor)),
                 (!complete).then_some(&[][..]),
@@ -431,6 +519,11 @@ impl Mailbox {
         let imap = self.account.provider == spoke_model::Provider::Imap;
         let tx = self.db.transaction()?;
         let mut touched = BTreeSet::new();
+        if matches!(checkpoint, Some(("remoteSearch", _)))
+            && !matches!(source, PageSource::Search { append: true, .. })
+        {
+            tx.execute("DELETE FROM provider_matches", [])?;
+        }
         for id in &page.removed {
             if imap && operations::moves::missing(&tx, id)? {
                 continue;
@@ -481,6 +574,16 @@ impl Mailbox {
                 touched.insert(prior.thread_id.clone());
             }
             touched.insert(insert(&tx, &self.account, m, old.as_ref())?);
+            if matches!(source, PageSource::Search { .. })
+                && m.labels.iter().any(|s| s == "spoke:body-unavailable")
+            {
+                // Loading the content or deleting the message removes the hit
+                // through the foreign key to missing_content.
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO provider_matches(uid,revision) VALUES(?1,?2)",
+                )?
+                .execute(params![m.id, m.revision])?;
+            }
             if old.is_none()
                 && let Some(replaces) = supersedes
             {
@@ -561,6 +664,13 @@ impl Mailbox {
     pub(crate) fn reader_message(&self, message: Message) -> Result<ReaderMessage> {
         let attachment_info = self.file_info(&message)?;
         Ok(ReaderMessage {
+            web_links: if message.folder == "drafts"
+                || message.labels.iter().any(|s| s == "spoke:body-unavailable")
+            {
+                vec![]
+            } else {
+                links::in_body(&message.body)
+            },
             message,
             attachment_info,
         })

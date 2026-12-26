@@ -21,7 +21,7 @@ pub(super) fn change_started(m: &Mailbox) -> Result<Option<i64>> {
         .and_then(|s| s.change_started))
 }
 
-fn stored(m: &Mailbox) -> Result<MailServerSettings> {
+pub(super) fn stored(m: &Mailbox) -> Result<MailServerSettings> {
     if m.account.sample || !m.account.provider.is_standard() {
         return Err(Error::WrongAccount);
     }

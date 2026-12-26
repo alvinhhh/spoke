@@ -195,7 +195,8 @@ impl InboxRead<'_> {
             let (partial, disconnected) = m.status()?;
             matches.incomplete |= partial;
             matches.offline |= disconnected;
-            if filter.is_some()
+            let mut rows = m.list_filtered(view, filter.as_ref(), clock, limit, cancel.clone())?;
+            if let Some(filter) = &filter
                 && let Some(search) = m.get::<serde_json::Value>("remoteSearch")?
                 && search["query"].as_str() == Some(query)
             {
@@ -205,15 +206,22 @@ impl InboxRead<'_> {
                     Some(limited) => limited,
                     None => m.get::<bool>("searchLimited")?.unwrap_or(true),
                 };
-                matches.incomplete |= limited || !search["next"].is_null();
+                matches.incomplete |= limited
+                    || !search["next"].is_null()
+                    || search["deferred"]
+                        .as_array()
+                        .is_some_and(|ids| !ids.is_empty());
+                if partial && m.pending_search_hits()? {
+                    let known: std::collections::BTreeSet<_> =
+                        rows.iter().map(|row| &row.thread_id).collect();
+                    matches.rows.extend(
+                        m.provider_rows(filter, limit, cancel.clone())?
+                            .into_iter()
+                            .filter(|row| !known.contains(&row.thread_id)),
+                    );
+                }
             }
-            matches.rows.extend(m.list_filtered(
-                view,
-                filter.as_ref(),
-                clock,
-                limit,
-                cancel.clone(),
-            )?);
+            matches.rows.append(&mut rows);
             if filter.is_some() {
                 snapshots.push(tx);
             } else {
@@ -236,10 +244,15 @@ impl InboxRead<'_> {
                     {
                         return Err(Error::Cancelled);
                     }
-                    // Explanatory text is optional. Preserve the authoritative
-                    // result page, order and coverage if tokenization fails.
+                    // Local passages are optional. Preserve the distinction
+                    // between confirmed matches and missing-content results.
                     for row in &mut matches.rows {
-                        if row.account_id == m.account.id {
+                        if row.account_id == m.account.id
+                            && !matches!(
+                                row.search_match.as_ref().map(|m| m.field),
+                                Some(MatchField::Provider)
+                            )
+                        {
                             row.search_match = None;
                         }
                     }

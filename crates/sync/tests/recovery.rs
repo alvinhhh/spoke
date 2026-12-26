@@ -144,7 +144,7 @@ fn an_unreadable_graph_message_does_not_stop_sync_or_search() {
     let mut cases = unreadable();
     cases.push(reply(200, ""));
     for (n, bad) in cases.into_iter().enumerate() {
-        // Results are read from the end of the page.
+        // Delta is read from the end. Search starts with the top result.
         let mut page = json!({"value":[item("bad","In"),item("good","In")]});
         let mut headers = graph_headers("bad");
         if n % 2 == 0 {
@@ -153,16 +153,13 @@ fn an_unreadable_graph_message_does_not_stop_sync_or_search() {
         } else {
             headers["sender"] = headers["from"].take();
         }
-        let (client, script) = Script::client(
-            Graph,
-            vec![
-                ok(page),
-                ok(json!({"id":"In"})),
-                reply(200, GOOD),
-                bad,
-                ok(headers),
-            ],
-        );
+        let mut replies = vec![ok(page), ok(json!({"id":"In"}))];
+        if n % 2 == 0 {
+            replies.extend([reply(200, GOOD), bad, ok(headers)]);
+        } else {
+            replies.extend([bad, ok(headers), reply(200, GOOD)]);
+        }
+        let (client, script) = Script::client(Graph, replies);
         let page = if n % 2 == 0 {
             client.backfill("Work=", None, 10).unwrap()
         } else {
@@ -176,8 +173,26 @@ fn an_unreadable_graph_message_does_not_stop_sync_or_search() {
         assert!(page.removed.is_empty());
         assert_eq!(page.cursor.as_deref(), (n % 2 == 0).then_some(DELTA));
         let requests = script.done();
+        let (first, second, envelope) = if n % 2 == 0 {
+            ("good", "bad", 4)
+        } else {
+            ("bad", "good", 3)
+        };
         assert!(
-            queries(requests.last().unwrap(), "$select")
+            requests[2]
+                .url()
+                .path()
+                .ends_with(&format!("/{first}/$value"))
+        );
+        assert!(
+            requests[if n % 2 == 0 { 3 } else { 4 }]
+                .url()
+                .path()
+                .ends_with(&format!("/{second}/$value"))
+        );
+        assert!(requests[envelope].url().path().ends_with("/bad"));
+        assert!(
+            queries(&requests[envelope], "$select")
                 .iter()
                 .any(|fields| fields.split(',').any(|f| f == "internetMessageHeaders"))
         );
@@ -202,6 +217,68 @@ fn a_message_that_refuses_even_its_headers_keeps_its_listed_state() {
     assert_eq!((m.id.as_str(), m.thread_id.as_str()), ("bad", "thread"));
     assert_eq!(m.internet_id, "bad@example.test");
     script.done();
+}
+
+#[test]
+fn a_damaged_search_envelope_cannot_block_the_rest_of_a_resumed_page() {
+    let damaged = || reply(500, r#"{"error":{"code":"ErrorItemCorrupt"}}"#);
+    let (client, script) = Script::client(
+        Graph,
+        vec![
+            ok(item("first", "In")),
+            ok(json!({"id":"In"})),
+            reply(200, GOOD),
+            damaged(),
+            ok(item("bad", "In")),
+            damaged(),
+            damaged(),
+            ok(item("last", "In")),
+            reply(200, GOOD),
+        ],
+    );
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let pass = client.for_search(&cancel);
+    let (page, coverage) = pass
+        .resume_search(&["first".into(), "bad".into(), "last".into()])
+        .unwrap();
+    assert!(!coverage.is_complete());
+    assert!(pass.deferred_search_ids().is_empty());
+    assert_eq!(
+        page.messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "bad", "last"]
+    );
+    assert_eq!(page.messages[0].body, "Readable");
+    assert!(body_unavailable(&page.messages[1]));
+    assert_eq!(page.messages[1].folder, "inbox");
+    assert_eq!(page.messages[2].body, "Readable");
+    let requests = script.done();
+    for (position, headers) in [(3, true), (4, false)] {
+        let req = &requests[position];
+        assert!(req.url().path().ends_with("/bad"));
+        assert_eq!(
+            queries(req, "$select")[0].contains("internetMessageHeaders"),
+            headers
+        );
+    }
+}
+
+#[test]
+fn combined_search_reads_still_surface_backoff_and_auth_errors() {
+    for (status, expect) in [
+        (401, Error::Unauthorized),
+        (403, Error::Forbidden),
+        (503, Error::Server),
+    ] {
+        let (client, script) = Script::client(Graph, vec![reply(status, "")]);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(
+            matches!(client.for_search(&cancel).resume_search(&["bad".into()]), Err(e) if e == expect)
+        );
+        script.done();
+    }
 }
 
 #[test]
@@ -461,8 +538,8 @@ fn unset_graph_properties_and_reserved_labels_are_harmless() {
         vec![
             ok(json!({"value":[unset,labelled]})),
             ok(json!({"id":"In"})),
-            reply(200, GOOD),
             reply(200, format!("Bcc: kept@example.test\r\n{GOOD}")),
+            reply(200, GOOD),
         ],
     );
     let page = client.search("subject", None, 10).unwrap();
@@ -553,6 +630,9 @@ fn results(total: usize) -> impl Fn(&Request) -> Result<Response> + Send + Sync 
         }
         if path.contains("mailFolders") {
             return ok(json!({"id":"In"}));
+        }
+        if let Some(id) = path.strip_prefix("/v1.0/me/messages/") {
+            return ok(item(id, "In"));
         }
         let skip = queries(r, "$skip").pop().map_or(0, |n| n.parse().unwrap());
         // The first message is listed twice.

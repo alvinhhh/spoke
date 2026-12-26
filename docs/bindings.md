@@ -70,7 +70,8 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | sync | accountId, token:String | {more:Bool,changed:Int,incomplete?:Bool,partial?:Bool} for one page. Graph checks overdue inbox mail first, then continues the saved folder rotation. A partial result means one folder failed while other folders can still load. |
 | checkReplies | accountId and exactly one of token or appPassword | Read incoming mail using the mailbox’s own provider. Uses the background page and time limits, with no submission, draft upload or remote mailbox edits. The response has the same shape as sync. Never fall back to sync if this operation fails. |
 | backgroundSync | accountId, token:String | Same response as sync. Call once per mailbox per background wake. Checks the inbox before resuming other folders, using up to eight pages and a 20-second HTTP budget. Commits each completed page separately. A write interrupted after dispatch can require reconciliation. |
-| remoteSearch | accountId, token:String, query:String | {more:Bool,changed:Int}. Relist after merge. |
+| remoteSearch | accountId, token:String, query:String | {more:Bool,changed:Int,incomplete:Bool,limited?:Bool}. Relist even if changed is zero. |
+| loadMessage | accountId, threadId, messageId, messageRevision and exactly one of token or appPassword | {more:false,changed:Int}. Refresh the selected thread and search results on success. |
 | chatgpt | accountId, action, action-specific fields | [ChatGPT sign-in and sample requests](chatgpt-api.md), desktop only |
 | handoff | action, action-specific fields | [Claude Code connector](handoff-api.md), desktop only |
 | getAI | accountId | Mailbox settings with route and pre-draft preferences |
@@ -88,6 +89,16 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 A Page is {rows:Row[],more:Bool,incomplete:Bool,offline:Bool,version:Long}. A Row is {accountId:String,threadId:String,sender:String,subject:String,preview:String,at:Long,unread:Bool,starred:Bool,count:Int,hasAttachments:Bool,hasDraft:Bool,category:String,reason:String,folder:String}. A Receipt is {receipt:String,changed:Int}. An Outbox item is {accountId:String,draftId:String,subject:String,due:Long,state:String} where state is queued, sending, uncertain, failed or submitted. A Suggestion is {text:String,sourceIds:String[],revision:Long}. A Mutation is {"kind":"archive"}, {"kind":"trash"}, {"kind":"move","folder":"inbox"}, {"kind":"star","value":true}, {"kind":"read","value":true} or {"kind":"label","label":"Travel","value":true}.
 
 For first-run smoke tests, use an isolated directory. Call sample, list(limit 2), thread, mutate(archive), undo, list, compose(reply), save, close and reopen, drafts. First row is work/quote, corrected price USD 650. Personal/renewal is in newsletters and searchable across accounts. Never pass real credentials into sample mode.
+
+## Online search and message details
+
+Use one `remoteSearch` per eligible Gmail or Microsoft mailbox. IMAP and POP3 use local search. Show cached results while the request runs. Repeat the same request for a mailbox that returned `more`. Its encrypted checkpoint may contain unprocessed message IDs, a provider cursor or both. A failed account can be retried without restarting the others. Cancel outstanding reads when the query or mailbox changes and ignore any late responses for the previous selection.
+
+`incomplete` covers pending pages, missing bodies and provider limits at the time of the call. `limited` marks a provider cap or a filter the provider could only approximate. A later `list` reads current coverage, including bodies recovered since the last search. A row with `searchMatch.field` equal to `provider` has no matching passage to highlight yet. Display the source and let the reader open the exact message. Local search can replace the provisional result when the body arrives.
+
+For a missing body use `loadMessage` with the selected message’s ID and revision as strings. Pass a current OAuth token for Gmail or Microsoft, or the app password for the registered IMAP or POP3 server. This read cannot advance sync, submit a draft or drain the outbox. A stale selection, changed identity or missing message requires a fresh read. A completed download may also change the set of matching rows.
+
+A message in `thread` may contain `webLinks`, an array of `{start,length,host,url}`. Offsets and lengths use UTF-16 code units in the visible plain text. The reader considers up to 32 literal HTTPS links in the first 256 KiB and skips drafts and unavailable bodies. Display the destination for review. Before copying or opening a link recheck the account, thread, message, revision and exact text range. Never fetch a preview.
 
 ## Draft recovery and sending identity
 

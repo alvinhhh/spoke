@@ -12,7 +12,7 @@ pub enum Mode {
     Forward,
 }
 
-/// A reply check uses the registered mailbox's own transport. Reject a payload
+/// A read uses the registered mailbox's own transport. Reject a payload
 /// that contains more than one kind of credential before opening any socket.
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
@@ -270,6 +270,14 @@ pub enum Request {
     BackgroundSync {
         account_id: String,
         token: String,
+    },
+    LoadMessage {
+        account_id: String,
+        thread_id: String,
+        message_id: String,
+        message_revision: String,
+        #[serde(flatten)]
+        access: ReplyAccess,
     },
     RemoteSearch {
         account_id: String,

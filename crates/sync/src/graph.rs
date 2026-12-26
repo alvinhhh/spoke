@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    coverage::{BODY_UNAVAILABLE, Budget, placeholder},
+    coverage::{BODY_UNAVAILABLE, placeholder},
     transport::gone,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -68,9 +68,9 @@ const STATE: [&str; 7] = [
     "changeKey",
     "bccRecipients",
 ];
-/// Loaded only for a message whose content is unavailable.
+/// Search includes these with state so skipped bodies need no extra request.
 const ENVELOPE: &str =
-    "id,subject,from,sender,toRecipients,ccRecipients,replyTo,internetMessageHeaders";
+    "subject,from,sender,toRecipients,ccRecipients,replyTo,internetMessageHeaders";
 const DRAFT: &str = "id,isDraft,changeKey,parentFolderId";
 const DRAFT_CONTENT: &str = "id,isDraft,changeKey,parentFolderId,conversationId,from,sender,replyTo,subject,body,toRecipients,ccRecipients,bccRecipients";
 /// Mail emptied from Deleted Items stays readable by ID in this hidden folder.
@@ -79,6 +79,10 @@ const RECOVERABLE: &str = "recoverableitemsdeletions";
 /// https://learn.microsoft.com/en-us/graph/search-query-parameter
 const SEARCH_LIMIT: usize = 1000;
 const MAX_GRAPH: usize = 4 * 1024 * 1024;
+
+fn collection_fields() -> String {
+    format!("{FIELDS},{ENVELOPE}")
+}
 
 fn values(v: &Value) -> Result<&[Value]> {
     v["value"]
@@ -255,6 +259,7 @@ fn addresses(s: &str) -> Result<Value> {
 
 enum Listing {
     Collection,
+    FolderCollection,
     Delta,
     DeltaContinuation,
 }
@@ -429,7 +434,7 @@ impl<T: Transport> Client<T> {
     fn graph_envelope(&self, id: &str) -> Result<Message> {
         let req = self
             .request(Method::GET, &["messages", id])?
-            .query("$select", ENVELOPE);
+            .query("$select", &format!("id,{ENVELOPE}"));
         // A damaged item can refuse even this. Its state was already listed.
         let Some(reply) = transport::content(self.transport.execute(req))? else {
             return Ok(Message::default());
@@ -438,13 +443,17 @@ impl<T: Transport> Client<T> {
         if required(&v, "id")? != id {
             return Err(Error::Protocol);
         }
+        Ok(Self::envelope(&v))
+    }
+
+    fn envelope(v: &Value) -> Message {
         let from = if v["from"].is_null() {
             &v["sender"]
         } else {
             &v["from"]
         };
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        Ok(Message {
+        Message {
             from: text(&from["emailAddress"]["address"]),
             sender_name: text(&from["emailAddress"]["name"]),
             to: mailboxes(&v["toRecipients"]),
@@ -467,22 +476,55 @@ impl<T: Transport> Client<T> {
                     })
                 }),
             ..Default::default()
-        })
+        }
     }
 
-    fn hydrate(&self, item: &Value, folder: String) -> Result<Message> {
+    fn hydrate(&self, item: &Value, folder: String, collection: bool) -> Result<Message> {
         let id = required(item, "id")?;
-        let loaded = match self.graph_source(id) {
+        let mut inline = collection && ENVELOPE.split(',').any(|key| item.get(key).is_some());
+        let source = if inline && self.skip_failing {
+            // Client::content also skips Forbidden. A refusal still needs a
+            // separate envelope check before we can use a placeholder.
+            match self
+                .transport
+                .read_content(self.request(Method::GET, &["messages", id, "$value"])?)
+            {
+                Err(Error::Server | Error::Protocol | Error::Offline | Error::Invalid) => Ok(None),
+                Err(Error::Forbidden) => {
+                    inline = false;
+                    Ok(None)
+                }
+                result => result,
+            }
+        } else {
+            self.graph_source(id)
+        };
+        let loaded = match source {
             Ok(raw) => raw.and_then(|raw| parse_mime(&raw).ok()),
             // Missing content alone is no proof that the message was deleted.
-            Err(Error::NotFound) => None,
+            Err(Error::NotFound) => {
+                inline = false;
+                None
+            }
             Err(e) => return Err(e),
         };
         let complete = loaded.is_some();
-        let mut msg = match loaded {
+        let msg = match loaded {
             Some(msg) => msg,
+            None if inline => Self::envelope(item),
             None => self.graph_envelope(id)?,
         };
+        self.assemble_message(item, folder, msg, complete)
+    }
+
+    fn assemble_message(
+        &self,
+        item: &Value,
+        folder: String,
+        mut msg: Message,
+        complete: bool,
+    ) -> Result<Message> {
+        let id = required(item, "id")?;
         msg.id = id.into();
         msg.account_id = self.account.id.clone();
         // Mail outside any conversation is a thread of its own.
@@ -569,7 +611,9 @@ impl<T: Transport> Client<T> {
         if folder == "drafts" {
             return Err(Error::Ambiguous);
         }
-        self.hydrate(&item, folder).map(Some).map_err(after_hit)
+        self.hydrate(&item, folder, false)
+            .map(Some)
+            .map_err(after_hit)
     }
 
     /// The comparison may have needed a separate MIME or folder request.
@@ -586,9 +630,30 @@ impl<T: Transport> Client<T> {
     }
 
     pub(super) fn graph_message(&self, id: &str) -> Result<Message> {
-        let item = self.graph_meta(id, FIELDS)?;
+        self.message_by_id(id, false)
+    }
+
+    pub(super) fn message_by_id(&self, id: &str, collection: bool) -> Result<Message> {
+        let item = if collection {
+            // A single damaged header can make the combined projection fail.
+            // Fall back to state only for an item-level refusal. Backoff and
+            // authorization still fail the page without moving its cursor.
+            let req = self
+                .request(Method::GET, &["messages", id])?
+                .query("$select", &collection_fields());
+            let Some(bytes) = transport::content(self.response(req))? else {
+                return self.graph_message(id);
+            };
+            let item: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)?;
+            if required(&item, "id")? != id {
+                return Err(Error::Protocol);
+            }
+            item
+        } else {
+            self.graph_meta(id, FIELDS)?
+        };
         let folder = self.visible_folder(required(&item, "parentFolderId")?)?;
-        self.hydrate(&item, folder)
+        self.hydrate(&item, folder, collection)
     }
 
     /// Also returns the number of entries that the provider sent, with repeated ones.
@@ -599,7 +664,14 @@ impl<T: Transport> Client<T> {
         listing: Listing,
         limit: u16,
     ) -> Result<(Page, usize)> {
-        let delta = !matches!(listing, Listing::Collection);
+        let delta = matches!(listing, Listing::Delta | Listing::DeltaContinuation);
+        // Later pages can repeat an ID with state from before a move or deletion.
+        // A stored delta cursor starts a new round, unlike a page continuation.
+        let use_listed_state = match listing {
+            Listing::Collection | Listing::FolderCollection => next.is_none(),
+            Listing::Delta => true,
+            Listing::DeltaContinuation => false,
+        };
         let expected = base.url.clone();
         let req = match next {
             None => base,
@@ -607,13 +679,23 @@ impl<T: Transport> Client<T> {
         }
         .page_size(limit);
         let current = req.url.clone();
-        let v = self.json(req).map_err(|e| {
-            if next.is_some() && matches!(e, Error::Invalid | Error::NotFound) {
-                Error::Expired
-            } else {
-                e
+        let v = if next.is_none() && matches!(listing, Listing::FolderCollection) {
+            // Some mailboxes have no Archive. Only a 404 from the initial
+            // collection GET means an empty folder, never a transport error.
+            let reply = self.response(req)?;
+            if reply.status == 404 {
+                return Ok((Page::default(), 0));
             }
-        })?;
+            serde_json::from_slice(&transport::checked(reply)?).map_err(|_| Error::Protocol)?
+        } else {
+            self.json(req).map_err(|e| {
+                if next.is_some() && matches!(e, Error::Invalid | Error::NotFound) {
+                    Error::Expired
+                } else {
+                    e
+                }
+            })?
+        };
         let next = next_link(&v, &current, &expected)?.map(String::from);
         let cursor = page_link(&v, "@odata.deltaLink", &expected)?.map(String::from);
         if (delta && next.is_some() == cursor.is_some()) || (!delta && cursor.is_some()) {
@@ -627,14 +709,16 @@ impl<T: Transport> Client<T> {
         let items = values(&v)?;
         let mut listed = HashMap::new();
         let mut ids = Vec::new();
-        for item in items.iter().rev() {
+        // Spend the search body budget on the first results. Delta keeps its
+        // existing reverse traversal, including the order of repeated IDs.
+        let mut rows = items.iter();
+        while let Some(item) = if delta { rows.next_back() } else { rows.next() } {
             let id = required(item, "id")?;
-            // A catch-up page can mix a removal with an older copy of the
-            // same message. Page order cannot settle conflicting revisions.
+            // Page order cannot settle conflicting revisions or removals.
             listed
                 .entry(id)
                 .and_modify(|state| {
-                    if delta && *state != Some(item) {
+                    if *state != Some(item) {
                         *state = None;
                     }
                 })
@@ -643,26 +727,49 @@ impl<T: Transport> Client<T> {
                     Some(item)
                 });
         }
-        let mut budget = Budget::default();
-        for id in ids {
+        let mut resolved = HashMap::<&str, String>::new();
+        self.load_page_ids(&mut page, &ids, |id, allow_request| {
             // A delta removal is scoped to a folder. A move may already have
             // arrived via its destination. Never erase it on the old folder's word.
-            // A delta may repeat the same immutable ID on later pages in
-            // any order. A continuation can resume in a new process, so a
-            // complete older row cannot override an intervening move.
-            let loaded = if !matches!(listing, Listing::DeltaContinuation)
+            if use_listed_state
                 && let Some(item) = listed[id]
                 && item.get("@removed").is_none()
                 && STATE.iter().all(|field| item.get(field).is_some())
             {
-                self.folder_key(required(item, "parentFolderId")?)
-                    .and_then(|folder| self.hydrate(item, folder))
+                let parent = required(item, "parentFolderId")?;
+                if !allow_request {
+                    // The response already holds the envelope. Only reuse a
+                    // folder we've checked for visibility on this very page.
+                    if !delta
+                        && ENVELOPE.split(',').any(|key| item.get(key).is_some())
+                        && let Some(folder) = resolved.get(parent)
+                    {
+                        return self.assemble_message(
+                            item,
+                            folder.clone(),
+                            Self::envelope(item),
+                            false,
+                        );
+                    }
+                    return Err(Error::WindowClosed);
+                }
+                let folder = if delta {
+                    self.folder_key(parent)?
+                } else {
+                    let key = self.visible_folder(parent)?;
+                    resolved.insert(parent, key.clone());
+                    key
+                };
+                self.hydrate(item, folder, !delta)
+            } else if allow_request {
+                self.message_by_id(id, !delta)
             } else {
-                self.graph_message(id)
-            };
-            budget.add(&mut page, id, loaded)?;
+                Err(Error::WindowClosed)
+            }
+        })?;
+        if delta {
+            page.messages.reverse();
         }
-        page.messages.reverse();
         Ok((page, items.len()))
     }
 
@@ -687,6 +794,20 @@ impl<T: Transport> Client<T> {
         Ok(self.graph_page(req, next.or(cursor), listing, limit)?.0)
     }
 
+    fn message_collection(&self, folder: Option<&str>) -> Result<(Request, Listing)> {
+        if let Some(folder) = folder {
+            let (_, key) = WELL_KNOWN
+                .iter()
+                .find(|(name, _)| *name == folder)
+                .ok_or(Error::Invalid)?;
+            let req = self.request(Method::GET, &["mailFolders", key, "messages"])?;
+            Ok((req, Listing::FolderCollection))
+        } else {
+            let req = self.request(Method::GET, &["messages"])?;
+            Ok((req, Listing::Collection))
+        }
+    }
+
     /// A message collection can be filtered without forwarding raw query
     /// text. In this mode the provider returns an ordinary continuation URL.
     pub fn filtered(
@@ -700,25 +821,17 @@ impl<T: Transport> Client<T> {
         }
         let predicates = filter.predicates()?;
         let limit = limit.clamp(1, 100);
-        let mut req = if let Some(folder) = &filter.folder {
-            let (_, key) = WELL_KNOWN
-                .iter()
-                .find(|(name, _)| name == folder)
-                .ok_or(Error::Invalid)?;
-            self.request(Method::GET, &["mailFolders", key, "messages"])?
-        } else {
-            if predicates.is_empty() {
-                return Err(Error::Invalid);
-            }
-            self.request(Method::GET, &["messages"])?
-        };
+        if filter.folder.is_none() && predicates.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let (mut req, listing) = self.message_collection(filter.folder.as_deref())?;
         if !predicates.is_empty() {
             req = req.query("$filter", &predicates);
         }
         let req = req
-            .query("$select", FIELDS)
+            .query("$select", &collection_fields())
             .query("$top", &limit.to_string());
-        let (page, _) = self.graph_page(req, next, Listing::Collection, limit)?;
+        let (page, _) = self.graph_page(req, next, listing, limit)?;
         let coverage = Coverage::of(&page);
         Ok((page, coverage))
     }
@@ -728,12 +841,13 @@ impl<T: Transport> Client<T> {
     pub(super) fn graph_search(
         &self,
         query: &str,
+        folder: Option<&str>,
         next: Option<&str>,
         limit: u16,
     ) -> Result<(Page, bool)> {
-        let req = self
-            .request(Method::GET, &["messages"])?
-            .query("$select", FIELDS)
+        let (req, listing) = self.message_collection(folder)?;
+        let req = req
+            .query("$select", &collection_fields())
             .query("$search", &json!(query).to_string())
             .query("$top", &limit.to_string());
         let (seen, link) = match next.map(|s| (s, serde_json::from_str::<(usize, String)>(s))) {
@@ -742,8 +856,7 @@ impl<T: Transport> Client<T> {
             // A bare link has no count. Assume the limit was reached.
             Some((link, Err(_))) => (SEARCH_LIMIT, Some(link.to_owned())),
         };
-        let (mut page, count) =
-            self.graph_page(req, link.as_deref(), Listing::Collection, limit)?;
+        let (mut page, count) = self.graph_page(req, link.as_deref(), listing, limit)?;
         let seen = seen.saturating_add(count);
         page.next = page.next.map(|link| json!([seen, link]).to_string());
         let limited = page.next.is_none() && seen >= SEARCH_LIMIT;

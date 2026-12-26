@@ -91,6 +91,7 @@ impl Client<Direct> {
             transport: Direct(Box::new(protocol)),
             folder_ids: Default::default(),
             skip_failing: false,
+            window: None,
         })
     }
 }

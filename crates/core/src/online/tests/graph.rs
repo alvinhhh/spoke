@@ -1677,6 +1677,59 @@ fn mail_deleted_between_a_search_and_the_first_listing_of_its_folder_disappears(
 }
 
 #[test]
+fn an_archive_search_starts_inside_the_folder_and_resumes_after_restart() {
+    let notice = Mail {
+        folder: ARCHIVE,
+        ..mail("renewal", DESK, "Filing reminder", "Renewal due Friday.")
+    };
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &[&notice]);
+    let query = "filing renewal folder:archive";
+    // An older build used a mailbox-wide collection. Its first thousand
+    // matches may all be in Inbox, ahead of every message in Archive.
+    let old = "https://graph.microsoft.com/v1.0/me/messages?$skiptoken=old";
+    f.mailbox(|m| {
+        m.set(
+            "remoteSearch",
+            &json!({
+                "query": query, "next": json!([980, old]).to_string(), "hits": 980, "limited": true
+            }),
+        )
+    })
+    .unwrap();
+    f.restart();
+    let next = "https://graph.microsoft.com/v1.0/me/mailFolders/archive/messages?$skiptoken=recent";
+    f.expect([get(
+        "mailFolders/archive/messages",
+        json!({"value":[],"@odata.nextLink":next}),
+    )]);
+    let first = f.search(query).unwrap();
+    assert_eq!(first["more"], true);
+    assert_eq!(first["incomplete"], true);
+    let calls = f.server().calls.clone();
+    let req = calls
+        .iter()
+        .find(|c| c.path() == "mailFolders/archive/messages")
+        .unwrap();
+    assert_eq!(req.query("$search").unwrap(), "\"filing AND renewal\"");
+    assert_eq!(req.query("$filter"), None);
+    f.restart();
+    f.expect([
+        get(next, json!({"value":[notice.state()]})),
+        get(format!("messages/{}", notice.id), notice.state()),
+    ]);
+    assert_eq!(
+        f.search(query).unwrap(),
+        json!({"more":false, "incomplete":false, "changed":1})
+    );
+    assert_eq!(f.places(query), ["archive"]);
+    assert!(f.places("filing renewal folder:inbox").is_empty());
+    f.restart();
+    f.server().online = false;
+    assert_eq!(f.places(query), ["archive"]);
+    f.done();
+}
+
+#[test]
 fn a_stale_search_page_restarts_the_search_and_asks_for_no_sign_in() {
     let renewal = mail("renewal", DESK, "Filing renewal", "Due soon.");
     let mut f = Fixture::new(&[INBOX], &[&renewal]);

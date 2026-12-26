@@ -1,6 +1,7 @@
 mod address;
 pub(super) use address::address_offer;
 mod delivery;
+mod load;
 mod search;
 mod standard;
 pub mod tracking;
@@ -137,7 +138,11 @@ impl SyncState {
 #[derive(Default, Serialize, Deserialize)]
 struct Search {
     query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
     next: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deferred: Vec<String>,
     hits: usize,
     #[serde(default)]
     limited: bool,
@@ -480,7 +485,7 @@ impl Engine {
         let result = (|| {
             check(cancel)?;
             let deadline = Instant::now() + Duration::from_secs(20);
-            let mut client = if mode != SyncMode::Foreground {
+            let mut client = if mode != SyncMode::Foreground || !refreshing {
                 Client::background(account.clone(), token.to_string(), &subject, deadline)
             } else {
                 Client::new_bound(account.clone(), token.to_string(), &subject)

@@ -519,6 +519,24 @@ impl Engine {
             BenchmarkBackfill { account_id } => {
                 return self.backfill_benchmark(&account_id, &cancel);
             }
+            LoadMessage {
+                account_id,
+                thread_id,
+                message_id,
+                message_revision,
+                access,
+            } => {
+                return self.load_message(
+                    ThreadKey {
+                        account_id,
+                        thread_id,
+                    },
+                    &message_id,
+                    &message_revision,
+                    access,
+                    &cancel,
+                );
+            }
             RemoteSearch {
                 account_id,
                 token,

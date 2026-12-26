@@ -10,6 +10,7 @@ use spoke_model::Provider;
 use std::{
     fmt,
     io::Read,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 use url::Url;
@@ -36,6 +37,7 @@ pub struct Request {
     pub(crate) body: Vec<u8>,
     pub(crate) if_match: Option<String>,
     pub(crate) prefer: Option<String>,
+    content_deadline: Option<Instant>,
 }
 
 impl fmt::Debug for Request {
@@ -85,6 +87,7 @@ impl Request {
             body: vec![],
             if_match: None,
             prefer,
+            content_deadline: None,
         }
     }
 
@@ -150,8 +153,65 @@ pub struct Response {
 
 pub trait Transport: Send + Sync {
     fn execute(&self, request: Request) -> Result<Response>;
+    /// Raw message source only. Returning None requires a separate envelope read.
+    fn read_content(&self, request: Request) -> Result<Option<Vec<u8>>> {
+        content(self.execute(request))
+    }
     fn mail_protocol(&self) -> Option<&dyn crate::standard::MailProtocol> {
         None
+    }
+}
+
+pub(super) struct SearchTransport<'client, 'cancel, T> {
+    inner: &'client T,
+    cancel: &'cancel AtomicBool,
+    content_deadline: std::sync::OnceLock<Instant>,
+    stalled: AtomicBool,
+}
+
+impl<'client, 'cancel, T> SearchTransport<'client, 'cancel, T> {
+    pub(super) fn new(inner: &'client T, cancel: &'cancel AtomicBool) -> Self {
+        Self {
+            inner,
+            cancel,
+            content_deadline: Default::default(),
+            stalled: AtomicBool::new(false),
+        }
+    }
+
+    fn check(&self, request: &Request) -> Result<()> {
+        if request.method != Method::GET || !request.body.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(Error::WindowClosed);
+        }
+        Ok(())
+    }
+}
+
+impl<T: Transport> Transport for SearchTransport<'_, '_, T> {
+    fn execute(&self, request: Request) -> Result<Response> {
+        self.check(&request)?;
+        self.inner.execute(request)
+    }
+
+    fn read_content(&self, mut request: Request) -> Result<Option<Vec<u8>>> {
+        self.check(&request)?;
+        // Listing and resolving custom folders can take several round trips.
+        // Start this smaller allowance only when the first body is requested.
+        let deadline = *self
+            .content_deadline
+            .get_or_init(|| Instant::now() + Duration::from_secs(2));
+        if self.stalled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Ok(None);
+        }
+        request.content_deadline = Some(deadline);
+        let result = self.inner.read_content(request);
+        if matches!(result, Err(Error::Offline)) {
+            self.stalled.store(true, Ordering::Release);
+        }
+        result
     }
 }
 
@@ -248,10 +308,9 @@ impl Http {
         }
         builder.build().map_err(|_| Error::Invalid)
     }
-}
 
-impl Transport for Http {
-    fn execute(&self, req: Request) -> Result<Response> {
+    fn timed_request(&self, req: Request) -> Result<blocking::Request> {
+        let content_deadline = req.content_deadline;
         let mut request = self.prepare(req)?;
         if let Some(deadline) = self.deadline {
             // No bytes have been sent yet. The distinction matters for POSTs.
@@ -261,6 +320,24 @@ impl Transport for Http {
             }
             *request.timeout_mut() = Some(remaining.min(Duration::from_secs(90)));
         }
+        if let Some(deadline) = content_deadline {
+            // Leave at least half of a short remaining window for metadata.
+            let mut remaining = deadline.saturating_duration_since(Instant::now());
+            if let Some(window) = request.timeout() {
+                remaining = remaining.min(*window / 2);
+            }
+            if remaining.is_zero() {
+                return Err(Error::Offline);
+            }
+            *request.timeout_mut() = Some(remaining);
+        }
+        Ok(request)
+    }
+}
+
+impl Transport for Http {
+    fn execute(&self, req: Request) -> Result<Response> {
+        let request = self.timed_request(req)?;
         let writing = request.method() != Method::GET;
         let reply = self.inner.execute(request).map_err(|error| {
             // Redirects and retries are disabled. A connection failure is the
@@ -387,6 +464,18 @@ pub(crate) fn content(result: Result<Response>) -> Result<Option<Vec<u8>>> {
         Err(Error::TooLarge) => return Ok(None),
         other => other?,
     };
+    // Do not let a conversion error in a response body override the
+    // provider's authentication or backoff instructions.
+    if res.status == 503
+        && let Some(after) = res.retry_after
+    {
+        return Err(Error::RateLimited {
+            retry_after: after.max(1),
+        });
+    }
+    if matches!(res.status, 401 | 403 | 429) {
+        return checked(res).map(Some);
+    }
     if matches!(res.status, 400 | 405 | 406 | 413 | 415 | 422 | 501)
         || (!(200..300).contains(&res.status) && unreadable(&res.body))
     {
@@ -404,6 +493,8 @@ pub(crate) fn gone(e: Error) -> Error {
     }
 }
 
+#[cfg(test)]
+mod search_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +585,16 @@ mod tests {
             assert_eq!(content(reply(status, "")), Err(error));
         }
         assert_eq!(content(Err(Error::Offline)), Err(Error::Offline));
+        for status in [401, 429, 503] {
+            let mut res = reply(status, r#"{"error":{"code":"ErrorCorruptData"}}"#).unwrap();
+            res.retry_after = Some(180);
+            let expected = if status == 401 {
+                Error::Unauthorized
+            } else {
+                Error::RateLimited { retry_after: 180 }
+            };
+            assert_eq!(content(Ok(res)), Err(expected));
+        }
     }
     #[test]
     fn exchange_codes_are_found_at_any_status_and_depth() {

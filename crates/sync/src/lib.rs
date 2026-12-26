@@ -7,6 +7,7 @@ mod graph;
 pub mod inference;
 mod mime;
 pub mod opens;
+mod search;
 pub mod standard;
 mod transport;
 
@@ -141,6 +142,7 @@ pub struct Client<T = Http> {
     // folders map to themselves once seen. Missing or hidden folders map to "".
     folder_ids: Mutex<HashMap<String, String>>,
     skip_failing: bool,
+    window: Option<search::Window>,
 }
 
 fn required<'a>(item: &'a Value, name: &str) -> Result<&'a str> {
@@ -350,6 +352,7 @@ impl<T: Transport> Client<T> {
             transport,
             folder_ids: Mutex::default(),
             skip_failing: false,
+            window: None,
         })
     }
 
@@ -361,6 +364,23 @@ impl<T: Transport> Client<T> {
         self
     }
 
+    /// Read one interactive search page. Each page gets a fresh budget for
+    /// message bodies and can fall back to verified headers. After a successful
+    /// call, save deferred_search_ids alongside the provider continuation.
+    /// Resume those IDs before asking for the next page.
+    pub fn for_search<'a>(
+        &'a self,
+        cancel: &'a std::sync::atomic::AtomicBool,
+    ) -> Client<impl Transport + 'a> {
+        Client {
+            account: self.account.clone(),
+            transport: transport::SearchTransport::new(&self.transport, cancel),
+            folder_ids: Mutex::default(),
+            skip_failing: true,
+            window: Some(search::Window::new()),
+        }
+    }
+
     /// A client can serve multiple folders within one background refresh.
     pub fn set_content_retry(&mut self, repeated_failure: bool) {
         self.skip_failing = repeated_failure;
@@ -370,7 +390,7 @@ impl<T: Transport> Client<T> {
         Request::endpoint(self.account.provider, method, path)
     }
 
-    fn bytes(&self, req: Request) -> Result<Vec<u8>> {
+    fn response(&self, req: Request) -> Result<Response> {
         let read = req.method() == Method::GET;
         let reply = self.transport.execute(req).map_err(|error| match error {
             // Outside submission there is no delivery doubt to preserve.
@@ -388,7 +408,11 @@ impl<T: Transport> Client<T> {
                 retry_after: after.max(1),
             });
         }
-        transport::checked(reply)
+        Ok(reply)
+    }
+
+    fn bytes(&self, req: Request) -> Result<Vec<u8>> {
+        transport::checked(self.response(req)?)
     }
 
     fn json(&self, req: Request) -> Result<Value> {
@@ -398,7 +422,7 @@ impl<T: Transport> Client<T> {
     /// Loads the content of one message, or `None` if it has to be given up. Callers
     /// then load its metadata, which shows whether the message still exists.
     fn content(&self, req: Request) -> Result<Option<Vec<u8>>> {
-        match transport::content(self.transport.execute(req)) {
+        match self.transport.read_content(req) {
             Err(e) if self.skip_failing => match e {
                 // A broken transfer can still have readable headers. The
                 // metadata request must succeed before advancing the cursor.
@@ -478,14 +502,30 @@ impl<T: Transport> Client<T> {
         next: Option<&str>,
         limit: u16,
     ) -> Result<(Page, Coverage)> {
+        self.search_collection(query, None, next, limit)
+    }
+
+    /// For a mixed Graph query, restrict the message collection before the
+    /// service applies its result ceiling. Other providers encode the folder
+    /// in their search syntax and must leave this parameter empty.
+    pub fn search_collection(
+        &self,
+        query: &str,
+        folder: Option<&str>,
+        next: Option<&str>,
+        limit: u16,
+    ) -> Result<(Page, Coverage)> {
         if query.trim().is_empty() || query.len() > 4096 || query.contains(char::is_control) {
             return Err(Error::Invalid);
+        }
+        if folder.is_some() && self.account.provider != Provider::Graph {
+            return Err(Error::Unsupported);
         }
         let limit = limit.clamp(1, 100);
         let (page, limited) = match self.account.provider {
             Provider::Imap | Provider::Pop3 => return Err(Error::Unsupported),
             Provider::Gmail => (self.gmail_list(Some(query), next, limit)?, false),
-            Provider::Graph => self.graph_search(query, next, limit)?,
+            Provider::Graph => self.graph_search(query, folder, next, limit)?,
         };
         let coverage = Coverage {
             limited,

@@ -110,6 +110,11 @@ fn keyed(path: &Path, key: &[u8], flags: rusqlite::OpenFlags) -> Result<Connecti
             return Err(Error::Storage);
         }
     }
+    // SQLite can report that it is initialized while SQLCipher's extra
+    // initialization is still running. Finish one open before any worker
+    // issues PRAGMA key. No profile or key goes into this connection.
+    static READY: std::sync::OnceLock<Result<()>> = std::sync::OnceLock::new();
+    (*READY.get_or_init(|| Connection::open_in_memory().map(drop).map_err(Error::from)))?;
     let db = Connection::open_with_flags(path, flags | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     let raw = Zeroizing::new(format!(
         "PRAGMA key=\"x'{}'\";",
@@ -173,7 +178,14 @@ fn apply_schema(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS missing_content (
          uid TEXT PRIMARY KEY REFERENCES messages(uid) ON DELETE CASCADE
     );
-    INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM missing_content;",
+    INSERT OR IGNORE INTO recheck(uid) SELECT uid FROM missing_content;
+    CREATE TABLE IF NOT EXISTS retained_content (
+        uid TEXT PRIMARY KEY REFERENCES missing_content(uid) ON DELETE CASCADE ON UPDATE CASCADE
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS provider_matches (
+        uid TEXT PRIMARY KEY REFERENCES missing_content(uid) ON DELETE CASCADE ON UPDATE CASCADE,
+        revision TEXT NOT NULL
+    );",
     )?;
     Ok(())
 }

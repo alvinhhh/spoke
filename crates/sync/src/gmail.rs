@@ -3,10 +3,7 @@ mod history_tests;
 mod sendas;
 mod sent;
 use super::*;
-use crate::{
-    coverage::{Budget, placeholder},
-    transport::gone,
-};
+use crate::{coverage::placeholder, transport::gone};
 use base64::{
     Engine,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
@@ -260,13 +257,9 @@ impl<T: Transport> Client<T> {
 
     fn gmail_load(&self, page: &mut Page, ids: Vec<&str>) -> Result<()> {
         let mut seen = HashSet::new();
-        let mut budget = Budget::default();
-        for id in ids {
-            if seen.insert(id) {
-                budget.add(page, id, self.gmail_message(id))?;
-            }
-        }
-        Ok(())
+        let mut ids = ids;
+        ids.retain(|id| seen.insert(*id));
+        self.load_ids(page, &ids, |id| self.gmail_message(id))
     }
 
     pub(super) fn gmail_list(

@@ -40,12 +40,18 @@ let first_update = client.changes(folder, cursor.as_deref(), None, 25)?;
 - `client.search(query: &str, next: Option<&str>, limit: u16) -> Result<Page>` uses Gmail query syntax or Graph message search. `client.search_with_coverage(query, next, limit) -> Result<(Page, Coverage)>` also reports what is missing. `Coverage.limited` is set on the last page if Graph stopped at its [limit of 1,000 results](https://learn.microsoft.com/en-us/graph/search-query-parameter). Older matches are then left out, so suggest a narrower query. Provider-side indexing delays still apply.
 - `client.message(id: &str) -> Result<Message>` loads raw MIME. Pages also load MIME, including attachments, sequentially. Request sizes clamp to 1–100 records. History records may affect many messages. Use smaller pages on constrained devices.
 
+### Interactive search
+
+Create a fresh `client.for_search(&cancel)` for each page. This read-only client checks cancellation before requests. The app gives the entire operation 20 seconds, including the provider identity check. Raw message requests share two seconds starting at the first body. After five seconds of page work the client still tries the first result and uses any remaining Graph envelopes whose folders it has already verified. A request in flight can cross that threshold.
+
+On success store the messages, `deferred_search_ids()` and provider continuation in the same mailbox transaction. Even a final page can have deferred IDs. Resume these with `resume_search(&ids)` before following the saved continuation. Re-read the current message state because a result may have moved or disappeared. Keep the prior continuation while resuming IDs. Only report that paging is finished once both are empty. Authorization errors and provider backoff still stop the page.
+
 ### Messages without content
 
 - A message whose content cannot be used does not stop its page. This covers mail that is too large, that the provider refuses to deliver for good, or that is not readable as MIME. It arrives with headers, state and the label `spoke:body-unavailable` (`BODY_UNAVAILABLE`), but without body and attachments. Test for it with `body_unavailable(&message)`. `Coverage::of(&page)` counts these placeholders, and `is_complete()` is true if nothing is missing.
 - Merge a placeholder into a stored copy. Update folder, labels and flags, and keep the stored body and files.
 - Load missing content later with `client.message(id)`. A page keeps at most 96 MiB of content, and messages beyond that arrive as placeholders which complete this way. If `message` returns a placeholder as well, stop asking. Every attempt can download up to 56 MiB.
-- `Offline`, `Server`, `RateLimited`, `Unauthorized`, `Forbidden`, `Conflict` and replies that make no sense still fail the page, and its cursor does not advance. A message is listed in `Page.removed` only if the message itself is missing, not if just its content is.
+- During ordinary sync, `Offline`, `Server`, `RateLimited`, `Unauthorized`, `Forbidden`, `Conflict` and replies that make no sense still fail the page, and its cursor does not advance. A message is listed in `Page.removed` only if the message itself is missing, not if just its content is.
 - `client.skip_failing_content() -> Client` also accepts a placeholder when content fails for an unknown reason while the headers load. Use it for one page that has failed several times although the client could connect, including failures with `Offline`. Do not use it by default, because it turns an outage into missing bodies.
 
 ## Change mail and sync drafts

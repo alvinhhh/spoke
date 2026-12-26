@@ -1,0 +1,346 @@
+use super::*;
+
+const UID: &str = "notice";
+const REVISION: &str = "21";
+
+struct Case {
+    _dir: tempfile::TempDir,
+    engine: Engine,
+    target: ThreadKey,
+    full: Message,
+    standard: bool,
+}
+
+impl Case {
+    fn new(provider: Provider) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), &[57; 32]).unwrap();
+        let email = "worker@fastmail.com";
+        let mut settings = spoke_sync::standard::mail_settings(email)
+            .unwrap()
+            .settings
+            .unwrap();
+        settings.provider = provider;
+        if provider == Provider::Pop3 {
+            settings.incoming_host = "pop.fastmail.com".into();
+            settings.incoming_port = 995;
+        }
+        let standard = provider.is_standard();
+        let subject = if standard {
+            settings.subject().unwrap()
+        } else {
+            "owner".into()
+        };
+        let id = identity(provider, &subject);
+        let account = Account {
+            id: id.clone(),
+            provider,
+            email: email.into(),
+            name: "Work".into(),
+            aliases: vec![],
+            signature: String::new(),
+            sample: false,
+        };
+        let target = ThreadKey {
+            account_id: id.clone(),
+            thread_id: "filing".into(),
+        };
+        let mut message = Message {
+            id: UID.into(),
+            account_id: id.clone(),
+            thread_id: target.thread_id.clone(),
+            revision: REVISION.into(),
+            internet_id: "<notice@example.org>".into(),
+            at: 1_712_000_000,
+            subject: "Filing reminder".into(),
+            from: "notice@example.org".into(),
+            folder: "archive".into(),
+            labels: vec![spoke_sync::BODY_UNAVAILABLE.into()],
+            ..Default::default()
+        };
+        // A truncated POP3 header may not have supplied a Message-ID.
+        let internet_id = message.internet_id.clone();
+        if provider == Provider::Pop3 {
+            message.internet_id.clear();
+            message.starred = true;
+            message.labels.push("Travel".into());
+        }
+        {
+            let mut state = engine.lock().unwrap();
+            state.store.register(account).unwrap();
+            let m = state.store.mailbox_mut(&id).unwrap();
+            if standard {
+                m.set("serverSettings", &settings).unwrap();
+            } else {
+                m.set("subject", &subject).unwrap();
+            }
+            m.set("sync", &json!({"next":"older"})).unwrap();
+            m.set("incomplete", &false).unwrap();
+            let page = Page {
+                messages: vec![message.clone()],
+                ..Default::default()
+            };
+            if standard {
+                m.apply(&page, None).unwrap();
+            } else {
+                m.apply_search(
+                    &page,
+                    r#"{"query":"renewal","limited":false,"next":null,"hits":1}"#,
+                    false,
+                )
+                .unwrap();
+            }
+        }
+        message.labels.clear();
+        message.internet_id = internet_id;
+        if provider == Provider::Pop3 {
+            message.folder = "inbox".into();
+            message.starred = false;
+            message.unread = true;
+        }
+        message.body = "Renewal due Friday. https://example.org/notice".into();
+        if standard {
+            message.thread_id.clear();
+        }
+        Self {
+            _dir: dir,
+            engine,
+            target,
+            full: message,
+            standard,
+        }
+    }
+
+    fn read(
+        &self,
+        cancel: &Cancel,
+        load: impl FnOnce() -> spoke_sync::Result<Message>,
+    ) -> Result<Value> {
+        self.engine.read_one(
+            &self.target,
+            UID,
+            REVISION,
+            self.standard,
+            cancel,
+            |account, destination| {
+                assert_eq!(account.id, self.target.account_id);
+                match destination {
+                    Destination::Provider(subject) => assert_eq!(subject, "owner"),
+                    Destination::Standard(settings) => {
+                        assert_eq!(settings.provider, account.provider);
+                        assert_eq!(settings.email, account.email);
+                    }
+                }
+                // Network work must never hold the cache lock.
+                assert!(self.engine.local.try_lock().is_ok());
+                load()
+            },
+        )
+    }
+
+    fn current(&self) -> Message {
+        self.engine
+            .lock()
+            .unwrap()
+            .store
+            .mailbox(&self.target.account_id)
+            .unwrap()
+            .message(UID)
+            .unwrap()
+    }
+
+    fn search(&self) -> Value {
+        self.engine
+            .execute(Request::List {
+                account_id: Some(self.target.account_id.clone()),
+                query: Some("renewal".into()),
+                view: None,
+                limit: None,
+                offset: None,
+            })
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_manual_download_uses_the_selected_mailbox_without_advancing_sync() {
+    for provider in [
+        Provider::Gmail,
+        Provider::Graph,
+        Provider::Imap,
+        Provider::Pop3,
+    ] {
+        let case = Case::new(provider);
+        assert!(spoke_sync::body_unavailable(&case.current()));
+        if !case.standard {
+            let before = case.search();
+            assert_eq!(before["incomplete"], true);
+            assert_eq!(before["rows"][0]["searchMatch"]["field"], "provider");
+        }
+        let result = case
+            .read(&Arc::default(), || Ok(case.full.clone()))
+            .unwrap();
+        assert_eq!(result, json!({"more":false,"changed":1}));
+        let cached = case.current();
+        assert_eq!(cached.thread_id, case.target.thread_id);
+        assert_eq!(cached.body, case.full.body);
+        if provider == Provider::Pop3 {
+            assert_eq!(cached.internet_id, case.full.internet_id);
+            assert_eq!(cached.folder, "archive");
+            assert!(cached.starred && !cached.unread);
+            assert_eq!(cached.labels, ["Travel"]);
+        }
+        assert!(!spoke_sync::body_unavailable(&cached));
+        let after = case.search();
+        assert_eq!(after["incomplete"], false);
+        assert_eq!(after["rows"][0]["searchMatch"]["field"], "body");
+        assert_eq!(
+            case.read(&Arc::default(), || panic!("already present"))
+                .unwrap()["changed"],
+            0
+        );
+        let state = case.engine.lock().unwrap();
+        let m = state.store.mailbox(&case.target.account_id).unwrap();
+        assert_eq!(
+            m.get::<Value>("sync").unwrap(),
+            Some(json!({"next":"older"}))
+        );
+        assert!(!m.pending_search_hits().unwrap());
+    }
+}
+
+#[test]
+fn selected_content_cannot_be_replaced_by_a_different_message() {
+    let case = Case::new(Provider::Gmail);
+    let before = case.current();
+    for alter in [
+        |m: &mut Message| m.account_id = "other".into(),
+        |m: &mut Message| m.id = "not-the-selection".into(),
+        |m: &mut Message| m.thread_id = "other".into(),
+        |m: &mut Message| m.internet_id = "<other@example.org>".into(),
+        |m: &mut Message| m.revision = "20".into(),
+        |m: &mut Message| m.folder = "drafts".into(),
+        |m: &mut Message| m.labels.push(spoke_sync::BODY_UNAVAILABLE.into()),
+    ] {
+        let mut other = case.full.clone();
+        alter(&mut other);
+        assert!(case.read(&Arc::default(), || Ok(other)).is_err());
+        assert_eq!(case.current(), before);
+    }
+    for (error, expected) in [
+        (Remote::WindowClosed, Error::Offline),
+        (Remote::TooLarge, Error::Unavailable),
+        (Remote::NotFound, Error::Unavailable),
+        (Remote::Unauthorized, Error::Unauthorized),
+    ] {
+        assert_eq!(case.read(&Arc::default(), || Err(error)), Err(expected));
+        assert_eq!(case.current(), before);
+    }
+}
+
+#[test]
+fn cancelled_reads_obey_backoff_and_do_not_commit() {
+    let case = Case::new(Provider::Graph);
+    let cancel: Cancel = Arc::default();
+    let before = case.current();
+    assert_eq!(
+        case.read(&cancel, || {
+            assert_eq!(
+                case.read(&Arc::default(), || panic!("busy")),
+                Err(Error::SyncBusy)
+            );
+            cancel.store(true, Ordering::Release);
+            Ok(case.full.clone())
+        }),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(case.current(), before);
+    cancel.store(false, Ordering::Release);
+    assert_eq!(
+        case.read(&cancel, || {
+            cancel.store(true, Ordering::Release);
+            Err(Remote::RateLimited { retry_after: 120 })
+        }),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(
+        case.read(&Arc::default(), || panic!("throttled")),
+        Err(Error::RateLimited)
+    );
+    assert_eq!(case.current(), before);
+}
+
+#[test]
+fn reads_revalidate_the_registered_mailbox_and_cached_revision_after_io() {
+    for replace_store in [true, false] {
+        let case = Case::new(Provider::Gmail);
+        let id = &case.target.account_id;
+        let result = case.read(&Arc::default(), || {
+            let mut state = case.engine.local.try_lock().unwrap();
+            if replace_store {
+                let account = state.store.mailbox(id).unwrap().account.clone();
+                state.store.remove(id, true).unwrap();
+                state.store.register(account).unwrap();
+            } else {
+                let m = state.store.mailbox_mut(id).unwrap();
+                let mut next = m.message(UID).unwrap();
+                next.revision = "22".into();
+                m.apply(
+                    &Page {
+                        messages: vec![next],
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+            Ok(case.full.clone())
+        });
+        if replace_store {
+            assert_eq!(result, Err(Error::WrongAccount));
+            assert_eq!(
+                case.engine
+                    .lock()
+                    .unwrap()
+                    .store
+                    .mailbox(id)
+                    .unwrap()
+                    .count()
+                    .unwrap(),
+                0
+            );
+        } else {
+            assert_eq!(result, Err(Error::Conflict));
+            assert!(spoke_sync::body_unavailable(&case.current()));
+        }
+    }
+}
+
+#[test]
+fn command_rejects_mixed_or_wrong_credentials_and_stale_selection_before_io() {
+    for provider in [Provider::Gmail, Provider::Imap] {
+        let case = Case::new(provider);
+        let mut value = json!({"op":"loadMessage","accountId":case.target.account_id,
+            "threadId":"filing","messageId":UID,"messageRevision":"stale"});
+        let (right, wrong) = if case.standard {
+            ("appPassword", "token")
+        } else {
+            ("token", "appPassword")
+        };
+        assert!(serde_json::from_value::<Request>(value.clone()).is_err());
+        value[right] = json!("synthetic");
+        assert_eq!(
+            case.engine
+                .execute(serde_json::from_value(value.clone()).unwrap()),
+            Err(Error::Conflict)
+        );
+        value[wrong] = json!("synthetic");
+        assert!(serde_json::from_value::<Request>(value.clone()).is_err());
+        value.as_object_mut().unwrap().remove(right);
+        value["messageRevision"] = json!(REVISION);
+        assert_eq!(
+            case.engine.execute(serde_json::from_value(value).unwrap()),
+            Err(Error::WrongAccount)
+        );
+    }
+}

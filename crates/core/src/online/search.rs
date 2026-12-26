@@ -1,11 +1,17 @@
 //! Translate the same literal filter tree used by the encrypted index. The
-//! provider supplies candidates. Every row shown still goes through local FTS.
+//! provider supplies candidates. Missing bodies stay distinct from local hits.
 use super::*;
 use spoke_store::{Filter, SearchField};
 use spoke_sync::{Coverage, MessageFilter};
 
 #[cfg(test)]
 mod backfill;
+
+impl Search {
+    fn has_more(&self) -> bool {
+        self.next.is_some() || !self.deferred.is_empty()
+    }
+}
 
 pub(super) fn pull<T: Transport>(
     engine: &Engine,
@@ -18,7 +24,7 @@ pub(super) fn pull<T: Transport>(
         return Err(Error::Invalid);
     }
     let id = &account.id;
-    let (generation, mut search) = {
+    let (generation, mut search, pending) = {
         let state = engine.lock()?;
         let m = state.store.mailbox(id)?;
         if m.account.provider != account.provider
@@ -30,20 +36,37 @@ pub(super) fn pull<T: Transport>(
         (
             m.generation.clone(),
             m.get::<Search>("remoteSearch")?.unwrap_or_default(),
+            m.pending_search_hits()?,
         )
     };
-    let was_incomplete = search.limited || search.next.is_some();
-    let different_query = search.query != query;
-    if different_query || search.next.is_none() {
+    let was_incomplete = search.limited || search.has_more() || pending;
+    let plan = Plan::new(account.provider, &query)?;
+    // Older versions started a mailbox-wide text search even with folder:.
+    // Never resume that collection for a now folder-specific request.
+    let folder = match &plan.criteria {
+        Match::FolderText { folder, .. } => Some(folder.clone()),
+        _ => None,
+    };
+    let different_query = search.query != query || search.folder != folder;
+    if different_query || !search.has_more() {
         search = Search {
             query,
+            folder,
             ..Default::default()
         };
     }
-    let plan = Plan::new(account.provider, &search.query)?;
     loop {
         check(cancel)?;
-        let result = plan.fetch(client, search.next.as_deref());
+        // A successful provider search can identify a message even if its
+        // body transfer fails. Fetch the headers in the same request cycle.
+        // A failed list, missing identity or throttle still stops this page.
+        let pass = client.for_search(cancel.as_ref());
+        let resuming = !search.deferred.is_empty();
+        let result = if resuming {
+            pass.resume_search(&search.deferred)
+        } else {
+            plan.fetch(&pass, search.next.as_deref())
+        };
         let mut state = engine.lock()?;
         let m = state.store.mailbox_mut(id)?;
         // Re-adding an account reuses its ID. Even a page containing only
@@ -51,8 +74,13 @@ pub(super) fn pull<T: Transport>(
         if m.generation != generation {
             return Err(Error::WrongAccount);
         }
-        let (page, coverage) = match result {
-            Err(Remote::Expired) if search.next.is_some() => {
+        if let Err(err @ Remote::RateLimited { .. }) = result {
+            // A cancelled request still counts against this mailbox's quota.
+            let _ = m.set("retryAfter", &delivery::retry_at(err));
+        }
+        check(cancel)?;
+        let (mut page, coverage) = match result {
+            Err(Remote::Expired) if !resuming && search.next.is_some() => {
                 // Retry once from the start. Keep the previous checkpoint
                 // until a replacement page is committed.
                 search.next = None;
@@ -60,38 +88,78 @@ pub(super) fn pull<T: Transport>(
                 search.limited = false;
                 continue;
             }
-            Err(err) => {
-                if matches!(err, Remote::RateLimited { .. }) {
-                    let _ = m.set("retryAfter", &delivery::retry_at(err));
-                }
-                return Err(err.into());
-            }
+            Err(Remote::WindowClosed) => return Err(Error::Offline),
+            Err(err) => return Err(err.into()),
             Ok(page) => page,
         };
         check(cancel)?;
-        search.next = page.next.clone();
+        let append = search.has_more();
+        if !resuming {
+            search.next = page.next.take();
+        }
+        search.deferred = pass.deferred_search_ids().to_vec();
         search.hits = search.hits.saturating_add(page.messages.len());
-        search.limited |= !coverage.is_complete();
-        let more = search.next.is_some();
-        let incomplete = search.limited || more;
+        if coverage.unavailable != 0 {
+            // A failed download of an already indexed revision adds no new
+            // content. Leave it intact, including any pending local actions.
+            // Count it as a provider hit without reindexing large messages.
+            let mut incoming = Vec::with_capacity(page.messages.len());
+            for message in page.messages {
+                check(cancel)?;
+                if !cached_revision(m, &message)? {
+                    incoming.push(message);
+                }
+            }
+            page.messages = incoming;
+        }
+        // Missing bodies are tracked by the store and may be recovered
+        // outside this search. Only the service limit survives a download.
+        search.limited |= coverage.limited;
+        let more = search.has_more();
         // Merge candidates into the normal index without advancing backfill.
-        let touched = m.apply(
-            &page,
-            Some(("remoteSearch", &serde_json::to_string(&search)?)),
-        )?;
+        let touched = m.apply_search(&page, &serde_json::to_string(&search)?, append)?;
         let n = touched.len();
-        // Even an empty last page can resolve a coverage warning.
-        if n > 0 || was_incomplete != incomplete || (different_query && was_incomplete) {
+        let incomplete = search.limited || more || m.pending_search_hits()?;
+        // Even an empty replacement can retire an unverified provider hit
+        // while both old and new searches have incomplete coverage.
+        if n > 0 || was_incomplete != incomplete || (!append && was_incomplete) {
             let keys = touched.into_iter().map(|tid| key(m, &tid)).collect();
             state.changed(keys);
         }
-        return Ok(json!({"more":more,"changed":n,"incomplete":incomplete}));
+        let mut result = json!({"more":more,"changed":n,"incomplete":incomplete});
+        if search.limited {
+            result["limited"] = Value::Bool(true);
+        }
+        return Ok(result);
     }
+}
+
+fn cached_revision(m: &Mailbox, candidate: &spoke_model::Message) -> Result<bool> {
+    if !spoke_sync::body_unavailable(candidate)
+        || candidate.revision.is_empty()
+        || candidate.account_id != m.account.id
+        || candidate.folder == "drafts"
+    {
+        return Ok(false);
+    }
+    let prior = match m.message(&candidate.id) {
+        Ok(prior) => prior,
+        Err(spoke_store::Error::Unavailable) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(prior.account_id == candidate.account_id
+        && prior.id == candidate.id
+        && prior.thread_id == candidate.thread_id
+        && prior.revision == candidate.revision
+        && (candidate.internet_id.is_empty() || candidate.internet_id == prior.internet_id)
+        && prior.folder != "drafts"
+        && !spoke_sync::body_unavailable(&prior))
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Match {
     Text(String),
+    FolderText { folder: String, query: String },
     Structured(MessageFilter),
     Local,
 }
@@ -144,6 +212,7 @@ impl Plan {
             };
             terms.push(part);
         }
+        let mut search_folder = None;
         if graph && terms.is_empty() {
             let selectors = MessageFilter {
                 after: filter.after,
@@ -160,13 +229,13 @@ impl Plan {
                 });
             }
         } else if graph {
-            // Keep KQL and OData distinct. Mixed searches use KQL candidates,
-            // then the local date, flag and folder conditions on each message.
+            // Select the folder by path. Date and flag filters still run
+            // locally since Graph does not combine KQL with an OData filter.
+            search_folder = folder;
             limited |= filter.after.is_some()
                 || filter.before.is_some()
                 || filter.starred
-                || filter.unread
-                || folder.is_some();
+                || filter.unread;
             if filter.files {
                 terms.push("hasAttachments:true".into());
             }
@@ -209,7 +278,13 @@ impl Plan {
             return Err(Error::Invalid);
         }
         Ok(Self {
-            criteria: Match::Text(text),
+            criteria: match search_folder {
+                Some(folder) => Match::FolderText {
+                    folder,
+                    query: text,
+                },
+                None => Match::Text(text),
+            },
             limited,
         })
     }
@@ -223,6 +298,9 @@ impl Plan {
             Match::Local => (model::Page::default(), Coverage::default()),
             Match::Structured(filter) => client.filtered(filter, next, 20)?,
             Match::Text(query) => client.search_with_coverage(query, next, 20)?,
+            Match::FolderText { folder, query } => {
+                client.search_collection(query, Some(folder), next, 20)?
+            }
         };
         coverage.limited |= self.limited;
         Ok((page, coverage))
@@ -266,6 +344,28 @@ mod tests {
                 Match::Local
             );
         }
+    }
+
+    #[test]
+    fn text_is_scoped_to_each_graph_folder_before_the_service_limit() {
+        for folder in ["archive", "inbox", "sent", "spam", "drafts", "trash"] {
+            let query = format!("renewal in:{folder} has:attachment");
+            let plan = Plan::new(Graph, &query).unwrap();
+            assert_eq!(
+                plan.criteria,
+                Match::FolderText {
+                    folder: folder.to_owned(),
+                    query: "renewal AND hasAttachments:true".into(),
+                }
+            );
+            assert!(!plan.limited);
+        }
+        let unknown = Plan::new(Graph, "renewal folder:private").unwrap();
+        assert!(unknown.limited);
+        assert_eq!(unknown.criteria, Match::Text("renewal".into()));
+        let mixed = Plan::new(Graph, "renewal folder:archive is:unread").unwrap();
+        assert!(mixed.limited);
+        assert!(matches!(mixed.criteria, Match::FolderText { .. }));
     }
 
     #[test]

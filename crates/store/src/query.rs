@@ -232,7 +232,8 @@ const ROWS: &str = "SELECT t.tid,m.sender,m.subject,m.preview,t.sent_at,t.unread
              EXISTS (SELECT 1 FROM origins o JOIN drafts d ON d.id=o.id
                      WHERE o.tid=t.tid AND d.conflict<>3
                      AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=d.id))
-             FROM threads t";
+             ";
+const THREADS: &str = " FROM threads t";
 const ORDER: &str = " ORDER BY t.sent_at DESC,t.tid ASC LIMIT ?";
 
 // A conversation matches if *any* message in it does, even an old one.
@@ -315,7 +316,7 @@ impl Mailbox {
                 // Look up a handful of matching IDs instead of walking the entire timeline.
                 1..=64 => chronological = false,
                 513 => {
-                    let sql = [RECENT, ROWS, MATCH_RECENT, ORDER].concat();
+                    let sql = [RECENT, ROWS, THREADS, MATCH_RECENT, ORDER].concat();
                     let rows = self.read_rows(&sql, params![expression, limit as i64])?;
                     if rows.len() == limit {
                         return Ok(rows);
@@ -326,7 +327,7 @@ impl Mailbox {
                 _ => {}
             }
         }
-        let mut sql = String::from(ROWS);
+        let mut sql = [ROWS, THREADS].concat();
         // For broad matches, use the narrow timeline in display order to avoid
         // decrypting thousands of message previews before LIMIT can apply.
         if chronological {
@@ -374,25 +375,107 @@ impl Mailbox {
 
     fn read_rows(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<Row>> {
         let mut stmt = self.db.prepare_cached(sql)?;
-        let rows = stmt.query_map(values, |r| {
-            Ok(Row {
-                account_id: self.account.id.clone(),
-                thread_id: r.get(0)?,
-                sender: r.get(1)?,
-                subject: r.get(2)?,
-                preview: r.get(3)?,
-                at: r.get(4)?,
-                unread: r.get(5)?,
-                starred: r.get(6)?,
-                count: r.get(7)?,
-                has_attachments: r.get(8)?,
-                category: r.get(9)?,
-                reason: r.get(10)?,
-                folder: r.get(11)?,
-                has_draft: r.get(12)?,
-                search_match: None,
-            })
-        })?;
+        let rows = stmt.query_map(values, |r| self.read_row(r))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn read_row(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+        Ok(Row {
+            account_id: self.account.id.clone(),
+            thread_id: r.get(0)?,
+            sender: r.get(1)?,
+            subject: r.get(2)?,
+            preview: r.get(3)?,
+            at: r.get(4)?,
+            unread: r.get(5)?,
+            starred: r.get(6)?,
+            count: r.get(7)?,
+            has_attachments: r.get(8)?,
+            category: r.get(9)?,
+            reason: r.get(10)?,
+            folder: r.get(11)?,
+            has_draft: r.get(12)?,
+            search_match: None,
+        })
+    }
+
+    /// Keep provider-only hits visible during a failed content fetch. An
+    /// exact local match for the same conversation always wins. Header,
+    /// label and date constraints still apply to the very same message.
+    pub(crate) fn provider_rows(
+        &self,
+        filter: &Filter,
+        limit: usize,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<Row>> {
+        let name = match self.account.provider {
+            spoke_model::Provider::Graph => "Outlook",
+            spoke_model::Provider::Gmail => "Gmail",
+            _ => return Ok(vec![]),
+        };
+        // Skipped provider terms are never evidence. A query against only
+        // explicit fields needs no fallback for a missing plain-text body.
+        if !filter
+            .text
+            .iter()
+            .any(|(field, _)| *field == SearchField::Any)
+            || filter.text.iter().any(|(_, term)| term.contains('\\'))
+        {
+            return Ok(vec![]);
+        }
+        let required = Filter {
+            text: filter
+                .text
+                .iter()
+                .filter(|(field, _)| *field != SearchField::Any)
+                .cloned()
+                .collect(),
+            ..Default::default()
+        };
+        let mut values = vec![];
+        let mut sql = String::from(
+            "WITH hits AS (
+                SELECT messages.uid,tid,sent_at,folder,messages.rowid AS rid,
+                    row_number() OVER (
+                        PARTITION BY tid ORDER BY folder='drafts',sent_at DESC,messages.uid DESC
+                    ) AS pos
+                FROM provider_matches p CROSS JOIN messages ON messages.uid=p.uid
+                WHERE json_extract(messages.payload,'$.revision')=p.revision
+                  AND json_extract(messages.payload,'$.body')=''
+                  AND has_files=0
+                  AND NOT EXISTS(SELECT 1 FROM retained_content c WHERE c.uid=p.uid)",
+        );
+        if !required.text.is_empty() {
+            sql.push_str(" AND messages.rowid IN (SELECT rowid FROM search WHERE search MATCH ?)");
+            values.push(required.expression().into());
+        }
+        filter.metadata(&mut sql, &mut values);
+        sql.push_str(") ");
+        sql.push_str(ROWS);
+        sql.push_str(",h.uid,h.sent_at,h.folder,h.folder<>'drafts' AND h.rid<>t.newest");
+        sql.push_str(THREADS);
+        sql.push_str(
+            " JOIN messages m ON m.rowid=t.newest JOIN hits h ON h.tid=t.tid WHERE h.pos=1",
+        );
+        sql.push_str(ORDER);
+        values.push((limit as i64).into());
+        self.cancellable(cancel, || {
+            let mut stmt = self.db.prepare_cached(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+                let mut row = self.read_row(r)?;
+                row.search_match = Some(SearchMatch {
+                    message_id: r.get(13)?,
+                    at: r.get(14)?,
+                    folder: r.get(15)?,
+                    earlier: r.get(16)?,
+                    field: MatchField::Provider,
+                    text: format!("{name} match · Message text unavailable"),
+                    highlights: vec![],
+                    body_range: None,
+                });
+                Ok(row)
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
     }
 }

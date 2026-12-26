@@ -2589,6 +2589,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "time",
+ "url",
  "zeroize",
 ]
 

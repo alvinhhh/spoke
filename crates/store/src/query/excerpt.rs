@@ -23,6 +23,9 @@ pub enum MatchField {
     Body,
     Subject,
     Filename,
+    /// Returned by the provider while the body is unavailable. No passage
+    /// or highlight is inferred for these results.
+    Provider,
     Sender,
     Recipients,
 }
@@ -62,7 +65,7 @@ impl Mailbox {
         let allowance = PAGE_COMPARISONS / rows.len().max(1);
         let mut positions: BTreeMap<_, _> = rows
             .iter_mut()
-            .filter(|r| r.account_id == self.account.id)
+            .filter(|r| r.account_id == self.account.id && r.search_match.is_none())
             .map(|r| (r.thread_id.as_str(), &mut r.search_match))
             .collect();
         if positions.is_empty() {

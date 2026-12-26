@@ -6,18 +6,43 @@ const NEXT: &str =
     "https://graph.microsoft.com/v1.0/me/mailFolders/In/messages/delta?$skiptoken=continue";
 const NEW: &str =
     "https://graph.microsoft.com/v1.0/me/mailFolders/In/messages/delta?$deltatoken=new";
+const SEARCH_NEXT: &str = "https://graph.microsoft.com/v1.0/me/messages?$skip=1";
 
 struct Mailbox {
     entries: Value,
     more: bool,
     lookup: Mutex<Option<Result<Value>>>,
+    failure: Option<(&'static str, Result<u16>)>,
+    requests: Mutex<Vec<Url>>,
 }
 
 impl Transport for Mailbox {
     fn execute(&self, req: Request) -> Result<Response> {
         assert_eq!(req.method(), Method::GET);
         assert!(req.prefer().unwrap().contains("IdType=\"ImmutableId\""));
+        self.requests.lock().unwrap().push(req.url().clone());
+        if let Some((path, status)) = self.failure
+            && req.url().path() == path
+        {
+            return Ok(Response {
+                status: status?,
+                retry_after: None,
+                body: vec![],
+            });
+        }
         let body = match req.url().path() {
+            "/v1.0/me/messages"
+            | "/v1.0/me/mailFolders/inbox/messages"
+            | "/v1.0/me/mailFolders/archive/messages" => {
+                let mut page = json!({"value":self.entries});
+                if self.more {
+                    page["@odata.nextLink"] = json!(SEARCH_NEXT);
+                }
+                page.to_string().into_bytes()
+            }
+            "/v1.0/me/mailFolders/recoverableitemsdeletions" => {
+                json!({"id":"Hidden"}).to_string().into_bytes()
+            }
             "/v1.0/me/mailFolders/In/messages/delta" => {
                 assert!(matches!(req.url().as_str(), OLD | NEXT));
                 if self.more {
@@ -36,7 +61,9 @@ impl Transport for Mailbox {
                 .expect("unexpected metadata request")?
                 .to_string()
                 .into_bytes(),
-            "/v1.0/me/messages/m/$value" => b"Subject: Receipt\r\n\r\nPaid".to_vec(),
+            "/v1.0/me/messages/m/$value" | "/v1.0/me/messages/n/$value" => {
+                b"Subject: Receipt\r\n\r\nPaid".to_vec()
+            }
             other => panic!("unexpected path {other}"),
         };
         Ok(Response {
@@ -57,7 +84,14 @@ fn read_page(
     next: Option<&str>,
     more: bool,
 ) -> Result<Page> {
-    let client = Client {
+    let client = mailbox(entries, lookup, more);
+    let result = client.changes("inbox", Some(OLD), next, 50);
+    assert!(client.transport.lookup.lock().unwrap().is_none());
+    result
+}
+
+fn mailbox(entries: Value, lookup: Option<Result<Value>>, more: bool) -> Client<Mailbox> {
+    Client {
         account: Account {
             id: "work".into(),
             provider: Provider::Graph,
@@ -71,16 +105,20 @@ fn read_page(
             entries,
             more,
             lookup: Mutex::new(lookup),
+            failure: None,
+            requests: Mutex::default(),
         },
         folder_ids: Mutex::new(HashMap::from([
             ("inbox".into(), "In".into()),
             ("archive".into(), "Out".into()),
+            ("trash".into(), "Trash".into()),
+            ("sent".into(), "Sent".into()),
+            ("drafts".into(), "Drafts".into()),
+            ("spam".into(), "Spam".into()),
         ])),
         skip_failing: false,
-    };
-    let result = client.changes("inbox", Some(OLD), next, 50);
-    assert!(client.transport.lookup.lock().unwrap().is_none());
-    result
+        window: None,
+    }
 }
 
 fn item(folder: &str, revision: &str) -> Value {
@@ -88,6 +126,301 @@ fn item(folder: &str, revision: &str) -> Value {
         "id":"m", "conversationId":"thread", "parentFolderId":folder,
         "isRead":true, "flag":null, "categories":[], "changeKey":revision, "bccRecipients":[]
     })
+}
+
+fn search_item(id: &str, subject: &str) -> Value {
+    let mut entry = item("In", "listed");
+    entry["id"] = json!(id);
+    entry["subject"] = json!(subject);
+    entry
+}
+
+fn assert_collection_fields(url: &Url) {
+    let (_, select) = url.query_pairs().find(|(key, _)| key == "$select").unwrap();
+    let fields: HashSet<_> = select.split(',').collect();
+    for key in FIELDS.split(',').chain(ENVELOPE.split(',')) {
+        assert!(fields.contains(key), "missing {key}");
+    }
+}
+
+#[test]
+fn search_and_filter_spend_the_body_window_in_first_listed_order() {
+    for filtered in [false, true] {
+        let first = search_item("m", "First");
+        let mut second = search_item("n", "Second");
+        second["sender"] = json!({"emailAddress":{"address":"sender@example.test"}});
+        second["internetMessageHeaders"] =
+            json!([{"name":"Auto-Submitted","value":"auto-replied"}]);
+        let entries = json!([first, second, first, search_item("p", "Third")]);
+        let mut client = mailbox(entries, None, false);
+        client.transport.failure = Some(("/v1.0/me/messages/n/$value", Err(Error::Offline)));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let search = client.for_search(&cancel);
+        search.cache_folder("inbox", "In").unwrap();
+        let (page, coverage) = if filtered {
+            let filter = MessageFilter {
+                folder: Some("inbox".into()),
+                ..Default::default()
+            };
+            search.filtered(&filter, None, 50).unwrap()
+        } else {
+            search.search_with_coverage("receipt", None, 50).unwrap()
+        };
+        assert_eq!(coverage.unavailable, 2);
+        let messages = &page.messages;
+        assert_eq!(
+            messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m", "n", "p"]
+        );
+        assert_eq!(messages[0].subject, "Receipt");
+        assert_eq!(messages[1].subject, "Second");
+        assert_eq!(messages[1].from, "sender@example.test");
+        assert!(messages[1].auto_submitted);
+        assert_eq!(messages[2].subject, "Third");
+        let requests = client.transport.requests.lock().unwrap();
+        assert_collection_fields(&requests[0]);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].path(), "/v1.0/me/messages/m/$value");
+        assert_eq!(requests[2].path(), "/v1.0/me/messages/n/$value");
+    }
+}
+
+#[test]
+fn continuation_uses_only_the_current_envelope_and_state() {
+    let mut current = item("Out", "fresh");
+    current["subject"] = json!("Current");
+    let mut client = mailbox(json!([search_item("m", "Old")]), Some(Ok(current)), false);
+    client.transport.failure = Some(("/v1.0/me/messages/m/$value", Ok(413)));
+    let token = json!([1, SEARCH_NEXT]).to_string();
+    let page = client.search("receipt", Some(&token), 50).unwrap();
+    let message = &page.messages[0];
+    assert_eq!(message.folder, "archive");
+    assert_eq!(message.revision, "fresh");
+    assert_eq!(message.subject, "Current");
+    assert_eq!(Coverage::of(&page).unavailable, 1);
+    let requests = client.transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].as_str(), SEARCH_NEXT);
+    assert_collection_fields(&requests[1]);
+}
+
+#[test]
+fn continuation_cannot_use_listed_headers_to_cover_invalid_metadata() {
+    let token = json!([1, SEARCH_NEXT]).to_string();
+    let mut missing_revision = search_item("m", "Current");
+    missing_revision["changeKey"] = Value::Null;
+    for current in [search_item("other", "Current"), missing_revision] {
+        let mut client = mailbox(json!([search_item("m", "Old")]), Some(Ok(current)), false);
+        client.transport.failure = Some(("/v1.0/me/messages/m/$value", Ok(413)));
+        assert_eq!(
+            client.search("receipt", Some(&token), 50),
+            Err(Error::Protocol)
+        );
+    }
+}
+
+#[test]
+fn raw_not_found_rechecks_identity_even_with_listed_headers() {
+    let search = |lookup| {
+        let mut client = mailbox(json!([search_item("m", "Old")]), Some(lookup), false);
+        client.transport.failure = Some(("/v1.0/me/messages/m/$value", Ok(404)));
+        client.skip_failing_content().search("receipt", None, 50)
+    };
+    assert_eq!(search(Err(Error::NotFound)).unwrap().removed, ["m"]);
+    assert_eq!(search(Ok(json!({"id":"other"}))), Err(Error::Protocol));
+    let page = search(Ok(json!({"id":"m","subject":"Still here"}))).unwrap();
+    assert_eq!(page.messages[0].subject, "Still here");
+}
+
+#[test]
+fn listed_headers_do_not_mask_auth_or_throttling() {
+    for (status, expected) in [
+        (401, Error::Unauthorized),
+        (403, Error::Forbidden),
+        (429, Error::RateLimited { retry_after: 60 }),
+    ] {
+        let lookup = (status == 403).then_some(Err(Error::Forbidden));
+        let mut client = mailbox(json!([search_item("m", "Old")]), lookup, false);
+        client.transport.failure = Some(("/v1.0/me/messages/m/$value", Ok(status)));
+        assert_eq!(
+            client.skip_failing_content().search("receipt", None, 50),
+            Err(expected)
+        );
+    }
+}
+
+#[test]
+fn state_only_search_and_delta_still_load_missing_headers() {
+    for delta in [false, true] {
+        let entry = if delta {
+            search_item("m", "Ignored")
+        } else {
+            item("In", "listed")
+        };
+        let lookup = Ok(json!({"id":"m","subject":"Fetched"}));
+        let mut client = mailbox(json!([entry]), Some(lookup), false);
+        client.transport.failure = Some(("/v1.0/me/messages/m/$value", Ok(413)));
+        let page = if delta {
+            client.changes("inbox", Some(OLD), None, 50).unwrap()
+        } else {
+            client.search("receipt", None, 50).unwrap()
+        };
+        assert_eq!(page.messages[0].subject, "Fetched");
+    }
+}
+
+#[test]
+fn delta_still_loads_last_listed_ids_first_and_restores_page_order() {
+    let client = mailbox(
+        json!([search_item("m", "First"), search_item("n", "Second")]),
+        None,
+        false,
+    );
+    let page = client.changes("inbox", Some(OLD), None, 50).unwrap();
+    let requests = client.transport.requests.lock().unwrap();
+    assert_eq!(requests[1].path(), "/v1.0/me/messages/n/$value");
+    assert_eq!(requests[2].path(), "/v1.0/me/messages/m/$value");
+    assert_eq!(page.messages[0].id, "m");
+    assert_eq!(page.messages[1].id, "n");
+}
+
+const ARCHIVE: &str = "/v1.0/me/mailFolders/archive/messages";
+
+fn failing_collection(path: &'static str, status: Result<u16>) -> Client<Mailbox> {
+    let mut client = mailbox(Value::Null, None, false);
+    client.transport.failure = Some((path, status));
+    client
+}
+
+#[test]
+fn missing_archive_is_empty_for_initial_search_and_filter() {
+    let client = failing_collection(ARCHIVE, Ok(404));
+    let filter = MessageFilter {
+        folder: Some("archive".into()),
+        unread: true,
+        ..Default::default()
+    };
+    for (page, coverage) in [
+        client
+            .search_collection("renewal", Some("archive"), None, 50)
+            .unwrap(),
+        client.filtered(&filter, None, 50).unwrap(),
+    ] {
+        assert_eq!(page, Page::default());
+        assert!(!coverage.limited);
+    }
+}
+
+#[test]
+fn folder_search_preserves_transport_auth_and_metadata_errors() {
+    let search = |client: Client<Mailbox>| {
+        client
+            .search_collection("renewal", Some("archive"), None, 50)
+            .map(|(page, _)| page)
+    };
+    for (status, expected) in [
+        (Err(Error::NotFound), Error::NotFound),
+        (Err(Error::Unauthorized), Error::Unauthorized),
+        (Err(Error::NotConnected), Error::Offline),
+        (Ok(401), Error::Unauthorized),
+        (Ok(403), Error::Forbidden),
+        (Ok(500), Error::Server),
+    ] {
+        assert_eq!(search(failing_collection(ARCHIVE, status)), Err(expected));
+    }
+    let metadata = |error| mailbox(json!([{"id":"m"}]), Some(Err(error)), false);
+    assert_eq!(search(metadata(Error::Offline)), Err(Error::Offline));
+    assert_eq!(search(metadata(Error::NotFound)).unwrap().removed, ["m"]);
+}
+
+#[test]
+fn missing_continuations_expire_and_other_collections_still_fail() {
+    let client = failing_collection(ARCHIVE, Ok(404));
+    let next = "https://graph.microsoft.com/v1.0/me/mailFolders/archive/messages?$skip=1";
+    let token = json!([1, next]).to_string();
+    let filter = MessageFilter {
+        folder: Some("archive".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        client.search_collection("renewal", Some("archive"), Some(&token), 50),
+        Err(Error::Expired)
+    ));
+    assert!(matches!(
+        client.filtered(&filter, Some(next), 50),
+        Err(Error::Expired)
+    ));
+    let global = failing_collection("/v1.0/me/messages", Ok(404));
+    assert_eq!(global.search("renewal", None, 50), Err(Error::NotFound));
+    let delta = failing_collection("/v1.0/me/mailFolders/Out/messages/delta", Ok(404));
+    assert_eq!(
+        delta.changes("archive", None, None, 50),
+        Err(Error::NotFound)
+    );
+}
+
+#[test]
+fn resumed_search_uses_current_state_after_a_move() {
+    let old = item("In", "old");
+    let first = mailbox(json!([old, old]), None, true)
+        .search("receipt", None, 50)
+        .unwrap();
+    assert_eq!(first.messages.len(), 1);
+    assert_eq!(first.messages[0].folder, "inbox");
+    let next = first.next.unwrap();
+
+    // Resume with a fresh client after the message moved and became unread.
+    let mut current = item("Out", "current");
+    current["isRead"] = json!(false);
+    let page = mailbox(json!([old, old]), Some(Ok(current)), false)
+        .search("receipt", Some(&next), 50)
+        .unwrap();
+    assert!(page.next.is_none());
+    assert_eq!(page.messages.len(), 1);
+    let message = &page.messages[0];
+    assert_eq!(message.folder, "archive");
+    assert_eq!(message.revision, "current");
+    assert!(message.unread);
+}
+
+#[test]
+fn resumed_filter_cannot_restore_deleted_mail_or_ignore_lookup_errors() {
+    let filter = MessageFilter {
+        folder: Some("inbox".into()),
+        ..Default::default()
+    };
+    let next = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$skip=1";
+    let read = |lookup| {
+        mailbox(json!([item("In", "old")]), Some(lookup), false)
+            .filtered(&filter, Some(next), 50)
+            .map(|(page, _)| page)
+    };
+    for lookup in [Err(Error::NotFound), Ok(item("Hidden", "deleted"))] {
+        let page = read(lookup).unwrap();
+        assert!(page.messages.is_empty());
+        assert_eq!(page.removed, ["m"]);
+    }
+    assert_eq!(read(Err(Error::Offline)), Err(Error::Offline));
+}
+
+#[test]
+fn first_search_page_checks_visibility_of_complete_rows() {
+    let page = mailbox(json!([item("Hidden", "deleted")]), None, false)
+        .search("receipt", None, 50)
+        .unwrap();
+    assert!(page.messages.is_empty());
+    assert_eq!(page.removed, ["m"]);
+}
+
+#[test]
+fn conflicting_search_rows_require_current_metadata() {
+    let entries = json!([item("In", "old"), item("In", "older")]);
+    let page = mailbox(entries, Some(Ok(item("Out", "current"))), false)
+        .search("receipt", None, 50)
+        .unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].folder, "archive");
+    assert_eq!(page.messages[0].revision, "current");
 }
 
 #[test]

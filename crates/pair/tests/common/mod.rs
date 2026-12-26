@@ -216,13 +216,13 @@ impl Journal for Files {
     }
 }
 
-/// The real time plus an offset a test can move.
-#[derive(Default)]
+/// Start near the peer's time, then advance only on request. A one-second
+/// boundary during a handshake must not turn 119 simulated seconds into 120.
 pub struct Shifted(AtomicI64);
 
 impl Shifted {
     pub fn new(seconds: i64) -> Arc<Self> {
-        Arc::new(Self(AtomicI64::new(seconds)))
+        Arc::new(Self(AtomicI64::new(now() + seconds)))
     }
     pub fn advance(&self, seconds: i64) {
         self.0.fetch_add(seconds, Ordering::SeqCst);
@@ -231,7 +231,7 @@ impl Shifted {
 
 impl Clock for Shifted {
     fn now(&self) -> i64 {
-        now() + self.0.load(Ordering::SeqCst)
+        self.0.load(Ordering::SeqCst)
     }
 }
 

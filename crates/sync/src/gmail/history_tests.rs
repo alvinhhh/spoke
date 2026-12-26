@@ -37,6 +37,7 @@ fn client(steps: Vec<(&'static str, Value)>) -> Client<Script> {
         transport: Script(Mutex::new(steps.into())),
         folder_ids: Mutex::default(),
         skip_failing: false,
+        window: None,
     }
 }
 

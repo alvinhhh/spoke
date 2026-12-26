@@ -433,7 +433,7 @@ internal sealed partial class Workspace
     }
 
     // Changes only the rows that differ, so the selection, scroll position and focus stay put.
-    private void Merge(IEnumerable<Entry> entries, ThreadKey[]? restore = null)
+    private void Merge(IEnumerable<Entry> entries, ThreadKey[]? restore = null, bool keepFocus = true, bool tryRealized = false)
     {
         var next = entries.DistinctBy(e => e.Key).GroupBy(e => e.Heading).Select(g => new Day(g.Key, g)).ToArray();
         // A fresh single-pane result has no row to preserve or select.
@@ -443,7 +443,7 @@ internal sealed partial class Workspace
             return;
         }
         var keep = list.SelectedItems.OfType<Entry>().Select(e => e.Key).ToHashSet();
-        var focus = FocusedRow;
+        var focus = keepFocus ? FocusedRow : null;
         int position = list.SelectedIndex;
         Quietly(() =>
         {
@@ -460,7 +460,7 @@ internal sealed partial class Workspace
             list.SelectedItems.Clear();
             foreach (var entry in wanted) list.SelectedItems.Add(entry);
         });
-        if (focus != null && FocusedRow?.Key != focus.Key) FocusList(Rows.FirstOrDefault(r => r.Key == focus.Key));
+        if (focus != null && FocusedRow?.Key != focus.Key) FocusList(Rows.FirstOrDefault(r => r.Key == focus.Key), tryRealized);
     }
 
     // A recycled container can switch between the wide and stacked templates.
@@ -473,6 +473,9 @@ internal sealed partial class Workspace
         private readonly TextBlock? preview;
         private readonly TextRun? title, detail;
         private TextBlock? match;
+#if SPOKE_BENCHMARK
+        public TextBlock? MatchLine => match;
+#endif
         private double scale, inset;
         private bool? compact, bold, files, starred, showMailbox, showPreview;
 

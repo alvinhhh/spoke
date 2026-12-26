@@ -223,6 +223,16 @@ public sealed class SpokeTestWindow
     // Send E Z or E E Z from the selected inbox row, with no wait for the archive to finish.
     public bool ArchiveAndUndo(bool twice, params string[] parts)
     {
+        return twice ? SelectedKeys(parts, 'E', 'E', 'Z') : SelectedKeys(parts, 'E', 'Z');
+    }
+
+    public bool TogglePane(params string[] parts)
+    {
+        return SelectedKeys(parts, 'P');
+    }
+
+    private bool SelectedKeys(string[] parts, params ushort[] keys)
+    {
         return Try(delegate
         {
             var row = Focused();
@@ -238,7 +248,7 @@ public sealed class SpokeTestWindow
                     + ", focused " + expected.GetCurrentPropertyValue(HasKeyboardFocus) + ".");
                 return false;
             }
-            return twice ? Key(row, 'E', 'E', 'Z') : Key(row, 'E', 'Z');
+            return Key(row, keys);
         });
     }
 
@@ -405,6 +415,12 @@ public sealed class SpokeTestWindow
             return true;
         });
         return layout;
+    }
+
+    public void Maximize()
+    {
+        CheckWindow();
+        ShowWindowAsync(window, 3); // SW_MAXIMIZE
     }
 
     private void CheckWindow()
@@ -664,6 +680,7 @@ public sealed class SpokeTestWindow
     }
 
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, Input[] inputs, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int size);

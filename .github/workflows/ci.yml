@@ -120,6 +120,9 @@ jobs:
             ${{ runner.temp }}/sample-windows/preview.png
             ${{ runner.temp }}/sample-windows/reply.png
             ${{ runner.temp }}/sample-windows/conversation.png
+            ${{ runner.temp }}/sample-windows/split.png
+            ${{ runner.temp }}/sample-windows/matched-price.png
+            ${{ runner.temp }}/sample-windows/earlier-match.png
           if-no-files-found: error
           retention-days: 1
       - name: Keep the sample app window if a desktop check fails

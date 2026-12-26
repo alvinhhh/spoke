@@ -122,7 +122,7 @@ internal sealed partial class Workspace
                     if (archive && rows is [{ Source: Row }] && results.Matches(mail, accounts, AccountId, Query))
                         archived = ArchivedRow<Entry>.Capture(change, Rows.ToArray(), r => r.Thread, more.Visibility == Visibility.Visible);
                     var gone = rows.Select(r => r.Key).ToHashSet();
-                    Merge(Rows.Where(r => !gone.Contains(r.Key)));
+                    Merge(Rows.Where(r => !gone.Contains(r.Key)), tryRealized: archive && !detail);
                     if (panes && composer == null) _ = Run(() => Read(Selected));
                 }
                 if (leaves && detail && !panes) Return();
@@ -244,11 +244,13 @@ internal sealed partial class Workspace
             try
             {
                 bool focused = FocusedRow != null;
-                Merge(back, [cached.Row.Thread!]);
+                // Undo explicitly focuses the restored row. Do not make an
+                // intermediate stop on the previously selected row.
+                Merge(back, [cached.Row.Thread!], keepFocus: false);
 #if SPOKE_BENCHMARK
                 benchmark.Restored();
 #endif
-                if (focused) FocusList(cached.Row);
+                if (focused) FocusList(cached.Row, tryRealized: true);
                 else list.ScrollIntoView(cached.Row);
                 UpdateCommands();
             }

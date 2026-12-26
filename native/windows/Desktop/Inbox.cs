@@ -113,6 +113,7 @@ internal sealed partial class Workspace
 
     private static void Relabel(AppBarButton button, string label)
     {
+        if (button.Label == label) return;
         button.Label = label;
         if (button.LabelPosition == CommandBarLabelPosition.Collapsed)
             ToolTipService.SetToolTip(button, Hint(label, button.KeyboardAcceleratorTextOverride));
@@ -311,9 +312,11 @@ internal sealed partial class Workspace
     private async Task TogglePane()
     {
         if (pane.Visibility != Visibility.Visible) return;
+        var focused = FocusedRow;
         look = look with { ReadingPane = !look.ReadingPane };
         Arrange();
         if (!panes && composer == null) Return();
+        else if (panes && focused != null) FocusList(Rows.FirstOrDefault(r => r.Key == focused.Key));
         await SaveLook();
     }
 
@@ -388,8 +391,16 @@ internal sealed partial class Workspace
         FocusList();
     }
 
-    private void FocusList(Entry? row = null)
+    private void FocusList(Entry? row = null, bool tryRealized = false)
     {
+        // Triage leaves the pane in place. The next message may already be
+        // visible. Check both directions in case WinUI recycled its container.
+        if (tryRealized && (row ?? Selected ?? Rows.FirstOrDefault()) is Entry current &&
+            listPane.ActualWidth > 0 && list.ContainerFromItem(current) is ListViewItem { IsLoaded: true } realized &&
+            list.ItemFromContainer(realized) is Entry visible && visible.Key == current.Key &&
+            realized.Focus(FocusState.Keyboard) && FocusedRow?.Key == current.Key) return;
+
+        // A navigation or resize may still have to swap the row template.
         listPane.UpdateLayout();
         if ((row ?? Selected ?? Rows.FirstOrDefault()) is not Entry entry)
         {

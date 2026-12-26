@@ -379,7 +379,7 @@ internal sealed partial class Workspace
         }
 
         private Task<BenchmarkCall[]> MeasureList(string name, BenchmarkPage page, Action<BenchmarkTrial> input) =>
-            Measure(name, page.Query == "" ? page.Name : page.Query, () => Listed(page), Beside(app.list, 200), input, page);
+            Measure(name, page.Query == "" ? page.Name : page.Query, () => Listed(page), Beside(app.list, 200, search: page.Query.Length > 0), input, page);
 
         private async Task<BenchmarkCall[]> Measure(string name, string target, Func<bool> goal, RectInt32 place,
             Action<BenchmarkTrial> input, BenchmarkPage? expected = null)
@@ -513,7 +513,9 @@ internal sealed partial class Workspace
             var rows = app.Rows.ToArray();
             if (rows.Length != page.Rows) return "row count";
             if (!page.Fits(rows.Select(r => r.Key.Id).ToArray(), reply.More)) return "row order";
-            return look ? Placement(rows, 0, 4).Problem : null;
+            if (!look) return null;
+            if (trial is { Expected.Query.Length: > 0 } current) current.Lines = [];
+            return Placement(rows, 0, 4).Problem;
         }
 
         // Inspect the UI only after failure. Counts start at input receipt so
@@ -575,6 +577,31 @@ internal sealed partial class Workspace
                     (subject.Inlines[1] as TextRun)?.Text != row.CountSuffix + (row.Preview.Length > 0 ? "  " + row.Preview : "")) return "inline text";
             }
             else if (subject.Text != row.Subject + row.CountSuffix) return "subject text";
+            if (trial is { Lines: { } lines, Place: { } crop })
+            {
+                if (subject.Visibility != Visibility.Visible || subject.ActualHeight <= 0 || subject.ActualWidth <= 0) return "hidden subject";
+                void Capture(TextBlock block)
+                {
+                    var origin = block.TransformToVisual(null).TransformPoint(default);
+                    var area = screen.OnScreen(origin.X, origin.Y, block.ActualWidth, block.ActualHeight);
+                    if (area.X < crop.X + crop.Width && area.X + area.Width > crop.X &&
+                        area.Y < crop.Y + crop.Height && area.Y + area.Height > crop.Y)
+                        lines.Add(new(area.Y - crop.Y, area.Y + area.Height - crop.Y));
+                }
+                Capture(subject);
+                if (!app.rowParts.TryGetValue(cell, out var parts)) return "unbound row";
+                if (row.Match is SearchMatch match)
+                {
+                    if (parts.MatchLine is not { Visibility: Visibility.Visible, ActualWidth: > 0, ActualHeight: > 0 } line)
+                        return "hidden match";
+                    var prefix = row.Context.Length == 0 ? "" : row.Context + "  ";
+                    var runs = line.Inlines.OfType<TextRun>().Select(r => r.Text);
+                    if (!runs.SequenceEqual(new[] { prefix }.Concat(match.Pieces(line.Inlines.Count / 2 - 1)))) return "match text";
+                    Capture(line);
+                }
+                else if (parts.MatchLine?.Visibility == Visibility.Visible) return "stale match";
+                if (lines.Count == 0) return "text outside capture";
+            }
             var place = Bounds(item);
             return place.Height > 0 && place.Top >= -1 && place.Bottom <= app.list.ActualHeight + 1 ? null : "visibility";
         }
@@ -612,12 +639,18 @@ internal sealed partial class Workspace
         // The control may keep line breaks in another form.
         private static string Plain(string text) => text.ReplaceLineEndings("\n");
 
-        // A strip in the middle of the window from the top of an element down. Subjects and message text cross it.
-        private RectInt32 Beside(FrameworkElement element, double height)
+        // Choose the strip before input. Search starts at the existing subject
+        // column so even a single, short result lands inside the picture.
+        private RectInt32 Beside(FrameworkElement element, double height, bool search = false)
         {
             double top = element.TransformToVisual(null).TransformPoint(default).Y;
             double end = app.list.TransformToVisual(null).TransformPoint(default).Y + app.list.ActualHeight;
-            return screen.OnScreen(app.root.ActualWidth / 2 - Column, top, Column, Math.Min(height, end - top));
+            double left = app.root.ActualWidth / 2 - Column;
+            if (search && app.Rows.FirstOrDefault() is Entry first &&
+                app.list.ContainerFromItem(first) is ListViewItem { ContentTemplateRoot: Grid cell } &&
+                cell.FindName("Subject") is TextBlock subject)
+                left = Math.Clamp(subject.TransformToVisual(null).TransformPoint(default).X, 0, app.root.ActualWidth - Column);
+            return screen.OnScreen(left, top, Column, Math.Min(height, end - top));
         }
 
         private void Remember(string at)

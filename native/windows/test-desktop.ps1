@@ -154,6 +154,25 @@ function Test-SearchAndReturn {
     Assert-SampleInbox $StepSeconds
 }
 
+function Test-ReadingPane {
+    # The initial window can be narrower than the two-pane layout.
+    $script:ui.Maximize()
+    Wait-Until 'room for two panes after expanding the window' $StepSeconds {
+        $script:ui.Shows($button, 'Show reading pane')
+    }
+    Wait-Until 'P on the restored Work row' $StepSeconds { $script:ui.TogglePane($quote) }
+    Wait-Until 'the same selected row beside the corrected price' $StepSeconds {
+        $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote) -and
+            $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The new quote is USD 650 for all 400 copies, including delivery.'))
+    }
+    Save-Screenshot 'split'
+    Wait-Until 'P to return from the reading pane' $StepSeconds { $script:ui.TogglePane($quote) }
+    Wait-Until 'the Work row to keep keyboard focus in the wide list' $StepSeconds {
+        $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote) -and
+            $script:ui.Absent($text, 'Maya Patel <maya@paper.example>')
+    }
+}
+
 function Test-EarlierSearchResult {
     Wait-Until 'the Search control after Undo' $StepSeconds { $script:ui.Press('Search') }
     Wait-Until 'the price of the earlier estimate in search' $StepSeconds {
@@ -402,6 +421,8 @@ try {
     Write-Output 'Passed: the untouched reply closes and the quote is back.'
     Test-ArchiveAndUndo
     Write-Output 'Passed: E Z restores and selects the work quote.'
+    Test-ReadingPane
+    Write-Output 'Passed: P opens and closes the reading pane without losing focus on the restored Work row.'
     Test-EarlierSearchResult
     Write-Output 'Passed: searching 800 opens the first estimate and Reply answers the corrected USD 650 quote.'
 

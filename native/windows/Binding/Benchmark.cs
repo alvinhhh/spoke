@@ -136,6 +136,14 @@ public sealed class BenchmarkSight
 {
     public readonly record struct Found(int Visible, int Settled, int Ink, double Alike);
 
+    // Search rows can change height. Count new text inside the measured
+    // lines only, never the keyboard outline around a newly selected row.
+    public readonly record struct Band(int Top, int Bottom);
+    public int LastInk { get; private set; }
+    public double LastAligned { get; private set; }
+    public double LastAlike { get; private set; }
+    public (int X, int Y) LastShift { get; private set; }
+
     private const int LeastInk = 64, Samples = 4000;
     private readonly (int X, int Y, int Shade)[] points = new (int, int, int)[Samples];
 
@@ -149,16 +157,25 @@ public sealed class BenchmarkSight
     // The last copy is the final picture. Its ink is what stands out from the background and was not there before the input.
     // A copy shows the result once it is at least halfway from the old picture to the final one, and so are all later copies.
     // Lists move their rows into place, so ink also counts up to a short slide away. Null means that there is no such evidence.
-    public Found? Find(byte[]? before, List<byte[]> copies, int width, int height, int slide)
+    public Found? Find(byte[]? before, List<byte[]> copies, int width, int height, int slide, List<Band>? lines = null)
     {
+        LastInk = 0;
+        LastAligned = LastAlike = 0;
+        LastShift = default;
         int count = width * height, used = 0;
         var final = copies[^1];
         var shades = new int[256];
         for (int i = 0; i < count; i++) shades[final[i]]++;
         int ground = Array.IndexOf(shades, shades.Max());
 
+        var text = lines == null ? null : new bool[height];
+        if (lines != null)
+            foreach (var line in lines)
+                for (int y = Math.Max(line.Top, 0); y < Math.Min(line.Bottom, height); y++) text![y] = true;
+
         bool Ink(int i)
         {
+            if (text != null && !text[i / width]) return false;
             int contrast = Math.Abs(final[i] - ground);
             return contrast >= 40 && (before == null || Math.Abs(final[i] - before[i]) * 10 >= contrast * 6);
         }
@@ -179,18 +196,27 @@ public sealed class BenchmarkSight
         double Shown(byte[] copy)
         {
             double best = At(copy, 0, 0);
+            if (ReferenceEquals(copy, before)) LastAligned = best;
             for (int by = 1; by <= slide; by++)
-                foreach (var (dx, dy) in new[] { (by, 0), (-by, 0), (0, by), (0, -by) }) best = Math.Max(best, At(copy, dx, dy));
+                foreach (var (dx, dy) in new[] { (by, 0), (-by, 0), (0, by), (0, -by) })
+                {
+                    double score = At(copy, dx, dy);
+                    if (score <= best) continue;
+                    best = score;
+                    if (ReferenceEquals(copy, before)) LastShift = (dx, dy);
+                }
             return best;
         }
 
         int ink = 0, seen = 0;
         for (int i = 0; i < count; i++) if (Ink(i)) ink++;
+        LastInk = ink;
         if (ink < LeastInk) return null;
         int step = (ink + Samples - 1) / Samples;
         for (int i = 0; i < count; i++) if (Ink(i) && seen++ % step == 0) points[used++] = (i % width, i / width, final[i]);
 
         double alike = before == null ? 0 : Shown(before), least = (1 + alike) / 2;
+        LastAlike = alike;
         if (alike > 0.5) return null;
         int visible = copies.Count - 1, settled = visible;
         while (visible > 0 && Shown(copies[visible - 1]) >= least) visible--;
@@ -234,6 +260,19 @@ public static class BenchmarkChecks
         Check(Find(old, result, old, result) == (2, 2), "shows and leaves again");
         Check(Find(null, blank, result) == (1, 1), "first picture");
         Check(Find(old, old, old) == null && Find(old, blank, blank) == null, "no evidence");
+        var text = new BenchmarkSight();
+        List<BenchmarkSight.Band> bands = [new(4, 16), new(24, 36)];
+        var rim = (byte[])blank.Clone();
+        Array.Fill(rim, (byte)31, 0, Width * 2);
+        var outlined = (byte[])result.Clone();
+        Array.Copy(rim, outlined, Width * 2);
+        Check(text.Find(blank, [rim], Width, Height, 12, bands) == null && text.LastInk == 0, "ignore a focus border");
+        Check(text.Find(old, [old, rim, outlined, outlined], Width, Height, 12, bands) is { Visible: 2, Settled: 2 },
+            "wait for the new text after the focus border");
+        Check(text.Find(old, [Paint(1, dx: 8)], Width, Height, 12, bands) == null && text.LastAlike > 0.5,
+            "reject displaced previous text");
+        Check(text.Find(old, [old, old], Width, Height, 12, bands) == null &&
+            text.Find(old, [blank], Width, Height, 12, bands) == null, "no text evidence");
         Check(BenchmarkPage.Hash(["work-t000000", "personal-t000001"]) == 0x32a147ebae0ca333UL, "digest");
         Check(BenchmarkClock.At(Stopwatch.Frequency) == 1_000_000_000, "clock");
         var call = new BenchmarkCall();

@@ -33,7 +33,7 @@ internal sealed partial class Workspace
         AutomationProperties.SetName(readerPane, "Message");
         AutomationProperties.SetLandmarkType(readerPane, AutomationLandmarkType.Main);
         // An arrow back, a letter for everyone and an arrow on. As three envelopes they look the same at this size.
-        var reply = replyButton = Command("Reply", "\uE97A", "R", () => Compose(ComposeMode.Reply));
+        replyButton = Command("Reply", "\uE97A", "R", () => Compose(ComposeMode.Reply));
         var replyAll = Command("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
         var forward = Command("Forward", "\uEE35", "F", () => Compose(ComposeMode.Forward));
         var replyFrom = Command("Reply from another address…", "\uE97A", "", () => Compose(ComposeMode.Reply, true));
@@ -53,14 +53,14 @@ internal sealed partial class Workspace
         // Keep Reply in place when the other two move together into the overflow menu.
         commands.IsDynamicOverflowEnabled = true;
         replyAll.DynamicOverflowOrder = forward.DynamicOverflowOrder = 1;
-        foreach (var button in new[] { reply, replyAll, forward })
+        foreach (var button in new[] { replyButton, replyAll, forward })
         {
             ToolTipService.SetToolTip(button, Hint(button.Label, button.KeyboardAcceleratorTextOverride));
             commands.PrimaryCommands.Add(button);
         }
         Fill(commands, [archive, trash, dismiss], [replyFrom, star, unread, snooze, category, label, cleanup, inbox, summarize, undo]);
-        conversation = [reply, replyAll, replyFrom, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
-        single = [reply, replyAll, replyFrom, forward, cleanup, summarize];
+        conversation = [replyButton, replyAll, replyFrom, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
+        single = [replyButton, replyAll, replyFrom, forward, cleanup, summarize];
         back = IconButton("\uE72B", "Back to the list", "Esc");
         back.Click += (_, _) => Return();
         commands.Content = back;
@@ -107,13 +107,21 @@ internal sealed partial class Workspace
 
     private static string ReplyLabel(Entry[] rows) => rows is [{ Match.Earlier: true }] ? "Reply to latest" : "Reply";
 
+    private (bool Any, bool One, bool Reminder, bool Undo)? commandState;
+
     private void UpdateCommands()
     {
         var rows = Targets.Where(r => r.Thread != null).ToArray();
-        foreach (var button in conversation) button.Visibility = Shown(rows.Length > 0);
-        foreach (var button in single) button.IsEnabled = rows.Length == 1;
-        dismiss.Visibility = Shown(rows is [{ Source: Reminder }]);
-        undo.IsEnabled = last != null;
+        // Reading a selection and applying its flags both refresh the commands.
+        // Keep unchanged commands out of the overflow menu's layout work.
+        bool any = rows.Length > 0, one = rows.Length == 1, reminder = rows is [{ Source: Reminder }], canUndo = last != null;
+        if (commandState?.Any != any)
+            foreach (var button in conversation) button.Visibility = Shown(any);
+        if (commandState?.One != one)
+            foreach (var button in single) button.IsEnabled = one;
+        if (commandState?.Reminder != reminder) dismiss.Visibility = Shown(reminder);
+        if (commandState?.Undo != canUndo) undo.IsEnabled = canUndo;
+        commandState = (any, one, reminder, canUndo);
         string reply = ReplyLabel(rows);
         if (replyButton.Label != reply)
         {
@@ -138,7 +146,13 @@ internal sealed partial class Workspace
         if (composer != null) Enter(composer.Body);
         else
         {
-            if (!open && row.Thread != null) ShowStart();
+            if (!open && row.Thread != null)
+            {
+                // ShowStart just measured the reader. Only force another layout
+                // if focus could not move there while it was becoming visible.
+                ShowStart();
+                if (dialog != null || reading.Focus(FocusState.Programmatic)) return;
+            }
             Enter(reading);
         }
     }
@@ -156,7 +170,7 @@ internal sealed partial class Workspace
         {
             // A refresh keeps what is unfolded. Coming back from the list is a new visit and starts at the newest message, or at
             // the older one that a search found.
-            bool same = entry != null && entry.Key == shown?.Key && entry.Match == shown.Match && (panes || detail) &&
+            bool same = entry != null && shown != null && entry.Key == shown.Key && entry.Match == shown.Match && (panes || detail) &&
                 (entry.Thread == null || reader.Children.OfType<Letter>().Any());
             shown = entry;
             if (!same) reader.Children.Clear();

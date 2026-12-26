@@ -19,6 +19,7 @@ internal sealed class BenchmarkTrial(string name, Func<bool> goal)
     public string LastFrame = "none";
     // Where on the screen to look. Unknown before the first list has a place.
     public RectInt32? Place;
+    public List<BenchmarkSight.Band>? Lines;
     public VirtualKey Key;
     public long Start, Received, Drawn;
     public MailPage? Page;
@@ -90,8 +91,8 @@ internal sealed class BenchmarkScreen(nint window)
                 times.Add(frame.Copy(picture, pixels));
                 var (start, end) = times[^1];
                 if (times.Count == 1 || !BenchmarkSight.Still(picture, pictures[times.Count - 1], count)) still = start;
-                if (end - still >= Rest && sight.Find(old ? pictures[0] : null, pictures.GetRange(1, times.Count), place.Width, place.Height, slide)
-                    is BenchmarkSight.Found found)
+                if (end - still >= Rest && sight.Find(old ? pictures[0] : null, pictures.GetRange(1, times.Count), place.Width, place.Height, slide, trial.Lines)
+                    is BenchmarkSight.Found found && end - times[found.Settled].Start >= Rest)
                 {
                     Clear(place);
                     var (hidden, hiddenEnd) = found.Visible == 0 ? (trial.Drawn, 0) : times[found.Visible - 1];
@@ -100,7 +101,14 @@ internal sealed class BenchmarkScreen(nint window)
                         times.Count, found.Ink, found.Alike, keep ? Bitmap(place, old, found.Visible + 1, times.Count) : null);
                 }
                 if (end - trial.Drawn > Restless)
-                    throw new BenchmarkStop($"{trial.Name}: its place on the screen stayed blank, unchanged or in motion.");
+                {
+                    // Measure the last picture even if the strip was never still.
+                    var last = sight.Find(old ? pictures[0] : null, pictures.GetRange(1, times.Count), place.Width, place.Height, slide, trial.Lines);
+                    long final = last == null ? 0 : (end - times[last.Value.Settled].Start) / Millisecond;
+                    throw new BenchmarkStop($"{trial.Name}: its place on the screen stayed blank, unchanged or in motion. " +
+                        $"Copies={times.Count}, quiet={(end - still) / Millisecond} ms, final={final} ms, ink={sight.LastInk}, " +
+                        $"aligned={sight.LastAligned:F3}, alike={sight.LastAlike:F3}, shift={sight.LastShift}, bands={trial.Lines?.Count}.");
+                }
             }
         }
         finally

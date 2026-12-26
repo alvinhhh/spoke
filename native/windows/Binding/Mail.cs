@@ -189,6 +189,12 @@ public sealed partial class Mail : IAsyncDisposable
         var file = message.FileAt(index) ?? throw new MailException("conflict");
         return Call<Attachment>(new { op = "attachment", message.AccountId, messageId = message.Id, index, fileVersion = file.Version }, ct);
     }
+    public Task<AttachmentPreview> PreviewAttachment(Message message, int index, CancellationToken ct = default)
+    {
+        var file = message.FileAt(index);
+        if (file?.CanPreviewText != true) throw new MailException("conflict");
+        return Call<AttachmentPreview>(new { op = "previewAttachment", message.AccountId, messageId = message.Id, index, fileVersion = file.Version }, ct);
+    }
     public Task<Receipt> Mutate(ThreadKey[] keys, Mutation action) =>
         Call<Receipt>(new { op = "mutate", keys, action }, lane: edits);
     public Task<Receipt> Snooze(ThreadKey[] keys, long until) =>

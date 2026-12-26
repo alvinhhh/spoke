@@ -13,7 +13,7 @@ struct Notices: View {
     var body: some View {
         SheetFrame("Third-party notices", done: { dismiss() }) {
             if let text {
-                NoticeText(text: text)
+                ReadOnlyDocument(text: text, label: "Third-party notices", monospaced: false)
             } else if failed {
                 Text("Couldn’t open the bundled notices. Reinstall Spoke and try again.")
                     .padding(20)
@@ -35,8 +35,10 @@ struct Notices: View {
 }
 
 #if os(macOS)
-private struct NoticeText: NSViewRepresentable {
+struct ReadOnlyDocument: NSViewRepresentable {
     let text: String
+    let label: String
+    let monospaced: Bool
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
@@ -48,7 +50,9 @@ private struct NoticeText: NSViewRepresentable {
         view.isSelectable = true
         view.isRichText = false
         view.drawsBackground = false
-        view.font = .systemFont(ofSize: NSFont.systemFontSize)
+        view.isAutomaticLinkDetectionEnabled = false
+        view.isAutomaticDataDetectionEnabled = false
+        view.font = monospaced ? .monospacedSystemFont(ofSize: 14, weight: .regular) : .systemFont(ofSize: NSFont.systemFontSize)
         view.textColor = .labelColor
         view.textContainerInset = NSSize(width: 16, height: 16)
         view.isVerticallyResizable = true
@@ -57,7 +61,7 @@ private struct NoticeText: NSViewRepresentable {
         view.textContainer?.widthTracksTextView = true
         view.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        view.setAccessibilityLabel("Third-party notices")
+        view.setAccessibilityLabel(label)
         scroll.documentView = view
         return scroll
     }
@@ -68,19 +72,24 @@ private struct NoticeText: NSViewRepresentable {
     }
 }
 #else
-private struct NoticeText: UIViewRepresentable {
+struct ReadOnlyDocument: UIViewRepresentable {
     let text: String
+    let label: String
+    let monospaced: Bool
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
         view.isEditable = false
         view.isSelectable = true
-        view.font = .preferredFont(forTextStyle: .body)
+        view.dataDetectorTypes = []
+        view.font = monospaced
+            ? UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedSystemFont(ofSize: 16, weight: .regular))
+            : .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
         view.textColor = .label
         view.backgroundColor = .clear
         view.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-        view.accessibilityLabel = "Third-party notices"
+        view.accessibilityLabel = label
         return view
     }
 

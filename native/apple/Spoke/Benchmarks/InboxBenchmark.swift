@@ -397,7 +397,10 @@ final class InboxBenchmark {
                 model.readSelection()
                 #endif
             }
-            guard model.selection == key, model.messages.count == row.count,
+            guard model.selection == key, model.messages.count == row.count, model.threadFailure == nil,
+                  let latest = model.messages.last(where: { $0.folder != "drafts" }) ?? model.messages.last,
+                  !latest.body.isEmpty,
+                  !latest.labels.contains("spoke:body-unavailable"),
                   model.messages.allSatisfy({ $0.threadId == key.threadId && $0.accountId == key.accountId }),
                   Set(model.messages.map(\.id)).count == row.count else { throw Issue.wrongMessage }
             model.readerPresented = false

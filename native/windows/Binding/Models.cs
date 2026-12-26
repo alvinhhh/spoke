@@ -22,7 +22,11 @@ public sealed record Attachment(string Name, string Mime, string Data)
 {
     public override string ToString() => "Attachment(<redacted>)";
 }
-public sealed record AttachmentVersion(long Bytes, string Version)
+public sealed record AttachmentPreview(string Text)
+{
+    public override string ToString() => "AttachmentPreview(<redacted>)";
+}
+public sealed record AttachmentVersion(long Bytes, string Version, bool CanPreviewText = false)
 {
     public override string ToString() => "AttachmentVersion(<redacted>)";
 }

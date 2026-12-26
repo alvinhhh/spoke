@@ -593,7 +593,18 @@ struct ConversationLabel: View, Equatable {
     }
 
     private var time: some View {
-        Text(row.date, format: .dateTime.hour().minute())
-            .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary)
+        let date = row.date
+        let calendar = Calendar.autoupdatingCurrent
+        return Group {
+            if calendar.isDateInToday(date) {
+                Text(date, format: .dateTime.hour().minute())
+            } else if calendar.isDate(date, equalTo: .now, toGranularity: .year) {
+                Text(date, format: .dateTime.month(.abbreviated).day())
+            } else {
+                Text(date, format: .dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits))
+            }
+        }
+        .accessibilityLabel(Text(date, format: .dateTime.year().month(.wide).day().hour().minute()))
+        .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary)
     }
 }

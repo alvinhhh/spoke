@@ -117,6 +117,7 @@ jobs:
             ${{ runner.temp }}/sample-windows/inbox.png
             ${{ runner.temp }}/sample-windows/search.png
             ${{ runner.temp }}/sample-windows/quote.png
+            ${{ runner.temp }}/sample-windows/preview.png
             ${{ runner.temp }}/sample-windows/reply.png
             ${{ runner.temp }}/sample-windows/conversation.png
           if-no-files-found: error

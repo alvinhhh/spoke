@@ -124,26 +124,20 @@ struct ReadingPane: View {
                     } else if model.messages.isEmpty {
                         MailProgress().frame(maxWidth: .infinity).padding(24)
                     }
-                    #if os(macOS)
                     let groupHistory = visible.count > 3
-                    #else
-                    let groupHistory = visible.count > 1
-                    #endif
                     if groupHistory {
                         let count = visible.count - 1
                         Button {
                             earlierOpen.toggle()
                             #if os(iOS)
-                            // Short exchanges need one tap. In a long thread, let
-                            // the reader choose which messages to expand.
-                            expanded = earlierOpen && count <= 2 ? Set(visible.dropLast().map(\.id)) : []
+                            if !earlierOpen { expanded.removeAll() }
                             #endif
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: earlierOpen ? "chevron.down" : "chevron.right")
                                     .font(.caption.weight(.medium))
                                     .accessibilityHidden(true)
-                                Text(count == 1 ? "1 earlier message" : "\(count) earlier messages")
+                                Text("\(count) earlier messages")
                                     .font(.callout.weight(.medium))
                                 Spacer()
                             }
@@ -154,7 +148,7 @@ struct ReadingPane: View {
                         #if os(macOS)
                         .padding(.top, 13)
                         #else
-                        .accessibilityIdentifier(count == 1 && !earlierOpen ? "history." + visible[0].id : "history")
+                        .accessibilityIdentifier("history")
                         .padding(.top, 4)
                         #endif
                         #if os(iOS)
@@ -175,16 +169,13 @@ struct ReadingPane: View {
                     }
                     if let latest = visible.last {
                         #if os(iOS)
-                        if earlierOpen {
+                        if groupHistory ? earlierOpen : visible.dropLast().contains(where: { expanded.contains($0.id) }) {
                             Text("Latest message")
                                 .font(.callout.weight(.medium)).foregroundStyle(MailColor.secondary)
                                 .accessibilityAddTraits(.isHeader).padding(.top, 12)
                         }
                         #endif
-                        MessageCard(record: latest)
-                            #if SPOKE_BENCHMARK
-                            .background { BenchmarkMarker(.message(MailKey(accountId: latest.accountId, threadId: latest.threadId))) }
-                            #endif
+                        MessageCard(record: latest, latestInReader: true)
                             .padding(.top, visible.count > 1 ? 12 : 20)
                             .background(model.sourceID == latest.id ? MailColor.selected : .clear)
                             .id(latest.id)
@@ -230,19 +221,23 @@ struct ReadingPane: View {
             #if os(macOS)
             Text(verbatim: message.sender).font(.callout.weight(.medium)).lineLimit(1)
                 .foregroundStyle(MailColor.read).layoutPriority(1)
-            Text(verbatim: message.body.prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " "))
+            Text(verbatim: message.historyExcerpt)
                 .font(.callout).lineLimit(1)
             Spacer(minLength: 0)
             if !message.attachments.isEmpty { Image(systemName: "paperclip").imageScale(.small) }
             MessageTime(date: message.date)
             #else
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: message.sender).font(.callout.weight(.medium)).lineLimit(2)
-                    .foregroundStyle(MailColor.read)
-                MessageTime(date: message.date)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Text(verbatim: message.sender).font(.callout.weight(.medium)).lineLimit(2)
+                        .foregroundStyle(MailColor.read)
+                    Spacer(minLength: 0)
+                    if !message.attachments.isEmpty { Image(systemName: "paperclip").imageScale(.small) }
+                    MessageTime(date: message.date)
+                }
+                Text(verbatim: message.historyExcerpt).font(.subheadline).lineLimit(1)
             }
-            Spacer(minLength: 0)
-            if !message.attachments.isEmpty { Image(systemName: "paperclip").imageScale(.small) }
+            .padding(.vertical, 8)
             #endif
         }
         .foregroundStyle(MailColor.secondary).frame(minHeight: 35).touchTarget()
@@ -254,9 +249,6 @@ struct ReadingPane: View {
             if expanded.contains(message.id) {
                 MessageCard(record: message, collapse: {
                     expanded.remove(message.id)
-                    #if os(iOS)
-                    if expanded.isEmpty && model.messages.count <= 3 { earlierOpen = false }
-                    #endif
                 }).padding(.vertical, 12)
             } else {
                 Button { expanded.insert(message.id) } label: {
@@ -269,7 +261,7 @@ struct ReadingPane: View {
                             Text(verbatim: message.sender).lineLimit(1).font(.body.weight(.medium))
                                 .frame(width: columns.senderWidth, alignment: .leading)
                                 .padding(.trailing, columns.afterSender)
-                            Text(verbatim: message.body.prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " "))
+                            Text(verbatim: message.historyExcerpt)
                                 .font(.callout).lineLimit(1)
                             Spacer(minLength: 0)
                             if !message.attachments.isEmpty { Image(systemName: "paperclip").imageScale(.small) }
@@ -289,6 +281,7 @@ struct ReadingPane: View {
                 .padding(.leading, columns == nil ? -26 : 0)
                 #endif
                 .accessibilityLabel("Expand message from " + message.sender)
+                .accessibilityValue(message.historyDescription)
                 .accessibilityIdentifier("history." + message.id)
             }
             Rectangle().fill(MailColor.line).frame(height: 0.5)
@@ -338,6 +331,12 @@ struct ReaderControls: View {
     var includesFiling = true
     var body: some View {
         HStack(spacing: 6) {
+            #if os(macOS)
+            Button { MailCommand.reply.run(in: model) } label: { icon("arrowshape.turn.up.left") }
+                .buttonStyle(QuietButton())
+                .accessibilityLabel("Reply").help("Reply (R)")
+                .disabled(model.selection != row.id || model.hasNewMessage || model.messages.isEmpty || model.selecting)
+            #endif
             if includesFiling {
                 tool("Archive", "archivebox", .archive)
                 tool("Snooze", "clock", .snooze)
@@ -553,9 +552,19 @@ struct FileExport: FileDocument {
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: bytes) }
 }
 
+extension MailMessage {
+    var historyExcerpt: String {
+        body.prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+    var historyDescription: String {
+        date.formatted(date: .complete, time: .shortened) + ". " + historyExcerpt
+    }
+}
+
 struct MessageCard: View {
     let record: MailMessage
     var showsAttachments = true
+    var latestInReader = false
     var collapse: (() -> Void)? = nil
     @State private var showDetails = false
     #if os(macOS)
@@ -572,6 +581,7 @@ struct MessageCard: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Collapse message from " + record.sender)
+                .accessibilityValue(record.historyDescription)
                 .accessibilityIdentifier("history." + record.id)
             } else {
                 Color.clear.frame(width: 26, height: 1)
@@ -612,6 +622,7 @@ struct MessageCard: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Collapse message from " + record.sender)
+                .accessibilityValue(record.historyDescription)
                 .accessibilityIdentifier("history." + record.id)
             }
             Button { showDetails.toggle() } label: {
@@ -624,8 +635,13 @@ struct MessageCard: View {
                             .lineLimit(1).truncationMode(.middle)
                     }
                     #endif
+                    #if os(iOS)
+                    Image(systemName: showDetails ? "info.circle.fill" : "info.circle")
+                        .font(.subheadline)
+                    #else
                     Image(systemName: showDetails ? "chevron.up" : "chevron.down")
                         .font(.caption.weight(.medium))
+                    #endif
                 }.foregroundStyle(MailColor.secondary).touchTarget().contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -685,6 +701,13 @@ struct MessageCard: View {
             MessageText(bodyText: record.body, runs: record.bodyRuns ?? [])
                 .foregroundStyle(MailColor.ink).textSelection(.enabled).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                #if SPOKE_BENCHMARK
+                .background {
+                    if latestInReader, !record.body.isEmpty, !record.labels.contains("spoke:body-unavailable") {
+                        BenchmarkMarker(.message(MailKey(accountId: record.accountId, threadId: record.threadId)))
+                    }
+                }
+                #endif
             if showsAttachments, !record.attachments.isEmpty {
                 MessageAttachments(record: record)
             }
@@ -699,83 +722,160 @@ struct MessageCard: View {
 struct MessageAttachments: View {
     @Environment(Workspace.self) private var model
     let record: MailMessage
-    @State private var downloading = false
-    @State private var document: FileExport?
-    @State private var fileName = ""
-    @State private var exporting = false
+    @State private var transfer: Task<Void, Never>?
+    @State private var preview: Preview?
+    @State private var save: Export?
     #if os(iOS)
     @Environment(\.dynamicTypeSize) private var textSize
     #endif
 
+    private struct Preview: Identifiable {
+        let id = UUID()
+        let title: String
+        let text: String
+    }
+
+    private struct Export {
+        let name: String
+        let document: FileExport
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             ForEach(record.attachments.indices, id: \.self) { index in
-                let file = record.file(at: index)
-                Button { save(index) } label: {
-                    #if os(macOS)
-                    HStack(spacing: 9) {
-                        Image(systemName: "doc.text").foregroundStyle(MailColor.secondary)
-                        Text(verbatim: record.attachments[index].name).lineLimit(1).truncationMode(.middle)
-                            .foregroundStyle(MailColor.read)
-                        if let file {
-                            Text(file.displaySize).font(.caption).foregroundStyle(MailColor.secondary)
-                                .lineLimit(1).fixedSize()
-                        }
-                        Text(file == nil ? "Unavailable" : "Save")
-                            .fontWeight(.semibold)
-                            .foregroundStyle(file == nil ? MailColor.secondary : MailColor.ink).fixedSize()
-                    }.font(.callout.weight(.medium)).frame(minHeight: 32).touchTarget()
-                        .contentShape(Rectangle())
-                    #else
-                    let layout = textSize.isAccessibilitySize
-                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-                        : AnyLayout(HStackLayout(spacing: 10))
-                    layout {
-                        Label(record.attachments[index].name, systemImage: "doc.text")
-                            .foregroundStyle(MailColor.read).multilineTextAlignment(.leading)
-                            .lineLimit(3).truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if let file {
-                            Text(file.displaySize).font(.caption).foregroundStyle(MailColor.secondary).fixedSize()
-                        }
-                        Text(file == nil ? "Unavailable" : "Save")
-                            .fontWeight(.semibold)
-                            .foregroundStyle(file == nil ? MailColor.secondary : MailColor.ink).fixedSize()
-                    }
-                    .font(.callout.weight(.medium)).padding(.horizontal, 12).padding(.vertical, 8)
-                    .frame(minHeight: 48)
-                    .background(MailColor.field, in: RoundedRectangle(cornerRadius: 10))
-                    .contentShape(Rectangle())
-                    #endif
-                }.buttonStyle(.plain).disabled(file == nil || downloading || model.engine == nil)
-                    .accessibilityLabel(Text(verbatim: (file == nil ? "" : "Save ") + record.attachments[index].name))
-                    .accessibilityValue(Text(verbatim: file?.displaySize ?? "Unavailable"))
-                    .accessibilityHint(file == nil ? "" : "Save attachment to a location you choose")
+                attachment(index)
             }
         }
-        .fileExporter(isPresented: $exporting, document: document, contentType: .data, defaultFilename: fileName) { result in
-            if case .failure = result { model.failure = "Couldn’t save the attachment." }
-            document = nil
+        .disabled(model.engine == nil)
+        .sheet(item: $preview) { item in
+            TextAttachmentPreview(filename: item.title, text: item.text)
+        }
+        .background {
+            if let save {
+                ExportPanel(save: save) { failed in
+                    self.save = nil
+                    if failed { model.failure = "Couldn’t save the attachment." }
+                }
+            }
+        }
+        .onDisappear { reset() }
+        .onChange(of: record.accountId) { reset() }
+        .onChange(of: record.id) { reset() }
+        .onChange(of: record.attachments) { reset() }
+        .onChange(of: record.attachmentInfo) { reset() }
+    }
+
+    // Only create an export panel after the requested file is available.
+    private struct ExportPanel: View {
+        let save: Export
+        let done: (Bool) -> Void
+        @State private var visible = false
+
+        var body: some View {
+            Color.clear
+                .onAppear { visible = true }
+                .fileExporter(isPresented: $visible, document: save.document,
+                              contentTypes: [.data], defaultFilename: save.name) { result in
+                    if case .failure = result { done(true) } else { done(false) }
+                } onCancellation: {
+                    done(false)
+                }
         }
     }
 
-    private func save(_ index: Int) {
-        guard let engine = model.engine, !downloading else { return }
-        downloading = true
-        Task {
-            defer { downloading = false }
-            do {
-                let attachment: ComposeAttachment = try await engine.call(record.attachmentRequest(at: index))
-                guard let data = await Task.detached(operation: { Data(base64Encoded: attachment.data) }).value else {
-                    throw MailFailure(code: "invalid")
+    private func reset() {
+        transfer?.cancel()
+        transfer = nil
+        preview = nil
+        save = nil
+    }
+
+    private func attachment(_ index: Int) -> some View {
+        let metadata = record.attachments[index]
+        let file = record.file(at: index)
+        let canPreview = file?.canPreviewText == true
+        #if os(iOS)
+        let layout = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+            : AnyLayout(HStackLayout(spacing: 10))
+        #else
+        let layout = AnyLayout(HStackLayout(spacing: 14))
+        #endif
+        let name = HStack(spacing: 9) {
+            Image(systemName: canPreview ? "doc.text.magnifyingglass" : "doc")
+                .foregroundStyle(MailColor.secondary)
+            Text(verbatim: metadata.name).multilineTextAlignment(.leading)
+                .lineLimit(2).truncationMode(.middle).foregroundStyle(MailColor.read)
+            #if os(iOS)
+            Spacer(minLength: 0)
+            #endif
+            if let file {
+                Text(file.displaySize).font(.caption).foregroundStyle(MailColor.secondary).fixedSize()
+            }
+        }
+        .touchTarget().contentShape(Rectangle())
+        return layout {
+            if canPreview {
+                Button { open(index, previewing: true) } label: { name }
+                    .accessibilityLabel(Text(verbatim: "Preview " + metadata.name))
+                    .accessibilityIdentifier("previewAttachment.\(index)")
+                    .accessibilityValue(Text(verbatim: file?.displaySize ?? ""))
+                    .help("Preview attachment")
+            } else {
+                name
+            }
+            if file != nil {
+                Button { open(index, previewing: false) } label: {
+                    Text("Save").fontWeight(.semibold).foregroundStyle(MailColor.ink)
+                        .fixedSize().touchTarget().contentShape(Rectangle())
                 }
-                let name = String(attachment.name.unicodeScalars.filter {
-                    !CharacterSet.controlCharacters.contains($0) && !CharacterSet(charactersIn: "/:\\").contains($0)
-                }).trimmingCharacters(in: CharacterSet(charactersIn: ". ").union(.whitespacesAndNewlines))
-                fileName = name.isEmpty ? "attachment" : String(name.prefix(160))
-                document = FileExport(data: data)
-                exporting = true
-            } catch { model.show(error) }
+                .accessibilityLabel(Text(verbatim: "Save " + metadata.name))
+                .accessibilityHint("Save attachment to a location you choose")
+            } else {
+                Text("Unavailable").foregroundStyle(MailColor.secondary).fixedSize()
+            }
+        }
+        .buttonStyle(.plain).font(.callout.weight(.medium))
+        #if os(iOS)
+        .padding(.horizontal, 12).padding(.vertical, 2)
+        .background(MailColor.field, in: RoundedRectangle(cornerRadius: 10))
+        #else
+        .frame(minHeight: 32)
+        #endif
+    }
+
+    private func open(_ index: Int, previewing: Bool) {
+        guard let engine = model.engine, transfer == nil, let file = record.file(at: index) else { return }
+        let metadata = record.attachments[index]
+        transfer = Task {
+            defer { if !Task.isCancelled { transfer = nil } }
+            do {
+                let request = try record.attachmentRequest(at: index, preview: previewing)
+                if previewing {
+                    let content: AttachmentPreview = try await engine.call(request)
+                    guard !Task.isCancelled, engine === model.engine else { return }
+                    preview = Preview(title: metadata.name, text: content.text)
+                } else {
+                    let attachment: ComposeAttachment = try await engine.call(request)
+                    try Task.checkCancellation()
+                    guard engine === model.engine else { return }
+                    guard let data = await Task.detached(priority: .userInitiated, operation: {
+                        Data(base64Encoded: attachment.data)
+                    }).value, Int64(data.count) == file.bytes, attachment.name == metadata.name
+                    else { throw MailFailure(code: "conflict") }
+                    guard !Task.isCancelled, engine === model.engine else { return }
+                    let clean = String(attachment.name.unicodeScalars.filter {
+                        !CharacterSet.controlCharacters.contains($0) && !CharacterSet(charactersIn: "/:\\").contains($0)
+                    }).trimmingCharacters(in: CharacterSet(charactersIn: ". ").union(.whitespacesAndNewlines))
+                    save = Export(name: clean.isEmpty ? "attachment" : String(clean.prefix(160)),
+                                  document: FileExport(data: data))
+                }
+            } catch {
+                guard !Task.isCancelled, engine === model.engine else { return }
+                if previewing, (error as? MailFailure)?.code == "invalid" {
+                    model.failure = "Can’t preview this file as plain text. You can still save it."
+                } else { model.show(error) }
+            }
         }
     }
 }

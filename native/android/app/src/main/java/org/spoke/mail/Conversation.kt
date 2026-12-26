@@ -11,7 +11,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -33,10 +32,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -266,9 +268,7 @@ internal fun Message.route() = buildString {
                     else -> formattedBody(text, emptyList())
                 }
             }
-            SelectionContainer(Modifier.padding(horizontal = Edge).padding(top = 4.dp, bottom = 12.dp)) {
-                Text(content, Modifier.fillMaxWidth(), style = type.bodyLarge)
-            }
+            MessageText(content, Modifier.padding(horizontal = Edge).padding(top = 4.dp, bottom = 12.dp))
             if (quote.isNotEmpty()) TextButton(onClick = { quoted = !quoted }, Modifier.padding(horizontal = Edge - 12.dp)) {
                 Text(if (quoted) "Hide quoted text" else "Show quoted text", Modifier.weight(1f, fill = false).padding(end = 4.dp))
                 Disclosure(quoted)
@@ -280,6 +280,10 @@ internal fun Message.route() = buildString {
 
 @Composable internal fun MessageFiles(vm: Mailbox, message: Message, inset: Dp = Edge) {
     if (message.attachments.isEmpty()) return
+    // The reader and the reply composer can show different versions of the same message.
+    val account = vm.account(message.accountId)?.takeUnless { vm.removing }
+    var preview by remember(vm, vm.filter, vm.opened, vm.editor, account, message.id, message.threadId,
+        message.attachments, message.attachmentInfo) { mutableStateOf<Int?>(null) }
     var saving by rememberSaveable { mutableStateOf<String?>(null) }
     val destination = rememberLauncherForActivityResult(CreateDocument("application/octet-stream")) { uri ->
         vm.export(saving, message, uri)
@@ -289,32 +293,69 @@ internal fun Message.route() = buildString {
     message.attachments.forEachIndexed { index, file ->
         val name = safeFileName(file.name)
         val info = message.fileAt(index)
+        val previewable = info?.canPreviewText == true && account != null
+        val canSave = info != null && saving == null
+        fun save() {
+            val request = vm.chooseFile(message, index) ?: return
+            saving = request
+            try { destination.launch(name) }
+            catch (_: android.content.ActivityNotFoundException) {
+                vm.export(request, message, null)
+                saving = null
+                vm.notice = Notice("No file picker is available.")
+            }
+        }
         HStack(Modifier.padding(horizontal = inset, vertical = 4.dp).fillMaxWidth().clip(MaterialTheme.shapes.medium)
             .border(1.dp, colors.outlineVariant, MaterialTheme.shapes.medium)
-            .clickable(enabled = info != null && saving == null, onClickLabel = "Save file") {
-                val request = vm.chooseFile(message, index) ?: return@clickable
-                saving = request
-                try { destination.launch(name) }
-                catch (_: android.content.ActivityNotFoundException) {
-                    vm.export(request, message, null)
-                    saving = null
-                    vm.notice = Notice("No file picker is available.")
+            .then(if (previewable) Modifier else Modifier.clickable(enabled = canSave, onClickLabel = "Save file", onClick = ::save))
+            .padding(end = 8.dp), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+            val tap = if (!previewable) Modifier else Modifier
+                .clickable(enabled = saving == null, role = Role.Button) { preview = index }
+                .semantics { contentDescription = "Preview $name" }
+            HStack(Modifier.weight(1f).then(tap).heightIn(min = 48.dp).padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
+                Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
+                Icon(Symbols.Attach, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                Column(Modifier.weight(1f)) {
+                    Text(name, style = MaterialTheme.typography.bodyMedium)
+                    info?.let {
+                        val size = Formatter.formatShortFileSize(LocalContext.current, it.bytes)
+                        Text(if (previewable) "Preview · $size" else size,
+                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
-            .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
-            Icon(Symbols.Attach, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-            Column(Modifier.weight(1f)) {
-                Text(name, style = MaterialTheme.typography.bodyMedium)
-                info?.let {
-                    Text(Formatter.formatShortFileSize(LocalContext.current, it.bytes),
-                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-            Text(if (info == null) "Unavailable" else "Save",
+            if (previewable) TextButton(onClick = ::save, enabled = canSave,
+                modifier = Modifier.semantics { contentDescription = "Save $name" }) { Text("Save") }
+            if (!previewable) Text(if (info == null) "Unavailable" else "Save",
                 color = if (info == null) colors.onSurfaceVariant else colors.primary,
                 style = MaterialTheme.typography.labelLarge)
         }
     }
+    preview?.let { index ->
+        key(index) { TextPreview(vm, message, index) { preview = null } }
+    }
+}
+
+@Composable private fun TextPreview(vm: Mailbox, message: Message, index: Int, close: () -> Unit) {
+    // Closing the dialog cancels its read. Never restore file contents from saved state.
+    var result by remember { mutableStateOf<AttachmentPreview?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        try { result = vm.previewAttachment(message, index) }
+        catch (_: MailError) { failed = true }
+    }
+    AlertDialog(onDismissRequest = close,
+        title = { Text(safeFileName(message.attachments[index].name), maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = {
+            val text = result?.text
+            when {
+                failed -> Problem("Couldn’t preview this file. Reopen the message or save the file.")
+                text == null -> Waiting()
+                text.isEmpty() -> Text("Empty file")
+                else -> ScrollingText(text, MaterialTheme.typography.bodyMedium)
+            }
+        },
+        confirmButton = { TextButton(onClick = close) { Text("Close") } })
 }
 
 @Composable private fun Summary(vm: Mailbox, clock: Clock) {
@@ -327,7 +368,7 @@ internal fun Message.route() = buildString {
             Heading("Summary", Modifier.weight(1f))
             TextButton(onClick = vm::closeSummary) { Text("Close") }
         }
-        SelectionContainer { Text(summary.text, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodyLarge) }
+        MessageText(AnnotatedString(summary.text))
         Sources(summary.sourceIds.mapNotNull { id -> vm.messages.find { it.id == id } }, clock, vm.now())
     }
 }
@@ -367,7 +408,7 @@ internal fun Message.route() = buildString {
         AlertDialog(onDismissRequest = { shown = null }, title = { Text(message.sender) }, text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(clock.full(message.at), style = MaterialTheme.typography.bodySmall)
-                SelectionContainer { Text(message.body.trim(), style = MaterialTheme.typography.bodyLarge, color = colors.onSurface) }
+                MessageText(AnnotatedString(message.body.trim()))
                 message.attachments.forEach { Text(safeFileName(it.name), style = MaterialTheme.typography.bodyMedium) }
             }
         }, dismissButton = {

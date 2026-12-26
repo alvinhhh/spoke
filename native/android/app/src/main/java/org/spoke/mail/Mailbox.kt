@@ -534,6 +534,11 @@ internal class Mailbox(
     }
     fun closeSummary() { summarizer?.cancel(); summary = null; summarizing = false }
 
+    suspend fun previewAttachment(message: Message, index: Int): AttachmentPreview {
+        if (removing || account(message.accountId) == null) throw MailError("wrongAccount")
+        return engine.previewAttachment(message, index)
+    }
+
     private val picker = FilePicker()
     fun chooseFile(message: Message, index: Int): String? = picker.begin(message, index).also {
         if (it == null) notice = Notice("Reopen the message to save this file.")

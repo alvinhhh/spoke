@@ -36,9 +36,11 @@ pub struct ReaderMessage {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AttachmentInfo {
     pub bytes: i64,
     pub version: String,
+    pub can_preview_text: bool,
 }
 
 // A provider can replace an attachment without changing its name, MIME type
@@ -87,6 +89,7 @@ fn thread_id(db: &Connection, m: &Message) -> Result<String> {
 }
 
 mod preview;
+mod text_attachment;
 pub(crate) use preview::draft_excerpt;
 
 fn classify(m: &Message) -> (&'static str, &'static str) {
@@ -581,9 +584,11 @@ impl Mailbox {
                     &row.get::<_, Vec<u8>>(3)?,
                 )?),
             };
+            let bytes = row.get(1)?;
             info[index] = Some(AttachmentInfo {
-                bytes: row.get(1)?,
+                bytes,
                 version,
+                can_preview_text: text_attachment::supported(file, bytes),
             });
         }
         Ok(info)
@@ -597,11 +602,38 @@ impl Mailbox {
         self.read_file(id, index, Some(version))
     }
 
+    pub fn preview_attachment(&self, id: &str, index: usize, version: &str) -> Result<String> {
+        let (item, data) = self.file_bytes(id, index, Some(version), text_attachment::LIMIT)?;
+        text_attachment::decode(&item, data)
+    }
+
     fn read_file(&self, id: &str, index: usize, expected: Option<&str>) -> Result<Attachment> {
-        let (body, data): (String, Vec<u8>) = self.db.query_row(
-            "SELECT payload,data FROM messages JOIN files USING(uid) WHERE uid=?1 AND position=?2",
-            params![id,index as i64], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional()?.ok_or(Error::Unavailable)?;
+        let (mut item, data) = self.file_bytes(id, index, expected, i64::MAX)?;
+        item.data = STANDARD.encode(data);
+        Ok(item)
+    }
+
+    fn file_bytes(
+        &self,
+        id: &str,
+        index: usize,
+        expected: Option<&str>,
+        limit: i64,
+    ) -> Result<(Attachment, Vec<u8>)> {
+        // Refuse an oversized preview before copying the blob into memory.
+        let (body, data): (String, Option<Vec<u8>>) = self
+            .db
+            .query_row(
+                "SELECT payload,CASE WHEN length(data)<=?3 THEN data END
+             FROM messages JOIN files USING(uid) WHERE uid=?1 AND position=?2",
+                params![id, index as i64, limit],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::Unavailable)?;
+        // Only small files can be offered for preview. A larger replacement
+        // means the reader no longer describes what is in the cache.
+        let data = data.ok_or(Error::Conflict)?;
         let mut message: Message = parse(&body)?;
         let item = message.attachments.get_mut(index).ok_or(Error::Storage)?;
         if let Some(version) = expected
@@ -609,8 +641,7 @@ impl Mailbox {
         {
             return Err(Error::Conflict);
         }
-        item.data = STANDARD.encode(data);
-        Ok(std::mem::take(item))
+        Ok((std::mem::take(item), data))
     }
 
     pub fn correct(&self, tid: &str, category: Option<&str>) -> Result<()> {
@@ -767,6 +798,42 @@ mod checkpoint_tests {
                 assert_eq!(m.take_pending().unwrap().unwrap().uid, "old");
             }
         }
+    }
+
+    #[test]
+    fn text_attachment_replaced_by_a_large_file_invalidates_the_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = mailbox(&dir, false);
+        let m = store.mailbox_mut("work").unwrap();
+        let messages: Vec<Message> =
+            serde_json::from_str(include_str!("../../../fixtures/messages.json")).unwrap();
+        let message = messages.into_iter().find(|m| m.id == "q2").unwrap();
+        let mut page = Page {
+            messages: vec![message],
+            ..Default::default()
+        };
+        m.apply(&page, None).unwrap();
+        let old = m.reader_thread("quote").unwrap()[0]
+            .attachment_info
+            .remove(0)
+            .unwrap();
+        assert!(old.can_preview_text);
+        page.messages[0].attachments[0].data =
+            STANDARD.encode(vec![b'a'; text_attachment::LIMIT as usize + 1]);
+        m.apply(&page, None).unwrap();
+        let current = m.reader_thread("quote").unwrap()[0]
+            .attachment_info
+            .remove(0)
+            .unwrap();
+        assert!(!current.can_preview_text);
+        assert_eq!(
+            m.preview_attachment("q2", 0, &old.version),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            m.selected_attachment("q2", 0, &current.version).unwrap(),
+            page.messages[0].attachments[0]
+        );
     }
 
     #[test]

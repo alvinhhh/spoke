@@ -63,6 +63,8 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertTrue(message.attachments[0].data.isEmpty)
         XCTAssertGreaterThan(info.bytes, 0)
         XCTAssertFalse(info.displaySize.isEmpty)
+        let preview: AttachmentPreview = try await engine.call(message.attachmentRequest(at: 0, preview: true))
+        XCTAssertEqual(preview.text, "400 copies — USD 650\n")
         let saved: ComposeAttachment = try await engine.call(message.attachmentRequest(at: 0))
         XCTAssertEqual(info.bytes, Int64(saved.byteCount))
         XCTAssertEqual(saved.name, message.attachments[0].name)

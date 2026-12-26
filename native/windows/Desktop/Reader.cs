@@ -17,11 +17,11 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     private readonly CommandBar commands = Toolbar();
-    private readonly StackPanel reader = new() { Spacing = 20 };
+    private readonly StackPanel reader = new() { Spacing = 16 };
     private readonly ScrollViewer reading = new() { Padding = new(16, 12, 16, 32), IsTabStop = true };
     private readonly Rectangle edge = new() { Style = Theme.Get<Style>("LineStyle"), VerticalAlignment = VerticalAlignment.Top };
     private readonly RowDefinition composeRow = new() { Height = new(0) }, readingRow = new();
-    private readonly QuerySlot threads = new();
+    private readonly QuerySlot threads = new(), previews = new();
     private Button back = null!;
     private AppBarButton star = null!, unread = null!, dismiss = null!, undo = null!;
     private AppBarButton[] conversation = [], single = [];
@@ -32,10 +32,11 @@ internal sealed partial class Workspace
     {
         AutomationProperties.SetName(readerPane, "Message");
         AutomationProperties.SetLandmarkType(readerPane, AutomationLandmarkType.Main);
-        var reply = Command("Reply", "\uE8CA", "R", () => Compose(ComposeMode.Reply));
+        // An arrow back, a letter for everyone and an arrow on. As three envelopes they look the same at this size.
+        var reply = Command("Reply", "\uE97A", "R", () => Compose(ComposeMode.Reply));
         var replyAll = Command("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
-        var forward = Command("Forward", "\uE89C", "F", () => Compose(ComposeMode.Forward));
-        var replyFrom = Command("Reply from another address…", "\uE8CA", "", () => Compose(ComposeMode.Reply, true));
+        var forward = Command("Forward", "\uEE35", "F", () => Compose(ComposeMode.Forward));
+        var replyFrom = Command("Reply from another address…", "\uE97A", "", () => Compose(ComposeMode.Reply, true));
         var archive = Command("Archive", "\uE7B8", "E", Archive);
         var trash = Command("Move to trash", "\uE74D", "Delete", Trash);
         dismiss = Command("Dismiss reminder", "\uE711", "", DismissReminder);
@@ -68,6 +69,8 @@ internal sealed partial class Workspace
         AutomationProperties.SetAccessibilityView(reading, AccessibilityView.Control);
         AutomationProperties.SetAutomationId(reading, "ConversationReader");
         reading.Content = reader;
+        reading.RegisterPropertyChangedCallback(Control.PaddingProperty, (_, _) => FitPage());
+        FitPage();
         readerPane.RowDefinitions.Add(new() { Height = GridLength.Auto });
         readerPane.RowDefinitions.Add(composeRow);
         readerPane.RowDefinitions.Add(readingRow);
@@ -75,6 +78,19 @@ internal sealed partial class Workspace
         Place(readerPane, reading, 2);
         Place(readerPane, edge, 2);
         UpdateCommands();
+    }
+
+    // Padding below the viewer cuts off scrolled text. The page carries that space instead, so a message is read down to the
+    // edge of the window. Below a draft there is no padding above or below, and the page has none either.
+    private void FitPage()
+    {
+        var padding = reading.Padding;
+        if (padding.Bottom > 0)
+        {
+            reader.Margin = new(0, 0, 0, padding.Bottom);
+            reading.Padding = new(padding.Left, padding.Top, padding.Right, 0);
+        }
+        else if (padding.Top == 0) reader.Margin = new(0);
     }
 
     private AppBarButton Choices(string label, string glyph, Func<MenuChoice, MenuFlyoutItem[]> choices)
@@ -239,8 +255,12 @@ internal sealed partial class Workspace
                 {
                     if (next.LastOrDefault() is Letter { Fold: null })
                         next.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle") });
-                    if (letter is { Fold: null } && Same(letter.Message, message))
+                    // The expanded panel shows the letter and its files, not its
+                    // flags. Keep the text selection and preview across flag syncs.
+                    if (letter is { Fold: null } && Same(letter.Message with
+                        { Revision = message.Revision, Unread = message.Unread, Starred = message.Starred }, message))
                     {
+                        letter.Message = message;
                         if (TimeChanged(message)) letter.Children[0] = Head(message, Soon(message.At));
                         next.Add(letter);
                     }
@@ -324,6 +344,8 @@ internal sealed partial class Workspace
             var row = new Grid { ColumnSpacing = 12, Margin = new(0, 0, 0, 6) };
             row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new());
+            row.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            row.RowDefinitions.Add(new() { Height = GridLength.Auto });
             var clip = Theme.Icon("\uE723");
             clip.VerticalAlignment = VerticalAlignment.Center;
             AutomationProperties.SetAccessibilityView(clip, AccessibilityView.Raw);
@@ -342,8 +364,23 @@ internal sealed partial class Workspace
             {
                 row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                 var save = Action("Save", "Save " + file.Name, () => Download(message, index, current));
-                save.VerticalAlignment = VerticalAlignment.Center;
-                Place(row, save, 0, 2);
+                var actions = Line(save);
+                if (part.CanPreviewText)
+                {
+                    Button preview = null!;
+                    preview = Action("Preview", "Preview " + file.Name, () => PreviewText(preview, message, index, current));
+                    actions.Children.Insert(0, preview);
+                    // Beside two buttons, a narrow pane or large text would leave no room for the name.
+                    row.SizeChanged += (_, e) =>
+                    {
+                        bool below = e.NewSize.Width < 380 * display.TextScaleFactor;
+                        Grid.SetRow(actions, below ? 1 : 0);
+                        Grid.SetColumn(actions, below ? 1 : 2);
+                        actions.Margin = new(0, below ? 8 : 0, 0, 0);
+                    };
+                }
+                actions.VerticalAlignment = VerticalAlignment.Center;
+                Place(row, actions, 0, 2);
             }
             yield return Column(10, new Rectangle { Style = Theme.Get<Style>("LineStyle") }, row);
         }
@@ -426,6 +463,39 @@ internal sealed partial class Workspace
         await CountOutbox();
         await Load();
         await Edit(draft, origin);
+    }
+
+    // Reads the same version of the file that Save would. Nothing is written, and the message or dialog it belongs to must still be open.
+    private async Task PreviewText(Button opener, Message message, int index, Func<bool>? current)
+    {
+        var store = mail;
+        var host = dialog;
+        var source = previews.Start();
+        bool Active() => previews.Active(source) && !closing && store == mail && dialog == host && opener.IsLoaded &&
+            (host != null || MailShown && readerPane.Visibility == Visibility.Visible) && (current?.Invoke() ?? composer == null);
+        try
+        {
+            if (!Active()) return;
+            var listed = message.Attachments[index];
+            string? text = null;
+            var note = "This file isn’t plain UTF-8 text, so Spoke can’t show it. You can still save it.";
+            try
+            {
+                text = (await store.PreviewAttachment(message, index, source.Token)).Text;
+                if (message.FileAt(index) is { } part) note = Size(part.Bytes);
+            }
+            catch (MailException e) when (e.Code == "invalid") { }
+            // Said in the preview, because a notice would be behind a dialog.
+            catch (MailException e) { note = e.Message; }
+            if (!Active()) return;
+            PlainTextPreview.Show(opener, listed.Name, text, note, display.TextScaleFactor).Closed += (_, _) =>
+            {
+                // A refresh can replace the row below the preview, and the focus would have nowhere to return to.
+                if (opener.IsLoaded || closing || dialog != null || !MailShown || readerPane.Visibility != Visibility.Visible) return;
+                Enter(composer is Editing open ? open.Body : (Control)reading);
+            };
+        }
+        finally { previews.Finish(source); }
     }
 
     // Known document types keep their extension and Windows is told where they came from. Anything else is saved as plain data.

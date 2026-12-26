@@ -41,9 +41,10 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val offline: Boolean, val version: Long,
 )
 @Serializable data class Attachment(val name: String, val mime: String, val data: String = "")
-@Serializable data class AttachmentInfo(val bytes: Long, val version: String) {
+@Serializable data class AttachmentInfo(val bytes: Long, val version: String, val canPreviewText: Boolean = false) {
     override fun toString() = "AttachmentInfo(<redacted>)"
 }
+@Serializable internal class AttachmentPreview(val text: String)
 @Serializable data class BodyRun(val start: Int, val length: Int, val style: Int)
 @Serializable data class Message(
     val accountId: String, val id: String, val threadId: String, val internetId: String = "",

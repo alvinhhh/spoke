@@ -80,6 +80,16 @@ public sealed class SpokeTestWindow
         });
     }
 
+    public bool PreviewHolds(string field, string expected)
+    {
+        return Try(delegate
+        {
+            var box = Find(Edit, n => n == field, true);
+            var content = box == null ? null : box.GetCurrentPropertyValue(Value) as string;
+            return content != null && content.TrimEnd('\r', '\n') == expected;
+        });
+    }
+
     public bool Press(string button)
     {
         return Try(delegate

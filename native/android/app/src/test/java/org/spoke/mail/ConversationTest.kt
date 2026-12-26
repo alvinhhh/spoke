@@ -1,9 +1,16 @@
 package org.spoke.mail
 
+import android.text.Spanned
+import android.text.style.StyleSpan
+import android.view.View
+import android.widget.TextView
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.core.view.allViews
 import androidx.test.core.app.ActivityScenario
 import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
@@ -13,6 +20,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowLooper
 
 /** What an open thread shows first, and which mailbox its reply bar names. All mail here is made up. */
@@ -84,6 +92,85 @@ class ConversationTest {
         rule.onAllNodes(hasText("Maya Patel") and hasStateDescription("Expanded")).assertCountEquals(2)
         rule.onAllNodes(hasText("Maya Patel") and hasStateDescription("Expanded")).onFirst().performClick()
         header("Maya Patel", "Collapsed").assertIsDisplayed()
+    }
+
+    private fun FakeEngine.offer(text: String, version: String = "one", preview: Boolean = true) {
+        val message = thread(key).first { it.id == "q2" }
+        deliver(message.copy(attachmentInfo = listOf(AttachmentInfo(text.toByteArray().size.toLong(), version, preview))))
+        answers["previewAttachment"] = buildJsonObject { put("text", text) }
+    }
+
+    private fun View.reader() = allViews.filterIsInstance<TextView>().single { it.isTextSelectable }
+    private fun previewDialog() = checkNotNull(ShadowDialog.getLatestDialog())
+
+    @Test fun textPreviewOpensOnlyOnRequestAndClosesWhenTheFileChanges() {
+        val text = "400 copies — USD 650\r\n👨🏾‍💻 e\u0301 https://example.org\n"
+        open {
+            offer(text)
+        }
+        val preview = rule.onNodeWithContentDescription("Preview print-quote.txt")
+        preview.assertHasClickAction()
+        rule.onNodeWithContentDescription("Save print-quote.txt").assertHasClickAction()
+        assertTrue(fake.operations("previewAttachment").isEmpty())
+        preview.performClick()
+        val first = rule.runOnIdle {
+            previewDialog().also {
+                val reader = it.window!!.decorView.reader()
+                assertTrue(reader.isShown)
+                assertEquals(text, reader.text.toString())
+                assertTrue(reader.urls.isEmpty())
+                assertFalse(reader.linksClickable)
+                assertNull(reader.keyListener)
+                assertFalse(reader.isSaveEnabled)
+                assertFalse(reader.isSaveFromParentEnabled)
+            }
+        }
+        rule.onNodeWithText("Close").performClick()
+        rule.runOnIdle { assertFalse(first.isShowing) }
+        preview.performClick()
+        val second = rule.runOnIdle { previewDialog().also { assertTrue(it.isShowing) } }
+        arrive { offer(text, "two", false) }
+        rule.runOnIdle { assertFalse(second.isShowing) }
+        preview.assertDoesNotExist()
+        rule.onNodeWithText("Save").assertHasClickAction()
+        assertEquals(2, fake.operations("previewAttachment").size)
+        assertTrue(fake.operations("attachment").isEmpty())
+    }
+
+    @Test fun textPreviewScrollsAtTheByteLimitWithLargeType() {
+        RuntimeEnvironment.setFontScale(2f)
+        val text = "\n".repeat(256 * 1024)
+        open { offer(text) }
+        rule.onNodeWithContentDescription("Preview print-quote.txt").performScrollTo().performClick()
+        rule.runOnIdle {
+            val reader = previewDialog().window!!.decorView.reader()
+            assertEquals(text.length + 1, reader.lineCount)
+            assertTrue(reader.height > 0 && reader.canScrollVertically(1))
+            reader.scrollTo(0, reader.layout.height - reader.height)
+            assertTrue(reader.canScrollVertically(-1))
+        }
+        rule.onNodeWithText("Close").assertIsDisplayed().performClick()
+    }
+
+    @Test fun emptyPreviewHasAnExplicitEmptyState() {
+        open { offer("") }
+        rule.onNodeWithContentDescription("Preview print-quote.txt").performClick()
+        rule.onNodeWithText("Empty file").assertIsDisplayed()
+        rule.onNodeWithText("Close").performClick()
+    }
+
+    @Test fun longBodiesKeepTheirFormattingAndFinalParagraph() {
+        val text = "First" + "\n".repeat(12_000) + "Last"
+        open {
+            val message = thread(key).first { it.id == "q2" }
+            deliver(message.copy(body = text, bodyRuns = listOf(BodyRun(0, 5, 1))))
+        }
+        activity.onActivity {
+            val reader = it.window.decorView.reader()
+            assertTrue(reader.canScrollVertically(1))
+            assertEquals(text, reader.text.toString())
+            assertEquals(1, (reader.text as Spanned).getSpans(0, 5, StyleSpan::class.java).size)
+        }
     }
 
     @Test fun earlierUnreadMailSaysSoWhileCollapsed() {

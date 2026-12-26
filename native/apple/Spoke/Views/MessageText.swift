@@ -24,8 +24,20 @@ struct MessageText: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        if runs.isEmpty {
+            SelectableMessageText(text: bodyText)
+        } else {
+            styledBody
+        }
+        #else
+        styledBody
+        #endif
+    }
+
+    private var styledBody: some View {
         let input = Content(text: bodyText, runs: runs)
-        Group {
+        return Group {
             if let styled, styled.source == input {
                 Text(styled.value)
             } else {

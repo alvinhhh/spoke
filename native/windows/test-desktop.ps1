@@ -86,7 +86,7 @@ function Save-Screenshot([string] $Name) {
             return
         } catch {
             if ($attempt -lt $tries) { Start-Sleep -Milliseconds 250; continue }
-            if ($Name -in 'first-connect','inbox','quote','reply') { throw }
+            if ($Name -in 'first-connect','inbox','quote','preview','reply') { throw }
             Write-Warning "No screenshot of $Name. $($_.Exception.Message)"
         }
     }
@@ -349,6 +349,13 @@ try {
 
     Open-Quote
     Save-Screenshot 'quote'
+    Wait-Until 'the preview button' $StepSeconds { $script:ui.Press('Preview print-quote.txt') }
+    Wait-Until 'the attachment text with the corrected price' $StepSeconds {
+        $script:ui.PreviewHolds('Text of print-quote.txt', ('400 copies ' + [char]0x2014 + ' USD 650'))
+    }
+    Save-Screenshot 'preview'
+    Wait-Until 'Close preview' $StepSeconds { $script:ui.Press('Close preview') }
+    Wait-Until 'the preview to leave' $StepSeconds { $script:ui.Absent($button, 'Close preview') }
     Write-Output 'Passed: the work quote opens in the reader.'
 
     Open-Reply

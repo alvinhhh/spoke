@@ -39,6 +39,37 @@ class EngineTest {
         assertEquals(180, safeFileName("a".repeat(500)).length)
     }
 
+    @Test fun previewNeedsAnExplicitVersionedOfferAndUsesTheSaveIdentity() = runBlocking {
+        val legacy = Json.decodeFromString<AttachmentInfo>("""{"bytes":23,"version":"one"}""")
+        val offer = Json.decodeFromString<AttachmentInfo>("""{"bytes":23,"version":"two","canPreviewText":true}""")
+        val file = Attachment("same.txt", "text/plain")
+        val message = FakeEngine().install().readerThread(ThreadKey("work", "quote")).last()
+            .copy(attachments = listOf(file, file), attachmentInfo = listOf(legacy, offer))
+        val caller = Thread.currentThread()
+        val fake = Fake { request ->
+            assertNotSame(caller, Thread.currentThread())
+            val op = request.getValue("op").jsonPrimitive.content
+            assertEquals(buildJsonObject {
+                put("op", op); put("accountId", "work"); put("messageId", message.id)
+                put("index", 1); put("fileVersion", "two")
+            }, request)
+            when (op) {
+                "previewAttachment" -> ok("""{"text":"400 copies — USD 650\n"}""")
+                "attachment" -> ok(Json.encodeToJsonElement(file).toString())
+                else -> error("unexpected call")
+            }
+        }
+        val engine = Engine(fake, 1)
+        assertEquals("conflict", runCatching { engine.previewAttachment(message, 0) }.exceptionOrNull()?.code)
+        val incomplete = message.copy(attachmentInfo = listOf(offer))
+        assertEquals("conflict", runCatching { engine.previewAttachment(incomplete, 0) }.exceptionOrNull()?.code)
+        assertTrue(fake.ids.isEmpty())
+        assertEquals("400 copies — USD 650\n", engine.previewAttachment(message, 1).text)
+        assertEquals(file, engine.attachment(message, 1))
+        engine.close()
+        assertEquals(2, fake.ids.size)
+    }
+
     @Test fun exactWireFieldsAndOpaqueIds() = runBlocking {
         val key = ThreadKey("a:b", "c:🌻")
         val fake = Fake { request ->

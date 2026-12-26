@@ -63,6 +63,71 @@ final class InboxFlowTests: XCTestCase {
         session.draft.revision += 1
     }
 
+    func testPlainMessageSupportsSelectionAndDynamicTypeWithoutActivatingLinks() throws {
+        let lines = "USD 650 👩‍💻\n" + String(repeating: "abc 123 https://example.invalid/\n", count: 24)
+        var body = lines + "Last line"
+        func textView(in root: UIView) -> UITextView? {
+            if let found = root as? UITextView { return found }
+            for subview in root.subviews {
+                if let found = textView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        let display = { (size: DynamicTypeSize) in
+            MessageText(bodyText: body, runs: [])
+                .fixedSize(horizontal: false, vertical: true)
+                .environment(\.dynamicTypeSize, size)
+        }
+        let host = UIHostingController(rootView: display(.large))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let container = UIViewController()
+        window.rootViewController = container
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        container.addChild(host)
+        container.view.addSubview(host.view)
+        host.didMove(toParent: container)
+        host.safeAreaRegions = []
+        func measure(width: CGFloat) throws -> CGFloat {
+            let fit = host.sizeThatFits(in: CGSize(width: width, height: 20_000))
+            XCTAssertLessThanOrEqual(fit.width, width + 1)
+            host.view.frame = CGRect(origin: .zero, size: fit)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let view = try XCTUnwrap(textView(in: host.view))
+            XCTAssertEqual(view.text, body)
+            XCTAssertFalse(view.isEditable)
+            XCTAssertTrue(view.isSelectable)
+            XCTAssertFalse(view.isScrollEnabled)
+            XCTAssertTrue(view.dataDetectorTypes.isEmpty)
+            let manager = view.layoutManager
+            manager.ensureLayout(for: view.textContainer)
+            let actual = manager.usedRect(for: view.textContainer)
+            let glyphs = manager.glyphRange(for: view.textContainer)
+            let content = body.trimmingCharacters(in: .newlines) as NSString
+            let end = manager.glyphIndexForCharacter(at: content.length - 1)
+            let last = manager.boundingRect(forGlyphRange: NSRange(location: end, length: 1), in: view.textContainer)
+            let detail = "Host \(fit), view \(view.bounds), text \(actual), last \(last), proposed \(view.sizeThatFits(fit))"
+            XCTAssertEqual(NSMaxRange(glyphs), manager.numberOfGlyphs, detail)
+            XCTAssertGreaterThanOrEqual(view.bounds.height + 1, last.maxY, detail)
+            XCTAssertGreaterThanOrEqual(fit.height + 1, last.maxY, detail)
+            return fit.height
+        }
+        let wide = try measure(width: 400)
+        let narrow = try measure(width: 224)
+        XCTAssertGreaterThan(narrow, wide)
+        host.rootView = display(.accessibility2)
+        XCTAssertGreaterThan(try measure(width: 224), narrow)
+        // A trailing newline can affect the suggested height. The last visible
+        // glyph must fit in the actual, non-scrolling text view either way.
+        body = lines
+        host.rootView = display(.large)
+        _ = try measure(width: 400)
+        _ = try measure(width: 224)
+    }
+
     func testConversationRowFitsACompactSelectionAndGrowsWithTextSize() {
         let account = MailAccount(id: "work", provider: .graph, email: "personal-mailbox@research.example",
                                   name: "Alex", aliases: [], signature: "", sample: false)
@@ -300,6 +365,8 @@ final class InboxFlowTests: XCTestCase {
             XCTAssertFalse(text.contains("USD 800"))
             XCTAssertNil(MailMessage.textForSharing(in: mail.messages, key: weekend))
             XCTAssertEqual(correction.file(at: 0)?.bytes, 23)
+            let preview: AttachmentPreview = try await engine.call(correction.attachmentRequest(at: 0, preview: true))
+            XCTAssertEqual(preview.text, "400 copies — USD 650\n")
             let request = try correction.attachmentRequest(at: 0)
             let file: ComposeAttachment = try await engine.call(request)
             XCTAssertEqual(file.name, "print-quote.txt")

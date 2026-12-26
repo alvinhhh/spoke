@@ -63,6 +63,12 @@ pub enum Request {
         index: usize,
         file_version: String,
     },
+    PreviewAttachment {
+        account_id: String,
+        message_id: String,
+        index: usize,
+        file_version: String,
+    },
     Achievements {
         account_id: String,
         offset_minutes: i32,

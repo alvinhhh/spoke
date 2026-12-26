@@ -91,9 +91,15 @@ struct BodyRun: Codable, Equatable, Sendable {
     let start, length, style: Int
 }
 
+struct AttachmentPreview: Decodable, Sendable, CustomStringConvertible {
+    let text: String
+    var description: String { "AttachmentPreview(<redacted>)" }
+}
+
 struct AttachmentInfo: Codable, Equatable, Sendable {
     let bytes: Int64
     let version: String
+    var canPreviewText: Bool? = nil
 
     var displaySize: String {
         bytes.formatted(.byteCount(style: .file, spellsOutZero: false))
@@ -119,9 +125,11 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
         return file
     }
 
-    func attachmentRequest(at index: Int) throws -> MailRequest {
-        guard let file = file(at: index) else { throw MailFailure(code: "conflict") }
-        return MailRequest(op: "attachment", accountId: accountId, messageId: id,
+    func attachmentRequest(at index: Int, preview: Bool = false) throws -> MailRequest {
+        guard let file = file(at: index), !preview || file.canPreviewText == true else {
+            throw MailFailure(code: "conflict")
+        }
+        return MailRequest(op: preview ? "previewAttachment" : "attachment", accountId: accountId, messageId: id,
                            index: index, fileVersion: file.version)
     }
 

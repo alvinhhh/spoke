@@ -318,6 +318,22 @@ fn only_the_reviewed_attachment_is_returned_to_the_reader() {
     let part = &latest["attachmentInfo"][0];
     assert!(part["bytes"].as_u64().unwrap() > 0);
     assert_eq!(latest["attachments"][0]["data"], "");
+    assert_eq!(part["canPreviewText"], true);
+    let mut preview = json!({"op":"previewAttachment","accountId":"work","messageId":"q2","index":0,"fileVersion":part["version"]});
+    assert_eq!(
+        run(&app, preview.clone()),
+        json!({"text":"400 copies — USD 650\n"})
+    );
+    for (field, value) in [
+        ("accountId", json!("personal")),
+        ("messageId", json!("q1")),
+        ("index", json!(1)),
+        ("fileVersion", json!("stale")),
+    ] {
+        let old = std::mem::replace(&mut preview[field], value);
+        assert!(app.execute(request(preview.clone())).is_err());
+        preview[field] = old;
+    }
     let mut read = json!({"op":"attachment","accountId":"work","messageId":"q2","index":0});
     assert!(serde_json::from_value::<Request>(read.clone()).is_err());
     read["fileVersion"] = json!("stale");

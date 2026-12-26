@@ -635,6 +635,19 @@ impl Engine {
                     &file_version,
                 )?);
             }
+            PreviewAttachment {
+                account_id,
+                message_id,
+                index,
+                file_version,
+            } => {
+                let text = state.store.mailbox(&account_id)?.preview_attachment(
+                    &message_id,
+                    index,
+                    &file_version,
+                )?;
+                return Ok(json!({"text":text}));
+            }
             Achievements {
                 account_id,
                 offset_minutes,

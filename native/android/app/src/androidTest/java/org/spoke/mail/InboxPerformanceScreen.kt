@@ -83,12 +83,23 @@ internal class PerformanceWatch(val ready: () -> Boolean, val find: () -> Rect?)
     var last: CountDownLatch? = null
 }
 
-/** An older message can supply the search excerpt instead of the latest preview. */
+/** The measured inbox uses standard previews. Require both passages when their sources differ. */
 internal fun Row.matchesVisibleRow(texts: List<String>, terms: String, now: Long, clock: () -> Clock): Boolean {
     if (sender !in texts || subject.ifBlank { "No subject" } !in texts) return false
     val match = matchFor(terms)
-    val expected = if (match == null) preview else match.preview(clock(), at, now, Color.Black).text
-    return expected.isBlank() || expected in texts
+    val latest = previewFor(match)
+    if (!latest.isNullOrBlank() && latest !in texts) return false
+    if (match == null) return true
+    if (match.preview(Color.Black).text !in texts) return false
+    if (labelsLatest(match)) {
+        val time = clock().place(at, now).second
+        if (time.isNotEmpty() && "Latest $time" !in texts) return false
+    }
+    if (match.earlier && match.folder != "drafts") {
+        val earlier = clock().earlier(match.at, at, now)
+        if ("Earlier match · $earlier" !in texts) return false
+    }
+    return true
 }
 
 /** The app's window as a person has it: what is on it, where to touch it and when a frame reached it. */

@@ -121,7 +121,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             // The mailbox stays named while a long thread scrolls.
             TopAppBar(title = {
                 Column(Modifier.padding(start = if (back == null) Edge - 16.dp else 0.dp)) {
-                    Text(vm.listAccountName(account.id), color = LocalPalette.current.accountInk(account.id),
+                    Text(vm.listAccountName(account.id), color = LocalPalette.current.accountInk(account.provider),
                         style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (earlier && list.firstVisibleItemIndex > 0 && LocalDensity.current.fontScale < 1.4f) {
                         Text(delivered?.subject.orEmpty().ifBlank { "No subject" }, style = MaterialTheme.typography.bodySmall,
@@ -307,7 +307,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     val name = vm.listAccountName(owner.id)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (name.isNotBlank() && !name.equals(owner.email, ignoreCase = true)) {
-                            Text(name, Modifier.alignByBaseline(), LocalPalette.current.accountInk(owner.id), style = type.labelLarge)
+                            Text(name, Modifier.alignByBaseline(), LocalPalette.current.accountInk(owner.provider), style = type.labelLarge)
                         }
                         Text(owner.email, Modifier.alignByBaseline(), quiet, style = type.bodyMedium)
                     }

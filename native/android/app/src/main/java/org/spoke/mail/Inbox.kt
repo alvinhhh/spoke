@@ -311,11 +311,11 @@ private fun Mailbox.notes(): List<Note> = buildList {
 // Rows
 
 /** The engine gives UTF-16 offsets in plain text. Only add emphasis, never links. */
-internal fun SearchMatch.preview(clock: Clock, latest: Long, now: Long, ink: Color) = buildAnnotatedString {
+internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
     val context = listOfNotNull(
-        if (earlier) "Earlier ${clock.earlier(at, latest, now)}" else null,
         if (folder == "drafts") "Draft" else Folder.entries.find { it.name == folder && it != Folder.inbox }?.title,
         when (field) {
+            "body" -> if (quoted) "Quoted text" else null
             "sender" -> "From"
             "recipients" -> "Recipient"
             "subject" -> "Subject"
@@ -355,8 +355,9 @@ internal fun SearchMatch.preview(clock: Clock, latest: Long, now: Long, ink: Col
     val colors = MaterialTheme.colorScheme
     val now = vm.minute
     val match = row.matchFor(vm.terms)
-    val searchPreview = remember(match, clock, row.at, now, colors.onSurface) {
-        match?.preview(clock, row.at, now, colors.onSurface)
+    val searchPreview = remember(match, colors.onSurface) { match?.preview(colors.onSurface) }
+    val earlier = remember(match, clock, row.at, now) {
+        match?.takeIf { it.earlier && it.folder != "drafts" }?.let { clock.earlier(it.at, row.at, now) }
     }
     val start by animateDpAsState(if (selecting) 56.dp else Edge, label = "text start")
     SwipeToDismissBox(state, enableDismissFromStartToEnd = settings.right != Swipe.Off, modifier = modifier,
@@ -384,10 +385,11 @@ internal fun SearchMatch.preview(clock: Clock, latest: Long, now: Long, ink: Col
             // The box itself has a 2dp margin, so its edge meets the text edge.
             if (selecting) Checkbox(chosen, onCheckedChange = null, Modifier.padding(start = Edge - 2.dp, top = 6.dp))
             Entry(vm, row.accountId, row.sender, row.subject.ifBlank { "No subject" }, Modifier.padding(start = start, end = Edge),
-                row.preview.takeUnless { settings.preview == InboxPreview.None }, clock.place(row.at, now).second, clock.full(row.at),
+                if (settings.preview == InboxPreview.None) null else row.previewFor(match), clock.place(row.at, now).second, clock.full(row.at),
                 row.unread, row.count, row.hasAttachments, row.starred, dot = !selecting,
                 hasDraft = (row.hasDraft || row.folder == "drafts" && vm.terms.isNotBlank()) && match?.folder != "drafts",
-                searchPreview = searchPreview, previewLines = settings.preview.lines)
+                searchPreview = searchPreview, previewLines = settings.preview.lines, earlierMatchTime = earlier,
+                latestTime = row.labelsLatest(match))
         }
     }
 }

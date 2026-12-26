@@ -76,7 +76,8 @@ internal fun Mailbox.listAccountName(id: String): String {
 
 @Composable internal fun AccountName(vm: Mailbox, id: String, modifier: Modifier = Modifier,
                                      style: TextStyle = MaterialTheme.typography.bodySmall) =
-    Text(vm.listAccountName(id), modifier, MaterialTheme.colorScheme.onSurfaceVariant, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Text(vm.listAccountName(id), modifier, LocalPalette.current.accountInk(vm.account(id)?.provider),
+        style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
 
 /** Shows the name of a control that is only an icon when someone holds it. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -112,19 +113,23 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                                preview: String? = null, time: String = "", fullTime: String = time, unread: Boolean = false,
                                count: Int = 1, files: Boolean = false, starred: Boolean = false, dot: Boolean = true,
                                hasDraft: Boolean = false, copies: String? = null, searchPreview: AnnotatedString? = null,
-                               previewLines: Int? = null) {
+                               previewLines: Int? = null, earlierMatchTime: String? = null, latestTime: Boolean = false) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val fontScale = LocalDensity.current.fontScale
     val account = if (vm.filter == null && vm.accounts.size > 1) vm.listAccountName(accountId) else ""
     // TalkBack can prefer a single icon description over all the text in a merged row.
     // Supply one description while keeping the original text available to accessibility services.
+    val earlier = earlierMatchTime != null && searchPreview != null
     val entry = if (vm.place != Place.Mail) modifier else modifier.semantics {
         contentDescription = listOfNotNull(
             title, if (count > 1) "$count messages" else null, if (hasDraft) "Draft" else null,
             detail, if (files) "Has files" else null, if (starred) "Starred" else null,
-            account.takeIf { it.isNotBlank() }, fullTime,
-            searchPreview?.let { "Search match, ${it.text}" } ?: preview?.takeIf { it.isNotBlank() },
+            account.takeIf { it.isNotBlank() }, if (latestTime) "Latest message, $fullTime" else fullTime,
+            preview?.takeIf { it.isNotBlank() },
+            searchPreview?.let {
+                if (earlier) "Search match, Earlier message, $earlierMatchTime, ${it.text}" else "Search match, ${it.text}"
+            },
         ).joinToString(", ")
     }
     val gap = Arrangement.spacedBy(6.dp)
@@ -145,13 +150,20 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                 }
                 if (hasDraft && !stack) Text("Draft", Modifier.maxShare(0.3f).alignByBaseline().padding(end = 4.dp),
                     MaterialTheme.colorScheme.tertiary, style = type.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (time.isNotEmpty()) Text(time, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
+                if (time.isNotEmpty()) Text(if (latestTime) "Latest $time" else time, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
                     style = type.bodySmall.copy(fontFeatureSettings = "tnum"), maxLines = lines, overflow = TextOverflow.Ellipsis)
             }
             val snippet = @Composable {
-                if (searchPreview != null) Text(searchPreview, color = quiet, style = type.bodyMedium, maxLines = lines + 1, overflow = TextOverflow.Ellipsis)
-                else if (!preview.isNullOrBlank()) Text(preview, color = quiet, style = type.bodyMedium,
-                    maxLines = previewLines?.coerceAtLeast(1) ?: lines, overflow = TextOverflow.Ellipsis)
+                if (!preview.isNullOrBlank()) {
+                    Text(preview, color = quiet, style = type.bodyMedium,
+                        maxLines = previewLines?.coerceAtLeast(1) ?: lines, overflow = TextOverflow.Ellipsis)
+                }
+                if (searchPreview != null) {
+                    if (earlier) Text("Earlier match · $earlierMatchTime", Modifier.padding(top = 4.dp),
+                        style = type.labelMedium, color = MaterialTheme.colorScheme.onSurface)
+                    Text(searchPreview, color = quiet, style = type.bodyMedium,
+                        maxLines = lines + 1, overflow = TextOverflow.Ellipsis)
+                }
             }
             if (stack) {
                 Text(detail, style = subjectStyle, maxLines = 3, overflow = TextOverflow.Ellipsis)
@@ -162,7 +174,7 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                 else if (hasDraft) Text("Draft", color = MaterialTheme.colorScheme.tertiary, style = type.labelMedium)
                 if (files) Icon(Symbols.Attach, null, Modifier.size(15.dp), tint = quiet)
                 if (starred) Icon(Icons.Default.Star, null, Modifier.size(16.dp), tint = LocalPalette.current.star)
-                if (account.isNotBlank()) Text(account, if (stack) Modifier else Modifier.maxShare(0.28f), LocalPalette.current.accountInk(accountId),
+                if (account.isNotBlank()) Text(account, if (stack) Modifier else Modifier.maxShare(0.28f), LocalPalette.current.accountInk(vm.account(accountId)?.provider),
                     style = type.bodySmall.copy(fontWeight = FontWeight.Medium), maxLines = if (stack) 2 else 1, overflow = TextOverflow.Ellipsis)
             }
             if (!stack) snippet()

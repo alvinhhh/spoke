@@ -46,7 +46,7 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
 @Serializable data class SearchMatch(
     val messageId: String, val at: Long, val folder: String, val earlier: Boolean,
     val field: String, val text: String, val highlights: List<SearchHighlight> = emptyList(),
-    val bodyRange: SearchHighlight? = null,
+    val bodyRange: SearchHighlight? = null, val quoted: Boolean = false,
 ) {
     internal fun identifies(key: ThreadKey, message: Message) =
         folder != "drafts" && message.folder != "drafts" && key.accountId == message.accountId &&
@@ -71,6 +71,15 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val key get() = ThreadKey(accountId, threadId)
     internal fun matchFor(terms: String) = searchMatch?.takeIf {
         terms.isNotBlank() && it.messageId.isNotBlank() && it.text.isNotBlank()
+    }
+
+    internal fun labelsLatest(match: SearchMatch?) = folder != "drafts" && match != null &&
+        (match.earlier || match.quoted || match.folder == "drafts")
+
+    internal fun previewFor(match: SearchMatch?): String? {
+        if (match == null) return preview
+        if (!labelsLatest(match) || preview.isBlank()) return null
+        return preview.takeUnless { match.field == "provider" && it.trim() == match.text.trim() }
     }
 }
 @Serializable data class Page(

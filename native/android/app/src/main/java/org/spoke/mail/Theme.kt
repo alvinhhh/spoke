@@ -24,11 +24,15 @@ internal class Palette(
     val colors: ColorScheme,
     val unread: Color,
     val star: Color,
-    private val accountA: Color = colors.onSurfaceVariant,
-    private val accountB: Color = colors.onSurfaceVariant,
+    private val microsoft: Color = colors.onSurfaceVariant,
+    private val other: Color = colors.onSurfaceVariant,
 ) {
-    /** The label always names the account. Its ink stays consistent when the order changes. */
-    fun accountInk(id: String): Color = if (id.hashCode() and 1 == 0) accountA else accountB
+    /** Match the Apple clients. Names distinguish mailboxes at the same provider. */
+    fun accountInk(provider: Provider?): Color = when (provider) {
+        Provider.graph -> microsoft
+        null -> colors.onSurfaceVariant
+        else -> other
+    }
 }
 
 private val light = lightColorScheme(
@@ -59,9 +63,9 @@ private val dark = darkColorScheme(
 )
 
 internal val LightPalette = Palette(light, unread = Color(0xffb8402c), star = Color(0xffac6700),
-    accountA = Color(0xff326059), accountB = Color(0xff604f71))
+    microsoft = Color(0xff355f68), other = Color(0xff7f5433))
 internal val DarkPalette = Palette(dark, unread = Color(0xffff9984), star = Color(0xffffc165),
-    accountA = Color(0xffa2c9bc), accountB = Color(0xffcbb9db))
+    microsoft = Color(0xff94c8d3), other = Color(0xffe5bc94))
 /** Used when the system contrast setting is raised. Text reaches 7:1 and dividers become visible lines. */
 internal val LightContrastPalette = Palette(light.copy(
     primary = Color(0xff0e0f10), onPrimaryContainer = Color(0xff0e0f10),

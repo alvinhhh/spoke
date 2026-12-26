@@ -318,52 +318,82 @@ class ConversationTest {
             SearchHighlight(0, 1), SearchHighlight(1, 1), SearchHighlight(-1, 3), SearchHighlight(3, Int.MAX_VALUE),
             SearchHighlight(0, 2), SearchHighlight(3, 3),
         ))
-        val shown = match.preview(clock, NOW, NOW, Color.Black)
-        assertEquals("Earlier 10:04 · Sent · File · ${match.text}", shown.text)
+        val shown = match.preview(Color.Black)
+        assertEquals("Sent · File · ${match.text}", shown.text)
         assertEquals(listOf("🌻", "800"), shown.spanStyles.map { shown.text.substring(it.start, it.end) })
         assertTrue(shown.spanStyles.all { it.item.fontWeight == FontWeight.SemiBold && it.item.color == Color.Black })
         assertTrue(shown.getLinkAnnotations(0, shown.length).isEmpty())
         val body = match.copy(folder = "inbox", field = "body", at = NOW - 86_400)
-        assertEquals("Earlier Dec 14 · ${match.text}", body.preview(clock, NOW, NOW, Color.Black).text)
-        assertEquals(match.text, body.copy(earlier = false).preview(clock, NOW, NOW, Color.Black).text)
+        assertEquals("10:04", clock.earlier(match.at, NOW, NOW))
+        assertEquals("Dec 14", clock.earlier(body.at, NOW, NOW))
+        assertEquals(match.text, body.preview(Color.Black).text)
+        assertEquals(match.text, body.copy(earlier = false).preview(Color.Black).text)
     }
 
     @Test fun providerMatchShowsPlainTextAndLocatesTheMessage() {
-        val clock = Clock(ZoneOffset.UTC, Locale.US, true) { "HH:mm" }
         val text = "Gmail match · Message text unavailable"
         val hit = SearchMatch("q1", NOW, "inbox", false, "provider", text)
-        assertEquals(text, hit.preview(clock, NOW, NOW, Color.Black).text)
+        assertEquals(text, hit.preview(Color.Black).text)
 
         val old = fake.install().thread(key).first().copy(at = NOW - 60, folder = "sent", body = text)
         val range = SearchHighlight(0, 5)
         val earlier = hit.copy(messageId = old.id, at = old.at, folder = old.folder, earlier = true,
             highlights = listOf(range), bodyRange = range)
-        val shown = earlier.preview(clock, NOW, NOW, Color.Black)
-        assertEquals("Earlier 10:04 · Sent · $text", shown.text)
+        val shown = earlier.preview(Color.Black)
+        assertEquals("Sent · $text", shown.text)
         assertTrue(shown.spanStyles.isEmpty())
         assertTrue(earlier.identifies(key, old))
         assertNull(earlier.bodyHit(key, old))
+
+        val row = Row(key.accountId, key.threadId, old.sender, old.subject, " $text\n", NOW,
+            false, false, 2, false, "other", "", "inbox")
+        assertNull(row.previewFor(earlier))
+        assertNull(row.copy(preview = "  ").previewFor(earlier))
+        assertEquals("USD 650", row.copy(preview = "USD 650").previewFor(earlier))
     }
 
-    private fun openResult(message: Message, excerpt: String, context: String, hasDraft: Boolean = false) {
+    @Test fun quotedBodyLabelPreservesHighlightOffsetsAndDefaultsToAbsent() {
+        val hit = Json.decodeFromString<SearchMatch>(
+            """{"messageId":"q2","at":1,"folder":"inbox","earlier":false,"field":"body","text":"🌻 USD 800"}""")
+        assertFalse(hit.quoted)
+        assertEquals(hit.text, hit.preview(Color.Black).text)
+        val shown = hit.copy(quoted = true, highlights = listOf(SearchHighlight(7, 3))).preview(Color.Black)
+        assertEquals("Quoted text · 🌻 USD 800", shown.text)
+        val span = shown.spanStyles.single()
+        assertEquals("800", shown.text.substring(span.start, span.end))
+    }
+
+    private fun openResult(message: Message, excerpt: String, context: String, hasDraft: Boolean = false,
+                           quoted: Boolean = false, expectLatest: Boolean = context == "Earlier") {
         fake.deliver(message)
         val latest = fake.thread(key).last()
-        val hit = SearchMatch(message.id, message.at, message.folder, message.id != latest.id, "body", excerpt,
-            listOf(SearchHighlight(excerpt.indexOf("800"), 3)), SearchHighlight(message.body.indexOf("800"), 3))
-        val row = Row(key.accountId, key.threadId, latest.sender, latest.subject, "Latest preview", latest.at,
+        val hit = SearchMatch(message.id, message.at, message.folder, message.folder != "drafts" && message.id != latest.id,
+            "body", excerpt, listOf(SearchHighlight(excerpt.indexOf("800"), 3)), SearchHighlight(message.body.indexOf("800"), 3),
+            quoted = quoted)
+        val row = Row(key.accountId, key.threadId, latest.sender, latest.subject, "The new quote is USD 650", latest.at,
             false, false, fake.thread(key).size, true, "other", "", latest.folder, hasDraft = hasDraft, searchMatch = hit)
         fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(row), false, false, false, 1))
         activity = ActivityScenario.launch(MainActivity::class.java); rule.waitForIdle()
-        val preview = rule.onNodeWithText("Latest preview")
-        if ((RuntimeEnvironment.getApplication() as TestApp).host.settings.preview == InboxPreview.None) {
-            preview.assertDoesNotExist()
-        } else preview.assertIsDisplayed()
+        val preview = rule.onNodeWithText(row.preview)
+        val previewsEnabled = (RuntimeEnvironment.getApplication() as TestApp).host.settings.preview != InboxPreview.None
+        if (previewsEnabled) preview.assertIsDisplayed() else preview.assertDoesNotExist()
         rule.onNodeWithContentDescription("Search").performClick()
         rule.onNode(hasSetTextAction()).performTextInput("800")
         ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS); rule.waitForIdle()
-        rule.onNodeWithText("Latest preview").assertDoesNotExist()
-        rule.onNode(hasText(excerpt, substring = true) and hasClickAction())
-            .assert(hasText(latest.sender)).assert(hasContentDescription("Search match, $context", substring = true)).performClick()
+        val earlier = rule.onNodeWithText("Earlier match ·", substring = true)
+        if (hit.earlier) earlier.assertIsDisplayed() else earlier.assertDoesNotExist()
+        if (expectLatest && previewsEnabled) preview.assertIsDisplayed() else preview.assertDoesNotExist()
+        val result = rule.onNode(hasText(excerpt, substring = true) and hasClickAction())
+            .assert(hasText(latest.sender)).assert(hasContentDescription("Search match, $context", substring = true))
+        val label = hasText("Latest ", substring = true)
+        val spoken = hasContentDescription("Latest message,", substring = true)
+        result.assert(if (expectLatest) label and spoken else label.not() and spoken.not())
+        val snippet = hasContentDescription(row.preview, substring = true)
+        result.assert(if (expectLatest && previewsEnabled) snippet else snippet.not())
+        if (quoted) result.assert(hasText("Quoted text · $excerpt", substring = true))
+            .assert(hasContentDescription("Quoted text", substring = true))
+        if (message.folder == "drafts") result.assert(hasText("Draft").not())
+        result.performClick()
         rule.waitForIdle()
     }
 
@@ -424,7 +454,7 @@ class ConversationTest {
         fake.install()
         (-15..-1).forEach { fake.add(it) }
         val old = fake.thread(key).first().copy(body = "Thanks\r\n\r\n> Estimate USD 800")
-        openResult(old, "Estimate USD 800", "Earlier")
+        openResult(old, "Estimate USD 800", "Earlier", quoted = true)
         assertHighlighted(old.body)
         rule.onNodeWithText("Hide quoted text").performClick()
         header(old.sender, "Expanded").performClick()
@@ -503,7 +533,7 @@ class ConversationTest {
 
     @Test fun latestHitInAQuoteKeepsTheOriginalOffsetsAndCanBeHiddenAgain() {
         val latest = fake.install().thread(key).last().copy(body = "🌻\r\nThanks\r\n\r\n> Estimate 800 https://example.org")
-        openResult(latest, "Estimate 800", "Estimate")
+        openResult(latest, "Estimate 800", "Quoted text", quoted = true, expectLatest = true)
         assertHighlighted(latest.body)
         rule.onNodeWithContentDescription("Go to latest message").assertDoesNotExist()
         rule.onNodeWithText("Latest").assertDoesNotExist()
@@ -521,6 +551,12 @@ class ConversationTest {
             val mark = text.getSpans(0, text.length, BackgroundColorSpan::class.java).single()
             assertEquals("800", text.subSequence(text.getSpanStart(mark), text.getSpanEnd(mark)).toString())
         }
+    }
+
+    @Test fun draftMatchKeepsTheDeliveredPreviewAndLabelsTheUnsentPassageOnce() {
+        val latest = fake.install().thread(key).last()
+        val draft = latest.copy(id = "unsent", folder = "drafts", at = latest.at - 1, body = "Private USD 800")
+        openResult(draft, draft.body, "Draft", hasDraft = true, expectLatest = true)
     }
 
     @Test fun draftOnlyResultLabelsTheExcerptAndNeverOpensDeliveredMailOrAReply() {

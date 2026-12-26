@@ -353,7 +353,7 @@ private object AddressSize : TextAutoSize {
     val address = editor.previousSender ?: editor.from
     val spoken = status ?: "From $address"
     FieldRow("From", column, modifier, note = if (mailbox == null) null else ({ place ->
-        Text(mailbox, place.maxShare(0.4f).padding(start = 12.dp), LocalPalette.current.accountInk(editor.account.id),
+        Text(mailbox, place.maxShare(0.4f).padding(start = 12.dp), LocalPalette.current.accountInk(editor.account.provider),
             style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
     })) {
         Column(Modifier.weight(1f).alignByBaseline().heightIn(min = 48.dp).padding(vertical = 12.dp)) {
@@ -618,7 +618,7 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
 /** The account this mail is in. Each message names its own sender below. */
 @Composable private fun ReceivingMailbox(vm: Mailbox, account: Account) {
     val name = vm.listAccountName(account.id).takeIf { it.isNotBlank() && '@' !in it }
-    val ink = LocalPalette.current.accountInk(account.id)
+    val ink = LocalPalette.current.accountInk(account.provider)
     Text(buildAnnotatedString {
         append("Mailbox: ")
         if (name != null) {

@@ -18,9 +18,9 @@ If prompted, choose **Try sample inbox** or **Open sample mail**. The two accoun
 
 On a phone, open **Revised quote for the print run** and tap **Reply**. Check that the sender is the Work address. Open the conversation from the draft to compare Maya’s second message (USD 650) with her first (USD 800). Return to the draft and close it to save your text.
 
-On desktop, the left sidebar lists accounts and folders. Select the two messages from Maya Patel with J and K. The right sidebar shows recent conversations from Work or Personal, depending on which message is selected. Open an older message, then close it to return to the same list. On phones, open a message and choose Contact.
+On desktop, the left sidebar lists accounts and folders. Select the two messages from Maya Patel with J and K. The right sidebar shows recent conversations from Work or Personal, depending on which message is selected. Open an older message, then close it to return to the same list. On iPhone, tap the contact icon beside the subject. On Android, open **More actions** and choose **Contact**.
 
-Use Command+B and Command+period on Mac or Ctrl+B and Ctrl+period on Windows to toggle the left and right sidebars. In a narrow window, a sidebar may open over the list.
+Use Command+B and Command+period on Mac or Ctrl+B and Ctrl+period on Windows to toggle the left and right sidebars. In a smaller Mac split view the mailbox names collapse to icons. Hover over an icon to see its name and shortcut. The contact panel can open over the list when there is too little room beside it.
 
 Try these shortcuts from the inbox.
 
@@ -30,7 +30,7 @@ Try these shortcuts from the inbox.
 4. Choose **Show original** (Shift+Command+O on Mac, Ctrl+Shift+O on Windows) to check the price or save `print-quote.txt`. Saving the file leaves it out of the reply. **Review conversation** on Mac and **Show conversation** on Windows show earlier messages on this device.
 5. Close the saved reply. The thread shows **Draft**. Press R again to continue. If you changed recipients, choose whether to keep that draft or start another reply.
    When there are [multiple drafts](gallery.md#saved-drafts), choose one by its text and recipients. Check the sending address, To, Cc and Bcc before editing.
-6. Schedule a sample reply and press R again. Choose **Open Outbox** to find and cancel it.
+6. On Mac, use **Send later** (Option+Command+S) to pick a time, then **Remind me** (Option+Command+R) to set a follow-up for after that time. Both settings stay with the draft until you choose **Schedule sample**. Press R again and choose **Open Outbox** to find and cancel the scheduled reply.
 7. Open **Follow-ups** on Mac or **Reminders** on Windows. Find **Delivery window for proofs** in Work. Move the reminder to a different time or mark it done. Press Z to undo.
 8. Enable local templates for Work. Try a suggestion and open the linked source. Applying it changes only the draft.
 

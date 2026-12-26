@@ -108,9 +108,15 @@ final class ContactTests: XCTestCase {
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
         object["from"] = "same-name@paper.example"
         let held = try JSONDecoder().decode(MailMessage.self, from: JSONSerialization.data(withJSONObject: object))
-        mail.readerPresented = true
         mail.messages = [held]
+        let listContact = try await mail.contactContext(quote)
+        let contact = try XCTUnwrap(listContact)
+        XCTAssertTrue(mail.canActOnContact(try XCTUnwrap(contact.visit)))
+        mail.readerPresented = true
         XCTAssertFalse(mail.hasNewMessage)
+        XCTAssertFalse(mail.canActOnContact(try XCTUnwrap(contact.visit)))
+        mail.writeTo(contact, for: quote)
+        XCTAssertFalse(mail.working)
         let stale = try await mail.contactContext(quote)
         XCTAssertNil(stale)
         mail.messages = rows
@@ -141,6 +147,38 @@ final class ContactTests: XCTestCase {
         mail.writeTo(old, for: quote)
         XCTAssertFalse(mail.working)
         XCTAssertNil(mail.editor)
+    }
+
+    func testReplyWaitsForUnreadCorrectionDuringAddressLookupOrDismissal() async throws {
+        for afterPicker in [false, true] {
+            let (mail, engine) = try await sample()
+            let rows: [MailMessage] = try await engine.call(.init(op: "thread", accountId: quote.accountId,
+                                                                   threadId: quote.threadId))
+            let draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: quote.accountId,
+                                                                  threadId: quote.threadId, mode: .reply), lane: .write)
+            mail.readerPresented = true
+            mail.messages = Array(rows.prefix(1))
+            let generation = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+            if afterPicker { mail.sheet = .chooseFrom }
+            try await mail.present(draft, existing: false, selectionAtStart: mail.selectionVersion) {
+                if !afterPicker && !mail.hasNewMessage {
+                    mail.finishThreadRead(.success(rows), for: self.quote, generation: generation)
+                }
+            }
+            if afterPicker {
+                XCTAssertNotNil(mail.pendingEditor)
+                mail.finishThreadRead(.success(rows), for: quote, generation: generation)
+                mail.sheetDismissed()
+            }
+            XCTAssertTrue(mail.hasNewMessage)
+            XCTAssertNil(mail.pendingEditor)
+            XCTAssertNil(mail.editor)
+            mail.revealLatest()
+            mail.compose(.reply)
+            try await settle(mail)
+            XCTAssertEqual(mail.editor?.draft.threadId, quote.threadId)
+            XCTAssertEqual(mail.editor?.draft.accountId, quote.accountId)
+        }
     }
 
     func testReviewIsScopedToTheSelectionAndRefreshesForTheRelatedThread() async throws {

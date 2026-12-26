@@ -5,6 +5,7 @@ import SwiftUI
 struct MailboxSidebar: View {
     @Environment(\.inboxCounts) private var counts
     @Environment(Workspace.self) private var model
+    var rail = false
 
     // Rows stay useful for a few accounts. Beyond that a menu keeps Inbox near the top.
     private static let visibleAccounts = 4
@@ -24,10 +25,9 @@ struct MailboxSidebar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            row(MailCommand.compose.spec.0, icon: MailCommand.compose.spec.1, hint: "C") {
+            row(MailCommand.compose.spec.0, icon: MailCommand.compose.spec.1, hint: "C", help: "New message  C") {
                 MailCommand.compose.run(in: model)
             }
-            .help("New message  C")
             .accessibilityIdentifier("sidebar.compose")
             .background(MailColor.paper, in: RoundedRectangle(cornerRadius: 6))
             .overlay {
@@ -48,7 +48,6 @@ struct MailboxSidebar: View {
             row(MailCommand.settings.spec.0, icon: MailCommand.settings.spec.1, hint: "⌘,") {
                 MailCommand.settings.run(in: model)
             }
-            .help("Settings  ⌘,")
             .accessibilityIdentifier("sidebar.settings")
             .padding(.vertical, 8)
         }
@@ -70,7 +69,9 @@ struct MailboxSidebar: View {
                     ForEach(group, id: \.self) { place($0) }
                 }
             }
-            if !model.savedSearches.isEmpty { saved }
+            if !model.savedSearches.isEmpty {
+                if rail { savedMenu } else { saved }
+            }
         }
         .padding(.bottom, 8)
     }
@@ -81,6 +82,7 @@ struct MailboxSidebar: View {
         let names = MailAccount.inboxLabels(model.accounts)
         let marks = MailAccount.inboxMarks(model.accounts)
         if model.accounts.count > Self.visibleAccounts {
+            let current = model.selectedAccount?.inboxAccessibilityName ?? "All accounts"
             Menu {
                 AccountChoices(model: model)
             } label: {
@@ -94,9 +96,9 @@ struct MailboxSidebar: View {
             }
             .menuStyle(.button).menuIndicator(.hidden).buttonStyle(SidebarButton())
             .disabled(!model.canChooseAccount)
-            .help("Switch account  ⌘0–9")
+            .help(Text(verbatim: "Switch account  ⌘0–9\n\(current)"))
             .accessibilityLabel("Switch account")
-            .accessibilityValue(model.selectedAccount?.inboxAccessibilityName ?? "All accounts")
+            .accessibilityValue(Text(verbatim: current))
             .accessibilityIdentifier("sidebar.accounts")
         } else {
             VStack(spacing: 0) {
@@ -123,7 +125,7 @@ struct MailboxSidebar: View {
         } label: {
             line(name, active: selected, mark: mark) { key("⌘\(digit)") }
         }
-        .buttonStyle(SidebarButton())
+        .buttonStyle(SidebarButton(selected: rail && selected))
         .disabled(!model.canChooseAccount)
         .help(Text(verbatim: "\(spoken)  ⌘\(digit)"))
         .accessibilityLabel(Text(verbatim: spoken))
@@ -134,7 +136,7 @@ struct MailboxSidebar: View {
     /// Match the inbox initials, including its numeric fallback for shared initials.
     @ViewBuilder private func mark(_ account: MailAccount, marks: [String: String], included: Bool) -> some View {
         if let mark = marks[account.id] {
-            let color = account.provider == .graph ? MailColor.work : MailColor.personal
+            let color = account.color
             Text(verbatim: mark).font(.system(size: 11, weight: .semibold).monospacedDigit())
                 .foregroundStyle(included ? color : MailColor.secondary)
                 .accessibilityHidden(true)
@@ -161,7 +163,6 @@ struct MailboxSidebar: View {
                 count: model.outbox.isEmpty ? nil : String(model.outbox.count), attention: blocked) {
                 MailCommand.outbox.run(in: model)
             }
-            .help(blocked ? "Some mail needs attention" : "")
             .accessibilityIdentifier("sidebar.outbox")
         }
     }
@@ -192,6 +193,37 @@ struct MailboxSidebar: View {
 
     // MARK: Saved searches
 
+    private var savedMenu: some View {
+        let names = model.savedSearches.keys.sorted()
+        let current = names.first { isSavedSearch(model.savedSearches[$0] ?? "") }
+        return Menu {
+            ForEach(names, id: \.self) { name in
+                let filter = model.savedSearches[name] ?? ""
+                Toggle(isOn: Binding(get: { isSavedSearch(filter) }, set: { if $0 { openSavedSearch(filter) } })) {
+                    Text(verbatim: name)
+                }
+            }
+            Divider()
+            Button("Edit saved searches…") { model.sheet = .saved }
+        } label: {
+            line("Saved searches") { symbol("bookmark", active: current != nil) } trailing: { EmptyView() }
+        }
+        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(SidebarButton(selected: current != nil))
+        .help(Text(verbatim: current ?? "Saved searches"))
+        .accessibilityLabel("Saved searches")
+        .accessibilityValue(Text(verbatim: current ?? ""))
+        .accessibilityIdentifier("sidebar.saved")
+    }
+
+    private func isSavedSearch(_ filter: String) -> Bool {
+        !filter.isEmpty && model.folder == .all && model.query == filter
+    }
+
+    private func openSavedSearch(_ filter: String) {
+        endSearchEditing()
+        model.navigate(.all, account: model.accountId, search: filter)
+    }
+
     private var saved: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
@@ -209,12 +241,9 @@ struct MailboxSidebar: View {
             .padding(.leading, 8).padding(.trailing, 2)
             ForEach(model.savedSearches.keys.sorted(), id: \.self) { name in
                 let filter = model.savedSearches[name] ?? ""
-                row(name, icon: isLabel(filter) ? "tag" : "bookmark",
-                    selected: !filter.isEmpty && model.folder == .all && model.query == filter) {
-                    endSearchEditing()
-                    model.navigate(.all, account: model.accountId, search: filter)
+                row(name, icon: isLabel(filter) ? "tag" : "bookmark", selected: isSavedSearch(filter), help: filter) {
+                    openSavedSearch(filter)
                 }
-                .help(Text(verbatim: filter))
             }
         }
     }
@@ -232,10 +261,18 @@ struct MailboxSidebar: View {
     // MARK: Rows
 
     private func row(_ title: String, icon: String, selected: Bool = false, hint: String? = nil,
-                     count: String? = nil, attention: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+                     count: String? = nil, attention: Bool = false, help: String? = nil,
+                     action: @escaping () -> Void) -> some View {
+        let value = (count ?? "") + (attention ? ", needs attention" : "")
+        let detail = hint ?? value
+        return Button(action: action) {
             line(title, active: selected) {
                 symbol(icon, active: selected)
+                    .overlay(alignment: .topTrailing) {
+                        if rail && attention {
+                            Circle().fill(MailColor.focus).frame(width: 5, height: 5).offset(x: 3, y: -2)
+                        }
+                    }
             } trailing: {
                 if let hint { key(hint) }
                 if let count {
@@ -249,8 +286,9 @@ struct MailboxSidebar: View {
             }
         }
         .buttonStyle(SidebarButton(selected: selected))
+        .help(Text(verbatim: help ?? (detail.isEmpty ? title : "\(title)  \(detail)")))
         .accessibilityLabel(Text(verbatim: title))
-        .accessibilityValue(Text(verbatim: (count ?? "") + (attention ? ", needs attention" : "")))
+        .accessibilityValue(Text(verbatim: value))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -259,13 +297,15 @@ struct MailboxSidebar: View {
                                                   @ViewBuilder trailing: () -> Trailing) -> some View {
         HStack(spacing: 8) {
             mark().frame(width: 18)
-            Text(verbatim: title).font(.system(size: 13, weight: active ? .medium : .regular))
-                .foregroundStyle(active ? MailColor.ink : MailColor.read)
-                .lineLimit(1).truncationMode(.middle)
-            Spacer(minLength: 0)
-            trailing()
+            if !rail {
+                Text(verbatim: title).font(.system(size: 13, weight: active ? .medium : .regular))
+                    .foregroundStyle(active ? MailColor.ink : MailColor.read)
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                trailing()
+            }
         }
-        .padding(.leading, 6).padding(.trailing, 8)
+        .padding(.leading, rail ? 0 : 6).padding(.trailing, rail ? 0 : 8)
         .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
     }
 

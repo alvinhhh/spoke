@@ -71,7 +71,7 @@ struct DeliveryOptionsSheet: View {
                         if site != nil {
                             Text("Mail apps and scanners can load images without anyone reading the message.")
                         } else {
-                            Text(draft == nil ? "Image tracking needs a compatible HTTPS service. Leave blank to keep it off."
+                            Text(draft == nil ? "Add a compatible HTTPS image service to enable tracking."
                                  : "Add an image service in Settings to track loads.")
                         }
                     }

@@ -797,7 +797,7 @@ struct ConversationLabel: View, Equatable {
     @ViewBuilder private var identity: some View {
         if let account, let label = labels[account.id] {
             Text(verbatim: label).font(.system(size: 11, weight: .medium))
-                .foregroundStyle(account.provider == .graph ? MailColor.work : MailColor.personal)
+                .foregroundStyle(account.color)
                 .frame(minWidth: 14).fixedSize()
                 .help(account.inboxAccessibilityName).accessibilityHidden(true)
         }

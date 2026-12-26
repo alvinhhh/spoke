@@ -327,7 +327,7 @@ final class Workspace {
             if !readerPresented && !showsSplitReader { revealLatest() }
         }
     }
-    @ObservationIgnored var showsSplitReader = false {
+    var showsSplitReader = false {
         didSet { if showsSplitReader != oldValue && sheet != .threadDrafts { invalidateDraftVisit() } }
     }
     var readerVisible: Bool { mobileThread || readerPresented || showsSplitReader }
@@ -1938,7 +1938,7 @@ extension Workspace {
         let scope = scopeGeneration
         let version = selectionVersion
         let list = accounts.filter { mode == .new || $0.id == key?.accountId }
-        guard !list.isEmpty else { return }
+        guard !list.isEmpty, mode == .new || (key != nil && !hasNewMessage) else { return }
         working = true
         Task {
             defer { working = false }
@@ -1949,7 +1949,7 @@ extension Workspace {
                 }
                 guard self.engine === engine, editor == nil, pendingEditor == nil,
                       visit == sheetGeneration, scope == scopeGeneration, list.allSatisfy({ accounts.contains($0) }),
-                      key == nil || (key == selection && version == selectionVersion) else { return }
+                      key == nil || (key == selection && version == selectionVersion && !hasNewMessage) else { return }
                 pendingMode = mode
                 senderChoices = options
                 sheet = .chooseFrom
@@ -1983,7 +1983,8 @@ extension Workspace {
               let account = currentAccount, account.id == key.accountId,
               !removingAccount, !changingAddress else { return nil }
         return ContactVisit(store: ObjectIdentifier(engine), account: account, key: key,
-                            selection: selectionVersion, sender: row.sender, at: row.at, count: row.count,
+                            selection: selectionVersion, readerVisible: readerVisible,
+                            sender: row.sender, at: row.at, count: row.count,
                             messageID: messages.last(where: { $0.folder != "drafts" })?.id)
     }
 
@@ -2284,11 +2285,18 @@ extension Workspace {
                 try await present(start.draft, existing: start.resumed, prepared: prepared,
                                   selectionAtStart: key == nil ? nil : version, expectedSender: address, isForward: mode == .forward)
             } catch let failure as MailFailure where failure.code == "chooseSender" {
-                guard self.engine === engine, visit == sheetGeneration, scope == scopeGeneration, key == nil || (key == selection && version == selectionVersion) else { return }
+                guard self.engine === engine, visit == sheetGeneration, scope == scopeGeneration, key == nil || (key == selection && version == selectionVersion && !hasNewMessage) else { return }
                 guard case .check = choice else { show(MailFailure(code: "conflict")); return }
                 needAddress = true
             } catch { show(error) }
         }
+    }
+
+    // Sender lookup and dismissing the address picker both yield to sync.
+    // A saved draft opened by ID does not target the latest message.
+    private func canPresentEditor(_ version: UInt64?, savedDraft: Bool) -> Bool {
+        guard let version else { return true }
+        return selectionVersion == version && (savedDraft || !hasNewMessage)
     }
 
     func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil,
@@ -2320,7 +2328,7 @@ extension Workspace {
         try validate()
         guard self.engine === engine, editor == nil, pendingEditor == nil,
               visit == sheetGeneration, scope == scopeGeneration, accounts.contains(account),
-              selectionAtStart == nil || selectionVersion == selectionAtStart,
+              canPresentEditor(selectionAtStart, savedDraft: fromThread),
               existing || d.threadId == nil || (selection?.accountId == d.accountId && selection?.threadId == d.threadId) else { return }
         if presentedSheet != nil {
             pendingEditor = PendingEditor(session: session, selectionAtStart: selectionAtStart)
@@ -2366,7 +2374,7 @@ extension Workspace {
         pendingEditor = nil
         let session = pending.session
         guard sheet == nil, editor == nil, session.engine === engine, accounts.contains(session.account),
-              pending.selectionAtStart == nil || pending.selectionAtStart == selectionVersion,
+              canPresentEditor(pending.selectionAtStart, savedDraft: pending.draftVisit != nil),
               pending.draftVisit == nil || pending.draftVisit == draftVisit else { return }
         activateEditor(session)
     }

@@ -150,7 +150,7 @@ struct ContactSidebar: View {
 
     private func identity(_ contact: MailContact, visit: ContactVisit) -> some View {
         let account = visit.account
-        let color = account.provider == .graph ? MailColor.work : MailColor.personal
+        let color = account.color
         let isNamed = !contact.name.isEmpty && contact.name != contact.email
         let monogram = (isNamed ? contact.name : contact.email).split(whereSeparator: \.isWhitespace)
             .prefix(2).compactMap(\.first).map(String.init).joined().uppercased()

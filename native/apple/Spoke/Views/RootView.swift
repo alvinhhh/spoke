@@ -328,13 +328,7 @@ struct MailColumns: View {
 }
 
 extension MailAccount {
-    var color: Color {
-        #if os(iOS)
-        provider == .graph ? MailColor.work : MailColor.personal
-        #else
-        provider == .graph ? ComposerStyle.accent : MailColor.personal
-        #endif
-    }
+    var color: Color { provider == .graph ? MailColor.work : MailColor.personal }
 }
 
 struct AccountMark: View {

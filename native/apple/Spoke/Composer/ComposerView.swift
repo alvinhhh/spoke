@@ -184,8 +184,8 @@ private struct ComposerContent: View {
     @State private var hasUnclearSignature = false
     @State private var asksAboutSubject = false
     @State private var asksToDiscard = false
-    #if os(iOS)
     @Environment(\.composeAccountColor) private var accountColor
+    #if os(iOS)
     @State private var showsRoute = false
     @State private var senderVisible = false
     @State private var editingEnvelope = false
@@ -1141,7 +1141,7 @@ private struct ComposerContent: View {
             if let current, !current.label.isEmpty, current.label.caseInsensitiveCompare(current.address) != .orderedSame {
                 Text(verbatim: current.mailbox.map { "through " + $0 } ?? current.label)
                     .font(ComposerStyle.detail.weight(.medium))
-                    .foregroundStyle(MailColor.read)
+                    .foregroundStyle(accountColor)
                     .lineLimit(1).truncationMode(.middle)
             }
         }
@@ -1524,8 +1524,62 @@ private struct ComposerContent: View {
         return line
     }
 
+    #if os(macOS)
+    private func timingAction(_ command: ComposerCommand, icon: String, date: Int64?,
+                              labeled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if labeled {
+                    Text(command.title)
+                    Text(command.shortcutText).font(.system(size: 11)).foregroundStyle(MailColor.secondary)
+                } else {
+                    Image(systemName: icon)
+                }
+            }
+            .padding(.horizontal, labeled ? 6 : 0)
+            .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
+            .contentShape(Rectangle())
+        }
+        .fixedSize()
+        .foregroundStyle(date == nil ? MailColor.read : accountColor)
+        .buttonStyle(ComposerToolStyle())
+        .accessibilityLabel(command.title)
+        .accessibilityValue(date.map { Date(unixSeconds: $0).composerText } ?? "")
+        .help(command.help)
+    }
+
+    private func desktopSendActions(labeled: Bool, fullTools: Bool) -> some View {
+        HStack(spacing: 8) {
+            sendButton
+            timingAction(.sendLater, icon: "clock", date: draft.sendAt, labeled: labeled) { sheet = .sendLater }
+            timingAction(.remind, icon: "bell", date: draft.remindAt, labeled: labeled) { sheet = .remind }
+            Spacer(minLength: 6)
+            Group {
+                if fullTools {
+                    titledButton("Attach", "paperclip", help: ComposerCommand.attach.help) { isPickingFiles = true }
+                        .accessibilityLabel("Attach files")
+                    suggestButton
+                    Menu { extraItems } label: { menuLabel("More", "ellipsis.circle") }
+                        .fixedSize()
+                        .help("Delivery options, snippets and signature")
+                } else {
+                    iconButton("Attach files", "paperclip", help: ComposerCommand.attach.help) { isPickingFiles = true }
+                    suggestButton.labelStyle(.iconOnly)
+                    iconMenu("More actions", "ellipsis.circle") { extraItems }
+                }
+            }
+            .modifier(QuietTool(isTitled: fullTools))
+        }
+    }
+    #endif
+
     private var sendActions: some View {
         ViewThatFits(in: .horizontal) {
+            #if os(macOS)
+            desktopSendActions(labeled: true, fullTools: true)
+            desktopSendActions(labeled: true, fullTools: false)
+            desktopSendActions(labeled: false, fullTools: false)
+            #else
             HStack(spacing: 8) {
                 sendButton
                 titledButton("Send later", "clock", help: ComposerCommand.sendLater.help) { sheet = .sendLater }
@@ -1541,6 +1595,7 @@ private struct ComposerContent: View {
                 }
                 .modifier(QuietTool(isTitled: true))
             }
+            #endif
             HStack(spacing: 8) {
                 sendButton
                 Spacer(minLength: 8)
@@ -1577,6 +1632,11 @@ private struct ComposerContent: View {
     }
 
     @ViewBuilder private var moreItems: some View {
+        Button("Remind me", systemImage: "bell") { sheet = .remind }
+        extraItems
+    }
+
+    @ViewBuilder private var extraItems: some View {
         if let review = host.reviewConversation {
             Button("Review conversation", systemImage: "bubble.left.and.text.bubble.right", action: review)
                 .accessibilityIdentifier("compose.conversation")
@@ -1588,7 +1648,6 @@ private struct ComposerContent: View {
                 .accessibilityIdentifier("compose.original")
         }
         #endif
-        Button("Remind me", systemImage: "bell") { sheet = .remind }
         if let delivery {
             Button("Delivery options…", systemImage: "checkmark.message") { delivery.show() }
         }

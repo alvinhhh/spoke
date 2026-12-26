@@ -64,17 +64,37 @@ extension FocusedValues {
 struct DesktopColumns: Equatable {
     static let bar: CGFloat = 44
     static let sideBySide: CGFloat = 728
+    private static let mailboxMinimum: CGFloat = 184
+    private static let contactMinimum: CGFloat = 230
+    private static let railWidth: CGFloat = 52
+    private static let previewMinimum: CGFloat = 352
+    private static let readerAndDivider: CGFloat = 440 + 8
 
     static func narrowSplit(width: CGFloat, mailboxes: Bool, split: Bool) -> Bool {
-        split && DesktopColumns(width: width, mailboxes: mailboxes, contact: true, split: true).center < sideBySide
+        // The compact rail can leave room for both a preview and the contact.
+        let minimum = mailboxes ? railWidth + previewMinimum + readerAndDivider : sideBySide
+        return split && width < minimum + contactMinimum
     }
     let left, center, right: CGFloat
+    let rail: Bool
+
+    var navigationInset: CGFloat { max(10, 78 - left) }
+
+    var listWidths: (minimum: CGFloat, ideal: CGFloat, maximum: CGFloat) {
+        let minimum = min(rail ? Self.previewMinimum : 308, center - Self.readerAndDivider)
+        let maximum = min(414, max(minimum, center - (rail ? 488 : 548)))
+        return (minimum, min(rail ? 368 : 336, maximum), maximum)
+    }
 
     init(width: CGFloat, mailboxes: Bool, contact: Bool, split: Bool = false) {
-        // Keep both tools within reach. In split view, spend additional space on the letter.
-        left = mailboxes ? min(220, max(184, floor(width * (split ? 0.137 : 0.155)))) : 0
-        right = contact ? min(292, max(230, floor(width * (split ? 0.17 : 0.2)))) : 0
-        center = max(0, width - left - right)
+        let full = min(220, max(Self.mailboxMinimum, floor(width * (split ? 0.137 : 0.155))))
+        right = contact ? min(292, max(Self.contactMinimum, floor(width * (split ? 0.17 : 0.2)))) : 0
+        // Keep labels if the preview fits, or if the reader must stack anyway.
+        let available = width - right
+        rail = split && mailboxes && available - full < Self.previewMinimum + Self.readerAndDivider
+            && available - Self.railWidth >= Self.sideBySide
+        left = mailboxes ? (rail ? Self.railWidth : full) : 0
+        center = max(0, available - left)
     }
 }
 
@@ -105,22 +125,24 @@ struct DesktopMail: View {
                 HStack(spacing: 0) {
                     if mailboxes {
                         VStack(spacing: 0) {
-                            HStack(spacing: 3) {
-                                Spacer(minLength: 78)
-                                icon("Commands  ⌘K", "command") { model.sheet = .commands }
-                                mailboxToggle
+                            if !columns.rail {
+                                HStack(spacing: 3) {
+                                    Spacer(minLength: 78)
+                                    sidebarControls
+                                }
+                                .padding(.trailing, 9)
+                                .frame(height: DesktopColumns.bar)
                             }
-                            .padding(.trailing, 9)
-                            .frame(height: DesktopColumns.bar)
-                            MailboxSidebar()
+                            MailboxSidebar(rail: columns.rail)
                         }
                         .frame(width: columns.left)
                         .background(MailColor.sidebar)
                         .overlay(alignment: .trailing) { sidebarEdge }
+                        .padding(.top, columns.rail ? DesktopColumns.bar : 0)
                     }
                     VStack(spacing: 0) {
-                        navigation(reading, width: columns.center, contact: contact)
-                        mailContent(reading, width: columns.center)
+                        navigation(reading, columns: columns, contact: contact)
+                        mailContent(reading, columns: columns)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .frame(width: columns.center)
@@ -168,13 +190,18 @@ struct DesktopMail: View {
             .accessibilityIdentifier("sidebar.toggleMailboxes")
     }
 
-    @ViewBuilder private func mailContent(_ reading: Bool, width: CGFloat) -> some View {
+    @ViewBuilder private var sidebarControls: some View {
+        icon("Commands  ⌘K", "command") { model.sheet = .commands }
+        mailboxToggle
+    }
+
+    @ViewBuilder private func mailContent(_ reading: Bool, columns: DesktopColumns) -> some View {
+        let width = columns.center
         if split {
             if width >= DesktopColumns.sideBySide {
-                let minimum = min(308, width - 448)
-                let maximum = min(414, max(minimum, width - 548))
+                let list = columns.listWidths
                 HSplitView {
-                    MailList().frame(minWidth: minimum, idealWidth: min(336, maximum), maxWidth: maximum)
+                    MailList().frame(minWidth: list.minimum, idealWidth: list.ideal, maxWidth: list.maximum)
                     ReadingPane().frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
@@ -233,10 +260,14 @@ struct DesktopMail: View {
         }
     }
 
-    private func navigation(_ reading: Bool, width: CGFloat, contact: Binding<Bool>) -> some View {
+    private func navigation(_ reading: Bool, columns: DesktopColumns, contact: Binding<Bool>) -> some View {
+        // The rail moves both sidebar controls into the navigation bar.
+        let controls: CGFloat = columns.rail ? 2 * (28 + 5) + columns.navigationInset - 10 : 0
+        let width = columns.center - controls
         let hasSearch = activatingSearch || !model.query.isEmpty
         let inlineTabs = mailboxes && !hasSearch && Self.splits.contains(model.folder)
         return HStack(spacing: 5) {
+            if columns.rail { sidebarControls }
             if !mailboxes { mailboxToggle }
             if reading {
                 Button { model.readerPresented = false } label: {
@@ -325,7 +356,7 @@ struct DesktopMail: View {
                     .accessibilityIdentifier("sidebar.toggleContact")
             }
         }
-        .padding(.leading, mailboxes ? 10 : 78).padding(.trailing, 10)
+        .padding(.leading, columns.navigationInset).padding(.trailing, 10)
         .frame(height: DesktopColumns.bar).background(MailColor.paper)
         .overlay(alignment: .bottom) {
             Rectangle().fill(MailColor.line.opacity(0.68)).frame(height: 0.5).allowsHitTesting(false)

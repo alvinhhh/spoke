@@ -5,6 +5,7 @@ struct ContactVisit: Equatable, Sendable {
     let account: MailAccount
     let key: MailKey
     let selection: UInt64
+    let readerVisible: Bool
     let sender: String
     let at: Int64
     let count: Int

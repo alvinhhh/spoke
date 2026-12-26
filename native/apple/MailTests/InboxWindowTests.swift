@@ -2501,7 +2501,7 @@ final class InboxWindowTests: XCTestCase {
     }
 
     func testDesktopSidebarsKeepTheSelectedMessageInView() {
-        for width: CGFloat in [916, 1024, 1200, 1280, 1440, 1920] {
+        for width: CGFloat in [916, 1024, 1081, 1082, 1120, 1200, 1280, 1440, 1920] {
             let full = DesktopColumns(width: width, mailboxes: true, contact: true)
             let rightOnly = DesktopColumns(width: width, mailboxes: false, contact: true)
             let leftOnly = DesktopColumns(width: width, mailboxes: true, contact: false)
@@ -2517,11 +2517,37 @@ final class InboxWindowTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(split.center, full.center)
             XCTAssertFalse(DesktopColumns.narrowSplit(width: width, mailboxes: true, split: false))
             let narrow = DesktopColumns.narrowSplit(width: width, mailboxes: true, split: true)
-            XCTAssertEqual(narrow, width < 1142)
+            XCTAssertEqual(narrow, width < 1082)
             let fit = DesktopColumns(width: width, mailboxes: true, contact: !narrow, split: true)
             XCTAssertGreaterThanOrEqual(fit.center, DesktopColumns.sideBySide)
             if width >= 1280 {
                 XCTAssertGreaterThanOrEqual(split.center, 850)
+            }
+        }
+    }
+
+    func testMailboxRailReservesPreviewSpaceOnlyBesideTheReader() {
+        let narrow = DesktopColumns(width: 916, mailboxes: true, contact: false, split: true)
+        XCTAssertTrue(narrow.rail)
+        XCTAssertEqual(narrow.left, 52)
+        XCTAssertGreaterThanOrEqual(narrow.listWidths.minimum, 352)
+        XCTAssertEqual(narrow.listWidths.ideal, 368)
+
+        for contact in [false, true] {
+            for width in stride(from: CGFloat(916), through: 1350, by: 1) {
+                let columns = DesktopColumns(width: width, mailboxes: true, contact: contact, split: true)
+                let hidden = DesktopColumns(width: width, mailboxes: false, contact: contact, split: true)
+                XCTAssertFalse(hidden.rail)
+                XCTAssertEqual(hidden.left, 0)
+                XCTAssertEqual(hidden.center, columns.center + columns.left)
+                XCTAssertGreaterThanOrEqual(columns.left + columns.navigationInset, 78)
+                XCTAssertEqual(columns.rail, contact ? (1010..<1214).contains(width) : width < 984)
+                if columns.center >= DesktopColumns.sideBySide {
+                    let list = columns.listWidths
+                    XCTAssertLessThanOrEqual(list.minimum, list.ideal)
+                    XCTAssertLessThanOrEqual(list.ideal, list.maximum)
+                    XCTAssertGreaterThanOrEqual(columns.center - list.maximum, 448)
+                }
             }
         }
     }
@@ -2567,6 +2593,8 @@ final class InboxWindowTests: XCTestCase {
             RootView().environment(mail).defaultAppStorage(settings))
         window.setContentSize(NSSize(width: 916, height: 570))
         try await record(window, "split-narrow")
+        window.setContentSize(NSSize(width: 1120, height: 650))
+        try await record(window, "split-narrow-contact")
         window.setContentSize(NSSize(width: 1350, height: 805))
         try await record(window, "split")
         window.appearance = NSAppearance(named: .darkAqua)
@@ -2633,6 +2661,26 @@ final class InboxWindowTests: XCTestCase {
         try await capture(ComposeHost(session: session).environment(mail), window, "composer", 860, 590)
         window.appearance = NSAppearance(named: .darkAqua)
         try await capture(ComposeHost(session: session).environment(mail), window, "composer-dark", 660, 550)
+
+        // Setting both times edits the draft. Only the explicit Schedule action may queue it.
+        let tomorrow = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: 1, to: Date()))
+        let sendAt = Int64(Calendar.current.startOfDay(for: tomorrow).addingTimeInterval(9 * 3_600).timeIntervalSince1970)
+        session.draft.sendAt = sendAt
+        session.draft.remindAt = sendAt + 2 * 86_400
+        session.draft.revision += 1
+        try await session.flush()
+        let saved: [ComposeDraft] = try await session.engine.call(.init(op: "drafts", accountId: work.id))
+        let timed = try XCTUnwrap(saved.first { $0.id == session.draft.id })
+        XCTAssertEqual(timed.sendAt, sendAt)
+        XCTAssertEqual(timed.remindAt, sendAt + 2 * 86_400)
+        let queue: [MailQueue] = try await session.engine.call(.init(op: "outbox"))
+        XCTAssertFalse(queue.contains { $0.draftId == timed.id })
+        window.appearance = NSAppearance(named: .aqua)
+        try await capture(ComposeHost(session: session).environment(mail), window, "composer-times", 860, 590)
+        session.draft.sendAt = nil
+        session.draft.remindAt = nil
+        session.draft.revision += 1
+        try await session.flush()
         window.contentViewController = nil
         mail.editor = nil
         var another: ComposeDraft = try await session.engine.call(.init(op: "compose", accountId: work.id,

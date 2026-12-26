@@ -14,6 +14,7 @@ tests.Add(("canceled conversation page", ReplyConversationTests.Stopped));
 tests.Add(("online search pages", ProviderSearchTests.Pages));
 tests.Add(("search with one unreadable sign-in", ProviderSearchTests.ProtectedSignIn));
 tests.Add(("online search retry and cancellation", ProviderSearchTests.RetryAndCancel));
+tests.Add(("thread response decoding", ThreadDecodeTests.Responses));
 tests.Add(("load one message", MessageLoadTests.Requests));
 tests.Add(("message load refusals", MessageLoadTests.Refused));
 tests.Add(("canceled message load while syncing", MessageLoadTests.CanceledWhileWaiting));

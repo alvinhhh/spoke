@@ -82,6 +82,7 @@ function Save-Screenshot([string] $Name) {
         'server-settings' { Join-Path $ScreenshotFolder 'server-review.png' }
         'server-port-error' { Join-Path $ScreenshotFolder 'server-settings.png' }
         'original'      { Join-Path $ScreenshotFolder 'reply.png' }
+        'contact-history' { Join-Path $ScreenshotFolder 'inbox.png' }
         'conversation'  { Join-Path $ScreenshotFolder 'reply.png' }
         'preview'       { Join-Path $ScreenshotFolder 'quote.png' }
         'reply'         { Join-Path $ScreenshotFolder 'quote.png' }
@@ -101,7 +102,7 @@ function Save-Screenshot([string] $Name) {
             return
         } catch {
             if ($attempt -lt $tries) { Start-Sleep -Milliseconds 250; continue }
-            if ($Name -in 'first-connect','inbox','quote','preview','reply','split','layout-message','link-review','wide-inbox','matched-price','earlier-match','archived-quote','reopened-draft',
+            if ($Name -in 'first-connect','inbox','contact-history','quote','preview','reply','split','layout-message','link-review','wide-inbox','matched-price','earlier-match','archived-quote','reopened-draft',
                 'follow-ups','follow-up-done','follow-up-undone') { throw }
             Write-Warning "No screenshot of $Name. $($_.Exception.Message)"
         }
@@ -207,11 +208,13 @@ function Test-InboxSidebars {
     }
     Wait-Until 'the earlier work message, with its body' $StepSeconds {
         $script:ui.AreaHolds('Conversation, newest message first', [string[]] ('both proofs together on Tuesday')) -and
-            $script:ui.Shows($button, 'Close')
+            $script:ui.Shows($button, 'Close conversation')
     }
-    Wait-Until 'the conversation close button' $StepSeconds { $script:ui.Press('Close') }
+    Save-Screenshot 'contact-history'
+    # The window caption also exposes a Close button through UI Automation.
+    Wait-Until 'the conversation close button' $StepSeconds { $script:ui.Press('Close conversation') }
     Wait-Until 'the original inbox selection after the preview' $StepSeconds {
-        $script:ui.Absent($button, 'Close') -and $script:ui.RowSelected($quote)
+        $script:ui.Absent($button, 'Close conversation') -and $script:ui.RowSelected($quote)
     }
     Assert-ContactHistory
     Send-SpokeKeys '^.' -OnRow $quote

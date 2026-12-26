@@ -442,7 +442,7 @@ internal sealed partial class Workspace
                 content.Children.Add(ConversationRow(messages[i], i == 0, Current));
             if (messages.Length == 0) content.Children.Add(Theme.Text("No messages to show on this device.", Theme.Secondary));
             var viewer = new ContentDialog { Title = Named(item.Subject), Content = SourcePage(content, "Conversation, newest message first"),
-                CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close };
+                CloseButtonText = "Close conversation", DefaultButton = ContentDialogButton.Close };
             viewer.Opened += (_, _) => { if (!Current()) viewer.Hide(); };
             viewer.Closing += (_, _) =>
             {

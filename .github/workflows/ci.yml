@@ -128,6 +128,7 @@ jobs:
             ${{ runner.temp }}/sample-windows/server-settings.png
             ${{ runner.temp }}/sample-windows/server-port-error.png
             ${{ runner.temp }}/sample-windows/inbox.png
+            ${{ runner.temp }}/sample-windows/contact-history.png
             ${{ runner.temp }}/sample-windows/search.png
             ${{ runner.temp }}/sample-windows/quote.png
             ${{ runner.temp }}/sample-windows/preview.png

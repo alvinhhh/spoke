@@ -122,10 +122,14 @@ fn call(handle: u64, id: u64, payload: &str) -> Result<String, Error> {
     if guard.0.closed.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
+    // Move the engine's JSON tree into the envelope. Interpolating it into
+    // json! would allocate a second copy of every message and attachment.
     #[cfg(feature = "benchmark")]
-    let reply = json!({"ok":true,"data":result,"engineNs":engine_ns,"commandWaitNs":command_wait});
+    let mut reply =
+        json!({"ok":true,"data":null,"engineNs":engine_ns,"commandWaitNs":command_wait});
     #[cfg(not(feature = "benchmark"))]
-    let reply = json!({"ok":true,"data":result});
+    let mut reply = json!({"ok":true,"data":null});
+    reply["data"] = result;
     Ok(serde_json::to_string(&reply)?)
 }
 fn boundary(f: impl FnOnce() -> Result<String, Error>) -> String {

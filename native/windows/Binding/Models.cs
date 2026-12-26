@@ -308,16 +308,29 @@ internal static class Wire
         }
     }
 
+    private sealed class ThreadResponse
+    {
+        public required bool Ok { get; init; }
+        public Message[]? Data { get; init; }
+        public string? Error { get; init; }
+    }
+
+    private static Exception Failure(string? code) =>
+        code == "cancelled" ? new OperationCanceledException() : new MailException(code ?? "internal");
+
     internal static T Decode<T>(string json)
     {
+        // Decode the messages directly instead of building a document for the whole conversation first.
+        if (typeof(T) == typeof(Message[]))
+        {
+            var thread = JsonSerializer.Deserialize<ThreadResponse>(json, Options) ?? throw new MailException("internal");
+            if (!thread.Ok) throw Failure(thread.Error);
+            return (T)(object)(thread.Data ?? throw new MailException("internal"));
+        }
+
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
-        if (!root.GetProperty("ok").GetBoolean())
-        {
-            var code = root.GetProperty("error").GetString();
-            if (code == "cancelled") throw new OperationCanceledException();
-            throw new MailException(code ?? "internal");
-        }
+        if (!root.GetProperty("ok").GetBoolean()) throw Failure(root.GetProperty("error").GetString());
         var data = root.GetProperty("data");
         if (typeof(T) == typeof(Unit) && data.ValueKind == JsonValueKind.Null) return default!;
         return Read<T>(data);

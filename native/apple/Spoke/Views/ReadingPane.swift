@@ -159,7 +159,7 @@ struct ReadingPane: View {
                     #endif
                     if let account = model.currentAccount, account.id == row.accountId {
                         let direct = visible.last?.to.contains(where: { $0.caseInsensitiveCompare(account.email) == .orderedSame }) == true
-                        Text(verbatim: (direct ? "To " : "Mailbox  ") + account.email + (account.sample ? " · " + account.shortName : ""))
+                        Text(verbatim: (direct ? "To " : "Mailbox  ") + account.email + (account.sample ? " · " + account.shortName : "")).mailAddressLayout()
                             .font(.callout).foregroundStyle(MailColor.secondary)
                             #if os(macOS)
                             .lineLimit(2).truncationMode(.middle)
@@ -169,13 +169,16 @@ struct ReadingPane: View {
                             .padding(.top, 6)
                             .accessibilityLabel("Mailbox " + account.email)
                     }
-                    #if os(iOS)
                     if row.hasDraft == true {
-                        Label("Saved draft in this conversation", systemImage: "pencil")
-                            .font(.footnote.weight(.medium)).foregroundStyle(MailColor.secondary)
-                            .padding(.top, 5)
+                        Button { model.openThreadDraft(row.id) } label: {
+                            Label("Open draft", systemImage: "square.and.pencil")
+                                .font(.body.weight(.medium))
+                                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).foregroundStyle(ComposerStyle.accent)
+                        .accessibilityIdentifier("reader.openDraft")
+                        .disabled(!model.canOpenThreadDraft(row.id))
                     }
-                    #endif
                     if model.summaryLoading {
                         ProgressView().controlSize(.small).padding(.top, 18)
                     }
@@ -835,7 +838,7 @@ struct MessageCard: View {
                         .foregroundStyle(MailColor.ink)
                         .frame(width: columns.readerSenderWidth, alignment: .leading)
                         .padding(.trailing, columns.afterSender)
-                    Text(verbatim: record.from).font(.callout)
+                    Text(verbatim: record.from).mailAddressLayout().font(.callout)
                         .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                     Image(systemName: showDetails ? "info.circle.fill" : "info.circle")
                         .font(.system(size: 12)).padding(.leading, 6)
@@ -933,7 +936,7 @@ struct MessageCard: View {
                         #endif
                     #if os(macOS)
                     if record.sender != record.from {
-                        Text(verbatim: record.from).font(.callout)
+                        Text(verbatim: record.from).mailAddressLayout().font(.callout)
                             .lineLimit(1).truncationMode(.middle)
                     }
                     #endif
@@ -974,7 +977,7 @@ struct MessageCard: View {
                     }
                 }
                 if !showDetails, !record.from.isEmpty, record.sender != record.from {
-                    Text(verbatim: record.from)
+                    Text(verbatim: record.from).mailAddressLayout()
                         .font(.footnote).foregroundStyle(MailColor.secondary)
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         .accessibilityHidden(true)
@@ -983,9 +986,9 @@ struct MessageCard: View {
             #endif
             if showDetails {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("From  \(record.from)")
-                    Text("To  \(record.to.joined(separator: ", "))")
-                    if !record.cc.isEmpty { Text("Cc  \(record.cc.joined(separator: ", "))") }
+                    Text("From  \(record.from)").mailAddressLayout()
+                    Text("To  \(record.to.joined(separator: ", "))").mailAddressLayout()
+                    if !record.cc.isEmpty { Text("Cc  \(record.cc.joined(separator: ", "))").mailAddressLayout() }
                     Text(record.date.formatted(date: .complete, time: .shortened))
                 }.font(.callout).foregroundStyle(MailColor.secondary).textSelection(.enabled)
             }

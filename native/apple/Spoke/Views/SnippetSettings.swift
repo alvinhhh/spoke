@@ -47,7 +47,7 @@ struct SnippetSettings: View {
     var body: some View {
         SheetFrame(editing ? (selected == nil ? "New snippet" : "Edit snippet") : "Snippets", done: close) {
             Form {
-                Section { Text(account.email).foregroundStyle(MailColor.secondary).textSelection(.enabled) }
+                Section { Text(account.email).mailAddressLayout().foregroundStyle(MailColor.secondary).textSelection(.enabled) }
                 if editing {
                     Section {
                         TextField("Name", text: $name).focused($focusName)

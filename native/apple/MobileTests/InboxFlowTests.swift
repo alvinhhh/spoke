@@ -447,6 +447,26 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testOpenDraftReturnsToTheSavedReplyInTheSameConversation() async throws {
+        try await withInbox { mail, _ in
+            let session = try await reply(to: quote, in: mail)
+            write("Please confirm the USD 650 quote.", in: session)
+            session.finish(discard: false, in: mail)
+            try await until { mail.editor == nil && mail.selectedRow?.hasDraft == true }
+            XCTAssertTrue(mail.canOpenThreadDraft(quote))
+            XCTAssertFalse(mail.canOpenThreadDraft(weekend))
+            mail.openThreadDraft(quote)
+            try await until { !mail.working }
+            let recovered = try XCTUnwrap(mail.editor)
+            XCTAssertEqual(recovered.draft, session.draft)
+            XCTAssertEqual(recovered.sender, session.sender)
+            XCTAssertNil(recovered.prepared)
+            XCTAssertEqual(mail.selection, quote)
+            XCTAssertNil(mail.sheet)
+            XCTAssertNil(mail.failure)
+        }
+    }
+
     func testAClosedReplyOpensFromDraftsAfterTheSheetIsDismissed() async throws {
         try await withInbox { mail, _ in
             let session = try await reply(to: quote, in: mail)

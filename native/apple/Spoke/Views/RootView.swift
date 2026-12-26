@@ -106,6 +106,9 @@ struct MailAlert: ViewModifier {
         let reviewVisible = Binding(get: {
             model.replyReview != nil && (model.presentedSheet != nil) == inSheet
         }, set: { if !$0 { model.replyReview = nil } })
+        let issueVisible = Binding(get: {
+            model.threadDraftIssue != nil && (model.presentedSheet != nil) == inSheet
+        }, set: { if !$0 { model.threadDraftIssue = nil } })
         content.alert("Spoke", isPresented: Binding(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } })) {
             Button("OK") { model.failure = nil }
         } message: { Text(model.failure ?? "") }
@@ -117,6 +120,13 @@ struct MailAlert: ViewModifier {
             Button("Cancel", role: .cancel) { model.replyReview = nil }
         } message: { review in
             Text(review.other?.explanation ?? "The saved reply has different recipients. Check To, Cc and Bcc before sending.")
+        }
+        .alert("Couldn’t open this draft", isPresented: issueVisible, presenting: model.threadDraftIssue) { issue in
+            Button("Open Drafts") { model.resolveThreadDraft(issue, in: .drafts) }
+            Button("Open Outbox") { model.resolveThreadDraft(issue, in: .outbox) }
+            Button("Cancel", role: .cancel) { model.threadDraftIssue = nil }
+        } message: { _ in
+            Text("The saved replies in this conversation changed, or one may already be on its way. Check Drafts and Outbox.")
         }
     }
 }
@@ -282,7 +292,13 @@ struct MailColumns: View {
 }
 
 extension MailAccount {
-    var color: Color { provider == .graph ? ComposerStyle.accent : MailColor.personal }
+    var color: Color {
+        #if os(iOS)
+        provider == .graph ? MailColor.work : MailColor.personal
+        #else
+        provider == .graph ? ComposerStyle.accent : MailColor.personal
+        #endif
+    }
 }
 
 struct AccountMark: View {

@@ -111,8 +111,22 @@ fn fresh(app: &Engine, request: &Value) -> Value {
 }
 
 fn resumes(app: &Engine, request: &Value, draft: &Value, changed: bool) {
+    let mut result = run(app, request.clone());
+    if request["op"] == "openThreadDraft" {
+        let context = result
+            .as_object_mut()
+            .unwrap()
+            .remove("replyContext")
+            .unwrap();
+        assert!(!context["sender"].as_str().unwrap().is_empty());
+        assert!(context["preview"].as_str().unwrap().chars().count() <= 160);
+        assert!(context["parentVerified"].is_boolean());
+        if !changed {
+            assert_eq!(context["parentVerified"], true);
+        }
+    }
     assert_eq!(
-        run(app, request.clone()),
+        result,
         json!({"draft":draft,"resumed":true,"recipientsChanged":changed})
     );
 }
@@ -221,6 +235,46 @@ fn thread_draft_pages_are_scoped_and_reopen_the_selected_revision() {
     assert!(call(&app, open_from_thread(&first)).is_err());
     resumes(&app, &sole_reply(&second), &second, false);
     assert_eq!(run(&app, request)["more"], false);
+}
+
+#[test]
+fn only_a_visible_conversation_gets_bounded_copies_and_the_editor_gets_full_details() {
+    let (_dir, app) = sample();
+    let mut draft = fresh(&app, &begin("launch", "replyAll"));
+    let address = "a".repeat(498) + "東京@paper.example";
+    draft["cc"] = json!("lena@northwind.example");
+    draft["bcc"] = json!(address);
+    draft["body"] = json!("Check the credits.\n\n-- \nWork signature\n> old message");
+    run(&app, json!({"op":"save","draft":draft}));
+
+    for request in [
+        json!({"op":"threadDraftRows","accountId":"work","threadId":"launch"}),
+        json!({"op":"draftRows","accountId":"work","includePreview":true}),
+    ] {
+        let result = run(&app, request);
+        let row = &result["rows"][0];
+        assert_eq!(row["id"], draft["id"]);
+        assert!(row.get("ccPreview").is_none() && row.get("bccPreview").is_none());
+        assert!(!result.to_string().contains("lena@") && !result.to_string().contains("東京"));
+    }
+    let result = run(
+        &app,
+        json!({"op":"threadDraftRows","accountId":"work",
+        "threadId":"launch","includePreview":true}),
+    );
+    let row = &result["rows"][0];
+    assert_eq!(row["ccPreview"], draft["cc"]);
+    assert_eq!(row["bccPreview"], "a".repeat(498) + "東京…");
+    assert_eq!(row["preview"], "Check the credits.");
+    let start = run(&app, sole_reply(&draft));
+    assert_eq!(start["draft"], draft);
+    assert_eq!(start["recipientsChanged"], true);
+    assert_eq!(
+        start["replyContext"],
+        json!({
+            "sender":"alex@northwind.example","parentVerified":true,"preview":"Check the credits."
+        })
+    );
 }
 
 #[test]
@@ -466,6 +520,10 @@ fn opening_a_reply_accepts_a_move_but_reviews_a_reused_message_id() {
     }
     let app = Engine::open(dir.path(), &KEY).unwrap();
     resumes(&app, &sole_reply(&draft), &draft, true);
+    assert_eq!(
+        run(&app, sole_reply(&draft))["replyContext"]["parentVerified"],
+        false
+    );
 }
 
 #[test]

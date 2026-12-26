@@ -96,6 +96,18 @@ pub struct ReplyStart {
     recipients_changed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     other_reply: Option<OtherReply>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_context: Option<ReplyContext>,
+}
+
+/// Describe the exact saved reply the person is about to edit. A changed
+/// envelope and an unverifiable original message require different copy.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplyContext {
+    sender: String,
+    parent_verified: bool,
+    preview: String,
 }
 
 fn reply_recipients(
@@ -180,12 +192,16 @@ pub fn open_thread_draft(
 ) -> Result<ReplyStart> {
     let opened = m.open_thread_draft(thread, id, revision, require_single)?;
     let draft = opened.draft;
+    let context = ReplyContext {
+        sender: opened.sender,
+        parent_verified: opened.current_parent.is_some(),
+        preview: opened.preview,
+    };
     let recipients_changed = if let Some(mail) = opened.current_parent {
-        let sender = m.sender(&draft)?;
         let sent = !m.account.sample
             && m.account.provider == spoke_model::Provider::Gmail
             && m.sent_copy(&mail)?;
-        let (to, cc) = reply_recipients(m, &mail, &sender, sent, opened.reply_all)?;
+        let (to, cc) = reply_recipients(m, &mail, &context.sender, sent, opened.reply_all)?;
         !spoke_sync::same_envelope(
             &draft,
             &Draft {
@@ -201,6 +217,7 @@ pub fn open_thread_draft(
         draft,
         resumed: true,
         recipients_changed,
+        reply_context: Some(context),
         other_reply: None,
     })
 }
@@ -295,6 +312,7 @@ fn start(
                     recipients_changed: !spoke_sync::same_envelope(&saved, &d),
                     other_reply: None,
                     resumed: true,
+                    reply_context: None,
                     draft: saved,
                 });
             }
@@ -310,6 +328,7 @@ fn start(
         draft: d,
         resumed: false,
         recipients_changed: false,
+        reply_context: None,
         other_reply,
     })
 }

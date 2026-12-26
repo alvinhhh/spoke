@@ -173,6 +173,282 @@ struct DraftList: View {
     }
 }
 
+/// The saved replies of the open conversation, and the recipients of the one being opened.
+struct ThreadDraftSheet: View {
+    @Environment(Workspace.self) private var model
+
+    var body: some View {
+        let review = model.threadDraftReview
+        SheetFrame(review == nil ? "Choose a draft" : "Check recipients", doneTitle: "Cancel",
+                   done: { model.sheet = nil }) {
+            if let review {
+                ThreadDraftRecipients(review: review)
+            } else if let list = model.threadDrafts {
+                if !list.rows.isEmpty {
+                    ThreadDraftList(list: list)
+                } else if list.loading {
+                    ProgressView()
+                } else {
+                    ContentUnavailableView("No drafts", systemImage: "doc")
+                }
+            }
+        }
+        .background(MailColor.paper)
+    }
+}
+
+private struct ThreadDraftList: View {
+    @Environment(Workspace.self) private var model
+    let list: Workspace.ThreadDrafts
+    @State private var selection = DraftSelection()
+    #if os(macOS)
+    @FocusState private var navigating: Bool
+    #endif
+
+    var body: some View {
+        let keys = list.rows.map(\.key)
+        let subject = list.rows.first?.subject
+        let shared = subject != nil && !list.more && list.rows.allSatisfy { $0.subject == subject }
+        let account = model.accounts.first { $0.id == list.key.accountId }
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        if let subject, shared {
+                            Text(verbatim: subject.isEmpty ? "No subject" : subject)
+                                .font(.headline).foregroundStyle(MailColor.ink).lineLimit(3)
+                        }
+                        if let account {
+                            Text(verbatim: account.sample ? "\(account.shortName) · \(account.email)" : account.email)
+                                .mailAddressLayout().font(.subheadline).foregroundStyle(MailColor.secondary)
+                                .accessibilityLabel(Text("Mailbox \(account.email)"))
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 18).padding(.vertical, 14)
+                    Divider()
+                    ForEach(list.rows, id: \.key) { row($0, sharedSubject: shared).id($0.key) }
+                    if list.more {
+                        Button("More drafts") { more() }
+                            .touchTarget().disabled(list.loading || model.working).padding(16)
+                    }
+                }
+            }
+            .onChange(of: keys, initial: true) { old, keys in selection.refresh(from: old, to: keys) }
+            #if os(macOS)
+            .focusable()
+            .focusEffectDisabled()
+            .focused($navigating)
+            .onAppear { navigating = true }
+            .onChange(of: selection.key) { _, key in
+                if let key { scroll.scrollTo(key) }
+            }
+            .onKeyPress(phases: [.down, .repeat]) { event in
+                guard navigating, !model.working, model.threadDraftIssue == nil,
+                      event.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
+                      let draft = list.rows.first(where: { $0.key == selection.key }) else { return .ignored }
+                switch event.key {
+                case .upArrow, "k": selection.step(-1, in: keys)
+                case .downArrow, "j":
+                    if draft.key == keys.last && list.more { more(after: draft.key) }
+                    else { selection.step(1, in: keys) }
+                case .return:
+                    if event.phase == .down { model.chooseThreadDraft(draft) }
+                default: return .ignored
+                }
+                return .handled
+            }
+            #endif
+        }
+    }
+
+    private func row(_ draft: MailDraftRow, sharedSubject: Bool) -> some View {
+        #if os(macOS)
+        let selected = draft.key == selection.key
+        #endif
+        return Button {
+            selection.key = draft.key
+            model.chooseThreadDraft(draft)
+        } label: {
+            SavedReplyChoice(draft: draft, sharedSubject: sharedSubject)
+        }
+        .buttonStyle(.plain)
+        .disabled(model.working)
+        .padding(.horizontal, 18)
+        #if os(macOS)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .background(selected ? MailColor.inboxSelection : Color.clear)
+        .overlay(alignment: .leading) {
+            if selected { Rectangle().fill(MailColor.ink).frame(width: 2) }
+        }
+        #endif
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.leading, 18)
+        }
+    }
+
+    private func more(after key: MailDraftRow.Key? = nil) {
+        Task {
+            await model.loadThreadDrafts(next: true)
+            if let key, selection.key == key, let rows = model.threadDrafts?.rows {
+                selection.step(1, in: rows.map(\.key))
+            }
+        }
+    }
+}
+
+/// Conversation choices share the mailbox and often the subject. Put those
+/// above the choices so the words and copied addresses distinguish each reply.
+private struct SavedReplyChoice: View {
+    let draft: MailDraftRow
+    let sharedSubject: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if !sharedSubject {
+                Text(verbatim: draft.subject.isEmpty ? "No subject" : draft.subject)
+                    .font(.headline).lineLimit(2)
+            }
+            let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
+                : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
+            layout {
+                address("To", draft.to.isEmpty ? "No recipients" : draft.to)
+                if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+                HStack(spacing: 6) {
+                    if draft.hasAttachments { Image(systemName: "paperclip").accessibilityLabel("Has attachments") }
+                    if let date = draft.editDate { DraftEditTime(date: date) }
+                }
+                .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary)
+                .layoutPriority(1)
+            }
+            if let cc = draft.ccPreview { address("Cc", cc) }
+            else if draft.hasCc == true { Text("Includes Cc").font(.subheadline) }
+            if let bcc = draft.bccPreview { address("Bcc", bcc) }
+            else if draft.hasBcc == true { Text("Includes Bcc").font(.subheadline) }
+            if let preview = draft.preview, !preview.isEmpty {
+                Text(verbatim: preview).font(.body).lineLimit(typeSize.isAccessibilitySize ? 4 : 3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .foregroundStyle(MailColor.ink)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 15)
+        .contentShape(Rectangle())
+    }
+
+    private func address(_ label: String, _ value: String) -> some View {
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 1))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
+        return layout {
+            Text(label).foregroundStyle(MailColor.secondary).fixedSize()
+            Text(verbatim: value).mailAddressLayout()
+                .lineLimit(typeSize.isAccessibilitySize ? 4 : 2).truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.subheadline)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct DraftEditTime: View {
+    let date: Date
+
+    var body: some View {
+        let today = Calendar.current.isDateInToday(date)
+        let thisYear = Calendar.current.isDate(date, equalTo: Date(), toGranularity: .year)
+        let time = date.formatted(date: .omitted, time: .shortened)
+        let day = thisYear ? date.formatted(.dateTime.month(.abbreviated).day()) : date.formatted(date: .numeric, time: .omitted)
+        Text(verbatim: today ? time : "\(day), \(time)")
+            .accessibilityLabel(Text("Edited \(date.formatted(date: .abbreviated, time: .shortened))"))
+    }
+}
+
+private struct ThreadDraftRecipients: View {
+    @Environment(Workspace.self) private var model
+    let review: Workspace.ThreadDraftReview
+    @AccessibilityFocusState private var focused: Bool
+
+    var body: some View {
+        let draft = review.draft
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Group {
+                        if let context = review.context {
+                            field("From", context.sender)
+                        } else if let account = model.accounts.first(where: { $0.id == draft.accountId }) {
+                            field("Mailbox", account.email)
+                        }
+                    }
+                    .accessibilityFocused($focused)
+                    field("To", draft.to.isEmpty ? "No recipients" : draft.to)
+                    if !draft.cc.isEmpty { field("Cc", draft.cc) }
+                    if !draft.bcc.isEmpty { field("Bcc", draft.bcc) }
+                    if review.context?.parentVerified == false {
+                        Text("Couldn’t compare these addresses with the latest message.")
+                            .foregroundStyle(MailColor.secondary)
+                    } else if review.recipientsChanged {
+                        Text("The saved recipients differ from a new reply.")
+                            .foregroundStyle(MailColor.secondary)
+                    }
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(verbatim: draft.subject.isEmpty ? "No subject" : draft.subject).font(.headline)
+                        if let context = review.context, !context.preview.isEmpty {
+                            Text(verbatim: context.preview).lineLimit(3)
+                        }
+                        if let date = review.edited {
+                            DraftEditTime(date: date).font(.caption).foregroundStyle(MailColor.secondary)
+                        }
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(18)
+            }
+            Divider()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) { back; Spacer(minLength: 0); proceed }
+                VStack(alignment: .leading, spacing: 8) { proceed; back }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(model.working)
+            .padding(17)
+        }
+        .foregroundStyle(MailColor.ink)
+        .onAppear { focused = true }
+    }
+
+    private func field(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption).foregroundStyle(MailColor.secondary)
+            Text(verbatim: value).mailAddressLayout().textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private var back: some View {
+        if model.threadDrafts?.hasChoice == true {
+            Button("Other drafts") { model.returnToThreadDrafts() }
+                .buttonStyle(.borderless).touchTarget()
+        }
+    }
+
+    private var proceed: some View {
+        Button("Edit draft") {
+            #if os(macOS)
+            // Return also picks a row. Holding it must not accept recipients nobody has read.
+            if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
+            #endif
+            model.continueThreadDraft(review)
+        }
+        .buttonStyle(DeliveryButtonStyle()).keyboardShortcut(.defaultAction).touchTarget()
+        .accessibilityIdentifier("threadDraft.continue")
+    }
+}
+
 private struct DraftLine: View {
     let draft: MailDraftRow
     let account: MailAccount?
@@ -197,7 +473,9 @@ private struct DraftLine: View {
                 VStack(alignment: .leading, spacing: 3) {
                     detail {
                         Text(verbatim: recipient).font(.body.weight(.medium))
-                            .lineLimit(1).truncationMode(.middle)
+                            .mailAddressLayout()
+                            .lineLimit(typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
+                            .fixedSize(horizontal: false, vertical: true)
                         if !draft.to.isEmpty, let copies = draft.copies {
                             Text(copies).font(.caption).foregroundStyle(MailColor.secondary)
                         }
@@ -213,8 +491,10 @@ private struct DraftLine: View {
                         if draft.hasAttachments { Image(systemName: "paperclip").font(.caption).foregroundStyle(MailColor.secondary) }
                         if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
                         if let account {
-                            Text(account.shortName).font(.caption)
-                                .foregroundStyle(MailColor.secondary).lineLimit(1).truncationMode(.middle)
+                            Text(verbatim: account.shortName).font(.caption)
+                                .mailAddressLayout()
+                                .foregroundStyle(MailColor.secondary)
+                                .lineLimit(typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
                         }
                     }
                     if let preview = draft.preview, !preview.isEmpty {

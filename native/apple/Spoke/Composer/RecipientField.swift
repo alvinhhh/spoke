@@ -162,6 +162,7 @@ struct RecipientField: View {
         let label = typeSize.isAccessibilitySize || !recipient.isValid ? recipient.raw : recipient.displayName
         return Button { edit(recipient) } label: {
             Text(verbatim: label)
+                .mailAddressLayout()
                 .lineLimit(nil)
                 .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)

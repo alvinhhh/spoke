@@ -10,12 +10,13 @@ struct Notice: Identifiable {
 @MainActor @Observable
 final class Workspace {
     enum Screen: String, Identifiable {
-        case folders, commands, options, autoLabels, drafts, outbox, chooseFrom, snooze, label, saved, ai, connect, servers
+        case folders, commands, options, autoLabels, drafts, threadDrafts, outbox, chooseFrom, snooze, label, saved, ai, connect, servers
         var id: String { rawValue }
     }
     var engine: MailEngine? {
         didSet {
             if engine !== oldValue {
+                invalidateDraftVisit()
                 observedChanges = 0
                 discardGeneration &+= 1
                 clearDiscardNotice()
@@ -28,6 +29,10 @@ final class Workspace {
     private(set) var alerts: ReminderAlerts?
     var accounts: [MailAccount] = [] {
         didSet {
+            if let id = selection?.accountId,
+               accounts.first(where: { $0.id == id }) != oldValue.first(where: { $0.id == id }) {
+                invalidateDraftVisit()
+            }
             if let session = editor, oldValue.contains(session.account), !accounts.contains(session.account) {
                 discardGeneration &+= 1
             }
@@ -41,6 +46,7 @@ final class Workspace {
     var accountId: String? {
         didSet {
             guard accountId != oldValue else { return }
+            invalidateDraftVisit()
             discardGeneration &+= 1
             clearDiscardNotice()
             forgetDiscards { !$0.discardRequested }
@@ -64,6 +70,7 @@ final class Workspace {
     var selection: MailKey? {
         didSet {
             guard selection != oldValue else { return }
+            invalidateDraftVisit()
             selectionVersion &+= 1
             waitingMessages = nil
             pendingRead = nil
@@ -77,10 +84,13 @@ final class Workspace {
     var marked = Set<MailKey>()
     var messages: [MailMessage] = []
     private(set) var threadFailure: String?
-    var editor: EditorSession?
+    var editor: EditorSession? {
+        didSet { if editor !== oldValue { invalidateDraftVisit() } }
+    }
     struct PendingEditor {
         let session: EditorSession
         let selectionAtStart: UInt64?
+        var draftVisit: UInt64? = nil
     }
     private(set) var pendingEditor: PendingEditor?
     var pendingMode = ComposeMode.new
@@ -95,6 +105,44 @@ final class Workspace {
         let other: OtherReply?
     }
     var replyReview: ReplyReview?
+    /// The saved replies of one conversation, shown only while its sheet is open.
+    struct ThreadDrafts {
+        let key: MailKey
+        fileprivate let visit: UInt64
+        fileprivate(set) var rows: [MailDraftRow]
+        fileprivate(set) var more: Bool
+        fileprivate(set) var loading = false
+        var hasChoice: Bool { rows.count > 1 || more }
+    }
+    private(set) var threadDrafts: ThreadDrafts?
+    struct ThreadDraftReview {
+        let draft: ComposeDraft
+        let context: SavedReplyContext?
+        let recipientsChanged: Bool
+        var edited: Date? { row.editDate }
+        fileprivate let visit: UInt64
+        fileprivate let row: MailDraftRow
+        fileprivate let requireSingle: Bool
+    }
+    private(set) var threadDraftReview: ThreadDraftReview?
+    /// A draft that changed or is waiting on delivery. Drafts and Outbox can settle it.
+    struct ThreadDraftIssue {
+        fileprivate let account: MailAccount
+        fileprivate let visit: UInt64
+    }
+    var threadDraftIssue: ThreadDraftIssue?
+    @ObservationIgnored private var draftVisit: UInt64 = 0
+    @ObservationIgnored private var threadDraftLoad: UInt64 = 0
+
+    private func invalidateDraftVisit() {
+        draftVisit &+= 1
+        if threadDraftReview != nil { threadDraftReview = nil }
+        if threadDraftIssue != nil { threadDraftIssue = nil }
+        guard threadDrafts != nil else { return }
+        threadDrafts = nil
+        // The conversation behind the sheet is gone. Never leave its drafts on screen.
+        if sheet == .threadDrafts { sheet = nil }
+    }
     private enum ReplyChoice { case check, resume(ComposeDraft), fresh }
     var syncIssues = [String: String]()
     var mailFailures = [String: MailStatus]()
@@ -132,6 +180,7 @@ final class Workspace {
     var sheet: Screen? {
         didSet {
             guard oldValue != sheet else { return }
+            invalidateDraftVisit()
             sheetGeneration &+= 1
             if oldValue == .chooseFrom { senderChoices.removeAll() }
             guard oldValue == .drafts || oldValue == .outbox else { return }
@@ -157,6 +206,15 @@ final class Workspace {
     func draftListVisibility(active: Bool) {
         guard active != draftListActive else { return }
         draftListActive = active
+        if threadDrafts != nil {
+            threadDraftLoad &+= 1
+            threadDrafts?.loading = false
+            if active {
+                Task { await loadThreadDrafts() }
+            } else if let rows = threadDrafts?.rows {
+                threadDrafts?.rows = rows.map { var row = $0; row.clearPreviews(); return row }
+            }
+        }
         guard sheet == .drafts else { return }
         sideGeneration &+= 1
         if active {
@@ -174,14 +232,25 @@ final class Workspace {
         return sheet
     }
     var afterSheet: MailCommand?
-    @ObservationIgnored private(set) var readerRequest: UInt64 = 0
+    @ObservationIgnored private(set) var readerRequest: UInt64 = 0 {
+        didSet { invalidateDraftVisit() }
+    }
     var mobileThread = false {
-        didSet { cancelReaderDelay() }
+        didSet {
+            // Resizing moves the reader beside the list without leaving the conversation.
+            if mobileThread != oldValue && sheet != .threadDrafts { invalidateDraftVisit() }
+            cancelReaderDelay()
+        }
     }
     var readerPresented = false {
-        didSet { if !readerPresented && !showsSplitReader { revealLatest() } }
+        didSet {
+            if readerPresented != oldValue { invalidateDraftVisit() }
+            if !readerPresented && !showsSplitReader { revealLatest() }
+        }
     }
-    @ObservationIgnored var showsSplitReader = false
+    @ObservationIgnored var showsSplitReader = false {
+        didSet { if showsSplitReader != oldValue && sheet != .threadDrafts { invalidateDraftVisit() } }
+    }
     private var waitingMessages: [MailMessage]?
     var hasNewMessage: Bool { waitingMessages != nil }
 
@@ -250,6 +319,8 @@ final class Workspace {
     // conversations changed.
     private func updateSelectedRow() {
         let next = selection.flatMap { key in rows.first { $0.id == key } }
+        // A draft that was sent or discarded elsewhere is reported by the next open.
+        if selectedRow?.hasDraft == true && next == nil { invalidateDraftVisit() }
         if selectedRow != next { selectedRow = next }
     }
 
@@ -288,7 +359,9 @@ final class Workspace {
     @ObservationIgnored private var pendingEnd: MailKey?
     @ObservationIgnored private var pendingRead: MailKey?
     @ObservationIgnored private var refreshAfterRead: MailKey?
-    @ObservationIgnored private var scopeGeneration: UInt64 = 0
+    @ObservationIgnored private var scopeGeneration: UInt64 = 0 {
+        didSet { invalidateDraftVisit() }
+    }
     @ObservationIgnored private var previousSearchFocus: MailRow?
     @ObservationIgnored private var previousPageSize = 0
     #if os(iOS)
@@ -1460,7 +1533,8 @@ extension Workspace {
     }
 
     func chooseAddress(_ mode: ComposeMode) {
-        guard let engine, replyReview == nil, editor == nil, pendingEditor == nil, !working else { return }
+        guard let engine, replyReview == nil, threadDrafts == nil, threadDraftIssue == nil,
+              editor == nil, pendingEditor == nil, !working else { return }
         let key = mode == .new ? nil : selection
         let visit = sheetGeneration
         let scope = scopeGeneration
@@ -1486,8 +1560,222 @@ extension Workspace {
     }
 
     func compose(_ mode: ComposeMode = .new, from chosen: MailAccount? = nil, address: String? = nil) {
-        guard replyReview == nil else { return }
+        guard replyReview == nil, threadDrafts == nil, threadDraftIssue == nil else { return }
         openComposer(mode, from: chosen, address: address, choice: .check)
+    }
+
+    private func scopeReplyList(to account: MailAccount) {
+        guard accountId == nil else { return }
+        replyListAccount = account.id
+        drafts.removeAll { $0.accountId != account.id }
+        moreDrafts = false
+        outbox.removeAll { $0.accountId != account.id }
+    }
+
+    func canOpenThreadDraft(_ key: MailKey) -> Bool {
+        selectedRow?.hasDraft == true && sheet == nil && readyForThreadDraft(key)
+    }
+
+    private func readyForThreadDraft(_ key: MailKey) -> Bool {
+        selection == key && engine != nil && currentAccount?.id == key.accountId &&
+            (accountId == nil || accountId == key.accountId) && !working && !selecting &&
+            afterSheet == nil && editor == nil && pendingEditor == nil && replyReview == nil &&
+            threadDraftIssue == nil
+    }
+
+    private func inThreadDraftVisit(_ visit: UInt64, _ key: MailKey) -> Bool {
+        !Task.isCancelled && visit == draftVisit && selection == key && !selecting && editor == nil &&
+            pendingEditor == nil && replyReview == nil && afterSheet == nil
+    }
+
+    private static func check(_ page: DraftPage, in key: MailKey, previews: Bool) throws {
+        guard Set(page.rows.map(\.id)).count == page.rows.count, !page.rows.isEmpty || !page.more,
+              page.rows.allSatisfy({
+                  $0.accountId == key.accountId && $0.revision >= 0 &&
+                      (previews || ($0.preview == nil && $0.ccPreview == nil && $0.bccPreview == nil)) &&
+                      !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              }) else { throw MailFailure(code: "conflict") }
+    }
+
+    /// Opens the only saved draft in a conversation, or lists that conversation's drafts.
+    /// Never uses beginReply, since that can also start a new reply.
+    func openThreadDraft(
+        _ key: MailKey,
+        readPage: @escaping @MainActor (MailEngine, MailRequest) async throws -> DraftPage = { try await $0.call($1) },
+        readDraft: @escaping @MainActor (MailEngine, MailRequest) async throws -> MailReplyStart = { try await $0.call($1) }
+    ) {
+        guard canOpenThreadDraft(key), let engine else { return }
+        let visit = draftVisit
+        working = true
+        Task {
+            defer { working = false }
+            do {
+                // One extra row distinguishes a single draft from a choice without reading any bodies.
+                let page = try await readPage(engine, .init(op: "threadDraftRows", accountId: key.accountId,
+                                                            threadId: key.threadId, limit: 2, includePreview: false))
+                guard inThreadDraftVisit(visit, key) else { return }
+                try Self.check(page, in: key, previews: false)
+                guard let row = page.rows.first else { throw MailFailure(code: "conflict") }
+                if page.rows.count > 1 || page.more {
+                    showThreadDrafts(page, for: key)
+                    Task { await loadThreadDrafts(readPage: readPage) }
+                    return
+                }
+                try await openSavedDraft(row, in: key, requireSingle: true, visit: visit, readDraft: readDraft)
+            } catch { threadDraftFailed(error, key: key, visit: visit) }
+        }
+    }
+
+    /// The user picked this draft from the conversation's list, so others may exist.
+    func chooseThreadDraft(
+        _ row: MailDraftRow,
+        readDraft: @escaping @MainActor (MailEngine, MailRequest) async throws -> MailReplyStart = { try await $0.call($1) }
+    ) {
+        guard let list = threadDrafts, sheet == .threadDrafts, threadDraftReview == nil, list.visit == draftVisit,
+              list.rows.contains(where: { $0.key == row.key && $0.revision == row.revision }) else { return }
+        reopenThreadDraft(row, in: list, requireSingle: false, reviewed: nil, readDraft: readDraft)
+    }
+
+    /// Accepts only the recipients that were on screen.
+    func continueThreadDraft(
+        _ review: ThreadDraftReview,
+        readDraft: @escaping @MainActor (MailEngine, MailRequest) async throws -> MailReplyStart = { try await $0.call($1) }
+    ) {
+        guard let list = threadDrafts, sheet == .threadDrafts, review.visit == draftVisit,
+              threadDraftReview?.draft == review.draft, threadDraftReview?.context == review.context,
+              threadDraftReview?.recipientsChanged == review.recipientsChanged else { return }
+        reopenThreadDraft(review.row, in: list, requireSingle: review.requireSingle, reviewed: review,
+                          readDraft: readDraft)
+    }
+
+    func returnToThreadDrafts() {
+        guard !working, threadDrafts?.hasChoice == true else { return }
+        threadDraftReview = nil
+    }
+
+    private func reopenThreadDraft(
+        _ row: MailDraftRow, in list: ThreadDrafts, requireSingle: Bool, reviewed: ThreadDraftReview?,
+        readDraft: @escaping @MainActor (MailEngine, MailRequest) async throws -> MailReplyStart
+    ) {
+        guard readyForThreadDraft(list.key) else { return }
+        working = true
+        Task {
+            defer { working = false }
+            do {
+                try await openSavedDraft(row, in: list.key, requireSingle: requireSingle, reviewed: reviewed,
+                                          visit: list.visit, readDraft: readDraft)
+            } catch { threadDraftFailed(error, key: list.key, visit: list.visit) }
+        }
+    }
+
+    private func openSavedDraft(
+        _ row: MailDraftRow, in key: MailKey, requireSingle: Bool, reviewed: ThreadDraftReview? = nil, visit: UInt64,
+        readDraft: @MainActor (MailEngine, MailRequest) async throws -> MailReplyStart
+    ) async throws {
+        guard let engine, inThreadDraftVisit(visit, key) else { return }
+        let version = selectionVersion
+        // A mailbox refresh can arrive while checking the saved sender.
+        @MainActor func validate() throws {
+            guard inThreadDraftVisit(visit, key) else { throw CancellationError() }
+            guard selectedRow?.hasDraft == true,
+                  !self.drafts.contains(where: { $0.key == row.key && $0.revision > row.revision }),
+                  !self.outbox.contains(where: { $0.accountId == row.accountId && $0.draftId == row.id }),
+                  self.delivery[row.accountId]?.uncertain.contains(where: { $0.draftId == row.id }) != true else {
+                throw MailFailure(code: "conflict")
+            }
+        }
+        let start = try await readDraft(engine, .init(op: "openThreadDraft", accountId: key.accountId,
+            threadId: key.threadId, draftId: row.id, expectedRevision: row.revision, requireSingle: requireSingle))
+        try validate()
+        let draft = start.draft
+        guard start.resumed, start.otherReply == nil, draft.accountId == key.accountId,
+              draft.threadId == key.threadId, draft.id == row.id, draft.revision == row.revision,
+              start.replyContext?.sender.isEmpty != true,
+              start.replyContext?.parentVerified != false || start.recipientsChanged else {
+            throw MailFailure(code: "conflict")
+        }
+        if let reviewed {
+            guard reviewed.draft == draft, reviewed.context == start.replyContext,
+                  reviewed.recipientsChanged == start.recipientsChanged else { throw MailFailure(code: "conflict") }
+        }
+        let copies = (draft.cc + draft.bcc).trimmingCharacters(in: .whitespacesAndNewlines)
+        if reviewed == nil && (start.recipientsChanged || !copies.isEmpty) {
+            if sheet != .threadDrafts { showThreadDrafts(.init(rows: [row], more: false), for: key) }
+            threadDraftReview = ThreadDraftReview(draft: draft, context: start.replyContext,
+                recipientsChanged: start.recipientsChanged, visit: draftVisit, row: row, requireSingle: requireSingle)
+            return
+        }
+        try await present(draft, selectionAtStart: version, expectedSender: start.replyContext?.sender,
+                          fromThread: true, validate: validate)
+    }
+
+    // Showing the sheet starts a new visit. The list belongs to that one.
+    private func showThreadDrafts(_ page: DraftPage, for key: MailKey) {
+        sheet = .threadDrafts
+        threadDrafts = ThreadDrafts(key: key, visit: draftVisit, rows: page.rows, more: page.more)
+    }
+
+    /// Reads the first page again, or appends the next one.
+    func loadThreadDrafts(
+        next: Bool = false,
+        readPage: @MainActor (MailEngine, MailRequest) async throws -> DraftPage = { try await $0.call($1) }
+    ) async {
+        guard let engine, let list = threadDrafts, draftListActive, !next || (list.more && !list.loading) else { return }
+        let offset = next ? list.rows.count : 0
+        threadDraftLoad &+= 1
+        let load = threadDraftLoad
+        func current() -> Bool { load == threadDraftLoad && threadDrafts?.visit == list.visit }
+        threadDrafts?.loading = true
+        defer { if current() { threadDrafts?.loading = false } }
+        do {
+            let page = try await readPage(engine, .init(
+                op: "threadDraftRows", accountId: list.key.accountId, threadId: list.key.threadId,
+                limit: next ? 50 : min(max(50, list.rows.count), 200), offset: offset, includePreview: true
+            ))
+            guard current() else { return }
+            try Self.check(page, in: list.key, previews: true)
+            var rows = next ? list.rows : []
+            var known = Set(rows.map(\.key))
+            rows.append(contentsOf: page.rows.filter { known.insert($0.key).inserted })
+            threadDrafts?.rows = rows
+            threadDrafts?.more = page.more && rows.count > offset && rows.count <= Self.maxDraftOffset
+        } catch {
+            if current() { show(error, fallback: "Couldn’t load these drafts. Try again.") }
+        }
+    }
+
+    private func threadDraftFailed(_ error: Error, key: MailKey, visit: UInt64) {
+        guard inThreadDraftVisit(visit, key), !(error is CancellationError) else { return }
+        guard let account = currentAccount, let code = (error as? MailFailure)?.code,
+              code == "conflict" || code == "unavailable" else {
+            show(error, fallback: "Couldn’t open this draft. Try again.")
+            return
+        }
+        threadDraftIssue = ThreadDraftIssue(account: account, visit: draftVisit)
+        if threadDrafts != nil {
+            // The reviewed copy is out of date. Go back to what is saved now.
+            threadDraftReview = nil
+            Task { await loadThreadDrafts() }
+        }
+    }
+
+    func resolveThreadDraft(_ issue: ThreadDraftIssue, in destination: MailCommand) {
+        guard issue.visit == draftVisit, accounts.contains(issue.account),
+              destination == .drafts || destination == .outbox else { return }
+        threadDraftIssue = nil
+        openReplyList(destination, for: issue.account)
+    }
+
+    private func openReplyList(_ destination: MailCommand, for account: MailAccount) {
+        let dismissFirst = presentedSheet != nil
+        scopeReplyList(to: account)
+        if dismissFirst {
+            afterSheet = destination
+            sheet = nil
+        } else {
+            destination.run(in: self)
+            Task { do { try await loadSideLists() } catch { show(error) } }
+        }
     }
 
     func resolveReply(_ review: ReplyReview, continueDraft: Bool) {
@@ -1495,21 +1783,7 @@ extension Workspace {
               let account = accounts.first(where: { $0.id == review.key.accountId }) else { return }
         replyReview = nil
         if continueDraft, let other = review.other {
-            let destination: MailCommand = other.inDrafts ? .drafts : .outbox
-            let dismissFirst = presentedSheet != nil
-            if accountId == nil {
-                replyListAccount = account.id
-                drafts.removeAll { $0.accountId != account.id }
-                moreDrafts = false
-                outbox.removeAll { $0.accountId != account.id }
-            }
-            if dismissFirst {
-                afterSheet = destination
-                sheet = nil
-            } else {
-                destination.run(in: self)
-                Task { do { try await loadSideLists() } catch { show(error) } }
-            }
+            openReplyList(other.inDrafts ? .drafts : .outbox, for: account)
             return
         }
         openComposer(review.mode, from: account, address: review.sender,
@@ -1591,13 +1865,15 @@ extension Workspace {
     }
 
     func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil,
-                 selectionAtStart: UInt64? = nil, expectedSender: String? = nil, isForward: Bool = false) async throws {
+                 selectionAtStart: UInt64? = nil, expectedSender: String? = nil, isForward: Bool = false,
+                 fromThread: Bool = false, validate: @MainActor () throws -> Void = {}) async throws {
         guard let engine, let account = accounts.first(where: { $0.id == d.accountId }), editor == nil else {
             throw MailFailure(code: "wrongAccount")
         }
         let visit = sheetGeneration
         let scope = scopeGeneration
         let sender: String = try await engine.call(.init(op: "identity", accountId: d.accountId, draft: d))
+        try validate()
         let options = try await senders(for: account, engine: engine, draftId: existing ? d.id : nil)
         let revoked = options.previousSender?.caseInsensitiveCompare(sender) == .orderedSame
         guard (revoked || options.includes(sender)),
@@ -1614,6 +1890,7 @@ extension Workspace {
                 session.prepared = prepared
             }
         }
+        try validate()
         guard self.engine === engine, editor == nil, pendingEditor == nil,
               visit == sheetGeneration, scope == scopeGeneration, accounts.contains(account),
               selectionAtStart == nil || selectionVersion == selectionAtStart,
@@ -1621,6 +1898,10 @@ extension Workspace {
         if presentedSheet != nil {
             pendingEditor = PendingEditor(session: session, selectionAtStart: selectionAtStart)
             sheet = nil
+            // Closing the sheet ends its visit. Anything after that is a departure.
+            if fromThread {
+                pendingEditor = PendingEditor(session: session, selectionAtStart: selectionAtStart, draftVisit: draftVisit)
+            }
         } else {
             sheet = nil
             activateEditor(session)
@@ -1658,7 +1939,8 @@ extension Workspace {
         pendingEditor = nil
         let session = pending.session
         guard sheet == nil, editor == nil, session.engine === engine, accounts.contains(session.account),
-              pending.selectionAtStart == nil || pending.selectionAtStart == selectionVersion else { return }
+              pending.selectionAtStart == nil || pending.selectionAtStart == selectionVersion,
+              pending.draftVisit == nil || pending.draftVisit == draftVisit else { return }
         activateEditor(session)
     }
 

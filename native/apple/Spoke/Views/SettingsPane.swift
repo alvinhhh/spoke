@@ -40,7 +40,7 @@ struct SettingsPane: View {
                 ForEach(model.accounts) { account in
                     Section {
                         AccountMark(account: account)
-                        if account.sample { Text(account.email).foregroundStyle(.secondary).textSelection(.enabled) }
+                        if account.sample { Text(account.email).mailAddressLayout().foregroundStyle(.secondary).textSelection(.enabled) }
                         if let offer = model.addressChanges[account.id], offer.matches(account) {
                             Button("Review address change…") { reviewing = offer }
                         } else if let message = model.syncIssues[account.id] {
@@ -148,7 +148,7 @@ struct AISettings: View {
     var body: some View {
         SheetFrame(enabled || device ? "AI settings" : "Set up AI", done: { dismiss() }) {
             Form {
-                Section("Account") { Text(account.email).textSelection(.enabled) }
+                Section("Account") { Text(account.email).mailAddressLayout().textSelection(.enabled) }
                 Section {
                     Label("Local templates", systemImage: "internaldrive")
                     Text("Drafts and summaries use the open conversation on this device.").font(.callout).foregroundStyle(.secondary)
@@ -250,7 +250,7 @@ private struct SignatureSettings: View {
                     .disabled(text.utf8.count > 32_768 || text == account.signature)
             }
             Text("Signature").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Text(account.email).foregroundStyle(.secondary)
+            Text(account.email).mailAddressLayout().foregroundStyle(.secondary)
             TextEditor(text: $text)
                 .accessibilityLabel("Signature for \(account.email)")
                 .font(.body)

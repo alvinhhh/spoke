@@ -184,6 +184,25 @@ struct ComposerColumn: Equatable {
     }
 }
 
+/// A reply can show its envelope in fewer lines at large text sizes. Keep
+/// the full form for aliases, copies, unfinished input and new messages.
+struct ReplyAddressSummary: Equatable {
+    let fromLabel, sender, recipient: String
+
+    init?(_ draft: ComposeDraft, identity: ComposerIdentity?) {
+        guard let identity, identity.accountId == draft.accountId, identity.mailbox == nil,
+              draft.threadId != nil, !draft.subject.allSatisfy(\.isWhitespace),
+              draft.cc.isEmpty, draft.bcc.isEmpty else { return nil }
+        let addresses = RecipientFieldState(draft.to).recipients
+        guard addresses.count == 1, let only = addresses.first, only.isValid,
+              only.address == draft.to, Recipient(identity.address).isValid else { return nil }
+        fromLabel = identity.label.isEmpty || identity.label.caseInsensitiveCompare(identity.address) == .orderedSame
+            ? "From" : "From " + identity.label
+        sender = identity.address
+        recipient = only.address
+    }
+}
+
 /// How many people a draft is addressed to, read the same way as the check before sending.
 struct ComposerAudience: Equatable {
     /// Someone in two fields gets one message and counts once.

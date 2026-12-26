@@ -46,10 +46,10 @@ struct ServerSetup: View {
             Divider()
             Form {
                 if let connected {
-                    Section { Text(verbatim: connected.email).textSelection(.enabled) }
+                    Section { Text(verbatim: connected.email).mailAddressLayout().textSelection(.enabled) }
                 } else if let value = settings, reviewing {
                     Section {
-                        Text(value.email).fontWeight(.medium).textSelection(.enabled)
+                        Text(value.email).mailAddressLayout().fontWeight(.medium).textSelection(.enabled)
                         destination(value.incomingDestination)
                         destination(value.smtpDestination)
                     } footer: {
@@ -118,7 +118,7 @@ struct ServerSetup: View {
     private func destination(_ server: MailServerSettings.Destination) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(verbatim: server.title).font(.caption).foregroundStyle(.secondary)
-            Text(verbatim: server.address).font(.body.monospaced()).textSelection(.enabled)
+            Text(verbatim: server.address).mailAddressLayout().font(.body.monospaced()).textSelection(.enabled)
             Text(verbatim: server.user).font(.callout).foregroundStyle(.secondary)
         }.fixedSize(horizontal: false, vertical: true)
     }
@@ -398,7 +398,7 @@ private struct ServerFields: View {
 
     var body: some View {
         Section {
-            Text(server.email).textSelection(.enabled)
+            Text(server.email).mailAddressLayout().textSelection(.enabled)
             Picker("Incoming", selection: incomingProtocol) {
                 Text("IMAP").tag(MailProvider.imap)
                 Text("POP3").tag(MailProvider.pop3)

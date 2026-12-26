@@ -4,6 +4,7 @@ enum MailColor {
     static let paper = adaptive(0xFFFEFC, 0x191A1B)
     static let secondary = adaptive(0x686966, 0xA6A8A7)
     static let focus = adaptive(0xB3402E, 0xFF9077)
+    static let work = adaptive(0x355F68, 0x94C8D3)
     static let personal = adaptive(0x7F5433, 0xE5BC94)
     static let field = adaptive(0xF4F3F0, 0x252627)
     static let fieldHint = adaptive(0x686966, 0xA6A8A7)
@@ -51,4 +52,10 @@ struct TouchTarget: ViewModifier {
 }
 extension View {
     func touchTarget() -> some View { modifier(TouchTarget()) }
+
+    /// Language-specific hyphens can look like part of a wrapped address.
+    /// ISO 639 zxx keeps the original text intact for selection and VoiceOver.
+    func mailAddressLayout() -> some View {
+        typesettingLanguage(Locale.Language(identifier: "zxx"))
+    }
 }

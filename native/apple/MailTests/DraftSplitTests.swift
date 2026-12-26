@@ -234,6 +234,39 @@ final class ComposerPresentationTests: XCTestCase {
         XCTAssertEqual(view.string, "Hi Maya")
     }
 
+    func testShortReplyEnvelopeOnlyReplacesACompleteDirectRoute() throws {
+        let me = ComposerIdentity(accountId: "work", label: "Work", name: "Alex", address: "alex@northwind.example")
+        var reply = draft(to: "maya@paper.example", subject: "Re: Price")
+        XCTAssertNil(ReplyAddressSummary(reply, identity: me))
+        reply.threadId = "quote"
+        let summary = try XCTUnwrap(ReplyAddressSummary(reply, identity: me))
+        XCTAssertEqual(summary.sender, me.address)
+        XCTAssertEqual(summary.fromLabel, "From Work")
+        var unlabeled = me
+        unlabeled.label = me.address
+        XCTAssertEqual(ReplyAddressSummary(reply, identity: unlabeled)?.fromLabel, "From")
+        XCTAssertEqual(summary.recipient, reply.to)
+        XCTAssertNil(ReplyAddressSummary(reply, identity: nil))
+        var alias = me
+        alias.label = "office@northwind.example"
+        XCTAssertNil(ReplyAddressSummary(reply, identity: alias))
+        var other = me
+        other.accountId = "personal"
+        XCTAssertNil(ReplyAddressSummary(reply, identity: other))
+        for address in ["", "maya@", "maya@paper.example, maya@paper.example", "Maya <maya@paper.example>"] {
+            var extended = reply
+            extended.to = address
+            XCTAssertNil(ReplyAddressSummary(extended, identity: me))
+        }
+        for key in [\ComposeDraft.cc, \ComposeDraft.bcc] {
+            var copies = reply
+            copies[keyPath: key] = "pat@paper.example"
+            XCTAssertNil(ReplyAddressSummary(copies, identity: me))
+        }
+        reply.subject = " "
+        XCTAssertNil(ReplyAddressSummary(reply, identity: me))
+    }
+
     func testEachPersonCountsOnce() {
         let quoted = ComposerAudience(draft(to: "\"Reyes, Dana; Sales\" <dana@example.com>, sam@example.com"))
         XCTAssertEqual([quoted.recipients, quoted.incomplete], [2, 0])

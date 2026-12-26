@@ -48,7 +48,7 @@ struct DeliveryOptionsSheet: View {
             Divider()
             Form {
                 Section {
-                    Text(verbatim: account.email).textSelection(.enabled)
+                    Text(verbatim: account.email).mailAddressLayout().textSelection(.enabled)
                     if account.sample {
                         Text("Sample mail won’t contact the image service or request a receipt.")
                             .foregroundStyle(.secondary)
@@ -178,7 +178,7 @@ private struct ImageHistory: View {
                                 .disabled(loadingPage || pending != nil)
                         }
                     } else if problem == nil { ProgressView("Loading history") }
-                } header: { Text(verbatim: account.email) }
+                } header: { Text(verbatim: account.email).mailAddressLayout() }
                 footer: { Text("Checks run when requested. A load doesn’t confirm who read a message.") }
             }.formStyle(.grouped)
         }

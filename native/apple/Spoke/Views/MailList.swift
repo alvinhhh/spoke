@@ -55,7 +55,7 @@ private enum InboxRowInsets {
 #if os(iOS)
 struct PreviewLengthPicker: View {
     @AppStorage("compactList") private var compact = false
-    @AppStorage("previewLines") private var lines = 1
+    @AppStorage("previewLines") private var lines = 2
 
     var body: some View {
         Picker("Message preview", selection: Binding(
@@ -135,7 +135,11 @@ struct InboxEntry: Identifiable {
 
 struct MailList: View {
     @Environment(Workspace.self) private var model
+    #if os(iOS)
+    @AppStorage("previewLines") private var previewLines = 2
+    #else
     @AppStorage("previewLines") private var previewLines = 1
+    #endif
     @AppStorage("compactList") private var compact = false
     @AppStorage("leadingAction") var leadingAction = SwipeCommand.read
     @AppStorage("trailingAction") var trailingAction = SwipeCommand.archive
@@ -700,7 +704,7 @@ struct ConversationLabel: View, Equatable {
         if row.hasDraft == true {
             Text("Draft")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(MailColor.focus)
+                .foregroundStyle(MailColor.read)
                 .fixedSize()
                 .accessibilityLabel("Draft")
         }

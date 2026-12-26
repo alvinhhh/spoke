@@ -28,7 +28,7 @@ struct AutoLabels: View {
     var body: some View {
         SheetFrame(heading, done: { if !working { dismiss() } }) {
             Form {
-                Section { Text(verbatim: account.email).foregroundStyle(MailColor.secondary).textSelection(.enabled) }
+                Section { Text(verbatim: account.email).mailAddressLayout().foregroundStyle(MailColor.secondary).textSelection(.enabled) }
                 if let issue { Text(issue).foregroundStyle(MailColor.focus).accessibilityAddTraits(.isStaticText) }
                 if let notice { Text(notice).foregroundStyle(MailColor.secondary) }
                 if let editing {
@@ -324,7 +324,7 @@ private struct LabelReview: View {
         SheetFrame(name, done: { if !busy { dismiss() } }) {
             VStack(spacing: 0) {
                 HStack {
-                    Text(verbatim: account.email).foregroundStyle(MailColor.secondary).lineLimit(1)
+                    Text(verbatim: account.email).mailAddressLayout().foregroundStyle(MailColor.secondary).lineLimit(1)
                     Spacer()
                     if !source.matches.isEmpty {
                         Button(marked.count == source.matches.count ? "Clear" : "Select all shown") {

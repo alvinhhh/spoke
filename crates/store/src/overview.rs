@@ -1,4 +1,5 @@
-//! Navigation uses metadata. Only the visible Drafts page requests excerpts.
+//! Navigation uses metadata. Only visible draft lists request excerpts.
+//! Copied addresses are limited to the selected conversation.
 //! The full body and attachment bytes belong to openDraft.
 use super::*;
 
@@ -16,11 +17,30 @@ pub struct DraftRow {
     pub has_bcc: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub preview: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cc_preview: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub bcc_preview: String,
+}
+
+// Keep the first 500 characters. Make truncation visible even when the row wraps.
+fn copies_preview(value: Option<String>) -> String {
+    let mut text = value.unwrap_or_default();
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    if let Some((end, _)) = text.char_indices().nth(500) {
+        text.truncate(end);
+        text.push('…');
+    }
+    text
 }
 
 /// The saved reply and its verified context, read in the same snapshot.
 pub struct OpenedThreadDraft {
     pub draft: spoke_model::Draft,
+    pub sender: String,
+    pub preview: String,
     pub current_parent: Option<spoke_model::Message>,
     pub reply_all: bool,
 }
@@ -75,20 +95,29 @@ impl Mailbox {
     }
 
     /// Only read the displayed revision, after paging the combined list.
-    pub fn draft_preview(&self, row: &DraftRow) -> Result<String> {
+    pub fn add_draft_preview(&self, row: &mut DraftRow, thread: Option<&str>) -> Result<()> {
         if row.account_id != self.account.id {
             return Err(Error::WrongAccount);
         }
         let mut stmt = self.db.prepare_cached(
-            "SELECT substr(json_extract(payload,'$.body'),1,1024) FROM drafts
-             WHERE id=?1 AND revision=?2 AND conflict<>3 AND id NOT IN (SELECT id FROM outbox)",
+            "SELECT substr(json_extract(payload,'$.body'),1,1024),
+                    CASE WHEN ?3 IS NOT NULL THEN substr(json_extract(payload,'$.cc'),1,501) END,
+                    CASE WHEN ?3 IS NOT NULL THEN substr(json_extract(payload,'$.bcc'),1,501) END
+               FROM drafts d WHERE d.id=?1 AND d.revision=?2 AND d.conflict<>3
+                AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=d.id)
+                AND (?3 IS NULL OR EXISTS (SELECT 1 FROM origins o WHERE o.id=d.id AND o.tid=?3))",
         )?;
-        Ok(stmt
-            .query_row(params![&row.id, row.revision], |r| {
-                Ok(mail::draft_excerpt(&r.get::<_, String>(0)?))
+        (row.preview, row.cc_preview, row.bcc_preview) = stmt
+            .query_row(params![&row.id, row.revision, thread], |r| {
+                Ok((
+                    mail::draft_excerpt(&r.get::<_, String>(0)?),
+                    copies_preview(r.get(1)?),
+                    copies_preview(r.get(2)?),
+                ))
             })
             .optional()?
-            .unwrap_or_default())
+            .unwrap_or_default();
+        Ok(())
     }
 
     /// An explicit selection from this thread. Never choose a different draft
@@ -151,8 +180,11 @@ impl Mailbox {
             return Err(Error::Conflict);
         }
         let current_parent = self.current_reply_parent(&tx, thread, id)?;
+        let sender = self.sender(&draft)?;
         tx.commit()?;
         Ok(OpenedThreadDraft {
+            sender,
+            preview: mail::draft_excerpt(&draft.body),
             draft,
             current_parent,
             reply_all,
@@ -215,6 +247,8 @@ impl Mailbox {
             has_cc: row.get(6)?,
             has_bcc: row.get(7)?,
             preview: String::new(),
+            cc_preview: String::new(),
+            bcc_preview: String::new(),
         })
     }
 }

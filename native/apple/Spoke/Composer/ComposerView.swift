@@ -185,6 +185,8 @@ private struct ComposerContent: View {
     @State private var asksToDiscard = false
     #if os(iOS)
     @State private var showsRoute = false
+    @State private var editingEnvelope = false
+    @ScaledMetric(relativeTo: .body) private var largeBodyMinimum: CGFloat = 144
     #endif
     private var bodyHandle: BodyEditorHandle { host.input.body }
     @FocusState private var focus: ComposerField?
@@ -863,6 +865,49 @@ private struct ComposerContent: View {
     }
     #endif
 
+    #if os(iOS)
+    /// Keep the beginning of the message in view even when the full form
+    /// would fill a screen. Tapping the envelope reveals all editable fields.
+    @ViewBuilder private func phoneHeader(_ column: ComposerColumn) -> some View {
+        let identity = host.identities.first { $0.accountId == draft.accountId }
+        if typeSize.isAccessibilitySize, !editingEnvelope, !copyFieldsVisible,
+           !host.status.senderUnavailable, !showsIssues, !host.isForward,
+           let route = ReplyAddressSummary(draft, identity: identity) {
+            Button { editingEnvelope = true } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(verbatim: route.fromLabel)
+                            .fontWeight(.medium)
+                            .foregroundStyle(MailColor.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                            .accessibilityHidden(true)
+                    }
+                    Text(verbatim: route.sender)
+                    Text(verbatim: "To " + route.recipient)
+                    Text(verbatim: draft.subject)
+                        .font(.subheadline.weight(.medium)).foregroundStyle(MailColor.ink)
+                }
+                .font(.footnote).foregroundStyle(MailColor.read)
+                .mailAddressLayout().multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, ComposerColumn.margin)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("compose.envelope")
+            .accessibilityLabel("Show recipients and subject")
+            .accessibilityValue(Text(verbatim: "From " + (identity?.senderWithLabel ?? route.sender)
+                + ", to " + route.recipient + ", subject " + draft.subject))
+            ComposerRule().padding(.horizontal, ComposerColumn.margin)
+        } else {
+            row("From", column) { sender().accessibilityIdentifier("compose.from") }
+            fields(column)
+        }
+    }
+    #endif
+
     @ViewBuilder private func fields(_ column: ComposerColumn) -> some View {
         row("To", column) {
             let recipientsLayout = typeSize.isAccessibilitySize
@@ -888,7 +933,9 @@ private struct ComposerContent: View {
         row("Subject", column) {
             TextField("", text: Binding(
                 get: { draft.subject },
-                set: { new in edit { $0.subject = new.split(whereSeparator: \.isNewline).joined(separator: " ") } }))
+                set: { new in edit { $0.subject = new.split(whereSeparator: \.isNewline).joined(separator: " ") } }),
+                axis: typeSize.isAccessibilitySize ? .vertical : .horizontal)
+                .lineLimit(1...4)
                 .textFieldStyle(.plain)
                 .focused($focus, equals: .subject)
                 .onSubmit { bodyHandle.focus() }
@@ -906,8 +953,7 @@ private struct ComposerContent: View {
                 .padding(.trailing, column.trailing - ComposerColumn.margin)
                 .id(Self.noticeAnchor)
             #if os(iOS)
-            row("From", column) { sender().accessibilityIdentifier("compose.from") }
-            fields(column)
+            phoneHeader(column)
             #endif
             BodyEditor(
                 text: draft.body, isEditable: canEdit, leading: column.leading, trailing: column.trailing,
@@ -945,6 +991,9 @@ private struct ComposerContent: View {
     private var bodyMinimum: CGFloat {
         #if os(macOS)
         if inline?.expanded == false { return 96 }
+        #else
+        // Leave room for complete lines above the original at large type sizes.
+        if typeSize.isAccessibilitySize { return max(180, largeBodyMinimum) }
         #endif
         return 180
     }
@@ -962,6 +1011,8 @@ private struct ComposerContent: View {
         showsCopyFields = true
         #if os(macOS)
         showsFields = true
+        #else
+        editingEnvelope = true
         #endif
         focus = .cc
     }
@@ -1040,9 +1091,11 @@ private struct ComposerContent: View {
         #else
         let content = WrappingLayout(spacing: 8) {
             Text(verbatim: title ?? "Account not available")
+                .mailAddressLayout()
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             if let current, !current.label.isEmpty, current.label.caseInsensitiveCompare(current.address) != .orderedSame {
                 Text(verbatim: current.mailbox.map { "Through " + $0 } ?? current.label)
+                    .mailAddressLayout()
                     .font(.subheadline).foregroundStyle(MailColor.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1311,6 +1364,7 @@ private struct ComposerContent: View {
                             ViewThatFits(in: .horizontal) {
                                 Text(senderFacts).fixedSize(horizontal: true, vertical: false)
                                 Text(verbatim: current?.address ?? "Account not available")
+                                    .mailAddressLayout()
                                     .fontWeight(.semibold).foregroundStyle(MailColor.ink)
                                     .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                                     .truncationMode(.middle)

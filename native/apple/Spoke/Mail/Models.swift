@@ -224,6 +224,13 @@ struct MailDraftRow: Decodable, Equatable, Identifiable, Sendable {
     let hasAttachments: Bool
     let hasCc, hasBcc: Bool?
     var preview: String?
+    var ccPreview, bccPreview: String?
+
+    mutating func clearPreviews() {
+        preview = nil
+        ccPreview = nil
+        bccPreview = nil
+    }
 
     struct Key: Hashable {
         let accountId, draftId: String
@@ -384,10 +391,17 @@ enum OtherReply: String, Decodable, Sendable {
     }
 }
 
+struct SavedReplyContext: Decodable, Equatable, Sendable {
+    let sender: String
+    let parentVerified: Bool
+    let preview: String
+}
+
 struct MailReplyStart: Decodable, Sendable {
     let draft: ComposeDraft
     let resumed, recipientsChanged: Bool
     let otherReply: OtherReply?
+    var replyContext: SavedReplyContext?
 }
 
 struct MailAction: Encodable, Sendable {
@@ -434,6 +448,7 @@ struct MailRequest: Encodable, Sendable {
     var recoveryId: String?
     var restoreDelivery: DeliveryTracking.Selection?
     var undoDiscard: Bool? = nil
+    var requireSingle: Bool?
 }
 struct MailFailure: LocalizedError, Equatable, Sendable {
     let code: String

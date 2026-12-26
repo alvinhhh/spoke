@@ -45,6 +45,7 @@ struct MailSheet: View {
         case .servers: ServerSetup(existing: model.serverAccount)
         case .connect: SheetFrame("Add account", done: close) { ConnectionPane() }
         case .drafts: SheetFrame("Drafts", done: close) { DraftList() }
+        case .threadDrafts: ThreadDraftSheet()
         case .outbox: queue
         case .snooze: snooze
         case .chooseFrom: chooseFrom

@@ -47,6 +47,7 @@ impl DraftPage {
         mut rows: Vec<DraftRow>,
         limit: usize,
         include_preview: bool,
+        thread: Option<&str>,
         cancel: &Cancel,
     ) -> Result<Self> {
         let more = rows.len() > limit;
@@ -54,7 +55,10 @@ impl DraftPage {
         if include_preview {
             for row in &mut rows {
                 check(cancel)?;
-                row.preview = state.store.mailbox(&row.account_id)?.draft_preview(row)?;
+                state
+                    .store
+                    .mailbox(&row.account_id)?
+                    .add_draft_preview(row, thread)?;
             }
         }
         check(cancel)?;
@@ -87,7 +91,7 @@ impl State {
             .store
             .mailbox(account)?
             .thread_draft_rows(thread, limit + 1, offset)?;
-        DraftPage::finish(self, rows, limit, include_preview, cancel)
+        DraftPage::finish(self, rows, limit, include_preview, Some(thread), cancel)
     }
 
     pub(super) fn draft_page(
@@ -111,7 +115,7 @@ impl State {
                 .then_with(|| a.id.cmp(&b.id))
         });
         rows.drain(..offset.min(rows.len()));
-        DraftPage::finish(self, rows, limit, include_preview, cancel)
+        DraftPage::finish(self, rows, limit, include_preview, None, cancel)
     }
 
     pub(super) fn overview(

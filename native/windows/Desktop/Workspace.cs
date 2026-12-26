@@ -357,7 +357,7 @@ internal sealed partial class Workspace : Window
     {
         timer.Stop();
         alerts?.Stop();
-        pages.Cancel(); threads.Cancel(); online.Cancel(); suggestions.Cancel(); login.Cancel();
+        pages.Cancel(); threads.Cancel(); draftReads.Cancel(); online.Cancel(); suggestions.Cancel(); login.Cancel();
         work.Cancel();
     }
 

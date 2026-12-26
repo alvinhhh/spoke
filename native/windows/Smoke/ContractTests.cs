@@ -15,6 +15,8 @@ internal static class ContractTests
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
         ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
+        ("opening a draft in its conversation", ThreadDrafts), ("choosing a conversation draft", ThreadDraftChoice),
+        ("confirming saved draft recipients", ThreadDraftApproval), ("leaving a pending draft", ThreadDraftCanceled),
         ("mailbox overview and account boundaries", Overview), ("inbox preview by usable width", InboxWidths),
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
@@ -415,9 +417,29 @@ internal static class ContractTests
     private static async Task DraftPreviews()
     {
         const string Row = """{"ok":true,"data":{"accountId":"w","id":"a","revision":1,"subject":"Quote","to":"kim@client.example","updated":5,"hasAttachments":false""";
-        That(Wire.Decode<DraftRow>(Row + "}}") is { Preview: "", HasCc: false, HasBcc: false, Updated: 5 }, "An engine without the new fields");
+        That(Wire.Decode<DraftRow>(Row + "}}") is
+            { Preview: "", HasCc: false, HasBcc: false, Updated: 5, CcPreview: null, BccPreview: null }, "An engine without the new fields");
         That(Wire.Decode<DraftRow>(Row + ""","preview":"Hi","hasCc":true,"hasBcc":true}}""") is
             { Preview: "Hi", HasCc: true, HasBcc: true }, "The new fields");
+        var copies = Wire.Decode<DraftRow>(Row +
+            ""","hasCc":true,"hasBcc":true,"ccPreview":"lee@example.org","bccPreview":"archive@example.org"}}""");
+        That(copies is { CcPreview: "lee@example.org", BccPreview: "archive@example.org" } &&
+            copies.ToString() == "DraftRow(<redacted>)", "Copied addresses decode but stay out of logs");
+        ReplyStart Read(object? replyContext) => Wire.Decode<ReplyStart>(Wire.Encode(new
+        {
+            ok = true, data = new { draft = NewDraft(), resumed = true, recipientsChanged = true, replyContext }
+        }));
+        That(Read(null).ReplyContext == null, "An older engine can omit reply context");
+        var saved = Read(new { sender = "alias@example.org", parentVerified = false, preview = "Private text" });
+        That(saved.ReplyContext is { Sender: "alias@example.org", ParentVerified: false, Preview: "Private text" } context &&
+            context.ToString() == "ReplyContext(<redacted>)" && saved.ToString() == "ReplyStart(<redacted>)",
+            "The saved sender and excerpt decode but stay out of logs");
+        try
+        {
+            Read(new { sender = "alias@example.org", preview = "Private text" });
+            throw new InvalidOperationException("Incomplete context was accepted");
+        }
+        catch (JsonException) { }
 
         var asked = new List<string>();
         await using var mail = new Mail(new Script().On("draftRows", request =>
@@ -429,6 +451,213 @@ internal static class ContractTests
         await mail.Drafts("w", 20, 40, includePreview: true);
         That(asked is ["""{"op":"draftRows","accountId":"w","limit":20,"offset":40}""",
             """{"op":"draftRows","accountId":"w","limit":20,"offset":40,"includePreview":true}"""], "Text is read only on request");
+    }
+
+    private static async Task ThreadDrafts()
+    {
+        var key = new ThreadKey("w", "t");
+        var draft = NewDraft();
+        var row = new DraftRow("w", draft.Id, 0, draft.Subject, draft.To, Start, false);
+        var page = new DraftPage([row], false);
+        var asked = new List<string>();
+        var start = new ReplyStart(draft, true, false);
+        await using var mail = new Mail(new Script()
+            .On("threadDraftRows", r => { asked.Add(r.GetRawText()); return page; })
+            .On("openThreadDraft", r => { asked.Add(r.GetRawText()); return start; }));
+        var found = (await mail.ThreadDrafts(key, 2)).Rows.Single();
+        That((await mail.OpenThreadDraft(key, found, requireSingle: true)).Draft.Body == draft.Body, "A stored revision zero opens as listed");
+        await mail.ThreadDrafts(key, 20, 40, includePreview: true);
+        await mail.OpenThreadDraft(key, found, requireSingle: false);
+        That(asked is ["""{"op":"threadDraftRows","accountId":"w","threadId":"t","limit":2,"offset":0,"includePreview":false}""",
+            """{"op":"openThreadDraft","accountId":"w","threadId":"t","draftId":"d1","expectedRevision":0,"requireSingle":true}""",
+            """{"op":"threadDraftRows","accountId":"w","threadId":"t","limit":20,"offset":40,"includePreview":true}""",
+            """{"op":"openThreadDraft","accountId":"w","threadId":"t","draftId":"d1","expectedRevision":0,"requireSingle":false}"""],
+            "Only the scoped open reads the full draft, with a required single-row check unless someone chose it");
+        await Fails("wrongAccount", () => mail.OpenThreadDraft(key, row with { AccountId = "h" }, true));
+        foreach (var (limit, offset) in new[] { (0, 0), (201, 0), (1, -1), (1, 10001) })
+            await Fails("invalid", () => mail.ThreadDrafts(key, limit, offset));
+        That(asked.Count == 4, "Invalid pages and rows from a different mailbox never reach the engine");
+        await mail.ThreadDrafts(key, 200, 10000);
+        foreach (var other in new[] { row with { AccountId = "h" }, row with { Id = "" }, row with { Preview = "Private" },
+            row with { HasCc = true, CcPreview = "lee@example.org" }, row with { HasBcc = true, BccPreview = "archive@example.org" } })
+        {
+            page = new([other], false);
+            await Fails("wrongAccount", () => mail.ThreadDrafts(key));
+        }
+        page = new([row, row], false);
+        await Fails("conflict", () => mail.ThreadDrafts(key));
+        foreach (var other in new[] { NewDraft("other"), NewDraft(null), NewDraft() with { Id = "d2" }, NewDraft() with { AccountId = "h" } })
+        {
+            start = new(other, true, false);
+            await Fails("wrongAccount", () => mail.OpenThreadDraft(key, row, true));
+        }
+        foreach (var changed in new[] { NewDraft(revision: 1), NewDraft() with { To = "" }, NewDraft() with { Bcc = "sam@work.example" } })
+        {
+            start = new(changed, true, false);
+            await Fails("changed", () => mail.OpenThreadDraft(key, row, true));
+        }
+        var prefix = new string('a', 499) + "🌿";
+        var complete = prefix + " <maya@paper.example>";
+        start = new(draft with { To = complete }, true, true);
+        var longList = await mail.OpenThreadDraft(key, row with { To = prefix }, true);
+        That(longList.Draft.To == complete, "A truncated summary never shortens the saved address list");
+        await Fails("changed", () => mail.OpenThreadDraft(key, row with { To = prefix[..499] }, true));
+        await Fails("changed", () => mail.OpenThreadDraft(key, row with { To = prefix + " " }, true));
+        var copies = row with { HasCc = true, CcPreview = prefix + "…", HasBcc = true, BccPreview = "archive@example.org" };
+        start = new(draft with { Cc = complete, Bcc = "archive@example.org" }, true, true);
+        That((await mail.OpenThreadDraft(key, copies, false)).Draft.Cc == complete,
+            "A 500-scalar copy preview plus ellipsis opens the complete address");
+        foreach (var stale in new[] { copies with { CcPreview = prefix }, copies with { CcPreview = prefix[..499] + "…" },
+            copies with { BccPreview = "other@example.org" }, copies with { Subject = "Other subject" } })
+            await Fails("changed", () => mail.OpenThreadDraft(key, stale, false));
+        start = new(draft, true, true, ReplyContext: new(" ", true, "Hello"));
+        await Fails("conflict", () => mail.OpenThreadDraft(key, row, true));
+        start = new(draft, true, true, ReplyContext: new("alias@example.org", true, "Hello"));
+        await Fails("changed", () => mail.OpenThreadDraft(key, row with { Preview = "Other text" }, false));
+        start = new(draft, false, false);
+        await Fails("conflict", () => mail.OpenThreadDraft(key, row, true));
+        start = new(draft, true, false, "outbox");
+        await Fails("conflict", () => mail.OpenThreadDraft(key, row, false));
+    }
+
+    private static async Task ThreadDraftChoice()
+    {
+        var key = new ThreadKey("w", "t");
+        var draft = NewDraft(revision: 4);
+        var row = new DraftRow("w", draft.Id, 4, draft.Subject, draft.To, Start, false);
+        var others = Enumerable.Range(2, Composition.DraftPageSize).Select(i => row with { Id = $"d{i}", Preview = $"Text {i}" }).ToArray();
+        var probe = new DraftPage([row, others[0] with { Preview = "" }], false);
+        var pages = new List<int>();
+        var opens = new List<(string, long, bool)>();
+        await using var mail = new Mail(new Script()
+            .On("threadDraftRows", r =>
+            {
+                That(Field<string>(r, "accountId") == key.AccountId && Field<string>(r, "threadId") == key.ThreadId, "Pages stay scoped");
+                if (!Field<bool>(r, "includePreview")) return probe;
+                var offset = Field<int>(r, "offset");
+                pages.Add(offset);
+                return offset == 0 ? new DraftPage(others, true) : new DraftPage([row with { Preview = draft.Body }], false);
+            })
+            .On("openThreadDraft", r =>
+            {
+                opens.Add((Field<string>(r, "draftId"), Field<long>(r, "expectedRevision"), Field<bool>(r, "requireSingle")));
+                return new ReplyStart(draft, true, false);
+            }));
+        Task<Draft?> Open(Func<DraftPage, int, (DraftRow?, int)> choose, CancellationToken ct = default) =>
+            Composition.ThreadDraft(mail, key, (page, offset) => Task.FromResult(choose(page, offset)),
+                _ => throw new InvalidOperationException("No recipient changes"), _ => true, ct);
+        That(await Open((_, _) => (null, 0)) == null && opens.Count == 0, "Cancel reads no full draft");
+        await Fails("conflict", () => Open((_, _) => (row, 0)));
+        await Fails("conflict", () => Open((page, _) => (page.Rows[0] with { BccPreview = "other@example.org" }, 0)));
+        That(opens.Count == 0, "A row from another page cannot be chosen");
+        pages.Clear();
+        var chosen = await Open((page, offset) => pages.Count switch
+        {
+            1 or 3 => (null, 1),
+            2 => (null, -1),
+            _ => (page.Rows.Single(r => r.Preview == draft.Body), 0)
+        });
+        That(pages is [0, 20, 0, 20] && chosen?.Body == draft.Body && opens is [("d1", 4, false)],
+            "Back and next retain previews and only the final choice reads the selected revision");
+        using var stop = new CancellationTokenSource();
+        await Canceled(Open((page, _) => { stop.Cancel(); return (page.Rows[0], 0); }, stop.Token));
+        That(opens.Count == 1, "Leaving the picker cannot open a draft");
+        probe = new([], false);
+        await Fails("conflict", () => Open((_, _) => throw new InvalidOperationException()));
+        probe = new([row], false);
+        var only = await Open((_, _) => throw new InvalidOperationException());
+        That(only?.Id == draft.Id && opens[^1] == ("d1", 4, true), "A lone row requires the engine to verify it is still alone");
+    }
+
+    private static async Task ThreadDraftApproval()
+    {
+        var key = new ThreadKey("w", "t");
+        var start = new ReplyStart(NewDraft(), true, true);
+        int opens = 0;
+        bool current = true;
+        await using var mail = new Mail(new Script()
+            .On("threadDraftRows", _ => new DraftPage([new("w", start.Draft.Id, 0, start.Draft.Subject, start.Draft.To, Start, false,
+                HasCc: start.Draft.Cc.Length > 0, HasBcc: start.Draft.Bcc.Length > 0)], false))
+            .On("openThreadDraft", r =>
+            {
+                That(Field<bool>(r, "requireSingle") && Field<long>(r, "expectedRevision") == 0, "Review never relaxes the selected revision");
+                opens++;
+                return start;
+            }));
+        Task<Draft?> Open(Func<ReplyStart, bool> approve) =>
+            Composition.ThreadDraft(mail, key, (_, _) => throw new InvalidOperationException(), s => Task.FromResult(approve(s)),
+                _ => current, CancellationToken.None);
+        That(await Open(_ => false) == null && opens == 1, "Cancel a changed To without starting another reply");
+        foreach (var saved in new[] { start, new ReplyStart(NewDraft() with { Cc = "cc@example.org" }, true, false),
+            new ReplyStart(NewDraft() with { Bcc = "bcc@example.org" }, true, false) })
+        {
+            start = saved;
+            opens = 0;
+            var result = await Open(s => (s.Draft.To, s.Draft.Cc, s.Draft.Bcc) == (saved.Draft.To, saved.Draft.Cc, saved.Draft.Bcc));
+            That(result != null && opens == 2, "Changed recipients or copies require review and a second scoped read");
+        }
+        await Fails("conflict", () => Open(s => { start = s with { Draft = s.Draft with { Bcc = "other@example.org" } }; return true; }));
+        await Fails("conflict", () => Open(s => { start = s with { Draft = s.Draft with { Body = "Other window" } }; return true; }));
+        await Fails("changed", () => Open(s => { start = s with { Draft = s.Draft with { Revision = 1 } }; return true; }));
+        var context = new ReplyContext("alias@example.org", true, "Hello");
+        var reviewed = new ReplyStart(NewDraft(), true, true, ReplyContext: context);
+        start = reviewed;
+        opens = 0;
+        That(await Open(s => s.ReplyContext == context) != null && opens == 2, "Only the reviewed sender and preview open");
+        foreach (var changed in new[] { reviewed with { ReplyContext = context with { Sender = "other@example.org" } },
+            reviewed with { ReplyContext = context with { ParentVerified = false } },
+            reviewed with { ReplyContext = context with { Preview = "Different" } },
+            reviewed with { ReplyContext = null }, reviewed with { RecipientsChanged = false } })
+        {
+            start = reviewed;
+            await Fails("conflict", () => Open(_ => { start = changed; return true; }));
+        }
+        start = reviewed with { RecipientsChanged = false, ReplyContext = context with { ParentVerified = false } };
+        That(await Open(_ => false) == null, "An unverified parent requires review even without a change flag");
+        start = reviewed with { ReplyContext = null };
+        await Fails("conflict", () => Open(_ => { start = reviewed; return true; }));
+        start = new(NewDraft(), true, true);
+        opens = 0;
+        await Fails("changed", () => Open(_ => { current = false; return true; }));
+        That(opens == 1, "Leaving the conversation during review prevents a second read");
+    }
+
+    private static async Task ThreadDraftCanceled()
+    {
+        var key = new ThreadKey("w", "t");
+        var draft = NewDraft();
+        using var entered = new SemaphoreSlim(0);
+        using var release = new ManualResetEventSlim();
+        await using var mail = new Mail(new Script()
+            .On("threadDraftRows", _ => new DraftPage([new("w", draft.Id, 0, draft.Subject, draft.To, Start, false)], false))
+            .On("openThreadDraft", _ =>
+            {
+                entered.Release();
+                release.Wait();
+                return new ReplyStart(draft, true, true);
+            })
+            .On("beginReply", _ => new ReplyStart(draft with { Id = "reply" }, false, false))
+            .On("thread", _ => new[] { NewMessage("latest") }));
+        var reads = new QuerySlot();
+        var source = reads.Start();
+        try
+        {
+            var limit = TimeSpan.FromSeconds(10);
+            var pending = Composition.ThreadDraft(mail, key, (_, _) => throw new InvalidOperationException(),
+                _ => throw new InvalidOperationException("A late draft stole focus for review"), _ => true, source.Token);
+            await entered.WaitAsync().WaitAsync(limit);
+            That((await mail.Thread(key).WaitAsync(limit)).Single().Id == "latest", "A pending open leaves refresh independent");
+            reads.Cancel();
+            var reply = await mail.BeginReply(key.AccountId, ComposeMode.Reply, key.ThreadId).WaitAsync(limit);
+            That(reply.Draft.Id == "reply" && !pending.IsCompleted, "Reply can proceed before the canceled read returns");
+            release.Set();
+            await Canceled(pending);
+        }
+        finally
+        {
+            release.Set();
+            reads.Finish(source);
+        }
     }
 
     private static Task InboxWidths()

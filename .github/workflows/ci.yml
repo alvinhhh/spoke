@@ -131,6 +131,7 @@ jobs:
             ${{ runner.temp }}/sample-windows/quote.png
             ${{ runner.temp }}/sample-windows/preview.png
             ${{ runner.temp }}/sample-windows/reply.png
+            ${{ runner.temp }}/sample-windows/reopened-draft.png
             ${{ runner.temp }}/sample-windows/conversation.png
             ${{ runner.temp }}/sample-windows/split.png
             ${{ runner.temp }}/sample-windows/matched-price.png

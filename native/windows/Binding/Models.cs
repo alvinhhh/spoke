@@ -43,7 +43,7 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
         AttachmentInfo[index] is { Bytes: >= 0 } file && !string.IsNullOrWhiteSpace(file.Version) ? file : null;
 }
 public sealed record Draft(string Id, string AccountId, string? ThreadId, string To, string Cc, string Bcc,
-    string Subject, string Body, Attachment[] Attachments, long? SendAt, long? RemindAt, long Revision)
+    string Subject, string Body, Attachment[] Attachments, long? SendAt, long? RemindAt, [property: JsonRequired] long Revision)
 {
     public override string ToString() => "Draft(<redacted>)";
     // Nothing was written yet: no text and no file, or only the signature the mailbox puts into a reply. The engine refuses to queue it.
@@ -74,12 +74,13 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
     public override string ToString() => "Outgoing(<redacted>)";
 }
 // Without text and files, which load when a draft opens. The preview is a short untrusted excerpt, empty unless it was asked for.
-public sealed record DraftRow(string AccountId, string Id, long Revision, string Subject, string To, long Updated, bool HasAttachments,
-    string Preview = "", bool HasCc = false, bool HasBcc = false)
+public sealed record DraftRow(string AccountId, string Id, [property: JsonRequired] long Revision, string Subject, string To, long Updated, bool HasAttachments,
+    string Preview = "", bool HasCc = false, bool HasBcc = false, string? CcPreview = null, string? BccPreview = null)
 {
+    internal bool HasPreview => !string.IsNullOrEmpty(Preview) || CcPreview != null || BccPreview != null;
     public override string ToString() => "DraftRow(<redacted>)";
 }
-public sealed record DraftPage(DraftRow[] Rows, bool More);
+public sealed record DraftPage([property: JsonRequired] DraftRow[] Rows, [property: JsonRequired] bool More);
 public sealed record MailboxOverview([property: JsonRequired] DraftPage Drafts,
     [property: JsonRequired] Dictionary<string, DeliveryIssues> Delivery, [property: JsonRequired] Outgoing[] Outbox,
     [property: JsonRequired] Dictionary<string, string> Searches)
@@ -126,10 +127,18 @@ public sealed record AddressChange(string AccountId, string PreviousAddress, str
 }
 public enum View { Inbox, All, Starred, Sent, Trash, Snoozed, Important, NeedsReply, Waiting, Newsletters, Reminders }
 public enum ComposeMode { New, Reply, ReplyAll, Forward }
+public sealed record ReplyContext([property: JsonRequired] string Sender, [property: JsonRequired] bool ParentVerified,
+    [property: JsonRequired] string Preview)
+{
+    public override string ToString() => "ReplyContext(<redacted>)";
+}
 // Recipients can only have changed in a reply that is resumed.
 // OtherReply is only there for a new one, when the conversation may already have a reply.
 public sealed record ReplyStart([property: JsonRequired] Draft Draft, [property: JsonRequired] bool Resumed,
-    [property: JsonRequired] bool RecipientsChanged, string? OtherReply = null);
+    [property: JsonRequired] bool RecipientsChanged, string? OtherReply = null, ReplyContext? ReplyContext = null)
+{
+    public override string ToString() => "ReplyStart(<redacted>)";
+}
 // Where the other reply is, Outbox or else Drafts, and why a second one is a risk.
 public sealed record ReplyWarning(bool Outbox, string Text)
 {

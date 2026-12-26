@@ -128,11 +128,11 @@ public sealed class SpokeTestWindow
         });
     }
 
-    public bool Press(string button)
+    public bool Press(string button, string id = null)
     {
         return Try(delegate
         {
-            var element = Find(Button, n => n == button, true);
+            var element = Find(automation.ElementFromHandle(window), Button, n => n == button, true, id);
             if (element == null || !(bool)element.GetCurrentPropertyValue(IsEnabled)) return false;
             if (Invoke(element)) return true;
             Problem = "The button cannot be pressed through UI Automation.";
@@ -312,9 +312,34 @@ public sealed class SpokeTestWindow
         return true;
     }
 
+    // Only the sample reply is edited. UI Automation can replace the body without
+    // typing into whichever control happens to have focus or using the clipboard.
+    public bool WriteQuoteDraft(string subject, string message)
+    {
+        return Try(delegate
+        {
+            var editor = Editor();
+            return editor != null && Sender(editor, "alex@northwind.example") != null &&
+                Holds(editor, "To", "maya@paper.example") &&
+                SetReplyField(editor, "Subject", subject) && SetReplyField(editor, "Message", message);
+        });
+    }
+
+    private bool SetReplyField(IUIAutomationElement editor, string field, string value)
+    {
+        var box = Find(editor, Edit, n => n == field, true);
+        if (box == null || !Equals(box.GetCurrentPropertyValue(IsEnabled), true) ||
+            !Equals(box.GetCurrentPropertyValue(HasValue), true)) return false;
+        if (ReplyValue(box, field) == value) return true;
+        var pattern = box.GetCurrentPattern(ValuePattern) as IUIAutomationValuePattern;
+        if (pattern == null) return false;
+        pattern.SetValue(value);
+        return false; // Read it back on the next poll.
+    }
+
     // The message editor is open and shows this sender, this one recipient and this subject.
-    // It looks only inside the editor, because the list and the reader name the same people.
-    public bool Writes(string from, string to, string subject)
+    // Look only inside the editor, because the list and the reader name the same people.
+    public bool Writes(string from, string to, string subject, string message = null)
     {
         return Try(delegate
         {
@@ -342,7 +367,8 @@ public sealed class SpokeTestWindow
                     return false;
                 }
             }
-            return Holds(editor, "To", to) && Holds(editor, "Subject", subject);
+            return Holds(editor, "To", to) && Holds(editor, "Subject", subject) &&
+                (message == null || Holds(editor, "Message", message));
         });
     }
 
@@ -673,12 +699,19 @@ public sealed class SpokeTestWindow
         return right[0] > left[0] && middle >= right[1] && middle <= right[1] + right[3] ? value : null;
     }
 
+    private static string ReplyValue(IUIAutomationElement box, string field)
+    {
+        // WinUI uses CR for paragraph breaks. Compare all other characters exactly.
+        var value = box.GetCurrentPropertyValue(Value) as string;
+        return field == "Message" && value != null ? value.Replace("\r\n", "\n").Replace('\r', '\n') : value;
+    }
+
     private bool Holds(IUIAutomationElement editor, string field, string text)
     {
         var box = Find(editor, Edit, n => n == field, true);
         if (box == null) Problem = "The message editor does not show the field " + field + ".";
         else if (!(bool)box.GetCurrentPropertyValue(HasValue)) Problem = "UI Automation cannot read the field " + field + ".";
-        else if (box.GetCurrentPropertyValue(Value) as string != text) Problem = "The field " + field + " does not hold the expected text.";
+        else if (ReplyValue(box, field) != text) Problem = "The field " + field + " does not hold the expected text.";
         else return true;
         return false;
     }
@@ -694,14 +727,15 @@ public sealed class SpokeTestWindow
         return Find(automation.ElementFromHandle(window), type, match, visible);
     }
 
-    private IUIAutomationElement Find(IUIAutomationElement parent, int type, Predicate<string> match, bool visible)
+    private IUIAutomationElement Find(IUIAutomationElement parent, int type, Predicate<string> match, bool visible, string id = null)
     {
         var found = parent.FindAll(Descendants, automation.CreatePropertyCondition(ControlType, type));
         for (int i = 0, count = found == null ? 0 : found.GetLength(); i < count; i++)
         {
             var element = found.GetElement(i);
             var name = element.GetCurrentPropertyValue(Name) as string;
-            if (name != null && match(name) && (!visible || Visible(element))) return element;
+            if (name != null && match(name) && (!visible || Visible(element)) &&
+                (id == null || Equals(element.GetCurrentPropertyValue(AutomationId), id))) return element;
         }
         return null;
     }

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 #Requires -PSEdition Desktop
 # Starts the packaged app on a fresh GitHub-hosted Windows x64 runner, opens the sample inbox, reads one conversation
-# and tests reply, archive and undo without sending anything.
+# and tests reply, archive, undo and draft reopening without sending anything.
 # The app has one fixed storage folder per Windows user, so this never runs where that folder exists. Keep this file ASCII.
 [CmdletBinding()]
 param(
@@ -85,6 +85,7 @@ function Save-Screenshot([string] $Name) {
         'conversation'  { Join-Path $ScreenshotFolder 'reply.png' }
         'preview'       { Join-Path $ScreenshotFolder 'quote.png' }
         'reply'         { Join-Path $ScreenshotFolder 'quote.png' }
+        'reopened-draft' { Join-Path $ScreenshotFolder 'archived-quote.png' }
         'earlier-match' { Join-Path $ScreenshotFolder 'matched-price.png' }
         'wide-inbox'    { Join-Path $ScreenshotFolder 'split.png' }
         'matched-price' { Join-Path $ScreenshotFolder 'wide-inbox.png' }
@@ -98,7 +99,7 @@ function Save-Screenshot([string] $Name) {
             return
         } catch {
             if ($attempt -lt $tries) { Start-Sleep -Milliseconds 250; continue }
-            if ($Name -in 'first-connect','inbox','quote','preview','reply','split','wide-inbox','matched-price','earlier-match') { throw }
+            if ($Name -in 'first-connect','inbox','quote','preview','reply','split','wide-inbox','matched-price','earlier-match','archived-quote','reopened-draft') { throw }
             Write-Warning "No screenshot of $Name. $($_.Exception.Message)"
         }
     }
@@ -148,13 +149,15 @@ function Test-SearchAndReturn {
     }
     Assert-SampleInbox $StepSeconds
     Wait-Until 'the inbox to regain focus' $StepSeconds {
-        $script:ui.Absent($button, 'Close search') -and $script:ui.FocusedQuote($false, $quote)
+        $script:ui.Absent($button, 'Close search') -and $script:ui.RowSelected($quote) -and
+            $script:ui.FocusedQuote($false, $quote)
     }
 
     Wait-Until 'search to reopen' $StepSeconds { $script:ui.Press('Search') }
     Wait-Until 'Escape during a pending search' $StepSeconds { $script:ui.SearchQuote($false, $true) }
     Wait-Until 'the pending query to close' $StepSeconds {
-        $script:ui.Absent($button, 'Close search') -and $script:ui.FocusedQuote($false, $quote)
+        $script:ui.Absent($button, 'Close search') -and $script:ui.RowSelected($quote) -and
+            $script:ui.FocusedQuote($false, $quote)
     }
     Assert-SampleInbox $StepSeconds
 }
@@ -269,12 +272,29 @@ function Test-EarlierQuote {
     }
 }
 
-function Open-Reply([switch] $Keyboard) {
-    # The personal mailbox knows Maya too, so the sender is what tells a right reply from a wrong one.
-    $from = 'alex@northwind.example'
+function Open-Reply([switch] $Keyboard, [switch] $SkipPicture) {
     if ($Keyboard) { Test-EarlierQuote }
     else { Wait-Until 'the reply button' $StepSeconds { $script:ui.Press(('Reply ' + [char]0xB7 + ' Work')) } }
-    Wait-Until 'a reply from the work address to Maya' $StepSeconds { $script:ui.Writes($from, 'maya@paper.example', "Re: $subject") }
+    Assert-WorkReply
+    if (-not $Keyboard -and -not $SkipPicture) { Save-Screenshot 'reply' }
+    Wait-Until 'the reply to stay addressed to Maya from the work address' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', "Re: $subject")
+    }
+}
+
+function Assert-WorkReply([string] $DraftSubject, [string] $DraftBody) {
+    # The personal mailbox knows Maya too, so the sender is what tells a right reply from a wrong one.
+    $from = 'alex@northwind.example'
+    if ($DraftSubject) {
+        Wait-Until 'the saved subject and body in the focused Work reply to Maya' $StepSeconds {
+            if ($script:ui.Shows($button, 'Edit draft') -or $script:ui.Shows($text, 'Choose a draft')) {
+                throw 'The only draft on the unchanged quote should open without a prompt.'
+            }
+            $script:ui.Writes($from, 'maya@paper.example', $DraftSubject, $DraftBody) -and $script:ui.Shows($text, 'Draft saved')
+        }
+    } else {
+        Wait-Until 'a reply from the work address to Maya' $StepSeconds { $script:ui.Writes($from, 'maya@paper.example', "Re: $subject") }
+    }
 
     # The message being answered is there without a click, with its sender, price and question. The focus stays in the draft.
     Wait-Until 'the corrected quote above the reply' $StepSeconds {
@@ -293,7 +313,9 @@ function Open-Reply([switch] $Keyboard) {
     # The signature has this name too, but only inside the message field.
     Wait-Until 'the name beside the sending address' $StepSeconds { $script:ui.Shows($text, 'Alex Chen') }
     Wait-Until 'the work mailbox beside the sending address' $StepSeconds { $script:ui.Shows($text, 'Mailbox Work') }
-    Wait-Until 'Send disabled for a signature alone' $StepSeconds { $script:ui.Disabled('Simulate send') }
+    if (-not $DraftSubject) {
+        Wait-Until 'Send disabled for a signature alone' $StepSeconds { $script:ui.Disabled('Simulate send') }
+    }
 
     # The editor loads more after it opens, which can move its fields. The picture waits until they stay in place.
     $still = @{ Layout = $null; Clock = $null }
@@ -314,10 +336,6 @@ function Open-Reply([switch] $Keyboard) {
         if ($top[1] + $top[3] -gt $bottom[1] + 1) { throw 'From, To, Subject and Message must use separate lines.' }
     }
     Wait-Until 'the original above the editor, with no overlap' $StepSeconds { $script:ui.ReplyBelow('Message being answered') }
-    if (-not $Keyboard) { Save-Screenshot 'reply' }
-    Wait-Until 'the reply to stay addressed to Maya from the work address' $StepSeconds {
-        $script:ui.Writes($from, 'maya@paper.example', "Re: $subject")
-    }
 }
 
 function Test-ReplySources {
@@ -401,13 +419,62 @@ function Assert-BackInReply([string] $Area) {
     }
 }
 
-# Nothing was written, so this leaves no draft behind.
+# Back saves edits and leaves an untouched reply out of Drafts.
 function Close-Reply {
     Wait-Until 'the button that closes the reply' $StepSeconds { $script:ui.Press('Back') }
     Wait-Until 'the reply to close' $StepSeconds { $script:ui.Absent($edit, 'Message') }
     Wait-Until 'the quote to come back' $StepSeconds {
         $script:ui.Shows($button, 'Back to the list') -and $script:ui.Shows($text, 'Maya Patel <maya@paper.example>')
     }
+}
+
+function Open-ArchivedQuote {
+    $script:ui.Maximize()
+    Wait-Until 'the wide list after the archive test' $StepSeconds { $script:ui.Shows($button, 'Show reading pane') }
+    Wait-Until 'Search after archiving the work quote' $StepSeconds { $script:ui.Press('Search') }
+    Wait-Until 'the quote query in all mail' $StepSeconds { $script:ui.SearchQuote($false, $false) }
+    Wait-Until 'the archived quote in search results' $StepSeconds { $script:ui.ShowsParts($row, $quote) }
+    Open-Quote
+}
+
+function Test-OpenConversationDraft {
+    # Run after the last archive so a new draft cannot affect clean-inbox checks.
+    Open-ArchivedQuote
+    Wait-Until 'a reader without a saved draft' $StepSeconds {
+        -not $script:ui.Shows($button, 'Open draft') -and -not $script:ui.Problem
+    }
+    Open-Reply -SkipPicture
+
+    $draftSubject = 'Re: Field Notes print run - delivery date'
+    $draftBody = "Hi Maya,`n`nThanks for the revised quote. Could you deliver all 400 copies by June 12?`n`nAlex"
+    Wait-Until 'the edited subject and message in the Work reply' $StepSeconds {
+        $script:ui.WriteQuoteDraft($draftSubject, $draftBody)
+    }
+    Wait-Until 'the quote draft to be saved' $StepSeconds { $script:ui.Shows($text, 'Draft saved') }
+    Close-Reply
+    Wait-Until 'Open draft on the original quote in the reader' $StepSeconds {
+        $script:ui.Shows($text, $subject) -and $script:ui.Press('Open draft', 'OpenConversationDraft')
+    }
+    Assert-WorkReply $draftSubject $draftBody
+    Wait-Until 'the reopened draft to retain both edits after the original loads' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $draftSubject, $draftBody)
+    }
+    Close-Reply
+
+    # A cached view is not evidence that the draft survived on disk.
+    Stop-Spoke
+    Start-Spoke $work
+    Wait-Until 'the personal thread without the archived work quote after restart' $StartSeconds {
+        $script:ui.ShowsParts($row, $weekend) -and $script:ui.RowAbsent($quote)
+    }
+    Open-ArchivedQuote
+    Save-Screenshot 'archived-quote'
+    Wait-Until 'the saved reply on the archived conversation after restart' $StepSeconds {
+        $script:ui.Press('Open draft', 'OpenConversationDraft')
+    }
+    Assert-WorkReply $draftSubject $draftBody
+    Save-Screenshot 'reopened-draft'
+    Close-Reply
 }
 
 function Test-ArchiveAndUndo([switch] $Twice) {
@@ -544,6 +611,8 @@ try {
     Close-Reply
     Test-ArchiveAndUndo -Twice
     Write-Output 'Passed: E E Z restores the personal message and leaves the work quote archived.'
+    Test-OpenConversationDraft
+    Write-Output 'Passed: Open draft restores the edited subject, body and Work identity before and after restart.'
     Stop-Spoke
 } catch {
     if ($script:app -and -not $script:app.HasExited) { Save-Screenshot 'failure' }

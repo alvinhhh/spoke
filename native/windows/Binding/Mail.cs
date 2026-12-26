@@ -303,7 +303,7 @@ public sealed partial class Mail : IAsyncDisposable
         bool Allowed(string id) => overview.Delivery.ContainsKey(id);
         if ((accountId == null ? overview.Searches.Count != 0 : overview.Delivery.Count != 1 || !Allowed(accountId)) ||
             overview.Delivery.Any(pair => pair.Value.Uncertain.Any(send => send.AccountId != pair.Key)) ||
-            overview.Drafts.Rows.Any(row => !Allowed(row.AccountId) || !includePreview && !string.IsNullOrEmpty(row.Preview)) ||
+            overview.Drafts.Rows.Any(row => !Allowed(row.AccountId) || !includePreview && row.HasPreview) ||
             overview.Outbox.Any(item => !Allowed(item.AccountId)))
             throw new MailException("wrongAccount");
         return overview;
@@ -312,6 +312,53 @@ public sealed partial class Mail : IAsyncDisposable
         bool includePreview = false) =>
         // Left out unless wanted, so that a plain read stays the same request.
         Call<DraftPage>(new { op = "draftRows", accountId, limit, offset, includePreview = includePreview ? true : (bool?)null }, ct);
+    public async Task<DraftPage> ThreadDrafts(ThreadKey key, int limit = 100, int offset = 0, CancellationToken ct = default,
+        bool includePreview = false)
+    {
+        if (limit is < 1 or > 200 || offset is < 0 or > 10000) throw new MailException("invalid");
+        var page = await Call<DraftPage>(new { op = "threadDraftRows", key.AccountId, key.ThreadId, limit, offset, includePreview },
+            ct).ConfigureAwait(false);
+        if (page.Rows == null || page.Rows.Length > limit || page.Rows.Any(row => row == null || row.AccountId != key.AccountId ||
+            string.IsNullOrWhiteSpace(row.Id) || row.Revision < 0 || row.To == null || row.Subject == null ||
+            !includePreview && row.HasPreview || row.CcPreview != null && !row.HasCc || row.BccPreview != null && !row.HasBcc))
+            throw new MailException("wrongAccount");
+        if (page.More && page.Rows.Length == 0 || page.Rows.DistinctBy(row => row.Id).Count() != page.Rows.Length)
+            throw new MailException("conflict");
+        return page;
+    }
+    // A draft row doesn't carry a thread ID. The engine checks the thread and revision together when it reads the full draft.
+    public async Task<ReplyStart> OpenThreadDraft(ThreadKey key, DraftRow row, bool requireSingle, CancellationToken ct = default)
+    {
+        if (row.AccountId != key.AccountId || string.IsNullOrWhiteSpace(row.Id) || row.Revision < 0)
+            throw new MailException("wrongAccount");
+        var start = await Call<ReplyStart>(new { op = "openThreadDraft", key.AccountId, key.ThreadId, draftId = row.Id,
+            expectedRevision = row.Revision, requireSingle }, ct).ConfigureAwait(false);
+        if (!start.Resumed || start.OtherReply != null ||
+            start.ReplyContext is { } context && (string.IsNullOrWhiteSpace(context.Sender) || context.Preview == null))
+            throw new MailException("conflict");
+        var draft = start.Draft;
+        if (draft == null || draft.AccountId != key.AccountId || draft.ThreadId != key.ThreadId || draft.Id != row.Id)
+            throw new MailException("wrongAccount");
+        // SQL substr counts Unicode scalars. Only copy previews append an ellipsis.
+        static bool Listed(string full, string listed, bool ellipsis = false)
+        {
+            if (full == null || listed == null) return false;
+            if (full == listed) return true;
+            if (ellipsis && !listed.EndsWith('…')) return false;
+            var prefix = ellipsis ? listed[..^1] : listed;
+            return full.Length > prefix.Length && full.StartsWith(prefix, StringComparison.Ordinal) &&
+                prefix.EnumerateRunes().Count() == 500;
+        }
+        static bool Copies(string full, bool present, string? preview) =>
+            full != null && (full.Trim(' ').Length != 0) == present &&
+            (preview == null || present && Listed(full, preview, ellipsis: true));
+        if (draft.Attachments == null || draft.Revision != row.Revision || !Listed(draft.To, row.To) ||
+            !Listed(draft.Subject, row.Subject) || !Copies(draft.Cc, row.HasCc, row.CcPreview) ||
+            !Copies(draft.Bcc, row.HasBcc, row.BccPreview) ||
+            start.ReplyContext != null && row.Preview is { Length: > 0 } && row.Preview != start.ReplyContext.Preview)
+            throw new MailException("changed");
+        return start;
+    }
     public Task<Draft> OpenDraft(string accountId, string draftId, CancellationToken ct = default) =>
         Call<Draft>(new { op = "openDraft", accountId, draftId }, ct);
     // Only the version that the person saw, such as in the list. Any other one has to be looked at first.

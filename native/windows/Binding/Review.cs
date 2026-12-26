@@ -28,6 +28,60 @@ public static class Review
 
 public static class Composition
 {
+    public const int DraftPageSize = 20;
+    public const int LastDraftOffset = 10000;
+
+    // Probe without reading text. After a choice was needed, even a page with only one row needs an explicit selection.
+    public static async Task<Draft?> ThreadDraft(Mail mail, ThreadKey key,
+        Func<DraftPage, int, Task<(DraftRow? Selected, int Move)>> choose, Func<ReplyStart, Task<bool>> approve,
+        Func<DraftRow, bool> current, CancellationToken ct)
+    {
+        var probe = await mail.ThreadDrafts(key, 2, ct: ct);
+        if (probe.Rows.Length == 0) throw new MailException("conflict");
+        bool single = !probe.More && probe.Rows.Length == 1;
+        var row = probe.Rows[0];
+        if (!single)
+        {
+            int offset = 0;
+            while (true)
+            {
+                var page = await mail.ThreadDrafts(key, DraftPageSize, offset, ct, includePreview: true);
+                ct.ThrowIfCancellationRequested();
+                if (page.Rows.Length == 0) throw new MailException("conflict");
+                var (selected, move) = await choose(page, offset);
+                ct.ThrowIfCancellationRequested();
+                if (move == 0)
+                {
+                    if (selected == null) return null;
+                    if (!page.Rows.Contains(selected)) throw new MailException("conflict");
+                    row = selected;
+                    break;
+                }
+                if (move == 1 && page.More && offset < LastDraftOffset) offset += DraftPageSize;
+                else if (move == -1 && offset > 0) offset -= DraftPageSize;
+                else throw new MailException("conflict");
+            }
+        }
+        async Task<ReplyStart> Read()
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!current(row)) throw new MailException("changed");
+            var start = await mail.OpenThreadDraft(key, row, single, ct);
+            ct.ThrowIfCancellationRequested();
+            if (!current(row)) throw new MailException("changed");
+            return start;
+        }
+        var opened = await Read();
+        if (!opened.RecipientsChanged && !row.HasCc && !row.HasBcc && opened.ReplyContext?.ParentVerified != false)
+            return opened.Draft;
+        if (!await approve(opened)) return null;
+        // The sending address and the message used for comparison can change without a draft edit.
+        var after = await Read();
+        if (after.RecipientsChanged != opened.RecipientsChanged || after.ReplyContext != opened.ReplyContext ||
+            !after.Draft.Matches(opened.Draft)) throw new MailException("conflict");
+        return after.Draft;
+    }
+
     // Only replies stay in their thread. A forward starts a new conversation, so the engine returns it without one.
     public static async Task<Draft?> Start(Mail mail, Account account, ComposeMode mode, string? threadId,
         string? sender, Func<string[], Task<string?>> choose)

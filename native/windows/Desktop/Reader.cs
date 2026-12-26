@@ -6,8 +6,10 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
+using System.Text;
 using Windows.Storage;
 using Windows.Storage.Pickers;
+using Windows.System;
 using Path = System.IO.Path;
 using TextRun = Microsoft.UI.Xaml.Documents.Run;
 
@@ -21,9 +23,9 @@ internal sealed partial class Workspace
     private readonly ScrollViewer reading = new() { Padding = new(16, 12, 16, 32), IsTabStop = true };
     private readonly Rectangle edge = new() { Style = Theme.Get<Style>("LineStyle"), VerticalAlignment = VerticalAlignment.Top };
     private readonly RowDefinition composeRow = new() { Height = new(0) }, readingRow = new();
-    private readonly QuerySlot threads = new(), previews = new();
+    private readonly QuerySlot threads = new(), previews = new(), draftReads = new();
     private Button back = null!;
-    private AppBarButton replyButton = null!, replyAll = null!, star = null!, unread = null!, dismiss = null!, undo = null!;
+    private AppBarButton replyButton = null!, replyAll = null!, openDraft = null!, star = null!, unread = null!, dismiss = null!, undo = null!;
     private ThreadKey? replyAllThread;
     private AppBarButton[] conversation = [], single = [];
     private Entry? shown;
@@ -35,6 +37,9 @@ internal sealed partial class Workspace
         AutomationProperties.SetLandmarkType(readerPane, AutomationLandmarkType.Main);
         replyButton = Command("Reply", "\uE97A", "R", () => Compose(ComposeMode.Reply));
         replyAll = Command("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
+        openDraft = Command("Open draft", "\uE70F", "", OpenConversationDraft);
+        AutomationProperties.SetName(openDraft, "Open draft");
+        AutomationProperties.SetAutomationId(openDraft, "OpenConversationDraft");
         var forward = Command("Forward", "\uEE35", "F", () => Compose(ComposeMode.Forward));
         var replyFrom = Command("Reply from another address…", "\uE97A", "", () => Compose(ComposeMode.Reply, true));
         var archive = Command("Archive", "\uE7B8", "E", Archive);
@@ -53,7 +58,8 @@ internal sealed partial class Workspace
         // Keep Reply in reach even partway through a long conversation.
         commands.IsDynamicOverflowEnabled = true;
         replyAll.DynamicOverflowOrder = 1;
-        foreach (var button in new[] { replyButton, replyAll })
+        openDraft.DynamicOverflowOrder = 2;
+        foreach (var button in new[] { replyButton, replyAll, openDraft })
         {
             ToolTipService.SetToolTip(button, Hint(button.Label, button.KeyboardAcceleratorTextOverride));
             commands.PrimaryCommands.Add(button);
@@ -126,8 +132,6 @@ internal sealed partial class Workspace
         // The conversation's mailbox is known before composing. The sender may be an alias.
         string help = rows is [{ Thread: ThreadKey thread }] && accounts.Length > 1 &&
             accounts.FirstOrDefault(a => a.Id == thread.AccountId) is Account owner ? $"Mailbox {owner.Email}" : "";
-        if (rows is [{ Source: Row { HasDraft: true } }])
-            help = help.Length == 0 ? DraftNote : $"{help}\n{DraftNote}";
 
         void Update(AppBarButton button, bool all)
         {
@@ -149,7 +153,10 @@ internal sealed partial class Workspace
 
     private void UpdateCommands()
     {
-        var rows = Targets.Where(r => r.Thread != null).ToArray();
+        var targets = Targets;
+        var draft = Shown(DraftConversation(targets) != null);
+        if (openDraft.Visibility != draft) openDraft.Visibility = draft;
+        var rows = targets.Where(r => r.Thread != null).ToArray();
         // Reading a selection and applying its flags both refresh the commands.
         // Keep unchanged commands out of the overflow menu's layout work.
         bool any = rows.Length > 0, one = rows.Length == 1, reminder = rows is [{ Source: Reminder }], canUndo = last != null;
@@ -222,7 +229,11 @@ internal sealed partial class Workspace
                 (entry.Thread == null || reader.Children.FirstOrDefault() is StackPanel { Tag: ReaderHeading heading } &&
                     heading.Thread == entry.Thread);
             shown = entry;
-            if (!same) reader.Children.Clear();
+            if (!same)
+            {
+                draftReads.Cancel();
+                reader.Children.Clear();
+            }
             if (panes || detail) UpdateCommands();
             int selected = list.SelectedItems.Count;
             if (entry == null || (panes && selected > 1))
@@ -236,15 +247,15 @@ internal sealed partial class Workspace
             else if (entry.Thread is ThreadKey key)
             {
                 var messages = await Messages(key, source.Token);
-                if (!threads.Active(source)) return false;
+                if (!threads.Active(source) || composer != null) return false;
                 // The result page can finish before the conversation does.
                 if (shown != null && shown.Key == entry.Key && shown.Thread == key) entry = shown;
                 shown = entry with { Unread = messages.Any(m => m.Unread), Starred = messages.Any(m => m.Starred) };
                 // Even when search opens an earlier match, replies go to the latest non-draft.
                 int newest = Newest(messages);
                 replyAllThread = newest >= 0 && messages[newest].To.Length + messages[newest].Cc.Length > 1 ? key : null;
-                if (panes || detail) UpdateCommands();
                 ShowThread(messages, newest, Note(entry));
+                if (panes || detail) UpdateCommands();
                 if (!same)
                 {
                     if (entry.Match?.Earlier == true) UnfoldMatch();
@@ -271,19 +282,194 @@ internal sealed partial class Workspace
         catch (MailException e) when (e.Code == "unavailable") { return []; }
     }
 
-    // A draft in this thread need not be a reply to the latest message.
-    private const string DraftNote = "Draft in this conversation";
-
-    private string Note(Entry entry)
+    private string Note(Entry entry) => entry.Source switch
     {
-        string note = entry.Source switch
+        Reminder reminder => "Reminder for " + When(reminder.Due),
+        Row row when Categories.Contains(place) && Query == "" => row.Reason,
+        _ => ""
+    };
+
+    // A saved draft can answer an older message. Never start a reply to discover it.
+    private ThreadKey? DraftConversation(Entry[] targets) =>
+        (panes || detail) && targets is [{ Thread: ThreadKey key, Source: Row { HasDraft: true } row }] &&
+        row.Key == key && shown?.Thread == key &&
+        reader.Children.FirstOrDefault() is StackPanel { Tag: ReaderHeading heading } && heading.Thread == key ? key : null;
+
+    private async Task OpenConversationDraft()
+    {
+        if (preparing || composer != null || DraftConversation(Targets) is not ThreadKey key) return;
+        var store = mail;
+        var owner = Scope.FirstOrDefault(a => a.Id == key.AccountId);
+        if (owner == null) return;
+        var selection = (results.Generation, results.SelectionVersion, Selected?.Key, list.SelectedItems.Count);
+        // Refreshing this thread can continue independently. A different visit invalidates this read.
+        var source = draftReads.Start();
+        var visibility = UIElement.VisibilityProperty;
+        var mailbox = split.RegisterPropertyChangedCallback(visibility, (_, _) => source.Cancel());
+        var pane = readerPane.RegisterPropertyChangedCallback(visibility, (_, _) => source.Cancel());
+        var action = openDraft.RegisterPropertyChangedCallback(visibility, (_, _) => source.Cancel());
+        bool Here() => !closing && MailShown && dialog == null && composer == null && store == mail && draftReads.Active(source) &&
+            selection == (results.Generation, results.SelectionVersion, Selected?.Key, list.SelectedItems.Count) &&
+            results.Matches(store, accounts, AccountId, Query) && Scope.Contains(owner) && DraftConversation(Targets) == key;
+        bool Current(DraftRow row) => Here() && Seen(key.AccountId, row.Id, row.Revision) == row.Revision;
+        string? reviewedSender = null;
+        async Task<bool> ReviewDraft(ReplyStart start)
         {
-            Reminder reminder => "Reminder for " + When(reminder.Due),
-            Row row when Categories.Contains(place) && Query == "" => row.Reason,
-            _ => ""
+            var saved = start.Draft;
+            reviewedSender = start.ReplyContext?.Sender ?? await store.Identity(saved);
+            return Here() && Seen(key.AccountId, saved.Id, saved.Revision) == saved.Revision &&
+                await CheckDraftRecipients(start, reviewedSender);
+        }
+        try
+        {
+            if (!Here()) return;
+            var draft = await Composition.ThreadDraft(store, key,
+                (page, offset) => Here() ? PickConversationDraft(page, offset) : Task.FromResult<(DraftRow?, int)>((null, 0)),
+                ReviewDraft, Current, source.Token);
+            if (draft != null && Here())
+                await Edit(draft, Under, here: () => Here() && Seen(key.AccountId, draft.Id, draft.Revision) == draft.Revision,
+                    stored: true, sender: reviewedSender);
+        }
+        catch (Exception) when (composer == null && !Here()) { }
+        catch (MailException e) when (composer == null && e.Code is "changed" or "conflict" or "unavailable" or "uncertain")
+        {
+            var answer = await Show(new()
+            {
+                Title = "Can’t open this draft",
+                Content = Theme.Text("Check Drafts for changes and Outbox for a pending send."),
+                PrimaryButtonText = "Open Drafts", SecondaryButtonText = "Open Outbox", CloseButtonText = "Cancel"
+            });
+            if (Here() && answer != ContentDialogResult.None)
+                await Go(answer == ContentDialogResult.Primary ? Kind.Drafts : Kind.Outbox);
+        }
+        finally
+        {
+            split.UnregisterPropertyChangedCallback(visibility, mailbox);
+            readerPane.UnregisterPropertyChangedCallback(visibility, pane);
+            openDraft.UnregisterPropertyChangedCallback(visibility, action);
+            draftReads.Finish(source);
+        }
+    }
+
+    private async Task<(DraftRow? Selected, int Move)> PickConversationDraft(DraftPage page, int offset)
+    {
+        static TextBlock Summary(string text, string style, int lines = 1)
+        {
+            var label = Theme.Text(text, style);
+            label.MaxLines = lines;
+            label.TextWrapping = TextWrapping.Wrap;
+            label.TextTrimming = TextTrimming.CharacterEllipsis;
+            label.IsTextTrimmedChanged += (_, _) => ToolTipService.SetToolTip(label, label.IsTextTrimmed ? text : null);
+            return label;
+        }
+        var subject = page.Rows[0].Subject;
+        // Matching 500-character projections may conceal different subject endings.
+        bool shared = subject.EnumerateRunes().Count() < 500 && page.Rows.All(row => row.Subject == subject);
+        var choices = ToolList("Conversation drafts");
+        choices.MaxHeight = Math.Clamp(root.ActualHeight - 300, 160, 460);
+        choices.SingleSelectionFollowsFocus = true;
+        AutomationProperties.SetAutomationId(choices, "ConversationDrafts");
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        var minutes = page.Rows.ToLookup(row => row.Updated / 60);
+        foreach (var row in page.Rows)
+        {
+            var line = DraftLine.Of(row with { HasCc = false, HasBcc = false }, "", DateTime.Today, culture);
+            var to = "To  " + (string.IsNullOrWhiteSpace(row.To) ? "(none)" : Flat(row.To));
+            var header = new Grid { ColumnSpacing = 8 };
+            header.ColumnDefinitions.Add(new());
+            header.ColumnDefinitions.Add(new() { Width = GridLength.Auto, MaxWidth = DialogWidth * .45 });
+            Place(header, Summary(to, Theme.Body, 2), 0);
+            var time = line.Time.Length == 0 ? line.Edited : Soon(row.Updated);
+            if (line.Time.Length > 0 && minutes[row.Updated / 60].Skip(1).Any() && Timeline.Local(row.Updated, culture) is DateTime at)
+                time = at.ToString(at.Date == DateTime.Today ? "T" : "G", culture);
+            Place(header, Summary(time, Theme.Secondary, 2), 0, 1);
+            var content = Column(2, header);
+            var details = new List<string> { to };
+            void Add(string text, string style = Theme.Secondary, int lines = 1)
+            {
+                details.Add(text);
+                content.Children.Add(Summary(text, style, lines));
+            }
+            if (row.HasCc) Add("Cc  " + (row.CcPreview == null ? "See review" : Flat(row.CcPreview)), lines: 2);
+            if (row.HasBcc) Add("Bcc  " + (row.BccPreview == null ? "See review" : Flat(row.BccPreview)), lines: 2);
+            if (!shared) Add(Named(row.Subject), Theme.Body);
+            if (line.Detail.Length > 0) Add(line.Detail, lines: 2);
+            if (row.HasAttachments) Add("Attachment");
+            details.Add(line.Time.Length == 0 ? line.Edited : "Edited " + time);
+            var item = new ListViewItem { Content = content, Padding = new(8, 6, 8, 6), HorizontalContentAlignment = HorizontalAlignment.Stretch };
+            AutomationProperties.SetName(item, string.Join(", ", details));
+            AutomationProperties.SetAutomationId(item, $"ConversationDraft{choices.Items.Count + 1}");
+            choices.Items.Add(item);
+        }
+        choices.SelectedIndex = 0;
+        var form = new ContentDialog
+        {
+            Title = "Choose a draft", PrimaryButtonText = "Open", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
         };
-        if (entry.Source is not Row { HasDraft: true }) return note;
-        return note.Length == 0 ? DraftNote : $"{note}  ·  {DraftNote}";
+        int move = 0;
+        bool enter = false;
+        choices.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key != VirtualKey.Enter || choices.SelectedIndex < 0) return;
+            e.Handled = true;
+            enter = true;
+            form.Hide();
+        };
+        var contentPanel = Column(8);
+        if (shared) contentPanel.Children.Add(Summary(Named(subject), Theme.Body, 2));
+        contentPanel.Children.Add(choices);
+        contentPanel.MinWidth = DialogWidth;
+        if (offset > 0 || page.More)
+        {
+            var previous = Action("Previous", Do(() => { move = -1; form.Hide(); }));
+            var next = Action("Next", Do(() => { move = 1; form.Hide(); }));
+            previous.IsEnabled = offset > 0;
+            next.IsEnabled = page.More && offset < Composition.LastDraftOffset;
+            contentPanel.Children.Add(Line(previous, Theme.Text($"{offset + 1}–{offset + page.Rows.Length}"), next));
+        }
+        form.Content = contentPanel;
+        form.Opened += (_, _) => ((ListViewItem)choices.Items[0]).Focus(FocusState.Keyboard);
+        var result = await Show(form);
+        return (enter || result == ContentDialogResult.Primary) && choices.SelectedIndex >= 0
+            ? (page.Rows[choices.SelectedIndex], 0) : (null, move);
+    }
+
+    private Task<bool> CheckDraftRecipients(ReplyStart start, string sender)
+    {
+        var draft = start.Draft;
+        var lines = Column(10);
+        if (start.ReplyContext?.ParentVerified == false)
+            lines.Children.Add(Theme.Text("Couldn’t compare recipients with the latest message."));
+        else if (start.RecipientsChanged)
+            lines.Children.Add(Theme.Text("A new reply may go to different addresses."));
+        var fields = new Grid { ColumnSpacing = 12, RowSpacing = 6 };
+        fields.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        fields.ColumnDefinitions.Add(new());
+        foreach (var (label, value) in new[] { ("From", sender), ("To", draft.To), ("Cc", draft.Cc), ("Bcc", draft.Bcc),
+            ("Subject", draft.Subject) })
+        {
+            int index = fields.RowDefinitions.Count;
+            fields.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            var name = Theme.Text(label, Theme.Secondary);
+            var text = Theme.Text(value.Length == 0 ? "(none)" : value);
+            text.TextWrapping = TextWrapping.Wrap;
+            text.IsTextSelectionEnabled = true;
+            AutomationProperties.SetLabeledBy(text, name);
+            Place(fields, name, index);
+            Place(fields, text, index, 1);
+        }
+        lines.Children.Add(fields);
+        if (start.ReplyContext?.Preview is { Length: > 0 } preview)
+        {
+            var excerpt = Theme.Text(preview);
+            excerpt.TextWrapping = TextWrapping.Wrap;
+            excerpt.IsTextSelectionEnabled = true;
+            lines.Children.Add(Column(2, Theme.Text("Saved text", Theme.Secondary), excerpt));
+        }
+        return Ask("Check draft recipients", new ScrollViewer
+        {
+            Content = lines, MinWidth = DialogWidth, MaxHeight = Math.Clamp(root.ActualHeight - 240, 160, 500), IsTabStop = true
+        }, "Edit draft", safe: false);
     }
 
     // Fold a short history one message at a time. Group longer histories behind a single disclosure.

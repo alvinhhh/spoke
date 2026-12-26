@@ -123,8 +123,6 @@ internal sealed partial class Workspace
         }
 
         AutomationProperties.SetName(list, "Conversations");
-        root.PreviewKeyDown += (_, _) => windowInput++;
-        root.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => windowInput++), true);
         list.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => listInput++), true);
         list.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, _) => listInput++), true);
         list.PreviewKeyDown += (_, _) => listInput++;
@@ -167,6 +165,7 @@ internal sealed partial class Workspace
         list.SelectionChanged += async (_, _) =>
         {
             if (rebuilding) return;
+            draftReads.Cancel();
             results.SelectionChanged();
             UpdateCommands();
             if (panes) await Run(() => Read(Selected));
@@ -325,6 +324,7 @@ internal sealed partial class Workspace
     {
         bool mailboxChanged = !results.InMailbox(mail, accounts, AccountId);
         if (!results.Select(mail, accounts, AccountId, Query, reset)) return false;
+        draftReads.Cancel();
         endPositioning?.Invoke();
         archived = null;
         restoring = null;

@@ -41,6 +41,7 @@ internal sealed partial class Workspace
     private Task Compose(ComposeMode mode) => Compose(mode, false);
     private async Task Compose(ComposeMode mode, bool chooseSender)
     {
+        draftReads.Cancel();
         if (preparing || accounts.Length == 0) return;
         preparing = true;
         try

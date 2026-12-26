@@ -28,6 +28,7 @@ internal static class LibraryTests
         ("mail providers by address", "mailSettings", Providers),
         ("search matches in sample mail", "searchMatch", Matches),
         ("saved reply in sample mail", "beginReply", SavedReply),
+        ("open a draft in one conversation", "openThreadDraft", ThreadDrafts),
         ("undo discard and resume a reply in sample mail", "undoDiscard", UndoReply),
         // The field that arrived together with previews.
         ("draft previews in sample mail", "hasBcc", DraftPreviews),
@@ -204,6 +205,63 @@ internal static class LibraryTests
         await store.Mail.Discard("work", saved.Id);
         That(!await Marked(), "The discarded draft lost its mark");
         That(await Begin() is { Revision: 0 } next && next.Id != saved.Id && asked == 3 && warned.Count == 0, "A discarded reply does not come back");
+    }
+
+    private static async Task ThreadDrafts()
+    {
+        await using var store = await Store.Sample();
+        var mail = store.Mail;
+        var launch = new ThreadKey("work", "launch");
+        async Task Refused(ThreadKey key, DraftRow listed)
+        {
+            try { await mail.OpenThreadDraft(key, listed, requireSingle: false); }
+            catch (MailException e) when (e.Code is "unavailable" or "conflict") { return; }
+            throw new InvalidOperationException("The engine opened a draft outside the conversation or after queueing");
+        }
+        await mail.Save((await Reply(store, launch.ThreadId)) with { Body = "Elsewhere", Revision = 1 });
+        That(await mail.ThreadDrafts(Quote) is { Rows.Length: 0, More: false }, "Another conversation has no bearing on this one");
+
+        var file = new Attachment("terms.txt", "text/plain", Convert.ToBase64String("Terms"u8));
+        var saved = await mail.Save((await Reply(store)) with { Body = "Saved reply", Revision = 1, To = "kim@client.example",
+            Cc = "lee@client.example", Bcc = "archive@northwind.example", Attachments = [file] });
+        var sender = await mail.Identity(saved);
+        store.Engine.Clear();
+        var page = await mail.ThreadDrafts(Quote, 2);
+        var row = page.Rows.Single();
+        That(!page.More && row.Id == saved.Id && row is
+            { Preview: "", CcPreview: null, BccPreview: null, HasCc: true, HasBcc: true, HasAttachments: true },
+            "Only metadata for the saved reply");
+        var start = await mail.OpenThreadDraft(Quote, row, requireSingle: true);
+        That(start is { Resumed: true, RecipientsChanged: true, OtherReply: null }, "Review the recipients of the saved version");
+        That(start.ReplyContext == new ReplyContext(sender, true, "Saved reply"),
+            "Review shows the saved sender, comparison with the current message and saved text");
+        var opened = start.Draft;
+        That(store.Engine.Calls is [{ Op: "threadDraftRows" }, { Op: "openThreadDraft" }], "Opening reads only the listed draft");
+        var session = await DraftSession.Open(mail, opened, stored: true);
+        That(session.SavedInStore && session.Sender == sender && opened with { Attachments = saved.Attachments } == saved &&
+            opened.Attachments.SequenceEqual(saved.Attachments), "The editor keeps sender, recipients, files and revision");
+        await Refused(launch, row);
+
+        saved = await mail.Save(saved with { Revision = 2, Body = "Revised" }, saved.Revision);
+        await Fails("conflict", () => mail.OpenThreadDraft(Quote, row, requireSingle: true));
+        var other = await mail.Save((await Reply(store)) with { Body = "Second reply", Revision = 1 });
+        var first = await mail.ThreadDrafts(Quote, 1, includePreview: true);
+        var second = await mail.ThreadDrafts(Quote, 1, 1, includePreview: true);
+        That(first.More && !second.More && new[] { first.Rows.Single().Id, second.Rows.Single().Id }.ToHashSet().SetEquals([saved.Id, other.Id]) &&
+            first.Rows.Single().Preview.Length > 0, "Both drafts are visible across scoped pages");
+        var choice = new[] { first.Rows.Single(), second.Rows.Single() }.Single(r => r.Id == saved.Id);
+        That(choice.CcPreview == saved.Cc && choice.BccPreview == saved.Bcc && choice.Preview == "Revised",
+            "The chosen row identifies both copied addresses and the revised text");
+        await Fails("conflict", () => mail.OpenThreadDraft(Quote, choice, requireSingle: true));
+        var chosen = await mail.OpenThreadDraft(Quote, choice, requireSingle: false);
+        That(chosen.Draft.Body == "Revised" && chosen.ReplyContext == new ReplyContext(sender, true, choice.Preview),
+            "Only a picker selection opens one of multiple versions in a conversation");
+        await mail.Discard("work", other.Id, other.Revision);
+        var latest = (await mail.ThreadDrafts(Quote, 2)).Rows.Single();
+        var queued = await mail.Queue(saved, sender, saved.Revision);
+        await Refused(Quote, latest);
+        That((await mail.ThreadDrafts(Quote)).Rows.Length == 0 && (await mail.Outbox("work")).Single().DraftId == queued.DraftId,
+            "A pending send leaves the draft list");
     }
 
     private static async Task Original()

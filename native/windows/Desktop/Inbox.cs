@@ -442,6 +442,7 @@ internal sealed partial class Workspace
 
     private void Return()
     {
+        draftReads.Cancel();
         threads.Cancel();
         ShowDetail(false);
         // Returning from a reply can replace the original entry during the reload.

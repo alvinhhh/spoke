@@ -29,6 +29,9 @@ internal sealed partial class Workspace
 
     private async void Key(object sender, KeyRoutedEventArgs e)
     {
+        // Capture the gesture before it can request focus. Escape can start
+        // reloading the inbox in this very handler, before its first await.
+        windowInput++;
         if (dialog != null || closing || e.Handled || e.KeyStatus.WasKeyDown || !stage.Children.Contains(desk)) return;
         bool ctrl = Down(VirtualKey.Control), shift = Down(VirtualKey.Shift), alt = Down(VirtualKey.Menu);
         if (Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows)) return;
@@ -49,13 +52,17 @@ internal sealed partial class Workspace
             if (earlier?.Focus(FocusState.Keyboard) == true) { e.Handled = true; return; }
         }
         if (Shortcut(e.Key, ctrl, shift, alt) is not Func<Task> run) return;
+        draftReads.Cancel();
         e.Handled = true;
         await Run(run);
     }
 
     private async void MouseBack(object sender, PointerRoutedEventArgs e)
     {
-        if (dialog != null || closing || !stage.Children.Contains(desk) || !e.GetCurrentPoint(root).Properties.IsXButton1Pressed) return;
+        windowInput++;
+        if (dialog != null || closing || !stage.Children.Contains(desk)) return;
+        draftReads.Cancel();
+        if (!e.GetCurrentPoint(root).Properties.IsXButton1Pressed) return;
         if (StepBack() is not Func<Task> run) return;
         e.Handled = true;
         await Run(run);
@@ -204,6 +211,8 @@ internal sealed partial class Workspace
             if (composer.Account.Sample) commands.Insert(2, ("Ask a model…", "Ctrl+Shift+M", AskModel));
             commands.Insert(2, ("Read receipt and tracked image", "", Do(composer.ShowChoices)));
         }
+        else if (MailShown && DraftConversation(rows) != null)
+            commands.Insert(1, ("Open draft", "", OpenConversationDraft));
         commands.AddRange(Places.Select(p => ("Go to " + p.Name, "", (Func<Task>)(() => Go(p)))));
         var filter = Input("Find a command");
         var choices = new ListView { MaxHeight = 360 };

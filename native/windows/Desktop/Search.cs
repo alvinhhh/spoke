@@ -38,6 +38,7 @@ internal sealed partial class Workspace
         search.LostFocus += (_, _) => ShowGuideKeys(false);
         search.GotFocus += (_, e) =>
         {
+            draftReads.Cancel();
             ShowGuideKeys(true);
             if (e.OriginalSource is not TextBox box) return;
             results.CancelFocus();
@@ -117,6 +118,7 @@ internal sealed partial class Workspace
     // Results appear in the list, so a message, a draft on the page or the settings give way first.
     private async Task<bool> ShowSearch()
     {
+        draftReads.Cancel();
         if (!panes && !await Leave()) return false;
         LeaveConfirmation();
         if (!MailShown) await CloseSettings();

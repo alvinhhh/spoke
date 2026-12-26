@@ -190,6 +190,7 @@ private final class Desk: IdentityProviding, AccountEngine {
     func discardGoogleSession() { log.append(("discard", "")) }
 
     func extensionCall<Q: Encodable & Sendable, T: Decodable & Sendable>(_ command: Q, lane: MailEngine.Lane) async throws -> T {
+        if (command as? MailRequest)?.op == "loadMessage" { XCTAssertEqual(lane, .sync) }
         let answer = try await reply(to: command)
         try Task.checkCancellation()
         return try JSONDecoder().decode(T.self, from: JSONEncoder().encode(answer))
@@ -237,7 +238,7 @@ private final class Desk: IdentityProviding, AccountEngine {
         case "serverSettings":
             guard let settings = servers[detail] else { throw MailFailure(code: "wrongAccount") }
             return settings
-        case "sync", "backgroundSync", "syncStandard", "checkReplies":
+        case "sync", "backgroundSync", "syncStandard", "checkReplies", "loadMessage":
             guard !rejected.contains(detail), op != "syncStandard" || request["appPassword"] as? String == password else {
                 throw MailFailure(code: "unauthorized")
             }
@@ -890,6 +891,76 @@ final class AccountAccessTests: XCTestCase {
         let result = await code { try await access.sync(account, engine: desk) }
         XCTAssertEqual(result, "unauthorized")
         XCTAssertEqual(desk.requests("syncStandard"), [])
+    }
+
+    private func partial(_ account: MailAccount, revision: String = "001:a", id: String = "m2",
+                         folder: String = "inbox", labels: [String] = ["spoke:body-unavailable"]) -> MailMessage {
+        MailMessage(id: id, accountId: account.id, threadId: "t1", internetId: "", inReplyTo: "", references: [],
+                    from: "sender@example.test", senderName: "", subject: "", body: "Retained text", revision: revision,
+                    to: [], cc: [], at: 1, attachments: [], labels: labels, unread: false, starred: false, folder: folder)
+    }
+
+    func testManualDownloadsWaitForOnePageInTheirOwnAccount() {
+        let queues = MailNetworkQueues()
+        let work = queues.queue(for: MailRequest(op: "loadMessage", accountId: "work"))
+        for op in ["sync", "syncStandard", "remoteSearch", "backgroundSync", "checkReplies", "loadMessage"] {
+            XCTAssertTrue(work === queues.queue(for: MailRequest(op: op, accountId: "work")))
+            XCTAssertFalse(work === queues.queue(for: MailRequest(op: op, accountId: "personal")))
+        }
+        XCTAssertFalse(work === queues.queue(for: nil))
+        XCTAssertFalse(work === queues.queue(for: MailRequest(op: "connect", accountId: "work")))
+    }
+
+    func testLoadMessageRequiresAnIncompleteDeliveredMessageFromItsOwnMailbox() throws {
+        let account = try XCTUnwrap(Desk.people["ana"])
+        XCTAssertNil(MessageLoad(partial(sample), account: sample))
+        XCTAssertNil(MessageLoad(partial(sample), account: account))
+        XCTAssertNil(MessageLoad(partial(account, folder: "drafts"), account: account))
+        XCTAssertNil(MessageLoad(partial(account, labels: []), account: account))
+        XCTAssertNil(MessageLoad(partial(account, revision: ""), account: account))
+        XCTAssertNil(MessageLoad(partial(account, id: "  "), account: account))
+        XCTAssertNotEqual(MessageLoad(partial(account), account: account),
+                          MessageLoad(partial(account, revision: "001:b"), account: account))
+    }
+
+    func testLoadMessageUsesOnlyTheSelectedMessageAndDoesNotRetry() async throws {
+        let access = try launch()
+        let account = try await signIn(access, "ana")
+        _ = try await signIn(access, "ben")
+        let target = try XCTUnwrap(MessageLoad(partial(account), account: account))
+        let stale = await code { try await access.loadMessage(target, engine: desk, isCurrent: { false }) }
+        XCTAssertEqual(stale, "cancelled")
+        XCTAssertTrue(desk.requests("loadMessage").isEmpty)
+        let result = try await access.loadMessage(target, engine: desk)
+        XCTAssertEqual(result.changed, 1)
+        XCTAssertEqual(desk.requests("loadMessage"), [["op": "loadMessage", "accountId": account.id, "threadId": "t1",
+                                                       "messageId": "m2", "messageRevision": "001:a", "token": "ana.1"]])
+        desk.rejected = ["ana.1"]
+        let denied = await code { try await access.loadMessage(target, engine: desk) }
+        XCTAssertEqual(denied, "unauthorized")
+        XCTAssertEqual(desk.requests("loadMessage").count, 2)
+        XCTAssertTrue(desk.calls("renew").isEmpty)
+        XCTAssertTrue(desk.calls("sync").isEmpty)
+        XCTAssertTrue(desk.calls("checkReplies").isEmpty)
+    }
+
+    func testLoadMessagePreservesEmptyServerRevisionsAndChecksTheSavedServer() async throws {
+        let access = try launch()
+        var pop = server
+        (pop.provider, pop.incomingPort) = (.pop3, 995)
+        for settings in [server, pop] {
+            let account = try await connect(access, settings)
+            let target = try XCTUnwrap(MessageLoad(partial(account, revision: ""), account: account))
+            _ = try await access.loadMessage(target, engine: desk)
+            XCTAssertEqual(desk.requests("loadMessage").last,
+                           ["op": "loadMessage", "accountId": account.id, "threadId": "t1",
+                            "messageId": "m2", "messageRevision": "", "appPassword": "app-password"])
+            desk.servers[account.id]?.incomingHost = "other.example.test"
+            let denied = await code { try await access.loadMessage(target, engine: desk) }
+            XCTAssertEqual(denied, "unauthorized")
+        }
+        XCTAssertEqual(desk.requests("loadMessage").count, 2)
+        XCTAssertTrue(desk.calls("syncStandard").isEmpty)
     }
 
     func testAServerPasswordIsSentOnlyWithItsOwnRequests() async throws {

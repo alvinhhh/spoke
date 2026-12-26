@@ -18,6 +18,26 @@ private final class Cancellation: @unchecked Sendable {
     func cancel() { lock.withLock { flag = true } }
 }
 
+/// Order work on the same mailbox between sync pages. A slow request in
+/// one account must not delay searches and reader actions in another.
+final class MailNetworkQueues: @unchecked Sendable {
+    private let root = DispatchQueue(label: "org.spoke.refresh", qos: .utility, attributes: .concurrent)
+    private let lock = NSLock()
+    private var mailboxes: [String: DispatchQueue] = [:]
+
+    func queue(for command: MailRequest?) -> DispatchQueue {
+        guard let command, let id = command.accountId,
+              ["sync", "syncStandard", "backgroundSync", "checkReplies", "remoteSearch", "loadMessage"].contains(command.op)
+        else { return root }
+        return lock.withLock {
+            if let queue = mailboxes[id] { return queue }
+            let queue = DispatchQueue(label: "org.spoke.mailbox", target: root)
+            mailboxes[id] = queue
+            return queue
+        }
+    }
+}
+
 /// All native calls and JSON conversion run on bounded worker queues. The engine
 /// stays alive until the last outstanding continuation has returned.
 final class MailEngine: @unchecked Sendable {
@@ -29,7 +49,7 @@ final class MailEngine: @unchecked Sendable {
     private let pages = DispatchQueue(label: "org.spoke.list", qos: .userInitiated)
     private let conversations = DispatchQueue(label: "org.spoke.thread", qos: .userInitiated)
     private let writes = DispatchQueue(label: "org.spoke.edit", qos: .userInitiated)
-    private let network = DispatchQueue(label: "org.spoke.refresh", qos: .utility, attributes: .concurrent)
+    private let network = MailNetworkQueues()
     private let lock = NSLock()
     private var next: UInt64 = 1
 
@@ -128,7 +148,7 @@ final class MailEngine: @unchecked Sendable {
             default: queue = reads
             }
         case .write: queue = writes
-        case .sync: queue = network
+        case .sync: queue = network.queue(for: command as? MailRequest)
         }
         let requestId = lock.withLock { let id = next; next &+= 1; return id }
         let token = Cancellation()

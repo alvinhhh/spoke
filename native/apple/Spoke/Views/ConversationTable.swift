@@ -53,22 +53,52 @@ struct CoverageNotice: View {
     @Environment(Workspace.self) private var model
     var body: some View {
         let warning = model.visibleSyncIssue
-        if warning != nil || model.offline || model.remoteLimited || model.incomplete {
+        if let message = warning ?? coverageMessage {
             HStack(spacing: 8) {
                 Image(systemName: model.offline ? "wifi.slash" : "arrow.triangle.2.circlepath")
-                Text(warning ?? (model.offline ? "Offline. Showing cached mail." :
-                     model.providerSearch == .interrupted ? "Online search didn’t finish." :
-                     model.remoteLimited ? "More results may be available online." : "Syncing older mail. Results may be incomplete."))
+                    .accessibilityHidden(true)
+                Text(message)
                 Spacer()
                 if warning != nil { Button("Accounts") { model.sheet = .options }.buttonStyle(.borderless) }
-                else if !model.offline && model.providerSearch == .interrupted {
-                    Button("Try again") { model.remoteSearch() }.buttonStyle(.borderless)
-                        .accessibilityLabel("Retry online search")
-                }
             }
             .font(.callout).foregroundStyle(MailColor.secondary)
             .padding(.horizontal, 22).padding(.vertical, 9)
         }
+        let controls = model.onlineControls
+        if model.providerSearch == .searching || !controls.isEmpty {
+            HStack(spacing: 16) {
+                if controls.isEmpty {
+                    Text("Searching online…").foregroundStyle(MailColor.secondary)
+                }
+                ForEach(controls, id: \.self) { action in
+                    let more = action == .more
+                    let busy = model.activeOnlineControl == action
+                    let retry = controls.contains(.more) ? "Retry" : "Retry online search"
+                    Button { model.remoteSearch(more: more) } label: {
+                        Text(busy ? "Searching online…" : more ? "Find more online" : retry).touchTarget()
+                    }
+                    .accessibilityLabel(busy ? "Searching online…" : more ? "Find more online" : "Retry online search")
+                    .accessibilityIdentifier(more ? "mail.findMoreOnline" : "mail.retryOnlineSearch")
+                    .disabled(model.providerSearch == .searching && !busy)
+                }
+            }
+            .buttonStyle(.borderless).font(.callout)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 22)
+            #if os(macOS)
+            .padding(.vertical, 7)
+            #else
+            .frame(minHeight: 44)
+            #endif
+        }
+    }
+
+    private var coverageMessage: String? {
+        if model.offline { return "Offline. Showing cached mail." }
+        if model.providerSearch == .searching || model.providerSearch == .interrupted || model.hasMoreOnline { return nil }
+        if model.onlineSearchLimited { return "The provider limited this search." }
+        if model.remoteLimited || (model.incomplete && !model.query.isEmpty) { return "Results may be incomplete." }
+        return model.incomplete ? "Syncing older mail. Results may be incomplete." : nil
     }
 }
 
@@ -130,7 +160,7 @@ struct ConversationTable: View {
         VStack(spacing: 0) {
             CoverageNotice()
             if model.rows.isEmpty && !model.fetching {
-                Text(model.query.isEmpty ? "No conversations" : "No local matches")
+                Text(model.emptyListTitle)
                     .font(.title3).foregroundStyle(MailColor.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {

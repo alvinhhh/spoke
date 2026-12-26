@@ -4,10 +4,13 @@ import Foundation
 struct SearchMatch: Codable, Hashable, Sendable, CustomStringConvertible {
     enum Field: String, Codable, Sendable {
         case body, subject, sender, recipients, filename
+        /// The mail service found this message, but its body isn't available here.
+        /// The text is a status to show as is, never an excerpt.
+        case provider
 
         var label: String {
             switch self {
-            case .body: ""
+            case .body, .provider: ""
             case .subject: "Subject"
             case .sender: "From"
             case .recipients: "Recipient"
@@ -29,7 +32,9 @@ struct SearchMatch: Codable, Hashable, Sendable, CustomStringConvertible {
     var bodyRange: Hit? = nil
     var description: String { "SearchMatch(<redacted>)" }
 
-    var hasContext: Bool { earlier || folder != "inbox" || !highlights.isEmpty }
+    var hasContext: Bool {
+        earlier || folder != "inbox" || !highlights.isEmpty || (field == .provider && !text.isEmpty)
+    }
     private var date: Date { Date(timeIntervalSince1970: Double(at)) }
 
     private var place: String {
@@ -62,12 +67,15 @@ struct SearchMatch: Codable, Hashable, Sendable, CustomStringConvertible {
     var spoken: String {
         let location = folder == "drafts" ? "Match in a draft" :
             earlier ? "Match in earlier message, " + date.formatted() : "Match in latest message"
-        return [location, folder == "drafts" ? "" : place, field.label, text]
+        // Pause between the parts of a status instead of reading the separator.
+        let passage = field == .provider ? text.replacingOccurrences(of: " · ", with: ", ") : text
+        return [location, folder == "drafts" ? "" : place, field.label, passage]
             .filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     /// A corrupted highlight must never split a surrogate pair or hide the text.
     var ranges: [NSRange] {
+        guard field != .provider else { return [] }
         let value = text as NSString
         let count = value.length
         func boundary(_ position: Int) -> Bool {

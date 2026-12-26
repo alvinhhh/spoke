@@ -125,12 +125,20 @@ struct MailRow: Codable, Hashable, Identifiable, Sendable {
         if searchMatch?.earlier == true { return "Reply to latest" }
         return hasDraft == true ? "Reply or resume draft" : "Reply"
     }
+    var replyAllLabel: String { searchMatch?.earlier == true ? "Reply all to latest" : "Reply all" }
+    var forwardLabel: String { searchMatch?.earlier == true ? "Forward latest" : "Forward" }
     var id: MailKey { MailKey(accountId: accountId, threadId: threadId) }
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
 }
 
 struct BodyRun: Codable, Equatable, Sendable {
     let start, length, style: Int
+}
+
+/// A web address found by the mail parser. Offsets count UTF-16 units in the original body.
+struct MessageLink: Codable, Equatable, Sendable {
+    let start, length: Int
+    let host, url: String
 }
 
 struct AttachmentPreview: Decodable, Sendable, CustomStringConvertible {
@@ -185,12 +193,44 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     }
 
     var bodyRuns: [BodyRun]? = nil
+    var webLinks: [MessageLink]? = nil
     var remoteImages: Int? = nil
     var suspectedTrackers: Int? = nil
     var receiptRequested: Bool? = nil
     let folder: String
     var sender: String { senderName.isEmpty ? from : senderName }
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
+}
+
+struct MessageLoad: Equatable, Sendable {
+    let account: MailAccount
+    let key: MailKey
+    let messageId, revision: String
+
+    init?(_ message: MailMessage, account: MailAccount) {
+        guard !account.sample, message.accountId == account.id, message.folder != "drafts",
+              message.labels.contains("spoke:body-unavailable"),
+              [account.id, message.threadId, message.id].allSatisfy({
+                  !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              }),
+              (account.provider.isStandard && message.revision.isEmpty) ||
+                !message.revision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        self.account = account
+        key = MailKey(accountId: account.id, threadId: message.threadId)
+        messageId = message.id
+        revision = message.revision
+    }
+
+    static func failure(_ error: Error) -> String {
+        guard let failure = error as? MailFailure else { return "Couldn’t load this message. Try again." }
+        switch failure.code {
+        case "conflict", "invalid": return "This message changed. Reopen the conversation."
+        case "unavailable": return "This message is unavailable or too large to load."
+        case "rateLimited": return "The mail provider is busy. Try again later."
+        case "unauthorized": return "Sign in again in Settings to load this message."
+        default: return failure.localizedDescription
+        }
+    }
 }
 
 struct MailPage: Decodable, Sendable {
@@ -333,6 +373,7 @@ struct ProviderResult: Decodable, Sendable {
     let more: Bool
     let changed: Int
     let incomplete: Bool?
+    var limited: Bool?
     var outgoingError: String?
 }
 struct AuthorizationStart: Decodable, Sendable { let url: URL; let session: String }
@@ -420,6 +461,7 @@ struct MailAction: Encodable, Sendable {
 struct MailRequest: Encodable, Sendable {
     let op: String
     var accountId, threadId, messageId, draftId: String?
+    var messageRevision: String?
     var view: MailView?
     var query: String?
     var index, limit, offset: Int?

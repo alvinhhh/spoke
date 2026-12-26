@@ -191,34 +191,36 @@ final class AccountAccess {
     }
 
     func sync(_ account: MailAccount, background: Bool = false, engine: any AccountEngine) async throws -> ProviderResult {
-        try await update(account, background ? .background : .foreground, engine)
+        let request = account.provider.isStandard
+            ? MailRequest(op: "syncStandard", accountId: account.id, background: background)
+            : MailRequest(op: background ? "backgroundSync" : "sync", accountId: account.id)
+        return try await update(account, request, engine)
     }
 
     /// An alert may refresh incoming mail. It cannot release an outgoing message.
     func checkReplies(_ account: MailAccount, engine: any AccountEngine) async throws -> ProviderResult {
-        try await update(account, .receiveOnly, engine)
+        try await update(account, MailRequest(op: "checkReplies", accountId: account.id), engine)
     }
 
-    private enum Update { case foreground, background, receiveOnly }
-    private func update(_ account: MailAccount, _ mode: Update, _ engine: any AccountEngine) async throws -> ProviderResult {
+    func loadMessage(_ target: MessageLoad, engine: any AccountEngine,
+                     isCurrent: @MainActor () -> Bool = { true }) async throws -> ProviderResult {
+        let request = MailRequest(op: "loadMessage", accountId: target.key.accountId, threadId: target.key.threadId,
+                                  messageId: target.messageId, messageRevision: target.revision)
+        return try await update(target.account, request, engine, isCurrent: isCurrent)
+    }
+
+    private func update(_ account: MailAccount, _ command: MailRequest, _ engine: any AccountEngine,
+                        isCurrent: @MainActor () -> Bool = { true }) async throws -> ProviderResult {
+        var request = command
         if account.provider.isStandard {
-            let secret = try await password(for: account, engine)
-            let request = mode == .receiveOnly
-                ? MailRequest(op: "checkReplies", accountId: account.id, appPassword: secret)
-                : MailRequest(op: "syncStandard", accountId: account.id, appPassword: secret, background: mode == .background)
-            return try await engine.extensionCall(request, lane: .sync)
+            request.appPassword = try await password(for: account, engine)
+        } else {
+            request.token = try await access(account, engine: engine)
         }
-        let token = try await access(account, engine: engine)
+        guard isCurrent() else { throw CancellationError() }
         do {
-            let op: String
-            switch mode {
-            case .receiveOnly: op = "checkReplies"
-            case .background: op = "backgroundSync"
-            case .foreground: op = "sync"
-            }
-            let request = MailRequest(op: op, accountId: account.id, token: token)
             return try await engine.extensionCall(request, lane: .sync)
-        } catch let error as MailFailure where error.code == "unauthorized" {
+        } catch let error as MailFailure where error.code == "unauthorized" && !account.provider.isStandard {
             invalidate(account.id)
             throw error
         }

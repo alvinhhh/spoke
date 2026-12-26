@@ -1008,6 +1008,7 @@ struct ComposeHost: View {
                 #endif
         }
         .disabled(session.busy)
+        .environment(\.composeAccountColor, account.color)
         .environment(\.composeDelivery, ComposeDelivery(
             summary: selection?.description ?? "Delivery options",
             enabled: selection?.pixel == true || selection?.receipt == true,

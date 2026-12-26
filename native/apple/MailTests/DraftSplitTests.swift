@@ -361,5 +361,6 @@ final class ComposerPresentationTests: XCTestCase {
         XCTAssertEqual(Set(shortcuts).count, shortcuts.count)
         XCTAssertEqual(ComposerCommand.send.shortcutText, "⌘↩")
         XCTAssertEqual(ComposerCommand.acceptSuggestion.shortcutText, "⌥⌘U")
+        XCTAssertEqual(ComposerCommand.close.shortcutText, "esc", "Shown beside the close button on a Mac")
     }
 }

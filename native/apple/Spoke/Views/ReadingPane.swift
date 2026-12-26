@@ -258,7 +258,9 @@ struct ReadingPane: View {
                         }
                         #endif
                         let back = jump(from: latest, arrival: arrival, visible: visible, scroll: scroll)
-                        MessageCard(record: latest, latestInReader: true, identifyLatest: match != nil && back == nil,
+                        MessageCard(record: latest, latestInReader: true, reviewsLinks: true,
+                                    loadTarget: model.messageLoad(for: latest),
+                                    identifyLatest: match != nil && back == nil,
                                     searchHit: row.searchMatch?.bodyHit(in: latest, for: row.id), onward: back)
                             .padding(.top, visible.count > 1 ? 12 : 20)
                             .background(model.sourceID == latest.id ? MailColor.selected : .clear)
@@ -374,7 +376,8 @@ struct ReadingPane: View {
     private func earlier(_ message: MailMessage, hit: NSRange?, onward: SearchJump?) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if history.expanded.contains(message.id) {
-                MessageCard(record: message, searchHit: hit, onward: onward, collapse: {
+                MessageCard(record: message, reviewsLinks: true, loadTarget: model.messageLoad(for: message),
+                            searchHit: hit, onward: onward, collapse: {
                     history.expanded.remove(message.id)
                 }).padding(.vertical, 12)
             } else {
@@ -591,9 +594,9 @@ struct ReplyTools: View {
             .disabled(disabled).opacity(disabled ? 0.45 : 1)
         let others = HStack(spacing: 6) {
             if showAll {
-                action("Reply all", icon: "arrowshape.turn.up.left.2", id: "replyAll") { model.compose(.replyAll) }
+                action(row.replyAllLabel, icon: "arrowshape.turn.up.left.2", id: "replyAll") { model.compose(.replyAll) }
             }
-            action("Forward", icon: "arrowshape.turn.up.right", id: "forward") { model.compose(.forward) }
+            action(row.forwardLabel, icon: "arrowshape.turn.up.right", id: "forward") { model.compose(.forward) }
         }
         .labelStyle(.iconOnly).font(.body)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -679,10 +682,10 @@ struct ReplyTools: View {
                 model.compose(.reply)
             }
             if !directReplyOnly(latest, account: account) {
-                action("Reply all", icon: "arrowshape.turn.up.left.2", id: "replyAll") { model.compose(.replyAll) }
+                action(row.replyAllLabel, icon: "arrowshape.turn.up.left.2", id: "replyAll") { model.compose(.replyAll) }
             }
             if !besideList {
-                action(row.searchMatch?.earlier == true ? "Forward latest" : "Forward",
+                action(row.forwardLabel,
                        icon: "arrowshape.turn.up.right", id: "forward") { model.compose(.forward) }
             }
         }
@@ -710,9 +713,7 @@ struct ReplyTools: View {
             #endif
         }
         .accessibilityIdentifier(id).accessibilityLabel(title)
-        #if os(iOS)
-        .accessibilityValue(row.searchMatch?.earlier == true ? "Latest message" : "")
-        #else
+        #if os(macOS)
         .accessibilityValue(model.accounts.first(where: { $0.id == row.accountId })?.email ?? "")
         #endif
     }
@@ -802,6 +803,8 @@ struct MessageCard: View {
     let record: MailMessage
     var showsAttachments = true
     var latestInReader = false
+    var reviewsLinks = false
+    var loadTarget: MessageLoad? = nil
     var identifyLatest = false
     var identifyEarlier = false
     var replyTarget = false
@@ -993,7 +996,12 @@ struct MessageCard: View {
                 }.font(.callout).foregroundStyle(MailColor.secondary).textSelection(.enabled)
             }
             if record.labels.contains("spoke:body-unavailable") {
-                Text("Message body unavailable. Refresh to try again.").foregroundStyle(MailColor.secondary)
+                if let loadTarget {
+                    MessageLoadControl(target: loadTarget, hasText: !record.body.isEmpty)
+                } else {
+                    Text(record.body.isEmpty ? "Message body unavailable." : "Partial message.")
+                        .font(.callout).foregroundStyle(MailColor.secondary)
+                }
             }
             if (record.suspectedTrackers ?? 0) > 0 {
                 Label("Possible tracking image blocked", systemImage: "eye.slash")
@@ -1016,6 +1024,10 @@ struct MessageCard: View {
                     }
                 }
                 #endif
+            if reviewsLinks {
+                let destinations = LinkDestination.all(in: record)
+                if !destinations.isEmpty { MessageLinks(record: record, destinations: destinations) }
+            }
             if showsAttachments, !record.attachments.isEmpty {
                 MessageAttachments(record: record)
             }
@@ -1024,6 +1036,36 @@ struct MessageCard: View {
                 Text(visibleLabels.joined(separator: "  ·  ")).font(.caption).foregroundStyle(MailColor.secondary)
             }
         }
+    }
+}
+
+private struct MessageLoadControl: View {
+    @Environment(Workspace.self) private var model
+    let target: MessageLoad
+    let hasText: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let issue = model.messageLoadIssue, issue.target == target {
+                Text(verbatim: issue.text).foregroundStyle(MailColor.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if hasText {
+                Text("Partial message.").foregroundStyle(MailColor.secondary)
+            }
+            Button { model.loadMessage(target) } label: {
+                HStack(spacing: 8) {
+                    if model.loadingMessage == target {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        Text("Loading message…").foregroundStyle(MailColor.secondary)
+                    } else {
+                        Text("Load message").fontWeight(.medium).foregroundStyle(ComposerStyle.accent)
+                    }
+                }.touchTarget().contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.loadingMessage != nil)
+            .accessibilityIdentifier("reader.loadMessage." + target.messageId)
+        }.font(.callout)
     }
 }
 

@@ -15,6 +15,19 @@ final class InlineAddressSummaryTests: XCTestCase {
         ReplyRecipients(draft).sharesLine(with: sender)
     }
 
+    #if os(macOS)
+    @MainActor func testShortWindowKeepsBothTheMessageAndReplyInView() {
+        for height: CGFloat in [540, 570, 640, 800, 1100, 1250] {
+            let editor = ConversationReply.editorHeight(in: height, comparing: false)
+            let comparing = ConversationReply.editorHeight(in: height, comparing: true)
+            XCTAssertGreaterThanOrEqual(height - editor, 256)
+            XCTAssertLessThanOrEqual(comparing, editor)
+            XCTAssertGreaterThanOrEqual(comparing, 284)
+            XCTAssertLessThanOrEqual(editor, 550)
+        }
+    }
+    #endif
+
     func testOnePersonAndAPlainSenderShareALine() {
         XCTAssertTrue(sharesLine(reply(), work))
         let named = reply(to: "Maya Patel <maya@paper.example>")

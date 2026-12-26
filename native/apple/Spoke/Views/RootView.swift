@@ -317,21 +317,24 @@ struct Sidebar: View {
     @AppStorage("showGroups") var groups = false
     @AppStorage("showBoxes") var boxes = true
     var isModal = false
+    var includesAccounts = true
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 3) {
-                    DisclosureGroup(isExpanded: $boxes) {
-                        nav("All accounts", icon: "square.stack", selected: model.accountId == nil) {
-                            choose(.inbox, nil)
-                        }
-                        ForEach(model.accounts) { a in
-                            line(selected: model.accountId == a.id, action: { choose(.inbox, a.id) }) {
-                                HStack { AccountMark(account: a); Spacer() }
+                    if includesAccounts {
+                        DisclosureGroup(isExpanded: $boxes) {
+                            nav("All accounts", icon: "square.stack", selected: model.accountId == nil) {
+                                choose(.inbox, nil)
                             }
-                        }
-                    } label: { header("Accounts") }
-                    .padding(.bottom, 8)
+                            ForEach(model.accounts) { a in
+                                line(selected: model.accountId == a.id, action: { choose(.inbox, a.id) }) {
+                                    HStack { AccountMark(account: a); Spacer() }
+                                }
+                            }
+                        } label: { header("Accounts") }
+                        .padding(.bottom, 8)
+                    }
                     header("Mail").padding(.bottom, 4)
                     ForEach([MailView.inbox, .starred, .snoozed, .reminders]) { item in location(item) }
                     nav("Drafts", icon: "doc", count: model.drafts.count) { model.sheet = .drafts }

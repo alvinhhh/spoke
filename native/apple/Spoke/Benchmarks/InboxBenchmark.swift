@@ -140,7 +140,8 @@ final class InboxBenchmark {
     }
     private enum Issue: Error {
         case invalidWindow, debugBuild, appFailure, wrongPage
-        case timeout, missingRow, wrongMessage, noChange, missingTiming, invalidFixture, loadStopped
+        case timeout, missingRow, wrongMessage, noChange, invalidFixture, loadStopped
+        case invalidEngineTime, missingTimedCall(String), invalidFrameOrder
     }
 
     private let args = ProcessInfo.processInfo.arguments
@@ -177,7 +178,7 @@ final class InboxBenchmark {
     private func check(_ model: Workspace) throws {
         guard !loadError else { throw Issue.loadStopped }
         guard model.failure == nil else { throw Issue.appFailure }
-        guard BenchmarkTiming.valid else { throw Issue.missingTiming }
+        guard BenchmarkTiming.valid else { throw Issue.invalidEngineTime }
     }
 
     private func measure(_ model: Workspace, _ name: String, target: Goal,
@@ -225,7 +226,7 @@ final class InboxBenchmark {
         var cursor = dispatched
         for op in required {
             guard let call = owned.first(where: { $0.op == op && $0.beginNs >= cursor }) else {
-                throw Issue.missingTiming
+                throw Issue.missingTimedCall(op)
             }
             if op == "list", call.limit != (name.hasSuffix(".paged") ? 200 : 60) || call.offset != 0 {
                 throw Issue.wrongPage
@@ -233,7 +234,7 @@ final class InboxBenchmark {
             cursor = call.endNs
         }
         guard start <= dispatched, dispatched <= frame.draw, frame.draw <= frame.callback,
-              frame.callback <= frame.target, frame.refresh > 0 else { throw Issue.missingTiming }
+              frame.callback <= frame.target, frame.refresh > 0 else { throw Issue.invalidFrameOrder }
         samples.append(Sample(name: name, serial: id, trial: trial, startNs: start,
                               dispatchNs: dispatched - start, drawNs: frame.draw - start,
                               callbackNs: frame.callback - start, visibleNs: frame.target - start,

@@ -17,7 +17,10 @@ struct ConversationReply: View {
     static func editorHeight(in height: CGFloat, comparing: Bool) -> CGFloat {
         // Leave the corrected lines visible as well as the previous quote
         // when opening the history in a short reply.
-        min(height, max(332, min(550, floor(height * (comparing ? 0.41 : 0.5)))))
+        let preferred = floor(height * (comparing ? 0.41 : 0.5))
+        // At the minimum window height keep about 260 points for the
+        // question above the draft. Longer originals scroll independently.
+        return min(height, max(284, min(550, preferred)))
     }
 
     var body: some View {

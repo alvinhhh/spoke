@@ -197,6 +197,7 @@ struct ConversationLine {
         private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         private static let metadataFont = NSFont.systemFont(ofSize: 12, weight: .regular)
         private static let previewFont = NSFont.systemFont(ofSize: 12.5)
+        private static let statusFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         private static let subject = NSFont.systemFont(ofSize: 13.5)
         private static let medium = NSFont.systemFont(ofSize: 13.5, weight: .medium)
         private static let strong = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
@@ -239,7 +240,10 @@ struct ConversationLine {
             let label = NSMutableAttributedString(string: prefix, attributes: [
                 .font: Self.previewFont, .foregroundColor: Self.read
             ])
-            let body = NSMutableAttributedString(string: match.text, attributes: Self.previewStyle)
+            // A status remains distinct even when the two text colors converge.
+            let style: [NSAttributedString.Key: Any] = match.field == .provider
+                ? [.font: Self.statusFont, .foregroundColor: Self.read] : Self.previewStyle
+            let body = NSMutableAttributedString(string: match.text, attributes: style)
             let ranges = match.ranges
             for range in ranges {
                 body.setAttributes([

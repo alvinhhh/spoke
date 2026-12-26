@@ -16,7 +16,10 @@ final class Workspace {
     var engine: MailEngine? {
         didSet {
             if engine !== oldValue {
+                resetOnlineSearch()
                 invalidateDraftVisit()
+                messageTask?.cancel()
+                messageLoadIssue = nil
                 observedChanges = 0
                 discardGeneration &+= 1
                 clearDiscardNotice()
@@ -29,9 +32,18 @@ final class Workspace {
     private(set) var alerts: ReminderAlerts?
     var accounts: [MailAccount] = [] {
         didSet {
+            if accounts != oldValue, !onlinePages.isEmpty {
+                remoteTask?.cancel()
+                onlineRequest = nil
+                let eligible = onlineAccounts
+                onlinePages = onlinePages.filter { eligible.contains($0.key) }
+                for account in eligible where onlinePages[account] == nil { onlinePages[account] = OnlinePage() }
+            }
             if let id = selection?.accountId,
                accounts.first(where: { $0.id == id }) != oldValue.first(where: { $0.id == id }) {
                 invalidateDraftVisit()
+                messageTask?.cancel()
+                messageLoadIssue = nil
             }
             if let session = editor, oldValue.contains(session.account), !accounts.contains(session.account) {
                 discardGeneration &+= 1
@@ -46,18 +58,23 @@ final class Workspace {
     var accountId: String? {
         didSet {
             guard accountId != oldValue else { return }
+            resetOnlineSearch()
             invalidateDraftVisit()
             discardGeneration &+= 1
             clearDiscardNotice()
             forgetDiscards { !$0.discardRequested }
         }
     }
-    var folder: MailView = .inbox
+    var folder: MailView = .inbox {
+        didSet { if folder != oldValue { resetOnlineSearch() } }
+    }
     #if SPOKE_BENCHMARK
     var benchmarkVictim: MailKey?
     #endif
     var rows: [MailRow] = [] { didSet { updateSelectedRow() } }
-    var query = ""
+    var query = "" {
+        didSet { if query != oldValue { resetOnlineSearch() } }
+    }
     var more = false
     var incomplete = false
     var offline = false
@@ -77,6 +94,8 @@ final class Workspace {
             refreshAfterRead = nil
             updateSelectedRow()
             threadFailure = nil
+            messageTask?.cancel()
+            messageLoadIssue = nil
             replyReview = nil
             if pendingMode != .new && sheet == .chooseFrom { sheet = nil }
         }
@@ -84,6 +103,8 @@ final class Workspace {
     var marked = Set<MailKey>()
     var messages: [MailMessage] = []
     private(set) var threadFailure: String?
+    private(set) var loadingMessage: MessageLoad?
+    private(set) var messageLoadIssue: (target: MessageLoad, text: String)?
     var editor: EditorSession? {
         didSet { if editor !== oldValue { invalidateDraftVisit() } }
     }
@@ -160,8 +181,51 @@ final class Workspace {
     var syncing = false
     var ticking = false
     enum ProviderSearch { case idle, searching, partial, interrupted }
-    private(set) var providerSearch: ProviderSearch = .idle
+    private struct OnlinePage {
+        enum Next { case retry, more, done }
+        var next = Next.retry
+        var limited = false
+        var incomplete = false
+    }
+    private var onlinePages = [MailAccount: OnlinePage]()
+    enum SearchControl: Hashable { case more, retry }
+    private struct OnlineRequest {
+        let controls: [SearchControl]
+        let active: SearchControl?
+    }
+    private var onlineRequest: OnlineRequest?
+    private var searchingOnline: Bool { onlineRequest != nil }
+    var onlineControls: [SearchControl] {
+        // Preserve the same controls through all per-account state changes.
+        if let onlineRequest { return onlineRequest.controls }
+        var result = [SearchControl]()
+        if hasMoreOnline { result.append(.more) }
+        if providerSearch == .interrupted { result.append(.retry) }
+        return result
+    }
+    var activeOnlineControl: SearchControl? { onlineRequest?.active }
+    private var onlineAccounts: [MailAccount] {
+        accounts.filter { !$0.sample && !$0.provider.isStandard && (accountId == nil || accountId == $0.id) }
+    }
+    var hasMoreOnline: Bool { onlinePages.values.contains { $0.next == .more } }
+    var onlineSearchLimited: Bool { onlinePages.values.contains { $0.limited } }
+    var providerSearch: ProviderSearch {
+        if searchingOnline { return .searching }
+        if onlinePages.values.contains(where: { $0.next == .retry }) { return .interrupted }
+        // The list can clear a provisional hit after a manual body download
+        // or sync. A provider limit, in contrast, survives that refresh.
+        if hasMoreOnline || onlineSearchLimited || (incomplete && onlinePages.values.contains(where: { $0.incomplete })) {
+            return .partial
+        }
+        return .idle
+    }
     var remoteLimited: Bool { providerSearch == .partial || providerSearch == .interrupted }
+    var searchCoverageIncomplete: Bool { incomplete || offline || providerSearch != .idle }
+    var emptyListTitle: String {
+        if query.isEmpty { return "No conversations" }
+        if onlinePages.isEmpty { return "No local matches" }
+        return searchCoverageIncomplete ? "No matches on this device" : "No matches"
+    }
     var snoozeKeys = [MailKey]()
     var selecting = false
     var drafts: [MailDraftRow] = []
@@ -375,6 +439,7 @@ final class Workspace {
     @ObservationIgnored private var readerDelay: Task<Void, Never>?
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var remoteTask: Task<Void, Never>?
+    @ObservationIgnored private var messageTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var sequence = 0
     @ObservationIgnored private var messageGeneration = 0
@@ -533,8 +598,8 @@ final class Workspace {
     // Removal and address changes can fail (for example, if a draft was
     // saved in the meantime). Keep the search and its retry action in that case.
     func stopAccountWork() async {
-        if providerSearch == .searching { providerSearch = .interrupted }
-        let running = [remoteTask, syncTask]
+        onlineRequest = nil
+        let running = [remoteTask, syncTask, messageTask]
         for task in running { task?.cancel() }
         for task in running { await task?.value }
     }
@@ -590,6 +655,21 @@ final class Workspace {
         if let cleanupFailure { throw cleanupFailure }
     }
 
+    #if os(macOS)
+    var canChooseAccount: Bool {
+        connected && !working && editor == nil && sheet == nil && failure == nil
+            && !removingAccount && !changingAddress && !signingIn && !loading
+    }
+
+    func chooseAccount(_ id: String?) {
+        guard canChooseAccount, id != accountId,
+              id == nil || accounts.contains(where: { $0.id == id }) else { return }
+        // Keep the folder. A search submitted in one account must not be
+        // repeated against a new provider as a side effect of switching.
+        navigate(folder, account: id)
+    }
+    #endif
+
     func navigate(_ view: MailView, account: String?, search: String = "") {
         scopeGeneration &+= 1
         pendingEnd = nil
@@ -616,7 +696,7 @@ final class Workspace {
         folder = view
         accountId = account
         query = search
-        providerSearch = .idle
+        resetOnlineSearch()
         selecting = false
         selection = nil
         marked.removeAll()
@@ -625,7 +705,6 @@ final class Workspace {
         mobileThread = false
         readerPresented = false
         summary = nil
-        remoteTask?.cancel()
         threadTask?.cancel()
         reload(searchChange: !search.isEmpty)
         Task { try? await loadSideLists() }
@@ -653,14 +732,12 @@ final class Workspace {
         mobileThread = false
         preparationTask?.cancel()
         query = input
-        providerSearch = .idle
         summary = nil
         threadTask?.cancel()
         marked.removeAll()
         selection = nil
         messages = []
         rows = []
-        remoteTask?.cancel()
         let anchor = input.isEmpty ? previousSearchFocus?.id : nil
         reload(searchChange: true, focus: anchor)
     }
@@ -687,6 +764,9 @@ final class Workspace {
         let focusVersion = selectionVersion
         let returning = query.isEmpty && previousPageSize > 0 && adding == nil
         var retain = selectedRow ?? (returning ? previousSearchFocus : nil)
+        // Online hits can sort ahead of the entire visible window, including
+        // marked rows and the scroll anchor. Keep its oldest hit in range.
+        if !onlinePages.isEmpty, let last = rows.last { retain = last }
         #if os(iOS)
         if returning, showsSplitReader, selection == nil, let reading = previousReading,
            reading.at < (retain?.at ?? .max) {
@@ -855,6 +935,44 @@ final class Workspace {
                 messages = result
             }
             prepareReplies()
+        }
+    }
+
+    func messageLoad(for message: MailMessage) -> MessageLoad? {
+        guard message.labels.contains("spoke:body-unavailable"), engine != nil, editor == nil, pendingEditor == nil,
+              let account = currentAccount, accountId == nil || accountId == account.id,
+              let target = MessageLoad(message, account: account), selectedRow?.id == target.key else { return nil }
+        return target
+    }
+
+    func loadMessage(_ target: MessageLoad) {
+        guard let engine, loadingMessage == nil, !removingAccount, !changingAddress else { return }
+        let visit = selectionVersion
+        @MainActor func current() -> Bool {
+            guard !Task.isCancelled, self.engine === engine, selectionVersion == visit, selection == target.key,
+                  !departing.contains(target.key),
+                  let record = messages.first(where: { $0.id == target.messageId }) else { return false }
+            return messageLoad(for: record) == target
+        }
+        guard current() else { return }
+        messageLoadIssue = nil
+        loadingMessage = target
+        // Join the selected account's network queue after its current page.
+        // Keep this request separate from a refresh spanning many mailboxes.
+        messageTask = Task {
+            defer { loadingMessage = nil; messageTask = nil }
+            guard current() else { return }
+            do {
+                _ = try await access.loadMessage(target, engine: engine, isCurrent: current)
+                guard current() else { return }
+                // Another reader may already have cached it, with no new change to observe.
+                refreshVisiblePage()
+                open(target.key)
+                await threadTask?.value
+            } catch {
+                guard current(), !(error is CancellationError) else { return }
+                messageLoadIssue = (target, MessageLoad.failure(error))
+            }
         }
     }
 
@@ -1435,50 +1553,73 @@ extension Workspace {
         }
     }
 
-    func remoteSearch() {
+    private func resetOnlineSearch() {
         remoteTask?.cancel()
-        let scope = accountId
-        let filter = query
-        let targets = accounts.filter { !$0.sample && !$0.provider.isStandard && (scope == nil || scope == $0.id) }
-        guard !filter.isEmpty, !targets.isEmpty else { providerSearch = .idle; return }
-        guard let engine, !removingAccount, !changingAddress else { providerSearch = .interrupted; return }
-        providerSearch = .searching
-        remoteTask = Task {
-            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            var outcome = ProviderSearch.idle
-            @MainActor func active() -> Bool {
-                !Task.isCancelled && filter == query && scope == accountId && self.engine === engine
-            }
-            for account in targets {
-                guard active() else { return }
-                do {
-                    guard accounts.contains(account) else { throw MailFailure(code: "wrongAccount") }
-                    let token = try await access.access(account, engine: engine)
-                    let request = MailRequest(op: "remoteSearch", accountId: account.id, query: filter, token: token)
-                    var result: ProviderResult?
-                    for attempt in 0..<5 {
-                        // A sign-in renewal can finish after cancellation or after
-                        // the mailbox was reconnected with another identity.
-                        guard active() else { return }
-                        guard accounts.contains(account) else { throw MailFailure(code: "wrongAccount") }
-                        do {
-                            result = try await engine.call(request, lane: .sync)
-                            break
-                        } catch let e as MailFailure where e.code == "conflict" && attempt < 4 {
-                            try await Task.sleep(for: .milliseconds(500))
-                        }
-                    }
-                    guard active() else { return }
-                    guard accounts.contains(account) else { throw MailFailure(code: "wrongAccount") }
-                    if outcome == .idle && (result?.more == true || result?.incomplete == true) { outcome = .partial }
-                    if result?.changed ?? 0 > 0 { refreshVisiblePage() }
-                } catch {
-                    guard active() else { return }
-                    outcome = .interrupted
-                    if (error as? MailFailure)?.code == "unauthorized", accounts.contains(account) { access.invalidate(account.id) }
+        onlinePages.removeAll()
+        onlineRequest = nil
+    }
+
+    func remoteSearch(more: Bool = false) {
+        remoteSearch(more: more) { [self] account, engine, request in
+            var request = request
+            request.token = try await access.access(account, engine: engine)
+            for attempt in 0..<5 {
+                // Renewal can finish after cancellation or a mailbox reconnect.
+                try Task.checkCancellation()
+                guard accounts.contains(account) else { throw MailFailure(code: "wrongAccount") }
+                do { return try await engine.call(request, lane: .sync) }
+                catch let error as MailFailure where error.code == "conflict" && attempt < 4 {
+                    try await Task.sleep(for: .milliseconds(500))
                 }
             }
-            if active() { providerSearch = outcome }
+            throw MailFailure(code: "conflict")
+        }
+    }
+
+    func remoteSearch(
+        more: Bool = false,
+        readPage: @escaping @MainActor (MailAccount, MailEngine, MailRequest) async throws -> ProviderResult
+    ) {
+        guard !searchingOnline, !query.isEmpty else { return }
+        let eligible = onlineAccounts
+        let controls = onlineControls
+        if onlinePages.isEmpty && !more {
+            for account in eligible { onlinePages[account] = OnlinePage() }
+        }
+        let step: OnlinePage.Next = more ? .more : .retry
+        let targets = eligible.filter { onlinePages[$0]?.next == step }
+        guard !targets.isEmpty, let engine, !removingAccount, !changingAddress else { return }
+        let filter = query
+        let scope = scopeGeneration
+        onlineRequest = OnlineRequest(controls: controls, active: controls.isEmpty ? nil : more ? .more : .retry)
+        remoteTask = Task {
+            if !more {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            }
+            @MainActor func active() -> Bool {
+                !Task.isCancelled && scope == scopeGeneration && filter == query && self.engine === engine
+            }
+            for account in targets {
+                guard active(), var page = onlinePages[account] else { return }
+                // Cancellation leaves only the unfinished account retryable.
+                onlinePages[account]?.next = .retry
+                do {
+                    let request = MailRequest(op: "remoteSearch", accountId: account.id, query: filter)
+                    let result = try await readPage(account, engine, request)
+                    guard active() else { return }
+                    page.next = result.more ? .more : .done
+                    page.limited = page.limited || result.limited == true
+                    page.incomplete = result.incomplete == true
+                    if page.incomplete { incomplete = true }
+                    onlinePages[account] = page
+                    // An empty final page can still change coverage and offline state.
+                    refreshVisiblePage()
+                } catch {
+                    guard active() else { return }
+                    if (error as? MailFailure)?.code == "unauthorized" { access.invalidate(account.id) }
+                }
+            }
+            if active() { onlineRequest = nil }
         }
     }
 

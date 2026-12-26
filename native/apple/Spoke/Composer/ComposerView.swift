@@ -132,6 +132,7 @@ struct ComposeDelivery: Sendable {
 
 extension EnvironmentValues {
     @Entry var composeDelivery: ComposeDelivery?
+    @Entry var composeAccountColor: Color = MailColor.read
 }
 
 /// Buttons, shortcuts and subject confirmation all check the writing and attachment state.
@@ -184,7 +185,9 @@ private struct ComposerContent: View {
     @State private var asksAboutSubject = false
     @State private var asksToDiscard = false
     #if os(iOS)
+    @Environment(\.composeAccountColor) private var accountColor
     @State private var showsRoute = false
+    @State private var senderVisible = false
     @State private var editingEnvelope = false
     @ScaledMetric(relativeTo: .body) private var largeBodyMinimum: CGFloat = 144
     #endif
@@ -564,17 +567,21 @@ private struct ComposerContent: View {
         let afterClose = start + ComposerStyle.target + 6
         let caption = max(afterClose, min(inline?.senderLeading ?? afterClose, insets.leading - 66))
         let headingWidth: CGFloat? = inline == nil ? nil : max(0, insets.leading - caption - 10)
+        // The room up to the heading of an inline reply, which must not move for the shortcut.
+        let closeWidth: CGFloat? = inline == nil ? nil : caption - start - 6
         #endif
         return HStack(spacing: 6) {
-            iconButton("Close and keep draft", "xmark", help: ComposerCommand.close.help) { close() }
             #if os(iOS)
+            iconButton("Close and keep draft", "xmark", help: ComposerCommand.close.help) { close() }
             phoneHeading
             #else
+            closeButton
+                .frame(width: closeWidth, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(heading).font(.body.weight(.semibold)).foregroundStyle(MailColor.ink)
                     .lineLimit(1).accessibilityAddTraits(.isHeader)
                     .frame(minWidth: headingWidth, alignment: .leading)
-                    .padding(.leading, caption - afterClose)
                     .layoutPriority(2)
                 if host.sample { Text("Sample · No delivery").fixedSize() }
                 if let show = host.showOriginal {
@@ -651,6 +658,29 @@ private struct ComposerContent: View {
     #endif
 
     #if os(macOS)
+    /// Shows its shortcut wherever there is room. While a writing panel is open, Escape closes
+    /// that first, so the shortcut is hidden but keeps its place.
+    private var closeButton: some View {
+        let command = ComposerCommand.close
+        return Button { close() } label: {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) {
+                    icon("xmark")
+                    Text(command.shortcutText).font(.caption).foregroundStyle(MailColor.secondary)
+                        .padding(.trailing, 7)
+                        .opacity(panelVisible ? 0 : 1)
+                }
+                .fixedSize()
+                icon("xmark")
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ComposerToolStyle())
+        .help(panelVisible ? command.title : command.help)
+        .accessibilityLabel(command.title)
+        .accessibilityIdentifier("compose.close")
+    }
+
     /// Shortens the sender before anything else, and never the time. Names neither while the
     /// original is in view, because both are right above.
     @ViewBuilder private var originalLabel: some View {
@@ -903,6 +933,11 @@ private struct ComposerContent: View {
             ComposerRule().padding(.horizontal, ComposerColumn.margin)
         } else {
             row("From", column) { sender().accessibilityIdentifier("compose.from") }
+                .onGeometryChange(for: Bool.self) { row in
+                    guard let viewport = row.bounds(of: .scrollView) else { return false }
+                    return viewport.minY <= 0 && viewport.maxY >= row.size.height
+                } action: { senderVisible = $0 }
+                .onDisappear { senderVisible = false }
             fields(column)
         }
     }
@@ -1096,7 +1131,7 @@ private struct ComposerContent: View {
             if let current, !current.label.isEmpty, current.label.caseInsensitiveCompare(current.address) != .orderedSame {
                 Text(verbatim: current.mailbox.map { "Through " + $0 } ?? current.label)
                     .mailAddressLayout()
-                    .font(.subheadline).foregroundStyle(MailColor.secondary)
+                    .font(.subheadline.weight(.medium)).foregroundStyle(accountColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1355,6 +1390,16 @@ private struct ComposerContent: View {
             let target = audience.singleAddress ?? audience.text
             let details = facts(audience, route: route(to: target))
             let line = ViewThatFits(in: .horizontal) {
+                // The sender row scrolls with the message. While the whole
+                // address is in view, keep the account and destination here.
+                // Aliases always show both the sender and mailbox.
+                if senderVisible, !typeSize.isAccessibilitySize, let current,
+                   current.mailbox == nil, current.senderWithLabel != current.senderDescription,
+                   let recipient = audience.singleAddress {
+                    Text(facts(audience, route: strong(current.label) + AttributedString(" to ") + strong(recipient)))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityLabel(Text(details))
+                }
                 Text(facts(audience, route: senderFacts + AttributedString(" to ") + strong(target)))
                     .fixedSize(horizontal: true, vertical: false)
                     .accessibilityLabel(Text(details))

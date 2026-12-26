@@ -32,6 +32,9 @@ struct SpokeApp: App {
                         .disabled(!model.connected || model.editor != nil || (model.sheet != nil && model.sheet != .commands))
                     Button("Refresh mail") { model.refresh(); model.reload() }.keyboardShortcut("r").disabled(!model.connected || model.editor != nil || model.sheet != nil)
                 }
+                CommandMenu("Mailbox") {
+                    AccountChoices(model: model, shortcuts: true)
+                }
                 CommandGroup(after: .toolbar) {
                     Toggle("Reading pane", isOn: $split)
                         .keyboardShortcut("2", modifiers: [.command, .option])

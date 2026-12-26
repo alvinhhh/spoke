@@ -146,10 +146,13 @@ final class InboxWindowTests: XCTestCase {
         let row = try XCTUnwrap(mail.selectedRow)
         let match = try XCTUnwrap(row.searchMatch)
         XCTAssertEqual(MailCommand.reply.label(in: mail), "Reply to latest")
-        XCTAssertEqual(MailCommand.replyAll.label(in: mail), "Reply all")
+        XCTAssertEqual(MailCommand.replyAll.label(in: mail), "Reply all to latest")
+        XCTAssertEqual(MailCommand.forward.label(in: mail), "Forward latest")
         var ordinary = row
         ordinary.searchMatch = nil
         XCTAssertEqual(ordinary.replyLabel, "Reply")
+        XCTAssertEqual(ordinary.replyAllLabel, "Reply all")
+        XCTAssertEqual(ordinary.forwardLabel, "Forward")
         ordinary.hasDraft = true
         XCTAssertEqual(ordinary.replyLabel, "Reply or resume draft")
         ordinary.searchMatch = match
@@ -208,6 +211,162 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(mail.providerSearch, .idle)
         XCTAssertFalse(mail.remoteLimited)
         XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "personal" })
+    }
+
+    private func searchAccount(_ id: String, _ provider: MailProvider) -> MailAccount {
+        MailAccount(id: id, provider: provider, email: "\(id)@example.test",
+                    name: id, aliases: [], signature: "", sample: false)
+    }
+
+    func testAccountShortcutClearsThePreviousQueryAndKeepsTheFolder() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.navigate(.all, account: "work", search: "800")
+        try await ready { !mail.fetching && !mail.rows.isEmpty }
+        mail.marked = [try XCTUnwrap(mail.selection)]
+        mail.chooseAccount("gone")
+        mail.chooseAccount("work")
+        XCTAssertEqual(mail.query, "800")
+        XCTAssertEqual(mail.marked.count, 1)
+        mail.sheet = .commands
+        mail.chooseAccount("personal")
+        XCTAssertEqual(mail.accountId, "work")
+        mail.sheet = nil
+        mail.chooseAccount("personal")
+        XCTAssertEqual(mail.folder, .all)
+        XCTAssertEqual(mail.accountId, "personal")
+        XCTAssertTrue(mail.query.isEmpty && mail.marked.isEmpty && mail.messages.isEmpty)
+        try await ready { !mail.fetching && !mail.rows.isEmpty }
+        XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "personal" })
+        mail.chooseAccount(nil)
+        try await ready { !mail.fetching && Set(mail.rows.map(\.accountId)).count == 2 }
+        XCTAssertNil(mail.accountId)
+    }
+
+    func testOnlineContinuationAndRetryOnlyReadTheirOwnAccounts() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.search("800")
+        try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+        let original = mail.rows
+        let selected = try XCTUnwrap(mail.selection)
+        mail.marked = [selected]
+        mail.accounts += [searchAccount("done", .gmail), searchAccount("next", .graph),
+                          searchAccount("failed", .gmail), searchAccount("local", .imap),
+                          searchAccount("pop", .pop3)]
+        var calls = [String]()
+        mail.remoteSearch { account, _, request in
+            calls.append(account.id)
+            XCTAssertEqual(request.query, "800")
+            XCTAssertEqual(request.accountId, account.id)
+            XCTAssertEqual(request.op, "remoteSearch")
+            if account.id == "failed" { throw MailFailure(code: "offline") }
+            return ProviderResult(more: account.id == "next", changed: 0, incomplete: false)
+        }
+        try await ready { mail.providerSearch != .searching && !mail.fetching }
+        XCTAssertEqual(calls, ["done", "next", "failed"])
+        XCTAssertEqual(mail.providerSearch, .interrupted)
+        XCTAssertTrue(mail.hasMoreOnline)
+        XCTAssertEqual(mail.emptyListTitle, "No matches on this device")
+        XCTAssertEqual(mail.onlineControls, [.more, .retry])
+
+        mail.remoteSearch { account, _, _ in
+            XCTAssertEqual(mail.onlineControls, [.more, .retry])
+            XCTAssertEqual(mail.activeOnlineControl, .retry)
+            calls.append(account.id)
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        try await ready { mail.providerSearch != .searching && !mail.fetching }
+        XCTAssertEqual(calls, ["done", "next", "failed", "failed"])
+        XCTAssertTrue(mail.hasMoreOnline)
+        let previousCoverage = mail.incomplete
+        mail.incomplete.toggle()
+        mail.remoteSearch(more: true) { account, _, request in
+            calls.append(account.id)
+            XCTAssertEqual(request.query, "800")
+            XCTAssertEqual(request.accountId, "next")
+            XCTAssertEqual(mail.onlineControls, [.more])
+            XCTAssertEqual(mail.activeOnlineControl, .more)
+            XCTAssertNil(request.offset)
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        mail.remoteSearch(more: true) { _, _, _ in
+            XCTFail("Duplicate continuation started")
+            throw CancellationError()
+        }
+        try await ready { mail.providerSearch != .searching && !mail.fetching }
+        XCTAssertEqual(calls, ["done", "next", "failed", "failed", "next"])
+        XCTAssertEqual(mail.providerSearch, .idle)
+        XCTAssertFalse(mail.hasMoreOnline)
+        XCTAssertTrue(mail.onlineControls.isEmpty)
+        XCTAssertNil(mail.activeOnlineControl)
+        XCTAssertEqual(mail.incomplete, previousCoverage)
+        XCTAssertEqual(mail.rows, original)
+        XCTAssertEqual(mail.selection, selected)
+        XCTAssertEqual(mail.marked, [selected])
+        XCTAssertEqual(mail.messages.last?.id, "q2")
+    }
+
+    func testOnlineLimitsAndPendingHeadersDoNotOfferAnotherPage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.search("missing-284")
+        try await ready { !mail.fetching }
+        let first = searchAccount("first", .graph)
+        let second = searchAccount("second", .gmail)
+        mail.accounts += [first, second]
+        mail.remoteSearch { account, _, _ in
+            let payload = account == first
+                ? #"{"more":false,"changed":0,"incomplete":true,"limited":true}"#
+                : #"{"more":false,"changed":0,"incomplete":true}"#
+            return try JSONDecoder().decode(ProviderResult.self, from: Data(payload.utf8))
+        }
+        try await ready { mail.providerSearch != .searching && !mail.fetching }
+        XCTAssertEqual(mail.providerSearch, .partial)
+        XCTAssertTrue(mail.onlineSearchLimited)
+        XCTAssertFalse(mail.hasMoreOnline)
+        // A pending body keeps the list incomplete until its reader refreshes.
+        mail.incomplete = true
+        mail.accounts.removeAll { $0 == first }
+        XCTAssertFalse(mail.onlineSearchLimited)
+        XCTAssertFalse(mail.hasMoreOnline)
+        XCTAssertEqual(mail.providerSearch, .partial)
+        XCTAssertEqual(mail.emptyListTitle, "No matches on this device")
+        mail.reload()
+        try await ready { !mail.fetching && !mail.incomplete }
+        XCTAssertEqual(mail.providerSearch, .idle)
+        XCTAssertEqual(mail.emptyListTitle, "No matches")
+    }
+
+    func testOnlinePageFromReplacedAccountCannotFinishTheNewSearch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.search("missing-284")
+        try await ready { !mail.fetching }
+        let replacement = searchAccount("extra", .graph)
+        let index = mail.accounts.count
+        mail.accounts.append(searchAccount("extra", .gmail))
+        mail.remoteSearch { _, _, _ in
+            mail.accounts[index] = replacement
+            return ProviderResult(more: true, changed: 1, incomplete: true, limited: true)
+        }
+        try await ready { mail.providerSearch != .searching }
+        XCTAssertEqual(mail.providerSearch, .interrupted)
+        XCTAssertFalse(mail.hasMoreOnline)
+        XCTAssertFalse(mail.onlineSearchLimited)
+        XCTAssertFalse(mail.fetching)
+        mail.remoteSearch { account, _, _ in
+            XCTAssertEqual(account.provider, .graph)
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        try await ready { mail.providerSearch != .searching && !mail.fetching }
+        mail.incomplete = false
+        mail.offline = false
+        XCTAssertEqual(mail.emptyListTitle, "No matches")
     }
 
     func testSplitReaderFollowsHitsBetweenSearchesWithoutReopeningACollapsedMessage() async throws {
@@ -2033,6 +2192,51 @@ final class InboxWindowTests: XCTestCase {
         try await ready { mail.editor == nil && !mail.fetching }
         XCTAssertEqual(mail.selection?.threadId, session.replyThread)
         await mail.engine?.shutdown()
+    }
+
+    func testEscapeClosesTheWritingPanelBeforeItSavesAndClosesTheReply() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        mail.enabledAI.insert("work")
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1216, height: 772),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: RootView().environment(mail))
+        window.orderBack(nil)
+        defer { window.close() }
+        func press(_ key: String, _ code: UInt16, _ modifiers: NSEvent.ModifierFlags = []) throws -> Bool {
+            window.performKeyEquivalent(with: try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key,
+                isARepeat: false, keyCode: code)))
+        }
+
+        mail.readSelection()
+        mail.compose(.reply)
+        try await ready { mail.editor != nil }
+        let session = try XCTUnwrap(mail.editor)
+        try await Task.sleep(for: .milliseconds(280))
+        // A writing panel takes the whole window for a reply, and gives it back when it closes.
+        XCTAssertTrue(try press("j", 38, [.command, .option]))
+        try await ready { session.expandedReply }
+        XCTAssertTrue(try press("\u{1B}", 53))
+        try await ready { !session.expandedReply }
+        XCTAssertTrue(mail.editor === session, "The first Escape only closes the panel")
+
+        // Not saved yet, so closing has to do it.
+        session.draft.body = "Does the new price include delivery?"
+        session.draft.revision += 1
+        let draft = session.draft
+        try await Task.sleep(for: .milliseconds(280))
+        XCTAssertTrue(try press("\u{1B}", 53))
+        try await ready { mail.editor == nil }
+        let saved: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: "work", draftId: draft.id))
+        XCTAssertEqual(saved, draft)
+        await engine.shutdown()
     }
 
     func testDraftReviewFollowsItsConversationWhileAnotherRowIsSelected() async throws {

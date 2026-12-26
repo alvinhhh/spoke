@@ -55,7 +55,7 @@ private enum InboxRowInsets {
 #if os(iOS)
 struct PreviewLengthPicker: View {
     @AppStorage("compactList") private var compact = false
-    @AppStorage("previewLines") private var lines = 2
+    @AppStorage("previewLines") private var lines = 1
 
     var body: some View {
         Picker("Message preview", selection: Binding(
@@ -135,11 +135,7 @@ struct InboxEntry: Identifiable {
 
 struct MailList: View {
     @Environment(Workspace.self) private var model
-    #if os(iOS)
-    @AppStorage("previewLines") private var previewLines = 2
-    #else
     @AppStorage("previewLines") private var previewLines = 1
-    #endif
     @AppStorage("compactList") private var compact = false
     @AppStorage("leadingAction") var leadingAction = SwipeCommand.read
     @AppStorage("trailingAction") var trailingAction = SwipeCommand.archive
@@ -160,13 +156,9 @@ struct MailList: View {
                 ClearedInbox()
             } else if model.rows.isEmpty && !model.fetching {
                 ContentUnavailableView {
-                    Label(model.query.isEmpty ? "No conversations" : "No local matches", systemImage: model.query.isEmpty ? "tray" : "magnifyingglass")
+                    Label(model.emptyListTitle, systemImage: model.query.isEmpty ? "tray" : "magnifyingglass")
                 } description: {
-                    if model.providerSearch == .searching && !model.offline {
-                        Text("Searching online…")
-                    } else if model.incomplete || model.remoteLimited || model.offline {
-                        Text("Results may be incomplete.")
-                    } else if !model.query.isEmpty {
+                    if !model.query.isEmpty && !model.searchCoverageIncomplete {
                         Text("Check the filters or search all accounts.")
                     }
                 }
@@ -199,13 +191,16 @@ struct MailList: View {
         ScrollViewReader { scroll in
             List {
                 let page = model.rows
+                // List can still draw a retiring cell while a newer query is
+                // pending. Its contents belong to this page, not that query.
+                let pageQuery = model.query
                 #if os(iOS)
                 // Rows show the time. Keep their day in view when scrolling or returning to a hit.
                 ForEach(InboxDateGroup.group(page)) { group in
                     Section {
                         ForEach(group.rows.indices.map { InboxEntry(id: .conversation(page[$0].id), index: $0) }) { entry in
                             let row = page[entry.index]
-                            entryView(entry, row: row)
+                            entryView(entry, row: row, query: pageQuery)
                                 .onGeometryChange(for: Bool.self) { proxy in
                                     let rect = proxy.frame(in: .named("mailList"))
                                     return (rect.minY <= 0 && rect.maxY > 0) || (entry.index == 0 && rect.minY >= 0)
@@ -229,7 +224,7 @@ struct MailList: View {
                 }
                 #else
                 ForEach(InboxEntry.items(page)) { entry in
-                    entryView(entry, row: page[entry.index])
+                    entryView(entry, row: page[entry.index], query: pageQuery)
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 }
@@ -273,7 +268,7 @@ struct MailList: View {
     }
 
     @ViewBuilder
-    private func entryView(_ entry: InboxEntry, row: MailRow) -> some View {
+    private func entryView(_ entry: InboxEntry, row: MailRow, query: String) -> some View {
         switch entry.id {
         case .heading:
             InboxDay(row: row, first: entry.index == 0)
@@ -288,7 +283,7 @@ struct MailList: View {
                 #if SPOKE_BENCHMARK
                 .background {
                     let first = entry.index == 0
-                    if first || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, model.query, first: first)) }
+                    if first || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, query, first: first)) }
                 }
                 #endif
                 #if os(macOS)
@@ -597,6 +592,11 @@ struct ConversationLabel: View, Equatable {
     private func matchPreview(_ match: SearchMatch, font: Font) -> some View {
         let context = match.context(latest: row.date)
         var passage = AttributedString(match.text)
+        // A status uses the context style so it doesn't read as message text.
+        if match.field == .provider {
+            passage.font = font.weight(.medium)
+            passage.foregroundColor = MailColor.read
+        }
         for range in match.ranges {
             if let hit = Range(range, in: passage) {
                 passage[hit].font = font.weight(.semibold)

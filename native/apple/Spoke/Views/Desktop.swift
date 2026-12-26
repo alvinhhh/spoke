@@ -1,6 +1,30 @@
 #if os(macOS)
 import SwiftUI
 
+/// Both menus use the visible account order. Install the key equivalents
+/// only in the menu bar so a keystroke cannot reach two SwiftUI controls.
+struct AccountChoices: View {
+    let model: Workspace
+    var shortcuts = false
+    var body: some View {
+        choice("All accounts", id: nil, digit: 0)
+        Divider()
+        ForEach(Array(model.accounts.enumerated()), id: \.element.id) { offset, account in
+            choice(account.shortName, id: account.id, digit: offset + 1)
+        }
+    }
+
+    private func choice(_ name: String, id: String?, digit: Int) -> some View {
+        let key = shortcuts && digit < 10 ? KeyboardShortcut(KeyEquivalent(Character(String(digit)))) : nil
+        return Toggle(isOn: Binding(get: { model.accountId == id },
+                                    set: { if $0 { model.chooseAccount(id) } })) {
+            Text(verbatim: name)
+        }
+        .keyboardShortcut(key)
+        .disabled(!model.canChooseAccount)
+    }
+}
+
 /// The list and the conversation occupy the same window. Keeping the list
 /// mounted while reading preserves its scroll anchor and keyboard selection.
 struct DesktopMail: View {
@@ -52,6 +76,11 @@ struct DesktopMail: View {
                 model.searchFocus = false
             }
         }
+        .onChange(of: model.accountId) {
+            searching = false
+            activatingSearch = false
+            sidebar = false
+        }
         .onChange(of: model.selection) { if model.selection == nil { model.readerPresented = false } }
         .onChange(of: split, initial: true) { old, value in
             model.showsSplitReader = value
@@ -76,17 +105,30 @@ struct DesktopMail: View {
                     HStack(spacing: 7) {
                         Text(model.heading).font(.system(size: 14, weight: .semibold))
                         Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundStyle(MailColor.secondary)
-                        if let account = model.selectedAccount {
-                            Text(account.shortName).lineLimit(1).truncationMode(.middle)
-                                .foregroundStyle(MailColor.secondary).frame(maxWidth: 150, alignment: .leading)
-                        } else if model.accounts.count > 1 {
-                            Text("All accounts").font(.system(size: 12)).foregroundStyle(MailColor.secondary).lineLimit(1)
-                        }
                     }.padding(.horizontal, 9).frame(height: 30).contentShape(Rectangle())
-                }.buttonStyle(QuietButton()).help("Mailboxes").accessibilityLabel("Mailboxes, " + model.heading)
+                }.buttonStyle(QuietButton()).help("Mailboxes  ⇧⌘M").accessibilityLabel("Mailboxes, " + model.heading)
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
                     .popover(isPresented: $sidebar, arrowEdge: .bottom) {
-                        Sidebar(isModal: true).frame(width: 232, height: 545)
+                        Sidebar(isModal: true, includesAccounts: false).frame(width: 240, height: 422)
                     }
+                if model.accounts.count > 1 || model.selectedAccount != nil {
+                    Menu {
+                        AccountChoices(model: model)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(verbatim: model.searchScope).lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: 146, alignment: .leading)
+                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.system(size: 12, weight: .medium)).foregroundStyle(MailColor.secondary)
+                        .frame(height: 28).padding(.horizontal, 5).contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize(horizontal: true, vertical: false)
+                    .disabled(!model.canChooseAccount)
+                    .accessibilityIdentifier("mail.scope")
+                    .accessibilityLabel("Switch account").accessibilityValue(model.searchScope)
+                    .help("Switch account  ⌘0–9")
+                }
             }
             InboxActivity().padding(.leading, 4)
             Spacer(minLength: 4)
@@ -220,8 +262,8 @@ struct DesktopMail: View {
                 if reading {
                     Group {
                         hint("R", MailCommand.reply.label(in: model)) { MailCommand.reply.run(in: model) }.accessibilityIdentifier("reply")
-                        hint("⇧R", "Reply all") { MailCommand.replyAll.run(in: model) }.accessibilityIdentifier("replyAll")
-                        hint("F", "Forward") { MailCommand.forward.run(in: model) }.accessibilityIdentifier("forward")
+                        hint("⇧R", MailCommand.replyAll.label(in: model)) { MailCommand.replyAll.run(in: model) }.accessibilityIdentifier("replyAll")
+                        hint("F", MailCommand.forward.label(in: model)) { MailCommand.forward.run(in: model) }.accessibilityIdentifier("forward")
                     }
                     .disabled(model.working || !MailCommand.reply.available(in: model))
                 } else {
@@ -237,7 +279,13 @@ struct DesktopMail: View {
                             hint("K", "Previous") { model.step(-1) }
                         }
                     }
-                    if !split { hint("↩", "Open") { model.readSelection() } }
+                    if !split {
+                        hint("↩", "Open") { model.readSelection() }
+                        if model.marked.isEmpty && model.selection != nil {
+                            hint("R", MailCommand.reply.label(in: model)) { MailCommand.reply.run(in: model) }
+                                .disabled(model.working || !MailCommand.reply.available(in: model))
+                        }
+                    }
                 }
                 hint("E", "Archive") { MailCommand.archive.run(in: model) }
                 hint("H", "Snooze") { MailCommand.snooze.run(in: model) }

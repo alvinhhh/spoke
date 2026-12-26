@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Account, View, apply_schema};
-use spoke_model::{Page, Provider};
+use spoke_model::{Mutation, Page, Provider};
 use std::sync::{Arc, atomic::AtomicBool};
 
 const NOW: i64 = 2_000_000;
@@ -360,6 +360,78 @@ fn first_complete_copy_receives_rules_and_incomplete_mail_stays_out_of_preview()
     );
     ingest(&mut m, vec![mail("pending")]).unwrap();
     assert_eq!(search(&m, "label:Receipts"), 0);
+}
+
+#[test]
+fn body_recovery_preserves_bulk_undo_and_manual_exceptions() {
+    let mut m = mailbox();
+    let mut messages = vec![mail("undone"), mail("removed")];
+    ingest(&mut m, messages.clone()).unwrap();
+    let rule = json!({"label":"Receipts","domain":"example.test","enabled":true});
+    let applied = run(
+        &m,
+        json!({"action":"apply","rule":rule,"messageIds":["undone","removed"]}),
+    );
+    run(
+        &m,
+        json!({"action":"remove","messageId":"removed","label":"Receipts"}),
+    );
+    let undo = json!({"action":"undo","receipt":applied["receipt"]});
+    assert_eq!(run(&m, undo)["count"], 1);
+    run(&m, json!({"action":"save","rule":rule}));
+
+    // Only the third placeholder has never had a complete copy.
+    messages.push(mail("new"));
+    let mut placeholders = messages.clone();
+    for message in &mut placeholders {
+        message.labels.push("spoke:body-unavailable".into());
+    }
+    ingest(&mut m, placeholders.clone()).unwrap();
+    apply_schema(&m.db).unwrap();
+    ingest(&mut m, placeholders).unwrap();
+    ingest(&mut m, messages).unwrap();
+    assert_eq!(search(&m, "label:receipts"), 1);
+    let page = run(&m, json!({"action":"preview","rule":rule}));
+    assert_eq!(page["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(page["matches"][0]["messageId"], "undone");
+    let removed = run(&m, json!({"action":"labels","threadId":"t-removed"}));
+    assert_eq!(removed["messages"][0]["exceptions"], json!(["Receipts"]));
+}
+
+#[test]
+fn cleanup_waits_for_an_older_imap_move_to_resolve() {
+    let mut m = mailbox();
+    m.account.provider = Provider::Imap;
+    m.account.sample = false;
+    let mut older = mail("imap:QXJjaGl2ZQ:1:2");
+    older.internet_id = "older@example.test".into();
+    older.thread_id = "t-current".into();
+    older.at -= 1;
+    older.folder = "archive".into();
+    ingest(&mut m, vec![older.clone(), mail("current")]).unwrap();
+    let sender = "alice@example.test";
+    assert_eq!(m.cleanup_candidates(sender, NOW).unwrap(), ["t-current"]);
+
+    let restore = Mutation::Move {
+        folder: "inbox".into(),
+    };
+    m.mutate(&["t-current".into()], &restore, "restore")
+        .unwrap();
+    let job = m.take_pending().unwrap().unwrap();
+    // MOVE succeeded without a destination UID. No source lookup is pending.
+    m.complete_pending(job.seq, true, false).unwrap();
+    assert!(m.cleanup_candidates(sender, NOW).unwrap().is_empty());
+    let preview = run(&m, json!({"action":"cleanup","sender":sender}));
+    assert_eq!(preview["matches"], json!([]));
+
+    older.id = "imap:SU5CT1g:1:9".into();
+    older.folder = "inbox".into();
+    let page = Page {
+        messages: vec![older],
+        ..Page::default()
+    };
+    m.apply_sync(&page, "{}", true).unwrap();
+    assert_eq!(m.cleanup_candidates(sender, NOW).unwrap(), ["t-current"]);
 }
 
 #[test]

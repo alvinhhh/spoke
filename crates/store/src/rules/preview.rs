@@ -94,6 +94,7 @@ pub(super) fn cleanup(db: &Connection, sender: &str, now: i64) -> Result<Preview
                s.folder NOT IN ('inbox','archive') OR s.starred<>0 OR s.sent_at<=0 OR s.sent_at>?2
                OR coalesce(json_extract(s.payload,'$.from'),'')<>?3 COLLATE NOCASE
                OR EXISTS (SELECT 1 FROM recheck r WHERE r.uid=s.uid)
+               OR EXISTS (SELECT 1 FROM imap_moves i WHERE i.uid=s.uid)
                OR EXISTS (SELECT 1 FROM missing_content c WHERE c.uid=s.uid)))
            AND NOT EXISTS (SELECT 1 FROM reminders r WHERE r.tid=t.tid
                AND (r.state='active' OR r.sent_at>?2 OR r.due>?2))

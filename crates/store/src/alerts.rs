@@ -1,8 +1,12 @@
 //! Device-local follow-up alerts. A notification represents a group of due
 //! reminders in one mailbox. The OS sees only a random replacement identifier.
 use crate::{Error, Mailbox, Result, random_id};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+#[cfg(test)]
+mod tests;
 
 const KEY: &str = "reminderAlerts.v1";
 
@@ -67,17 +71,31 @@ impl Mailbox {
                 r.get::<_, bool>(3)?,
             ))
         })?;
-        let mut active = BTreeSet::new();
+        let mut retained = BTreeSet::new();
         let mut due = BTreeSet::new();
         for entry in entries {
             let (key, visible) = entry?;
             if visible && key.due <= now {
                 due.insert(key.clone());
             }
-            active.insert(key);
+            retained.insert(key);
+        }
+        // The first Sent copy can show that a headerless message preceded
+        // the send. Keep the reminder's receipt while the answer is tentative.
+        let mut provisional = self.db.prepare_cached(
+            "SELECT 1 FROM reminders r JOIN attempts a ON a.internet_id=r.parent
+             WHERE r.draft=?1 AND r.parent=?2 AND r.due=?3 AND r.state='answered'
+             AND a.confirmed=0 AND a.replied=0",
+        )?;
+        for key in &delivery.delivered {
+            if !retained.contains(key)
+                && provisional.exists(params![key.draft, key.parent, key.due])?
+            {
+                retained.insert(key.clone());
+            }
         }
         let previous = delivery.delivered.len();
-        delivery.delivered.retain(|key| active.contains(key));
+        delivery.delivered.retain(|key| retained.contains(key));
         if due != delivery.due {
             // A posted ID must never stand for newly due work. A retry after
             // interruption can recognize the same ID already held by the OS.

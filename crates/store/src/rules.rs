@@ -35,7 +35,20 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS local_label_search ON local_labels(label_key,uid) WHERE excluded=0;
         CREATE INDEX IF NOT EXISTS local_label_undo ON local_labels(receipt) WHERE receipt IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS rule_timeline ON messages(sent_at DESC, uid DESC);",
+        CREATE INDEX IF NOT EXISTS rule_timeline ON messages(sent_at DESC, uid DESC);
+
+        -- Only track placeholders that replaced a complete message. Recovering
+        -- one must not run newly enabled rules or reapply an undone label.
+        CREATE TABLE IF NOT EXISTS label_replays (
+            uid TEXT PRIMARY KEY REFERENCES messages(uid) ON DELETE CASCADE ON UPDATE CASCADE
+        ) WITHOUT ROWID;
+        CREATE TRIGGER IF NOT EXISTS remember_label_replay AFTER UPDATE OF labels ON messages
+        WHEN OLD.folder<>'drafts' AND OLD.labels<>NEW.labels
+          AND EXISTS (SELECT 1 FROM json_each(NEW.labels) WHERE value='spoke:body-unavailable')
+          AND NOT EXISTS (SELECT 1 FROM json_each(OLD.labels) WHERE value='spoke:body-unavailable')
+        BEGIN
+            INSERT INTO label_replays(uid) VALUES(NEW.uid) ON CONFLICT DO NOTHING;
+        END;",
     )?;
     Ok(())
 }
@@ -219,6 +232,13 @@ const RULE_COLUMNS: &str =
 /// leave both explicit removals and earlier bulk receipts intact.
 pub(crate) fn observe(db: &Connection, mail: &Message) -> Result<()> {
     if mail.folder == "drafts" || mail.labels.iter().any(|s| s == "spoke:body-unavailable") {
+        return Ok(());
+    }
+    if db
+        .prepare_cached("DELETE FROM label_replays WHERE uid=?1")?
+        .execute([&mail.id])?
+        != 0
+    {
         return Ok(());
     }
     let mut stmt = db.prepare_cached(

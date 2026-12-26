@@ -185,7 +185,7 @@ impl Engine {
     ) -> Result<DeliveryOptions> {
         check(cancel)?;
         // Lost claims and unreadable choices are failures before submission.
-        // Only the optional registration can fail without blocking mail.
+        // An unavailable image must not block a separate receipt request.
         let clock = now();
         let selection = self
             .lock()?
@@ -201,17 +201,27 @@ impl Engine {
         };
         let client = Opens::new(&origin)?;
         let secret = Capability::new()?;
-        let (grant, fresh) =
+        let reservation =
             self.lock()?
                 .store
                 .mailbox(id)?
-                .reserve_image(job, &origin, secret.expose(), clock)?;
+                .reserve_image(job, &origin, secret.expose(), clock);
+        let (grant, fresh) = match reservation {
+            // Requeueing unchanged content reuses its Message-ID. An image
+            // reserved at a previous service cannot follow it to a new one.
+            Err(spoke_store::Error::Unavailable) => {
+                check(cancel)?;
+                return Ok(options);
+            }
+            result => result?,
+        };
         let token = Capability::parse(&grant.secret)?;
         if fresh || grant.event.state == "unavailable" {
             check(cancel)?;
             // PUT is idempotent. Only a later, independently authorized
             // provider attempt can retry an unconfirmed registration.
             if register(&client, &token).is_err() {
+                check(cancel)?;
                 return Ok(options);
             }
             self.lock()?

@@ -72,6 +72,137 @@ fn claim(app: &Engine, d: &Draft) -> Delivery {
     m.queue(d, now() - 20).unwrap();
     m.claim(now()).unwrap().unwrap()
 }
+
+fn outgoing(app: &Engine, job: &Delivery, options: &DeliveryOptions) -> spoke_model::Message {
+    let state = app.lock().unwrap();
+    let account = &state.store.mailbox(&job.draft.account_id).unwrap().account;
+    let raw = spoke_sync::outgoing_from(
+        account,
+        &job.sender,
+        &job.draft,
+        None,
+        &job.internet_id,
+        options,
+    )
+    .unwrap();
+    spoke_sync::parse_mime(&raw).unwrap()
+}
+
+#[test]
+fn offline_edits_keep_same_id_drafts_independent_through_mime_encoding() {
+    for work_receipt in [false, true] {
+        let choices = [("work", false, work_receipt), ("home", true, !work_receipt)];
+        let (dir, app, d) = prepare(false);
+        for (id, pixel, receipt) in choices {
+            let mut draft = Draft {
+                account_id: id.into(),
+                ..d.clone()
+            };
+            app.execute(Request::Save {
+                draft: draft.clone(),
+                expected_revision: Some(-1),
+            })
+            .unwrap();
+            run(
+                &app,
+                json!({"accountId":id,"action":"configure","confirmed":true,
+                   "origin":ROOT,"pixel":!pixel,"receipt":!receipt}),
+            )
+            .unwrap();
+            run(
+                &app,
+                json!({"accountId":id,"action":"choose","draftId":draft.id,
+                   "origin":ROOT,"pixel":pixel,"receipt":receipt}),
+            )
+            .unwrap();
+            draft.revision += 1;
+            draft.body = format!("Edited offline for {id}");
+            app.execute(Request::Save {
+                draft,
+                expected_revision: Some(1),
+            })
+            .unwrap();
+        }
+        drop(app);
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        for (id, pixel, receipt) in choices.into_iter().rev() {
+            let draft = app
+                .lock()
+                .unwrap()
+                .store
+                .mailbox(id)
+                .unwrap()
+                .draft(&d.id)
+                .unwrap()
+                .unwrap();
+            let job = claim(&app, &draft);
+            let options = app
+                .options_with(id, &job, &Arc::default(), |_, _| {
+                    assert!(pixel, "opted-out draft attempted registration");
+                    Ok(())
+                })
+                .unwrap();
+            let message = outgoing(&app, &job, &options);
+            assert_eq!(message.body.trim_end(), format!("Edited offline for {id}"));
+            assert_eq!(message.remote_images, u32::from(pixel));
+            assert_eq!(message.receipt_requested, receipt);
+        }
+        assert_eq!(history(&app), json!([]));
+    }
+}
+
+#[test]
+fn requeue_after_service_change_keeps_receipt_without_reusing_the_old_image() {
+    let (_dir, app, d) = prepare(false);
+    configure(&app);
+    let job = claim(&app, &d);
+    app.options_with("work", &job, &Arc::default(), |_, _| Ok(()))
+        .unwrap();
+    let original = history(&app);
+    let draft = {
+        let mut state = app.lock().unwrap();
+        let m = state.store.mailbox_mut("work").unwrap();
+        m.settle(&job, SendOutcome::Failed).unwrap();
+        m.cancel(&d.id).unwrap()
+    };
+    let other = "https://other.example.com";
+    run(
+        &app,
+        json!({"action":"configure","confirmed":true,"origin":other,"pixel":false,"receipt":false}),
+    )
+    .unwrap();
+    run(
+        &app,
+        json!({"action":"choose","draftId":d.id,"origin":other,"pixel":true,"receipt":true}),
+    )
+    .unwrap();
+    let next = claim(&app, &draft);
+    assert_eq!(next.internet_id, job.internet_id);
+    let options = app
+        .options_with("work", &next, &Arc::default(), |_, _| {
+            panic!("the old capability must never reach the replacement service")
+        })
+        .unwrap();
+    let message = outgoing(&app, &next, &options);
+    assert_eq!(message.remote_images, 0);
+    assert!(message.receipt_requested);
+    assert_eq!(history(&app), original);
+}
+
+#[test]
+fn cancellation_during_a_failed_registration_stops_delivery_preparation() {
+    let (_dir, app, d) = prepare(false);
+    configure(&app);
+    let job = claim(&app, &d);
+    let cancel = Arc::default();
+    let result = app.options_with("work", &job, &cancel, |_, _| {
+        cancel.store(true, Ordering::Release);
+        Err(Remote::Offline)
+    });
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(history(&app)[0]["state"], "unavailable");
+}
+
 #[test]
 fn recipient_choice_persists_only_in_its_mailbox_and_does_not_change_in_the_queue() {
     let (dir, app, d) = prepare(false);

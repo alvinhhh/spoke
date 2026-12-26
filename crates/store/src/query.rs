@@ -1,6 +1,8 @@
 use super::*;
 
 mod excerpt;
+#[cfg(test)]
+mod tests;
 pub use excerpt::{MatchField, MatchRange, SearchMatch};
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
@@ -148,6 +150,13 @@ impl Filter {
         Some(format!("\"{word}\"*"))
     }
 
+    // Date clauses are conjunctive. Keep even an empty intersection so
+    // message selection and excerpts agree regardless of operator order.
+    fn intersect_dates(&mut self, start: Option<i64>, end: Option<i64>) {
+        self.after = self.after.into_iter().chain(start).max();
+        self.before = self.before.into_iter().chain(end).min();
+    }
+
     pub fn parse(input: &str) -> Result<Self> {
         if input.len() > 2048 || input.contains(char::is_control) {
             return Err(Error::Invalid);
@@ -161,17 +170,16 @@ impl Filter {
                 "subject" => SearchField::Subject,
                 "file" | "filename" => SearchField::Filename,
                 "after" | "since" => {
-                    f.after = Some(date(word)?);
+                    f.intersect_dates(Some(date(word)?), None);
                     continue;
                 }
                 "before" => {
-                    f.before = Some(date(word)?);
+                    f.intersect_dates(None, Some(date(word)?));
                     continue;
                 }
                 "date" => {
                     let d = date(word)?;
-                    f.after = Some(d);
-                    f.before = Some(d + 86400);
+                    f.intersect_dates(Some(d), Some(d + 86_400));
                     continue;
                 }
                 "has" if matches!(word, "attachment" | "attachments") => {

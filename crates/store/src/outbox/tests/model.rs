@@ -221,7 +221,7 @@ struct World {
     removed: BTreeSet<String>,
     /// The draft that each of them was made for.
     owners: BTreeMap<String, String>,
-    /// Copies that were reported missing. They are still recognised in Sent.
+    /// Copies that were reported missing. Their claims no longer block a replacement.
     lost: BTreeSet<String>,
     /// Every version of every copy, as the feed lists it.
     listed: Vec<Message>,
@@ -694,12 +694,12 @@ impl World {
         let n = self.index(&s.draft);
         let mine = &self.mine[n];
         let id = mine.draft.id.clone();
-        // The copy in use is known by its Message-ID, and by its item if there was ever an answer. An
-        // older one is remembered by its Message-ID only.
+        // Every copy keeps its original Message-ID in the draft's history, even after keeping
+        // the local version of a conflict. The feed can also identify the current Graph item.
         let item = graph && mine.item == Some(t.key);
         let current = item || !mine.copy.is_empty() && mine.copy == s.mid;
         let live = self.mail.draft(&id).unwrap().is_some();
-        let known = live && (current || self.lost.contains(&s.mid));
+        let known = live && (item || self.owners.get(&s.mid) == Some(&id));
         let (first, renamed) = (!t.noticed, t.renamed);
         let same = s.text == mine.draft.body;
         let state = self.listed(&id);

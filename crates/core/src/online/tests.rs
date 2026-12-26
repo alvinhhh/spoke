@@ -421,8 +421,6 @@ fn dropped_send_response_survives_restart_and_no_negative_lookup_resends() {
         .queue(&draft, now() - 40)
         .unwrap();
     f.wire.expect([
-        get("messages", json!({})),
-        get("messages", json!({})),
         Exchange {
             verb: Method::POST,
             suffix: "messages/send",

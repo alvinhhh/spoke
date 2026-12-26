@@ -197,6 +197,12 @@ fn the_same_sender_reaches_gmail_for_the_reply_its_edits_and_the_send() {
     assert_eq!(f.server().sends(), 1);
     assert_eq!(f.server().drafts(), 0);
     read(&f);
+    let calls = f.server().calls.clone();
+    let posted = calls
+        .iter()
+        .position(|s| s == "POST messages/send")
+        .unwrap();
+    assert_eq!(calls[posted - 1], "GET drafts/r1");
     assert_eq!(
         f.server()
             .calls
@@ -633,4 +639,132 @@ fn recovery_of_a_discarded_primary_draft_cannot_switch_to_an_approved_alias() {
         let restored = m.recover_draft(d, ME, now()).unwrap();
         assert_eq!(m.sender(&restored).unwrap(), ME);
     });
+}
+
+#[test]
+fn revocation_cannot_hide_a_copy_already_sent_by_another_client() {
+    for lost_before_revocation in [false, true] {
+        let mut f = Fixture::with_team();
+        let draft = f.uploaded_reply_to(TEAM);
+        f.queue(&draft);
+        if lost_before_revocation {
+            f.server().change(Change::Sent);
+        }
+        f.server().senders = Some(directory(false));
+        f.push().unwrap();
+        if lost_before_revocation {
+            assert_eq!(f.state().as_deref(), Some("uncertain"));
+            let held = f.mailbox(|m| m.uncertain_sends()).unwrap().pop().unwrap();
+            f.mailbox(|m| m.abandon(&draft.id, &held.internet_id, true))
+                .unwrap();
+        } else {
+            assert_eq!(f.state().as_deref(), Some("failed"));
+            f.mailbox(|m| m.cancel(&draft.id)).unwrap();
+        }
+        let copy = f
+            .mailbox(|m| m.copy_from_primary(&draft.id, TEAM, draft.revision, now()))
+            .unwrap();
+        if !lost_before_revocation {
+            f.server().change(Change::Sent);
+        }
+        f.mailbox(|m| m.discard(&draft.id)).unwrap();
+        f.restart();
+        f.queue(&copy);
+        f.push().unwrap();
+        assert_eq!(f.server().sends(), 0);
+        assert_eq!(f.state().as_deref(), Some("failed"));
+        assert!(
+            f.mailbox(|m| m.earlier_sends())
+                .unwrap()
+                .iter()
+                .any(|past| past.draft_id == copy.id && past.unchanged)
+        );
+        f.mailbox(|m| m.cancel(&copy.id)).unwrap();
+        assert_eq!(
+            f.mailbox(|m| m.queue(&copy, now())),
+            Err(spoke_store::Error::Uncertain)
+        );
+    }
+}
+
+#[test]
+fn a_primary_sent_message_cannot_retire_an_alias_draft_with_the_same_copy_id() {
+    let f = Fixture::with_team();
+    let d = f.uploaded_reply_to(TEAM);
+    f.queue(&d);
+    f.server().change(Change::Sent);
+    f.push().unwrap();
+    assert_eq!(f.state().as_deref(), Some("uncertain"));
+    {
+        let mut server = f.server();
+        let original = &mut server.items[0].mime;
+        *original = original.replace(TEAM, ME);
+        assert_eq!(parse_mime(original.as_bytes()).unwrap().from, ME);
+    }
+    f.hear(true);
+    assert_eq!(f.state().as_deref(), Some("uncertain"));
+    assert_eq!(f.mailbox(|m| m.draft(&d.id)), Ok(Some(d)));
+    assert!(f.mailbox(|m| m.earlier_sends()).unwrap().is_empty());
+}
+
+#[test]
+fn an_earlier_provider_draft_holds_a_matching_copy_even_after_the_source_changes() {
+    for during_send in [false, true] {
+        let f = Fixture::with_team();
+        let mut source = f.uploaded_reply_to(TEAM);
+        f.server().senders = Some(directory(false));
+        f.discover(now() + 3800).unwrap();
+        let copy = f
+            .mailbox(|m| m.copy_from_primary(&source.id, TEAM, source.revision, now()))
+            .unwrap();
+        source.body.push_str(" Hold the proof.");
+        source.revision += 1;
+        f.mailbox(|m| m.save(&source, now())).unwrap();
+        f.queue(&copy);
+        f.server().change(Change::Sent);
+        if during_send {
+            f.engine
+                .as_ref()
+                .unwrap()
+                .send_next_with(&f.account.id, &f.client(), &Cancel::default(), |_| {
+                    f.hear(true);
+                    // The independent Sent index has not caught up with the feed.
+                    f.server().items.clear();
+                    Ok(Default::default())
+                })
+                .unwrap();
+        } else {
+            f.hear(true);
+            f.server().items.clear();
+            f.push().unwrap();
+        }
+        assert_eq!(f.server().sends(), 0);
+        assert_eq!(f.state().as_deref(), Some("failed"));
+        assert_eq!(f.mailbox(|m| m.draft(&source.id)), Ok(Some(source)));
+        assert_eq!(f.mailbox(|m| m.cancel(&copy.id)), Ok(copy));
+    }
+}
+
+#[test]
+fn a_sent_alias_copy_after_keep_local_survives_a_lagging_sent_index() {
+    for change in [Change::Restyled, Change::Rewritten] {
+        let mut f = Fixture::with_team();
+        let d = f.uploaded_reply_to(TEAM);
+        f.queue(&d);
+        f.server().change(change);
+        f.push().unwrap();
+        f.mailbox(|m| m.cancel(&d.id)).unwrap();
+        f.mailbox(|m| m.keep_local(&d.id)).unwrap();
+        f.server().change(Change::Sent);
+        f.queue(&d);
+        f.hear(true);
+        f.server().items.clear();
+        f.restart();
+        f.push().unwrap();
+        assert_eq!(f.server().sends(), 0);
+        assert_eq!(
+            f.state().as_deref(),
+            (change == Change::Rewritten).then_some("uncertain")
+        );
+    }
 }

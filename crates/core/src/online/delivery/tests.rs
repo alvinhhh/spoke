@@ -11,6 +11,9 @@ use spoke_sync::{Method, Request as WireRequest, Response, parse_mime};
 use std::sync::MutexGuard;
 use tempfile::TempDir;
 
+mod claims;
+mod conflicts;
+mod paging;
 mod senders;
 
 const KEY: [u8; 32] = [71; 32];
@@ -67,6 +70,7 @@ const EDITS: [Change; 6] = [
 struct Item {
     key: u32,
     version: u32,
+    gmail_at: i64,
     /// As the adapters name it.
     folder: &'static str,
     draft: bool,
@@ -112,7 +116,7 @@ impl Item {
             "id": format!("m{}v{}", self.key, self.version),
             "threadId": "thread",
             "historyId": self.version.to_string(),
-            "internalDate": "1798106400000",
+            "internalDate": (self.gmail_at * 1000).to_string(),
             "labelIds": labels,
             "payload": {"headers":[{"name":"Message-ID","value":self.internet_id()},
                 {"name":"From","value":parse_mime(self.mime.as_bytes()).unwrap().from}]},
@@ -183,6 +187,9 @@ struct Server {
     serial: u32,
     /// Every request, except for what never changes: the profile and the names of the folders.
     calls: Vec<String>,
+    /// Unfiltered Sent offsets and history cursors for this mailbox.
+    sent_pages: Vec<usize>,
+    sent_history: Vec<String>,
     /// No connection can be made. Nothing leaves the device, and the transport can prove it.
     unplugged: bool,
     /// Requests with this in their path end with this status, or without an answer if it is 0.
@@ -191,6 +198,7 @@ struct Server {
     mute: bool,
     /// Raised by the next request for a single draft.
     window: Option<Cancel>,
+    send_on_read: bool,
 }
 impl Server {
     fn answer(&mut self, request: &WireRequest) -> Reply {
@@ -199,7 +207,7 @@ impl Server {
         let path = path.trim_start_matches("/v1.0/me").trim_start_matches('/');
         let parts = path.split('/').collect::<Vec<_>>();
         match parts[..] {
-            ["profile"] => return ok(json!({"emailAddress":ME})),
+            ["profile"] => return ok(json!({"emailAddress":ME,"historyId":"150"})),
             [""] => return ok(json!({"id":"dana","mail":ME})),
             ["mailFolders", name] => return ok(json!({"id":name,"parentFolderId":"root"})),
             _ => {}
@@ -239,14 +247,6 @@ impl Server {
         answer
     }
     fn gmail(&mut self, request: &WireRequest, path: &[&str]) -> Reply {
-        let mut query = request.url().query_pairs();
-        let wanted = query.find(|(key, _)| key == "q");
-        let wanted = wanted.map(|(_, q)| q.split_once("rfc822msgid:").unwrap().1.to_owned());
-        let list = |folder: &str, id: fn(&Item) -> Value| {
-            let matches = |i: &&Item| wanted.as_ref().is_none_or(|id| id == i.internet_id());
-            let all = self.items.iter().filter(|i| i.folder == folder);
-            all.filter(matches).map(id).collect::<Value>()
-        };
         let body = || serde_json::from_slice::<Value>(request.body()).unwrap();
         let mime = |message: &Value| {
             let raw = URL_SAFE_NO_PAD.decode(message["raw"].as_str().unwrap());
@@ -259,15 +259,35 @@ impl Server {
             ("GET", ["settings", "sendAs"]) => {
                 ok(self.senders.clone().expect("unexpected sender discovery"))
             }
-            ("GET", ["messages"]) => {
-                ok(json!({"messages":list("sent", |i| json!({"id":i.gmail()["id"]}))}))
-            }
+            ("GET", ["messages"]) => self.gmail_sent(request),
+            ("GET", ["history"]) => self.gmail_sent_history(request),
             ("GET", ["drafts"]) => {
-                ok(json!({"drafts":list("drafts", |i| json!({"id":format!("r{}", i.key)}))}))
+                let mut query = request.url().query_pairs();
+                let wanted = query.find(|(key, _)| key == "q");
+                let id = wanted
+                    .as_ref()
+                    .map(|(_, q)| q.strip_prefix("rfc822msgid:").unwrap());
+                let drafts = self.items.iter().filter(|i| i.folder == "drafts");
+                let matches = drafts.filter(|i| id.is_none_or(|id| id == i.internet_id()));
+                let ids = matches.map(|i| json!({"id":format!("r{}", i.key)}));
+                ok(json!({"drafts":ids.collect::<Value>()}))
             }
             ("GET", ["messages", id]) => {
                 let found = self.items.iter().find(|i| i.gmail()["id"] == *id);
-                found.map_or(reply(404, ""), |i| ok(i.gmail()))
+                found.map_or(reply(404, ""), |i| {
+                    let mut message = i.gmail();
+                    if let Some(old) = i
+                        .mime
+                        .lines()
+                        .find_map(|l| l.strip_prefix("X-Google-Original-Message-ID: "))
+                    {
+                        message["payload"]["headers"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"name":"X-Google-Original-Message-ID","value":old}));
+                    }
+                    ok(message)
+                })
             }
             ("POST", ["messages", "send"]) => {
                 self.add("sent", mime(&body()));
@@ -326,7 +346,11 @@ impl Server {
                     return reply(404, "");
                 };
                 if rest == ["$value"] {
-                    return reply(200, self.items[at].source());
+                    let body = self.items[at].source();
+                    if std::mem::take(&mut self.send_on_read) {
+                        self.change(Change::Sent);
+                    }
+                    return reply(200, body);
                 }
                 if verb != "GET" {
                     let current = self.items[at].graph()["@odata.etag"].clone();
@@ -353,6 +377,7 @@ impl Server {
         self.items.push(Item {
             key: self.serial,
             version: 1,
+            gmail_at: 1_798_106_400,
             folder,
             draft: folder == "drafts",
             unreadable: false,
@@ -492,14 +517,17 @@ impl Fixture {
 
     /// Saved long enough ago to be uploaded.
     fn draft(&self) -> Draft {
+        self.draft_at(now() - 60)
+    }
+    fn draft_at(&self, created: i64) -> Draft {
         self.mailbox(|m| {
-            let mut draft = compose::compose(m, None, Mode::New, None, now() - 60).unwrap();
+            let mut draft = compose::compose(m, None, Mode::New, None, created).unwrap();
             draft.to = "renewals@filings.example".into();
             draft.bcc = "lee@northwind.example".into();
             draft.subject = "Filing slot".into();
             draft.body = "Please keep our slot.".into();
             draft.revision = 1;
-            m.save(&draft, now() - 50).unwrap();
+            m.save(&draft, created + 10).unwrap();
             draft
         })
     }
@@ -615,20 +643,17 @@ fn a_copy_with_our_own_content_holds_nothing_up() {
         f.queue(&draft);
         f.server().calls.clear();
         f.push().unwrap();
-        // The look at the copy comes right before the message goes out, and costs one request.
+        // No Sent search for a brand-new Message-ID. The last read before POST checks the draft.
         let expected = if f.server().graph {
-            [
-                "GET mailFolders/sentitems/messages",
-                "GET messages",
+            vec![
+                "GET messages/item1",
                 "GET messages/item1",
                 "POST sendMail",
                 "GET messages/item1",
                 "DELETE messages/item1",
             ]
         } else {
-            [
-                "GET messages",
-                "GET messages",
+            vec![
                 "GET drafts/r1",
                 "POST messages/send",
                 "GET drafts/r1",
@@ -689,10 +714,17 @@ fn a_message_waits_for_a_person_once_another_client_took_its_copy() {
                 assert_eq!(back, Ok(draft.clone()));
                 assert_eq!(f.trouble().as_deref(), Some("missing"));
             }
-            // Only now it goes out, and what the other client has is left alone.
+            // Even after the user takes it back, check Sent before submitting.
+            // Graph keeps an immutable ID when the Message-ID changes.
+            let already_sent =
+                change == Change::Sent || (change == Change::Renamed && f.server().graph);
             f.queue(&draft);
             f.push().unwrap();
-            assert_eq!((f.state(), f.server().sends()), (None, 1), "{change:?}");
+            assert_eq!(
+                (f.state(), f.server().sends()),
+                (None, usize::from(!already_sent)),
+                "{change:?}"
+            );
             assert_eq!(f.server().items[..theirs.len()], theirs, "{change:?}");
         });
     }
@@ -885,8 +917,8 @@ fn a_look_that_fails_or_is_interrupted_leaves_the_message_in_the_queue() {
             f.server().failure = None;
             f.server().change(Change::Sent);
             let job = f.mailbox(|m| m.claim(now() + 900)).unwrap().unwrap();
-            let decision = preflight(&f.client(), &job, None, &Cancel::default());
-            assert_eq!(decision, Ok(Decision::Stop(SendOutcome::Missing)));
+            let decision = final_check(&f.client(), &job, None, &Cancel::default());
+            assert_eq!(decision, Ok(Some(SendOutcome::Missing)));
         });
     }
     each(|f| {
@@ -968,8 +1000,8 @@ fn a_look_while_a_message_waits_stops_it_or_goes_on_from_the_new_version() {
             let job = f.mailbox(|m| m.claim(now() + 900)).unwrap();
             if change == Change::Touched {
                 let job = job.unwrap();
-                let decision = preflight(&f.client(), &job, None, &Cancel::default());
-                assert_eq!(decision, Ok(Decision::Send));
+                let decision = final_check(&f.client(), &job, None, &Cancel::default());
+                assert_eq!(decision, Ok(None));
             } else {
                 // Accepting the new version here would let the message out without another look.
                 assert!(job.is_none(), "{change:?}");
@@ -978,4 +1010,157 @@ fn a_look_while_a_message_waits_stops_it_or_goes_on_from_the_new_version() {
             }
         });
     }
+}
+
+#[test]
+fn reverting_an_edit_after_a_lost_send_does_not_send_the_same_message_again() {
+    for seen_in_feed in [false, true] {
+        each(|mut f| {
+            let mut draft = f.draft();
+            f.queue(&draft);
+            f.server().mute = true;
+            assert!(f.push().is_err());
+            f.server().mute = false;
+            assert_eq!(f.server().sends(), 1);
+            let lost = f.mailbox(|m| m.uncertain_sends()).unwrap().pop().unwrap();
+            f.mailbox(|m| m.abandon(&draft.id, &lost.internet_id, true))
+                .unwrap();
+            let original = draft.body.clone();
+            draft.revision += 1;
+            draft.body.push_str(" Please call today.");
+            f.mailbox(|m| m.save(&draft, now() - 40)).unwrap();
+            if seen_in_feed {
+                f.hear(true);
+                assert!(!f.mailbox(|m| m.earlier_sends()).unwrap()[0].unchanged);
+            }
+            f.restart();
+            draft.revision += 1;
+            draft.body = original;
+            f.mailbox(|m| m.save(&draft, now() - 35)).unwrap();
+            if seen_in_feed {
+                assert!(f.mailbox(|m| m.earlier_sends()).unwrap()[0].unchanged);
+                let queued = f.mailbox(|m| m.queue(&draft, now() - 30)).unwrap();
+                assert_eq!(queued.state, "submitted");
+            } else {
+                f.queue(&draft);
+            }
+            f.push().unwrap();
+            assert_eq!(f.server().sends(), 1);
+            assert_eq!(f.state(), None);
+        });
+    }
+}
+
+#[test]
+fn missing_copy_in_sent_is_found_before_another_submission() {
+    each(|mut f| {
+        let draft = f.uploaded();
+        f.server().change(Change::Touched);
+        f.hear(false);
+        f.server().change(Change::Sent);
+        f.push().unwrap();
+        assert_eq!(f.trouble().as_deref(), Some("missing"));
+        f.restart();
+        f.queue(&draft);
+        f.push().unwrap();
+        assert_eq!(f.server().sends(), 0);
+        assert_eq!(f.state(), None);
+        assert_eq!(f.mailbox(|m| m.drafts()), Ok(vec![]));
+    });
+}
+
+#[test]
+fn a_different_version_in_sent_never_consumes_the_local_draft() {
+    each(|mut f| {
+        let draft = f.uploaded();
+        f.server().change(Change::Touched);
+        f.hear(false);
+        f.server().change(Change::Rewritten);
+        f.server().change(Change::Sent);
+        f.push().unwrap();
+        assert_eq!(f.trouble().as_deref(), Some("missing"));
+        f.restart();
+        f.queue(&draft);
+        f.push().unwrap();
+        assert_eq!(f.server().sends(), 0);
+        f.restart();
+        f.push().unwrap();
+        assert_eq!(f.server().sends(), 0);
+        assert_eq!(f.state().as_deref(), Some("uncertain"));
+        let held = f.mailbox(|m| m.uncertain_sends()).unwrap().pop().unwrap();
+        assert!(!held.submitted);
+        assert_eq!(
+            f.mailbox(|m| m.cancel(&draft.id)),
+            Err(spoke_store::Error::Uncertain)
+        );
+        assert_eq!(
+            f.mailbox(|m| m.abandon(&draft.id, &held.internet_id, true)),
+            Ok(draft)
+        );
+    });
+}
+
+#[test]
+fn a_moved_graph_copy_is_recognized_even_after_uploading_a_replacement() {
+    for renewed in [false, true] {
+        for place in ["archive", "trash", "sent"] {
+            let mut f = Fixture::new(Provider::Graph);
+            let draft = f.uploaded();
+            f.server().change(Change::Touched);
+            f.hear(false);
+            f.server().change(Change::Renamed);
+            f.server().items[0].folder = place;
+            f.push().unwrap();
+            assert_eq!(f.trouble().as_deref(), Some("missing"));
+            if renewed {
+                f.mailbox(|m| m.retry_draft(&draft.id)).unwrap();
+                f.push().unwrap();
+                assert_eq!(f.server().drafts(), 1);
+            }
+            f.restart();
+            f.queue(&draft);
+            f.push().unwrap();
+            assert_eq!(f.server().sends(), 0, "renewed={renewed} folder={place}");
+            assert_eq!(f.state(), None, "renewed={renewed} folder={place}");
+            assert_eq!(f.mailbox(|m| m.drafts()), Ok(vec![]));
+            f.push().unwrap();
+            assert_eq!(f.server().drafts(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_graph_send_between_comparison_and_post_is_held() {
+    let f = Fixture::new(Provider::Graph);
+    let draft = f.uploaded();
+    f.queue(&draft);
+    f.server().change(Change::Touched);
+    f.server().send_on_read = true;
+    f.push().unwrap();
+    assert_eq!(f.server().sends(), 0);
+    assert_eq!(f.state().as_deref(), Some("uncertain"));
+    f.hear(true);
+    assert_eq!(f.state(), None);
+}
+
+#[test]
+fn original_gmail_identifier_finds_the_renamed_copy_without_rewriting_its_headers() {
+    let mut f = Fixture::new(Provider::Gmail);
+    let draft = f.uploaded();
+    let original = f.server().items[0].internet_id().to_string();
+    f.server().change(Change::Touched);
+    f.hear(false);
+    f.server().change(Change::Renamed);
+    f.server().items[0]
+        .mime
+        .insert_str(0, &format!("X-Google-Original-Message-ID: {original}\r\n"));
+    f.push().unwrap();
+    assert_eq!(f.trouble().as_deref(), Some("missing"));
+    f.restart();
+    f.queue(&draft);
+    f.push().unwrap();
+    assert_eq!(f.server().sends(), 0);
+    assert_eq!(f.state(), None);
+    assert_eq!(f.mailbox(|m| m.drafts()), Ok(vec![]));
+    assert_eq!(f.server().items[0].internet_id(), "<renamed@paper.example>");
 }

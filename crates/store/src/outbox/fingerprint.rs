@@ -28,9 +28,19 @@ pub(super) fn known(prints: &[String], copy: &Draft) -> bool {
 
 /// Version 2. Equal exactly if `spoke_sync::same_draft` holds: the recipients would get the same.
 /// `None` if a part cannot be read with certainty. Then only the same bytes are the same draft.
+/// A Sent item may omit Bcc. Equality on public recipients alone is a
+/// reason to ask, never proof that the full envelope was delivered.
+pub(super) fn without_bcc(d: &Draft) -> Option<String> {
+    normalized(d, "")
+}
+
 fn normal(d: &Draft) -> Option<String> {
+    normalized(d, &d.bcc)
+}
+
+fn normalized(d: &Draft, bcc: &str) -> Option<String> {
     let mut recipients = Vec::new();
-    for field in [&d.to, &d.cc, &d.bcc] {
+    for field in [d.to.as_str(), d.cc.as_str(), bcc] {
         let mut people = address::strict(field)?;
         people.sort_unstable();
         people.dedup();

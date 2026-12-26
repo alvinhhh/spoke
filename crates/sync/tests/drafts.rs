@@ -939,19 +939,89 @@ fn gmail_reconciliation_covers_trash_index_delay_and_replaced_ids() {
     script.done();
 }
 
+fn graph_copy() -> Value {
+    json!({
+        "id":"m1", "isDraft":false, "internetMessageId":format!("<{ID}>"),
+        "from":{"emailAddress":{"address":"ME@example.test"}}
+    })
+}
+
+#[test]
+fn graph_reconciliation_requires_the_account_from_in_every_folder() {
+    let own = graph_copy();
+    let other = json!({"emailAddress":{"address":"other@example.test"}});
+    let mut no_from = own.clone();
+    no_from.as_object_mut().unwrap().remove("from");
+    no_from["sender"] = own["from"].clone();
+    let mut wrong_from = own.clone();
+    wrong_from["from"] = other.clone();
+    let mut wrong_sender = own.clone();
+    wrong_sender["sender"] = other;
+    let mut malformed = own.clone();
+    malformed["from"] = json!({"emailAddress":{"name":"me@example.test"}});
+    let mut no_status = own.clone();
+    no_status.as_object_mut().unwrap().remove("isDraft");
+    let mut no_id = own.clone();
+    no_id.as_object_mut().unwrap().remove("id");
+    for item in [
+        no_from,
+        wrong_from,
+        wrong_sender,
+        malformed,
+        no_status,
+        no_id,
+    ] {
+        for mut replies in [vec![], vec![ok(json!({"value":[]}))]] {
+            replies.push(ok(json!({"value":[item]})));
+            let (client, script) = Script::client(Graph, replies);
+            assert_eq!(client.reconcile(ID), Err(Error::Ambiguous), "{item}");
+            for r in script.done() {
+                assert_eq!(r.method(), Method::GET);
+                assert_eq!(
+                    queries(&r, "$select"),
+                    ["id,internetMessageId,isDraft,from,sender"]
+                );
+            }
+        }
+    }
+    let (client, script) = Script::client(Graph, vec![]);
+    assert_eq!(
+        client.reconcile_from(ID, "other@example.test"),
+        Err(Error::AccountMismatch)
+    );
+    assert!(script.done().is_empty());
+}
+
+#[test]
+fn graph_reconciliation_checks_later_pages_for_conflicting_copies() {
+    let mut other = graph_copy();
+    other["id"] = json!("m2");
+    other["from"]["emailAddress"]["address"] = json!("other@example.test");
+    let next = "https://graph.microsoft.com/v1.0/me/messages?$skip=1";
+    let (client, script) = Script::client(
+        Graph,
+        vec![
+            ok(json!({"value":[]})),
+            ok(json!({"value":[graph_copy()], "@odata.nextLink":next})),
+            ok(json!({"value":[other]})),
+        ],
+    );
+    assert_eq!(client.reconcile(ID), Err(Error::Ambiguous));
+    assert_eq!(script.done()[2].url().as_str(), next);
+}
+
 #[test]
 fn graph_reconciliation_finds_moved_mail_but_not_pending_drafts() {
-    let found = |draft: bool| {
-        ok(json!({"value":[{"id":"m1","isDraft":draft,"internetMessageId":format!("<{ID}>")}]}))
-    };
+    let found = || ok(json!({"value":[graph_copy()]}));
+    let pending = json!({"id":"m1","isDraft":true,"internetMessageId":format!("<{ID}>")});
     let none = || ok(json!({"value":[]}));
     for (replies, expected) in [
-        (vec![found(false)], Some("m1")),
-        (vec![none(), found(false)], Some("m1")),
+        (vec![found()], Some("m1")),
+        (vec![none(), found()], Some("m1")),
         // A mailbox without that folder.
-        (vec![reply(404, ""), found(false)], Some("m1")),
+        (vec![reply(404, ""), found()], Some("m1")),
         // Graph keeps outgoing mail in Drafts until it is handed over.
-        (vec![none(), found(true)], None),
+        (vec![none(), ok(json!({"value":[pending]}))], None),
         (vec![none(), none()], None),
         // The wider query is an addition and may be refused.
         (vec![none(), reply(400, "")], None),
@@ -977,6 +1047,21 @@ fn graph_reconciliation_finds_moved_mail_but_not_pending_drafts() {
     let (client, script) = Script::client(Graph, replies);
     assert_eq!(client.reconcile(ID), Ok(None));
     script.done();
+    let pages = (0..10)
+        .map(|n| page("mailFolders/sentitems/messages", n))
+        .collect();
+    for replies in [
+        pages,
+        vec![none(), reply(400, "")],
+        vec![none(), reply(404, "")],
+    ] {
+        let (client, script) = Script::client(Graph, replies);
+        assert_eq!(
+            client.reconcile_before_retry(ID, &account(Graph).email),
+            Err(Error::Ambiguous)
+        );
+        script.done();
+    }
     for failure in [Err(Error::Offline), reply(503, "")] {
         let error = failure.as_ref().map_or_else(|e| *e, |_| Error::Server);
         let (client, script) = Script::client(Graph, vec![none(), failure]);
@@ -1032,3 +1117,145 @@ fn saved_drafts_carry_every_recipient_and_file_to_the_provider() {
     let raw = URL_SAFE_NO_PAD.decode(raw.as_str().unwrap()).unwrap();
     assert_eq!(parse_mime(&raw).unwrap().internet_id, ID);
 }
+
+#[test]
+fn gmail_resubmission_checks_rewritten_ids_older_than_the_first_page() {
+    let none = || ok(json!({}));
+    let recent = || ok(json!({"nextPageToken":"more"}));
+    let found = ok(json!({"messages":[{"id":"m1"}]}));
+    let proof = sent(
+        json!(["SENT"]),
+        json!([
+            {"name":"From","value":account(Gmail).email},
+            {"name":"Message-ID","value":"<new@mail.gmail.com>"},
+            {"name":"X-Google-Original-Message-ID","value":format!("<{ID}>")}
+        ]),
+    );
+    // Old timestamps on the first Sent page do not prove that later
+    // pages are safe to ignore. The clock can be wrong on either device.
+    let history = ok(json!({"messages":[{"id":"old"}],"nextPageToken":"older"}));
+    let old = ok(
+        json!({"id":"old","internalDate":"1699999999000","labelIds":["SENT"],
+        "payload":{"headers":[{"name":"Message-ID","value":"<old@paper.example>"}]}}),
+    );
+    let (client, script) = Script::client(
+        Gmail,
+        vec![
+            none(),
+            recent(),
+            ok(json!({"historyId":"130"})),
+            history,
+            old,
+            recent(),
+            found,
+            proof,
+        ],
+    );
+    assert_eq!(
+        client.reconcile_before_retry(ID, &account(Gmail).email),
+        Ok(Some("m1".into()))
+    );
+    let seen = script.done();
+    assert!(queries(&seen[5], "q").is_empty());
+    assert_eq!(queries(&seen[5], "pageToken"), ["older"]);
+    assert_eq!(queries(&seen[6], "pageToken"), ["more"]);
+    // A provider can keep yielding pages. Reaching our work limit
+    // must not authorize a resend.
+    let mut replies = vec![none(), recent(), ok(json!({"historyId":"130"}))];
+    replies.extend((0..9).map(|i| ok(json!({"nextPageToken":format!("more{i}")}))));
+    let (client, script) = Script::client(Gmail, replies);
+    assert_eq!(
+        client.reconcile_before_retry(ID, &account(Gmail).email),
+        Err(Error::Protocol)
+    );
+    script.done();
+}
+
+#[test]
+fn a_gmail_retry_needs_conclusive_metadata_even_for_index_misses() {
+    let none = || ok(json!({}));
+    let hit = || ok(json!({"messages":[{"id":"m1"}]}));
+    let identifier = json!({"name":"Message-ID","value":format!("<{ID}>")});
+    let other = json!({"name":"Message-ID","value":"<somebody@example.test>"});
+    let from = json!({"name":"From","value":account(Gmail).email});
+    for direct in [true, false] {
+        for response in [
+            reply(404, ""),
+            sent(json!(["SENT"]), json!([from])),
+            sent(json!(["SENT"]), json!([from, identifier, identifier])),
+            sent(
+                json!(["SENT"]),
+                json!([other, {"name":"X-Google-Original-Message-ID","value":null}]),
+            ),
+            sent(json!(["DRAFT"]), json!([from, identifier])),
+        ] {
+            let replies = if direct {
+                vec![hit(), response, hit()]
+            } else {
+                vec![none(), hit(), response]
+            };
+            let (client, _) = Script::client(Gmail, replies);
+            assert_eq!(
+                client.reconcile_before_retry(ID, &account(Gmail).email),
+                Err(Error::Ambiguous)
+            );
+        }
+    }
+    // A disappearing result does not prevent another message proving delivery.
+    let two = ok(json!({"messages":[{"id":"gone"},{"id":"m1"}]}));
+    let (client, script) = Script::client(
+        Gmail,
+        vec![
+            two,
+            reply(404, ""),
+            sent(json!(["SENT"]), json!([from, identifier])),
+        ],
+    );
+    assert_eq!(
+        client.reconcile_before_retry(ID, &account(Gmail).email),
+        Ok(Some("m1".into()))
+    );
+    script.done();
+}
+
+#[test]
+fn an_unresolved_graph_submission_does_not_authorize_a_retry() {
+    let none = || ok(json!({"value":[]}));
+    let hit = |item| ok(json!({"value":[item]}));
+    for item in [
+        json!({"id":"m1","isDraft":true,"internetMessageId":format!("<{ID}>")}),
+        json!({"id":"m1","isDraft":false,"from":graph_copy()["from"]}),
+        json!({"id":"m1","isDraft":false,"internetMessageId":null}),
+    ] {
+        let (client, _) = Script::client(Graph, vec![none(), hit(item.clone())]);
+        assert_eq!(
+            client.reconcile_before_retry(ID, &account(Graph).email),
+            Err(Error::Ambiguous)
+        );
+        let (client, _) = Script::client(Graph, vec![hit(item), none()]);
+        assert_eq!(
+            client.reconcile_before_retry(ID, &account(Graph).email),
+            Err(Error::Ambiguous)
+        );
+    }
+}
+
+#[test]
+fn reconciliation_obeys_a_service_wide_retry_after() {
+    for p in [Gmail, Graph] {
+        let mut busy = reply(503, "").unwrap();
+        busy.retry_after = Some(75);
+        let (client, script) = Script::client(p, vec![Ok(busy)]);
+        assert_eq!(
+            client.reconcile(ID),
+            Err(Error::RateLimited { retry_after: 75 })
+        );
+        script.done();
+    }
+}
+
+#[path = "drafts/graph_evidence.rs"]
+mod graph_evidence;
+
+#[path = "drafts/gmail_evidence.rs"]
+mod gmail_evidence;

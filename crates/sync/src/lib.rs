@@ -20,9 +20,44 @@ pub use transport::{Http, Method, Request, Response, Transport};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use spoke_model::{Account, Draft, Message, Mutation, Page, Provider};
+use spoke_model::{Account, Draft, Message, Mutation, Page, Provider, SentProgress};
 use std::{collections::HashMap, sync::Mutex};
 use thiserror::Error;
+
+/// Evidence for one earlier submission or provider copy in this mailbox.
+/// The history ID must precede its first write. Without one, Gmail walks
+/// Sent without relying on the device clock or the search index.
+#[derive(Default, Clone, Copy)]
+pub struct SentSearch<'a> {
+    pub gmail_history: Option<&'a str>,
+    pub progress: Option<&'a SentProgress>,
+}
+
+/// A missing result never authorizes an automatic retry. A partial or
+/// inconclusive scan must not be interpreted as a complete negative.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SentLookup<T> {
+    Found(T),
+    Missing(SentProgress),
+    Inconclusive(SentProgress),
+    Continue(SentProgress),
+}
+
+impl<T> SentLookup<T> {
+    fn complete(self) -> Result<Option<T>> {
+        match self {
+            Self::Found(hit) => Ok(Some(hit)),
+            Self::Missing(_) => Ok(None),
+            Self::Continue(_) | Self::Inconclusive(_) => Err(Error::Ambiguous),
+        }
+    }
+}
+
+impl<T> From<Option<T>> for SentLookup<T> {
+    fn from(hit: Option<T>) -> Self {
+        hit.map_or_else(|| Self::Missing(SentProgress::default()), Self::Found)
+    }
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -314,11 +349,23 @@ impl<T: Transport> Client<T> {
     }
 
     fn bytes(&self, req: Request) -> Result<Vec<u8>> {
+        let read = req.method() == Method::GET;
         let reply = self.transport.execute(req).map_err(|error| match error {
             // Outside submission there is no delivery doubt to preserve.
             Error::NotConnected => Error::Offline,
             other => other,
         })?;
+        // A 503 on one metadata read need not stop the entire mailbox,
+        // unless the service explicitly asked us to back off. Never turn
+        // an uncertain POST into permission to repeat it.
+        if read
+            && reply.status == 503
+            && let Some(after) = reply.retry_after
+        {
+            return Err(Error::RateLimited {
+                retry_after: after.max(1),
+            });
+        }
         transport::checked(reply)
     }
 
@@ -512,10 +559,14 @@ impl<T: Transport> Client<T> {
     /// Returns the current revision of a known draft, even if its Message-ID changed.
     /// `None` means that it was sent, moved to trash or deleted.
     pub fn refresh_draft(&self, reference: &RemoteDraft) -> Result<Option<RemoteDraft>> {
+        self.draft_by_id(&reference.id)
+    }
+
+    pub fn draft_by_id(&self, id: &str) -> Result<Option<RemoteDraft>> {
         match self.account.provider {
             Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
-            Provider::Gmail => self.gmail_refresh(&reference.id),
-            Provider::Graph => self.graph_refresh(&reference.id),
+            Provider::Gmail => self.gmail_refresh(id),
+            Provider::Graph => self.graph_refresh(id),
         }
     }
 
@@ -571,14 +622,20 @@ impl<T: Transport> Client<T> {
     /// Deletes the referenced revision. This can be repeated after `Ambiguous`,
     /// because a changed draft is kept and a missing one counts as deleted.
     pub fn delete_draft(&self, previous: &RemoteDraft) -> Result<()> {
+        self.delete_existing_draft(previous).map(|_| ())
+    }
+
+    /// True only for a successful DELETE. Absence on lookup may instead
+    /// mean another client already submitted the draft.
+    pub fn delete_existing_draft(&self, previous: &RemoteDraft) -> Result<bool> {
         let result = match self.account.provider {
             Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
             Provider::Gmail => self.gmail_delete(previous),
             Provider::Graph => self.graph_delete(previous),
         };
         match result {
-            Err(Error::NotFound) => Ok(()),
-            other => other,
+            Err(Error::NotFound) => Ok(false),
+            other => other.map(|()| true),
         }
     }
 
@@ -605,6 +662,24 @@ impl<T: Transport> Client<T> {
         internet_id: &str,
         options: &DeliveryOptions,
     ) -> Result<()> {
+        self.send_from_checked(sender, draft, parent, internet_id, options, || {
+            Ok(None::<()>)
+        })
+        .map(drop)
+    }
+
+    /// Finish preparing the request, including any send-as lookup, before
+    /// the caller checks the remote draft. Some(reason) prevents submission.
+    /// No other provider request comes between the check and the send.
+    pub fn send_from_checked<R>(
+        &self,
+        sender: &str,
+        draft: &Draft,
+        parent: Option<&Message>,
+        internet_id: &str,
+        options: &DeliveryOptions,
+        before_submit: impl FnOnce() -> Result<Option<R>>,
+    ) -> Result<Option<R>> {
         if [&draft.to, &draft.cc, &draft.bcc]
             .iter()
             .all(|s| s.trim().is_empty())
@@ -618,9 +693,12 @@ impl<T: Transport> Client<T> {
             {
                 return Err(Error::AccountMismatch);
             }
-            return self
-                .protocol()?
-                .submit(&self.account, draft, parent, internet_id, options);
+            let protocol = self.protocol()?;
+            if let Some(reason) = before_submit()? {
+                return Ok(Some(reason));
+            }
+            protocol.submit(&self.account, draft, parent, internet_id, options)?;
+            return Ok(None);
         }
         let raw = outgoing_from(&self.account, sender, draft, parent, internet_id, options)?;
         self.check_sender(sender)?;
@@ -629,7 +707,84 @@ impl<T: Transport> Client<T> {
             Provider::Gmail => self.gmail_send_request(draft, parent, raw)?,
             Provider::Graph => self.graph_send_request(raw)?,
         };
-        self.submit(req).map(drop).map_err(undecided)
+        if let Some(reason) = before_submit()? {
+            return Ok(Some(reason));
+        }
+        self.submit(req).map(|_| None).map_err(undecided)
+    }
+
+    /// Check what became of a missing draft, including a copy already moved
+    /// out of Sent. An unavailable or inconsistent hit must stop submission.
+    pub fn sent_draft_copy(
+        &self,
+        internet_id: &str,
+        sender: &str,
+        immutable: Option<&str>,
+        search: SentSearch<'_>,
+    ) -> Result<SentLookup<Message>> {
+        let hit = if self.account.provider == Provider::Graph {
+            self.graph_reconcile(
+                mime::message_id(internet_id)?,
+                graph::Lookup::Original(sender),
+            )?
+        } else {
+            match self.locate_submission(internet_id, sender, Some(search))? {
+                SentLookup::Continue(more) => return Ok(SentLookup::Continue(more)),
+                SentLookup::Found(hit) => Some(hit),
+                SentLookup::Inconclusive(p) => return Ok(SentLookup::Inconclusive(p)),
+                SentLookup::Missing(p) => return Ok(SentLookup::Missing(p)),
+            }
+        };
+        // Only Graph uses the same provider ID for a draft and its sent copy.
+        let immutable = immutable.filter(|_| self.account.provider == Provider::Graph);
+        let Some(uid) = hit.as_deref().or(immutable) else {
+            return Ok(SentLookup::Missing(SentProgress::default()));
+        };
+        let message = match self.account.provider {
+            Provider::Graph => {
+                let Some(found) =
+                    self.graph_sent_item(uid, hit.as_ref().map(|_| internet_id), sender)?
+                else {
+                    return Ok(SentLookup::Missing(SentProgress::default()));
+                };
+                coverage::Budget::default().admit(found)
+            }
+            Provider::Gmail if hit.is_some() => {
+                // Reconciliation verified Message-ID or X-Google-Original-Message-ID
+                // against this exact Gmail ID. The raw MIME may only show the new one.
+                let found = self.message(uid).map_err(|e| {
+                    if e == Error::NotFound {
+                        Error::Ambiguous
+                    } else {
+                        e
+                    }
+                })?;
+                if !found.labels.iter().any(|label| label == "SENT")
+                    || found.labels.iter().any(|label| label == "DRAFT")
+                {
+                    return Err(Error::Ambiguous);
+                }
+                found
+            }
+            _ => return Err(Error::Unsupported),
+        };
+        if message.id != uid || message.account_id != self.account.id {
+            return Err(Error::AccountMismatch);
+        }
+        if !message.from.eq_ignore_ascii_case(sender) {
+            return Err(Error::Ambiguous);
+        }
+        Ok(SentLookup::Found(message))
+    }
+
+    /// Graph draft inspection can involve MIME and folder requests after
+    /// the metadata read. Recheck the revision immediately before POST.
+    pub fn verify_before_send(&self, latest: &RemoteDraft) -> Result<()> {
+        match self.account.provider {
+            Provider::Graph => self.graph_still_draft(latest),
+            Provider::Gmail => Ok(()),
+            Provider::Imap | Provider::Pop3 => Err(Error::Unsupported),
+        }
     }
 
     /// Looks for a sent message. `None` never proves that it was not sent.
@@ -640,15 +795,63 @@ impl<T: Transport> Client<T> {
     /// A matching message sent as another address is a reason to stop.
     /// It cannot confirm delivery or justify a second submission.
     pub fn reconcile_from(&self, internet_id: &str, sender: &str) -> Result<Option<String>> {
+        self.locate_submission(internet_id, sender, None)?
+            .complete()
+    }
+
+    /// A user is about to submit again. A partial search cannot safely
+    /// rule out a rewritten Message-ID from the earlier attempt.
+    pub fn reconcile_before_retry(
+        &self,
+        internet_id: &str,
+        sender: &str,
+    ) -> Result<Option<String>> {
+        self.locate_submission(internet_id, sender, Some(SentSearch::default()))?
+            .complete()
+    }
+
+    /// Uses the historical From address recorded with a durable attempt.
+    /// A primary address change never authorizes sending as the old address.
+    /// All lookups still use the current mailbox connection.
+    pub fn reconcile_attempt(
+        &self,
+        internet_id: &str,
+        sender: &str,
+        search: SentSearch<'_>,
+    ) -> Result<SentLookup<String>> {
+        if self.account.provider == Provider::Graph {
+            return self
+                .graph_reconcile(
+                    mime::message_id(internet_id)?,
+                    graph::Lookup::Submission(sender),
+                )
+                .map(SentLookup::from);
+        }
+        self.locate_submission(internet_id, sender, Some(search))
+    }
+
+    fn locate_submission(
+        &self,
+        internet_id: &str,
+        sender: &str,
+        search: Option<SentSearch<'_>>,
+    ) -> Result<SentLookup<String>> {
         let id = mime::message_id(internet_id)?;
         let alias = (!sender.eq_ignore_ascii_case(&self.account.email)).then_some(sender);
         if alias.is_some() && self.account.provider != Provider::Gmail {
             return Err(Error::AccountMismatch);
         }
         match self.account.provider {
-            Provider::Imap | Provider::Pop3 => Ok(None),
-            Provider::Gmail => self.gmail_reconcile(id, sender),
-            Provider::Graph => self.graph_reconcile(id),
+            Provider::Imap | Provider::Pop3 => Ok(SentLookup::Missing(SentProgress::default())),
+            Provider::Gmail => self.gmail_reconcile(id, sender, search),
+            Provider::Graph => self
+                .graph_reconcile(
+                    id,
+                    search.map_or(graph::Lookup::Observe, |_| {
+                        graph::Lookup::Submission(sender)
+                    }),
+                )
+                .map(SentLookup::from),
         }
     }
 }

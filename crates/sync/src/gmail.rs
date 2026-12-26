@@ -1,4 +1,5 @@
 mod sendas;
+mod sent;
 use super::*;
 use crate::{
     coverage::{Budget, placeholder},
@@ -50,11 +51,31 @@ fn gmail_raw(raw: Vec<u8>, draft: &Draft, parent: Option<&Message>) -> Result<Va
 }
 
 fn array<'a>(v: &'a Value, key: &str) -> Result<&'a [Value]> {
-    match v.get(key) {
+    match v.as_object().ok_or(Error::Protocol)?.get(key) {
         None => Ok(&[]),
         Some(Value::Array(items)) => Ok(items),
         _ => Err(Error::Protocol),
     }
+}
+
+fn history_ids(v: &Value) -> Result<Vec<&str>> {
+    let mut ids = vec![];
+    for h in array(v, "history")? {
+        for msg in array(h, "messages")? {
+            ids.push(required(msg, "id")?);
+        }
+        for k in [
+            "messagesAdded",
+            "messagesDeleted",
+            "labelsAdded",
+            "labelsRemoved",
+        ] {
+            for item in array(h, k)? {
+                ids.push(required(&item["message"], "id")?);
+            }
+        }
+    }
+    Ok(ids)
 }
 
 fn gmail_token(v: &Value, current: Option<&str>) -> Result<Option<String>> {
@@ -127,6 +148,9 @@ fn identified(message: &Value, id: &str) -> Result<bool> {
 }
 
 fn gmail_draft(v: &Value) -> Result<RemoteDraft> {
+    if labelled(&v["message"], "SENT")? {
+        return Err(Error::Conflict);
+    }
     Ok(RemoteDraft {
         id: required(v, "id")?.into(),
         revision: required(&v["message"], "id")?.into(),
@@ -316,22 +340,7 @@ impl<T: Transport> Client<T> {
             next,
             ..Default::default()
         };
-        let mut ids = vec![];
-        for h in array(&v, "history")? {
-            for msg in array(h, "messages")? {
-                ids.push(required(msg, "id")?);
-            }
-            for k in [
-                "messagesAdded",
-                "messagesDeleted",
-                "labelsAdded",
-                "labelsRemoved",
-            ] {
-                for item in array(h, k)? {
-                    ids.push(required(&item["message"], "id")?);
-                }
-            }
-        }
+        let ids = history_ids(&v)?;
         // A record can appear in several categories. The current message wins.
         self.gmail_load(&mut page, ids)?;
         Ok(page)
@@ -497,52 +506,6 @@ impl<T: Transport> Client<T> {
         Ok(self
             .request(Method::POST, &["messages", "send"])?
             .json(gmail_raw(raw, draft, parent)?))
-    }
-
-    pub(super) fn gmail_reconcile(&self, id: &str, sender: &str) -> Result<Option<String>> {
-        let mut seen = HashSet::new();
-        // Search misses a new message until it is indexed, and one whose Message-ID
-        // was replaced. The most recent sent mail is therefore compared as well.
-        for (query, pages) in [(Some(format!("in:sent rfc822msgid:<{id}>")), 10), (None, 1)] {
-            let mut next: Option<String> = None;
-            for _ in 0..pages {
-                let mut req = self
-                    .request(Method::GET, &["messages"])?
-                    .query("labelIds", "SENT")
-                    .query("includeSpamTrash", "true")
-                    .query("maxResults", "10");
-                if let Some(q) = &query {
-                    req = req.query("q", q);
-                }
-                if let Some(token) = &next {
-                    req = req.query("pageToken", token);
-                }
-                let page = self.json(req)?;
-                for hit in array(&page, "messages")? {
-                    let key = required(hit, "id")?;
-                    if !seen.insert(key.to_owned()) {
-                        continue;
-                    }
-                    let message = match self.gmail_summary("messages", key, "metadata") {
-                        Err(Error::NotFound) => continue,
-                        other => other?,
-                    };
-                    if labelled(&message, "SENT")? && identified(&message, id)? {
-                        if headers(&message, "From")?.len() != 1
-                            || !envelope(&message)?.from.eq_ignore_ascii_case(sender)
-                        {
-                            return Err(Error::Ambiguous);
-                        }
-                        return Ok(Some(key.to_owned()));
-                    }
-                }
-                next = gmail_token(&page, next.as_deref())?;
-                if next.is_none() {
-                    break;
-                }
-            }
-        }
-        Ok(None)
     }
 }
 

@@ -126,7 +126,7 @@ impl Mailbox {
             },
         )?;
         store(&tx, &self.account, &d, now)?;
-        senders::link_copy(&tx, id, &d.id)?;
+        senders::link_copy(&tx, id, &d.id, now)?;
         tx.execute(
             "INSERT INTO sender_copies(source,revision,copy) VALUES(?1,?2,?3)",
             params![id, expected, d.id],
@@ -198,7 +198,7 @@ impl Mailbox {
             )?;
         }
         if !self.account.sample {
-            senders::link_copy(&tx, &previous, &draft.id)?;
+            senders::link_copy(&tx, &previous, &draft.id, now)?;
         }
         // Save these in the same transaction. A crash must not cause a
         // recovered draft to inherit a more permissive mailbox default.

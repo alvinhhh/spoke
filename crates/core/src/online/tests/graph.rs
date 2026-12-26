@@ -697,8 +697,6 @@ fn another_person_at_the_same_address_gets_no_request_and_no_queued_mail() {
     // Some accounts have nothing but a sign-in name, in any case.
     f.server().profile = person(SUBJECT, json!(null), "DANA@northwind.example");
     f.expect([
-        nothing(SENT_LOOKUP),
-        nothing("messages"),
         step(Method::POST, "sendMail", raw(202, "")),
         holds(INBOX, &[]),
     ]);
@@ -1084,10 +1082,10 @@ fn sending_also_removes_the_copy_that_an_interrupted_save_left_behind() {
     let copy = f.uploaded("copy");
     f.queue(&draft);
     f.expect([
-        nothing(SENT_LOOKUP),
-        nothing("messages"),
         // Another client could have sent or changed the copy, so it is looked at first.
         get(DRAFT_LOOKUP, json!({"value":[copy.resource()]})),
+        get(copy.path(), copy.resource()),
+        // Verify the last read still names an unsent draft before POST.
         get(copy.path(), copy.resource()),
         step(Method::POST, "sendMail", raw(202, "")),
         get(DRAFT_LOOKUP, json!({"value":[copy.resource()]})),
@@ -1373,9 +1371,9 @@ fn a_file_added_later_stays_on_this_device_until_the_message_is_sent() {
     // The recipient gets everything, and the outdated copy goes away.
     f.queue(&draft);
     f.expect([
-        nothing(SENT_LOOKUP),
-        nothing("messages"),
         // Nobody else has changed or sent the outdated copy.
+        get(copy.path(), copy.resource()),
+        // Verify the last read still names an unsent draft before POST.
         get(copy.path(), copy.resource()),
         step(Method::POST, "sendMail", raw(202, "")),
         get(copy.path(), copy.resource()),
@@ -1481,11 +1479,7 @@ fn an_unanswered_send_is_never_repeated_and_the_sent_copy_settles_it() {
     let mut f = Fixture::new(&[INBOX, SENT], &[]);
     let draft = f.draft("Please keep our slot.");
     f.queue(&draft);
-    f.expect([
-        nothing(SENT_LOOKUP),
-        nothing("messages"),
-        step(Method::POST, "sendMail", error(504, "UnknownError")),
-    ]);
+    f.expect([step(Method::POST, "sendMail", error(504, "UnknownError"))]);
     assert_eq!(f.sync(), Err(Error::Uncertain));
     f.restart();
     let submitted = f.writes()[0].clone();
@@ -1576,11 +1570,7 @@ fn throttling_inside_a_page_stores_nothing_and_holds_back_later_requests() {
 fn a_throttled_send_waits_in_the_queue_and_is_not_in_doubt() {
     let f = Fixture::new(&[INBOX], &[]);
     f.queue(&f.draft("Please keep our slot."));
-    f.expect([
-        nothing(SENT_LOOKUP),
-        nothing("messages"),
-        throttled(Method::POST, "sendMail"),
-    ]);
+    f.expect([throttled(Method::POST, "sendMail")]);
     assert_eq!(f.sync(), Err(Error::RateLimited));
     f.done();
     assert_eq!(f.ask(json!({"op":"outbox"})).unwrap()[0]["state"], "queued");
@@ -1602,8 +1592,6 @@ fn a_reply_read_on_another_device_ends_the_follow_up() {
     draft.revision += 1;
     f.queue(&draft);
     f.expect([
-        nothing(SENT_LOOKUP),
-        nothing("messages"),
         step(Method::POST, "sendMail", raw(202, "")),
         holds(INBOX, &[]),
     ]);
@@ -2067,8 +2055,6 @@ fn awaited(folders: &[&str]) -> (Fixture, Mail) {
     draft.revision += 1;
     f.queue(&draft);
     f.expect([
-        nothing(SENT_LOOKUP),
-        nothing("messages"),
         step(Method::POST, "sendMail", raw(202, "")),
         holds(INBOX, &[]),
     ]);
@@ -2145,11 +2131,7 @@ fn one_check_follows_the_inbox_to_a_reply_many_pages_later() {
             f.queue(&f.draft(text));
         }
         if !quiet {
-            f.expect([
-                nothing(SENT_LOOKUP),
-                nothing("messages"),
-                step(Method::POST, "sendMail", raw(202, "")),
-            ]);
+            f.expect([step(Method::POST, "sendMail", raw(202, ""))]);
         }
         f.expect([
             get(delta(INBOX, "1"), partial(&[], skip(INBOX, "a"))),

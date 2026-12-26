@@ -193,3 +193,70 @@ END;
 INSERT INTO outbox_tickets(draft,ticket)
 SELECT id,lower(hex(randomblob(16))) FROM outbox
 WHERE state<>'submitted' AND NOT EXISTS (SELECT 1 FROM outbox_tickets WHERE draft=outbox.id);
+
+-- Graph's immutable item ID survives a send and a move, even if the
+-- provider rewrites Message-ID. Keep it across replacement uploads.
+CREATE TABLE IF NOT EXISTS draft_copy_refs (
+    internet_id TEXT PRIMARY KEY REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    sender TEXT NOT NULL, created INTEGER NOT NULL, remote TEXT
+);
+INSERT OR IGNORE INTO draft_copy_refs(internet_id,sender,created,remote)
+    SELECT a.internet_id,o.sender,o.created,
+        CASE WHEN s.internet_id=a.internet_id THEN d.remote END
+    FROM attempts a JOIN origins o ON o.id=a.draft
+    JOIN drafts d ON d.id=a.draft LEFT JOIN draft_copies s ON s.draft=a.draft
+    WHERE a.revision<0 AND a.sent_at IS NULL;
+
+-- Retrying advances the lease clock, never the start of the interval
+-- in which a provider could have accepted this Message-ID.
+CREATE TABLE IF NOT EXISTS delivery_windows (
+    internet_id TEXT PRIMARY KEY REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    first_pickup INTEGER NOT NULL
+);
+
+-- A copy known to be a draft at the start of a successful save or
+-- refresh cannot have been sent by another device before that check.
+CREATE TABLE IF NOT EXISTS draft_checks (
+    draft TEXT PRIMARY KEY REFERENCES draft_copies(draft) ON UPDATE CASCADE ON DELETE CASCADE,
+    checked INTEGER NOT NULL
+);
+
+-- Provider history captured before an upload or submission. A local clock
+-- cannot establish a lower bound on when Gmail accepted the message.
+CREATE TABLE IF NOT EXISTS gmail_draft_history (
+    draft TEXT PRIMARY KEY REFERENCES draft_copies(draft) ON UPDATE CASCADE ON DELETE CASCADE,
+    cursor TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gmail_send_history (
+    internet_id TEXT PRIMARY KEY REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    cursor TEXT NOT NULL
+);
+
+-- Discard partial lookup evidence when a send leaves the queue.
+CREATE TABLE IF NOT EXISTS delivery_checks (
+    draft TEXT NOT NULL REFERENCES outbox(id) ON DELETE CASCADE,
+    candidate TEXT NOT NULL REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    checked TEXT NOT NULL,
+    PRIMARY KEY(draft,candidate)
+);
+CREATE TRIGGER IF NOT EXISTS retire_delivery_checks AFTER UPDATE OF state ON outbox
+WHEN NEW.state='submitted'
+BEGIN
+    DELETE FROM delivery_checks WHERE draft=NEW.id;
+END;
+
+-- Keep the user's decision about each earlier copy separate from the
+-- current send. A later positive sighting supersedes a missing-copy warning.
+CREATE TABLE IF NOT EXISTS copy_reviews (
+    draft TEXT NOT NULL REFERENCES origins(id) ON DELETE CASCADE,
+    candidate TEXT NOT NULL REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    sent INTEGER NOT NULL, acknowledged INTEGER NOT NULL,
+    PRIMARY KEY(draft,candidate)
+);
+
+-- Older versions retained the original sender of a discarded draft
+-- separately. Restore its sender check even without a live origin row.
+INSERT OR IGNORE INTO draft_copy_refs(internet_id,sender,created,remote)
+    SELECT a.internet_id,r.sender,0,NULL
+    FROM attempts a JOIN retired_senders r ON r.draft=a.draft
+    WHERE a.revision<0 AND a.sent_at IS NULL;

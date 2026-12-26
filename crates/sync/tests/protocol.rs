@@ -610,13 +610,20 @@ fn graph_send_ambiguous_5xx_reconciles_without_resubmitting() {
                 json!({"value":[{"id":"wrong","isDraft":false,"internetMessageId":"<wrong@example.test>"}]}),
             ),
             ok(json!({"value":[]})),
-            ok(
-                json!({"value":[{"id":"found","isDraft":false,"internetMessageId":"<client@example.test>"}]}),
-            ),
+            ok(json!({"value":[{
+                "id":"incoming","isDraft":false,"internetMessageId":"<client@example.test>",
+                "from":{"emailAddress":{"address":"alice@example.test"}}
+            }]})),
+            ok(json!({"value":[{
+                "id":"found","isDraft":false,"internetMessageId":"<client@example.test>",
+                "from":{"emailAddress":{"address":"ME@example.test"}},
+                "sender":{"emailAddress":{"address":"me@example.test"}}
+            }]})),
         ],
     );
     assert_eq!(c.send(&draft(), None, MID), Err(Error::Ambiguous));
     assert_eq!(c.reconcile(MID), Ok(None));
+    assert_eq!(c.reconcile(MID), Err(Error::Ambiguous));
     assert_eq!(c.reconcile(MID), Ok(Some("found".into())));
     let r = f.done();
     assert_eq!(r.iter().filter(|r| r.method() == Method::POST).count(), 1);

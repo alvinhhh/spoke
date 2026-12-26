@@ -16,8 +16,8 @@ pub mod tracking;
 pub use mail::{AttachmentInfo, ReaderMessage, Row};
 pub use operations::Pending;
 pub use outbox::{
-    Delivery, DraftOutcome, DraftSync, DraftTrouble, EarlierSend, Outbox, Reminder, SendOutcome,
-    SenderOptions, UncertainSend,
+    Delivery, DraftOutcome, DraftSync, DraftTrouble, EarlierSend, MissingCopy, Outbox, Reminder,
+    SendOutcome, SenderOptions, UncertainSend,
 };
 pub use overview::{DraftRow, OtherReply};
 pub use query::{Filter, SearchField, View};

@@ -505,6 +505,13 @@ impl Mailbox {
             };
             put_setting(&tx, k, &state)?;
         }
+        if self.account.provider == spoke_model::Provider::Gmail
+            && incomplete.is_some()
+            && let Some(id) = page.cursor.as_deref()
+            && id.parse::<u64>().is_ok_and(|n| n > 0)
+        {
+            put_setting(&tx, "gmailHistory", &json(&id)?)?;
+        }
         if let Some(incomplete) = incomplete {
             put_setting(&tx, "incomplete", &json(&incomplete)?)?;
         }

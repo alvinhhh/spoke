@@ -126,3 +126,21 @@ pub struct Page {
     pub next: Option<String>,
     pub cursor: Option<String>,
 }
+
+/// Per-message progress through a provider's Sent history. An unreadable
+/// item can be deferred while looking for positive proof, never excluded.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentProgress {
+    pub checked: Vec<String>,
+    pub unresolved: Vec<String>,
+}
+
+impl SentProgress {
+    pub fn is_empty(&self) -> bool {
+        self.checked.is_empty() && self.unresolved.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.checked.len() + self.unresolved.len()
+    }
+}

@@ -4,6 +4,7 @@ use super::*;
 use spoke_model::{Account, Page, Provider};
 
 mod model;
+mod rename;
 
 const ME: &str = "studio@northwind.example";
 const MAYA: &str = "maya@paper.example";
@@ -1534,6 +1535,12 @@ mod another_client {
                 assert_eq!(m.queue(&d, 200).unwrap().state, "queued", "{about}");
                 let send = m.claim(210).unwrap().unwrap();
                 assert!(send.copy.is_none(), "nobody holds this version, {about}");
+                // The other client can send the old version even after we keep ours.
+                assert_eq!(send.missing_copies.len(), 1, "{about}");
+                let previous = &send.missing_copies[0];
+                assert_eq!(previous.internet_id, mid, "{about}");
+                assert_eq!(previous.item.as_deref(), Some("draft"), "{about}");
+                assert_eq!(previous.sender, ME, "{about}");
                 m.settle(&send, SendOutcome::Submitted).unwrap();
                 assert!(waiting(&m).is_empty() && m.drafts().unwrap().is_empty());
                 assert!(m.claim_draft(99_999).unwrap().is_none(), "{about}");
@@ -1737,6 +1744,38 @@ mod another_client {
                 assert_eq!(m.draft("d").unwrap(), None);
                 assert!(m.claim_draft(99_999).unwrap().is_none(), "nothing is left");
             }
+        }
+    }
+
+    #[test]
+    fn recovering_an_older_mailbox_without_copy_references_still_requires_review() {
+        for p in BOTH {
+            let (mut m, d, mid) = synced(p);
+            let copy = m.recover_draft(d.clone(), ME, 116).unwrap();
+            m.queue(&d, 120).unwrap();
+            let lost = m.claim(130).unwrap().unwrap();
+            m.settle(&lost, SendOutcome::Missing).unwrap();
+            m.abandon("d", &lost.internet_id, true).unwrap();
+            m.discard("d").unwrap();
+            // Older versions saved attempts and draft lineage, but no lookup details.
+            m.db.execute("DELETE FROM draft_copy_refs", []).unwrap();
+            reopen(&m);
+            m.queue(&copy, 140).unwrap();
+            let replacement = m.claim(150).unwrap().unwrap();
+            let candidate = replacement
+                .missing_copies
+                .iter()
+                .find(|c| c.internet_id == mid)
+                .unwrap();
+            assert!(candidate.check_source);
+            assert!(candidate.item.is_none());
+            m.hold_missing_source(&replacement, &mid, 151).unwrap();
+            reopen(&m);
+            assert!(!m.may_submit(&replacement, 152).unwrap());
+            let open = m.uncertain_sends().unwrap();
+            assert_eq!(open.len(), 1);
+            assert!(!open[0].submitted);
+            assert_eq!(open[0].internet_id, replacement.internet_id);
         }
     }
 

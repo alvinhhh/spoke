@@ -30,6 +30,32 @@ pub(super) fn message_id() -> String {
     format!("{}{DOMAIN}", random_id())
 }
 
+/// A user can edit an uncertain draft, save it, and then undo the edit.
+/// Reuse the identity of what is going out, even across those intermediate
+/// revisions. Prefer proof of delivery to an attempt with no answer.
+pub(super) fn previous(db: &Connection, draft: &Draft) -> Result<Option<String>> {
+    let mut statement = db.prepare_cached(
+        "SELECT a.internet_id, a.revision, c.content
+         FROM attempts a
+         LEFT JOIN attempt_content c USING(internet_id)
+         LEFT JOIN origins o ON o.id = a.draft
+         WHERE a.draft=?1 AND ((a.revision=?2 AND
+                (c.sender IS NULL OR c.sender=o.sender COLLATE NOCASE)) OR
+             (a.started IS NOT NULL AND (a.revision>=0 OR a.sent_at IS NOT NULL) AND c.sender=o.sender COLLATE NOCASE))
+         ORDER BY a.sent_at IS NULL, (a.revision=?2) DESC, a.started DESC, a.internet_id",
+    )?;
+    let mut rows = statement.query(params![draft.id, draft.revision])?;
+    let mut content = None;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, i64>(1)? == draft.revision
+            || row.get::<_, String>(2)? == *content.get_or_insert_with(|| fingerprint::of(draft))
+        {
+            return Ok(Some(row.get(0)?));
+        }
+    }
+    Ok(None)
+}
+
 /// Remembers what a Message-ID stands for. Queueing the same content again keeps what is known.
 pub(super) fn prepare(db: &Connection, internet_id: &str, d: &Draft, own: &[String]) -> Result<()> {
     let sender: Option<String> = db
@@ -71,6 +97,22 @@ pub(super) fn expect(db: &Connection, draft: &str, now: i64) -> Result<()> {
         "INSERT OR IGNORE INTO attempts(internet_id,draft,revision,tid,participants,started)
         SELECT s.internet_id,s.draft,-1,o.tid,'[]',?2 FROM draft_copies s JOIN origins o ON o.id=s.draft WHERE s.draft=?1",
         params![draft, now],
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO gmail_send_history(internet_id,cursor)
+         SELECT s.internet_id,h.cursor FROM draft_copies s JOIN gmail_draft_history h USING(draft)
+         WHERE s.draft=?1",
+        [draft],
+    )?;
+    db.execute(
+        "INSERT INTO draft_copy_refs(internet_id,sender,created,remote)
+         SELECT s.internet_id,o.sender,coalesce(c.checked,o.created),d.remote FROM draft_copies s
+         JOIN drafts d ON s.draft=d.id JOIN origins o ON o.id=d.id
+         LEFT JOIN draft_checks c ON c.draft=d.id WHERE d.id=?1
+         ON CONFLICT(internet_id) DO UPDATE SET
+            remote=coalesce(draft_copy_refs.remote,excluded.remote),
+            created=max(draft_copy_refs.created,excluded.created)",
+        [draft],
     )?;
     Ok(())
 }
@@ -118,7 +160,8 @@ pub(super) fn observe(db: &Connection, account: &Account, m: &Message) -> Result
     // Gmail files mail to oneself in the inbox. Elsewhere the user may call a label anything.
     let labelled = account.provider == Provider::Gmail && m.labels.iter().any(|l| l == "SENT");
     let filed_sent = !hidden && !is_draft(m) && (m.folder == "sent" || labelled);
-    let sent = filed_sent && (primary || account.provider == Provider::Gmail);
+    let sent =
+        filed_sent && (primary || matches!(account.provider, Provider::Gmail | Provider::Graph));
     let own = primary || sent;
     let ours = own || m.folder == "drafts" || m.internet_id.ends_with(DOMAIN);
     let copy = if ours && !drafts::local_only(account) {
@@ -138,9 +181,9 @@ pub(super) fn observe(db: &Connection, account: &Account, m: &Message) -> Result
     if a.revision >= 0 {
         return sent_copy(db, account, &a, m);
     }
-    // Draft copies checked the bound sender in sighted. A bare ID
-    // from another Gmail sender never establishes authorship.
-    if (primary || copy.is_some()) && (sent || a.sent_at.is_some()) {
+    // A later edit may have retired the live copy. Sent filing still
+    // supplies evidence, but copy_sent must verify its original sender.
+    if sent || ((primary || copy.is_some()) && a.sent_at.is_some()) {
         copy_sent(db, account, &a, m)?;
     }
     Ok(())
@@ -179,8 +222,42 @@ pub(super) fn sent_copy(
 }
 /// Another client sent the copy of a draft. It may have changed it first, and there may be a later
 /// edit here. A waiting message is done only if exactly its content went out.
-fn copy_sent(db: &Connection, account: &Account, a: &Attempt, m: &Message) -> Result<()> {
+pub(super) fn copy_sent(
+    db: &Connection,
+    account: &Account,
+    a: &Attempt,
+    m: &Message,
+) -> Result<()> {
+    // The fallback lookup by Message-ID also runs after the original
+    // draft has been replaced. It must bind the same exact From address
+    // as a live copy, even when a primary address sent this message.
+    let bound: Option<String> = db
+        .prepare_cached("SELECT sender FROM draft_copy_refs WHERE internet_id=?1")?
+        .query_row([&a.internet_id], |row| row.get(0))
+        .optional()?;
+    if bound.is_none_or(|sender| address::addresses(&m.from) != [sender.to_ascii_lowercase()]) {
+        return Ok(());
+    }
     let copy = Some((m.thread_id.as_str(), m.at));
+    let actual = content(db, m)?;
+    // A sender may have lost its grant and the old draft may have been
+    // discarded. Record what actually went out, never what we last uploaded.
+    if let Some(content) = &actual {
+        db.execute(
+            "INSERT INTO attempt_content(internet_id,sender,content)
+            SELECT internet_id,sender,?2 FROM draft_copy_refs
+            WHERE internet_id=?1
+            ON CONFLICT(internet_id) DO UPDATE SET content=excluded.content WHERE ?3",
+            params![
+                a.internet_id,
+                fingerprint::of(content),
+                !content.bcc.is_empty()
+            ],
+        )?;
+    }
+    if a.sent_at.is_none() {
+        checks::changed_copy(db, a)?;
+    }
     let local = db
         .query_row(
             "SELECT payload,EXISTS(SELECT 1 FROM outbox WHERE id=?1) FROM drafts WHERE id=?1 AND conflict<>3",
@@ -192,7 +269,7 @@ fn copy_sent(db: &Connection, account: &Account, a: &Attempt, m: &Message) -> Re
         return deliver(db, account.provider, a, copy);
     };
     let mut d: Draft = parse(&payload)?;
-    if content(db, m)?.is_some_and(|c| fingerprint::known(&[fingerprint::of(&d)], &c)) {
+    if actual.is_some_and(|c| fingerprint::known(&[fingerprint::of(&d)], &c)) {
         if !queued {
             // Nobody has asked for the reminder yet.
             d.remind_at = None;
@@ -218,7 +295,7 @@ fn copy_sent(db: &Connection, account: &Account, a: &Attempt, m: &Message) -> Re
         "UPDATE attempts SET tid=?1,sent_at=?2,confirmed=1 WHERE internet_id=?3",
         params![m.thread_id, m.at, a.internet_id],
     )?;
-    Ok(())
+    hold_copies(db, a)
 }
 /// A cached message as the draft it was, to compare the two. `None` if parts of it are missing. Its
 /// files have their own table.
@@ -246,6 +323,19 @@ pub(super) fn content(db: &Connection, m: &Message) -> Result<Option<Draft>> {
     }))
 }
 
+fn hold_copies(db: &Connection, a: &Attempt) -> Result<()> {
+    // A late confirmation can overturn what was known when the user
+    // copied the draft. Hold a waiting copy for review, even after restart.
+    db.execute(
+            "UPDATE outbox SET state='failed' WHERE state='queued'
+             AND id IN (SELECT copy FROM draft_sources WHERE source=?1)
+             AND EXISTS(SELECT 1 FROM attempt_content original JOIN attempt_content pending USING(content)
+                         WHERE original.internet_id=?2 AND pending.internet_id=outbox.internet_id)",
+            params![a.draft,a.internet_id],
+        )?;
+    Ok(())
+}
+
 /// Records that this exact message went out. `copy` is the thread and time of the provider's copy.
 /// Safe to repeat, and leaves a later edit of the draft alone.
 pub(super) fn deliver(
@@ -262,17 +352,7 @@ pub(super) fn deliver(
         "UPDATE attempts SET tid=?1,sent_at=?2,confirmed=?3,claim=NULL WHERE internet_id=?4",
         params![tid, at, copy.is_some() || a.confirmed, a.internet_id],
     )?;
-    // A late confirmation can overturn what was known when the user
-    // copied the draft. Hold a waiting copy for review, even after restart.
-    if a.sent_at.is_none() {
-        db.execute(
-            "UPDATE outbox SET state='failed' WHERE state='queued'
-             AND id IN (SELECT copy FROM draft_sources WHERE source=?1)
-             AND EXISTS(SELECT 1 FROM attempt_content original JOIN attempt_content pending USING(content)
-                         WHERE original.internet_id=?2 AND pending.internet_id=outbox.internet_id)",
-            params![a.draft,a.internet_id],
-        )?;
-    }
+    hold_copies(db, a)?;
     // No row matches when the user has taken the message back or queued a newer version.
     if db.execute(
         "UPDATE outbox SET state='submitted',payload='' WHERE internet_id=?1 AND state<>'submitted'",

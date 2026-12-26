@@ -200,6 +200,38 @@ fn graph_draft(v: &Value) -> Result<RemoteDraft> {
     })
 }
 
+/// A sendMail request has its own ID. Finding it in a pending
+/// draft is a reason to wait. The original of a recovered draft,
+/// on the other hand, can legitimately remain in Drafts.
+#[derive(Clone, Copy)]
+pub(super) enum Lookup<'a> {
+    Draft,
+    Observe,
+    Submission(&'a str),
+    Original(&'a str),
+}
+
+fn graph_sent_copy(item: &Value, sender: &str) -> Result<bool> {
+    if item["isDraft"] == true {
+        return Ok(false);
+    }
+    // A moved or incoming copy can share the Message-ID. Sender can
+    // contradict From but cannot stand in for a missing From.
+    let own = |field: &str| {
+        item[field]["emailAddress"]["address"]
+            .as_str()
+            .is_some_and(|address| address.eq_ignore_ascii_case(sender))
+    };
+    if item["isDraft"] != false
+        || required(item, "id").is_err()
+        || !own("from")
+        || (!item["sender"].is_null() && !own("sender"))
+    {
+        return Err(Error::Ambiguous);
+    }
+    Ok(true)
+}
+
 fn graph_mime(req: Request, raw: Vec<u8>) -> Result<Request> {
     let encoded = STANDARD.encode(raw);
     if encoded.len() > MAX_GRAPH {
@@ -463,6 +495,72 @@ impl<T: Transport> Client<T> {
             msg.bcc = bcc;
         }
         Ok(if complete { msg } else { placeholder(msg) })
+    }
+
+    /// The immutable ID still names a sent draft after a rule moves it.
+    /// Check isDraft and the actual sender, never an Outlook category.
+    pub(super) fn graph_sent_item(
+        &self,
+        uid: &str,
+        expected: Option<&str>,
+        sender: &str,
+    ) -> Result<Option<Message>> {
+        let fields = format!("{FIELDS},isDraft,from,sender");
+        let item = match self.graph_meta(uid, &fields) {
+            Err(Error::NotFound) if expected.is_none() => return Ok(None),
+            Err(Error::NotFound) => return Err(Error::Ambiguous),
+            result => result?,
+        };
+        if !graph_sent_copy(&item, sender)? {
+            // A recovered editor can have a live sibling in Drafts. Its
+            // immutable ID alone does not imply the sibling was sent.
+            // A prior positive Sent query contradicting this flag still
+            // requires review, as does a draft in an unexpected folder.
+            if expected.is_none()
+                && let Some(folder) = item["parentFolderId"].as_str()
+            {
+                match self.resolve_folder("drafts") {
+                    Ok(id) if id == folder => return Ok(None),
+                    Ok(_) | Err(Error::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+                if self.discarded(&item)? {
+                    return Ok(None);
+                }
+            }
+            return Err(Error::Ambiguous);
+        }
+        if let Some(id) = expected
+            && item["internetMessageId"] != format!("<{id}>")
+        {
+            return Err(Error::Ambiguous);
+        }
+        // Once we have seen a sent copy, losing access to its folder or
+        // content cannot establish that the send failed.
+        let after_hit = |error| match error {
+            Error::NotFound => Error::Ambiguous,
+            other => other,
+        };
+        let folder = self
+            .visible_folder(required(&item, "parentFolderId")?)
+            .map_err(after_hit)?;
+        if folder == "drafts" {
+            return Err(Error::Ambiguous);
+        }
+        self.hydrate(&item, folder).map(Some).map_err(after_hit)
+    }
+
+    /// The comparison may have needed a separate MIME or folder request.
+    /// Read only this item one last time, without doing further lookups.
+    pub(super) fn graph_still_draft(&self, expected: &RemoteDraft) -> Result<()> {
+        let item = self.graph_meta(&expected.id, DRAFT)?;
+        if item["isDraft"] == false {
+            return Err(Error::NotFound);
+        }
+        if graph_draft(&item)? != *expected {
+            return Err(Error::Conflict);
+        }
+        Ok(())
     }
 
     pub(super) fn graph_message(&self, id: &str) -> Result<Message> {
@@ -809,7 +907,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub(super) fn graph_find(&self, id: &str) -> Result<Vec<RemoteDraft>> {
-        self.graph_matches(&["mailFolders", "drafts", "messages"], id, true)?
+        self.graph_matches(&["mailFolders", "drafts", "messages"], id, Lookup::Draft)?
             .iter()
             .map(graph_draft)
             .collect()
@@ -819,11 +917,16 @@ impl<T: Transport> Client<T> {
         graph_mime(self.request(Method::POST, &["sendMail"])?, raw)
     }
 
-    pub(super) fn graph_reconcile(&self, id: &str) -> Result<Option<String>> {
+    pub(super) fn graph_reconcile(&self, id: &str, lookup: Lookup<'_>) -> Result<Option<String>> {
+        let resubmitting = matches!(lookup, Lookup::Submission(_) | Lookup::Original(_));
         // Rules and other clients move sent mail, so then look in every folder.
         for path in [&["mailFolders", "sentitems", "messages"][..], &["messages"]] {
-            let found = match self.graph_matches(path, id, false) {
-                // A mailbox that refuses the wider query must stay usable.
+            let found = match self.graph_matches(path, id, lookup) {
+                // An incomplete lookup can leave a pending send unresolved,
+                // but cannot authorize another submission.
+                Err(Error::Invalid) if path.len() == 1 && resubmitting => {
+                    return Err(Error::Ambiguous);
+                }
                 Err(Error::Invalid) if path.len() == 1 => return Ok(None),
                 other => other?,
             };
@@ -834,35 +937,66 @@ impl<T: Transport> Client<T> {
         Ok(None)
     }
 
-    /// Lists drafts or other messages whose Message-ID matches exactly. The result
-    /// is evidence of what exists, so an unfinished search counts like an empty one.
-    fn graph_matches(&self, path: &[&str], id: &str, draft: bool) -> Result<Vec<Value>> {
+    /// Lists drafts or other messages whose Message-ID matches exactly.
+    fn graph_matches(&self, path: &[&str], id: &str, lookup: Lookup<'_>) -> Result<Vec<Value>> {
+        let draft = matches!(lookup, Lookup::Draft);
+        let resubmitting = matches!(lookup, Lookup::Submission(_) | Lookup::Original(_));
         let expected = format!("<{id}>");
+        let fields = if draft {
+            "id,internetMessageId,isDraft"
+        } else {
+            "id,internetMessageId,isDraft,from,sender"
+        };
         let mut req = self
             .request(Method::GET, path)?
             .query(
                 "$filter",
                 &format!("internetMessageId eq '{}'", expected.replace('\'', "''")),
             )
-            .query("$select", "id,internetMessageId,isDraft");
+            .query("$select", fields);
         let base = req.url.clone();
         let mut found = Vec::new();
-        for _ in 0..10 {
+        for page in 0..10 {
             let current = req.url.clone();
             let v = match self.json(req) {
-                // The mailbox has no such folder.
-                Err(Error::NotFound) => return Ok(found),
+                // A mailbox can lack a Sent folder. A disappearing page
+                // is different from a missing folder.
+                Err(Error::NotFound) if page == 0 && path.len() > 1 => return Ok(found),
+                Err(Error::NotFound) => break,
                 other => other?,
             };
             for item in values(&v)? {
-                if item["isDraft"] == draft && item["internetMessageId"] == expected {
+                if item["internetMessageId"] != expected {
+                    // An exact filter with inconsistent metadata cannot
+                    // authorize a second submission.
+                    if resubmitting {
+                        return Err(Error::Ambiguous);
+                    }
+                    continue;
+                }
+                let matches = match lookup {
+                    Lookup::Draft => item["isDraft"] == true,
+                    Lookup::Observe => graph_sent_copy(item, &self.account.email)?,
+                    Lookup::Original(_) if item["isDraft"] == true && path.len() == 1 => false,
+                    Lookup::Submission(sender) | Lookup::Original(sender) => {
+                        if !graph_sent_copy(item, sender)? {
+                            return Err(Error::Ambiguous);
+                        }
+                        true
+                    }
+                };
+                if matches {
                     found.push(item.clone());
                 }
             }
             let Some(link) = next_link(&v, &current, &base)? else {
-                break;
+                return Ok(found);
             };
             req = Request::from_url(Method::GET, link);
+        }
+        // An unseen page could contradict even a positive sender match.
+        if resubmitting || (matches!(lookup, Lookup::Observe) && !found.is_empty()) {
+            return Err(Error::Ambiguous);
         }
         Ok(found)
     }

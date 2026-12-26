@@ -4,6 +4,7 @@
 //! a later edit. Work handed out carries a claim. When the owner of a claim disappears nobody knows
 //! what was done, and that is what gets recorded: such a send waits for proof or for a person.
 mod address;
+mod checks;
 mod drafts;
 mod evidence;
 mod fingerprint;
@@ -36,6 +37,21 @@ pub struct Outbox {
     pub state: String,
 }
 
+#[derive(PartialEq, Eq)]
+pub struct MissingCopy {
+    pub internet_id: String,
+    pub item: Option<String>,
+    pub sender: String,
+    pub created: i64,
+    /// A linked draft was live when this replacement was made. If
+    /// it has disappeared since then, require a decision before sending.
+    pub check_source: bool,
+    /// The person explicitly accepted uncertainty about this copy. A
+    /// later positive result still takes precedence.
+    pub reviewed: bool,
+    source: String,
+}
+
 pub struct Delivery {
     pub draft: Draft,
     pub internet_id: String,
@@ -47,15 +63,45 @@ pub struct Delivery {
     /// The provider's copy of the draft, which any other client can send or change. Look at it right
     /// before the message is submitted, and report `Missing` or `Conflict` instead if that happened.
     pub copy: Option<DraftCopy>,
-    /// Message-ID and From for attempts with the same contents before
+    /// Message-ID, From and pickup time for attempts with the same contents before
     /// a sender change. Reconcile these even when the source was deleted.
-    pub earlier_submissions: Vec<(String, String)>,
+    pub earlier_submissions: Vec<(String, String, i64)>,
+    /// Lost provider copies that may have been sent by another client.
+    /// Each has a Message-ID and, on Graph, possibly an immutable item ID.
+    pub missing_copies: Vec<MissingCopy>,
     pub(crate) generation: String,
     pub(crate) claim: String,
     /// The pickup before this one.
     previous: Option<i64>,
+    lookup_start: Option<i64>,
+    checks: checks::Checks,
+    history: checks::History,
     /// A refusal only clears the risk when every earlier pickup was refused too.
     prior_refused: bool,
+}
+
+impl Delivery {
+    fn hold_before_send(&self, tx: &Connection) -> Result<bool> {
+        let held = tx.execute(
+            "UPDATE outbox SET state='failed' WHERE id=?1 AND internet_id=?2 AND owner=?3
+             AND state IN ('sending','uncertain') AND EXISTS (
+                SELECT 1 FROM attempts WHERE internet_id=?2 AND draft=?1 AND claim=?4 AND sent_at IS NULL
+             )",
+            params![self.draft.id, self.internet_id, self.generation, self.claim],
+        )? == 1;
+        if held {
+            tx.execute(
+                "UPDATE attempts SET claim=NULL,started=?1 WHERE internet_id=?2",
+                params![self.previous, self.internet_id],
+            )?;
+        }
+        Ok(held)
+    }
+    /// A freshly generated ID has not left this device. A preflight
+    /// search can only find this message after a previous pickup.
+    pub fn previous_attempt(&self) -> Option<i64> {
+        self.lookup_start
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendOutcome {
@@ -91,6 +137,8 @@ pub struct UncertainSend {
     pub submitted: bool,
     #[serde(skip)]
     pub expected_sender: Option<String>,
+    #[serde(skip)]
+    pub gmail_history: Option<String>,
 }
 /// A version of a draft that went out although it had been taken back for editing.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -426,14 +474,7 @@ impl Mailbox {
         if drafts::state(&tx, &d.id)? == drafts::CONFLICT {
             return Err(Error::Conflict);
         }
-        let known: Option<String> = tx
-            .query_row(
-                "SELECT internet_id FROM attempts WHERE draft=?1 AND revision=?2 ORDER BY sent_at IS NULL LIMIT 1",
-                params![d.id, d.revision],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let internet_id = known.unwrap_or_else(evidence::message_id);
+        let internet_id = evidence::previous(&tx, d)?.unwrap_or_else(evidence::message_id);
         evidence::prepare(&tx, &internet_id, d, &address::all_own(&self.account))?;
         tracking::capture(&tx, &d.id, &internet_id)?;
         // Another client may have sent the same content too. There is one reminder for both.
@@ -560,6 +601,12 @@ impl Mailbox {
         let Some((raw, internet_id)) = row else {
             return Ok(None);
         };
+        if uncertain.is_some() {
+            tx.execute(
+                "UPDATE copy_reviews SET acknowledged=1 WHERE draft=?1",
+                [id],
+            )?;
+        }
         // What was handed to the provider stays on record. It may still turn up.
         tx.execute(
             "UPDATE attempts SET claim=NULL WHERE internet_id=?1",
@@ -608,6 +655,24 @@ impl Mailbox {
         if evidence::attempt(&tx, &internet_id)?.is_none() {
             evidence::prepare(&tx, &internet_id, &draft, &address::all_own(&self.account))?;
         }
+        if previous.is_none() && self.account.provider == spoke_model::Provider::Gmail {
+            tx.execute(
+                "INSERT OR IGNORE INTO gmail_send_history(internet_id,cursor)
+                 SELECT ?1,json_extract(v,'$') FROM settings WHERE k='gmailHistory'",
+                [&internet_id],
+            )?;
+        }
+        // A process can die midway through preflight. Save the original
+        // lower bound before advancing the lease, even on a failed lookup.
+        let lookup_start = previous.map(|started| {
+            tx.query_row(
+                "INSERT INTO delivery_windows(internet_id,first_pickup) VALUES(?1,?2)
+                 ON CONFLICT(internet_id) DO UPDATE SET first_pickup=min(first_pickup,excluded.first_pickup)
+                 RETURNING first_pickup",
+                params![internet_id, started],
+                |row| row.get::<_, i64>(0),
+            )
+        }).transpose()?;
         let claim = random_id();
         let prior_refused = tx
             .query_row(
@@ -626,7 +691,11 @@ impl Mailbox {
             params![claim, now, internet_id],
         )?;
         let copy = drafts::copy(&tx, &self.account, &draft.id)?;
+        let checks = checks::load(&tx, &draft.id)?;
         let earlier_submissions = senders::matching_sources(&tx, &draft, false)?;
+        senders::remember_sources(&tx, &draft.id, now)?;
+        let missing_copies = drafts::missing_copies(&tx, &self.account, &draft.id)?;
+        let history = checks::prior_history(&tx, &draft.id)?;
         let (parent, headers) = parents::find(&tx, &draft.id, parent)?;
         tx.commit()?;
         Ok(Some(Delivery {
@@ -637,11 +706,149 @@ impl Mailbox {
             headers,
             copy,
             earlier_submissions,
+            missing_copies,
             generation: self.generation.clone(),
             claim,
             previous,
+            lookup_start,
+            checks,
+            history,
             prior_refused,
         }))
+    }
+    /// The provider lookup can yield to sync, lease expiry and a user
+    /// taking a message back. Check the live claim at the last local step,
+    /// without holding the store open over any network operation.
+    pub fn may_submit(&mut self, job: &Delivery, now: i64) -> Result<bool> {
+        if job.generation != self.generation || job.draft.account_id != self.account.id {
+            return Err(Error::WrongAccount);
+        }
+        let tx = self.db.transaction()?;
+        let active = tx.query_row(
+            "SELECT EXISTS (
+             SELECT 1 FROM outbox o JOIN attempts a USING(internet_id)
+             WHERE o.id=?1 AND o.internet_id=?2 AND o.owner=?3 AND a.claim=?4
+             AND a.draft=o.id AND o.state='sending' AND a.sent_at IS NULL AND a.started>=?5
+             AND NOT EXISTS (
+                SELECT 1 FROM attempts proof JOIN attempt_content original USING(internet_id)
+                JOIN attempt_content pending ON pending.content=original.content
+                WHERE pending.internet_id=o.internet_id AND proof.sent_at IS NOT NULL AND
+                (proof.draft=o.id OR proof.draft IN (SELECT source FROM draft_sources WHERE copy=o.id))
+             ))",
+            params![job.draft.id, job.internet_id, self.generation, job.claim, now.saturating_sub(LEASE)],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if active && let Some(candidate) = checks::review_needed(&tx, job)? {
+            checks::warn(&tx, job, &candidate, true)?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        if active {
+            // An offline original can acquire a provider identity or another
+            // submission while this worker is checking the replacement.
+            // Repeat the lookups with a new claim instead of submitting a
+            // request prepared against an obsolete set of possible copies.
+            senders::remember_sources(&tx, &job.draft.id, now)?;
+            let copies = drafts::missing_copies(&tx, &self.account, &job.draft.id)?;
+            let attempts = senders::matching_sources(&tx, &job.draft, false)?;
+            if copies.iter().any(|item| !job.missing_copies.contains(item))
+                || attempts
+                    .iter()
+                    .any(|item| !job.earlier_submissions.contains(item))
+            {
+                job.defer_before_send(&tx, now)?;
+                tx.commit()?;
+                return Ok(false);
+            }
+        }
+        if !active {
+            // This claim is still ours only on a timeout or a late
+            // confirmation for another copy. Never undo a newer decision.
+            job.hold_before_send(&tx)?;
+        }
+        tx.commit()?;
+        Ok(active)
+    }
+    /// Another client submitted a missing provider draft. The adapter has
+    /// verified the identity of this item, including provider-specific IDs
+    /// that may not survive in its MIME headers. Import it and settle the
+    /// matching content in one transaction. Preserve any different edit.
+    pub fn settle_found_copy(
+        &mut self,
+        job: &Delivery,
+        copy: &str,
+        message: &Message,
+    ) -> Result<Vec<String>> {
+        let reference = job
+            .missing_copies
+            .iter()
+            .find(|r| r.internet_id == copy)
+            .ok_or(Error::Conflict)?;
+        if job.generation != self.generation
+            || message.account_id != self.account.id
+            || job.draft.account_id != self.account.id
+            || address::addresses(&message.from) != [reference.sender.to_ascii_lowercase()]
+            || drafts::local_only(&self.account)
+        {
+            return Err(Error::WrongAccount);
+        }
+        let tx = self.db.transaction()?;
+        let old = evidence::attempt(&tx, copy)?.ok_or(Error::Conflict)?;
+        if old.draft != reference.source || !job.hold_before_send(&tx)? {
+            return Err(Error::Conflict);
+        }
+        // Sync may have processed this exact proof while the lookup was
+        // in flight. Keep that result, and release only our own claim.
+        if old.revision >= 0 || old.sent_at.is_some() {
+            if let Some(candidate) = checks::review_needed(&tx, job)? {
+                checks::warn_held(&tx, job, &candidate, true)?;
+            }
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+        let previous: Option<Message> = tx
+            .query_row(
+                "SELECT payload FROM messages WHERE uid=?1",
+                [&message.id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|raw| parse(&raw))
+            .transpose()?;
+        if self.account.provider == spoke_model::Provider::Gmail
+            && let Some(prior) = &previous
+            && let (Ok(earlier), Ok(later)) = (
+                message.revision.parse::<u64>(),
+                prior.revision.parse::<u64>(),
+            )
+            && earlier < later
+        {
+            // Do not overwrite newer local history with an older result.
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+        let tid = crate::mail::insert(&tx, &self.account, message, previous.as_ref())?;
+        // Normal feed rules handle items still filed in Sent. A moved or
+        // renamed item may only be identifiable by the adapter's proof.
+        if let Some(pending) = evidence::attempt(&tx, copy)?
+            && pending.sent_at.is_none()
+        {
+            evidence::copy_sent(&tx, &self.account, &pending, message)?;
+        }
+        if let Some(candidate) = checks::review_needed(&tx, job)? {
+            checks::warn_held(&tx, job, &candidate, true)?;
+        }
+        let mut touched = vec![tid.clone()];
+        if let Some(prior) = previous
+            && prior.thread_id != tid
+        {
+            touched.push(prior.thread_id);
+        }
+        for thread in &touched {
+            crate::mail::rebuild(&tx, thread)?;
+        }
+        tx.commit()?;
+        Ok(touched)
     }
     /// Reports what became of a claimed send. `Conflict` means the claim no longer counts, because
     /// the app was restarted, or the message was taken back or picked up again. After that only
@@ -723,8 +930,23 @@ impl Mailbox {
             params![retry_at, job.internet_id],
         )?;
         match outcome {
-            SendOutcome::Missing => drafts::lose(&tx, draft, attempt.started.unwrap_or(0))?,
+            SendOutcome::Missing => {
+                drafts::lose(&tx, draft, attempt.started.unwrap_or(0))?;
+                // Disappearance and an incomplete Sent item for this same
+                // copy are one decision. Don't ask again on the next pickup.
+                if let Some(candidate) = checks::review_needed(&tx, job)?
+                    && job
+                        .copy
+                        .as_ref()
+                        .is_some_and(|copy| copy.internet_id == candidate)
+                {
+                    checks::warn_held(&tx, job, &candidate, true)?;
+                }
+            }
             SendOutcome::Conflict => drafts::dispute(&tx, draft)?,
+            SendOutcome::Retry { .. } if checks::unreviewed_send(&tx, draft)?.is_some() => {
+                tx.execute("UPDATE outbox SET state='uncertain' WHERE id=?1", [draft])?;
+            }
             // Something may have been found out about the copy while the request was open.
             _ => drafts::hold(&tx, draft, job.copy.is_some())?,
         }
@@ -771,9 +993,11 @@ impl Mailbox {
         Ok(self
             .db
             .prepare(
-                "SELECT o.id,o.internet_id,o.subject,coalesce(a.started,o.due),coalesce(a.replied,0),a.started IS NOT NULL,s.sender
+                "SELECT o.id,o.internet_id,o.subject,coalesce(w.first_pickup,a.started,o.due),coalesce(a.replied,0),a.started IS NOT NULL,s.sender,h.cursor
                 FROM outbox o LEFT JOIN attempts a ON a.internet_id=o.internet_id
                 LEFT JOIN attempt_content s ON s.internet_id=o.internet_id
+                LEFT JOIN delivery_windows w ON w.internet_id=o.internet_id
+                LEFT JOIN gmail_send_history h ON h.internet_id=o.internet_id
                 WHERE o.state='uncertain' ORDER BY 4,o.id",
             )?
             .query_map([], |r| {
@@ -785,7 +1009,8 @@ impl Mailbox {
                     attempted_at: r.get(3)?,
                     replied: r.get(4)?,
                     submitted: r.get(5)?,
-                    expected_sender: if self.account.provider == spoke_model::Provider::Gmail {r.get(6)?} else { None },
+                    expected_sender: r.get(6)?,
+                    gmail_history: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -793,7 +1018,8 @@ impl Mailbox {
     /// Drafts to warn about before they are sent again.
     pub fn earlier_sends(&self) -> Result<Vec<EarlierSend>> {
         let mut stmt=self.db.prepare(
-            "SELECT a.draft,a.internet_id,a.sent_at,a.revision=d.revision,NULL FROM attempts a JOIN drafts d ON d.id=a.draft
+            "SELECT a.draft,a.internet_id,a.sent_at,a.revision=d.revision,f.content FROM attempts a JOIN drafts d ON d.id=a.draft
+             LEFT JOIN attempt_content f ON f.internet_id=a.internet_id
              WHERE a.sent_at IS NOT NULL AND d.conflict<>3
              UNION ALL
              SELECT d.id,a.internet_id,a.sent_at,0,f.content FROM draft_sources s

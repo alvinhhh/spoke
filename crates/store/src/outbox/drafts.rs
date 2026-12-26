@@ -91,6 +91,8 @@ pub enum DraftOutcome<'a> {
     Saved(&'a str),
     /// Answers a `discard` job: the copy is deleted, or the known one was gone already.
     Removed,
+    /// The provider confirmed deletion of the checked draft.
+    Deleted,
     /// Nothing was changed. Try again, no sooner than `at`.
     Retry { at: i64 },
     /// The request may have been applied. This is the safe answer to any unexpected error.
@@ -326,6 +328,50 @@ pub(super) fn copy(db: &Connection, account: &Account, id: &str) -> Result<Optio
     })
     .transpose()
 }
+/// Sent can be searchable before the next successful feed page. Keep
+/// checking the old Message-ID even if the user requested a fresh copy.
+pub(super) fn missing_copies(
+    db: &Connection,
+    account: &Account,
+    draft: &str,
+) -> Result<Vec<MissingCopy>> {
+    if local_only(account) {
+        return Ok(Vec::new());
+    }
+    let mut query = db.prepare_cached(
+        "SELECT a.internet_id,i.remote,coalesce(i.sender,o.sender,r.sender),a.draft,
+            coalesce(i.created,o.created,a.started,0),a.draft<>?1 AND coalesce(v.acknowledged,0)=0,
+            coalesce(v.acknowledged,0)
+         FROM attempts a LEFT JOIN draft_copy_refs i USING(internet_id)
+         LEFT JOIN origins o ON o.id=a.draft LEFT JOIN retired_senders r ON r.draft=a.draft
+         LEFT JOIN copy_reviews v ON v.draft=?1 AND v.candidate=a.internet_id
+         WHERE (a.draft=?1 OR a.draft IN (SELECT source FROM draft_sources WHERE copy=?1))
+         AND a.revision<0 AND a.sent_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM draft_copies s WHERE s.draft=?1 AND s.internet_id=a.internet_id
+                         AND coalesce(s.rejected,-1)<>?2)
+         ORDER BY a.started DESC,a.internet_id",
+    )?;
+    let mut rows = query.query(params![draft, MISSING])?;
+    let mut copies = Vec::new();
+    while let Some(row) = rows.next()? {
+        let item = row.get::<_, Option<String>>(1)?.and_then(|value| {
+            parse::<Reference>(&value)
+                .ok()
+                .map(|reference| reference.id)
+        });
+        copies.push(MissingCopy {
+            internet_id: row.get(0)?,
+            item,
+            sender: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            source: row.get(3)?,
+            created: row.get(4)?,
+            check_source: row.get(5)?,
+            reviewed: row.get(6)?,
+        });
+    }
+    Ok(copies)
+}
+
 pub(super) fn missing(db: &Connection, id: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM draft_copies WHERE draft=?1 AND rejected=?2)",
@@ -350,6 +396,19 @@ pub(super) fn interrupted(db: &Connection, started_before: i64) -> Result<()> {
         WHERE busy<>0 AND started<?1",
         [started_before, WRITING],
     )?;
+    Ok(())
+}
+
+/// A subsequent discard can remove the last reference to the provider
+/// copy before its replacement reaches the outbox.
+fn remember_if_copied(db: &Connection, source: &str, now: i64) -> Result<()> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM draft_sources WHERE source=?1)",
+        [source],
+        |r| r.get::<_, bool>(0),
+    )? {
+        evidence::expect(db, source, now)?;
+    }
     Ok(())
 }
 
@@ -434,6 +493,7 @@ impl Mailbox {
             written.retain(|w| *w != content);
             written.push(content);
         }
+        let new_copy = internet_id.is_none();
         let internet_id = internet_id.unwrap_or_else(evidence::message_id);
         let claim = random_id();
         tx.execute(
@@ -448,6 +508,13 @@ impl Mailbox {
                 json(&written)?
             ],
         )?;
+        if new_copy && self.account.provider == spoke_model::Provider::Gmail {
+            tx.execute(
+                "INSERT OR IGNORE INTO gmail_draft_history(draft,cursor)
+                 SELECT ?1,json_extract(v,'$') FROM settings WHERE k='gmailHistory'",
+                [&draft.id],
+            )?;
+        }
         // Both uploads and comparisons need the original reply headers.
         // Tombstones have already dropped them.
         let (parent, headers) = if discard {
@@ -471,9 +538,13 @@ impl Mailbox {
                 headers,
                 copy: None,
                 earlier_submissions: Vec::new(),
+                missing_copies: Vec::new(),
                 generation: self.generation.clone(),
                 claim,
                 previous: None,
+                lookup_start: None,
+                checks: checks::Checks::new(),
+                history: checks::History::new(),
                 prior_refused: false,
             },
             remote,
@@ -500,13 +571,35 @@ impl Mailbox {
         let buried = state == TOMBSTONE;
         let lost = !buried && refused == Some(MISSING);
         let waiting = job.reconcile && !job.conclusive;
+        if buried || matches!(outcome, DraftOutcome::Unknown) {
+            remember_if_copied(&tx, &d.id, now)?;
+        }
+        if !lost && let DraftOutcome::Saved(_) = outcome {
+            tx.execute(
+                "INSERT INTO draft_checks(draft,checked) VALUES(?1,?2)
+                        ON CONFLICT(draft) DO UPDATE SET checked=excluded.checked",
+                params![d.id, job.started],
+            )?;
+            tx.execute(
+                "UPDATE draft_copy_refs SET created=?1 WHERE internet_id=?2",
+                params![job.started, job.delivery.internet_id],
+            )?;
+        }
         let (doubt, rejected, retry_at) = match outcome {
-            DraftOutcome::Removed if job.discard => {
+            DraftOutcome::Removed | DraftOutcome::Deleted if job.discard => {
+                if matches!(outcome, DraftOutcome::Deleted) {
+                    // A successful delete settles only this provider copy.
+                    // Never erase a send attempt or proof already in the feed.
+                    tx.execute(
+                        "DELETE FROM attempts WHERE internet_id=?1 AND revision<0 AND sent_at IS NULL",
+                        [&job.delivery.internet_id],
+                    )?;
+                }
                 erase(&tx, &d.id)?;
                 return Ok(tx.commit()?);
             }
             DraftOutcome::Saved(_) if job.discard => return Err(Error::Invalid),
-            DraftOutcome::Removed => return Err(Error::Invalid),
+            DraftOutcome::Removed | DraftOutcome::Deleted => return Err(Error::Invalid),
             // While the request was open the copy was found in Sent. All that it saw is older, but its
             // reference still helps to recognise the copy.
             _ if lost => {
@@ -515,6 +608,7 @@ impl Mailbox {
                         "UPDATE drafts SET remote=?1 WHERE id=?2",
                         params![remote, d.id],
                     )?;
+                    evidence::expect(&tx, &d.id, now)?;
                 }
                 (open, refused, 0)
             }
@@ -527,6 +621,7 @@ impl Mailbox {
                     "UPDATE draft_copies SET claim=NULL,busy=0,tries=0,retry_at=0 WHERE draft=?1",
                     [&d.id],
                 )?;
+                remember_if_copied(&tx, &d.id, now)?;
                 return Ok(tx.commit()?);
             }
             DraftOutcome::Saved(remote) => {
@@ -539,6 +634,7 @@ impl Mailbox {
                     "UPDATE draft_copies SET claim=NULL,busy=0,doubt=0,written=?1,tries=0,retry_at=0,rejected=NULL WHERE draft=?2",
                     params![json(&content.as_slice())?, d.id],
                 )?;
+                remember_if_copied(&tx, &d.id, now)?;
                 return Ok(tx.commit()?);
             }
             // Nothing was written, so all that was known still holds. The question stays open.
@@ -659,7 +755,21 @@ impl Mailbox {
         let tx = self.db.unchecked_transaction()?;
         match state(&tx, id)? {
             TOMBSTONE => return Err(Error::Unavailable),
-            CONFLICT => renew(&tx, id)?,
+            CONFLICT => {
+                // The other client can still send its version. Remember the last
+                // check or upload before renew removes the provider reference.
+                if let Some(started) = tx
+                    .query_row(
+                        "SELECT started FROM draft_copies WHERE draft=?1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                {
+                    evidence::expect(&tx, id, started)?;
+                }
+                renew(&tx, id)?;
+            }
             _ if missing(&tx, id)? => renew(&tx, id)?,
             _ => {}
         }

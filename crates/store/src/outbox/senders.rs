@@ -32,12 +32,28 @@ impl SenderOptions {
     }
 }
 
-pub(super) fn link_copy(db: &Connection, source: &str, copy: &str) -> Result<()> {
+pub(super) fn link_copy(db: &Connection, source: &str, copy: &str, now: i64) -> Result<()> {
     db.execute(
         "INSERT OR IGNORE INTO draft_sources(copy,source)
         SELECT ?1,?2 UNION ALL SELECT ?1,source FROM draft_sources WHERE copy=?2",
         params![copy, source],
     )?;
+    remember_sources(db, copy, now)
+}
+
+/// The original can be uploaded or replaced after an offline copy was
+/// made. Re-read the lineage when a replacement is claimed, including
+/// mailboxes that did not record IDs until after their first upload.
+pub(super) fn remember_sources(db: &Connection, copy: &str, now: i64) -> Result<()> {
+    let mut query = db.prepare_cached(
+        "SELECT s.draft FROM draft_sources link
+         JOIN draft_copies s ON s.draft=link.source JOIN drafts d ON d.id=s.draft
+         WHERE link.copy=?1 AND (d.remote IS NOT NULL OR s.busy<>0 OR s.doubt<>0)",
+    )?;
+    let sources = query.query_map([copy], |row| row.get::<_, String>(0))?;
+    for source in sources {
+        evidence::expect(db, &source?, now)?;
+    }
     Ok(())
 }
 
@@ -47,11 +63,15 @@ pub(super) fn matching_sources(
     db: &Connection,
     d: &Draft,
     sent: bool,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(String, String, i64)>> {
     let mut statement = db.prepare_cached(
-        "SELECT s.content,a.internet_id,s.sender FROM draft_sources c
-        JOIN attempts a ON a.draft=c.source JOIN attempt_content s USING(internet_id)
-        WHERE c.copy=?1 AND a.started IS NOT NULL AND (a.sent_at IS NOT NULL)=?2
+        "SELECT s.content,a.internet_id,s.sender,coalesce(w.first_pickup,a.started) FROM attempts a
+        JOIN attempt_content s USING(internet_id)
+        LEFT JOIN delivery_windows w USING(internet_id)
+        WHERE (a.draft IN (SELECT source FROM draft_sources WHERE copy=?1)
+          OR (a.draft=?1 AND a.revision>=0 AND EXISTS (
+              SELECT 1 FROM origins o WHERE o.id=?1 AND o.sender<>s.sender COLLATE NOCASE)))
+        AND a.started IS NOT NULL AND (a.sent_at IS NOT NULL)=?2
         ORDER BY a.started DESC,a.internet_id",
     )?;
     let mut rows = statement.query(params![d.id, sent])?;
@@ -60,7 +80,7 @@ pub(super) fn matching_sources(
     while let Some(row) = rows.next()? {
         let expected: String = row.get(0)?;
         if *content.get_or_insert_with(|| fingerprint::of(d)) == expected {
-            found.push((row.get(1)?, row.get(2)?));
+            found.push((row.get(1)?, row.get(2)?, row.get(3)?));
         }
     }
     Ok(found)

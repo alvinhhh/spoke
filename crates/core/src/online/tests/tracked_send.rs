@@ -52,8 +52,6 @@ fn send(
 
     f.wire.expect([
         get("profile", json!({"emailAddress":f.account.email})),
-        get("messages", json!({})),
-        get("messages", json!({})),
         submission,
     ]);
     let mime = Arc::new(OnceLock::new());

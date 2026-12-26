@@ -37,6 +37,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
 
     @MainActor func label(in model: Workspace) -> String {
         switch self {
+        case .reply: return model.selectedRow?.replyLabel ?? spec.0
         case .star:
             let rows = targets(model)
             return rows.isEmpty || rows.contains(where: { !$0.starred }) ? "Star" : "Remove star"

@@ -83,6 +83,8 @@ struct MailRow: Codable, Hashable, Identifiable, Sendable {
     var hasAttachments: Bool
     var category, reason, folder: String
     var hasDraft: Bool? = nil
+    var searchMatch: SearchMatch? = nil
+    var replyLabel: String { searchMatch?.earlier == true ? "Reply to latest" : "Reply" }
     var id: MailKey { MailKey(accountId: accountId, threadId: threadId) }
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
 }

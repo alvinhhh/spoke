@@ -471,7 +471,9 @@ struct ConversationLabel: View, Equatable {
                         .font(.subheadline.weight(row.unread ? .medium : .regular))
                         .lineLimit(large ? nil : 1)
                 }
-                if previewLines > 0, !row.preview.isEmpty {
+                if let match = row.searchMatch, match.hasContext {
+                    matchPreview(match, font: .subheadline)
+                } else if previewLines > 0, !row.preview.isEmpty {
                     Text(verbatim: row.preview)
                         .lineLimit(min(2, previewLines))
                         .font(.subheadline).foregroundStyle(MailColor.secondary)
@@ -483,6 +485,34 @@ struct ConversationLabel: View, Equatable {
         .accessibilityElement(children: .combine)
         .accessibilityValue([row.unread ? "Unread" : "", row.starred ? "Starred" : "", row.hasAttachments ? "Has attachments" : ""].filter { !$0.isEmpty }.joined(separator: ", "))
     }
+    private func matchPreview(_ match: SearchMatch, font: Font) -> some View {
+        let context = match.context(latest: row.date)
+        var passage = AttributedString(match.text)
+        for range in match.ranges {
+            if let hit = Range(range, in: passage) {
+                passage[hit].font = font.weight(.semibold)
+                passage[hit].foregroundColor = MailColor.ink
+            }
+        }
+        var prefix = AttributedString(context)
+        prefix.font = font.weight(.medium)
+        prefix.foregroundColor = MailColor.read
+        if !context.isEmpty && !match.text.isEmpty { prefix += AttributedString("  ·  ") }
+        return Group {
+            if large && !context.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: context).fontWeight(.medium).foregroundStyle(MailColor.read)
+                    if !match.text.isEmpty { Text(passage).lineLimit(3) }
+                }
+            } else {
+                Text(prefix + passage).lineLimit(large ? 3 : 2)
+            }
+        }
+        .font(font).foregroundStyle(MailColor.secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: match.spoken))
+    }
+
     #if os(iOS)
     private var mobileSummary: some View {
         VStack(alignment: .leading, spacing: large ? 4 : 1) {
@@ -514,7 +544,9 @@ struct ConversationLabel: View, Equatable {
                     accountName.layoutPriority(1)
                 }
             }
-            if previewLines > 0, !row.preview.isEmpty {
+            if let match = row.searchMatch, match.hasContext {
+                matchPreview(match, font: .footnote)
+            } else if previewLines > 0, !row.preview.isEmpty {
                 Text(verbatim: row.preview)
                     .font(.footnote).foregroundStyle(MailColor.secondary)
                     .lineLimit(min(2, previewLines))

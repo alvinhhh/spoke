@@ -77,7 +77,16 @@ function Wait-Until([string] $What, [int] $Seconds, [scriptblock] $Test) {
 
 function Save-Screenshot([string] $Name) {
     if (-not $ScreenshotFolder -or -not $script:ui) { return }
-    $previous = if ($Name -in 'original','conversation') { Join-Path $ScreenshotFolder 'reply.png' } else { '' }
+    # UI Automation can see a new page before its first frame is on screen.
+    $previous = switch ($Name) {
+        'original'      { Join-Path $ScreenshotFolder 'reply.png' }
+        'conversation'  { Join-Path $ScreenshotFolder 'reply.png' }
+        'preview'       { Join-Path $ScreenshotFolder 'quote.png' }
+        'reply'         { Join-Path $ScreenshotFolder 'quote.png' }
+        'earlier-match' { Join-Path $ScreenshotFolder 'matched-price.png' }
+        'matched-price' { Join-Path $ScreenshotFolder 'inbox.png' }
+        default         { '' }
+    }
     $tries = if ($previous) { 12 } else { 3 }
     for ($attempt = 1; $attempt -le $tries; $attempt++) {
         try {
@@ -86,7 +95,7 @@ function Save-Screenshot([string] $Name) {
             return
         } catch {
             if ($attempt -lt $tries) { Start-Sleep -Milliseconds 250; continue }
-            if ($Name -in 'first-connect','inbox','quote','preview','reply') { throw }
+            if ($Name -in 'first-connect','inbox','quote','preview','reply','matched-price','earlier-match') { throw }
             Write-Warning "No screenshot of $Name. $($_.Exception.Message)"
         }
     }
@@ -143,6 +152,33 @@ function Test-SearchAndReturn {
         $script:ui.Absent($button, 'Close search') -and $script:ui.FocusedQuote($false, $quote)
     }
     Assert-SampleInbox $StepSeconds
+}
+
+function Test-EarlierSearchResult {
+    Wait-Until 'the Search control after Undo' $StepSeconds { $script:ui.Press('Search') }
+    Wait-Until 'the price of the earlier estimate in search' $StepSeconds {
+        $script:ui.SearchQuote($false, $false, $true)
+    }
+    $result = [string[]] ($quote + 'Found in an earlier message' + 'USD 800')
+    Wait-Until 'an earlier price identified in the Work result' $StepSeconds {
+        $script:ui.ShowsParts($row, $result) -and $script:ui.RowAbsent($weekend)
+    }
+    Save-Screenshot 'matched-price'
+    Wait-Until 'the search result to open' $StepSeconds { $script:ui.OpenRow($result) }
+    Wait-Until 'the estimate expanded without a second click' $StepSeconds {
+        $script:ui.Absent($list, 'Conversations') -and
+            $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The first estimate for 400 copies of Field Notes is USD 800.'))
+    }
+    Save-Screenshot 'earlier-match'
+    Wait-Until 'the reply button after opening the estimate' $StepSeconds { $script:ui.Press('Reply to latest') }
+    Wait-Until 'a Work reply that answers the correction' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', "Re: $subject") -and
+            $script:ui.AreaHolds('Message being answered', [string[]] ('The new quote is USD 650'))
+    }
+    if ($script:ui.AreaHolds('Message being answered', [string[]] ('USD 800'))) {
+        throw 'Reply used the earlier price from the search result.'
+    }
+    Close-Reply
 }
 
 function Open-Quote {
@@ -366,6 +402,8 @@ try {
     Write-Output 'Passed: the untouched reply closes and the quote is back.'
     Test-ArchiveAndUndo
     Write-Output 'Passed: E Z restores and selects the work quote.'
+    Test-EarlierSearchResult
+    Write-Output 'Passed: searching 800 opens the first estimate and Reply answers the corrected USD 650 quote.'
 
     Stop-Spoke
     Write-Output 'Passed: Spoke closes by itself with exit code 0.'

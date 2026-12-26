@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using static Spoke.Smoke.Expect;
@@ -16,6 +17,7 @@ internal static class LibraryTests
         ("draft rows and discard undo", DraftRows),
         ("queue and discard races", Races), ("store switching", Switching), ("vault key safety", VaultKeys),
         ("outbox across restarts", OutboxRestart), ("reminders", Reminders), ("searches and filters", Searches),
+        ("search match ranges and labels", MatchDetails),
         ("suggestion review", Suggestions), ("attachments", Files), ("mailbox state", State),
         ("snippets of one mailbox", Snippets), ("snippet limits", SnippetLimits)
     ];
@@ -24,6 +26,7 @@ internal static class LibraryTests
     [
         ("model setup and preview in sample mail", "inferenceEndpoint", EndpointTests.Native),
         ("mail providers by address", "mailSettings", Providers),
+        ("search matches in sample mail", "searchMatch", Matches),
         ("saved reply in sample mail", "beginReply", SavedReply),
         // The field that arrived together with previews.
         ("draft previews in sample mail", "hasBcc", DraftPreviews),
@@ -602,6 +605,90 @@ internal static class LibraryTests
         await store.Mail.SetLocalAI("work", true);
         That((await store.Mail.DescribeSearch("work", "unread mail with attachments")) is { Unread: true, HasAttachment: true },
             "Describe a search on this device");
+    }
+
+    private static async Task Matches()
+    {
+        await using var store = await Store.Sample();
+        var mail = store.Mail;
+        async Task<Row> Hit(string query) => (await mail.List("work", View.All, query)).Rows.Single(r => r.Key == Quote);
+        var inbox = (await mail.List("work")).Rows;
+        That(inbox.All(r => r.SearchMatch == null), "Only a search has matches");
+        var row = inbox.Single(r => r.Key == Quote);
+        var messages = await mail.Thread(Quote);
+        var latest = messages.Last(m => m.Folder != "drafts");
+
+        var estimate = await Hit("800");
+        That(estimate with { SearchMatch = null } == row && estimate.At == latest.At, "The row stays about the latest message");
+        var old = estimate.SearchMatch!;
+        var source = old.Source(Quote, messages);
+        That(old is { MessageId: "q1", Earlier: true, Field: MatchField.Body, Informative: true } && source?.Id == "q1" && source.At == old.At,
+            "The first estimate is the earlier message");
+        That(old.Pieces(4)[1] == "800" && string.Concat(old.Pieces(4)) == old.Text && !old.Text.Contains("650"), "Its passage shows only its own price");
+        var first = messages.Single(m => m.Id == "q1");
+        That(old.InBody(Quote, first) is MatchRange hit && first.Body.Substring(hit.Start, hit.Length) == "800" &&
+            old.InBody(Quote, first with { Body = first.Body.Replace("800", "650") }) == null &&
+            old.InBody(Quote, first with { At = first.At + 1 }) == null &&
+            old.InBody(Quote, first with { AccountId = "personal" }) == null &&
+            (old with { BodyRange = new(int.MaxValue, 3) }).InBody(Quote, first) == null, "Highlight only the unchanged earlier amount");
+        That(old.Context(DateTime.Today, CultureInfo.InvariantCulture).StartsWith("Earlier · "), "It says that it is earlier");
+        That(old.Source(new("personal", "quote"), messages) == null && old.Source(new("work", "visit"), messages) == null &&
+            old.Source(Quote, messages.Select(m => m with { Folder = "drafts" })) == null, "Never another account, conversation or a draft");
+        That(await Hit("800") == estimate, "A refresh of the same search changes no row");
+
+        var corrected = (await Hit("650")).SearchMatch!;
+        That(corrected is { Earlier: false, Field: MatchField.Body } && corrected.MessageId == latest.Id && corrected.Pieces(4)[1] == "650" &&
+            !corrected.Text.Contains("800") && corrected.Context(DateTime.Today, CultureInfo.InvariantCulture) == "", "The correction is the latest message");
+        var file = (await Hit("file:print")).SearchMatch!;
+        That(file is { Earlier: false, Field: MatchField.Filename } && file.MessageId == latest.Id && file.Text.Contains("print-quote.txt") &&
+            file.Pieces(4)[1] == "print" && file.Context(DateTime.Today, CultureInfo.InvariantCulture) == "File", "A file is found by its name");
+
+        await Hit("800");
+        var draft = await Reply(store);
+        That((await mail.ReplySource(Quote, draft.Id)).Message.Id == latest.Id, "A reply still answers the latest message");
+    }
+
+    private static Task MatchDetails()
+    {
+        var culture = CultureInfo.InvariantCulture;
+        var today = new DateTime(2026, 9, 24);
+        static long At(DateTime local) => new DateTimeOffset(local).ToUnixTimeSeconds();
+        static SearchMatch? Read(object? searchMatch) =>
+            Wire.Decode<Row>(Wire.Encode(new { ok = true, data = new { threadId = "quote", searchMatch } })).SearchMatch;
+        static SearchMatch Match(string text, params MatchRange[] ranges) => new("q1", 0, "inbox", true, MatchField.Body, text, ranges);
+
+        var read = Read(new
+        {
+            messageId = "q1", at = 1790000000, folder = "inbox", earlier = true, field = "body", text = "Estimate USD 800",
+            highlights = new[] { new { start = 13, length = 3 } }
+        });
+        That(read != null && read.Pieces(2).SequenceEqual(["Estimate USD ", "800", "", "", ""]), "Read the passage and its hit");
+        That(read!.Equals(read with { Highlights = [new(13, 3)] }) && !read.Equals(read with { Highlights = [] }), "Compare hits by value");
+        That(!read.ToString().Contains("800"), "No mail in a description");
+        foreach (var bad in new object?[]
+        {
+            null, "q1", new { messageId = "q1" },
+            new { messageId = "q1", at = 1, folder = "inbox", earlier = true, field = "header", text = "x", highlights = Array.Empty<object>() },
+            new { messageId = "", at = 1, folder = "inbox", earlier = true, field = "body", text = "x", highlights = Array.Empty<object>() },
+            new { messageId = "q1", at = 1, folder = "inbox", earlier = true, field = "body", text = "x", highlights = new[] { new { start = 0 } } }
+        }) That(Read(bad) == null, "An unreadable match leaves the row without one");
+
+        const string text = "A📬BC";
+        That(Match(text, new MatchRange(1, 2), new(3, 1), new(4, 1)).Pieces(2).SequenceEqual(["A", "📬", "", "B", "C"]), "Offsets are UTF-16, later hits literal");
+        MatchRange[][] invalid = [[new(-1, 1)], [new(1, 0)], [new(4, 2)], [new(4, int.MaxValue)], [new(1, 1)], [new(2, 1)], [new(0, 1), new(0, 1)], [new(4, 1), new(0, 1)]];
+        foreach (var ranges in invalid) That(Match(text, ranges).Pieces(2).SequenceEqual([text, "", "", "", ""]), "A bad range leaves plain text");
+        That(string.Concat(Match("One\r\ntwo", new MatchRange(5, 3)).Pieces(1)) == "One two", "A passage stays on one line");
+
+        var match = Match("Text", new MatchRange(0, 4));
+        string Label(SearchMatch m) => m.Context(today, culture);
+        That(Label(match with { At = At(today.AddHours(9)) }) == "Earlier · 09:00", "Today needs only the time");
+        That(Label(match with { At = At(today.AddDays(-3).AddHours(9)), Folder = "sent" }) == "Earlier · Mon 09:00 · Sent", "This week names the day");
+        That(Label(match with { At = At(today.AddDays(-30)), Field = MatchField.Sender }) == "Earlier · Aug 25 · From", "Older mail has a date");
+        That(Label(match with { Earlier = false, Folder = "archive", Field = MatchField.Filename }) == "Archive · File", "The latest message has its time in the row");
+        That(Label(match with { At = At(today.AddHours(9)), Folder = "drafts" }) == "Draft · 09:00", "A draft is not earlier mail");
+        That(match.Spoken(culture).StartsWith("Found in an earlier message from ") && match.Spoken(culture).EndsWith(": Text"), "Say where it was found first");
+        That(!(match with { Earlier = false, Highlights = [] }).Informative, "A filter alone adds nothing to the latest message");
+        return Task.CompletedTask;
     }
 
     private static async Task Suggestions()

@@ -178,7 +178,7 @@ public sealed class SpokeTestWindow
 
     // Only type into the sample search box. The last key in "quote" is
     // also the archive shortcut, so it must never go to a conversation.
-    public bool SearchQuote(bool submit, bool cancel = false)
+    public bool SearchQuote(bool submit, bool cancel = false, bool estimate = false)
     {
         return Try(delegate
         {
@@ -191,12 +191,13 @@ public sealed class SpokeTestWindow
                 return false;
             }
             var query = box.GetCurrentPropertyValue(Value) as string;
-            if (!String.Equals(query, submit ? "quote" : "", StringComparison.OrdinalIgnoreCase))
+            if (!String.Equals(query, submit ? (estimate ? "800" : "quote") : "", StringComparison.OrdinalIgnoreCase))
             {
                 Problem = "The search field does not have the expected query.";
                 return false;
             }
             if (submit) return Key(box, 0x0D);
+            if (estimate) return Key(box, '8', '0', '0');
             // Close in the same input burst, before the debounce expires.
             return cancel ? Key(box, 'Q', 'U', 'O', 'T', 'E', 0x1B) : Key(box, 'Q', 'U', 'O', 'T', 'E');
         });
@@ -489,7 +490,7 @@ public sealed class SpokeTestWindow
                         var b = image.GetPixel(x, y);
                         if (Math.Abs(a.R - b.R) + Math.Abs(a.G - b.G) + Math.Abs(a.B - b.B) >= 60) different++;
                     }
-                if (different * 100 <= samples) throw new InvalidOperationException("The picture still shows the reply editor.");
+                if (different * 100 <= samples) throw new InvalidOperationException("The picture still shows the previous view.");
             }
         }
         image.Save(path, ImageFormat.Png);

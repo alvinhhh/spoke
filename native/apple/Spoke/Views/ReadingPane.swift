@@ -5,6 +5,12 @@ struct ReadingPane: View {
     @State private var earlierOpen = false
     @State private var revealVersion = 0
     @State private var expanded = Set<String>()
+    @State private var visited: MailKey?
+
+    private struct Arrival: Equatable {
+        let key: MailKey
+        let message: String?
+    }
 
     @Environment(Workspace.self) private var model
     #if os(macOS)
@@ -69,7 +75,8 @@ struct ReadingPane: View {
     }
 
     private func conversation(_ row: MailRow) -> some View {
-        ScrollViewReader { scroll in
+        let match = row.searchMatch?.earlierMessage(in: model.messages, for: row.id)
+        return ScrollViewReader { scroll in
             ScrollView {
                 // A folded thread contains just a few views. Only the history
                 // needs lazy layout when someone unfolds a long exchange.
@@ -157,7 +164,8 @@ struct ReadingPane: View {
                     }
                     if visible.count > 1, !groupHistory || earlierOpen {
                         let history = ForEach(visible.dropLast()) { message in
-                            earlier(message)
+                            earlier(message, hit: row.searchMatch?.bodyHit(in: message, for: row.id),
+                                    onward: onward(from: message, match: match, visible: visible, scroll: scroll))
                                 .background(model.sourceID == message.id ? MailColor.selected : .clear)
                                 .id(message.id)
                         }
@@ -175,7 +183,8 @@ struct ReadingPane: View {
                                 .accessibilityAddTraits(.isHeader).padding(.top, 12)
                         }
                         #endif
-                        MessageCard(record: latest, latestInReader: true)
+                        MessageCard(record: latest, latestInReader: true, identifyLatest: match != nil,
+                                    searchHit: row.searchMatch?.bodyHit(in: latest, for: row.id))
                             .padding(.top, visible.count > 1 ? 12 : 20)
                             .background(model.sourceID == latest.id ? MailColor.selected : .clear)
                             .id(latest.id)
@@ -186,12 +195,12 @@ struct ReadingPane: View {
                         ReplyTools(row: row).padding(.top, 7)
                     } else if !model.hasNewMessage && !delivered.isEmpty {
                         Button { MailCommand.reply.run(in: model) } label: {
-                            Label("Reply", systemImage: "arrowshape.turn.up.left")
+                            Label(row.replyLabel, systemImage: "arrowshape.turn.up.left")
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(MailColor.ink)
                                 .padding(.horizontal, 7).frame(height: 30).contentShape(Rectangle())
                         }
-                        .buttonStyle(QuietButton()).help("Reply  R")
+                        .buttonStyle(QuietButton()).help(row.replyLabel + "  R")
                         .accessibilityIdentifier("reply.inline")
                         .disabled(model.working || model.selection != row.id || !MailCommand.reply.available(in: model))
                         .padding(.leading, -7).padding(.top, 18)
@@ -210,7 +219,26 @@ struct ReadingPane: View {
                 .frame(maxWidth: .infinity)
                 #endif
             }.id(row.id)
-                .onChange(of: row.id) { earlierOpen = false; expanded.removeAll() }
+                .onChange(of: Arrival(key: row.id, message: match), initial: true) { old, next in
+                    if old.key != next.key {
+                        earlierOpen = false
+                        expanded.removeAll()
+                        visited = nil
+                    }
+                    guard let target = next.message, visited != next.key else { return }
+                    visited = next.key
+                    earlierOpen = true
+                    expanded.insert(target)
+                    // Leave the subject visible for a short, two-message exchange.
+                    if model.messages.first(where: { $0.folder != "drafts" })?.id != target {
+                        Task { @MainActor in
+                            await Task.yield()
+                            guard model.selection == next.key, expanded.contains(target),
+                                  model.selectedRow?.searchMatch?.messageId == target else { return }
+                            scroll.scrollTo(target, anchor: .top)
+                        }
+                    }
+                }
         }
     }
 
@@ -244,10 +272,20 @@ struct ReadingPane: View {
         .contentShape(Rectangle())
     }
 
-    private func earlier(_ message: MailMessage) -> some View {
+    private func onward(from message: MailMessage, match: String?, visible: [MailMessage],
+                        scroll: ScrollViewProxy) -> NewerMessages? {
+        guard message.id == match, let latest = visible.last, latest.id != message.id,
+              let index = visible.firstIndex(where: { $0.id == message.id }) else { return nil }
+        return NewerMessages(count: visible.count - index - 1, date: latest.date) {
+            guard model.selection == MailKey(accountId: message.accountId, threadId: message.threadId) else { return }
+            scroll.scrollTo(latest.id, anchor: .top)
+        }
+    }
+
+    private func earlier(_ message: MailMessage, hit: NSRange?, onward: NewerMessages?) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if expanded.contains(message.id) {
-                MessageCard(record: message, collapse: {
+                MessageCard(record: message, searchHit: hit, onward: onward, collapse: {
                     expanded.remove(message.id)
                 }).padding(.vertical, 12)
             } else {
@@ -334,7 +372,7 @@ struct ReaderControls: View {
             #if os(macOS)
             Button { MailCommand.reply.run(in: model) } label: { icon("arrowshape.turn.up.left") }
                 .buttonStyle(QuietButton())
-                .accessibilityLabel("Reply").help("Reply (R)")
+                .accessibilityLabel(row.replyLabel).help(row.replyLabel + " (R)")
                 .disabled(model.selection != row.id || model.hasNewMessage || model.messages.isEmpty || model.selecting)
             #endif
             if includesFiling {
@@ -440,13 +478,13 @@ struct ReplyTools: View {
                 ViewThatFits(in: .horizontal) {
                     if let account {
                         HStack(spacing: 6) {
-                            Label("Reply", systemImage: "arrowshape.turn.up.left")
+                            Label(row.replyLabel, systemImage: "arrowshape.turn.up.left")
                                 .labelStyle(.titleAndIcon).fontWeight(.semibold)
                             Text(verbatim: "· " + account.shortName).foregroundStyle(MailColor.secondary)
                         }.fixedSize(horizontal: true, vertical: false)
                     }
                     VStack(spacing: 2) {
-                        Text("Reply").fontWeight(.semibold)
+                        Text(row.replyLabel).fontWeight(.semibold)
                         if let account {
                             Text(verbatim: account.shortName).font(.caption)
                                 .foregroundStyle(MailColor.secondary)
@@ -469,7 +507,7 @@ struct ReplyTools: View {
                     Button("Forward from another address…") { model.chooseAddress(.forward) }
                 }
             }
-            .accessibilityIdentifier("reply").accessibilityLabel("Reply")
+            .accessibilityIdentifier("reply").accessibilityLabel(row.replyLabel)
             .accessibilityValue(account.map { $0.sample ? "\($0.shortName), \($0.email)" : $0.email } ?? "")
             if showAll {
                 action("Reply all", icon: "arrowshape.turn.up.left.2", id: "replyAll") { model.compose(.replyAll) }
@@ -490,7 +528,7 @@ struct ReplyTools: View {
 
     private var actions: some View {
         HStack(spacing: 0) {
-            action("Reply", icon: "arrowshape.turn.up.left", id: "reply") { model.compose(.reply) }
+            action(row.replyLabel, icon: "arrowshape.turn.up.left", id: "reply") { model.compose(.reply) }
             action("Reply all", icon: "arrowshape.turn.up.left.2", id: "replyAll") { model.compose(.replyAll) }
             action("Forward", icon: "arrowshape.turn.up.right", id: "forward") { model.compose(.forward) }
         }
@@ -561,10 +599,50 @@ extension MailMessage {
     }
 }
 
+struct NewerMessages: View {
+    let count: Int
+    let date: Date
+    let jump: () -> Void
+
+    private var latest: String {
+        let format = Calendar.current.isDateInToday(date)
+            ? Date.FormatStyle().hour().minute()
+            : Date.FormatStyle().month(.abbreviated).day().hour().minute()
+        return "Latest, " + date.formatted(format)
+    }
+
+    var body: some View {
+        Button(action: jump) {
+            HStack(spacing: 4) {
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: latest).fixedSize()
+                    Text("Latest").fixedSize()
+                }
+                Image(systemName: "arrow.down").imageScale(.small).accessibilityHidden(true)
+            }
+            .font(.footnote.weight(.medium).monospacedDigit())
+            .foregroundStyle(MailColor.read)
+            .padding(.horizontal, 5).frame(minHeight: 23)
+            .touchTarget().contentShape(Rectangle())
+        }
+        #if os(macOS)
+        .buttonStyle(QuietButton()).help("Go to the latest message")
+        #else
+        .buttonStyle(.plain)
+        #endif
+        .accessibilityLabel(Text(verbatim: "Go to latest message, " + date.formatted()))
+        .accessibilityValue(count == 1 ? "1 newer message" : "\(count) newer messages")
+        .accessibilityIdentifier("search.latest")
+    }
+}
+
 struct MessageCard: View {
     let record: MailMessage
     var showsAttachments = true
     var latestInReader = false
+    var identifyLatest = false
+    var searchHit: NSRange? = nil
+    var onward: NewerMessages? = nil
     var collapse: (() -> Void)? = nil
     @State private var showDetails = false
     #if os(macOS)
@@ -594,18 +672,37 @@ struct MessageCard: View {
                         .padding(.trailing, columns.afterSender)
                     Text(verbatim: record.from).font(.callout)
                         .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                    Image(systemName: showDetails ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10, weight: .medium)).padding(.leading, 6)
+                    Image(systemName: showDetails ? "info.circle.fill" : "info.circle")
+                        .font(.system(size: 12)).padding(.leading, 6)
                 }
                 .foregroundStyle(MailColor.secondary).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("From \(record.sender), \(record.from)")
             .accessibilityHint(showDetails ? "Hide message details" : "Show message details")
+            if let onward {
+                Spacer(minLength: 10)
+                onward
+            } else if identifyLatest {
+                Spacer(minLength: 10)
+                Text("Latest").font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
+            }
         }
         .padding(.leading, columns.time - columns.subject)
     }
     #endif
+
+    private var timing: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            #if os(macOS)
+            if identifyLatest {
+                Text("Latest").font(.footnote.weight(.medium)).foregroundStyle(MailColor.read)
+            }
+            #endif
+            MessageTime(date: record.date)
+            if let onward { onward }
+        }
+    }
 
     private func narrowHeader(inlineTime: Bool = true) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -635,20 +732,15 @@ struct MessageCard: View {
                             .lineLimit(1).truncationMode(.middle)
                     }
                     #endif
-                    #if os(iOS)
                     Image(systemName: showDetails ? "info.circle.fill" : "info.circle")
                         .font(.subheadline)
-                    #else
-                    Image(systemName: showDetails ? "chevron.up" : "chevron.down")
-                        .font(.caption.weight(.medium))
-                    #endif
                 }.foregroundStyle(MailColor.secondary).touchTarget().contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("From \(record.sender), \(record.from)")
             .accessibilityHint(showDetails ? "Hide message details" : "Show message details")
             Spacer(minLength: 0)
-            if inlineTime { MessageTime(date: record.date) }
+            if inlineTime { timing }
         }
         #if os(macOS)
         .padding(.leading, collapse == nil ? 0 : -26)
@@ -665,7 +757,7 @@ struct MessageCard: View {
                     narrowHeader()
                     VStack(alignment: .leading, spacing: 0) {
                         narrowHeader(inlineTime: false)
-                        MessageTime(date: record.date)
+                        timing
                     }
                 }
                 if !showDetails, !record.from.isEmpty, record.sender != record.from {
@@ -698,7 +790,7 @@ struct MessageCard: View {
                 Text("The sender requested a read receipt. No receipt was sent.")
                     .font(.callout).foregroundStyle(MailColor.secondary)
             }
-            MessageText(bodyText: record.body, runs: record.bodyRuns ?? [])
+            MessageText(bodyText: record.body, runs: record.bodyRuns ?? [], searchHit: searchHit)
                 .foregroundStyle(MailColor.ink).textSelection(.enabled).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 #if SPOKE_BENCHMARK

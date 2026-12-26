@@ -32,6 +32,12 @@ internal class Clock(
     private fun mailDate(seconds: Long): ZonedDateTime? =
         if (seconds in -62_135_596_800L..253_402_300_799L) at(seconds).takeIf { it.year in 1..9999 } else null
     private fun ZonedDateTime.date(today: LocalDate) = (if (year == today.year) day else this@Clock.year).format(this)
+    /** A search hit is dated relative to the newest message in its row. */
+    fun earlier(at: Long, latest: Long, now: Long): String {
+        val value = mailDate(at) ?: return "Unknown date"
+        return if (value.toLocalDate() == mailDate(latest)?.toLocalDate()) time.format(value)
+        else value.date(at(now).toLocalDate())
+    }
     /** The least that still places a message: a time today, a weekday this week, otherwise a date. */
     fun brief(at: Long, now: Long): String {
         val value = mailDate(at) ?: return "Unknown date"

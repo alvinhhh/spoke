@@ -6,6 +6,7 @@ import UIKit
 /// below the fold. The surrounding conversation owns scrolling.
 struct SelectableMessageText: UIViewRepresentable {
     let text: String
+    var searchHit: NSRange? = nil
     @Environment(\.dynamicTypeSize) private var size
     @Environment(\.legibilityWeight) private var weight
 
@@ -24,6 +25,7 @@ struct SelectableMessageText: UIViewRepresentable {
 
     final class Coordinator {
         var lastText: String?
+        var lastHit: NSRange?
         var lastSize: DynamicTypeSize?
         var lastWeight: LegibilityWeight?
     }
@@ -31,8 +33,9 @@ struct SelectableMessageText: UIViewRepresentable {
 
     func updateUIView(_ view: UITextView, context: Context) {
         let state = context.coordinator
-        guard state.lastText != text || state.lastSize != size || state.lastWeight != weight else { return }
+        guard state.lastText != text || state.lastHit != searchHit || state.lastSize != size || state.lastWeight != weight else { return }
         state.lastText = text
+        state.lastHit = searchHit
         state.lastSize = size
         state.lastWeight = weight
         let style = NSMutableParagraphStyle()
@@ -41,11 +44,16 @@ struct SelectableMessageText: UIViewRepresentable {
             traits.preferredContentSizeCategory = UIContentSizeCategory(size)
             if let weight { traits.legibilityWeight = weight == .bold ? .bold : .regular }
         }
-        view.attributedText = NSAttributedString(string: text, attributes: [
+        let content = NSMutableAttributedString(string: text, attributes: [
             .font: UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits),
             .paragraphStyle: style,
             .foregroundColor: UIColor(MailColor.ink)
         ])
+        if let searchHit, searchHit.location >= 0, searchHit.location < content.length,
+           searchHit.length > 0, searchHit.length <= content.length - searchHit.location {
+            content.addAttribute(.backgroundColor, value: UIColor(MailColor.searchHighlight), range: searchHit)
+        }
+        view.attributedText = content
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView view: UITextView, context: Context) -> CGSize? {

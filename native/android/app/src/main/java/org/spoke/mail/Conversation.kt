@@ -37,6 +37,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -67,6 +68,11 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
     return latest.body.takeIf { it.isNotEmpty() }
 }
 
+private enum class ReplyLabels(val reply: String, val replyAll: String, val forward: String) {
+    Standard("Reply", "Reply all", "Forward"),
+    Latest("Reply to latest", "Reply all to latest", "Forward latest"),
+}
+
 /** One thread. [back] is null while the list stays visible beside it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun Conversation(vm: Mailbox, key: ThreadKey, modifier: Modifier = Modifier,
@@ -77,19 +83,31 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
     val row = vm.page?.rows?.find { it.key == key }
     // Kept here, because rows can still be on screen when the thread has just been closed.
     val thread = vm.messages
+    val draftOnly = vm.draftOnlySubject
     val starred = row?.starred ?: thread.any { it.starred }
     val unread = row?.unread ?: thread.any { it.unread }
-    val list = rememberLazyListState()
     val latest = latestIndex(thread)
+    val delivered = thread.getOrNull(latest)?.takeUnless { it.folder == "drafts" }
+    val visit = vm.visit
+    val matchId = visit?.matchId
+    val match = if (matchId == null) -1 else thread.indexOfFirst { it.id == matchId }
+    val earlier = delivered != null && match in 0 until latest
+    val replyLabels = if (earlier) ReplyLabels.Latest else ReplyLabels.Standard
     // Chosen once per visit, so new mail never folds away what someone is reading.
     val start = rememberSaveable(key, thread.isEmpty()) { thread.getOrNull(foldSize(thread))?.id.orEmpty() }
     val fold = thread.indexOfFirst { it.id == start }.coerceAtLeast(0)
-    var unfolded by rememberSaveable(key) { mutableStateOf(false) }
+    var unfolded by rememberSaveable(key, thread.isEmpty()) { mutableStateOf(earlier) }
     val hidden = if (unfolded) 0 else fold
+    // The subject and optional disclosure precede the messages. Set the initial position
+    // when the thread arrives, then let LazyColumn follow its stable keys through refreshes.
+    val firstMessage = if (fold > 0) 2 else 1
+    val list = key(thread.isEmpty()) {
+        rememberLazyListState(if (earlier && match >= hidden) firstMessage + match - hidden else 0)
+    }
     val more = remember(key) { MoreState() }
     var allow by remember(key) { mutableStateOf(false) }
     val context = LocalContext.current
-    PrepareReply(vm, vm.writing, account, key)
+    if (draftOnly == null) PrepareReply(vm, vm.writing, account, key)
     Scaffold(modifier, topBar = {
         Bar(list.canScrollBackward) {
             // The mailbox stays named while a long thread scrolls.
@@ -97,7 +115,12 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
                 AccountName(vm, account.id, Modifier.padding(start = if (back == null) Edge - 16.dp else 0.dp), MaterialTheme.typography.titleSmall)
             }, navigationIcon = {
                 if (back != null) Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = back)
-            }, actions = {
+            }, actions = actions@{
+                if (draftOnly != null) return@actions
+                if (earlier) TextButton(onClick = {
+                    list.requestScrollToItem(firstMessage + latest - hidden)
+                    visit?.clearMatch()
+                }) { Text("Latest") }
                 Action(Symbols.Archive, "Archive") { vm.act(target, Mutation.archive) }
                 Action(Icons.Outlined.Delete, "Move to Trash") { vm.act(target, Mutation.trash) }
                 Overflow(listOf(
@@ -105,9 +128,9 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
                     Item(if (starred) "Remove star" else "Star") { vm.act(target, Mutation.star(!starred)) },
                     Item("Snooze") { more.snoozing = true },
                 ) + moveItems(vm, target) + labelItem(vm, listOf(account.id), more) + listOfNotNull(
-                    if (account.usesGmailSenders) Item("Reply from another address…", thread.isNotEmpty()) { vm.chooseAddress(account.id, Mode.reply) } else null,
-                    if (account.usesGmailSenders) Item("Reply all from another address…", thread.isNotEmpty()) { vm.chooseAddress(account.id, Mode.replyAll) } else null,
-                    if (account.usesGmailSenders) Item("Forward from another address…", thread.isNotEmpty()) { vm.chooseAddress(account.id, Mode.forward) } else null,
+                    if (account.usesGmailSenders) Item("${replyLabels.reply} from another address…", delivered != null) { vm.chooseAddress(account.id, Mode.reply) } else null,
+                    if (account.usesGmailSenders) Item("${replyLabels.replyAll} from another address…", delivered != null) { vm.chooseAddress(account.id, Mode.replyAll) } else null,
+                    if (account.usesGmailSenders) Item("${replyLabels.forward} from another address…", delivered != null) { vm.chooseAddress(account.id, Mode.forward) } else null,
                     Item(ORGANIZE) { vm.organize(account.id) },
                     row?.let { Item("Change group") { more.grouping = true } },
                     Item("Summarize", thread.isNotEmpty()) { if (account.id in vm.assisted) vm.summarize() else allow = true },
@@ -127,12 +150,13 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
                 ))
             })
         }
-    }, bottomBar = { ReplyBar(vm, account) }, snackbarHost = { messages?.let { SnackbarHost(it) } }) { padding ->
+    }, bottomBar = { if (draftOnly == null) ReplyBar(vm, account, delivered, replyLabels) }, snackbarHost = { messages?.let { SnackbarHost(it) } }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), list, PaddingValues(bottom = 24.dp)) {
             item("subject") {
                 Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 8.dp, bottom = 8.dp)) {
+                    if (draftOnly != null) Heading("Draft")
                     HStack {
-                        Rest(thread.getOrNull(latest)?.subject?.ifBlank { "No subject" }.orEmpty(), MaterialTheme.typography.headlineSmall,
+                        Rest((draftOnly ?: thread.getOrNull(latest)?.subject)?.ifBlank { "No subject" }.orEmpty(), MaterialTheme.typography.headlineSmall,
                             Modifier.semantics(mergeDescendants = true) { heading() })
                         if (starred) Icon(Icons.Default.Star, "Starred", Modifier.padding(start = 12.dp, top = 4.dp).size(20.dp),
                             tint = LocalPalette.current.star)
@@ -148,17 +172,19 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
                         }
                     }
                     vm.threadProblem?.let { Problem(MailError(it).description) }
-                    if (thread.isEmpty() && vm.threadProblem == null) Waiting()
+                    if (draftOnly != null) Text("No sent or received messages.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    else if (thread.isEmpty() && vm.threadProblem == null) Waiting()
                     Summary(vm, clock)
                 }
             }
             if (fold > 0) item("earlier") { Earlier(fold, thread.take(fold).count { it.unread }, unfolded) { unfolded = !unfolded } }
             itemsIndexed(thread.drop(hidden), key = { _, message -> "message:" + message.id }) { index, message ->
                 if (fold > 0 || index > 0) HorizontalDivider(Modifier.padding(horizontal = Edge))
-                // Only the newest mail starts open. Earlier mail says when it is unread, and is one tap away.
-                MessageView(vm, message, clock, open = hidden + index >= latest)
+                val matched = hidden + index == match
+                MessageView(vm, message, clock, open = matched || hidden + index >= latest, matched = matched,
+                    hit = if (matched) visit?.hit?.bodyHit(key, message) else null)
             }
-            preparedReply(vm, vm.writing, key, clock)
+            if (draftOnly == null) preparedReply(vm, vm.writing, key, clock)
         }
     }
     MoreDialogs(vm, target, more)
@@ -176,24 +202,23 @@ internal fun List<Message>.textForSharing(key: ThreadKey): String? {
     }
 }
 
-@Composable private fun ReplyBar(vm: Mailbox, account: Account) {
-    val latest = vm.messages.lastOrNull { it.folder != "drafts" }
+@Composable private fun ReplyBar(vm: Mailbox, account: Account, latest: Message?, labels: ReplyLabels) {
     val quiet = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
     val name = if (vm.accounts.size > 1) vm.listAccountName(account.id) else ""
     // An address or large text would crowd the button or be cut off, so the name gets a line of its own.
-    val inside = '@' !in name && name.length <= 16 && LocalDensity.current.fontScale < 1.5f
+    val inside = '@' !in name && labels.reply.length + name.length <= 21 && LocalDensity.current.fontScale < 1.5f
     ActionBar(Arrangement.spacedBy(8.dp)) {
         if (name.isNotEmpty() && !inside) Text("Account: $name", Modifier.fillMaxWidth().padding(horizontal = Edge - 12.dp),
             MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
         FilledTonalButton(enabled = latest != null, onClick = { vm.compose(account.id, Mode.reply) }, modifier = Modifier.padding(start = Edge - 12.dp)) {
-            Icon(Symbols.Reply, null, Modifier.size(18.dp)); Text("Reply", Modifier.padding(start = 8.dp))
+            Icon(Symbols.Reply, null, Modifier.size(18.dp)); Text(labels.reply, Modifier.padding(start = 8.dp))
             if (name.isNotEmpty() && inside) {
                 Text("·", Modifier.padding(horizontal = 6.dp).clearAndSetSemantics {})
                 Text(name, maxLines = 1)
             }
         }
-        if (latest != null && !latest.directTo(account)) TextButton(colors = quiet, onClick = { vm.compose(account.id, Mode.replyAll) }) { Text("Reply all") }
-        TextButton(colors = quiet, enabled = latest != null, onClick = { vm.compose(account.id, Mode.forward) }) { Text("Forward") }
+        if (latest != null && !latest.directTo(account)) TextButton(colors = quiet, onClick = { vm.compose(account.id, Mode.replyAll) }) { Text(labels.replyAll) }
+        TextButton(colors = quiet, enabled = latest != null, onClick = { vm.compose(account.id, Mode.forward) }) { Text(labels.forward) }
     }
 }
 
@@ -222,17 +247,31 @@ internal fun Message.route() = buildString {
     }
 }
 
-@Composable private fun MessageView(vm: Mailbox, message: Message, clock: Clock, open: Boolean) {
+/** splitQuote normalizes CRLF. Keep search and formatting offsets in the original body. */
+private fun String.beforeQuote(prefix: String): Int {
+    if (startsWith(prefix)) return prefix.length
+    var end = 0
+    repeat(prefix.length) {
+        if (this[end++] == '\r' && getOrNull(end) == '\n') end++
+    }
+    return end
+}
+
+@Composable private fun MessageView(vm: Mailbox, message: Message, clock: Clock, open: Boolean, matched: Boolean, hit: SearchHighlight?) {
     var expanded by rememberSaveable(message.id) { mutableStateOf(open) }
-    var quoted by rememberSaveable(message.id) { mutableStateOf(false) }
     val partial = "spoke:body-unavailable" in message.labels
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val type = MaterialTheme.typography
     val (text, quote) = remember(message.body) { splitQuote(message.body) }
+    val boundary = remember(message.body, hit) { if (hit != null) message.body.beforeQuote(text) else text.length }
+    var quoted by rememberSaveable(message.id) {
+        mutableStateOf(hit != null && quote.isNotEmpty() && hit.start + hit.length > boundary)
+    }
     Column(Modifier.fillMaxWidth().padding(bottom = if (expanded) 12.dp else 0.dp)) {
         Column(Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Collapse" else "Expand", role = Role.Button) { expanded = !expanded }
             .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
             .padding(horizontal = Edge, vertical = 12.dp)) {
+            if (matched) Text("Search match", color = MaterialTheme.colorScheme.primary, style = type.labelMedium)
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(message.sender, Modifier.padding(end = 12.dp).alignByBaseline(), style = type.titleMedium,
                     fontWeight = if (message.unread) FontWeight.Bold else null)
@@ -260,13 +299,18 @@ internal fun Message.route() = buildString {
                 Text("The sender requested a read receipt. No receipt was sent.",
                     Modifier.padding(horizontal = Edge, vertical = 3.dp), color = quiet, style = type.bodySmall)
             }
-            val content = remember(message.body, message.bodyRuns, quoted) {
+            val tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+            val content = remember(message.body, message.bodyRuns, quoted, hit, tint) {
                 val rendered = formattedBody(message.body, message.bodyRuns)
-                when {
+                val visible = when {
                     quoted && quote.isNotEmpty() -> rendered
+                    hit != null -> rendered.subSequence(0, boundary)
                     message.body.startsWith(text) -> rendered.subSequence(0, text.length)
                     else -> formattedBody(text, emptyList())
                 }
+                if (hit == null || !hit.fits(visible.text)) visible else AnnotatedString.Builder(visible).apply {
+                    addStyle(SpanStyle(background = tint), hit.start, hit.start + hit.length)
+                }.toAnnotatedString()
             }
             MessageText(content, Modifier.padding(horizontal = Edge).padding(top = 4.dp, bottom = 12.dp))
             if (quote.isNotEmpty()) TextButton(onClick = { quoted = !quoted }, Modifier.padding(horizontal = Edge - 12.dp)) {

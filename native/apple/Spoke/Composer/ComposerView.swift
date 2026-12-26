@@ -39,6 +39,8 @@ struct ComposerView: View {
     let configureAssistance: (() -> Void)?
     let handoff: (() -> Void)?
     let showOriginal: (() -> Void)?
+    /// Names the message `showOriginal` opens. Nil while that is not known.
+    let replyTarget: ReplyTarget?
     let reviewConversation: (() -> Void)?
     /// Only for sample accounts.
     let endpoint: EndpointWriter?
@@ -59,6 +61,7 @@ struct ComposerView: View {
         configureAssistance: (() -> Void)? = nil,
         handoff: (() -> Void)? = nil,
         showOriginal: (() -> Void)? = nil,
+        replyTarget: ReplyTarget? = nil,
         reviewConversation: (() -> Void)? = nil,
         endpoint: EndpointWriter? = nil,
         paired: PairedWriter? = nil,
@@ -76,6 +79,7 @@ struct ComposerView: View {
         self.configureAssistance = configureAssistance
         self.handoff = handoff
         self.showOriginal = showOriginal
+        self.replyTarget = replyTarget
         self.reviewConversation = reviewConversation
         self.endpoint = endpoint
         self.paired = paired
@@ -161,6 +165,7 @@ private struct ComposerContent: View {
     @State private var revealNotice = 0
 
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.locale) private var locale
     @ScaledMetric(relativeTo: .body) private var labelWidth: CGFloat = 58
 
     private var draft: ComposeDraft { host.draft }
@@ -501,26 +506,36 @@ private struct ComposerContent: View {
                     #if os(macOS)
                     .frame(minWidth: headingWidth, alignment: .leading)
                     .padding(.leading, caption - afterClose)
+                    .layoutPriority(2)
                     #endif
                 #if os(macOS)
                 if host.sample { Text("Sample · No delivery").fixedSize() }
                 if let show = host.showOriginal {
-                    Button(action: show) {
-                        HStack(spacing: 6) {
-                            Label("Show original", systemImage: "text.quote")
-                            if inline != nil { Text("⇧⌘O").font(.caption).accessibilityHidden(true) }
-                        }
-                    }
+                    Button(action: show) { originalLabel.contentShape(Rectangle()) }
                         .buttonStyle(.plain)
                         .foregroundStyle(MailColor.secondary)
                         .keyboardShortcut("o", modifiers: [.command, .shift])
-                        .help("Show the message this draft replies to (⇧⌘O)")
+                        .help(host.replyTarget.map { "Show original from \($0.details(locale)) (⇧⌘O)" }
+                              ?? "Show the message this draft replies to (⇧⌘O)")
+                        .accessibilityLabel("Show original")
+                        .accessibilityValue(Text(verbatim: host.replyTarget?.details(locale) ?? ""))
                         .accessibilityIdentifier("compose.original")
-                        .fixedSize()
+                        // Takes the room that the heading and the save status leave.
+                        .layoutPriority(1)
                 }
                 #endif
                 Spacer(minLength: 4)
+                #if os(macOS)
+                // Keeps its width, so that saving while someone types doesn't move the label.
+                ZStack(alignment: .trailingFirstTextBaseline) {
+                    Text("Saving…").hidden()
+                    saveStatus
+                }
+                .fixedSize()
+                .layoutPriority(2)
+                #else
                 saveStatus
+                #endif
             }
             .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
             #if os(macOS)
@@ -545,6 +560,46 @@ private struct ComposerContent: View {
         .padding(.horizontal, 8).frame(minHeight: 54)
         #endif
     }
+
+    #if os(macOS)
+    /// Shortens the sender before anything else, and never the time.
+    @ViewBuilder private var originalLabel: some View {
+        if let target = host.replyTarget {
+            ViewThatFits(in: .horizontal) {
+                if inline != nil { namedOriginal(target, showsKeys: true) }
+                namedOriginal(target)
+                namedOriginal(target, senderWidth: 72)
+                namedOriginal(target, senderWidth: 72, isTitled: false)
+                genericOriginalLabel
+            }
+        } else {
+            genericOriginalLabel
+        }
+    }
+
+    private var genericOriginalLabel: some View {
+        HStack(spacing: 6) {
+            Label("Show original", systemImage: "text.quote")
+            if inline != nil { originalKeys }
+        }
+        .fixedSize()
+    }
+
+    private var originalKeys: some View { Text("⇧⌘O").font(.caption).accessibilityHidden(true) }
+
+    /// With `senderWidth`, the label fits as soon as that much of the name does.
+    private func namedOriginal(
+        _ target: ReplyTarget, senderWidth: CGFloat? = nil, isTitled: Bool = true, showsKeys: Bool = false
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Image(systemName: "text.quote").padding(.trailing, 2)
+            if isTitled { Text("Original from").fixedSize() }
+            Text(verbatim: target.sender).lineLimit(1).truncationMode(.tail).frame(idealWidth: senderWidth)
+            Text(verbatim: "· " + target.time(locale)).fixedSize()
+            if showsKeys { originalKeys.fixedSize().padding(.leading, 2) }
+        }
+    }
+    #endif
 
     @ViewBuilder private var saveStatus: some View {
         switch host.status.save {
@@ -1182,7 +1237,12 @@ private struct ComposerContent: View {
         }
         #if os(iOS)
         if let show = host.showOriginal {
-            Button("Show original", systemImage: "text.quote", action: show)
+            // A menu shows the second text below the title.
+            Button(action: show) {
+                Text("Show original")
+                if let target = host.replyTarget { Text(verbatim: target.summary(locale)) }
+                Image(systemName: "text.quote")
+            }
                 .accessibilityIdentifier("compose.original")
         }
         #endif

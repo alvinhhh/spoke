@@ -82,6 +82,57 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertThrowsError(try message.attachmentRequest(at: 0))
     }
 
+    func testOpeningAnEarlierSearchResultKeepsTheCorrectReplySource() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.search("800")
+        try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+        let row = try XCTUnwrap(mail.selectedRow)
+        let match = try XCTUnwrap(row.searchMatch)
+        XCTAssertEqual(MailCommand.reply.label(in: mail), "Reply to latest")
+        XCTAssertEqual(MailCommand.replyAll.label(in: mail), "Reply all")
+        var ordinary = row
+        ordinary.searchMatch = nil
+        XCTAssertEqual(ordinary.replyLabel, "Reply")
+        XCTAssertTrue(match.spoken.contains("earlier message"))
+        XCTAssertTrue(match.text.contains("USD 800"))
+        XCTAssertTrue(match.context(latest: row.date).hasPrefix("Earlier"))
+        XCTAssertEqual(match.earlierMessage(in: mail.messages, for: row.id), "q1")
+        let earlier = try XCTUnwrap(mail.messages.first)
+        let amount = try XCTUnwrap(match.bodyHit(in: earlier, for: row.id))
+        XCTAssertEqual((earlier.body as NSString).substring(with: amount), "800")
+        XCTAssertNil(match.bodyHit(in: try XCTUnwrap(mail.messages.last), for: row.id))
+        var replaced = match
+        replaced.bodyRange = .init(start: 0, length: 3)
+        XCTAssertNil(replaced.bodyHit(in: earlier, for: row.id))
+        XCTAssertNil(match.earlierMessage(in: Array(mail.messages.dropFirst()), for: row.id))
+        XCTAssertNil(match.earlierMessage(in: Array(mail.messages.dropLast()), for: row.id))
+        XCTAssertNil(match.earlierMessage(in: mail.messages, for: .init(accountId: "personal", threadId: row.threadId)))
+        XCTAssertNil(match.earlierMessage(in: mail.messages, for: .init(accountId: row.accountId, threadId: "another")))
+        mail.readSelection()
+        mail.compose(.reply)
+        try await ready { mail.editor != nil }
+        let editor = try XCTUnwrap(mail.editor)
+        let reply = try await editor.original()
+        XCTAssertEqual(reply.message.id, "q2")
+        XCTAssertTrue(reply.message.body.contains("USD 650"))
+        XCTAssertEqual(editor.sender, "alex@northwind.example")
+    }
+
+    func testSearchHighlightsDoNotSplitASurrogateOrTrustInvalidLengths() {
+        func ranges(_ hits: [SearchMatch.Hit]) -> [NSRange] {
+            SearchMatch(messageId: "q1", at: 1, folder: "inbox", earlier: true, field: .body,
+                        text: "🌼 800", highlights: hits).ranges
+        }
+        XCTAssertEqual(ranges([.init(start: 3, length: 3)]), [NSRange(location: 3, length: 3)])
+        XCTAssertTrue(ranges([.init(start: 1, length: 1)]).isEmpty)
+        XCTAssertTrue(ranges([.init(start: 0, length: 2), .init(start: 0, length: 3)]).isEmpty)
+        XCTAssertTrue(ranges([.init(start: -1, length: 2)]).isEmpty)
+        XCTAssertTrue(ranges([.init(start: 3, length: Int.max)]).isEmpty)
+        XCTAssertTrue(ranges([.init(start: Int.max, length: 3)]).isEmpty)
+    }
+
     func testSearchSelectionAndRecoverableDraft() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -932,7 +983,7 @@ final class InboxWindowTests: XCTestCase {
                 XCTAssertEqual(unified.subject, columns.subject)
                 XCTAssertEqual(unified.marginDates, width >= 1216)
                 if unified.marginDates {
-                    XCTAssertGreaterThanOrEqual(unified.time - unified.dateInset, 65)
+                    XCTAssertGreaterThanOrEqual(unified.leading - unified.dateInset, 64)
                 }
                 XCTAssertGreaterThan(width - unified.subject - unified.trailing - unified.accountWidth - 48, 136)
                 XCTAssertGreaterThanOrEqual(unified.accountWidth, 85)
@@ -998,10 +1049,11 @@ final class InboxWindowTests: XCTestCase {
         let line = ConversationLine.Line(frame: .zero)
         let first = String(repeating: "Earlier quote 800. ", count: 9)
         let second = String(repeating: "Correction 650. ", count: 9)
-        func image(_ text: String, width: Int, tools: Bool = false) throws -> Data {
-            let row = MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",
+        func image(_ text: String, width: Int, tools: Bool = false, match: SearchMatch? = nil) throws -> Data {
+            var row = MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",
                               preview: text, at: 1, unread: false, starred: false, count: 1,
                               hasAttachments: false, category: "", reason: "", folder: "inbox")
+            row.searchMatch = match
             line.frame = NSRect(x: 0, y: 0, width: width, height: 36)
             line.content = .init(row: row, clock: clock, time: "09:41", account: nil, senderWidth: 125,
                                  accountWidth: 0, showTools: tools, showCheckbox: false)
@@ -1022,6 +1074,10 @@ final class InboxWindowTests: XCTestCase {
         let original = try image(first, width: 635)
         let corrected = try image(second, width: 635)
         XCTAssertNotEqual(original, corrected)
+        let found = SearchMatch(messageId: "q1", at: 0, folder: "sent", earlier: true, field: .body,
+                                text: first, highlights: [.init(start: 14, length: 3)])
+        XCTAssertNotEqual(try image(second, width: 635, match: found), corrected)
+        XCTAssertEqual(try image(second, width: 635), corrected)
         XCTAssertNotEqual(try image("", width: 635), corrected)
         let narrow = try image(second, width: 465, tools: true)
         _ = try image(second, width: 765)
@@ -1445,6 +1501,10 @@ final class InboxWindowTests: XCTestCase {
         try await ready { !mail.fetching && mail.rows.count == 1 && mail.messages.last?.threadId == "renewal" }
         XCTAssertEqual(mail.currentAccount?.id, "personal")
         try await record(window, "search")
+        mail.search("800")
+        try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+        XCTAssertEqual(mail.selectedRow?.searchMatch?.messageId, "q1")
+        try await record(window, "earlier-match")
         mail.search("")
         try await ready { !mail.fetching && mail.rows.count == 24 && mail.messages.last?.id == "q2" }
 

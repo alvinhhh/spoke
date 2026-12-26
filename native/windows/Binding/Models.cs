@@ -50,7 +50,8 @@ public sealed record Draft(string Id, string AccountId, string? ThreadId, string
         Attachments != null && Attachments.SequenceEqual(expected.Attachments);
 }
 public sealed record Row(string AccountId, string ThreadId, string Sender, string Subject, string Preview,
-    long At, bool Unread, bool Starred, int Count, bool HasAttachments, string Category, string Reason, string Folder, bool HasDraft = false)
+    long At, bool Unread, bool Starred, int Count, bool HasAttachments, string Category, string Reason, string Folder, bool HasDraft = false,
+    [property: JsonConverter(typeof(SearchMatchConverter))] SearchMatch? SearchMatch = null)
 {
     [JsonIgnore] public ThreadKey Key => new(AccountId, ThreadId);
 }

@@ -4,11 +4,13 @@ import SwiftUI
 struct MessageText: View {
     let bodyText: String
     let runs: [BodyRun]
+    var searchHit: NSRange? = nil
     @State private var styled: Styled?
 
     private struct Content: Equatable, Sendable {
         let text: String
         let runs: [BodyRun]
+        let match: NSRange?
     }
     private struct Styled {
         let source: Content
@@ -26,7 +28,7 @@ struct MessageText: View {
     var body: some View {
         #if os(iOS)
         if runs.isEmpty {
-            SelectableMessageText(text: bodyText)
+            SelectableMessageText(text: bodyText, searchHit: searchHit)
         } else {
             styledBody
         }
@@ -36,7 +38,7 @@ struct MessageText: View {
     }
 
     private var styledBody: some View {
-        let input = Content(text: bodyText, runs: runs)
+        let input = Content(text: bodyText, runs: runs, match: searchHit)
         return Group {
             if let styled, styled.source == input {
                 Text(styled.value)
@@ -47,9 +49,15 @@ struct MessageText: View {
         .font(Self.regular)
         .task(id: input) {
             styled = nil
-            guard !input.runs.isEmpty else { return }
-            let work = Task.detached(priority: .userInitiated) {
-                Self.formatted(input.text, input.runs)
+            guard !input.runs.isEmpty || input.match != nil else { return }
+            let work = Task.detached(priority: .userInitiated) { () -> AttributedString? in
+                let formatted = Self.formatted(input.text, input.runs)
+                guard let hit = input.match, !Task.isCancelled else { return formatted }
+                var result = formatted ?? AttributedString(input.text)
+                if let range = Range(hit, in: result) {
+                    result[range].backgroundColor = MailColor.searchHighlight
+                }
+                return result
             }
             let value = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
             if let value, !Task.isCancelled { styled = Styled(source: input, value: value) }

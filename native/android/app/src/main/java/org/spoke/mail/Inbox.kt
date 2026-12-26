@@ -24,13 +24,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,7 +101,7 @@ import kotlinx.coroutines.launch
                 Heading(title, Modifier.padding(horizontal = Edge).padding(top = if (index == 0) 4.dp else 16.dp, bottom = 4.dp))
             }
             items(group, { arrayListOf(it.accountId, it.threadId) }, { "row" }) { row ->
-                MailRow(vm, row, clock.place(row.at, now).second, clock.full(row.at), split && row.key == vm.opened, Modifier)
+                MailRow(vm, row, clock, split && row.key == vm.opened, Modifier)
             }
         }
         end(vm)
@@ -277,8 +281,31 @@ private fun Mailbox.notes(): List<Note> = buildList {
 
 // Rows
 
+/** The engine gives UTF-16 offsets in plain text. Only add emphasis, never links. */
+internal fun SearchMatch.preview(clock: Clock, latest: Long, now: Long, ink: Color) = buildAnnotatedString {
+    val context = listOfNotNull(
+        if (earlier) "Earlier ${clock.earlier(at, latest, now)}" else null,
+        if (folder == "drafts") "Draft" else Folder.entries.find { it.name == folder && it != Folder.inbox }?.title,
+        when (field) {
+            "sender" -> "From"
+            "recipients" -> "Recipient"
+            "subject" -> "Subject"
+            "filename" -> "File"
+            else -> null
+        },
+    )
+    if (context.isNotEmpty()) append(context.joinToString(" · ", postfix = " · "))
+    val offset = length
+    val excerpt = this@preview.text
+    append(excerpt)
+    for (hit in highlights) {
+        if (hit.fits(excerpt)) addStyle(SpanStyle(color = ink, fontWeight = FontWeight.SemiBold),
+            offset + hit.start, offset + hit.start + hit.length)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun MailRow(vm: Mailbox, row: Row, time: String, fullTime: String, open: Boolean, modifier: Modifier) {
+@Composable private fun MailRow(vm: Mailbox, row: Row, clock: Clock, open: Boolean, modifier: Modifier) {
     val selecting = vm.selected != null
     val chosen = row.key in vm.selected.orEmpty()
     val target = Target.One(row.key)
@@ -295,6 +322,11 @@ private fun Mailbox.notes(): List<Note> = buildList {
         SwipeToDismissBoxValue.Settled -> Swipe.Off
     }
     val colors = MaterialTheme.colorScheme
+    val now = vm.minute
+    val match = row.matchFor(vm.terms)
+    val searchPreview = remember(match, clock, row.at, now, colors.onSurface) {
+        match?.preview(clock, row.at, now, colors.onSurface)
+    }
     val start by animateDpAsState(if (selecting) 56.dp else Edge, label = "text start")
     SwipeToDismissBox(state, enableDismissFromStartToEnd = settings.right != Swipe.Off, modifier = modifier,
         enableDismissFromEndToStart = settings.left != Swipe.Off, gesturesEnabled = !selecting,
@@ -302,7 +334,7 @@ private fun Mailbox.notes(): List<Note> = buildList {
         backgroundContent = { SwipeHint(row, swipe(state.dismissDirection), state.dismissDirection == SwipeToDismissBoxValue.StartToEnd) }) {
         Box(Modifier.fillMaxWidth().background(if (chosen || open && !selecting) colors.secondaryContainer else colors.surface).combinedClickable(
             onClickLabel = if (selecting) null else "Open", onLongClickLabel = "Select", onLongClick = { vm.toggle(row.key) },
-            onClick = { if (selecting) vm.toggle(row.key) else vm.open(row.key) }).semantics(mergeDescendants = true) {
+            onClick = { if (selecting) vm.toggle(row.key) else vm.open(row) }).semantics(mergeDescendants = true) {
                 // This replaces the state a checkbox would announce, so it says that as well.
                 val state = if (selecting) (if (chosen) "Selected" else "Not selected") else if (open) "Open" else null
                 listOfNotNull(state, if (row.unread) "Unread" else null).let { if (it.isNotEmpty()) stateDescription = it.joinToString() }
@@ -319,7 +351,10 @@ private fun Mailbox.notes(): List<Note> = buildList {
             // The box itself has a 2dp margin, so its edge meets the text edge.
             if (selecting) Checkbox(chosen, onCheckedChange = null, Modifier.padding(start = Edge - 2.dp, top = 6.dp))
             Entry(vm, row.accountId, row.sender, row.subject.ifBlank { "No subject" }, Modifier.padding(start = start, end = Edge),
-                row.preview.takeUnless { settings.compact }, time, fullTime, row.unread, row.count, row.hasAttachments, row.starred, dot = !selecting, hasDraft = row.hasDraft)
+                row.preview.takeUnless { settings.compact }, clock.place(row.at, now).second, clock.full(row.at),
+                row.unread, row.count, row.hasAttachments, row.starred, dot = !selecting,
+                hasDraft = (row.hasDraft || row.folder == "drafts" && vm.terms.isNotBlank()) && match?.folder != "drafts",
+                searchPreview = searchPreview)
         }
     }
 }

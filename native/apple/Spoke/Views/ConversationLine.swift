@@ -10,8 +10,8 @@ struct InboxColumns: Equatable {
     var time: CGFloat { leading + ConversationLine.ClockColumn.inset }
     var sender: CGFloat { leading + clock.sender }
     var afterSender: CGFloat { Self.gap }
-    var marginDates: Bool { leading >= 66 }
-    var dateInset: CGFloat { max(12, leading - 55) }
+    var marginDates: Bool { leading >= 76 }
+    var dateInset: CGFloat { max(12, leading - 65) }
     var subject: CGFloat { sender + senderWidth + afterSender }
     static let toolWidth: CGFloat = 29
     static let toolsWidth = toolWidth * 4
@@ -25,7 +25,7 @@ struct InboxColumns: Equatable {
     init(width: CGFloat, locale: Locale, unified: [MailAccount] = []) {
         clock = .init(locale: locale)
         let extra = max(0, floor((width - 1390) * 0.5))
-        leading = max(extra, min(68, max(10, floor((width - 860) * 0.20))))
+        leading = max(extra, min(78, max(10, floor((width - 860) * 0.23))))
         trailing = max(extra, 10) + 14
         // Use one mailbox column for the page. Changing account on adjacent rows
         // should never move the subject or displace a keyboard action.
@@ -156,7 +156,8 @@ struct ConversationLine {
     final class Line: NSView {
         var content: Content? {
             didSet {
-                if content?.row.preview != oldValue?.row.preview { preview = nil }
+                if content?.row.preview != oldValue?.row.preview || content?.row.searchMatch != oldValue?.row.searchMatch
+                    || (content?.row.searchMatch != nil && content?.row.at != oldValue?.row.at) { preview = nil }
                 if content != oldValue { needsDisplay = true }
             }
         }
@@ -164,6 +165,7 @@ struct ConversationLine {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func viewDidChangeEffectiveAppearance() {
             super.viewDidChangeEffectiveAppearance()
+            preview = nil
             needsDisplay = true
         }
 
@@ -206,12 +208,50 @@ struct ConversationLine {
             NSAttributedString(string: "…", attributes: previewStyle))
         private var preview: (width: CGFloat, line: CTLine)?
 
+        private func matchedPreview(_ match: SearchMatch, latest: Date, width: CGFloat) -> NSAttributedString {
+            let context = match.context(latest: latest)
+            let prefix = context.isEmpty ? "" : context + (match.text.isEmpty ? "" : "  ·  ")
+            let label = NSMutableAttributedString(string: prefix, attributes: [
+                .font: Self.previewFont, .foregroundColor: Self.read
+            ])
+            let body = NSMutableAttributedString(string: match.text, attributes: Self.previewStyle)
+            let ranges = match.ranges
+            for range in ranges {
+                body.setAttributes([
+                    .font: NSFont.systemFont(ofSize: Self.previewFont.pointSize, weight: .semibold),
+                    .foregroundColor: Self.ink
+                ], range: range)
+            }
+            // A long subject or the hover tools can leave just a few words.
+            // Trim the lead-in before sacrificing the word the user searched for.
+            if let first = ranges.first, first.location > 0 {
+                let line = CTLineCreateWithAttributedString(body)
+                let end = CTLineGetOffsetForStringIndex(line, NSMaxRange(first), nil)
+                let excess = end + label.size().width + 20 - width
+                if excess > 0 {
+                    let edge = CTLineGetStringIndexForPosition(line, CGPoint(x: excess + 14, y: 0))
+                    let count = min(max(0, edge), first.location)
+                    if count > 0 {
+                        let trim = (match.text as NSString).rangeOfComposedCharacterSequences(for: NSRange(location: 0, length: count))
+                        body.replaceCharacters(in: trim, with: NSAttributedString(string: "…", attributes: Self.previewStyle))
+                    }
+                }
+            }
+            label.append(body)
+            return label
+        }
+
         // The preview is a single line. Retain just its layout while the
         // same row is on screen. Paint it in the current appearance each time.
-        private func drawPreview(_ value: String, x: CGFloat, width: CGFloat, baseline: CGFloat) {
+        private func drawPreview(_ row: MailRow, x: CGFloat, width: CGFloat, baseline: CGFloat) {
             guard let context = NSGraphicsContext.current?.cgContext else { return }
             if preview?.width != width {
-                let text = NSAttributedString(string: value, attributes: Self.previewStyle)
+                let text: NSAttributedString
+                if let result = row.searchMatch, result.hasContext {
+                    text = matchedPreview(result, latest: row.date, width: width)
+                } else {
+                    text = NSAttributedString(string: row.preview, attributes: Self.previewStyle)
+                }
                 let line = CTLineCreateWithAttributedString(text)
                 let fitted = CTLineCreateTruncatedLine(line, Double(width), .end, Self.ellipsis)
                 preview = (width, fitted ?? Self.ellipsis)
@@ -294,11 +334,13 @@ struct ConversationLine {
             let available = right - start
             let subject = row.subject.isEmpty ? "(No subject)" : row.subject
             let subjectFont = row.unread ? Self.medium : Self.subject
-            text(subject, start, available, subjectFont, color)
-            if !row.preview.isEmpty && available > 0 {
-                let offset = ceil((subject as NSString).size(withAttributes: [.font: subjectFont]).width) + 8
+            let searching = row.searchMatch?.hasContext == true
+            let subjectRoom = searching ? min(available, max(72, available * 0.38)) : available
+            text(subject, start, subjectRoom, subjectFont, color)
+            if (searching || !row.preview.isEmpty) && available > 0 {
+                let offset = min(subjectRoom, ceil((subject as NSString).size(withAttributes: [.font: subjectFont]).width)) + 8
                 if available - offset >= 18 {
-                    drawPreview(row.preview, x: start + offset, width: available - offset, baseline: baseline)
+                    drawPreview(row, x: start + offset, width: available - offset, baseline: baseline)
                 }
             }
         }

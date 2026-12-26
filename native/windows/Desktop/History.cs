@@ -15,6 +15,8 @@ internal sealed partial class Workspace
     {
         public Message Message { get; set; } = message;
         public Disclosure? Fold { get; } = fold;
+        // Only in the one that a search led to. It goes on to the newest message.
+        public Button? Onward { get; set; }
     }
 
     // Stands for all messages above those shown in full. All state is here, so it goes when the reader is cleared.
@@ -54,6 +56,16 @@ internal sealed partial class Workspace
             Earlier = earlier;
             int first = Array.FindIndex(earlier, m => known.Contains(m.Id));
             Reveal(first < 0 ? Batch : earlier.Length - first);
+        }
+
+        // Brings out one message, and with it all that came after.
+        public Letter? Reach(Message message)
+        {
+            int at = Array.FindIndex(Earlier, m => m.Id == message.Id);
+            if (at < 0) return null;
+            Toggle.Expanded = true;
+            Reveal(Math.Max(Batch, Earlier.Length - at));
+            return Rows.FirstOrDefault(r => r.Message.Id == message.Id);
         }
 
         private void Reveal(int count)
@@ -196,6 +208,7 @@ internal sealed partial class Workspace
             // The button is the heading already.
             AutomationProperties.SetHeadingLevel(head.Children[0], AutomationHeadingLevel.None);
             fold.Show(head, string.Join(", ", spoken));
+            if (row.Onward is Button onward) row.Children.Add(onward);
             foreach (var part in Details(message)) row.Children.Add(part);
             return;
         }

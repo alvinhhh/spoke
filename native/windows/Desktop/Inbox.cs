@@ -186,6 +186,7 @@ internal sealed partial class Workspace
 
     private readonly Grid guide = new() { Visibility = Visibility.Collapsed };
     private readonly StackPanel listKeys = KeyGroup(), moreKeys = KeyGroup(), editKeys = KeyGroup(), resultKeys = KeyGroup();
+    private readonly TextBlock replyHint = Theme.Text("Reply", Theme.Secondary);
     private readonly TextBlock submitLabel = Theme.Text("Results", Theme.Secondary);
     private StackPanel openKey = null!;
 
@@ -224,7 +225,7 @@ internal sealed partial class Workspace
         listKeys.Children.Add(KeyHint("K", "Previous"));
         openKey = KeyHint("Enter", "Open");
         listKeys.Children.Add(openKey);
-        listKeys.Children.Add(KeyHint("R", "Reply"));
+        listKeys.Children.Add(KeyHint("R", "", replyHint));
         listKeys.Children.Add(KeyHint("E", "Archive"));
         moreKeys.Children.Add(KeyHint("H", "Snooze"));
         moreKeys.Children.Add(KeyHint("Z", "Undo"));
@@ -362,7 +363,7 @@ internal sealed partial class Workspace
         guide.Margin = new(side, 0, side, 0);
         guide.Visibility = Shown(look.ShowShortcuts && (searching || place == Inbox) && units >= 480);
         moreKeys.Visibility = Shown(!searching && units >= 650);
-        openKey.Visibility = Shown(!panes && (!searching || units >= 565));
+        openKey.Visibility = Shown(!panes && (!searching || units >= 650));
         ShowGuideKeys(searching && HasFocus(search));
         notes.Margin = new(side + 32, 0, side + 16, 0);
         list.Padding = new(side, 0, side, 24);

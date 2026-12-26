@@ -30,12 +30,42 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val provider: Provider? = null, val settings: MailServerSettings? = null, val restriction: String? = null,
 )
 @Serializable data class ThreadKey(val accountId: String, val threadId: String)
+@Serializable data class SearchHighlight(val start: Int, val length: Int) {
+    internal fun fits(text: String): Boolean {
+        fun boundary(index: Int) = index == text.length || !text[index].isLowSurrogate()
+        return start in text.indices && length in 1..(text.length - start) && boundary(start) && boundary(start + length)
+    }
+}
+@Serializable data class SearchMatch(
+    val messageId: String, val at: Long, val folder: String, val earlier: Boolean,
+    val field: String, val text: String, val highlights: List<SearchHighlight> = emptyList(),
+    val bodyRange: SearchHighlight? = null,
+) {
+    internal fun identifies(key: ThreadKey, message: Message) =
+        folder != "drafts" && message.folder != "drafts" && key.accountId == message.accountId &&
+            key.threadId == message.threadId && messageId == message.id && at == message.at
+
+    internal fun bodyHit(key: ThreadKey, message: Message): SearchHighlight? {
+        val range = bodyRange ?: return null
+        val first = highlights.firstOrNull() ?: return null
+        if (field != "body" || !identifies(key, message) || !range.fits(message.body) || !first.fits(text) ||
+            range.length != first.length || !message.body.regionMatches(range.start, text, first.start, range.length)) return null
+        return range
+    }
+
+    override fun toString() = "SearchMatch(<redacted>)"
+}
 @Serializable data class Row(
     val accountId: String, val threadId: String, val sender: String, val subject: String,
     val preview: String, val at: Long, val unread: Boolean, val starred: Boolean,
     val count: Int, val hasAttachments: Boolean, val category: String, val reason: String,
-    val folder: String, val hasDraft: Boolean = false,
-) { val key get() = ThreadKey(accountId, threadId) }
+    val folder: String, val hasDraft: Boolean = false, val searchMatch: SearchMatch? = null,
+) {
+    val key get() = ThreadKey(accountId, threadId)
+    internal fun matchFor(terms: String) = searchMatch?.takeIf {
+        terms.isNotBlank() && it.messageId.isNotBlank() && it.text.isNotBlank()
+    }
+}
 @Serializable data class Page(
     val rows: List<Row>, val more: Boolean, val incomplete: Boolean,
     val offline: Boolean, val version: Long,

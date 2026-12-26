@@ -32,6 +32,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -110,7 +111,7 @@ private fun Modifier.maxShare(share: Float) = layout { measurable, constraints -
 @Composable internal fun Entry(vm: Mailbox, accountId: String, title: String, detail: String, modifier: Modifier = Modifier,
                                preview: String? = null, time: String = "", fullTime: String = time, unread: Boolean = false,
                                count: Int = 1, files: Boolean = false, starred: Boolean = false, dot: Boolean = true,
-                               hasDraft: Boolean = false, copies: String? = null) {
+                               hasDraft: Boolean = false, copies: String? = null, searchPreview: AnnotatedString? = null) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val lines = if (LocalDensity.current.fontScale >= 1.5f) 2 else 1
@@ -121,7 +122,8 @@ private fun Modifier.maxShare(share: Float) = layout { measurable, constraints -
         contentDescription = listOfNotNull(
             title, if (count > 1) "$count messages" else null, if (hasDraft) "Draft" else null,
             detail, if (files) "Has files" else null, if (starred) "Starred" else null,
-            account.takeIf { it.isNotBlank() }, fullTime, preview?.takeIf { it.isNotBlank() },
+            account.takeIf { it.isNotBlank() }, fullTime,
+            searchPreview?.let { "Search match, ${it.text}" } ?: preview?.takeIf { it.isNotBlank() },
         ).joinToString(", ")
     }
     val gap = Arrangement.spacedBy(6.dp)
@@ -147,7 +149,8 @@ private fun Modifier.maxShare(share: Float) = layout { measurable, constraints -
             if (account.isNotBlank()) Text(account, Modifier.maxShare(0.28f), quiet,
                 style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (!preview.isNullOrBlank()) Text(preview, color = quiet, style = type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
+        if (searchPreview != null) Text(searchPreview, color = quiet, style = type.bodyMedium, maxLines = lines + 1, overflow = TextOverflow.Ellipsis)
+        else if (!preview.isNullOrBlank()) Text(preview, color = quiet, style = type.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
     }
 }
 

@@ -149,6 +149,14 @@ internal static class Theme
             <TextBlock Text="{Binding Name}" Style="{StaticResource SecondaryTextStyle}" FontWeight="SemiBold"
                        AutomationProperties.HeadingLevel="Level2" />
           </DataTemplate>
+          <!-- Joins a row that has a match to show. After the context, literal text and hits take turns. -->
+          <DataTemplate x:Key="MatchTemplate">
+            <TextBlock Style="{StaticResource RowNoteStyle}"><Run /><Run
+              /><Run FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" /><Run
+              /><Run FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" /><Run
+              /><Run FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" /><Run
+              /><Run FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" /><Run /></TextBlock>
+          </DataTemplate>
           <ItemsPanelTemplate x:Key="RowsPanel">
             <ItemsStackPanel AreStickyGroupHeadersEnabled="False" CacheLength="2" />
           </ItemsPanelTemplate>

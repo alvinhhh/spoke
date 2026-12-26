@@ -33,12 +33,12 @@ internal sealed partial class Workspace
         bool ctrl = Down(VirtualKey.Control), shift = Down(VirtualKey.Shift), alt = Down(VirtualKey.Menu);
         if (Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows)) return;
         // The scroll viewer can hand Tab to the toolbar if its content fits.
-        // Enter the first folded message instead. Leave traversal inside the
-        // conversation, including Shift+Tab, to the controls themselves.
+        // Start at the search result or the first folded message. Once
+        // inside the conversation, use normal tab order in both directions.
         if (e.Key == VirtualKey.Tab && !ctrl && !shift && !alt && MailShown && composer == null &&
             Equals(FocusManager.GetFocusedElement(root.XamlRoot), reading))
         {
-            var earlier = reader.Children.OfType<History>().FirstOrDefault()?.Toggle ??
+            var earlier = Found?.Fold ?? reader.Children.OfType<History>().FirstOrDefault()?.Toggle ??
                           reader.Children.OfType<Letter>().FirstOrDefault()?.Fold;
             if (earlier?.Focus(FocusState.Keyboard) == true) { e.Handled = true; return; }
         }
@@ -161,7 +161,7 @@ internal sealed partial class Workspace
         var commands = new List<(string Name, string Keys, Func<Task> Run)>
         {
             ("New message", "C", () => Compose(ComposeMode.New)), ("New message from another address", "", () => Compose(ComposeMode.New, true)),
-            ("Reply", "R", () => Compose(ComposeMode.Reply)), ("Reply all", "A", () => Compose(ComposeMode.ReplyAll)),
+            (ReplyLabel(rows), "R", () => Compose(ComposeMode.Reply)), ("Reply all", "A", () => Compose(ComposeMode.ReplyAll)),
             ("Forward", "F", () => Compose(ComposeMode.Forward)),
             ("Reply from another address…", "", () => Compose(ComposeMode.Reply, true)),
             ("Reply all from another address…", "", () => Compose(ComposeMode.ReplyAll, true)),

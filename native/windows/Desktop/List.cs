@@ -16,13 +16,15 @@ using TextRun = Microsoft.UI.Xaml.Documents.Run;
 
 namespace Spoke.Desktop;
 
-// The rows: one line each, under a heading for the day.
+// The rows: one line each, under a heading for the day. A search adds a line for the passage it found.
 internal sealed partial class Workspace
 {
     private sealed record Entry(object Source, (string Account, string Id) Key, ThreadKey? Thread, string Heading, string From, string Subject,
         string Preview, string Time, bool Unread = false, bool Starred = false, bool Files = false,
         // Read aloud in place of the heading and time, where those say too little.
-        string Spoken = "")
+        string Spoken = "",
+        // Only for a search, with the label that goes before the passage.
+        SearchMatch? Match = null, string Context = "")
     {
         public string CountSuffix => Source is Row { Count: > 1 } row ? $" ({row.Count})" : "";
     }
@@ -52,6 +54,7 @@ internal sealed partial class Workspace
     private Button more = null!, quickStar = null!, quickRead = null!, quickTrash = null!;
     private (ListViewItem Item, Grid Slot, UIElement End, Entry Row)? hover;
     private DateTime today = DateTime.Today;
+    private DataTemplate matchTemplate = null!;
     private bool rebuilding, lines;
     private int nextOffset;
     private long listInput;
@@ -95,6 +98,7 @@ internal sealed partial class Workspace
         T Get<T>(string key) => (T)list.Resources[key];
         list.ItemContainerStyle = Get<Style>("RowStyle");
         list.ItemsPanel = Get<ItemsPanelTemplate>("RowsPanel");
+        matchTemplate = Get<DataTemplate>("MatchTemplate");
         list.GroupStyle.Add(new() { HeaderTemplate = Get<DataTemplate>("DayTemplate"), HeaderContainerStyle = Get<Style>("DayStyle") });
         more = Action("Older mail", Older, quiet: true);
         // Its text lines up with the senders above it.
@@ -393,9 +397,11 @@ internal sealed partial class Workspace
                 var at = Timeline.Local(row.At, culture);
                 var heading = at is DateTime date ? Timeline.Heading(date, today, culture) : "Unknown date";
                 var time = at is DateTime sent ? Timeline.Time(sent, today, culture) : "";
+                var match = row.SearchMatch is { Informative: true } found ? found : null;
+                // A passage from the latest message takes the place of its preview. An older one goes below it.
                 entries.Add(new(row, (row.AccountId, row.ThreadId), row.Key, heading, Flat(row.Sender),
-                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject), Flat(row.Preview), time,
-                    row.Unread, row.Starred, row.HasAttachments));
+                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject), match is { Earlier: false } ? "" : Flat(row.Preview), time,
+                    row.Unread, row.Starred, row.HasAttachments, Match: match, Context: match?.Context(today, culture) ?? ""));
             }
         } while (page.More && page.Rows.Length > 0 && entries.Count < count);
         return (entries, page.More, page);
@@ -466,7 +472,8 @@ internal sealed partial class Workspace
         private readonly Ellipse unread;
         private readonly TextBlock? preview;
         private readonly TextRun? title, detail;
-        private double scale;
+        private TextBlock? match;
+        private double scale, inset;
         private bool? compact, bold, files, starred, showMailbox, showPreview;
 
         public RowParts(Grid cell)
@@ -488,8 +495,44 @@ internal sealed partial class Workspace
             else time.MinWidth = 0;
         }
 
-        public void Bind(Grid cell, Entry entry, string label, bool multiple, bool dense, double textScale)
+        // Most rows never show a match, so its line is made for the first one.
+        private bool ShowMatch(Grid cell, Entry entry, DataTemplate template)
         {
+            if (entry.Match is not SearchMatch found)
+            {
+                if (match != null) match.Visibility = Visibility.Collapsed;
+                return false;
+            }
+            if (match == null)
+            {
+                match = (TextBlock)template.LoadContent();
+                if (preview != null)
+                {
+                    // A narrow row needs a second line to reach the hit behind the label.
+                    (match.TextWrapping, match.MaxLines) = (TextWrapping.Wrap, 2);
+                    Place(cell, match, 2, 1, 3);
+                }
+                else
+                {
+                    // The first keeps filling the row, for when the cell goes on to one without a match.
+                    cell.RowDefinitions.Add(new());
+                    cell.RowDefinitions.Add(new() { Height = GridLength.Auto });
+                    // As in the stacked row, the buttons that appear on hover must not make it taller.
+                    ((Grid)cell.FindName("Slot")).Margin = new(0, -5, 0, -5);
+                    match.Margin = new(0, 2, 0, 0);
+                    Place(cell, match, 1, 2, 3);
+                }
+            }
+            match.Visibility = Visibility.Visible;
+            ((TextRun)match.Inlines[0]).Text = entry.Context.Length > 0 ? entry.Context + "  " : "";
+            var pieces = found.Pieces(match.Inlines.Count / 2 - 1);
+            for (int i = 0; i < pieces.Length; i++) ((TextRun)match.Inlines[i + 1]).Text = pieces[i];
+            return true;
+        }
+
+        public void Bind(Grid cell, Entry entry, string label, bool multiple, bool dense, double textScale, DataTemplate template)
+        {
+            bool matched = ShowMatch(cell, entry, template);
             if (bold != entry.Unread)
             {
                 unread.Visibility = Shown(entry.Unread);
@@ -513,7 +556,7 @@ internal sealed partial class Workspace
                 subject.Text = entry.Subject + entry.CountSuffix;
                 preview.Text = entry.Preview;
                 // A compact list still distinguishes two drafts replying to the same message.
-                bool show = (!dense || entry.Source is DraftRow) && entry.Preview.Length > 0;
+                bool show = !matched && (!dense || entry.Source is DraftRow) && entry.Preview.Length > 0;
                 if (showPreview != show) { preview.Visibility = Shown(show); showPreview = show; }
                 return;
             }
@@ -522,6 +565,12 @@ internal sealed partial class Workspace
                 time.MinWidth = 56 * textScale;
                 cell.ColumnDefinitions[1].Width = new(138 * textScale);
                 scale = textScale;
+            }
+            double room = !matched ? 0 : dense ? 4 : 7;
+            if (inset != room)
+            {
+                cell.Padding = new(0, room, 0, room);
+                inset = room;
             }
             title!.Text = entry.Subject;
             detail!.Text = entry.CountSuffix + (entry.Preview.Length > 0 ? "  " + entry.Preview : "");
@@ -536,14 +585,16 @@ internal sealed partial class Workspace
         {
             entry.Unread ? "Unread" : "", entry.From, entry.Subject + entry.CountSuffix,
             entry.Spoken != "" ? entry.Spoken : $"{entry.Heading} {entry.Time}", entry.Starred ? "Starred" : "",
-            entry.Files ? "Has attachments" : "", accounts.Length > 1 && owner != null ? "Mailbox " + owner.Email : "", entry.Preview
+            entry.Files ? "Has attachments" : "", accounts.Length > 1 && owner != null ? "Mailbox " + owner.Email : "",
+            entry.Match?.Spoken(CultureInfo.CurrentCulture) ?? "",
+            entry.Match != null && entry.Preview != "" ? "Latest message: " + entry.Preview : entry.Preview
         }.Where(s => s.Length > 0)));
         item.MinHeight = look.Compact ? 32 : 40;
         if (item.ContentTemplateRoot is not Grid cell) return;
 
         var parts = rowParts.GetValue(cell, static root => new RowParts(root));
         parts.Bind(cell, entry, owner == null ? "" : labels.GetValueOrDefault(owner.Id, owner.Email),
-            accounts.Length > 1 && AccountId == null, look.Compact, display.TextScaleFactor);
+            accounts.Length > 1 && AccountId == null, look.Compact, display.TextScaleFactor, matchTemplate);
     }
 
     private void Redraw()
@@ -627,7 +678,7 @@ internal sealed partial class Workspace
         if (rows.All(r => r.Source is DraftRow)) Add(item(rows.Length == 1 ? "Discard draft" : "Discard drafts", Trash, "Delete"));
         if (rows is [{ Source: Reminder }]) Add(item("Dismiss reminder", DismissReminder));
         if (rows.All(r => r.Thread == null)) return flyout;
-        if (rows.Length == 1) Add(item("Reply", () => Compose(ComposeMode.Reply), "R"), item("Reply all", () => Compose(ComposeMode.ReplyAll), "A"),
+        if (rows.Length == 1) Add(item(ReplyLabel(rows), () => Compose(ComposeMode.Reply), "R"), item("Reply all", () => Compose(ComposeMode.ReplyAll), "A"),
             item("Forward", () => Compose(ComposeMode.Forward), "F"));
         Add(item("Archive", Archive, "E"), item(StarLabel(rows), ToggleStar, "S"), item(ReadLabel(rows), ToggleRead, "U"),
             Submenu("Snooze", SnoozeChoices(item)), Submenu("Category", CategoryChoices(item)), Submenu("Label", LabelChoices(item)));

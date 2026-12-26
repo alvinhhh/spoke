@@ -151,6 +151,30 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testEarlierSearchHitSurvivesDynamicTypeAndRepliesToTheLatestMessage() async throws {
+        try await withInbox { mail, _ in
+            mail.search("800")
+            try await settle(mail)
+            let row = try XCTUnwrap(mail.rows.first { $0.id == quote })
+            let match = try XCTUnwrap(row.searchMatch)
+            XCTAssertTrue(match.spoken.contains("USD 800"))
+            for size in [DynamicTypeSize.large, .accessibility3] {
+                let view = ConversationLabel(row: row, account: nil, previewLines: 0)
+                    .environment(\.dynamicTypeSize, size)
+                let host = UIHostingController(rootView: view)
+                let fit = host.sizeThatFits(in: CGSize(width: 245, height: 2400))
+                XCTAssertLessThanOrEqual(fit.width, 246)
+                XCTAssertGreaterThan(fit.height, 51)
+            }
+            let editor = try await reply(to: row.id, in: mail)
+            XCTAssertEqual(match.earlierMessage(in: mail.messages, for: row.id), "q1")
+            let original = try await editor.original()
+            XCTAssertEqual(original.message.id, "q2")
+            XCTAssertTrue(original.message.body.contains("USD 650"))
+            XCTAssertEqual(editor.draft.accountId, "work")
+        }
+    }
+
     func testReplyUsesTheReceivingMailboxInAllAccounts() async throws {
         try await withInbox { mail, _ in
             XCTAssertNil(mail.accountId)

@@ -72,11 +72,11 @@ class MainActivity : ComponentActivity() {
                 ListPane(vm, mail, messages, true, Modifier.width(if (large) 412.dp else 360.dp))
                 VerticalDivider()
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = if (opened == null) Alignment.Center else Alignment.TopCenter) {
-                    if (opened != null) key(opened) { Conversation(vm, opened, page, back = null) }
+                    if (opened != null) key(vm.visit) { Conversation(vm, opened, page, back = null) }
                     else Text("No message selected", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
                 }
             }
-            opened != null -> key(opened) { Conversation(vm, opened, page, messages, vm::closeThread) }
+            opened != null -> key(vm.visit) { Conversation(vm, opened, page, messages, vm::closeThread) }
             else -> ListPane(vm, mail, messages, false, page)
         }
     }

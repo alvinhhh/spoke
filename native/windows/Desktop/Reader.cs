@@ -23,7 +23,7 @@ internal sealed partial class Workspace
     private readonly RowDefinition composeRow = new() { Height = new(0) }, readingRow = new();
     private readonly QuerySlot threads = new(), previews = new();
     private Button back = null!;
-    private AppBarButton star = null!, unread = null!, dismiss = null!, undo = null!;
+    private AppBarButton replyButton = null!, star = null!, unread = null!, dismiss = null!, undo = null!;
     private AppBarButton[] conversation = [], single = [];
     private Entry? shown;
     private DateTime readerDate = DateTime.Today;
@@ -33,7 +33,7 @@ internal sealed partial class Workspace
         AutomationProperties.SetName(readerPane, "Message");
         AutomationProperties.SetLandmarkType(readerPane, AutomationLandmarkType.Main);
         // An arrow back, a letter for everyone and an arrow on. As three envelopes they look the same at this size.
-        var reply = Command("Reply", "\uE97A", "R", () => Compose(ComposeMode.Reply));
+        var reply = replyButton = Command("Reply", "\uE97A", "R", () => Compose(ComposeMode.Reply));
         var replyAll = Command("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
         var forward = Command("Forward", "\uEE35", "F", () => Compose(ComposeMode.Forward));
         var replyFrom = Command("Reply from another address…", "\uE97A", "", () => Compose(ComposeMode.Reply, true));
@@ -105,6 +105,8 @@ internal sealed partial class Workspace
         return new() { Label = label, Icon = Theme.Icon(glyph), Flyout = flyout };
     }
 
+    private static string ReplyLabel(Entry[] rows) => rows is [{ Match.Earlier: true }] ? "Reply to latest" : "Reply";
+
     private void UpdateCommands()
     {
         var rows = Targets.Where(r => r.Thread != null).ToArray();
@@ -112,6 +114,13 @@ internal sealed partial class Workspace
         foreach (var button in single) button.IsEnabled = rows.Length == 1;
         dismiss.Visibility = Shown(rows is [{ Source: Reminder }]);
         undo.IsEnabled = last != null;
+        string reply = ReplyLabel(rows);
+        if (replyButton.Label != reply)
+        {
+            replyButton.Label = reply;
+            ToolTipService.SetToolTip(replyButton, Hint(reply, replyButton.KeyboardAcceleratorTextOverride));
+            replyHint.Text = reply;
+        }
         Relabel(star, StarLabel(rows));
         Relabel(unread, ReadLabel(rows));
     }
@@ -129,7 +138,7 @@ internal sealed partial class Workspace
         if (composer != null) Enter(composer.Body);
         else
         {
-            if (!open && row.Thread != null) ShowNewest();
+            if (!open && row.Thread != null) ShowStart();
             Enter(reading);
         }
     }
@@ -145,8 +154,9 @@ internal sealed partial class Workspace
         var source = threads.Start();
         try
         {
-            // A refresh keeps what is unfolded. Coming back from the list is a new visit and starts at the newest message.
-            bool same = entry != null && entry.Key == shown?.Key && (panes || detail) &&
+            // A refresh keeps what is unfolded. Coming back from the list is a new visit and starts at the newest message, or at
+            // the older one that a search found.
+            bool same = entry != null && entry.Key == shown?.Key && entry.Match == shown.Match && (panes || detail) &&
                 (entry.Thread == null || reader.Children.OfType<Letter>().Any());
             shown = entry;
             if (!same) reader.Children.Clear();
@@ -167,7 +177,11 @@ internal sealed partial class Workspace
                 shown = entry with { Unread = messages.Any(m => m.Unread), Starred = messages.Any(m => m.Starred) };
                 UpdateCommands();
                 ShowThread(messages, Note(entry));
-                if (!same && (panes || detail)) ShowNewest();
+                if (!same)
+                {
+                    if (entry.Match?.Source(key, messages) is Message match) Unfold(match);
+                    if (panes || detail) ShowStart();
+                }
             }
             return threads.Active(source);
         }
@@ -284,6 +298,39 @@ internal sealed partial class Workspace
         reading.ChangeView(null, top <= allowance ? 0 : top, null, true);
     }
 
+    // The older message that a search led to, as long as this visit lasts.
+    private Letter? Found => reader.Children.OfType<Letter>().Concat(reader.Children.OfType<History>().SelectMany(h => h.Rows))
+        .FirstOrDefault(l => l.Onward != null);
+
+    // Opens an older message that a search found. The newest one stays in full below it, and is still what a reply answers.
+    private void Unfold(Message message)
+    {
+        var row = reader.Children.OfType<Letter>().FirstOrDefault(l => l.Message.Id == message.Id)
+            ?? reader.Children.OfType<History>().FirstOrDefault()?.Reach(message);
+        if (row?.Fold is not Disclosure fold) return;
+        row.Onward = Action("Go to latest message", Do(() => { ShowNewest(); Enter(reading); }), quiet: true);
+        row.Onward.Margin = new(-12, 0, 0, 0);
+        fold.Expanded = true;
+        Draw(row);
+    }
+
+    private void ShowStart()
+    {
+        if (Found is not Letter found)
+        {
+            ShowNewest();
+            return;
+        }
+        reading.UpdateLayout();
+        double Top(UIElement item) => item.TransformToVisual(reader).TransformPoint(default).Y;
+        double top = Top(found), start = top <= reading.ViewportHeight * 0.33 ? 0 : Math.Min(top, reading.ScrollableHeight);
+        // The first without a fold. Only drafts can follow it.
+        var newest = reader.Children.OfType<Letter>().FirstOrDefault(l => l.Fold == null);
+        // The button is of no use while the newest message is in view as well.
+        found.Onward!.Visibility = Shown(newest != null && Top(newest) - start > reading.ViewportHeight * 0.75);
+        reading.ChangeView(null, start, null, true);
+    }
+
     private StackPanel Header(string subject, Account owner, string note = "")
     {
         var name = Theme.Text(Named(subject), Theme.Heading);
@@ -333,7 +380,8 @@ internal sealed partial class Workspace
             privacy.TextWrapping = TextWrapping.Wrap;
             yield return privacy;
         }
-        yield return BodyText(message);
+        var match = shown?.Thread is ThreadKey key ? shown.Match?.InBody(key, message) : null;
+        yield return BodyText(message, match);
         foreach (var row in AttachmentRows(message)) yield return row;
     }
 
@@ -387,7 +435,7 @@ internal sealed partial class Workspace
     }
 
     // A single selection across the whole message. Even addresses and markup are just text.
-    private static TextBlock BodyText(Message message)
+    private static TextBlock BodyText(Message message, MatchRange? match = null)
     {
         var body = Theme.Text("");
         body.IsTextSelectionEnabled = true;
@@ -407,6 +455,12 @@ internal sealed partial class Workspace
             if ((style & BodyRun.Monospace) != 0) run.FontFamily = code ??= new FontFamily("Consolas");
             else if ((style & BodyRun.Quote) != 0) run.FontFamily = quote ??= new FontFamily("Georgia");
             body.Inlines.Add(run);
+        }
+        if (match is { } hit)
+        {
+            var highlight = new Microsoft.UI.Xaml.Documents.TextHighlighter();
+            highlight.Ranges.Add(new() { StartIndex = hit.Start, Length = hit.Length });
+            body.TextHighlighters.Add(highlight);
         }
         return body;
     }

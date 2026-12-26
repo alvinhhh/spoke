@@ -219,16 +219,26 @@ struct DesktopMail: View {
             } else {
                 if reading {
                     Group {
-                        hint("R", "Reply") { MailCommand.reply.run(in: model) }.accessibilityIdentifier("reply")
+                        hint("R", MailCommand.reply.label(in: model)) { MailCommand.reply.run(in: model) }.accessibilityIdentifier("reply")
                         hint("⇧R", "Reply all") { MailCommand.replyAll.run(in: model) }.accessibilityIdentifier("replyAll")
                         hint("F", "Forward") { MailCommand.forward.run(in: model) }.accessibilityIdentifier("forward")
                     }
                     .disabled(model.working || !MailCommand.reply.available(in: model))
                 } else {
-                    hint("J", "Next") { model.step(1) }
-                    hint("K", "Previous") { model.step(-1) }
+                    ViewThatFits(in: .horizontal) {
+                        if !model.query.isEmpty {
+                            HStack(spacing: 16) {
+                                hint("J", "Next result") { model.step(1) }
+                                hint("K", "Previous result") { model.step(-1) }
+                            }.fixedSize()
+                        }
+                        HStack(spacing: 16) {
+                            hint("J", "Next") { model.step(1) }
+                            hint("K", "Previous") { model.step(-1) }
+                        }
+                    }
                     if split {
-                        hint("R", "Reply") { MailCommand.reply.run(in: model) }
+                        hint("R", MailCommand.reply.label(in: model)) { MailCommand.reply.run(in: model) }
                             .disabled(!MailCommand.reply.available(in: model))
                     } else {
                         hint("↩", "Open") { model.readSelection() }

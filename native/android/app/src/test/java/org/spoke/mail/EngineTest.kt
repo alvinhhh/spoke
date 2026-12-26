@@ -32,6 +32,27 @@ class EngineTest {
     }
     private fun ok(data: String) = """{"ok":true,"data":$data}"""
 
+    @Test fun searchEvidenceIsOptionalAndSeparateFromTheNewestMail() = runBlocking {
+        val row = """{"accountId":"work","threadId":"quote","sender":"Robin","subject":"Revised quote",
+            "preview":"Now 650","at":1790100000,"unread":false,"starred":false,"count":2,
+            "hasAttachments":false,"category":"other","reason":"","folder":"inbox"}"""
+        val match = """{"messageId":"q1","at":1790000000,"folder":"sent","earlier":true,
+            "field":"body","text":"🌻 800","highlights":[{"start":3,"length":3}],"bodyRange":{"start":20,"length":3}}"""
+        val engine = Engine(Fake { request ->
+            val result = if (request.getValue("query").jsonPrimitive.content.isBlank()) row
+                else row.dropLast(1) + ""","searchMatch":$match}"""
+            ok("""{"rows":[$result],"more":false,"incomplete":false,"offline":false,"version":2}""")
+        }, 1)
+        val ordinary = engine.list().rows.single()
+        assertNull(ordinary.searchMatch)
+        val result = engine.list(query = "800").rows.single()
+        assertEquals(ordinary, result.copy(searchMatch = null))
+        assertEquals(SearchMatch("q1", 1790000000, "sent", true, "body", "🌻 800", listOf(SearchHighlight(3, 3)),
+            SearchHighlight(20, 3)), result.searchMatch)
+        assertFalse(result.toString().contains("🌻"))
+        engine.close()
+    }
+
     @Test fun suggestedFileNamesStayLocalAndReadable() {
         assertEquals("report.pdf", safeFileName("../../report\u202e.pdf"))
         assertEquals("report.pdf", safeFileName("folder\\report.pdf"))

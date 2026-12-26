@@ -4,6 +4,7 @@ import android.graphics.Typeface
 import android.graphics.text.LineBreaker
 import android.text.SpannableString
 import android.text.Spanned
+import android.text.style.BackgroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
@@ -23,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
@@ -53,6 +55,7 @@ private fun AnnotatedString.displaySpans(): CharSequence {
     val result = SpannableString(text)
     for ((style, start, end) in spanStyles) {
         fun apply(span: Any) = result.setSpan(span, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (style.background != Color.Unspecified) apply(BackgroundColorSpan(style.background.toArgb()))
         if (style.fontWeight != null) apply(StyleSpan(Typeface.BOLD))
         if (style.fontStyle == FontStyle.Italic) apply(StyleSpan(Typeface.ITALIC))
         if (style.fontFamily == FontFamily.Monospace) apply(TypefaceSpan("monospace"))

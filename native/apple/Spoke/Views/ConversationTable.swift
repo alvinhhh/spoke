@@ -518,7 +518,7 @@ private struct TableEntry {
     private var rowTitle: String {
         let subject = row.subject.isEmpty ? "(No subject)" : row.subject
         return [row.sender, subject, account?.shortName ?? "", row.date.formatted()]
-            .filter { !$0.isEmpty }.joined(separator: ", ")
+            .filter { !$0.isEmpty }.joined(separator: ", ") + (row.searchMatch.map { ", " + $0.spoken } ?? "")
     }
 
     private var rowStatus: String {

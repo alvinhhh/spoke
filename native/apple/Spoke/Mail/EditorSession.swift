@@ -1,6 +1,48 @@
 import SwiftUI
 import Observation
 
+/// Names the message a draft answers without keeping its body. The sender wrote these strings.
+struct ReplyTarget: Equatable, Sendable {
+    let sender: String
+    /// Nil when it is already shown as the sender.
+    let address: String?
+    let date: Date
+
+    init?(_ message: MailMessage) {
+        let name = Self.line(message.senderName), from = Self.line(message.from)
+        guard let sender = name ?? from, message.at > 0 else { return nil }
+        self.sender = sender
+        address = from == sender ? nil : from
+        date = message.date
+    }
+
+    /// One bounded line, without characters that hide or reorder what is beside it.
+    private static func line(_ text: String) -> String? {
+        let words = text.visibleText.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let short = String(String.UnicodeScalarView(words.unicodeScalars.prefix(120)))
+        let isBlank = short.unicodeScalars.allSatisfy {
+            $0.properties.isWhitespace || $0.properties.isDefaultIgnorableCodePoint
+        }
+        return isBlank ? nil : short
+    }
+
+    /// The year is left out only when it is this one.
+    func time(_ locale: Locale, now: Date = .now) -> String {
+        let style = Date.FormatStyle(locale: locale).month(.abbreviated).day().hour().minute()
+        let sameYear = Calendar.autoupdatingCurrent.isDate(date, equalTo: now, toGranularity: .year)
+        return date.formatted(sameYear ? style : style.year())
+    }
+
+    // Isolated, so that a name in another direction can't move the date.
+    func summary(_ locale: Locale) -> String { "\u{2068}\(sender)\u{2069} · \(time(locale))" }
+
+    func details(_ locale: Locale) -> String {
+        let people = [sender, address].compactMap { $0 }.map { "\u{2068}\($0)\u{2069}" }
+        let full = Date.FormatStyle(date: .long, time: .shortened, locale: locale)
+        return (people + [date.formatted(full)]).joined(separator: ", ")
+    }
+}
+
 @MainActor @Observable
 final class EditorSession: Identifiable {
     nonisolated let id: String
@@ -11,6 +53,8 @@ final class EditorSession: Identifiable {
     let replyThread: String?
     var reading: ReplyReading?
     private(set) var replyVersion: UInt64 = 0
+    /// From the last `original()`. Nil until one succeeds, and again after one fails.
+    private(set) var replyTarget: ReplyTarget?
     var expandedHistory: ReplyBoundary?
 
     func observeReplyChanges(_ changes: MailChange) {
@@ -43,6 +87,23 @@ final class EditorSession: Identifiable {
     }
 
     func original() async throws -> ReplySource {
+        let version = replyVersion
+        do {
+            let result = try await readOriginal()
+            // A read that began before a change must not replace a later one.
+            if version == replyVersion { showTarget(ReplyTarget(result.message)) }
+            return result
+        } catch {
+            if version == replyVersion, !Task.isCancelled, !(error is CancellationError) { showTarget(nil) }
+            throw error
+        }
+    }
+
+    private func showTarget(_ target: ReplyTarget?) {
+        if replyTarget != target { replyTarget = target }
+    }
+
+    private func readOriginal() async throws -> ReplySource {
         guard let tid = draft.threadId, account.id == draft.accountId, draft.id == id else {
             throw MailFailure(code: "unavailable")
         }
@@ -536,7 +597,7 @@ struct ComposeHost: View {
             ComposerView(draft: $session.draft, identities: [identity], snippets: snippets, signatures: signatures,
                          status: session.status, assistance: tools.isEmpty ? .off : assistance,
                          sample: account.sample, configureAssistance: { setup = true }, handoff: offerHandoff,
-                         showOriginal: showOriginal, reviewConversation: reviewConversation,
+                         showOriginal: showOriginal, replyTarget: session.replyTarget, reviewConversation: reviewConversation,
                          endpoint: session.endpointWriter, paired: session.pairedWriter,
                          actions: ComposerActions(autosave: session.autosave,
                             queueSend: { draft in
@@ -569,6 +630,15 @@ struct ComposeHost: View {
             selection = nil
             let choice = try? await DeliveryTracking.status(session.engine, account: account, draft: session.id)
             if !Task.isCancelled, selection == nil { selection = choice }
+        }
+        // Edits don't change this ID, so typing never reads the original again.
+        .task(id: "\(session.id)/\(session.replyVersion)") {
+            #if os(macOS)
+            // The view above an inline reply reads the same original.
+            guard inlineReply == nil else { return }
+            #endif
+            guard session.draft.threadId != nil else { return }
+            _ = try? await session.original()
         }
         .interactiveDismissDisabled()
         #if os(macOS)

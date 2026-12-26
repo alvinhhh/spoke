@@ -160,6 +160,88 @@ class MailboxTest {
         assertEquals("search", vm.listProblem)
     }
 
+    @Test fun searchOpensOnlyTheTappedResultAndNeverAReloadedMatchOrDraft() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val row = vm.page!!.rows.single { it.key == quote }
+        val (old, latest) = host.fake.thread(quote)
+        val match = SearchMatch(old.id, old.at, old.folder, true, "body", "800")
+        val draft = latest.copy(id = "draft", folder = "drafts", at = latest.at + 1)
+        host.fake.deliver(draft)
+        fun result(hit: SearchMatch) {
+            host.fake.answers["list"] = Json.encodeToJsonElement(vm.page!!.copy(rows = listOf(row.copy(searchMatch = hit))))
+        }
+        result(match)
+        vm.openSearch(); vm.search("800", 0); runCurrent()
+        val tapped = vm.page!!.rows.single()
+        vm.open(tapped); runCurrent()
+        assertEquals(old.id, vm.visit?.matchId)
+        assertEquals(listOf(old.id, latest.id), vm.messages.map { it.id })
+        result(match.copy(messageId = draft.id, at = draft.at))
+        vm.reload(); runCurrent()
+        assertEquals(old.id, vm.visit?.matchId)
+        vm.open(vm.page!!.rows.single()); runCurrent()
+        assertNull(vm.visit?.matchId)
+        assertEquals(latest.id, vm.messages.last().id)
+        vm.closeThread(); vm.open(tapped); runCurrent()
+        assertNull(vm.opened)
+        host.fake.answers.remove("list")
+        vm.narrow("personal"); vm.open(tapped); runCurrent()
+        assertNull(vm.opened)
+        assertTrue(vm.messages.isEmpty())
+    }
+
+    @Test fun readingAnEarlierHitLeavesTheLatestSenderAsTheReplyTarget() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val row = vm.page!!.rows.single { it.key == quote }
+        val (old, latest) = host.fake.thread(quote)
+        host.fake.deliver(old.copy(from = "earlier@example.org"))
+        val hit = SearchMatch(old.id, old.at, old.folder, true, "sender", "earlier@example.org")
+        host.fake.answers["list"] = Json.encodeToJsonElement(vm.page!!.copy(rows = listOf(row.copy(searchMatch = hit))))
+        vm.openSearch(); vm.search("earlier", 0); runCurrent()
+        vm.open(vm.page!!.rows.single()); runCurrent()
+        assertEquals(old.id, vm.visit?.matchId)
+        vm.compose("work", Mode.reply); runCurrent()
+        assertEquals(latest.from, vm.editor!!.draft.to)
+    }
+
+    @Test fun onlyAnExactBodyRangeOnTheSelectedMessageCanBeHighlighted() {
+        val message = mail(1, NOW).copy(body = "🌻 800 + 900")
+        val key = ThreadKey(message.accountId, message.threadId)
+        val range = SearchHighlight(3, 3)
+        val hit = SearchMatch(message.id, NOW, "inbox", false, "body", "800 + 900",
+            listOf(SearchHighlight(0, 3), SearchHighlight(6, 3)), range)
+        assertEquals(range, hit.bodyHit(key, message))
+        assertNull(hit.bodyHit(key.copy(accountId = "other"), message))
+        assertNull(hit.bodyHit(key.copy(threadId = "other"), message))
+        assertNull(hit.bodyHit(key, message.copy(folder = "drafts")))
+        for (bad in listOf(hit.copy(messageId = "other"), hit.copy(at = NOW - 1), hit.copy(folder = "drafts"),
+            hit.copy(field = "subject"), hit.copy(bodyRange = null), hit.copy(highlights = emptyList()),
+            hit.copy(bodyRange = SearchHighlight(9, 3)), hit.copy(bodyRange = SearchHighlight(3, Int.MAX_VALUE)),
+            hit.copy(highlights = listOf(SearchHighlight(-1, 3))), hit.copy(bodyRange = SearchHighlight(1, 3))))
+            assertNull(bad.bodyHit(key, message))
+        val visit = ThreadVisit(key, true, hit)
+        visit.checkMatch(listOf(message))
+        assertEquals(message.id, visit.matchId)
+        visit.checkMatch(listOf(message.copy(body = "🌻 650 + 800")))
+        visit.checkMatch(listOf(message))
+        assertNull(visit.matchId)
+    }
+
+    @Test fun staleAndCrossMailboxHitsCannotBeReactivatedByRefresh() {
+        val message = mail(1, NOW)
+        val latest = message.copy(id = "latest", at = NOW + 1)
+        val hit = SearchMatch(message.id, message.at, "inbox", true, "body", "Body")
+        for (other in listOf(message.copy(accountId = "personal"), message.copy(threadId = "another"),
+            message.copy(folder = "drafts"), message.copy(at = NOW - 1), message.copy(id = "another"))) {
+            val visit = ThreadVisit(ThreadKey(message.accountId, message.threadId), true, hit)
+            visit.checkMatch(listOf(other, latest))
+            visit.checkMatch(listOf(message, latest))
+            assertNull(visit.matchId)
+        }
+    }
+
     @Test fun delayedKeyboardInputCannotRestoreAClearedSearchOrChangeAnotherInbox() = runTest {
         val vm = open(testHost())
         vm.openSearch()

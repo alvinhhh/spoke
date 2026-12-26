@@ -78,6 +78,19 @@ internal val OtherReply.destination get() = when (this) {
 }
 internal class Removal(val account: Account, val unsent: Boolean)
 
+/** Only a tap chooses a message. A list refresh must never retarget an open conversation. */
+internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: SearchMatch?) {
+    var hit by mutableStateOf(match?.takeIf { fromSearch && it.folder != "drafts" }); private set
+    val matchId get() = hit?.messageId
+
+    fun clearMatch() { hit = null }
+    fun checkMatch(messages: List<Message>) {
+        val current = hit ?: return
+        val message = messages.singleOrNull { current.identifies(key, it) } ?: return clearMatch()
+        if (current.field == "body" && current.bodyRange != null && current.bodyHit(key, message) == null) clearMatch()
+    }
+}
+
 /** Everything on screen for one open store. */
 internal class Mailbox(
     private val host: Host, private val engine: Engine, private val scope: CoroutineScope,
@@ -326,7 +339,7 @@ internal class Mailbox(
         val before = terms
         query = text
         // A space or half of a filter changes nothing yet.
-        if (terms != before) { stopProvider(); restart(wait) }
+        if (terms != before) { visit?.clearMatch(); stopProvider(); restart(wait) }
     }
     /** Adds a filter to what has been typed. One that ends in a colon still needs its value. */
     fun narrowSearch(filter: String) = search("${query.trimEnd()} $filter".trimStart() + if (filter.endsWith(':')) "" else " ", 0)
@@ -470,7 +483,7 @@ internal class Mailbox(
     }
     fun run(search: SavedSearch) {
         stopProvider()
-        clearCompose()
+        if (filter != search.accounts.singleOrNull()) closeThread() else { visit?.clearMatch(); clearCompose() }
         filter = search.accounts.singleOrNull(); query = search.query
         updateDraftView()
         restart()
@@ -478,8 +491,10 @@ internal class Mailbox(
 
     // Thread
 
-    var opened by mutableStateOf<ThreadKey?>(null); private set
+    var visit by mutableStateOf<ThreadVisit?>(null); private set
+    val opened get() = visit?.key
     var messages by mutableStateOf(emptyList<Message>()); private set
+    var draftOnlySubject by mutableStateOf<String?>(null); private set
     var threadProblem by mutableStateOf<String?>(null); private set
     var reminders by mutableStateOf(emptyList<Reminder>()); private set
     var summary by mutableStateOf<Summary?>(null); private set
@@ -489,20 +504,31 @@ internal class Mailbox(
     /** Labels seen in each account. The engine cannot list them. */
     private val known = mutableMapOf<String, Set<String>>()
 
-    fun open(key: ThreadKey) { closeThread(); opened = key; loadThread() }
+    fun open(row: Row) {
+        if (row !in page?.rows.orEmpty() || account(row.accountId) == null || filter != null && filter != row.accountId) return
+        open(ThreadVisit(row.key, terms.isNotBlank(), row.matchFor(terms)))
+    }
+    fun open(key: ThreadKey) = open(ThreadVisit(key, false, null))
+    private fun open(next: ThreadVisit) { closeThread(); visit = next; loadThread() }
     fun closeThread() {
         clearCompose()
         reader?.cancel(); closeSummary()
-        opened = null; messages = emptyList(); reminders = emptyList(); localLabels = emptyList(); threadProblem = null
+        visit = null; messages = emptyList(); reminders = emptyList(); localLabels = emptyList(); threadProblem = null
+        draftOnlySubject = null
     }
     private fun loadThread() {
-        val key = opened ?: return
+        val current = visit ?: return
+        val key = current.key
         reader?.cancel()
         reader = scope.launch {
             try {
-                val loaded = engine.thread(key)
+                val thread = engine.thread(key)
+                if (!isActive || visit !== current) return@launch
+                val loaded = if (current.fromSearch) thread.filterNot { it.folder == "drafts" } else thread
+                current.checkMatch(loaded)
                 if (messages.isNotEmpty() && loaded.map { it.id to it.body } != messages.map { it.id to it.body }) closeSummary()
-                messages = loaded; threadProblem = null
+                draftOnlySubject = if (loaded.isEmpty()) thread.lastOrNull()?.subject else null
+                messages = loaded; threadProblem = if (thread.isEmpty()) "unavailable" else null
                 known.merge(key.accountId, visibleLabels(loaded.flatMap { it.labels }).toSet()) { a, b -> a + b }
                 // The mail can be read without them.
                 localLabels = try { organizer.labels(key) } catch (_: MailError) { emptyList() }

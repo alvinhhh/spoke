@@ -15,7 +15,7 @@ public sealed class SpokeTestWindow
 
     private const int BoundingRectangle = 30001, ControlType = 30003, Name = 30005, IsEnabled = 30010, IsOffscreen = 30022;
     private const int HasKeyboardFocus = 30008, AutomationId = 30011, HasValue = 30043, Value = 30045, ExpandCollapseState = 30070, IsSelected = 30079;
-    private const int InvokePattern = 10000, ExpandCollapsePattern = 10005, Descendants = 4;
+    private const int InvokePattern = 10000, ValuePattern = 10002, ExpandCollapsePattern = 10005, Descendants = 4;
 
     private readonly IntPtr window;
     private readonly int processId;
@@ -77,6 +77,33 @@ public sealed class SpokeTestWindow
         {
             var row = Find(ListItem, n => ContainsAll(n, parts), true);
             return row != null && Equals(row.GetCurrentPropertyValue(IsSelected), true);
+        });
+    }
+
+    // Only the disposable runner's sample settings. Never set a password or invoke Connect.
+    public bool EnterSetupAddress() { return SetSetupField("Email address", "", "sample@web.de"); }
+
+    public bool EditSetupServers()
+    {
+        return SetSetupField("User name for incoming mail", "sample@web.de", "sample-in") &&
+            SetSetupField("User name for outgoing mail", "sample@web.de", "sample-out") &&
+            SetSetupField("Outgoing port", "587", "2525");
+    }
+
+    private bool SetSetupField(string field, string initial, string replacement)
+    {
+        return Try(delegate
+        {
+            var box = Find(Edit, n => n == field, field == "Email address");
+            if (box == null || Find(Button, n => n == "Continue", true) == null ||
+                !Equals(box.GetCurrentPropertyValue(IsEnabled), true) || !Equals(box.GetCurrentPropertyValue(HasValue), true)) return false;
+            var current = box.GetCurrentPropertyValue(Value) as string;
+            if (current == replacement) return true;
+            if (current != initial) return false;
+            var pattern = box.GetCurrentPattern(ValuePattern) as IUIAutomationValuePattern;
+            if (pattern == null) return false;
+            pattern.SetValue(replacement);
+            return false;
         });
     }
 
@@ -790,6 +817,9 @@ public sealed class SpokeTestWindow
 
     [ComImport, Guid("fb377fbe-8ea6-46d5-9c73-6499642d3059"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomationInvokePattern { void Invoke(); }
+
+    [ComImport, Guid("a94cd8b1-0844-4cd6-9d2d-640537ab39e9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationValuePattern { void SetValue([MarshalAs(UnmanagedType.BStr)] string value); }
 
     [ComImport, Guid("619be086-1f4e-4ee4-bafa-210128738730"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomationExpandCollapsePattern { void Expand(); }

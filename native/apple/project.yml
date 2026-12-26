@@ -98,7 +98,7 @@ targets:
   SpokeMobileTests:
     type: bundle.unit-test
     platform: iOS
-    sources: [MobileTests]
+    sources: [MobileTests, MailTests/ServerRoutingTests.swift]
     settings:
       base:
         PRODUCT_MODULE_NAME: SpokeMobileTests

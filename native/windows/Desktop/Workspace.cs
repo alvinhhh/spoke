@@ -29,7 +29,8 @@ internal sealed partial class Workspace : Window
     // Canceled when the open store closes, so its sign-in refreshes and sync pages end with it.
     private CancellationTokenSource work = new();
     private Account[] accounts = [];
-    private Task opening = Task.CompletedTask, signing = Task.CompletedTask, removing = Task.CompletedTask;
+    private Task opening = Task.CompletedTask, shutdown = Task.CompletedTask;
+    private Task signing = Task.CompletedTask, removing = Task.CompletedTask;
     private ContentDialog? dialog;
     private DateTimeOffset left = DateTimeOffset.MaxValue;
     private bool sample, closing, closed, polling;
@@ -76,7 +77,7 @@ internal sealed partial class Workspace : Window
         {
             if (closed) return;
             e.Cancel = true;
-            await Shut();
+            if (shutdown.IsCompleted) await (shutdown = Shut());
         };
         BuildInbox();
     }
@@ -343,7 +344,12 @@ internal sealed partial class Workspace : Window
         StartAlerts();
         (last, version) = (null, 0);
         notice.IsOpen = false;
-        if (previous != null) await previous.DisposeAsync();
+        if (previous != null)
+        {
+            // A cancelled sign-in may still be removing the account from the old store.
+            await EndSignIn();
+            await previous.DisposeAsync();
+        }
         await Home();
     }
 
@@ -608,8 +614,10 @@ internal sealed partial class Workspace : Window
     private async Task SignIn(Provider provider, Account? expected = null, string? email = null)
     {
         if (sample || !Accounts.Configured(provider)) throw new MailException("unavailable");
-        if (Removing()) return;
+        var owner = mail;
+        if (!CanConnect(owner) || Removing()) return;
         await EndSignIn();
+        if (!CanConnect(owner)) return;
         online.Cancel();
         var source = login.Start();
         Notify("Finish signing in in your browser.", action: "Cancel", run: () => { login.Cancel(); return Task.CompletedTask; });
@@ -626,13 +634,22 @@ internal sealed partial class Workspace : Window
             return;
         }
         finally { login.Finish(source); }
-        await Connected(account);
+        await Connected(owner, account);
     }
 
-    private async Task Connected(Account account)
+    private async Task Connected(Mail owner, Account account)
     {
+        // The browser can finish while a store is opening or a close prompt is up.
+        // If the user stays here, show the new account once that decision is settled.
+        while (!opening.IsCompleted || !shutdown.IsCompleted)
+        {
+            try { await Task.WhenAll(opening, shutdown); }
+            catch (Exception) { /* The open or close action reports its own error. */ }
+        }
+        if (!CanConnect(owner)) return;
         pump.Request();
         await Reload();
+        if (!CanConnect(owner) || !accounts.Any(a => a.Id == account.Id)) return;
         _ = Run(Sync);
         Notify(account.Email + " is connected.");
     }
@@ -708,7 +725,10 @@ internal sealed partial class Workspace : Window
     // After a mailbox was added or removed. What is open in another one stays open.
     private async Task Reload()
     {
-        accounts = await mail.Accounts();
+        var owner = mail;
+        var updated = await owner.Accounts();
+        if (owner != mail || closed) return;
+        accounts = updated;
         CheckAlerts();
         bool Gone(string? id) => id != null && accounts.All(a => a.Id != id);
         if (Gone(composer?.Account.Id)) CloseComposer();
@@ -719,8 +739,10 @@ internal sealed partial class Workspace : Window
         labels = Mailboxes.Labels(accounts);
         FillFolders();
         await LoadSearches();
+        if (owner != mail || closed) return;
         await Load();
+        if (owner != mail || closed) return;
         await CountOutbox();
-        if (!MailShown) await ShowSettings();
+        if (owner == mail && !closed && !MailShown) await ShowSettings();
     }
 }

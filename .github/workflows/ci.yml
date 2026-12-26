@@ -119,6 +119,8 @@ jobs:
           name: windows-sample
           path: |
             ${{ runner.temp }}/sample-windows/first-connect.png
+            ${{ runner.temp }}/sample-windows/server-review.png
+            ${{ runner.temp }}/sample-windows/server-settings.png
             ${{ runner.temp }}/sample-windows/inbox.png
             ${{ runner.temp }}/sample-windows/search.png
             ${{ runner.temp }}/sample-windows/quote.png

@@ -993,6 +993,16 @@ internal static class LibraryTests
         await using var store = await Store.Sample();
         That(await MailSettings.Find(store.Mail, "sam@gmail.com") is { Browser: true, Provider: Provider.Gmail }, "Google signs in in the browser");
         That(await MailSettings.Find(store.Mail, "sam@outlook.com") is { Browser: true, Provider: Provider.Graph }, "So does Microsoft");
+        var web = await MailSettings.Find(store.Mail, "ada@web.de");
+        That(web.Settings is { Provider: Provider.Imap, IncomingHost: "imap.web.de", IncomingStartTls: false, StartTls: true },
+            "The packaged library knows the IMAP host and separate SMTP upgrade");
+        var form = new ServerForm(web.Settings!, web.Pop3Settings) { Provider = Provider.Pop3 };
+        That(form.Settings is { IncomingHost: "pop3.web.de", IncomingPort: 995, SmtpHost: "smtp.web.de", SmtpPort: 587, Problem: null },
+            "Changing protocol uses the documented POP3 host and keeps SMTP");
+        form.Provider = Provider.Imap;
+        That(form.Settings == web.Settings, "The IMAP settings are retained");
+        That((await MailSettings.Find(store.Mail, "ada@other.web.de")).Pop3Settings == null &&
+            (await MailSettings.Find(store.Mail, "ada@icloud.com")).Pop3Settings == null, "No guessing POP3");
         var unknown = await MailSettings.Find(store.Mail, "sam@mail.example");
         var servers = unknown.Settings ?? MailServerSettings.Blank("sam@mail.example");
         That(!unknown.Browser && servers is { Email: "sam@mail.example", IncomingHost: "", SmtpHost: "", Problem: "serverNames" },

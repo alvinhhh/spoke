@@ -8,6 +8,8 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
@@ -19,6 +21,249 @@ class SetupTest {
         Setup(host, host.engine, host.scope, expected) { done += it }.also { runCurrent() }
     private fun TextFieldState.type(text: String) = setTextAndPlaceCursorAtEnd(text)
     private fun TestScope.find(setup: Setup, address: String) { setup.address.type(address); setup.find(); runCurrent() }
+
+    @Test fun oldSettingsKeepImplicitIncomingTlsEvenOnAnUnusualPort() = runTest {
+        val old = Json.decodeFromString<MailServerSettings>("""{
+            "provider":"imap","email":"sam@fastmail.com","username":"sam@fastmail.com",
+            "incomingHost":"imap.fastmail.com","incomingPort":143,"smtpUsername":"sam@fastmail.com",
+            "smtpHost":"smtp.fastmail.com","smtpPort":587,"startTls":true
+        }""")
+        assertFalse(old.incomingStartTls)
+        assertEquals(FASTMAIL.copy(incomingPort = 143, smtpPort = 587, startTls = true), old)
+        val host = testHost()
+        val setup = setup(host, host.atServers(old))
+        assertEquals(old, setup.form?.settings)
+    }
+
+    @Test fun incomingEncryptionTracksStandardPortsIndependentlyOfSmtp() {
+        val form = ServerForm(FASTMAIL)
+        assertEquals(FASTMAIL, form.settings)
+        form.encryptIncoming(true)
+        assertEquals(FASTMAIL.copy(incomingPort = 143, incomingStartTls = true), form.settings)
+        form.choose(Provider.pop3)
+        assertNull(form.settings)
+        assertEquals("", form.host.text.toString())
+        assertEquals("995", form.port.text.toString())
+        assertFalse(form.incomingStartTls)
+        form.host.type("download.example")
+        val pop = FASTMAIL.copy(provider = Provider.pop3, incomingHost = "download.example", incomingPort = 995)
+        assertEquals(pop, form.settings)
+        form.encryptIncoming(true)
+        assertEquals(pop.copy(incomingPort = 110, incomingStartTls = true), form.settings)
+        form.choose(Provider.imap)
+        assertEquals(FASTMAIL.copy(incomingPort = 143, incomingStartTls = true), form.settings)
+        form.encryptIncoming(false)
+        assertEquals(FASTMAIL, form.settings)
+        form.port.type("143")
+        assertFalse(form.incomingStartTls)
+        form.encryptIncoming(true)
+        for (port in listOf(993, 995)) {
+            form.port.type(port.toString())
+            assertFalse(form.incomingStartTls)
+        }
+    }
+
+    @Test fun documentedPopSettingsAreOptionalAndOnlySupplyIncomingFieldsForThisAddress() = runTest {
+        val host = testHost()
+        val pop = FASTMAIL.copy(provider = Provider.pop3, username = "sam", incomingHost = "download.example",
+            incomingPort = 8110, incomingStartTls = true, smtpHost = "unused.example", smtpUsername = "unused",
+            smtpPort = 587, startTls = true)
+        host.fake.answers["mailSettings"] = Json.encodeToJsonElement(MailSettings(Provider.imap, FASTMAIL, pop3Settings = pop))
+        val setup = setup(host)
+        find(setup, FASTMAIL.email)
+        assertEquals(FASTMAIL, setup.confirmation)
+        setup.edit()
+        val form = setup.form!!
+        form.choose(Provider.pop3)
+        assertEquals(FASTMAIL.copy(provider = Provider.pop3, username = "sam", incomingHost = "download.example",
+            incomingPort = 8110, incomingStartTls = true), form.settings)
+        form.host.type("custom.example")
+        form.choose(Provider.imap)
+        assertEquals(FASTMAIL, form.settings)
+        form.choose(Provider.pop3)
+        assertEquals("custom.example", form.settings?.incomingHost)
+        for (invalid in listOf(pop.copy(email = "other@fastmail.com"), pop.copy(provider = Provider.imap))) {
+            val blank = ServerForm(FASTMAIL, invalid)
+            blank.choose(Provider.pop3)
+            assertNull(blank.settings)
+            assertEquals("", blank.host.text.toString())
+            assertEquals(FASTMAIL.email, blank.user.text.toString())
+            assertEquals("995", blank.port.text.toString())
+            assertFalse(blank.incomingStartTls)
+        }
+        val reverse = ServerForm(pop)
+        reverse.choose(Provider.imap)
+        assertNull(reverse.settings)
+        assertEquals("", reverse.host.text.toString())
+        assertEquals(FASTMAIL.email, reverse.user.text.toString())
+        assertEquals("993", reverse.port.text.toString())
+        assertFalse(reverse.incomingStartTls)
+    }
+
+    @Test fun customPortsAndLoginsStayWithEachProtocolThroughReviewAndConnection() = runTest {
+        val host = testHost()
+        val setup = setup(host)
+        find(setup, FASTMAIL.email)
+        setup.edit()
+        val form = setup.form!!
+        form.port.type("8143")
+        form.user.type("imap-user")
+        form.encryptIncoming(true)
+        form.encrypt(true)
+        val imap = FASTMAIL.copy(username = "imap-user", incomingPort = 8143, incomingStartTls = true, smtpPort = 587, startTls = true)
+        assertEquals(imap, form.settings)
+        form.choose(Provider.pop3)
+        assertEquals(FASTMAIL.email, form.user.text.toString())
+        form.host.type("download.example")
+        form.port.type("8110")
+        form.user.type("pop-user")
+        val servers = imap.copy(provider = Provider.pop3, username = "pop-user", incomingHost = "download.example", incomingPort = 8110)
+        assertEquals(servers.copy(incomingStartTls = false), form.settings)
+        form.encryptIncoming(true)
+        assertEquals(servers, form.settings)
+        form.choose(Provider.imap)
+        assertEquals(imap, form.settings)
+        form.encryptIncoming(false)
+        assertEquals(imap.copy(incomingStartTls = false), form.settings)
+        form.choose(Provider.pop3)
+        assertEquals(servers, form.settings)
+        setup.review()
+        assertEquals(servers, setup.confirmation)
+        setup.password.type(host.fake.accepted); setup.connect(); runCurrent()
+        val sent = host.fake.operations("connectStandard").single().getValue("settings")
+        assertEquals("true", sent.jsonObject.getValue("incomingStartTls").jsonPrimitive.content)
+        assertEquals(servers, Json.decodeFromJsonElement<MailServerSettings>(sent))
+        assertEquals(servers, this.setup(host, done.single()).form?.settings)
+    }
+
+    @Test fun backRestoresTheEditedServersOnlyForTheSameAddress() = runTest {
+        val host = testHost()
+        val setup = setup(host)
+        find(setup, FASTMAIL.email)
+        setup.edit()
+        val form = setup.form!!
+        form.host.type("custom-imap.example")
+        form.choose(Provider.pop3)
+        form.host.type("custom-pop.example")
+        form.encryptIncoming(true)
+        form.smtpHost.type("custom-smtp.example")
+        setup.review()
+        val servers = FASTMAIL.copy(provider = Provider.pop3, incomingHost = "custom-pop.example",
+            incomingPort = 110, incomingStartTls = true, smtpHost = "custom-smtp.example")
+        assertEquals(servers, setup.confirmation)
+        val password = setup.password
+        password.type("first")
+        assertTrue(setup.back())
+        assertEquals(Setup.Step.Servers, setup.step)
+        assertNull(setup.confirmation)
+        assertEquals("", password.text.toString())
+        assertEquals(servers, setup.form?.settings)
+        assertTrue(setup.back())
+        assertEquals(Setup.Step.Address, setup.step)
+        setup.find(); runCurrent()
+        assertEquals(Setup.Step.Servers, setup.step)
+        assertSame(form, setup.form)
+        setup.review()
+        assertEquals(servers, setup.confirmation)
+        assertNotSame(password, setup.password)
+        assertFalse(setup.ready)
+        assertTrue(setup.back())
+        form.choose(Provider.imap)
+        assertEquals("custom-imap.example", form.settings?.incomingHost)
+        assertTrue(setup.back())
+        find(setup, "sam@icloud.com")
+        assertEquals(Setup.Step.Connect, setup.step)
+        assertEquals("imap.mail.me.com", setup.confirmation?.incomingHost)
+        assertEquals("smtp.mail.me.com", setup.confirmation?.smtpHost)
+        assertFalse(setup.ready)
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+    }
+
+    @Test fun passwordAndQueuedTapsCannotFollowEditsOrAnotherAddress() = runTest {
+        val host = testHost()
+        val setup = setup(host)
+        find(setup, FASTMAIL.email)
+        val original = setup.password
+        original.type("first")
+        setup.edit()
+        assertEquals("", original.text.toString())
+        assertNotSame(original, setup.password)
+        assertNull(setup.confirmation)
+        setup.password.type("outside")
+        assertFalse(setup.ready)
+        setup.connect(); runCurrent()
+        setup.review()
+        assertEquals("", setup.password.text.toString())
+        val second = setup.password
+        second.type("second")
+        setup.connect(original); runCurrent()
+        assertTrue(setup.back())
+        assertEquals("", second.text.toString())
+        assertNotSame(second, setup.password)
+        assertEquals(Setup.Step.Servers, setup.step)
+        assertNull(setup.confirmation)
+        assertTrue(setup.back())
+        setup.review(); setup.connect(); runCurrent()
+        assertEquals(Setup.Step.Address, setup.step)
+        find(setup, "another@icloud.com")
+        assertFalse(setup.ready)
+        assertEquals("", setup.password.text.toString())
+        setup.connect(); runCurrent()
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+    }
+
+    @Test fun changedAddressOrServersInvalidatePendingWork() = runTest {
+        val host = testHost()
+        val setup = setup(host)
+        for (old in listOf(FASTMAIL.email, "bad", "sam@gmail.com")) {
+            setup.address.type(old); setup.find()
+            setup.address.type("other@icloud.com"); runCurrent()
+            assertEquals(Setup.Step.Address, setup.step)
+            assertNull(setup.form)
+            assertNull(setup.route)
+            assertNull(setup.problem)
+        }
+        setup.address.type("other@icloud.com"); setup.find()
+        find(setup, FASTMAIL.email)
+        assertEquals(FASTMAIL, setup.confirmation)
+        setup.password.type("first")
+        setup.address.type("other@icloud.com")
+        assertFalse(setup.ready)
+        setup.connect(); runCurrent()
+        setup.address.type(FASTMAIL.email)
+        setup.connect()
+        setup.form!!.smtpHost.type("different.example")
+        runCurrent()
+        assertFalse(setup.ready)
+        assertEquals(FASTMAIL, setup.confirmation)
+        setup.connect(); runCurrent()
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+    }
+
+    @Test fun cancellingAndRetryingKeepsOnlyTheCurrentConfirmation() = runTest {
+        val host = testHost()
+        val setup = setup(host)
+        find(setup, FASTMAIL.email)
+        val field = setup.password
+        field.type(host.fake.accepted)
+        setup.connect()
+        assertTrue(setup.back())
+        runCurrent()
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertSame(field, setup.password)
+        assertTrue(setup.ready)
+        host.fake.failures["connectStandard"] = "offline"
+        setup.connect(); runCurrent()
+        assertEquals("unreachable", setup.problem)
+        assertSame(field, setup.password)
+        assertEquals(host.fake.accepted, field.text.toString())
+        host.fake.failures.remove("connectStandard")
+        setup.connect(); runCurrent()
+        assertEquals(FASTMAIL.email, done.single().email)
+        assertEquals("", field.text.toString())
+        assertNotSame(field, setup.password)
+        assertFalse(setup.ready)
+    }
 
     @Test fun knownAddressLeadsStraightToItsServers() = runTest {
         val host = testHost()
@@ -54,11 +299,18 @@ class SetupTest {
         // The usual ports decide the encryption. Others keep what was chosen, and a port someone typed is left alone.
         form.smtpPort.type("465"); assertEquals(false, form.settings?.startTls)
         form.smtpPort.type("2525"); assertEquals(true, form.settings?.startTls)
-        form.port.type("1995"); form.choose(Provider.imap); assertEquals(1995, form.settings?.incomingPort)
+        form.port.type("1995"); form.choose(Provider.imap)
+        assertNull(form.settings)
+        form.choose(Provider.pop3)
+        assertEquals(1995, form.settings?.incomingPort)
         for (port in listOf("", "0", "70000")) { form.smtpPort.type(port); assertNull(form.settings) }
         form.smtpPort.type("587"); setup.review()
         assertEquals(Setup.Step.Connect, setup.step)
+        val field = setup.password
+        field.type("manual")
         assertTrue(setup.back())
+        assertEquals("", field.text.toString())
+        assertNotSame(field, setup.password)
         assertEquals(Setup.Step.Servers, setup.step)
         assertEquals("sam", form.user.text.toString())
     }
@@ -93,6 +345,48 @@ class SetupTest {
             assertFalse(setup.connecting)
         }
         assertTrue(done.isEmpty() && host.ledger.passwords.secrets.isEmpty())
+    }
+
+    @Test fun savedServersCanBeRetriedWithoutStartingAConnection() = runTest {
+        val host = testHost()
+        val account = host.atServers()
+        host.fake.failures["serverSettings"] = "unauthorized"
+        val setup = Setup(host, host.engine, host.scope, account) { done += it }
+        assertEquals(Setup.Load.Loading, setup.load)
+        assertFalse(setup.ready)
+        runCurrent()
+        assertEquals(Setup.Load.Failed, setup.load)
+        assertNull(setup.problem)
+        assertNull(setup.confirmation)
+        assertFalse(setup.ready)
+        host.fake.failures.remove("serverSettings")
+        val before = host.fake.operations("serverSettings").size
+        setup.retryLoad()
+        assertEquals(Setup.Load.Loading, setup.load)
+        setup.retryLoad()
+        runCurrent()
+        assertEquals(before + 1, host.fake.operations("serverSettings").size)
+        assertEquals(Setup.Load.Idle, setup.load)
+        assertEquals(FASTMAIL, setup.confirmation)
+        assertTrue(setup.ready)
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+    }
+
+    @Test fun backingOutCancelsTheRetryAndIgnoresQueuedTaps() = runTest {
+        val host = testHost()
+        val account = host.atServers()
+        host.fake.failures["serverSettings"] = "invalid"
+        val setup = setup(host, account)
+        assertEquals(Setup.Load.Failed, setup.load)
+        host.fake.failures.remove("serverSettings")
+        setup.retryLoad()
+        assertFalse(setup.back())
+        setup.retryLoad(); runCurrent()
+        assertEquals(Setup.Load.Idle, setup.load)
+        assertNull(setup.problem)
+        assertNull(setup.form)
+        assertNull(setup.confirmation)
+        assertFalse(setup.ready)
     }
 
     @Test fun signingInAgainKeepsTheServersAndCanUseTheSavedPassword() = runTest {

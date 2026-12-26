@@ -7,7 +7,7 @@ struct ServerSetup: View {
     let existing: MailAccount?
     @State private var email = ""
     @State private var settings: MailServerSettings?
-    @State private var otherIncoming: (host: String, port: Int, user: String)?
+    @State private var otherIncoming: MailServerSettings.IncomingDraft?
     @State private var connected: MailAccount?
     @State private var password = ""
     @State private var reviewing = false
@@ -50,8 +50,8 @@ struct ServerSetup: View {
                 } else if let value = settings, reviewing {
                     Section {
                         Text(value.email).fontWeight(.medium).textSelection(.enabled)
-                        destination(value.provider.title, host: value.incomingHost, port: value.incomingPort, user: value.username, tls: "TLS")
-                        destination("SMTP", host: value.smtpHost, port: value.smtpPort, user: value.smtpUsername, tls: value.startTls ? "STARTTLS" : "TLS")
+                        destination(value.incomingDestination)
+                        destination(value.smtpDestination)
                     } footer: {
                         Text(value.provider == .pop3
                              ? "POP3 leaves mail on the server. Folders, read status, stars and drafts stay on this device."
@@ -115,11 +115,11 @@ struct ServerSetup: View {
         }
     }
 
-    private func destination(_ name: String, host: String, port: Int, user: String, tls: String) -> some View {
+    private func destination(_ server: MailServerSettings.Destination) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(name) · \(tls)").font(.caption).foregroundStyle(.secondary)
-            Text(verbatim: "\(host):\(port)").font(.body.monospaced()).textSelection(.enabled)
-            Text(verbatim: user).font(.callout).foregroundStyle(.secondary)
+            Text(verbatim: server.title).font(.caption).foregroundStyle(.secondary)
+            Text(verbatim: server.address).font(.body.monospaced()).textSelection(.enabled)
+            Text(verbatim: server.user).font(.callout).foregroundStyle(.secondary)
         }.fixedSize(horizontal: false, vertical: true)
     }
 
@@ -166,6 +166,10 @@ struct ServerSetup: View {
                     issue = "These settings don’t match the account. Reopen it in Settings."
                     return
                 }
+                if let problem = saved.incomingEncryptionIssue {
+                    issue = problem
+                    return
+                }
                 settings = saved
                 reviewing = true
                 focus = .password
@@ -208,6 +212,7 @@ struct ServerSetup: View {
                     model.signIn(provider)
                 } else if route.restriction == nil, let value = route.settings, value.provider.isStandard {
                     settings = value
+                    otherIncoming = value.pop3Draft(route.pop3Settings)
                     reviewing = route.provider != nil && value.setupIssue == nil
                     focus = reviewing ? .password : nil
                 } else if route.restriction == "bridge" {
@@ -279,6 +284,83 @@ struct ServerSetup: View {
 }
 
 extension MailServerSettings {
+    struct Destination: Equatable {
+        let title, address, user: String
+    }
+
+    var incomingUpgradeTitle: String { provider == .pop3 ? "STARTTLS (STLS)" : "STARTTLS" }
+
+    var incomingDestination: Destination {
+        Destination(title: "\(provider.title) · \(incomingStartTls ? incomingUpgradeTitle : "TLS")",
+                    address: "\(incomingHost):\(incomingPort)", user: username)
+    }
+
+    var smtpDestination: Destination {
+        Destination(title: "SMTP · \(startTls ? "STARTTLS" : "TLS")",
+                    address: "\(smtpHost):\(smtpPort)", user: smtpUsername)
+    }
+
+    private var defaultIncomingPort: Int {
+        if provider == .pop3 { return incomingStartTls ? 110 : 995 }
+        return incomingStartTls ? 143 : 993
+    }
+
+    private var requiresImplicitTLS: Bool { incomingPort == 993 || incomingPort == 995 }
+
+    mutating func selectIncomingStartTls(_ enabled: Bool) {
+        guard enabled != incomingStartTls else { return }
+        let standard = incomingPort == defaultIncomingPort || requiresImplicitTLS
+        incomingStartTls = enabled
+        if standard { incomingPort = defaultIncomingPort }
+    }
+
+    // Keep the two incoming forms independent. Outgoing edits are shared.
+    struct IncomingDraft {
+        let provider: MailProvider
+        let email, host, user: String
+        let port: Int
+        let startTls: Bool
+
+        init(_ value: MailServerSettings) {
+            provider = value.provider
+            email = value.email
+            host = value.incomingHost
+            user = value.username
+            port = value.incomingPort
+            startTls = value.incomingStartTls
+        }
+    }
+
+    func pop3Draft(_ candidate: MailServerSettings?) -> IncomingDraft? {
+        guard provider == .imap, let candidate, candidate.provider == .pop3,
+              candidate.email == email, candidate.setupIssue == nil else { return nil }
+        return IncomingDraft(candidate)
+    }
+
+    mutating func selectIncomingProtocol(_ next: MailProvider, restoring draft: IncomingDraft?) -> IncomingDraft {
+        let previous = IncomingDraft(self)
+        provider = next
+        if let draft, draft.provider == next, draft.email == email {
+            incomingHost = draft.host
+            incomingStartTls = draft.startTls
+            incomingPort = draft.port
+            username = draft.user
+        } else {
+            incomingHost = ""
+            incomingStartTls = false
+            incomingPort = defaultIncomingPort
+            username = email
+        }
+        return previous
+    }
+
+    var incomingEncryptionIssue: String? {
+        if incomingStartTls && requiresImplicitTLS {
+            return "Use TLS for \(provider.title) port \(incomingPort)."
+        }
+        return nil
+    }
+
     // Catch entry mistakes before asking for a password. The engine enforces provider restrictions.
     var setupIssue: String? {
         for (name, host, port, user) in [(provider.title, incomingHost, incomingPort, username),
@@ -296,6 +378,7 @@ extension MailServerSettings {
                   user.utf8.count <= 512, !user.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
             else { return "Check the \(name) username." }
         }
+        if let incomingEncryptionIssue { return incomingEncryptionIssue }
         if smtpPort == 465 && startTls { return "Use TLS for SMTP port 465." }
         if smtpPort == 587 && !startTls { return "Use STARTTLS for SMTP port 587." }
         return nil
@@ -304,37 +387,47 @@ extension MailServerSettings {
 
 private struct ServerFields: View {
     @Binding var server: MailServerSettings
-    @Binding var otherIncoming: (host: String, port: Int, user: String)?
+    @Binding var otherIncoming: MailServerSettings.IncomingDraft?
+
+    private var incomingProtocol: Binding<MailProvider> {
+        Binding(get: { server.provider }, set: { next in
+            guard next != server.provider else { return }
+            otherIncoming = server.selectIncomingProtocol(next, restoring: otherIncoming)
+        })
+    }
+
     var body: some View {
         Section {
             Text(server.email).textSelection(.enabled)
-            Picker("Incoming", selection: $server.provider) {
+            Picker("Incoming", selection: incomingProtocol) {
                 Text("IMAP").tag(MailProvider.imap)
                 Text("POP3").tag(MailProvider.pop3)
             }.pickerStyle(.segmented)
-                .onChange(of: server.provider) { _, provider in
-                    let next = otherIncoming ?? (host: "", port: provider == .pop3 ? 995 : 993, user: server.username)
-                    otherIncoming = (server.incomingHost, server.incomingPort, server.username)
-                    server.incomingHost = next.host
-                    server.incomingPort = next.port
-                    server.username = next.user
-                }
+                .accessibilityLabel("Incoming protocol")
         }
-        Section("Incoming · TLS") {
-            field("Server", $server.incomingHost)
-            port($server.incomingPort)
-            field("Username", $server.username)
+        Section("Incoming") {
+            field("Server", $server.incomingHost).accessibilityLabel("Incoming server")
+            Picker("Encryption", selection: Binding(
+                get: { server.incomingStartTls }, set: { server.selectIncomingStartTls($0) }
+            )) {
+                Text("TLS").tag(false)
+                Text(verbatim: server.incomingUpgradeTitle).tag(true)
+            }.accessibilityLabel("Incoming encryption")
+            port($server.incomingPort).accessibilityLabel("Incoming port")
+            field("Username", $server.username).accessibilityLabel("Incoming username")
         }
         Section("Outgoing · SMTP") {
-            field("Server", $server.smtpHost)
+            field("Server", $server.smtpHost).accessibilityLabel("SMTP server")
             Picker("Encryption", selection: $server.startTls) {
                 Text("TLS").tag(false)
                 Text("STARTTLS").tag(true)
-            }.onChange(of: server.startTls) { _, start in
+            }
+            .accessibilityLabel("SMTP encryption")
+            .onChange(of: server.startTls) { _, start in
                 if [465, 587].contains(server.smtpPort) { server.smtpPort = start ? 587 : 465 }
             }
-            port($server.smtpPort)
-            field("Username", $server.smtpUsername)
+            port($server.smtpPort).accessibilityLabel("SMTP port")
+            field("Username", $server.smtpUsername).accessibilityLabel("SMTP username")
         }
     }
     private func field(_ label: String, _ value: Binding<String>) -> some View {

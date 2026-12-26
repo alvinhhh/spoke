@@ -427,6 +427,37 @@ function Test-ArchiveAndUndo([switch] $Twice) {
     }
 }
 
+function Test-ServerReview {
+    Wait-Until 'the email option' $StepSeconds { $script:ui.Press('Connect by email address') }
+    Wait-Until 'the email address form' $StepSeconds { $script:ui.EnterSetupAddress() }
+    Wait-Until 'the example address' $StepSeconds {
+        $script:ui.PreviewHolds('Email address', 'sample@web.de') -and $script:ui.Press('Continue')
+    }
+    Wait-Until 'both suggested servers and an empty password' $StepSeconds {
+        $script:ui.ShowsParts($text, 'imap.web.de', '993', 'IMAP') -and
+        $script:ui.ShowsParts($text, 'smtp.web.de', '587', 'STARTTLS') -and
+        $script:ui.ShowsParts($text, 'User name', 'sample@web.de') -and $script:ui.Disabled('Connect')
+    }
+    Save-Screenshot 'server-review'
+    Wait-Until 'Edit servers' $StepSeconds { $script:ui.Press('Edit servers') }
+    Wait-Until 'the incoming and outgoing ports' $StepSeconds {
+        $script:ui.PreviewHolds('Incoming port', '993') -and $script:ui.PreviewHolds('Outgoing port', '587')
+    }
+    Save-Screenshot 'server-settings'
+    Wait-Until 'separate user names and a custom SMTP port' $StepSeconds { $script:ui.EditSetupServers() }
+    Wait-Until 'Continue after editing servers' $StepSeconds { $script:ui.Press('Continue') }
+    Wait-Until 'the edited destinations with no password' $StepSeconds {
+        $script:ui.ShowsParts($text, 'imap.web.de', '993', 'IMAP') -and
+        $script:ui.ShowsParts($text, 'smtp.web.de', '2525', 'STARTTLS') -and
+        $script:ui.ShowsParts($text, 'User name', 'sample-in') -and $script:ui.ShowsParts($text, 'User name', 'sample-out') -and
+        $script:ui.Disabled('Connect') -and $script:ui.Shows($button, 'Edit servers') -and $script:ui.Press('Cancel')
+    }
+    Wait-Until 'a return to the empty mailbox' $StepSeconds {
+        $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'Try sample inbox')
+    }
+    Write-Output 'Passed: email setup showed both destinations and allowed review without connecting.'
+}
+
 # ---- Run
 
 $work = Join-Path $env:RUNNER_TEMP ('spoke-ui-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
@@ -440,6 +471,7 @@ try {
     }
     Save-Screenshot 'first-connect'
     Write-Output 'Passed: the first-connect page is on screen.'
+    Test-ServerReview
 
     Wait-Until 'the sample inbox button' $StepSeconds { $script:ui.Press('Try sample inbox') }
     Assert-SampleInbox $StepSeconds

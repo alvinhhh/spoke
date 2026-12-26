@@ -779,6 +779,119 @@ final class AccountAccessTests: XCTestCase {
 
     // MARK: Mail servers
 
+    func testLegacyServerSettingsKeepImplicitIncomingTLSEvenOnPort143() throws {
+        let legacy = Data("""
+        {"provider":"imap","email":"ida@example.test","username":"ida","incomingHost":"imap.example.test",
+         "incomingPort":143,"smtpUsername":"send","smtpHost":"smtp.example.test","smtpPort":587,"startTls":true}
+        """.utf8)
+        let settings = try JSONDecoder().decode(MailServerSettings.self, from: legacy)
+        XCTAssertFalse(settings.incomingStartTls)
+        XCTAssertEqual(settings.incomingDestination, .init(title: "IMAP · TLS", address: "imap.example.test:143", user: "ida"))
+        XCTAssertEqual(settings.smtpDestination, .init(title: "SMTP · STARTTLS", address: "smtp.example.test:587", user: "send"))
+        let encoded = try JSONEncoder().encode(settings)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(fields["incomingStartTls"])
+        fields["incomingStartTls"] = false
+        let explicit = try JSONSerialization.data(withJSONObject: fields)
+        XCTAssertEqual(try JSONDecoder().decode(MailServerSettings.self, from: explicit), settings)
+    }
+
+    func testPopSuggestionStaysWithItsAddressAndPreservesCustomOutgoingSettings() throws {
+        var settings = server
+        var pop = server
+        pop.provider = .pop3
+        pop.incomingHost = "pop.example.test"
+        pop.incomingPort = 995
+        pop.username = "other-login"
+        let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(pop))
+        let encoded = try JSONSerialization.data(withJSONObject: ["pop3Settings": object])
+        let route = try JSONDecoder().decode(MailSettingsResult.self, from: encoded)
+        let offer = try XCTUnwrap(settings.pop3Draft(route.pop3Settings))
+        XCTAssertNil(settings.pop3Draft(server))
+        pop.email = "elsewhere@example.test"
+        XCTAssertNil(settings.pop3Draft(pop))
+        settings.smtpHost = "custom.example.test"
+        let imap = settings.selectIncomingProtocol(.pop3, restoring: offer)
+        XCTAssertEqual(settings.incomingHost, "pop.example.test")
+        XCTAssertEqual(settings.username, "other-login")
+        XCTAssertEqual(settings.smtpHost, "custom.example.test")
+        settings.email = pop.email
+        _ = settings.selectIncomingProtocol(.imap, restoring: imap)
+        XCTAssertEqual(settings.incomingHost, "")
+        XCTAssertEqual(settings.username, pop.email)
+    }
+
+    func testIncomingEncryptionFollowsProtocolAndReviewMatchesRequest() throws {
+        var settings = server
+        XCTAssertFalse(settings.incomingStartTls)
+        XCTAssertEqual(settings.incomingPort, 993)
+        settings.selectIncomingStartTls(true)
+        XCTAssertNil(settings.setupIssue)
+        XCTAssertEqual(settings.incomingDestination, .init(title: "IMAP · STARTTLS", address: "IMAP.example.test:143", user: "ida"))
+        let imap = settings.selectIncomingProtocol(.pop3, restoring: nil)
+        XCTAssertEqual(settings.incomingPort, 995)
+        XCTAssertFalse(settings.incomingStartTls)
+        XCTAssertEqual(settings.username, settings.email)
+        XCTAssertEqual(settings.incomingHost, "")
+        settings.selectIncomingStartTls(true)
+        settings.incomingHost = "pop.example.test"
+        settings.username = "receive"
+        XCTAssertNil(settings.setupIssue)
+        let encoded = try JSONEncoder().encode(settings)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(fields["incomingStartTls"] as? Bool, true)
+        XCTAssertEqual(fields["startTls"] as? Bool, false)
+        let saved = try JSONDecoder().decode(MailServerSettings.self, from: encoded)
+        XCTAssertEqual(saved, settings)
+        XCTAssertEqual(saved.incomingDestination, .init(title: "POP3 · STARTTLS (STLS)", address: "pop.example.test:110", user: "receive"))
+        XCTAssertEqual(saved.smtpDestination, .init(title: "SMTP · TLS", address: "smtp.example.test:465", user: "ida"))
+
+        settings.selectIncomingStartTls(false)
+        XCTAssertEqual(settings.incomingPort, 995)
+        let pop = settings.selectIncomingProtocol(.imap, restoring: imap)
+        XCTAssertTrue(settings.incomingStartTls)
+        XCTAssertEqual(settings.incomingPort, 143)
+        settings.selectIncomingStartTls(false)
+        XCTAssertEqual(settings, server)
+        settings.incomingPort = 4143
+        settings.selectIncomingStartTls(true)
+        XCTAssertEqual(settings.incomingPort, 4143)
+        let custom = settings.selectIncomingProtocol(.pop3, restoring: pop)
+        XCTAssertFalse(settings.incomingStartTls)
+        XCTAssertEqual(settings.incomingPort, 995)
+        settings.selectIncomingStartTls(true)
+        XCTAssertEqual(settings, saved)
+        _ = settings.selectIncomingProtocol(.imap, restoring: custom)
+        settings.selectIncomingStartTls(false)
+        XCTAssertEqual(settings.incomingPort, 4143)
+        XCTAssertEqual(settings.smtpDestination, server.smtpDestination)
+    }
+
+    func testIncomingStartTLSCannotUseImplicitTLSPorts() {
+        var settings = server
+        settings.incomingStartTls = true
+        for provider in [MailProvider.imap, .pop3] {
+            settings.provider = provider
+            for port in [993, 995] {
+                settings.incomingPort = port
+                XCTAssertEqual(settings.setupIssue, "Use TLS for \(provider.title) port \(port).")
+            }
+        }
+    }
+
+    func testChangingOnlyIncomingEncryptionBlocksSavedPasswordUse() async throws {
+        let access = try launch()
+        var settings = server
+        settings.incomingPort = 4143
+        settings.selectIncomingStartTls(true)
+        let account = try await connect(access, settings)
+        XCTAssertEqual(desk.servers[account.id]?.incomingStartTls, true)
+        desk.servers[account.id]?.incomingStartTls = false
+        let result = await code { try await access.sync(account, engine: desk) }
+        XCTAssertEqual(result, "unauthorized")
+        XCTAssertEqual(desk.requests("syncStandard"), [])
+    }
+
     func testAServerPasswordIsSentOnlyWithItsOwnRequests() async throws {
         let access = try launch()
         var pop = server

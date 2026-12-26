@@ -38,6 +38,27 @@ class SampleSmokeTest {
     }
     private suspend fun failure(action: suspend () -> Unit) = try { action(); null } catch (e: MailError) { e.code }
 
+    @Test fun serverOffersComeFromThePackagedEngineWithoutConnecting() = runBlocking {
+        val offer = engine.mailSettings("ada@web.de")
+        val imap = requireNotNull(offer.settings)
+        assertEquals(Provider.imap, imap.provider)
+        assertEquals("imap.web.de", imap.incomingHost)
+        assertFalse(imap.incomingStartTls)
+        assertTrue(imap.startTls)
+        val form = ServerForm(imap, offer.pop3Settings)
+        form.choose(Provider.pop3)
+        assertEquals(imap.copy(provider = Provider.pop3, incomingHost = "pop3.web.de", incomingPort = 995), form.settings)
+        form.choose(Provider.imap)
+        assertEquals(imap, form.settings)
+        for (email in listOf("ada@other.web.de", "ada@gmail.com", "ada@outlook.com")) {
+            val other = engine.mailSettings(email)
+            assertNull(other.pop3Settings)
+            assertTrue(other.settings?.incomingHost.isNullOrEmpty())
+            assertTrue(other.settings?.smtpHost.isNullOrEmpty())
+        }
+        assertNull(engine.mailSettings("ada@icloud.com").pop3Settings)
+    }
+
     @Test fun pagedInboxUndoAndDraftReopen() = runBlocking {
         val inbox = engine.list(limit = 2)
         assertEquals(2, inbox.rows.size)

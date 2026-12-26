@@ -393,6 +393,7 @@ public static class Connection
         Action<string> saveCredential, CancellationToken ct)
     {
         var known = (await mail.Accounts()).Select(a => a.Id).ToHashSet();
+        ct.ThrowIfCancellationRequested();
         var account = await connect();
         try
         {

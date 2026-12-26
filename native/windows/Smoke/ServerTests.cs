@@ -10,13 +10,14 @@ internal static class ServerTests
 {
     public static readonly (string Name, Func<Task> Run)[] All =
     [
-        ("server requests", Requests), ("sign-in by address", Address), ("both servers before connecting", Destinations),
+        ("server requests", Requests), ("server encryption and ports", Encryption), ("servers of each protocol", Protocols), ("sign-in by address", Address), ("both servers before connecting", Destinations),
         ("app password stays with its account", Passwords), ("server sign-in canceled or refused", Refusals), ("signing in at the servers again", Again),
-        ("sync by provider", Sync)
+        ("cancel while servers respond", LateReply), ("sync by provider", Sync)
     ];
 
     private const string Secret = "made-up app password", Email = "sam@mail.example";
     private static readonly MailServerSettings Servers = new(Provider.Imap, Email, "sam", "imap.mail.example", 993, Email, "smtp.mail.example", 587, true);
+    private static readonly MailServerSettings PopServers = Servers with { Provider = Provider.Pop3, Username = "sam-pop", IncomingHost = "pop.mail.example", IncomingPort = 995 };
     private static readonly Account Imap = Named("imap-1", "imap"), Pop = Named("pop3-1", "pop3"), Google = Named("gmail-1", "gmail");
     private static Account Named(string id, string provider) => new(id, provider, Email, "Sam", [], "", false);
 
@@ -29,22 +30,122 @@ internal static class ServerTests
             script.On(op, r => { asked.Add(r.GetRawText()); return answer(); });
         await using var mail = new Mail(script);
         answer = () => new { provider = "imap", settings = Servers, restriction = (string?)null };
-        That(await mail.MailSettings(Email) is { Provider: Provider.Imap, Restriction: null } found && found.Settings == Servers, "Settings survive the way there and back");
+        That(await mail.MailSettings(Email) is { Provider: Provider.Imap, Restriction: null } found && found.Settings == Servers && found.Pop3Settings == null,
+            "Settings survive the way there and back, and POP3 servers are optional");
         answer = () => Imap;
         await mail.ConnectStandard(Servers, Secret, null);
-        await mail.ConnectStandard(Servers with { Provider = Provider.Pop3 }, Secret, "pop3-1");
+        await mail.ConnectStandard(PopServers with { IncomingPort = 110, IncomingStartTls = true }, Secret, "pop3-1");
         answer = () => Servers;
         That(await mail.ServerSettings("imap-1") == Servers, "Stored servers");
         answer = () => new { more = true, changed = 2, incomplete = false };
         That(await mail.SyncStandard("imap-1", Secret) is { More: true, Changed: 2 }, "Same answer as sync");
-        const string rest = "\"email\":\"sam@mail.example\",\"username\":\"sam\",\"incomingHost\":\"imap.mail.example\",\"incomingPort\":993," +
-            "\"smtpUsername\":\"sam@mail.example\",\"smtpHost\":\"smtp.mail.example\",\"smtpPort\":587,\"startTls\":true},\"appPassword\":\"made-up app password\"";
+        static string Rest(string user, string host, int port, string upgrade) =>
+            "\"email\":\"sam@mail.example\",\"username\":\"" + user + "\",\"incomingHost\":\"" + host + "\",\"incomingPort\":" + port +
+            ",\"smtpUsername\":\"sam@mail.example\",\"smtpHost\":\"smtp.mail.example\",\"smtpPort\":587,\"startTls\":true," +
+            "\"incomingStartTls\":" + upgrade + "},\"appPassword\":\"made-up app password\"";
         That(asked.SequenceEqual([
             """{"op":"mailSettings","email":"sam@mail.example"}""",
-            $$"""{"op":"connectStandard","settings":{"provider":"imap",{{rest}}}""",
-            $$"""{"op":"connectStandard","settings":{"provider":"pop3",{{rest}},"expectedId":"pop3-1"}""",
+            $$"""{"op":"connectStandard","settings":{"provider":"imap",{{Rest("sam", "imap.mail.example", 993, "false")}}}""",
+            $$"""{"op":"connectStandard","settings":{"provider":"pop3",{{Rest("sam-pop", "pop.mail.example", 110, "true")}},"expectedId":"pop3-1"}""",
             """{"op":"serverSettings","accountId":"imap-1"}""",
             """{"op":"syncStandard","accountId":"imap-1","appPassword":"made-up app password","background":false}"""]), "Requests as agreed");
+    }
+
+    private static async Task Encryption()
+    {
+        var legacy = new
+        {
+            Servers.Provider, Servers.Email, Servers.Username, Servers.IncomingHost, IncomingPort = 143,
+            Servers.SmtpUsername, Servers.SmtpHost, Servers.SmtpPort, Servers.StartTls
+        };
+        var upgraded = PopServers with { IncomingPort = 110, IncomingStartTls = true, SmtpPort = 465, StartTls = false };
+        await using var mail = new Mail(new Script().On("serverSettings", r =>
+            r.GetProperty("accountId").GetString() == "legacy" ? legacy : upgraded));
+        var saved = await mail.ServerSettings("legacy");
+        That(saved == Servers with { IncomingPort = 143 } && !saved.IncomingStartTls && saved.StartTls && new ServerForm(saved).Settings == saved,
+            "Neither the old SMTP flag nor the incoming port opts in to STARTTLS");
+        That(await mail.ServerSettings("pop3-1") == upgraded && new ServerForm(upgraded).Settings == upgraded && upgraded.Problem == null,
+            "Incoming and outgoing encryption survive independently");
+
+        foreach (var (settings, port) in new[] { (Servers, 143), (PopServers, 110) })
+        {
+            var form = new ServerForm(settings);
+            form.EncryptIncoming(true);
+            That(form.Settings == settings with { IncomingPort = port, IncomingStartTls = true } && form.Settings.Problem == null, "The usual port follows incoming encryption");
+            form.EncryptIncoming(false);
+            form.EncryptOutgoing(false);
+            That(form.Settings == settings with { SmtpPort = 465, StartTls = false } && form.Settings.Problem == null, "The usual port follows outgoing encryption");
+            form.EncryptOutgoing(true);
+            That(form.Settings == settings, "And back");
+
+            var custom = settings with { IncomingPort = 9993, SmtpPort = 2587 };
+            form = new(custom);
+            form.EncryptIncoming(true);
+            form.EncryptOutgoing(false);
+            That(form.Settings == custom with { IncomingStartTls = true, StartTls = false } && form.Settings.Problem == null, "Other ports allow both kinds of encryption");
+            form.EncryptIncoming(false);
+            form.EncryptOutgoing(true);
+            That(form.Settings == custom, "And they stay in both directions");
+        }
+
+        ServerForm Typed(string incoming, string outgoing)
+        {
+            var form = new ServerForm(Servers);
+            form.Incoming = form.Incoming with { Port = incoming };
+            form.Outgoing = form.Outgoing with { Port = outgoing };
+            return form;
+        }
+        foreach (var port in new[] { "1", "65535", " 2525 " })
+            That(Typed(port, port).Settings is { Problem: null } typed && typed.IncomingPort == int.Parse(port) && typed.SmtpPort == typed.IncomingPort, $"“{port}” is a port");
+        foreach (var wrong in new[] { "", " ", "0", "65536", "-1", "+25", "2,525", "25.0", "smtp" })
+        {
+            That(Typed(wrong, "587").Settings is { Problem: "serverInvalid", PortProblem: "Enter an incoming port from 1 to 65535." }, $"“{wrong}” is no incoming port");
+            That(Typed("993", wrong).Settings is { Problem: "serverInvalid", PortProblem: "Enter an outgoing port from 1 to 65535." }, $"“{wrong}” is no outgoing port");
+        }
+        foreach (var settings in new[] { Servers, PopServers })
+            foreach (var port in new[] { 993, 995 })
+                That((settings with { IncomingPort = port, IncomingStartTls = true }).Problem == "serverInvalid" && (settings with { IncomingPort = port }).Problem == null,
+                    $"Incoming port {port} only takes TLS");
+        That((Servers with { SmtpPort = 465 }).Problem == "serverInvalid" && (Servers with { StartTls = false }).Problem == "serverInvalid",
+            "The usual outgoing ports only take their own encryption");
+    }
+
+    private static Task Protocols()
+    {
+        // Nothing is known about POP3, so its server starts empty instead of with the name of the IMAP server.
+        var custom = Servers with { IncomingPort = 9993, IncomingStartTls = true, SmtpUsername = "sender", SmtpPort = 2587 };
+        var form = new ServerForm(custom);
+        form.Provider = Provider.Pop3;
+        That(form.Incoming == new ServerEntry("", Email, "995", false) && form.Settings.Problem == "serverNames", "POP3 starts without a server");
+        That(form.Settings == custom with { Provider = Provider.Pop3, Username = Email, IncomingHost = "", IncomingPort = 995, IncomingStartTls = false },
+            "Sending stays as it is");
+        form.Incoming = new(" pop.mail.example ", " sam-pop ", "11", false);
+        form.EncryptIncoming(true);
+        form.Outgoing = form.Outgoing with { Host = "send.mail.example" };
+        form.Provider = Provider.Imap;
+        That(form.Settings == custom with { SmtpHost = "send.mail.example" }, "IMAP comes back as it was, and an outgoing change applies to both");
+        form.Incoming = form.Incoming with { Port = "" };
+        form.Provider = Provider.Pop3;
+        That(form.Settings == custom with { Provider = Provider.Pop3, Username = "sam-pop", IncomingHost = "pop.mail.example", IncomingPort = 11, SmtpHost = "send.mail.example" },
+            "So does POP3, without the spaces around it");
+        form.Provider = Provider.Imap;
+        That(form.Incoming is { Port: "", StartTls: true }, "What is unfinished also comes back");
+
+        form = new(PopServers) { Provider = Provider.Imap };
+        That(form.Incoming == new ServerEntry("", Email, "993", false), "IMAP starts without a server as well");
+
+        form = new(Servers, PopServers);
+        That(form.Settings == Servers, "Known POP3 servers do not replace IMAP");
+        form.Provider = Provider.Pop3;
+        That(form.Settings == PopServers, "They are there when POP3 is chosen");
+        foreach (var other in new[] { PopServers with { Email = "kim@mail.example" }, PopServers with { Email = "Sam@mail.example" }, PopServers with { Provider = Provider.Imap } })
+        {
+            form = new(Servers, other) { Provider = Provider.Pop3 };
+            That(form.Incoming == new ServerEntry("", Email, "995", false), "Servers of another mailbox or protocol are not suggested");
+        }
+        form = new(Servers, PopServers with { SmtpHost = "other.mail.example", SmtpUsername = "other", SmtpPort = 2525 }) { Provider = Provider.Pop3 };
+        That(form.Settings == PopServers, "A suggestion for POP3 does not change sending");
+        return Task.CompletedTask;
     }
 
     private static async Task Address()
@@ -71,6 +172,8 @@ internal static class ServerTests
         await Fails("providerSignIn", () => Find("imap", Servers, "oauth"));
         await Fails("providerSignIn", () => Find(null, null, "something new"));
         That(await Find("imap", Servers) is { Browser: false, Settings.Problem: null }, "Known servers need no typing");
+        answer = () => new { provider = "imap", settings = Servers, restriction = (string?)null, pop3Settings = PopServers };
+        That(await MailSettings.Find(mail, Email) is { Pop3Settings: { } pop } both && both.Settings == Servers && pop == PopServers, "POP3 servers come beside the IMAP servers");
         That(await Find("imap", MailServerSettings.Blank(Email)) is { Browser: false, Settings.Problem: "serverNames" }, "Unknown servers have to be entered");
         That(await Find(null) is { Browser: false, Settings: null }, "Also when the engine knows nothing at all");
     }
@@ -78,17 +181,15 @@ internal static class ServerTests
     private static Task Destinations()
     {
         var blank = MailServerSettings.Blank(Email);
-        That(blank is { Provider: Provider.Imap, IncomingHost: "", SmtpHost: "", IncomingPort: 993, SmtpPort: 465, StartTls: false, Username: Email, SmtpUsername: Email },
+        That(blank is { Provider: Provider.Imap, IncomingHost: "", SmtpHost: "", IncomingPort: 993, IncomingStartTls: false, SmtpPort: 465, StartTls: false, Username: Email, SmtpUsername: Email },
             "No server is guessed");
-        var pop = Servers.Incoming(Provider.Pop3);
-        That(pop == Servers with { Provider = Provider.Pop3, IncomingPort = 995 } && pop.Incoming(Provider.Imap) == Servers, "POP3 and back changes only the port");
-        That(Servers.Outgoing(false) == Servers with { StartTls = false, SmtpPort = 465 } && Servers.Outgoing(false).Outgoing(true) == Servers, "The other way to send");
-        var special = Servers with { IncomingPort = 9993, SmtpPort = 2587 };
-        That(special.Incoming(Provider.Imap).Outgoing(true) == special, "Ports that came with the servers stay");
-        That(Servers.IncomingText == "imap.mail.example, port 993, TLS" && Servers.OutgoingText == "smtp.mail.example, port 587, STARTTLS" &&
-            pop.IncomingText == "imap.mail.example, port 995, TLS" && Servers.Outgoing(false).OutgoingText == "smtp.mail.example, port 465, TLS",
-            "Both places are named with port and encryption");
-        That(Servers.Problem == null && pop.Problem == null, "Complete");
+        That(Servers.Destinations is [
+            ("Incoming mail: imap.mail.example, port 993, IMAP, TLS", "User name: sam"),
+            ("Outgoing mail: smtp.mail.example, port 587, SMTP, STARTTLS", "User name: sam@mail.example")], "Both places are named with port, encryption and user name");
+        That((PopServers with { IncomingPort = 110, IncomingStartTls = true, SmtpPort = 2525, StartTls = false }).Destinations is [
+            ("Incoming mail: pop.mail.example, port 110, POP3, STARTTLS", "User name: sam-pop"),
+            ("Outgoing mail: smtp.mail.example, port 2525, SMTP, TLS", "User name: sam@mail.example")], "Also for POP3 and other ports");
+        That(Servers.Problem == null && PopServers.Problem == null, "Complete");
         foreach (var wrong in new[] { "", " ", "https://mail.example", "mail.example:993", "mail example", "mail.example/inbox", "sam@mail.example" })
             That((Servers with { IncomingHost = wrong }).Problem == "serverNames" && (Servers with { SmtpHost = wrong }).Problem == "serverNames", $"“{wrong}” is no server name");
         That((Servers with { Username = " " }).Problem == "serverUsers" && (Servers with { SmtpUsername = "" }).Problem == "serverUsers", "Both servers need a user name");
@@ -164,6 +265,8 @@ internal static class ServerTests
         var host = new Host();
         await Fails("serverNames", () => host.SignIn(vault, MailServerSettings.Blank(Email)));
         await Fails("serverUsers", () => host.SignIn(vault, Servers with { Username = "" }));
+        await Fails("serverInvalid", () => host.SignIn(vault, Servers with { IncomingStartTls = true }));
+        await Fails("serverInvalid", () => host.SignIn(vault, PopServers with { IncomingStartTls = true }));
         await Fails("serverPassword", () => host.SignIn(vault, password: " "));
         That(host.Engine.Calls.Length == 0, "Nothing connects before both servers and the password are there");
 
@@ -192,6 +295,42 @@ internal static class ServerTests
         host.Connects = () => Google;
         await Fails("wrongAccount", () => host.SignIn(vault));
         That(host.Stored.Count == 0 && Directory.GetFiles(root).Length == 0, "An answer about another provider is taken back");
+    });
+
+    private static Task LateReply() => WithVault(async (root, vault) =>
+    {
+        foreach (var (op, existing) in new[] { ("accounts", false), ("connectStandard", false), ("connectStandard", true) })
+        {
+            var host = new Host();
+            if (existing) await host.SignIn(vault);
+            host.Engine.Clear();
+            using var stop = new CancellationTokenSource();
+            using var release = new ManualResetEventSlim();
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            host.Engine.Before = action =>
+            {
+                if (action != op) return;
+                entered.TrySetResult();
+                That(release.Wait(TimeSpan.FromSeconds(20)), "Delayed sign-in released");
+            };
+            var request = host.SignIn(vault, password: "replacement", expected: existing ? Imap.Id : null, ct: stop.Token);
+            try
+            {
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                stop.Cancel();
+                That(!request.IsCompleted, "Dismissal waits for the in-flight operation");
+            }
+            finally { release.Set(); }
+            await Canceled(request);
+            if (op == "accounts") That(host.Engine.Count("connectStandard") == 0, "Canceled before sending the password");
+            if (existing)
+            {
+                That(host.Removed.Count == 0 && host.Stored.Count == 1 && await Connection.AppPassword(vault, Imap, default) == Secret,
+                    "A late response cannot replace an existing password");
+                vault.Forget(Imap.Id);
+            }
+            else That(host.Stored.Count == 0 && Directory.GetFiles(root).Length == 0, "No account or password left after dismissal");
+        }
     });
 
     private static Task Again() => WithVault(async (root, vault) =>
@@ -223,7 +362,7 @@ internal static class ServerTests
         That(await Connection.AppPassword(vault, Imap, default) == "newer" && host.Stored.Count == 1, "A new password replaces the old one");
 
         host.Connects = () => Pop;
-        await Fails("wrongAccount", () => host.SignIn(vault, Servers.Incoming(Provider.Pop3), "newer", "imap-1"));
+        await Fails("wrongAccount", () => host.SignIn(vault, PopServers, "newer", "imap-1"));
         That(host.Removed is ["pop3-1"] && host.Stored is [{ Id: "imap-1" }] && await Connection.AppPassword(vault, Imap, default) == "newer" &&
             Directory.GetFiles(root).Length == 1, "Another mailbox does not take its place");
     });

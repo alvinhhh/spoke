@@ -3,6 +3,7 @@ package org.spoke.mail
 import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Parcel
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -674,15 +675,98 @@ class ScreenTest {
         assertEquals(listOf("abcd-efgh"), host.ledger.passwords.secrets.values.toList())
     }
 
+    @Test fun incomingEncryptionIsNamedSeparatelyAndShownWithItsProtocolOnReview() {
+        fun pane(title: String) = rule.onNode(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, title)).assertExists()
+        start { settings = Settings(sample = false) }
+        tap("Add other account")
+        pane("Email address")
+        input("Email address").onFirst().performTextInput("sam@fastmail.com")
+        tap("Continue"); tap("Edit servers")
+        pane("Mail servers")
+        rule.onNode(hasText("Incoming encryption") and hasText("TLS") and hasClickAction()).performScrollTo().performClick()
+        tap("STARTTLS")
+        rule.onNode(hasText("Outgoing encryption") and hasText("TLS") and hasClickAction()).performScrollTo().assertIsDisplayed()
+        tap("Continue")
+        rule.onNode(hasText("Incoming mail") and hasText("IMAP, port 143, STARTTLS")).assertIsDisplayed()
+        rule.onNode(hasText("Outgoing mail") and hasText("SMTP, port 465, TLS")).assertIsDisplayed()
+        tap("Edit servers"); tap("Incoming protocol"); tap("POP3")
+        rule.onNode(hasText("Continue") and hasClickAction()).assertIsNotEnabled()
+        val hint = rule.onNodeWithText("Enter your provider’s POP3 server.", useUnmergedTree = true)
+        hint.assertIsDisplayed().assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        input("Incoming server").onFirst().performTextInput("download.example")
+        hint.assertDoesNotExist()
+        rule.onNode(hasText("Incoming encryption") and hasText("TLS") and hasClickAction()).performScrollTo().performClick()
+        tap("STARTTLS (STLS)")
+        tap("Continue")
+        pane("Confirm mail servers")
+        shown("download.example")
+        rule.onNode(hasText("Incoming mail") and hasText("POP3, port 110, STARTTLS (STLS)")).assertIsDisplayed()
+        back()
+        pane("Mail servers")
+        input("Incoming server").onFirst().assertTextContains("download.example")
+        tap("Continue")
+        rule.onNode(hasText("Incoming mail") and hasText("POP3, port 110, STARTTLS (STLS)")).assertIsDisplayed()
+        assertTrue(fake.operations("connectStandard").isEmpty())
+    }
+
+    @Test fun serverHintsDistinguishMissingHostsAndInvalidPorts() {
+        start { settings = Settings(sample = false) }
+        tap("Add other account")
+        input("Email address").onFirst().performTextInput("sam@studio.example")
+        tap("Continue")
+        rule.onNodeWithText("Enter your provider’s", substring = true, useUnmergedTree = true).assertDoesNotExist()
+        input("Incoming server").onFirst().performTextInput("imap.studio.example")
+        rule.onNodeWithText("Enter your provider’s SMTP server.", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        input("Outgoing server").onFirst().performTextInput("smtp.studio.example")
+        val issue = rule.onNodeWithText("Enter a port from 1 to 65535.", useUnmergedTree = true)
+        for ((label, invalid, valid) in listOf(Triple("Incoming port", "0", "993"), Triple("Outgoing port", "65536", "465"))) {
+            val field = input(label).onFirst()
+            field.performScrollTo().performTextReplacement(invalid)
+            issue.performScrollTo().assertIsDisplayed()
+            rule.onNode(hasText("Continue") and hasClickAction()).assertIsNotEnabled()
+            field.performTextReplacement(valid)
+            issue.assertDoesNotExist()
+            rule.onNode(hasText("Continue") and hasClickAction()).assertIsEnabled()
+        }
+    }
+
+    @Test fun editingServersOrChangingAddressRequiresANewPassword() {
+        start { settings = Settings(sample = false) }
+        tap("Add other account")
+        input("Email address").onFirst().performTextInput("sam@fastmail.com")
+        tap("Continue")
+        input("App password").onFirst().performTextInput("first")
+        touch("Show app password")
+        rule.onNode(hasContentDescription("Hide app password") and hasClickAction()).assertExists()
+        tap("Edit servers")
+        for (direction in listOf("Incoming", "Outgoing")) {
+            for (name in listOf("server", "port", "user name")) {
+                input("$direction $name").assertCountEquals(1)
+            }
+        }
+        tap("Continue")
+        rule.onNode(hasContentDescription("Show app password") and hasClickAction()).assertExists()
+        rule.onNode(hasText("Connect") and hasClickAction()).assertIsNotEnabled()
+        input("App password").onFirst().performTextInput("second")
+        back()
+        input("Incoming server").assertCountEquals(1)
+        back()
+        input("Email address").onFirst().performTextReplacement("other@icloud.com")
+        tap("Continue")
+        shown("imap.mail.me.com")
+        rule.onNode(hasText("Connect") and hasClickAction()).assertIsNotEnabled()
+        assertTrue(fake.operations("connectStandard").isEmpty())
+    }
+
     @Test fun unknownMailServersAreTypedInAndConfirmed() {
         start { settings = Settings(sample = false) }
         tap("Add other account")
         input("Email address").onFirst().performTextInput("sam@studio.example")
         tap("Continue")
         shown("Spoke does not know the servers for this address.")
-        tap("Type"); tap("POP3")
-        input("Server")[0].performTextInput("pop.studio.example")
-        input("Server")[1].performScrollTo().performTextInput("smtp.studio.example")
+        tap("Incoming protocol"); tap("POP3")
+        input("Incoming server").onFirst().performTextInput("pop.studio.example")
+        input("Outgoing server").onFirst().performScrollTo().performTextInput("smtp.studio.example")
         tap("Continue")
         for (text in listOf("pop.studio.example", "POP3, port 995, TLS", "smtp.studio.example", "SMTP, port 465, TLS")) shown(text)
         rule.onNodeWithText("Drafts, archiving, labels and other changes stay on this device.").performScrollTo().assertIsDisplayed()
@@ -706,6 +790,21 @@ class ScreenTest {
         assertEquals("sam@gmail.com", host.google.asked)
         assertEquals("home", fake.accounts.single().id)
         assertTrue(fake.operations("connectStandard").isEmpty())
+    }
+
+    @Test fun failedServerSettingsLoadOffersARetryBeforeAskingForAPassword() {
+        start { atServers(); settings = Settings(sample = false); fake.accepted = "new one" }
+        fake.failures["serverSettings"] = "unauthorized"
+        tap("Sign in again")
+        shown("Couldn’t load saved server settings.")
+        rule.onNode(hasText("Connect") and hasClickAction()).assertDoesNotExist()
+        input("App password").assertCountEquals(0)
+        fake.failures.remove("serverSettings")
+        tap("Try again")
+        shown("imap.fastmail.com"); shown("smtp.fastmail.com")
+        rule.onNodeWithText("Try again").assertDoesNotExist()
+        input("App password").assertCountEquals(1)
+        rule.onNode(hasText("Connect") and hasClickAction()).assertIsEnabled()
     }
 
     @Test fun refusedAppPasswordLeadsStraightToTheFieldForANewOne() {
@@ -787,17 +886,24 @@ class ScreenTest {
         rule.onNode(hasText("Settings") and isHeading()).assertIsDisplayed()
     }
 
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
     @Test fun setupStaysUsableAtTheLargestTextSize() {
         RuntimeEnvironment.setFontScale(2f)
         start { settings = Settings(sample = false) }
         tap("Add other account"); check("address")
         input("Email address").onFirst().performTextInput("sam@studio.example")
         tap("Continue"); check("servers")
-        input("Server")[0].performScrollTo().performTextInput("imap.studio.example")
-        input("Server")[1].performScrollTo().performTextInput("smtp.studio.example")
+        input("Incoming server").onFirst().performScrollTo().performTextInput("imap.studio.example")
+        input("Outgoing server").onFirst().performScrollTo().performTextInput("smtp.studio.example")
         tap("Continue"); check("connect")
-        shown("imap.studio.example")
-        rule.onNodeWithText("smtp.studio.example").performScrollTo().assertIsDisplayed()
+        for (detail in listOf("imap.studio.example", "IMAP, port 993, TLS", "smtp.studio.example", "SMTP, port 465, TLS")) {
+            val layouts = mutableListOf<TextLayoutResult>()
+            rule.onNodeWithText(detail, useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            val layout = layouts.single()
+            assertFalse("$detail overflowed ${layout.size} on ${layout.lineCount} lines " +
+                "(width=${layout.didOverflowWidth}, height=${layout.didOverflowHeight})", layout.hasVisualOverflow)
+        }
         input("App password").onFirst().performScrollTo().assertIsDisplayed()
         rule.onNode(hasText("Edit servers") and hasClickAction()).assertIsDisplayed()
         rule.onNode(hasText("Connect") and hasClickAction()).assertIsDisplayed()

@@ -11,7 +11,7 @@ For help or a reproducible bug, [search existing issues](https://github.com/alvi
 ## Sign-in
 
 - The development build has no Google or Microsoft registration. If a provider is unavailable, pick **Try sample inbox**. The project owner handles [provider registration](registration.md). People using an official build should never need a developer console.
-- For other services, check that the provider supports IMAP or POP3 over TLS and permits SMTP submission. Use the exact server names and ports supplied by the provider. Use an app password if required. Stop on certificate errors.
+- For other services, check that the provider supports IMAP or POP3 over TLS and permits SMTP submission. Check both [server names, ports and encryption settings](mail-servers.md) against the provider’s instructions. Use an app password if required. Stop on certificate errors.
 - An organization can restrict sign-in or require an administrator. Review any prompt from the provider with your administrator. Do not give support an authorization link, a password or a one-time code.
 
 ## Missing mail

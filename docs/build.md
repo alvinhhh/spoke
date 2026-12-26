@@ -24,7 +24,7 @@ On a desktop, try these shortcuts from the inbox.
 
 1. Press J and K to navigate, E to archive and Z to undo. Open commands with Command+K on Mac or Ctrl+K on Windows.
 2. Press / to search all accounts for `filing renewal`. The newsletter still appears. Clear the search and return to the inbox.
-3. Open **Revised quote for the print run** and press R. Check the Work address. On Mac, type below the message or press Shift+Command+E to expand or collapse the editor.
+3. Search for `800`. Open **Revised quote for the print run** and find the matching price above the USD 650 correction. On Mac, press Option+Command+Down to jump to the latest message. Press R and check the Work address. On Mac, type below the message or press Shift+Command+E to expand or collapse the editor.
 4. Choose **Show original** (Shift+Command+O on Mac, Ctrl+Shift+O on Windows) to check the price or save `print-quote.txt`. Saving the file leaves it out of the reply. **Review conversation** on Mac and **Show conversation** on Windows show earlier messages on this device.
 5. Close the saved reply. The thread shows **Draft**. Press R again to continue. If you changed recipients, choose whether to keep that draft or start another reply.
 6. Schedule a sample reply and press R again. Choose **Open Outbox** to find and cancel it.
@@ -32,7 +32,7 @@ On a desktop, try these shortcuts from the inbox.
 
 ## Connect a mailbox
 
-Use the ordinary development build to connect a compatible IMAP or POP3 mailbox. On Mac, after building the Rust library, run `scripts/build-apple.sh macos Release` and open `target/apple-Release/Build/Products/Release/Spoke.app`. Choose **Open saved mail** and **Add IMAP or POP3 account**. Use an app password and check the incoming and outgoing server names against your provider’s instructions. Both connections require TLS. See [sign-in help](support.md#sign-in) and the [verification matrix](verification.md) before connecting.
+Use the ordinary development build to connect a compatible IMAP or POP3 mailbox. On Mac, after building the Rust library, run `scripts/build-apple.sh macos Release` and open `target/apple-Release/Build/Products/Release/Spoke.app`. Choose **Open saved mail** and **Add IMAP or POP3 account**. Use an app password and check the incoming and outgoing server names against your provider’s instructions. Both connections require TLS. See [server suggestions and custom ports](mail-servers.md), [sign-in help](support.md#sign-in) and the [verification matrix](verification.md) before connecting.
 
 Gmail and Outlook use Google or Microsoft sign-in. The project still needs [provider registrations](registration.md). The manual form rejects those providers’ servers.
 

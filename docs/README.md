@@ -5,6 +5,7 @@
 ## Using Spoke
 
 - [Try both sample accounts](build.md#sample-walkthrough)
+- [IMAP, POP3 and SMTP settings](mail-servers.md)
 - [Automatic labels and sender cleanup](rules.md)
 - [Reusable snippets](snippets.md)
 - [Reminders and background delivery](notifications.md)

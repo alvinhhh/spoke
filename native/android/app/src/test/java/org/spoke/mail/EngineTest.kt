@@ -149,6 +149,13 @@ class EngineTest {
             """{"op":"connectStandard","settings":$known,"appPassword":"secret","expectedId":"imap-1"}""",
             """{"op":"serverSettings","accountId":"imap-1"}""",
             """{"op":"syncStandard","accountId":"imap-1","appPassword":"secret","background":false}""").map(Json::parseToJsonElement), requests)
+        val upgraded = servers.copy(incomingPort = 143, incomingStartTls = true, smtpPort = 465, startTls = false)
+        engine.connectStandard(upgraded, "secret")
+        val sent = requests.last().getValue("settings").jsonObject
+        assertEquals(JsonPrimitive(true), sent["incomingStartTls"])
+        assertEquals(JsonPrimitive(false), sent["startTls"])
+        assertEquals(JsonPrimitive(143), sent["incomingPort"])
+        assertEquals(upgraded, Json.decodeFromJsonElement(MailServerSettings.serializer(), sent))
         for ((id, provider) in listOf("imap-2" to "imap", "imap-1" to "pop3", "imap-1" to "gmail")) {
             connected = account(id, provider)
             try { engine.connectStandard(servers, "secret", "imap-1"); fail() } catch (e: MailError) { assertEquals("wrongAccount", e.code) }

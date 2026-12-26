@@ -2,7 +2,6 @@ package org.spoke.mail
 
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.InputTransformation
@@ -20,51 +19,77 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+private fun TextFieldState.number() = text.toString().toIntOrNull()?.takeIf { it in 1..65535 }
+
 /** Mail servers while someone edits them. */
-internal class ServerForm(initial: MailServerSettings) {
+internal class ServerForm(initial: MailServerSettings, pop3Settings: MailServerSettings? = null) {
     private val email = initial.email
-    var provider by mutableStateOf(initial.provider); private set
-    val host = TextFieldState(initial.incomingHost)
-    val port = TextFieldState(initial.incomingPort.toString())
-    val user = TextFieldState(initial.username)
+    private class Incoming(val provider: Provider, email: String, settings: MailServerSettings?) {
+        val host = TextFieldState(settings?.incomingHost.orEmpty())
+        val port = TextFieldState((settings?.incomingPort ?: if (provider == Provider.pop3) 995 else 993).toString())
+        val user = TextFieldState(settings?.username ?: email)
+        var upgrade by mutableStateOf(settings?.incomingStartTls ?: false)
+    }
+    private val imap = Incoming(Provider.imap, email, initial.takeIf { it.provider == Provider.imap })
+    private val pop3 = Incoming(Provider.pop3, email, initial.takeIf { it.provider == Provider.pop3 }
+        ?: pop3Settings?.takeIf { it.provider == Provider.pop3 && it.email == email })
+    private var incoming by mutableStateOf(if (initial.provider == Provider.pop3) pop3 else imap)
+    val provider get() = incoming.provider
+    val host get() = incoming.host
+    val port get() = incoming.port
+    val user get() = incoming.user
+    fun choose(next: Provider) { incoming = if (next == Provider.pop3) pop3 else imap }
+
     val smtpHost = TextFieldState(initial.smtpHost)
     val smtpPort = TextFieldState(initial.smtpPort.toString())
     val smtpUser = TextFieldState(initial.smtpUsername)
-    private var chosen by mutableStateOf(initial.startTls)
+    private var chosenSmtp by mutableStateOf(initial.startTls)
 
     private fun TextFieldState.value() = text.trim().toString()
-    private fun TextFieldState.number() = text.toString().toIntOrNull()?.takeIf { it in 1..65535 }
-    private fun usual(provider: Provider) = if (provider == Provider.pop3) 995 else 993
 
-    /** The two usual ports each stand for one kind of encryption. Any other port allows both. */
-    val startTls get() = when (smtpPort.number()) { 465 -> false; 587 -> true; else -> chosen }
-    fun encrypt(startTls: Boolean) {
-        chosen = startTls
-        if (smtpPort.number() in setOf(null, 465, 587)) smtpPort.setTextAndPlaceCursorAtEnd(if (startTls) "587" else "465")
+    /** Only an explicit selection enables an upgrade, even on port 143 or 110. */
+    val incomingStartTls get() = incoming.upgrade && port.number() !in setOf(993, 995)
+    private val Provider.upgradePort get() = if (this == Provider.pop3) 110 else 143
+    private val Provider.tlsPort get() = if (this == Provider.pop3) 995 else 993
+
+    fun encryptIncoming(startTls: Boolean) {
+        if (port.number() in setOf(null, 993, 995, provider.upgradePort)) {
+            val standard = if (startTls) provider.upgradePort else provider.tlsPort
+            port.setTextAndPlaceCursorAtEnd(standard.toString())
+        }
+        incoming.upgrade = startTls
     }
-    fun choose(next: Provider) {
-        if (port.number() in setOf(null, usual(provider))) port.setTextAndPlaceCursorAtEnd("${usual(next)}")
-        provider = next
+
+    /** The two usual SMTP ports each stand for one kind of encryption. Any other port allows both. */
+    val startTls get() = when (smtpPort.number()) { 465 -> false; 587 -> true; else -> chosenSmtp }
+    fun encrypt(startTls: Boolean) {
+        chosenSmtp = startTls
+        if (smtpPort.number() in setOf(null, 465, 587)) smtpPort.setTextAndPlaceCursorAtEnd(if (startTls) "587" else "465")
     }
 
     /** Null while something is missing. The engine checks the rest before it connects. */
     val settings: MailServerSettings? get() {
         if (listOf(host, user, smtpHost, smtpUser).any { it.text.isBlank() }) return null
         return MailServerSettings(provider, email, user.value(), host.value().lowercase(), port.number() ?: return null,
-            smtpUser.value(), smtpHost.value().lowercase(), smtpPort.number() ?: return null, startTls)
+            smtpUser.value(), smtpHost.value().lowercase(), smtpPort.number() ?: return null,
+            startTls = startTls, incomingStartTls = incomingStartTls)
     }
 }
 
@@ -77,12 +102,17 @@ internal class Setup(
     val expected: Account? = null, private val done: suspend (Account) -> Unit,
 ) {
     enum class Step { Address, Servers, Connect }
+    enum class Load { Idle, Loading, Failed }
+    var load by mutableStateOf(Load.Idle); private set
     var step by mutableStateOf(if (expected == null) Step.Address else Step.Connect); private set
     val address = TextFieldState()
-    val password = TextFieldState()
+    var password by mutableStateOf(TextFieldState()); private set
+    var confirmation by mutableStateOf<MailServerSettings?>(null); private set
+    private var formAddress by mutableStateOf<String?>(null)
     var form by mutableStateOf<ServerForm?>(null); private set
-    /** Whether the servers were known, so that nobody had to type them. */
+    /** Whether the address lookup supplied server defaults. */
     var known by mutableStateOf(false); private set
+    private var visitedServers = false
     private var found by mutableStateOf<Pair<String, MailSettings>?>(null)
     /** Where the address leads if not to mail servers. Editing the address asks again. */
     val route get() = found?.takeIf { it.first == typed }?.second
@@ -92,59 +122,142 @@ internal class Setup(
     var problem by mutableStateOf<String?>(null); private set
     private var job: Job? = null
 
-    init {
-        if (expected != null) work { form = ServerForm(engine.serverSettings(expected.id)) }
+    init { if (expected != null) loadServers(expected) }
+
+    fun retryLoad() {
+        if (expected != null && load == Load.Failed) loadServers(expected)
     }
 
-    private fun work(action: suspend () -> Unit) {
+    private fun loadServers(account: Account) {
+        load = Load.Loading
+        work {
+            val saved = engine.serverSettings(account.id)
+            if (!current()) return@work
+            form = ServerForm(saved)
+            confirm()
+            load = if (confirmation == null) Load.Failed else Load.Idle
+        }
+    }
+
+    // Each job owns one attempt, even when a retry uses the same address or account.
+    private fun CoroutineScope.current() = isActive && coroutineContext[Job] === job
+
+    private fun work(lookup: String? = null, action: suspend CoroutineScope.() -> Unit) {
+        job?.cancel()
         problem = null
-        job = scope.launch {
+        val next = scope.launch(start = CoroutineStart.LAZY) {
             try { action() }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { problem = e.connecting().code }
+            catch (e: Exception) {
+                if (!current()) return@launch
+                if (load == Load.Loading) load = Load.Failed
+                else if (lookup == null || (step == Step.Address && lookup == typed)) problem = e.connecting().code
+            }
         }
+        job = next
+        next.start()
+    }
+
+    private fun discardForm() {
+        form = null
+        formAddress = null
+        visitedServers = false
+        known = false
     }
 
     /** Looks up the servers for the address. This happens on the device. */
     fun find() {
+        if (step != Step.Address || expected != null) return
         val email = typed
-        work {
+        found = null
+        if (visitedServers && formAddress == email) {
+            problem = null
+            step = Step.Servers
+            return
+        }
+        discardForm()
+        work(lookup = email) {
             val answer = try { engine.mailSettings(email) } catch (e: MailError) { throw if (e.code == "invalid") MailError("email") else e }
+            if (!current() || step != Step.Address || email != typed) return@work
             val settings = answer.settings
             if (settings == null) { found = email to answer; return@work }
-            form = ServerForm(settings)
+            formAddress = email
+            form = ServerForm(settings, answer.pop3Settings)
             known = answer.provider != null
-            step = if (known) Step.Connect else Step.Servers
+            step = Step.Servers
+            if (known) confirm()
+            visitedServers = step == Step.Servers
         }
     }
-    fun edit() { problem = null; step = Step.Servers }
-    fun review() { if (form?.settings != null) { problem = null; step = Step.Connect } }
 
-    val ready get() = form?.settings != null && (password.text.isNotBlank() || expected != null)
-    /** Sends the app password to exactly the servers on screen. */
-    fun connect() {
+    private fun clearConfirmation() {
+        confirmation = null
+        password.setTextAndPlaceCursorAtEnd("")
+        password = TextFieldState()
+    }
+
+    private fun confirm() {
         val servers = form?.settings ?: return
-        if (connecting || !ready) return
+        if (expected == null && formAddress != typed) return
+        clearConfirmation()
+        confirmation = servers
+        problem = null
+        step = Step.Connect
+    }
+
+    fun edit() {
+        if (step != Step.Connect || connecting || expected != null) return
+        clearConfirmation()
+        problem = null
+        visitedServers = true
+        step = Step.Servers
+    }
+    fun review() { if (step == Step.Servers) confirm() }
+
+    private fun confirmed(field: TextFieldState): MailServerSettings? {
+        if (step != Step.Connect || field !== password || (expected == null && formAddress != typed)) return null
+        if (expected == null && field.text.isBlank()) return null
+        return confirmation?.takeIf { it == form?.settings }
+    }
+
+    val ready get() = !connecting && confirmed(password) != null
+    /** A queued tap must still belong to the confirmation that displayed these servers. */
+    fun connect(field: TextFieldState = password) {
+        if (connecting) return
+        val servers = confirmed(field) ?: return
         connecting = true
         work {
             try {
+                if (confirmed(field) != servers) return@work
                 // Copying often adds a space or a line break, which is never part of an app password.
-                val account = host.auth.connect(engine, servers, password.text.trim().toString().ifEmpty { null }, expected)
+                val account = host.auth.connect(engine, servers, field.text.trim().toString().ifEmpty { null }, expected)
+                if (!current()) return@work
+                clearConfirmation()
                 done(account)
-            } finally { connecting = false }
+            } finally { if (coroutineContext[Job] == job) connecting = false }
         }
     }
-    fun stop() { job?.cancel() }
+    fun stop() {
+        val previous = job
+        job = null
+        previous?.cancel()
+        load = Load.Idle
+        connecting = false
+    }
 
     /** Returns false when there is no step before this one. */
     fun back(): Boolean {
         problem = null
-        when {
-            connecting -> stop()
-            step == Step.Servers -> step = Step.Address
-            step == Step.Connect && expected == null -> step = if (known) Step.Address else Step.Servers
-            else -> { stop(); return false }
-        }
+        val cancelling = connecting
+        stop()
+        if (cancelling) return true
+        if (step == Step.Connect) {
+            clearConfirmation()
+            if (expected != null) return false
+            if (visitedServers) { step = Step.Servers; return true }
+            discardForm()
+        } else if (step == Step.Address) return false
+        step = Step.Address
         return true
     }
 }
@@ -166,9 +279,14 @@ internal fun Throwable.connecting() = MailError(when (code) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun SetupPage(vm: Mailbox, setup: Setup, messages: SnackbarHostState, modifier: Modifier = Modifier) {
     val scroll = key(setup.step) { rememberScrollState() }
+    val pane = when (setup.step) {
+        Setup.Step.Address -> "Email address"
+        Setup.Step.Servers -> "Mail servers"
+        Setup.Step.Connect -> "Confirm mail servers"
+    }
     // A problem appears next to the button that led to it.
     LaunchedEffect(setup.problem) { if (setup.problem != null) scroll.animateScrollTo(scroll.maxValue) }
-    Scaffold(modifier.imePadding(), topBar = {
+    Scaffold(modifier.imePadding().semantics { paneTitle = pane }, topBar = {
         Bar(scroll.canScrollBackward) {
             TopAppBar(title = { Text(if (setup.expected == null) "Add account" else "Sign in again", Modifier.semantics { heading() }) }, navigationIcon = {
                 Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = vm::back)
@@ -180,7 +298,11 @@ internal fun Throwable.connecting() = MailError(when (code) {
             when (setup.step) {
                 Setup.Step.Address -> AddressStep(vm, setup)
                 Setup.Step.Servers -> if (form != null) ServersStep(form, setup.known)
-                Setup.Step.Connect -> form?.settings?.let { ConnectStep(setup, it) }
+                Setup.Step.Connect -> when (setup.load) {
+                    Setup.Load.Loading -> Note("Loading server settings…", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    Setup.Load.Failed -> Problem("Couldn’t load saved server settings.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    Setup.Load.Idle -> setup.confirmation?.let { ConnectStep(setup, it) }
+                }
             }
             setup.problem?.let { Problem(MailError(it).description, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
         }
@@ -189,12 +311,16 @@ internal fun Throwable.connecting() = MailError(when (code) {
 
 /** One filled button: the next step. */
 @Composable private fun SetupActions(vm: Mailbox, setup: Setup) {
+    if (setup.load == Setup.Load.Loading) return
     val activity = LocalActivity.current
     val edge = Modifier.padding(horizontal = Edge - 12.dp)
     val editable = setup.step == Setup.Step.Connect && setup.expected == null
     ActionBar(if (editable || setup.connecting) Arrangement.SpaceBetween else Arrangement.End) {
-        if (setup.connecting) {
-            Text("Connecting…", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodyMedium)
+        if (setup.load == Setup.Load.Failed) {
+            MainButton("Try again", edge, true, setup::retryLoad)
+        } else if (setup.connecting) {
+            Text("Connecting…", Modifier.padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = setup::stop) { Text("Cancel") }
         } else {
             if (editable) TextButton(onClick = setup::edit) { Text("Edit servers") }
@@ -204,7 +330,10 @@ internal fun Throwable.connecting() = MailError(when (code) {
                     vm.signIn(activity!!, provider, address = setup.address.text.trim().toString())
                 } else MainButton("Continue", edge, setup.address.text.isNotBlank() && setup.route == null, setup::find)
                 Setup.Step.Servers -> MainButton("Continue", edge, setup.form?.settings != null, setup::review)
-                Setup.Step.Connect -> MainButton("Connect", edge, setup.ready, setup::connect)
+                Setup.Step.Connect -> {
+                    val field = setup.password
+                    MainButton("Connect", edge, setup.ready) { setup.connect(field) }
+                }
             }
         }
     }
@@ -234,49 +363,69 @@ private fun MailSettings.explanation(available: Boolean) = when {
 }
 
 @Composable private fun Input(state: TextFieldState, label: String, type: KeyboardType, modifier: Modifier = Modifier,
-                              action: ImeAction = ImeAction.Next, digits: Boolean = false, perform: (() -> Unit)? = null) =
-    OutlinedTextField(state, modifier, label = { Text(label) }, lineLimits = TextFieldLineLimits.SingleLine,
+                              action: ImeAction = ImeAction.Next, digits: Boolean = false, hint: String? = null, perform: (() -> Unit)? = null) {
+    val issue = if (digits && state.number() == null) "Enter a port from 1 to 65535." else null
+    val support = issue ?: hint
+    OutlinedTextField(state, modifier.semantics { if (issue != null) error(issue) },
+        label = { Text(label) }, lineLimits = TextFieldLineLimits.SingleLine, isError = issue != null,
+        supportingText = if (support == null) null else { { Text(support, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } },
         inputTransformation = if (!digits) InputTransformation.maxLength(512)
             else InputTransformation.maxLength(5).then { if (asCharSequence().any { it !in '0'..'9' }) revertAllChanges() },
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = type, imeAction = action),
         onKeyboardAction = perform?.let { { _ -> it() } })
+}
 
 @Composable private fun ServersStep(form: ServerForm, known: Boolean) {
     var typing by remember { mutableStateOf(false) }
-    var encrypting by remember { mutableStateOf(false) }
     if (!known) Note("Spoke does not know the servers for this address. Your provider lists them in its help pages.", Modifier.padding(bottom = 16.dp))
     Heading("Incoming mail")
-    Line("Type", detail = form.provider.protocol, inset = 0.dp) { typing = true }
-    Server(form.host, form.port, form.user, ImeAction.Next)
+    Line("Incoming protocol", detail = form.provider.protocol, inset = 0.dp) { typing = true }
+    val showHints = known || form.provider == Provider.pop3 || form.host.text.isNotBlank() || form.smtpHost.text.isNotBlank()
+    key(form.provider) { Server("Incoming", form.host, form.port, form.user, ImeAction.Next, if (showHints) form.provider.protocol else null) }
+    EncryptionChoice("Incoming encryption", form.incomingStartTls, form.provider, form::encryptIncoming)
     Heading("Outgoing mail", Modifier.padding(top = 24.dp, bottom = 4.dp))
-    Server(form.smtpHost, form.smtpPort, form.smtpUser, ImeAction.Done)
-    Line("Encryption", detail = encryption(form.startTls), inset = 0.dp) { encrypting = true }
-    if (typing) Choice("Type", listOf(Provider.imap, Provider.pop3).map { it to it.protocol }, form.provider,
+    Server("Outgoing", form.smtpHost, form.smtpPort, form.smtpUser, ImeAction.Done, if (showHints) "SMTP" else null)
+    EncryptionChoice("Outgoing encryption", form.startTls, choose = form::encrypt)
+    if (typing) Choice("Incoming protocol", listOf(Provider.imap, Provider.pop3).map { it to it.protocol }, form.provider,
         "IMAP keeps this device and the server in step. POP3 only downloads mail.", { typing = false }, form::choose)
-    if (encrypting) Choice("Encryption", listOf(false, true).map { it to encryption(it) }, form.startTls, dismiss = { encrypting = false }, choose = form::encrypt)
 }
 private val Provider.protocol get() = if (this == Provider.pop3) "POP3" else "IMAP"
-private fun encryption(startTls: Boolean) = if (startTls) "STARTTLS" else "TLS"
+private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
+    !startTls -> "TLS"
+    incoming == Provider.pop3 -> "STARTTLS (STLS)"
+    else -> "STARTTLS"
+}
 
-@Composable private fun Server(host: TextFieldState, port: TextFieldState, user: TextFieldState, last: ImeAction) {
-    @Composable fun Port(modifier: Modifier) = Input(port, "Port", KeyboardType.Number, modifier, digits = true)
-    if (LocalDensity.current.fontScale >= 1.3f) {
-        Input(host, "Server", KeyboardType.Uri, Modifier.fillMaxWidth()); Port(Modifier.fillMaxWidth().padding(top = 8.dp))
-    } else HStack(horizontalArrangement = Arrangement.spacedBy(12.dp)) { Input(host, "Server", KeyboardType.Uri, Modifier.weight(1f)); Port(Modifier.width(96.dp)) }
-    Input(user, "User name", KeyboardType.Email, Modifier.fillMaxWidth().padding(top = 8.dp), last)
+@Composable private fun EncryptionChoice(title: String, startTls: Boolean, incoming: Provider? = null, choose: (Boolean) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Line(title, detail = encryption(startTls, incoming), inset = 0.dp) { open = true }
+    if (open) Choice(title, listOf(false, true).map { it to encryption(it, incoming) }, startTls,
+        dismiss = { open = false }, choose = choose)
+}
+
+@Composable private fun Server(direction: String, host: TextFieldState, port: TextFieldState, user: TextFieldState, last: ImeAction, protocol: String?) {
+    val hint = if (protocol != null && host.text.isBlank()) "Enter your provider’s $protocol server." else null
+    Input(host, "$direction server", KeyboardType.Uri, Modifier.fillMaxWidth(), hint = hint)
+    Input(port, "$direction port", KeyboardType.Number, Modifier.fillMaxWidth().padding(top = 8.dp), digits = true)
+    Input(user, "$direction user name", KeyboardType.Email, Modifier.fillMaxWidth().padding(top = 8.dp), last)
 }
 
 /** Both servers in full, then the password. Nothing has been sent to them yet. */
 @Composable private fun ConnectStep(setup: Setup, servers: MailServerSettings) {
-    var visible by remember { mutableStateOf(false) }
+    var visible by remember(setup.password) { mutableStateOf(false) }
     @Composable fun Destination(title: String, host: String, how: String, user: String) {
-        Heading(title, Modifier.padding(top = 16.dp))
-        Line(host, detail = if (user == servers.email) how else "$how\nUser name $user", inset = 0.dp)
+        Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
+            Heading(title, Modifier.padding(top = 16.dp))
+            Text(host, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodyLarge)
+            Note(how, Modifier.fillMaxWidth())
+            if (user != servers.email) Note("User name $user")
+        }
     }
     Text(servers.email, style = MaterialTheme.typography.titleMedium)
-    Note("Check these servers. Your app password goes to them and nowhere else." +
-        if (setup.expected == null) "" else " To change the servers, remove this account and add it again.")
-    Destination("Incoming mail", servers.incomingHost, "${servers.provider.protocol}, port ${servers.incomingPort}, TLS", servers.username)
+    Note("Both servers receive your app password." +
+        if (setup.expected == null) "" else " To change servers, remove this account and add it again.")
+    val incoming = encryption(servers.incomingStartTls, servers.provider)
+    Destination("Incoming mail", servers.incomingHost, "${servers.provider.protocol}, port ${servers.incomingPort}, $incoming", servers.username)
     Destination("Outgoing mail", servers.smtpHost, "SMTP, port ${servers.smtpPort}, ${encryption(servers.startTls)}", servers.smtpUsername)
     if (setup.expected == null) Note(if (servers.provider == Provider.pop3) "Drafts, archiving, labels and other changes stay on this device." else "Drafts stay on this device.",
         Modifier.padding(top = 8.dp))
@@ -284,7 +433,12 @@ private fun encryption(startTls: Boolean) = if (startTls) "STARTTLS" else "TLS"
         supportingText = {
             Text("Create one in your provider’s security settings. Do not use your normal password." +
                 if (setup.expected == null) "" else " Leave this empty to try the saved one again.")
-        }, trailingIcon = { TextButton(onClick = { visible = !visible }, Modifier.padding(end = 4.dp)) { Text(if (visible) "Hide" else "Show") } },
+        }, trailingIcon = {
+            val action = if (visible) "Hide" else "Show"
+            TextButton(onClick = { visible = !visible }, Modifier.padding(end = 4.dp).semantics {
+                contentDescription = "$action app password"
+            }) { Text(action) }
+        },
         textObfuscationMode = if (visible) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped,
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password, imeAction = ImeAction.Done))
 }

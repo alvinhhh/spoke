@@ -20,12 +20,49 @@ struct MailServerSettings: Codable, Sendable, Equatable {
     var incomingPort: Int
     var smtpUsername, smtpHost: String
     var smtpPort: Int
-    var startTls: Bool
+    var startTls: Bool // SMTP
+    var incomingStartTls = false
+}
+
+extension MailServerSettings {
+    private enum CodingKeys: String, CodingKey {
+        case provider, email, username, incomingHost, incomingPort, smtpUsername, smtpHost, smtpPort, startTls, incomingStartTls
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try fields.decode(MailProvider.self, forKey: .provider)
+        email = try fields.decode(String.self, forKey: .email)
+        username = try fields.decode(String.self, forKey: .username)
+        incomingHost = try fields.decode(String.self, forKey: .incomingHost)
+        incomingPort = try fields.decode(Int.self, forKey: .incomingPort)
+        smtpUsername = try fields.decode(String.self, forKey: .smtpUsername)
+        smtpHost = try fields.decode(String.self, forKey: .smtpHost)
+        smtpPort = try fields.decode(Int.self, forKey: .smtpPort)
+        startTls = try fields.decode(Bool.self, forKey: .startTls)
+        // Older saved credentials always used implicit TLS, even on a custom port.
+        incomingStartTls = fields.contains(.incomingStartTls) ? try fields.decode(Bool.self, forKey: .incomingStartTls) : false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(provider, forKey: .provider)
+        try fields.encode(email, forKey: .email)
+        try fields.encode(username, forKey: .username)
+        try fields.encode(incomingHost, forKey: .incomingHost)
+        try fields.encode(incomingPort, forKey: .incomingPort)
+        try fields.encode(smtpUsername, forKey: .smtpUsername)
+        try fields.encode(smtpHost, forKey: .smtpHost)
+        try fields.encode(smtpPort, forKey: .smtpPort)
+        try fields.encode(startTls, forKey: .startTls)
+        if incomingStartTls { try fields.encode(true, forKey: .incomingStartTls) }
+    }
 }
 
 struct MailSettingsResult: Decodable, Sendable {
     let provider: MailProvider?
     let settings: MailServerSettings?
+    let pop3Settings: MailServerSettings?
     let restriction: String?
 }
 

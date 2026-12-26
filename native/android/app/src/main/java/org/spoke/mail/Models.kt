@@ -1,5 +1,7 @@
 package org.spoke.mail
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 @Serializable enum class Provider {
@@ -22,12 +24,17 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val provider: Provider, val email: String,
     val username: String, val incomingHost: String, val incomingPort: Int,
     val smtpUsername: String, val smtpHost: String, val smtpPort: Int,
-    /** The outgoing connection changes to TLS before anything is sent, instead of starting with it. */
+    /** Require SMTP STARTTLS before authentication. */
     val startTls: Boolean,
+    /** Require IMAP STARTTLS or POP3 STLS before authentication. Older accounts start in TLS. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val incomingStartTls: Boolean = false,
 )
 /** What an address leads to. Mail servers that are not known have blank names. [restriction] is oauth, bridge or closed. */
 @Serializable data class MailSettings(
     val provider: Provider? = null, val settings: MailServerSettings? = null, val restriction: String? = null,
+    val pop3Settings: MailServerSettings? = null,
 )
 @Serializable data class ThreadKey(val accountId: String, val threadId: String)
 @Serializable data class SearchHighlight(val start: Int, val length: Int) {

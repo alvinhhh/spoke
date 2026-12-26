@@ -30,27 +30,126 @@ pub(crate) fn own_address(account: &Account, address: &str) -> bool {
             .any(|a| a.eq_ignore_ascii_case(address))
 }
 
-// Plain text only. Stop at attribution, forwarding, quoted lines and common
-// mobile or desktop signature boundaries, even if a reply is interleaved.
+fn client_signature(line: &str) -> bool {
+    let Some(client) = ["sent with ", "sent via ", "sent using "]
+        .into_iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+    else {
+        return line.starts_with("sent from ") || line.starts_with("get outlook");
+    };
+    [
+        "proton",
+        "spark",
+        "superhuman",
+        "outlook",
+        "yahoo mail",
+        "gmail",
+    ]
+    .iter()
+    .any(|&name| client.starts_with(name))
+}
+
+fn boundary(line: &str) -> bool {
+    let marker = line.trim_start_matches([' ', '*', '_', '-', '=']);
+    let header = marker.split_once(':').map(|(key, _)| key.trim_end());
+    line.starts_with(['>', '|', '<'])
+        || line == "-"
+        || line.starts_with("--")
+        || line.starts_with("___")
+        || header == Some("from")
+        || matches!(
+            header
+                .unwrap_or(marker)
+                .trim_end_matches([' ', '*', '_', '-', '=']),
+            "original message"
+                | "forwarded message"
+                | "begin forwarded message"
+                | "forwarded conversation"
+        )
+        || marker.starts_with("forwarded by ")
+        || attribution(line)
+        || line.starts_with("on ") && line.contains(" wrote:")
+        || client_signature(line)
+}
+
+fn attribution(line: &str) -> bool {
+    let Some(author) = line.strip_suffix(':').map(str::trim_end) else {
+        return false;
+    };
+    author.ends_with("wrote")
+        || author.ends_with(" a écrit")
+        || author.ends_with(" escribió")
+        || author.ends_with(" ha scritto")
+        || author.starts_with("am ") && author.contains(" schrieb ")
+}
+
+// The handoff also excludes ambiguous mentions of history. It can send whole
+// lines, whereas style learning only counts the opening greeting.
 pub(crate) fn original_text<'a>(text: &'a str, signature: &str) -> impl Iterator<Item = &'a str> {
     let signature = signature.lines().map(str::trim).find(|s| !s.is_empty());
     text.lines()
         .map(str::trim)
         .take_while(move |line| {
-            let lower = line.to_ascii_lowercase();
-            !(line.starts_with(['>', '|', '<'])
-                || line.starts_with("--")
-                || line.starts_with("___")
+            let lower = local::plain(line);
+            !(boundary(lower.trim())
                 || signature == Some(*line)
-                || lower.starts_with("from:")
-                || lower.starts_with("sent from ")
-                || lower.starts_with("get outlook")
                 || lower.contains("original message")
                 || lower.contains("forwarded message")
-                || lower.ends_with("wrote:")
                 || lower.starts_with("on ") && lower.contains(" wrote"))
         })
         .filter(|s| !s.is_empty())
+}
+
+fn opening(message: &Message, account: &Account) -> Option<String> {
+    let mut lines = local::before_quote(message)
+        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        .map(local::plain)
+        .filter(|line| !line.trim().is_empty());
+    let first = lines.next()?;
+    let line = first.trim();
+    if boundary(line) {
+        return None;
+    }
+
+    // Gmail and Apple Mail wrap long attributions before the sender or
+    // "wrote:". Don't consume a complete reply such as "On it!" above one.
+    if line.starts_with("on ")
+        && line.contains(|c: char| c.is_ascii_digit() || c == '@' || c == ',')
+        && !line.ends_with(['.', '!', '?'])
+        && lines.clone().take(2).any(|part| {
+            let part = part.trim();
+            !part.starts_with("on ") && attribution(part)
+        })
+    {
+        return None;
+    }
+
+    // Match the whole configured block. Its first line may itself be a
+    // perfectly good reply, e.g. "Thanks!" above a separate signature.
+    let mut signature = account
+        .signature
+        .lines()
+        .map(local::plain)
+        .filter(|s| !s.trim().is_empty());
+    if signature.next().is_some_and(|s| s.trim() == line)
+        && signature.all(|s| lines.next().is_some_and(|next| next.trim() == s.trim()))
+    {
+        return None;
+    }
+    Some(first)
+}
+
+fn sent(message: &Message) -> bool {
+    !local::discarded(message)
+        && !message.folder.eq_ignore_ascii_case("drafts")
+        && !message.folder.eq_ignore_ascii_case("outbox")
+        && !message
+            .labels
+            .iter()
+            .any(|l| matches!(l.as_str(), "DRAFT" | "TRASH" | "SPAM"))
+        && (message.folder.eq_ignore_ascii_case("sent")
+            || message.folder.eq_ignore_ascii_case("sentitems")
+            || message.labels.iter().any(|l| l == "SENT"))
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -103,26 +202,25 @@ impl StyleProfile {
         for m in selected_sent {
             if account.id != m.account_id
                 || !mailbox(&m.from).is_some_and(|a| own_address(account, a))
-                || !(m.folder.eq_ignore_ascii_case("sent")
-                    || m.folder.eq_ignore_ascii_case("sentitems")
-                    || m.labels.iter().any(|l| l == "SENT"))
+                || !sent(m)
                 || recipient.as_ref().is_some_and(|r| {
                     m.to.len() != 1
                         || !m.cc.is_empty()
+                        || !m.bcc.is_empty()
                         || !mailbox(&m.to[0]).is_some_and(|to| to.eq_ignore_ascii_case(r))
                 })
             {
                 return Err(Error::Scope);
             }
-            let Some(line) = original_text(&m.body, &account.signature).next() else {
+            let Some(line) = opening(m, account) else {
                 continue;
             };
             let word = line
+                .trim()
                 .split([' ', ',', '!'])
                 .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let greeting = match word.as_str() {
+                .unwrap_or_default();
+            let greeting = match word {
                 "hello" => Greeting::Hello,
                 "hey" => Greeting::Hey,
                 "hi" => Greeting::Hi,
@@ -153,6 +251,7 @@ impl StyleProfile {
     }
     pub(crate) fn check(&self, account: &Account, draft: &Draft) -> Result<()> {
         if self.account_id != account.id
+            || draft.account_id != account.id
             || self.recipient.as_ref().is_some_and(|r| {
                 !draft.cc.trim().is_empty()
                     || !draft.bcc.trim().is_empty()
@@ -185,4 +284,133 @@ pub(crate) fn format_body(line: &str, style: Option<&StyleProfile>) -> String {
     };
     let sep = if p.paragraph_break { "\n\n" } else { " " };
     format!("{greeting}{sep}{line}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spoke_model::{BodyRun, Provider};
+
+    fn account() -> Account {
+        Account {
+            id: "work".into(),
+            email: "pat@example.test".into(),
+            aliases: vec!["team@example.test".into()],
+            name: "Pat".into(),
+            provider: Provider::Gmail,
+            signature: "Thanks!\nPat\nExample Co".into(),
+            sample: true,
+        }
+    }
+
+    fn example(body: &str) -> Message {
+        Message {
+            account_id: "work".into(),
+            from: "Pat <TEAM@example.test>".into(),
+            to: vec!["Lee <lee@example.test>".into()],
+            folder: "sent".into(),
+            body: body.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn skips_history_forwards_and_client_signatures() {
+        for body in [
+            "On Tue, Jun 2, 2026 at 9:30 AM\r\nLee <lee@example.test>\r\nwrote:\r\nHey",
+            "Le 2 juin 2026, Lee a écrit\u{a0}:\nBonjour",
+            "Am 2. Juni schrieb Lee <lee@example.test>:\nHallo",
+            "\u{feff}\u{200b}＞ Hello",
+            "*From:* Lee\n*Sent:* Monday\nHello",
+            "Begin forwarded message:\nFrom: Lee\nHey",
+            "Forwarded message: Hello",
+            "— Forwarded by Lee —\nHi",
+            "=== Forwarded conversation ===\nHey",
+            "-----Original Message-----\nHello",
+            "—\nPat\nExample Co",
+            "Sent\u{a0}from my iPhone",
+            "Get Outlook for Android",
+            "Sent with Proton Mail secure email.",
+            "Sent via Superhuman",
+            "\u{200e}Thanks!\r\n\r\nPat\r\nExample Co\r\n> Hi",
+        ] {
+            assert_eq!(
+                StyleProfile::derive(&account(), &[example(body)], None, true),
+                Err(Error::Empty),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_short_replies_above_history_and_signatures() {
+        let selected = [
+            example("Thanks!"),
+            example("On it!\nOn Tue, Jun 2, 2026, Lee wrote:\n> Hey"),
+            example("Hi, see the forwarded message.\n-----Original Message-----\nHello"),
+            example("Hey!\n\nThanks!\nPat\nExample Co"),
+            example("Sent via courier."),
+            example("Sent with Spark"),
+        ];
+        let profile = StyleProfile::derive(&account(), &selected, None, true).unwrap();
+        assert_eq!(
+            profile.examples,
+            [
+                Greeting::None,
+                Greeting::None,
+                Greeting::Hi,
+                Greeting::Hey,
+                Greeting::None
+            ]
+        );
+    }
+
+    #[test]
+    fn honors_utf16_blockquotes_without_visible_markers() {
+        let mut quoted = example("Hello");
+        quoted.body_runs.push(BodyRun {
+            start: 0,
+            length: 5,
+            style: 16 | 1,
+        });
+        let mut reply = example("👋\nHello");
+        reply.body_runs.push(BodyRun {
+            start: 3,
+            length: 5,
+            style: 16,
+        });
+        assert_eq!(local::before_quote(&reply), "👋\n");
+        let profile = StyleProfile::derive(&account(), &[quoted, reply], None, true).unwrap();
+        assert_eq!(profile.examples, [Greeting::None]);
+    }
+
+    #[test]
+    fn checks_every_sent_example_and_the_draft_account() {
+        let account = account();
+        let recipient = Some("lee@example.test");
+        let good = example("Hey");
+        let mut copy = example("> Hello");
+        copy.bcc.push("other@example.test".into());
+        assert_eq!(
+            StyleProfile::derive(&account, &[good.clone(), copy], recipient, true),
+            Err(Error::Scope)
+        );
+        for label in ["DRAFT", "TRASH", "SPAM"] {
+            let mut conflicting = good.clone();
+            conflicting.labels = vec!["SENT".into(), label.into()];
+            assert_eq!(
+                StyleProfile::derive(&account, &[conflicting], None, true),
+                Err(Error::Scope)
+            );
+        }
+        let mut draft = Draft {
+            account_id: "personal".into(),
+            to: "lee@example.test".into(),
+            ..Default::default()
+        };
+        let profile = StyleProfile::derive(&account, &[good], recipient, true).unwrap();
+        assert!(!profile.matches(&account, &draft));
+        draft.account_id = account.id.clone();
+        assert!(profile.matches(&account, &draft));
+    }
 }

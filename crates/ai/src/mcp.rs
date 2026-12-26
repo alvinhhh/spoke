@@ -106,7 +106,11 @@ impl Scope {
                 .filter(|_| chosen)
                 .map(|author| Excerpt {
                     author,
-                    text: reduce(&m.body, &live.account.signature, &mut withheld),
+                    text: reduce(
+                        local::before_quote(m),
+                        &live.account.signature,
+                        &mut withheld,
+                    ),
                 })
                 .filter(|e| !e.text.is_empty());
             let Some(excerpt) = excerpt else {

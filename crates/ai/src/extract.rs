@@ -133,9 +133,13 @@ fn kind(line: &str) -> Option<Kind> {
 /// Fresh text that can support details in a suggestion. Quoted history and
 /// signatures are not evidence that a price or deadline still applies.
 pub fn source_text(account: &Account, message: &Message) -> String {
-    local::written(&message.body, &account.signature, own(account, message))
-        .lines
-        .join("\n")
+    local::written(
+        local::before_quote(message),
+        &account.signature,
+        own(account, message),
+    )
+    .lines
+    .join("\n")
 }
 
 fn own(account: &Account, m: &Message) -> bool {
@@ -184,7 +188,11 @@ fn automated(m: &Message, lines: &[&str]) -> Option<&'static str> {
 
 /// Sorts a conversation by its latest message.
 pub(crate) fn classify(account: &Account, latest: &Message) -> (Category, &'static str) {
-    let new = local::written(&latest.body, &account.signature, own(account, latest));
+    let new = local::written(
+        local::before_quote(latest),
+        &account.signature,
+        own(account, latest),
+    );
     let asks = |line: &&str| question(line) || action(&local::plain(line));
     if let Some(reason) = automated(latest, &new.lines) {
         (Category::Automated, reason)
@@ -214,7 +222,7 @@ pub fn analyze(settings: &Settings, account: &Account, messages: &[Message]) -> 
     let mut summary = Vec::new();
     let mut priced = std::collections::HashSet::new();
     for m in ordered.iter().rev() {
-        let new = local::written(&m.body, &account.signature, own(account, m));
+        let new = local::written(local::before_quote(m), &account.signature, own(account, m));
         let mut lines = new.lines.iter().filter(|s| !s.is_empty()).peekable();
         let first = lines.peek().copied();
         let mut facts: Vec<_> = lines.filter_map(|l| Some((kind(l)?, *l))).collect();

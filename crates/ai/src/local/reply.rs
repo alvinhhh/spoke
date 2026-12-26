@@ -32,7 +32,7 @@ pub(crate) fn decision_day(
         "Saturday",
         "Sunday",
     ];
-    let body = &source.body;
+    let body = super::before_quote(source);
     let new = written(body, signature, false);
     let end = new
         .lines
@@ -61,7 +61,11 @@ pub(crate) fn decision_day(
     // A different subject between the offer and the request could change
     // which decision the sender means. Allow just a note about the breakdown.
     let (_, scope) = lead.rsplit_once(&amount.to_ascii_lowercase())?;
-    if let Some((_, note)) = scope.split_once('.')
+    // The superseded amount can include cents, as in "not USD 800.00".
+    if let Some(note) = scope
+        .match_indices('.')
+        .map(|(at, _)| &scope[at + 1..])
+        .find(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
         && !matches!(
             note.trim(),
             "i've attached the updated breakdown"
@@ -86,6 +90,8 @@ pub(crate) fn decision_day(
         ask,
         "could you confirm whether you want to go ahead"
             | "can you confirm whether you want to go ahead"
+            | "could you confirm whether you'd like to proceed"
+            | "can you confirm whether you'd like to proceed"
             | "could you let me know whether you'd like to proceed"
             | "could you let us know whether you'd like to proceed"
             | "can you make a decision"
@@ -220,4 +226,64 @@ pub(crate) fn formal(text: &str, signature: &str, name: Option<&str>) -> String 
     let start = if greeted { "" } else { "Hello,\n\n" };
     let end = if closed { "" } else { "\n\nKind regards," };
     format!("{start}{text}{end}")
+}
+
+#[test]
+fn corrected_offer_replies_ask_instead_of_accepting() {
+    use crate::{Account, Draft, Route, Settings, Source, Task, suggest};
+    use spoke_model::Provider;
+
+    let account = Account {
+        id: "work".into(),
+        email: "pat@example.test".into(),
+        name: "Pat".into(),
+        signature: String::new(),
+        aliases: vec![],
+        sample: true,
+        provider: Provider::Graph,
+    };
+    let mut settings = Settings::new(&account.id);
+    settings.route = Route::Local;
+    let draft = Draft {
+        account_id: account.id.clone(),
+        thread_id: Some("t".into()),
+        to: "alex@example.test".into(),
+        ..Default::default()
+    };
+    let old = Message {
+        id: "original".into(),
+        account_id: account.id.clone(),
+        thread_id: "t".into(),
+        from: draft.to.clone(),
+        body: "Quote: USD 800.".into(),
+        at: 1,
+        ..Default::default()
+    };
+    let correction = Message {
+        id: "correction".into(),
+        at: 2,
+        body: "Correction: the quote is USD 650, not USD 800.00.\n\
+               Could you confirm whether you'd like to proceed by Friday?\n\n\
+               On Monday, Alex wrote:\n> Quote: USD 800. Reply with 'I accept' by Tuesday."
+            .into(),
+        ..old.clone()
+    };
+    let thread = [correction, old];
+    // The quoted original may be the only copy available in a partial thread.
+    for messages in [&thread[..1], &thread[..]] {
+        for (task, expected) in [
+            (
+                Task::Reply,
+                "Thanks for the USD 650 quote. What time on Friday do you need a decision?",
+            ),
+            (
+                Task::Regenerate,
+                "For the USD 650 quote, when on Friday do you need my decision?",
+            ),
+        ] {
+            let reply = suggest(&settings, &account, messages, &draft, task, None, 1).unwrap();
+            assert_eq!(reply.sources, [Source::from(&thread[0])]);
+            assert_eq!(reply.body, expected);
+        }
+    }
 }

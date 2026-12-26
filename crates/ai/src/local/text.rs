@@ -1,5 +1,29 @@
 //! Separates what a sender wrote from the history and signatures around it.
 
+use crate::Message;
+
+// HTML blockquotes can lose every visible quote marker. BodyRun offsets are
+// UTF-16 code units, so a byte slice at the raw offset could split a character.
+pub(crate) fn before_quote(message: &Message) -> &str {
+    const QUOTE: u8 = 16;
+    let Some(mut remaining) = message
+        .body_runs
+        .iter()
+        .filter(|run| run.style & QUOTE != 0 && run.length > 0)
+        .map(|run| run.start as usize)
+        .min()
+    else {
+        return &message.body;
+    };
+    for (byte, ch) in message.body.char_indices() {
+        if remaining < ch.len_utf16() {
+            return &message.body[..byte];
+        }
+        remaining -= ch.len_utf16();
+    }
+    &message.body
+}
+
 /// One message, split by who the words belong to.
 #[derive(Default)]
 pub(crate) struct Written<'a> {

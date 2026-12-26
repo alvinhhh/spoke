@@ -17,12 +17,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
-use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
 mod endpoint;
+mod json;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -110,8 +113,9 @@ impl Endpoint {
         }
         let endpoint = self.clone().validated()?;
         let body = endpoint.payload(system, user);
-        let response = endpoint.request(api_key, Some(body), cancel)?;
-        let text = endpoint.provider.text(&response);
+        let text = endpoint
+            .request(api_key, Some(body), cancel)
+            .and_then(|response| endpoint.provider.text(&response));
         check(cancel)?;
         text
     }
@@ -120,8 +124,9 @@ impl Endpoint {
     pub fn models(&self, api_key: Zeroizing<String>, cancel: &AtomicBool) -> Result<Vec<String>> {
         check(cancel)?;
         let endpoint = self.clone().validated_for_discovery()?;
-        let response = endpoint.request(api_key, None, cancel)?;
-        let models = endpoint.model_ids(&response);
+        let models = endpoint
+            .request(api_key, None, cancel)
+            .and_then(|response| endpoint.model_ids(&response));
         check(cancel)?;
         models
     }
@@ -190,13 +195,9 @@ impl Endpoint {
             429 => return Err(Error::RateLimited),
             _ => return Err(Error::Unavailable),
         }
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_RESPONSE as u64)
-        {
-            return Err(Error::Unavailable);
-        }
-        read_response(response, deadline, cancel)
+        check_headers(response.headers())?;
+        let length = response.content_length();
+        read_response(response, length, deadline, cancel)
     }
 
     fn auth_header(&self, api_key: Zeroizing<String>) -> Result<Option<(HeaderName, HeaderValue)>> {
@@ -225,19 +226,50 @@ impl Endpoint {
     }
 }
 
+// A dropped event stream or a byte range can contain one valid JSON object.
+// Some compatible servers omit Content-Type, but an explicit type must be JSON.
+fn check_headers(headers: &HeaderMap) -> Result<()> {
+    if headers.contains_key(CONTENT_RANGE) {
+        return Err(Error::Unavailable);
+    }
+    let values = headers.get_all(CONTENT_TYPE);
+    let mut types = values.iter();
+    if let Some(header) = types.next() {
+        let raw = header.to_str().map_err(|_| Error::Unavailable)?;
+        let mime = raw.split(';').next().unwrap_or_default().trim();
+        if types.next().is_some() || !mime.eq_ignore_ascii_case("application/json") {
+            return Err(Error::Unavailable);
+        }
+    }
+    Ok(())
+}
+
+fn check_read(deadline: Instant, cancel: &AtomicBool) -> Result<()> {
+    check(cancel)?;
+    if Instant::now() >= deadline {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
+
 fn read_response(
     mut reader: impl std::io::Read,
+    length: Option<u64>,
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<Value> {
+    check_read(deadline, cancel)?;
+    if length.is_some_and(|n| n > MAX_RESPONSE as u64) {
+        return Err(Error::Unavailable);
+    }
     let mut bytes = Zeroizing::new(Vec::new());
     let mut buf = Zeroizing::new([0; 8192]);
     loop {
-        check(cancel)?;
+        check_read(deadline, cancel)?;
         let read = reader.read(&mut buf[..]);
-        check(cancel)?;
+        check_read(deadline, cancel)?;
         let n = read.map_err(|_| Error::Unavailable)?;
-        if bytes.len() + n > MAX_RESPONSE || Instant::now() >= deadline {
+        if bytes.len() + n > MAX_RESPONSE {
             return Err(Error::Unavailable);
         }
         if n == 0 {
@@ -245,5 +277,10 @@ fn read_response(
         }
         bytes.extend_from_slice(&buf[..n]);
     }
-    serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)
+    if length.is_some_and(|n| n != bytes.len() as u64) {
+        return Err(Error::Unavailable);
+    }
+    let result = json::parse(&bytes).map_err(|_| Error::Unavailable);
+    check_read(deadline, cancel)?;
+    result
 }

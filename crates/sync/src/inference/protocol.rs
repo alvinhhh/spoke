@@ -64,14 +64,7 @@ impl Provider {
     }
 
     pub(super) fn text(self, response: &Value) -> Result<String> {
-        if !response["error"].is_null()
-            || response["object"] == "chat.completion.chunk"
-            || response["type"] == "error"
-            || !response["incomplete_details"].is_null()
-            || (!response["status"].is_null() && response["status"] != "completed")
-        {
-            return Err(Error::Unavailable);
-        }
+        check_complete(response)?;
         let text = if self.anthropic() {
             messages_text(response)?
         } else {
@@ -84,7 +77,31 @@ impl Provider {
     }
 }
 
+// A terminal stop reason cannot override a delta, error or incomplete status
+// on the enclosing response or on a nested part of the proposed draft.
+fn check_complete(part: &Value) -> Result<()> {
+    if !part["error"].is_null()
+        || part["type"] == "error"
+        || part["object"] == "chat.completion.chunk"
+        || !part["delta"].is_null()
+        || !part["incomplete_details"].is_null()
+        || (!part["status"].is_null() && part["status"] != "completed")
+        || (!part["done"].is_null() && part["done"] != true)
+        || ["stream", "partial", "incomplete", "truncated"]
+            .into_iter()
+            .any(|key| !part[key].is_null() && part[key] != false)
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
+
 fn chat_text(response: &Value) -> Result<String> {
+    if (!response["object"].is_null() && response["object"] != "chat.completion")
+        || (!response["type"].is_null() && response["type"] != "chat.completion")
+    {
+        return Err(Error::Unavailable);
+    }
     let [choice] = response["choices"]
         .as_array()
         .ok_or(Error::Unavailable)?
@@ -93,14 +110,13 @@ fn chat_text(response: &Value) -> Result<String> {
         return Err(Error::Unavailable);
     };
     let message = &choice["message"];
+    check_complete(choice)?;
+    check_complete(message)?;
     if choice["finish_reason"] == "content_filter" || !message["refusal"].is_null() {
         return Err(Error::Denied);
     }
     if choice["finish_reason"] != "stop"
         || message["role"] != "assistant"
-        || !choice["error"].is_null()
-        || !message["error"].is_null()
-        || !choice["delta"].is_null()
         || !message["function_call"].is_null()
         || !message["audio"].is_null()
         || !(message["tool_calls"].is_null()
@@ -126,6 +142,7 @@ fn messages_text(response: &Value) -> Result<String> {
     }
     let mut text = String::new();
     for block in response["content"].as_array().ok_or(Error::Unavailable)? {
+        check_complete(block)?;
         if block["type"] != "text" {
             return Err(Error::Unavailable);
         }

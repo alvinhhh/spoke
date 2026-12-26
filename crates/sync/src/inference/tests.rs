@@ -286,6 +286,58 @@ fn require_a_complete_text_turn() {
     }
 }
 
+#[test]
+fn stop_reasons_do_not_override_partial_frames() {
+    for (provider, mut reply, parts) in [
+        (
+            Provider::OpenaiCompatible,
+            chat(),
+            &["", "/choices/0", "/choices/0/message"],
+        ),
+        (
+            Provider::AnthropicCompatible,
+            messages(),
+            &["", "/content/0", "/content/1"],
+        ),
+    ] {
+        reply["status"] = "completed".into();
+        reply["done"] = true.into();
+        if !provider.anthropic() {
+            reply["object"] = "chat.completion".into();
+        }
+        assert_eq!(provider.text(&reply).as_deref(), Ok("reply"));
+        for path in parts {
+            for (field, value) in [
+                ("status", json!("incomplete")),
+                ("incomplete_details", json!({"reason":"max_tokens"})),
+                ("delta", json!({"text":"prefix"})),
+                ("error", json!({"type":"overloaded_error"})),
+                ("done", json!(false)),
+                ("partial", json!(true)),
+                ("incomplete", json!(true)),
+                ("truncated", json!(true)),
+                ("stream", json!(true)),
+            ] {
+                let mut partial = reply.clone();
+                partial.pointer_mut(path).unwrap()[field] = value;
+                assert_eq!(
+                    provider.text(&partial),
+                    Err(Error::Unavailable),
+                    "{provider:?} {path} {field}"
+                );
+            }
+        }
+        for (field, value) in [
+            ("object", "chat.completion.chunk"),
+            ("type", "message_delta"),
+        ] {
+            let mut frame = reply.clone();
+            frame[field] = value.into();
+            assert_eq!(provider.text(&frame), Err(Error::Unavailable));
+        }
+    }
+}
+
 struct Captured {
     line: String,
     headers: String,
@@ -516,18 +568,139 @@ fn reads_are_bounded_without_a_length_header() {
     let deadline = Instant::now() + CALL_TIMEOUT;
     let mut bytes = vec![b' '; MAX_RESPONSE];
     bytes[0..2].copy_from_slice(b"{}");
-    assert_eq!(read_response(&bytes[..], deadline, &cancel), Ok(json!({})));
+    assert_eq!(
+        read_response(&bytes[..], None, deadline, &cancel),
+        Ok(json!({}))
+    );
     bytes.push(b' ');
     assert_eq!(
-        read_response(&bytes[..], deadline, &cancel),
+        read_response(&bytes[..], None, deadline, &cancel),
         Err(Error::Unavailable)
     );
     assert_eq!(
-        read_response(&b"{}"[..], Instant::now(), &cancel),
+        read_response(&b"{}"[..], None, Instant::now(), &cancel),
         Err(Error::Unavailable)
     );
     assert_eq!(
-        read_response(&b"{broken"[..], deadline, &cancel),
+        read_response(&b"{broken"[..], None, deadline, &cancel),
         Err(Error::Unavailable)
     );
+}
+
+#[test]
+fn a_stream_or_byte_range_is_not_a_single_json_response() {
+    let mut headers = HeaderMap::new();
+    assert_eq!(check_headers(&headers), Ok(()));
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("Application/JSON; charset=utf-8"),
+    );
+    assert_eq!(check_headers(&headers), Ok(()));
+    headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-20/100"));
+    assert_eq!(check_headers(&headers), Err(Error::Unavailable));
+    headers.remove(CONTENT_RANGE);
+    headers.append(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    assert_eq!(check_headers(&headers), Err(Error::Unavailable));
+    for mime in [
+        "text/event-stream; charset=utf-8",
+        "application/x-ndjson",
+        "application/json-seq",
+    ] {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+        assert_eq!(check_headers(&headers), Err(Error::Unavailable));
+    }
+}
+
+#[test]
+fn a_complete_looking_prefix_still_requires_clean_eof() {
+    let cancel = AtomicBool::new(false);
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    for mut reply in [chat(), messages()] {
+        reply["usage"] = json!({"tokens": 25, "other": [null, false, -1, 0.25]});
+        let bytes = serde_json::to_vec(&reply).unwrap();
+        let length = bytes.len() as u64;
+        let (first, rest) = bytes.split_at(bytes.len() / 2);
+        let fragmented = first.chain(rest);
+        assert_eq!(
+            read_response(fragmented, Some(length), deadline, &cancel),
+            Ok(reply)
+        );
+        for mismatch in [length - 1, length + 1] {
+            assert_eq!(
+                read_response(&bytes[..], Some(mismatch), deadline, &cancel),
+                Err(Error::Unavailable)
+            );
+        }
+        for suffix in ["\n{}", "\ndata: [DONE]\n\n", "\n{\"error\":"] {
+            let stream = bytes.as_slice().chain(suffix.as_bytes());
+            assert_eq!(
+                read_response(stream, None, deadline, &cancel),
+                Err(Error::Unavailable)
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_fields_cannot_hide_a_truncated_turn() {
+    let cancel = AtomicBool::new(false);
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    for raw in [
+        r#"{"choices":[{"finish_reason":"length","finish_reason":"stop","message":{"role":"assistant","content":"prefix"}}]}"#,
+        r#"{"type":"message","role":"assistant","stop_reason":"max_tokens","stop_reas\u006fn":"end_turn","content":[{"type":"text","text":"prefix"}]}"#,
+        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"prefix","error":{},"error":null}}]}"#,
+    ] {
+        assert_eq!(
+            read_response(raw.as_bytes(), None, deadline, &cancel),
+            Err(Error::Unavailable)
+        );
+    }
+}
+
+#[test]
+fn cancellation_or_read_error_after_valid_json_discards_the_draft() {
+    struct LastRead<'a> {
+        cancel: &'a AtomicBool,
+        cancelled: bool,
+        dropped: bool,
+    }
+    impl Read for LastRead<'_> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.cancel.store(self.cancelled, Ordering::Relaxed);
+            if self.dropped {
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            } else {
+                Ok(0)
+            }
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    let expired = LastRead {
+        cancel: &cancel,
+        cancelled: true,
+        dropped: false,
+    };
+    assert_eq!(
+        read_response(expired, None, Instant::now(), &cancel),
+        Err(Error::Unavailable)
+    );
+    assert!(!cancel.load(Ordering::Relaxed));
+
+    for (cancelled, dropped, expected) in [
+        (false, true, Error::Unavailable),
+        (true, true, Error::Cancelled),
+        (true, false, Error::Cancelled),
+    ] {
+        let cancel = AtomicBool::new(false);
+        let bytes = chat().to_string();
+        let stream = bytes.as_bytes().chain(LastRead {
+            cancel: &cancel,
+            cancelled,
+            dropped,
+        });
+        assert_eq!(
+            read_response(stream, None, Instant::now() + CALL_TIMEOUT, &cancel),
+            Err(expected)
+        );
+    }
 }

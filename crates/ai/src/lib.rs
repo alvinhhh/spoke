@@ -233,6 +233,8 @@ fn digest(
                 &m.cc,
                 &m.subject,
                 &m.body,
+                &m.sender_name,
+                local::before_quote(m).len(),
             ),
         )
         .map_err(|_| Error::Protocol)?;

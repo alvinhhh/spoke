@@ -1,9 +1,12 @@
 //! Reads prices. An amount counts only when its sentence states it plainly as
 //! the sender's price and nothing else in the message leaves it open. A missed
 //! price costs one extra question. A wrong one ends up in somebody's mail.
-use super::text::{plain, signoff, written};
+use super::text::{plain, quoted, signoff, written};
 use crate::{Account, Message, mailbox, own_address};
-use std::{collections::HashSet, sync::LazyLock};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+};
 
 type Words = LazyLock<HashSet<&'static str>>;
 
@@ -35,6 +38,8 @@ impl Price {
 #[derive(Debug, Default)]
 pub(crate) struct Reading {
     pub price: Option<Price>,
+    /// Earlier USD amount explicitly withdrawn by this correction.
+    superseded: Option<u64>,
     /// Amounts in cents. None is another currency or an unreadable number.
     money: Vec<Option<u64>>,
     /// It names a price, with or without an amount.
@@ -66,7 +71,8 @@ static ALSO_NOUNS: Words = LazyLock::new(|| {
 static ADJECTIVES: Words = LazyLock::new(|| {
     set("new updated corrected revised correct final full current latest first best fixed overall")
 });
-static CORRECTED: Words = LazyLock::new(|| set("new updated corrected revised correct correction"));
+static CORRECTED: Words =
+    LazyLock::new(|| set("new updated corrected revised correct correction now"));
 static DETERMINERS: Words = LazyLock::new(|| set("the our my a an this"));
 const LINKS: &str = "is now|now is|is|:|-|=|comes to|comes out to|will be";
 
@@ -321,6 +327,7 @@ fn introduces(mut left: &[Token]) -> bool {
         words,
         "here is|here's|please find|i can confirm|we can confirm",
     );
+    eat(words, "correction :|correction -|quick correction :");
     if words.is_empty() {
         return true;
     }
@@ -375,6 +382,56 @@ fn changes(mut left: &[Token]) -> bool {
     (verb || eat(words, VERBS)) && eat(words, "from") && words.is_empty()
 }
 
+/// The old amount can follow a label ("our previous quote of USD 800")
+/// or precede its noun ("the USD 800 quote").
+fn old_label(mut left: &[Token]) -> bool {
+    take(&mut left, &DETERMINERS);
+    eat(&mut left, "previous|old|original|earlier|initial|prior");
+    if take(&mut left, &NOUNS) {
+        eat(&mut left, "of|was|:");
+    }
+    left.is_empty()
+}
+
+/// Read the verb in its entirety. "Replaced by" and "replaces" point in
+/// opposite directions, and a plain "to" might just describe a range.
+fn replaced_by(left: &[Token], mut link: &[Token]) -> bool {
+    if !introduces(left) && !old_label(left) {
+        return false;
+    }
+    take(&mut link, &NOUNS);
+    if !eat(&mut link, "->|is now|, now|, but is now") {
+        eat(&mut link, "has been|was|is");
+        if !eat(
+            &mut link,
+            "replaced by|replaced with|superseded by|corrected to|revised to|updated to",
+        ) {
+            return false;
+        }
+    }
+    link.is_empty()
+}
+
+/// A separate withdrawal needs an explicit correction elsewhere in the
+/// same message. Never drop a condition or a question along with the amount.
+fn withdrawn(words: &[Token], amount: &Money) -> bool {
+    let mut left = &words[..amount.start];
+    let mut right = &words[amount.end..];
+    let discard = eat(
+        &mut left,
+        "please disregard|disregard|please ignore|ignore|this replaces|this supersedes",
+    );
+    take(&mut right, &NOUNS);
+    let mistake = eat(
+        &mut right,
+        "was a typo|was incorrect|was wrong|was a mistake",
+    );
+    let past = left.last().is_some_and(|t| t.text == "was");
+    (discard || mistake || past)
+        && old_label(left)
+        && right.iter().all(|t| matches!(t.text, "." | "!" | ";"))
+}
+
 /// Whether the words after an amount leave it as it is.
 fn settled(mut right: &[Token]) -> bool {
     let words = &mut right;
@@ -400,37 +457,40 @@ fn settled(mut right: &[Token]) -> bool {
 
 /// The price that a sentence states, if its wording allows no other reading.
 fn statement(words: &[Token], amounts: &[Money]) -> Option<Price> {
-    const REPLACED: &str = ", not|not|( not|instead of|, instead of|rather than|replaces|\
+    const REPLACED: &str = ", not|not|( not|instead of|, instead of|rather than|replaces|supersedes|\
         replacing|, replacing|( was|, was|was|( previously|, previously|( formerly|, formerly|\
         down from|, down from|( down from|up from|, up from|( up from";
-    let price = |m: &Money, corrected| {
-        Some(Price {
-            amount: format!("USD {}", m.number),
-            corrected,
-            cents: m.value?,
-        })
-    };
     let (first, last) = (amounts.first()?, amounts.last()?);
     let before = &words[..first.start];
-    if words.iter().any(|t| t.text == "?") || !settled(&words[last.end..]) {
+    if words.iter().any(|t| t.text == "?") {
         return None;
     }
-    match amounts {
-        [only] if introduces(before) => price(only, has(before, &CORRECTED)),
+    let mut after = &words[last.end..];
+    let (current, corrected) = match amounts {
+        [only] if introduces(before) => (only, has(before, &CORRECTED)),
         [a, b] if a.value.is_some() && b.value.is_some() => {
             let mut between = &words[a.end..b.start];
-            if eat(&mut between, "->") && introduces(before)
-                || eat(&mut between, "to") && changes(before)
+            if replaced_by(before, between)
+                || matches!(between, [t] if t.text == "to") && changes(before)
             {
-                price(b, true).filter(|_| between.is_empty())
-            } else if eat(&mut between, REPLACED) && between.is_empty() && introduces(before) {
-                price(a, true)
+                (b, true)
+            } else if eat(&mut between, REPLACED) && old_label(between) && introduces(before) {
+                take(&mut after, &NOUNS);
+                (a, true)
             } else {
-                None
+                return None;
             }
         }
-        _ => None,
+        _ => return None,
+    };
+    if !settled(after) {
+        return None;
     }
+    Some(Price {
+        amount: format!("USD {}", current.number),
+        corrected,
+        cents: current.value?,
+    })
 }
 
 /// Counts, dates, times and references cannot be mistaken for a price.
@@ -500,20 +560,21 @@ fn sentences<'t, 'a>(words: &'t [Token<'a>]) -> Vec<&'t [Token<'a>]> {
 fn message(lines: &[&str]) -> Reading {
     let mut out = Reading::default();
     let mut stated = None;
+    let mut retired = None;
     let (mut corrected, mut fault) = (false, false);
     let signed = lines.iter().position(|s| signoff(s)).unwrap_or(lines.len());
     let (body, footer) = lines.split_at(signed);
     let body = paragraphs(body).into_iter().map(|p| (p, true));
     let footer = paragraphs(footer).into_iter().map(|p| (p, false));
-    for (paragraph, numbers) in body.chain(footer) {
+    for (paragraph, in_body) in body.chain(footer) {
         for words in sentences(&tokens(&paragraph)) {
             let amounts = money(words);
-            let found = statement(words, &amounts);
+            let found = in_body.then(|| statement(words, &amounts)).flatten();
             let named = has(words, &NOUNS) || has(words, &ALSO_NOUNS);
             out.talk |= named || !amounts.is_empty();
             out.doubt |= words.iter().any(|t| foreign(t.text));
             // Phone numbers and street addresses follow a sign-off.
-            let mut known = vec![!numbers; words.len()];
+            let mut known = vec![!in_body; words.len()];
             for m in &amounts {
                 known[m.start..m.end].fill(true);
             }
@@ -527,7 +588,19 @@ fn message(lines: &[&str]) -> Reading {
             corrected |= words
                 .iter()
                 .any(|t| matches!(t.text, "correction" | "corrected" | "revised" | "revision"));
-            if let Some(mut price) = found {
+            if in_body
+                && let [old] = amounts.as_slice()
+                && let Some(value) = old.value
+                && withdrawn(words, old)
+            {
+                out.doubt |= retired.replace(value).is_some();
+            } else if let Some(mut price) = found {
+                if let [a, b] = amounts.as_slice()
+                    && let (Some(first), Some(last)) = (a.value, b.value)
+                {
+                    let old = if first == price.cents { last } else { first };
+                    out.doubt |= retired.replace(old).is_some();
+                }
                 price.corrected |= corrected;
                 fault &= !price.corrected;
                 out.money.push(Some(price.cents));
@@ -539,14 +612,25 @@ fn message(lines: &[&str]) -> Reading {
             }
         }
     }
+    if let Some(old) = retired
+        && !stated
+            .as_ref()
+            .is_some_and(|p| p.corrected && p.cents != old)
+    {
+        out.money.push(Some(old));
+        out.doubt = true;
+    }
     out.doubt |= fault;
     let same = |p: &Price| out.money.iter().all(|v| *v == Some(p.cents));
     out.price = stated.filter(|p| !out.doubt && !out.stray && same(p));
+    if out.price.is_some() {
+        out.superseded = retired;
+    }
     out
 }
 
-/// Reads the new text of each message in order. Quoted history may only repeat
-/// amounts from earlier messages. Anything else there could be a late addition.
+/// A correction can explicitly retire a price even in a partial thread.
+/// Other amounts below a boundary can cast doubt, never establish a price.
 pub(crate) fn read(account: &Account, thread: &[&Message]) -> Vec<Reading> {
     // An amount needs a number somewhere in the conversation. Test the
     // entire thread: a later reply with no digits can still retract a price.
@@ -558,27 +642,75 @@ pub(crate) fn read(account: &Account, thread: &[&Message]) -> Vec<Reading> {
         return thread.iter().map(|_| Reading::default()).collect();
     }
     let mut seen = HashSet::new();
+    let mut previous = HashMap::new();
     let mut out = Vec::with_capacity(thread.len());
-    for (at, m) in thread.iter().enumerate() {
-        let own = mailbox(&m.from).is_some_and(|a| own_address(account, a));
-        let new = written(&m.body, &account.signature, own);
+    for m in thread {
+        let sender = mailbox(&m.from);
+        let own = sender.is_some_and(|a| own_address(account, a));
+        let authored = super::before_quote(m);
+        let new = written(authored, &account.signature, own);
         let mut reading = message(&new.lines);
-        let added = new.rest.iter().any(|line| {
+        // "Correction: USD 650" can refer back to this sender's own
+        // previous offer. A correction naming the old amount is more specific.
+        let sender = sender.map(str::to_ascii_lowercase);
+        let prior = sender.as_ref().and_then(|s| previous.remove(s));
+        let retired = reading
+            .price
+            .as_ref()
+            .filter(|p| p.corrected)
+            .and(reading.superseded.or(prior));
+        // Formatting may be the only indication that the offer is quoted.
+        // The older text can contest a price, but cannot supply one.
+        let history = m.body[authored.len()..].lines().map(str::trim);
+        for (line, html) in new
+            .rest
+            .into_iter()
+            .map(|line| (line, false))
+            .chain(history.map(|line| (line, true)))
+        {
             let text = plain(line);
-            money(&tokens(&text))
-                .iter()
-                .any(|m| !seen.contains(m.number))
-        });
-        if added {
+            let words = tokens(&text);
+            let amounts = money(&words);
+            if amounts.is_empty() {
+                continue;
+            }
+            if (html || line.starts_with('>'))
+                && let [amount] = amounts.as_slice()
+                && let Some(value) = amount.value
+            {
+                if retired == Some(value) {
+                    continue;
+                }
+                // A reply quoting a known price can still contradict
+                // another offer. Never promote the quotation to a price.
+                if reading.price.is_none()
+                    && seen.contains(&value)
+                    && !doubtful(&words)
+                    && !has(&words, &FAULT)
+                {
+                    reading.money.push(Some(value));
+                    continue;
+                }
+            }
+            // A pipe can start a table row, and '<' can be a price limit.
+            if !html
+                && !quoted(line)
+                && amounts
+                    .iter()
+                    .all(|m| m.value.is_some_and(|v| seen.contains(&v)))
+            {
+                continue;
+            }
             reading.price = None;
             reading.money.push(None);
             reading.talk = true;
+            break;
         }
-        let later = if at + 1 < thread.len() { &*m.body } else { "" };
-        for line in later.lines() {
-            let text = plain(line);
-            let numbers = tokens(&text).into_iter().filter(Token::number);
-            seen.extend(numbers.map(|t| t.text.to_owned()));
+        if let Some(price) = &reading.price {
+            seen.insert(price.cents);
+            if let Some(sender) = sender {
+                previous.insert(sender, price.cents);
+            }
         }
         out.push(reading);
     }
@@ -632,4 +764,132 @@ pub(crate) fn sole<'r, 'm>(
     let vendor = senders.next()??;
     let same = senders.all(|a| a.is_some_and(|a| a.eq_ignore_ascii_case(vendor)));
     same.then(|| standing(account, thread, readings, vendor))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Draft, Route, Settings, Task, analyze, suggest};
+    use spoke_model::Provider;
+
+    #[test]
+    fn ambiguous_history_never_supplies_a_quote_or_hold_amount() {
+        let account = Account {
+            id: "work".into(),
+            email: "pat@example.test".into(),
+            name: "Pat".into(),
+            signature: String::new(),
+            aliases: vec![],
+            sample: true,
+            provider: Provider::Graph,
+        };
+        let mut settings = Settings::new(&account.id);
+        settings.route = Route::Local;
+        let draft = Draft {
+            account_id: account.id.clone(),
+            thread_id: Some("t".into()),
+            to: "alex@example.test".into(),
+            ..Default::default()
+        };
+        let old = Message {
+            id: "original".into(),
+            account_id: account.id.clone(),
+            thread_id: "t".into(),
+            from: draft.to.clone(),
+            body: "Quote: USD 800.".into(),
+            at: 1,
+            ..Default::default()
+        };
+        let check = |messages: &[Message]| {
+            let report = analyze(&settings, &account, messages).unwrap();
+            assert!(report.quote.is_none(), "{}", messages[0].body);
+            let hold = Task::Compose("Ask them to hold the quote through Friday".into());
+            let reply = suggest(&settings, &account, messages, &draft, hold, None, 1).unwrap();
+            assert_eq!(
+                reply.body,
+                "Could you please hold the quote through Friday?"
+            );
+            assert!(reply.sources.is_empty());
+        };
+        let correction = "Correction: the quote is USD 650, not USD 800.";
+        for quoted in [correction, "Please disregard the USD 800 quote."] {
+            let own = Message {
+                id: "sent".into(),
+                from: account.email.clone(),
+                folder: "sent".into(),
+                body: format!("Thanks, reviewing.\n\nOn Tuesday, Alex wrote:\n> {quoted}"),
+                at: 2,
+                ..old.clone()
+            };
+            check(&[own, old.clone()]);
+        }
+        let implicit = Message {
+            id: "implicit".into(),
+            at: 2,
+            body: "Correction: USD 650.\n> Quote: USD 800.".into(),
+            ..old.clone()
+        };
+        let other = Message {
+            from: account.email.clone(),
+            ..old.clone()
+        };
+        check(&[implicit.clone(), other]);
+        let confirmed = analyze(&settings, &account, &[implicit, old.clone()]).unwrap();
+        assert_eq!(confirmed.quote.unwrap().amount, "USD 650");
+        for extra in [
+            "| Printing | USD 650 |\n| Delivery | USD 140 |\n| Total | USD 790 |",
+            "| Total | USD 800 |",
+            "< USD 800",
+            "> Quote: EUR 800.",
+            "> Quote: USD 800 or USD 790.",
+            "> Quote: USD 790.",
+        ] {
+            let revised = Message {
+                id: "revised".into(),
+                at: 2,
+                body: format!("{correction}\n\n{extra}"),
+                ..old.clone()
+            };
+            check(std::slice::from_ref(&revised));
+            check(&[revised, old.clone()]);
+        }
+    }
+
+    #[test]
+    fn replacement_direction_and_explicit_withdrawals() {
+        for body in [
+            "USD 800 replaced by USD 650.",
+            "Our previous quote of USD 800 has been replaced with USD 650.",
+            "The old USD 800 quote was superseded by USD 650.",
+            "The USD 800 quote has been revised to USD 650.",
+            "USD 650 replaces the old USD 800 quote.",
+            "Correction: the price is USD 650 instead of the original USD 800.",
+            "The quote was USD 800, now USD 650.",
+            "Please disregard the USD 800 quote. The corrected price is USD 650.",
+            "USD 800 was a typo. The correct total is USD 650.",
+            "Our quote was USD 800. It is now USD 650.",
+            "Updated quote: USD 650. This replaces our previous quote of USD 800.",
+        ] {
+            let price = message(&[body]).price.unwrap_or_else(|| panic!("{body}"));
+            assert_eq!(price.amount, "USD 650", "{body}");
+            assert!(price.corrected, "{body}");
+        }
+    }
+
+    #[test]
+    fn uncertain_replacements_do_not_supply_a_price() {
+        for body in [
+            "Has USD 800 been replaced by USD 650?",
+            "USD 800 may be replaced by USD 650.",
+            "USD 800 replaced by USD 650 if approved.",
+            "USD 800 replaced by EUR 650.",
+            "Please disregard USD 800. Correction: USD 800.",
+            "Please disregard USD 800. Correction: USD 650 or USD 700.",
+            "Please disregard USD 800 if approved. Correction: USD 650.",
+            "USD 800 to USD 650.",
+        ] {
+            assert_eq!(message(&[body]).price, None, "{body}");
+        }
+        assert_eq!(message(&["Thanks,", "Alex", "Quote: USD 800."]).price, None);
+    }
 }

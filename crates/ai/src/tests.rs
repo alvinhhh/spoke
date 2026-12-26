@@ -1431,6 +1431,84 @@ fn wire(frames: &[Value]) -> Vec<u8> {
 }
 
 #[test]
+fn unmarked_html_history_is_not_a_new_offer_deadline_or_request() {
+    let (settings, account, mut messages, draft) = fixture();
+    messages.truncate(1);
+    messages[0].body =
+        "Quote: USD 800.\nCould you confirm whether you want to go ahead by Friday?".into();
+    let prior = suggest(&settings, &account, &messages, &draft, Task::Reply, None, 1).unwrap();
+    assert!(prior.body.contains("800"));
+    messages[0].body_runs = vec![spoke_model::BodyRun {
+        start: 0,
+        length: messages[0].body.encode_utf16().count() as u32,
+        style: 16 | 1,
+    }];
+    assert_eq!(
+        prior.apply(&settings, &account, &messages, &draft, 2),
+        Err(Error::Stale)
+    );
+    assert!(source_text(&account, &messages[0]).is_empty());
+    let report = analyze(&settings, &account, &messages).unwrap();
+    assert!(report.quote.is_none());
+    assert!(report.summary.is_empty());
+    assert_eq!(report.classification.category, Category::Update);
+    let reply = suggest(&settings, &account, &messages, &draft, Task::Reply, None, 2).unwrap();
+    assert!(!reply.body.contains("800") && !reply.body.contains("Friday"));
+}
+
+#[test]
+fn html_history_can_dispute_an_offer_without_supplying_a_new_one() {
+    let (settings, account, mut messages, draft) = fixture();
+    let lead = "👍 Thanks.\n";
+    let sent = &mut messages[0];
+    sent.from = account.email.clone();
+    sent.to = vec![draft.to.clone()];
+    let quote = "Correction: USD 650.";
+    sent.body = format!("{lead}{quote}");
+    sent.body_runs = vec![spoke_model::BodyRun {
+        start: lead.encode_utf16().count() as u32,
+        length: quote.encode_utf16().count() as u32,
+        style: 16,
+    }];
+    assert_eq!(source_text(&account, sent), "👍 Thanks.");
+    let report = analyze(&settings, &account, &messages).unwrap();
+    assert!(report.quote.is_none());
+    let hold = Task::Compose("Ask them to hold the quote through Friday".into());
+    let reply = suggest(&settings, &account, &messages, &draft, hold, None, 2).unwrap();
+    assert!(!reply.body.contains("800") && !reply.body.contains("650"));
+}
+
+#[test]
+fn mcp_handoff_never_attributes_a_quoted_offer_to_the_sender() {
+    let (mut settings, account, mut messages, draft) = fixture();
+    settings.route = Route::ClaudeCode;
+    let sent = &mut messages[1];
+    sent.from = account.email.clone();
+    sent.to = vec![draft.to.clone()];
+    sent.folder = "sent".into();
+    let lead = "👋 Let me check.\n";
+    let quote = "We accept USD 800.";
+    sent.body = format!("{lead}{quote}");
+    sent.body_runs.push(spoke_model::BodyRun {
+        start: lead.encode_utf16().count() as _,
+        length: quote.encode_utf16().count() as _,
+        style: 16,
+    });
+    let current = mcp::Current {
+        settings: &settings,
+        account: &account,
+        messages: &messages,
+        draft: &draft,
+        now: 10,
+    };
+    let approved = mcp::Scope::new(&current, &account.email, None).unwrap();
+    let mut handoff = mcp::Handoff::open(approved.clone(), 10, 30);
+    let text = handoff.read(&approved, 11).unwrap();
+    assert!(text.contains("Let me check."));
+    assert!(!text.contains(quote));
+}
+
+#[test]
 fn mcp_handoff_is_one_time_and_content_only() {
     let (mut s, a, mut m, d) = fixture();
     s.route = Route::ClaudeCode;

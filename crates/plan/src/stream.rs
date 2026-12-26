@@ -131,15 +131,41 @@ enum Step {
     Done(Completed),
 }
 
+/// A floating slug may resolve to a snapshot named `<slug>-YYYY-MM-DD`.
+fn snapshot_base(model: &str) -> Option<&str> {
+    let (base, date) = model.split_at_checked(model.len().checked_sub(11)?)?;
+    if !date.bytes().enumerate().all(|(i, b)| match i {
+        0 | 5 | 8 => b == b'-',
+        _ => b.is_ascii_digit(),
+    }) {
+        return None;
+    }
+    let year = date[1..5].parse::<u16>().ok()?;
+    let month = date[6..8].parse::<u8>().ok()?;
+    let day = date[9..].parse::<u8>().ok()?;
+    let days = match month {
+        2 if year.is_multiple_of(400) || (year.is_multiple_of(4) && !year.is_multiple_of(100)) => {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    (year > 0 && (1..=days).contains(&day)).then_some(base)
+}
+
 /// Builds the reply from events.
-struct Assembly {
+struct Assembly<'a> {
     cap: usize,
     request_id: Option<String>,
     response_id: Option<String>,
+    requested_model: &'a str,
+    served_model: Option<String>,
     items: BTreeMap<u64, Item>,
 }
 
-impl Assembly {
+impl Assembly<'_> {
     fn event(&mut self, event: &Value) -> Result<Step> {
         let kind = event["type"]
             .as_str()
@@ -231,6 +257,28 @@ impl Assembly {
         if *self.response_id.get_or_insert_with(|| id.to_owned()) != id {
             return Err(protocol("response_id"));
         }
+        if let Some(value) = response.get("model") {
+            let model = value
+                .as_str()
+                .filter(|s| crate::session::is_slug(s))
+                .ok_or_else(|| protocol("served_model"))?;
+            // The service can echo the alias and its resolution in either
+            // order, but it cannot change snapshots during one response.
+            if model != self.requested_model {
+                if snapshot_base(model) != Some(self.requested_model)
+                    || snapshot_base(self.requested_model).is_some()
+                    || self
+                        .served_model
+                        .as_deref()
+                        .is_some_and(|prior| prior != self.requested_model && prior != model)
+                {
+                    return Err(protocol("served_model"));
+                }
+                self.served_model = Some(model.to_owned());
+            } else if self.served_model.is_none() {
+                self.served_model = Some(model.to_owned());
+            }
+        }
         if response["store"] == true {
             return Err(protocol("stored"));
         }
@@ -279,6 +327,10 @@ impl Assembly {
         if response["status"].as_str() != Some("completed") {
             return Err(protocol("status"));
         }
+        // The model may first appear on any envelope, including this one.
+        if self.served_model.is_none() {
+            return Err(protocol("served_model"));
+        }
         if let Some(output) = response["output"].as_array() {
             let mut items = BTreeMap::new();
             for (at, item) in (0u64..).zip(output) {
@@ -298,10 +350,7 @@ impl Assembly {
         let usage = &response["usage"];
         Ok(Completed {
             text,
-            served_model: response["model"]
-                .as_str()
-                .filter(|model| crate::session::is_slug(model))
-                .map(str::to_owned),
+            served_model: self.served_model.take(),
             tokens: usage["input_tokens"]
                 .as_u64()
                 .zip(usage["output_tokens"].as_u64())
@@ -370,6 +419,7 @@ fn clean(text: &str) -> String {
 pub(crate) fn read(
     mut body: Box<dyn Body>,
     request_id: Option<String>,
+    requested_model: &str,
     cap: usize,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<Completed> {
@@ -378,6 +428,8 @@ pub(crate) fn read(
         cap,
         request_id,
         response_id: None,
+        requested_model,
+        served_model: None,
         items: BTreeMap::new(),
     };
     loop {

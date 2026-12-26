@@ -18,6 +18,7 @@ fn run(bytes: &[u8], size: usize) -> (Result<String>, String) {
     let result = read(
         Box::new(Chunks(chunks.into_iter())),
         None,
+        "model-a",
         CAP,
         &mut |event| {
             if let Event::Text { delta } = event {
@@ -37,7 +38,7 @@ fn stream(events: &[Value]) -> Vec<u8> {
 }
 
 fn created() -> Value {
-    json!({"type": "response.created", "response": {"id": "r"}})
+    json!({"type": "response.created", "response": {"id": "r", "model": "model-a", "status": "in_progress"}})
 }
 
 fn message(phase: &str, text: &str) -> Value {
@@ -55,7 +56,73 @@ fn delta(at: u64, text: &str) -> Value {
 }
 
 fn completed(output: Value) -> Value {
-    json!({"type": "response.completed", "response": {"id": "r", "status": "completed", "output": output}})
+    json!({"type": "response.completed", "response": {"id": "r", "model": "model-a", "status": "completed", "output": output}})
+}
+
+#[test]
+fn a_matching_model_is_required_by_completion() {
+    let early =
+        json!({"type": "response.created", "response": {"id": "r", "status": "in_progress"}});
+    let end = json!({"type": "response.completed", "response": {"id": "r", "status": "completed", "output": []}});
+    let mut mismatch = completed(json!([]));
+    mismatch["response"]["model"] = json!("model-b");
+
+    for (first, last, accepted) in [
+        (early.clone(), end.clone(), false),
+        (early.clone(), completed(json!([])), true),
+        (created(), end, true),
+        (early, mismatch.clone(), false),
+        (created(), mismatch, false),
+    ] {
+        let events = [first, added(0, "final_answer"), delta(0, "preview"), last];
+        let (result, shown) = run(&stream(&events), 7);
+        assert_eq!(shown, "preview");
+        if accepted {
+            assert_eq!(result.unwrap(), "preview");
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Protocol);
+            assert_eq!(error.reason(), Some("served_model"));
+        }
+    }
+}
+
+#[test]
+fn every_reported_model_must_match_the_request() {
+    let reply = |first: Value, last: Value| {
+        let mut start = created();
+        start["response"]["model"] = first;
+        let mut end = completed(json!([message("", "OK")]));
+        end["response"]["model"] = last;
+        run(&stream(&[start, end]), 7).0
+    };
+    let slug = json!("model-a");
+    let dated = json!("model-a-2024-02-29");
+    for (first, last) in [
+        (slug.clone(), slug.clone()),
+        (slug.clone(), dated.clone()),
+        (dated.clone(), slug.clone()),
+    ] {
+        assert_eq!(reply(first, last).unwrap(), "OK");
+    }
+    for wrong in [
+        json!("model-b"),
+        json!("model-a-mini"),
+        json!("model-a-2025-02-29"),
+        json!("model-a-2026-12-01-extra"),
+        json!("model-a bad"),
+        json!(null),
+        json!(42),
+    ] {
+        for error in [
+            reply(wrong.clone(), slug.clone()).unwrap_err(),
+            reply(slug.clone(), wrong).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::Protocol);
+            assert_eq!(error.reason(), Some("served_model"));
+        }
+    }
+    assert!(reply(dated, json!("model-a-2026-12-01")).is_err());
 }
 
 #[test]

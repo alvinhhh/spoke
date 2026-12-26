@@ -15,7 +15,7 @@ use self::{
     ledger::{Ending, Ledger, Owner, Saved},
 };
 use super::{Cancel, Engine, Error, State, check};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use spoke_plan::{
     CancelToken, Connected, ConnectionId, ConnectionStatus, ErrorKind, HostId, LocalAccount,
@@ -145,7 +145,6 @@ struct Live {
     sign_in: Option<SignInJob>,
     /// Registered with ChatGPT by a sign-in that failed afterwards. The next one reuses it.
     unfinished: Option<ConnectionId>,
-    models: Option<Vec<Listed>>,
     preview: Option<SamplePreview>,
     draft: Option<Arc<DraftJob>>,
     /// Set while a model request runs.
@@ -156,15 +155,6 @@ struct Live {
     /// Why the credential store could not be used. Asking again can show an OS prompt, so
     /// polling repeats this instead.
     blocked: Option<Failure>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Listed {
-    slug: String,
-    name: String,
-    verified: bool,
-    served_model: Option<String>,
 }
 
 #[derive(Clone)]
@@ -278,20 +268,22 @@ impl Shared {
         };
         if result.is_ok() {
             // `spoke_plan` dropped these together with the previous session.
-            live.models = None;
             live.preview = None;
             live.unfinished = None;
             live.revocation = None;
             live.blocked = None;
         }
+        let Some(job) = live.sign_in.as_mut().filter(|job| job.id == id) else {
+            return;
+        };
+        // A replaced or forgotten attempt cannot supply the registration
+        // for a future sign-in when its callback eventually returns.
         if let Err(Failure::Plan(error)) = &result
+            && job.is_running()
             && let Some(connection) = error.connection()
         {
             live.unfinished = Some(connection.clone());
         }
-        let Some(job) = live.sign_in.as_mut().filter(|job| job.id == id) else {
-            return;
-        };
         match result {
             Ok(connected) => {
                 job.phase = Phase::Completed;
@@ -631,22 +623,7 @@ impl Call<'_> {
     fn models(&self) -> Result<(), Problem> {
         let (plan, session) = self.session()?;
         let stop = CancelToken::new();
-        let found = self.ask(&plan, &stop, || session.models(&stop))?;
-        self.live(|live| {
-            let known = live.models.take().unwrap_or_default();
-            let listed = found.into_iter().map(|model| {
-                let checked = known
-                    .iter()
-                    .find(|old| old.slug == model.slug && old.verified);
-                Listed {
-                    verified: checked.is_some(),
-                    served_model: checked.and_then(|old| old.served_model.clone()),
-                    slug: model.slug,
-                    name: model.display_name,
-                }
-            });
-            live.models = Some(listed.collect());
-        });
+        self.ask(&plan, &stop, || session.models(&stop))?;
         Ok(())
     }
 
@@ -658,14 +635,7 @@ impl Call<'_> {
         let (plan, session) = self.session()?;
         let _slot = self.slot()?;
         let stop = CancelToken::new();
-        let checked = self.ask(&plan, &stop, || session.verify_model(model, &stop))?;
-        self.live(|live| {
-            let mut listed = live.models.iter_mut().flatten();
-            if let Some(listed) = listed.find(|listed| listed.slug == model) {
-                listed.verified = true;
-                listed.served_model = checked.served_model;
-            }
-        });
+        self.ask(&plan, &stop, || session.verify_model(model, &stop))?;
         Ok(())
     }
 
@@ -755,6 +725,13 @@ impl Call<'_> {
             saved.ending = saved.ending.max(wanted);
             Some((id, saved.ending?, interrupted))
         })?;
+        if wanted == Some(Ending::Forget)
+            && let Some(id) = self.live(|live| live.unfinished.take())
+            && begun.as_ref().is_none_or(|(saved, _, _)| *saved != id)
+            && let Some(plan) = lock(&self.shared.plan).clone()
+        {
+            plan.client.discard_unverified(&self.account, &id);
+        }
         let Some((id, ending, interrupted)) = begun else {
             return Ok(());
         };
@@ -770,7 +747,6 @@ impl Call<'_> {
             }
         })?;
         self.live(|live| {
-            live.models = None;
             live.preview = None;
             live.draft = None;
             live.unfinished.take_if(|known| *known == id);
@@ -848,7 +824,7 @@ impl Call<'_> {
         &self,
         failure: Option<Failure>,
         blocked: Option<Failure>,
-    ) -> super::Result<(Value, Option<UsageSnapshot>)> {
+    ) -> super::Result<(Value, Option<(UsageSnapshot, Session)>)> {
         let mut view = self.blank("notConnected");
         // Never ask the OS again just to draw the page.
         let opened = match blocked {
@@ -874,7 +850,10 @@ impl Call<'_> {
                     "name": info.name,
                 });
                 view["usage"] = usage_view(&snapshot);
-                usage = (info.status == ConnectionStatus::Ready).then_some(snapshot);
+                if info.status == ConnectionStatus::Ready {
+                    view["models"] = json!(session.listed_models());
+                    usage = Some((snapshot, session));
+                }
             }
             Err(blocked) => {
                 let unreadable = matches!(blocked, Failure::Unreadable);
@@ -891,11 +870,11 @@ impl Call<'_> {
             &self.owner.generation,
             |blocked| self.connection_view(failure.clone(), blocked),
             |live, (mut view, usage)| {
-                if let Some(usage) = &usage {
-                    view["models"] = json!(live.models);
+                if let Some((usage, session)) = &usage {
                     view["preview"] = live
                         .preview
                         .as_ref()
+                        .filter(|preview| session.preview_pending(&preview.id))
                         .map(|preview| preview_view(preview, usage))
                         .into();
                 }

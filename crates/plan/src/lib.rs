@@ -62,7 +62,9 @@ pub use sample::{
     real_mail_gate,
 };
 pub use secret::{SecretBytes, SecretStore, StoreError};
-pub use session::{ConnectionInfo, ConnectionStatus, Model, Revocation, Session, VerifiedModel};
+pub use session::{
+    ConnectionInfo, ConnectionStatus, ListedModel, Model, Revocation, Session, VerifiedModel,
+};
 pub use stream::Event;
 pub use transport::{Body, HttpTransport, Limits, Request, Response, Transport, TransportError};
 pub use usage::{TokenUsage, UsageControls, UsageSnapshot, UsageStatus};

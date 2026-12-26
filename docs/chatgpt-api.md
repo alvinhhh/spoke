@@ -57,11 +57,13 @@ A ChatGPT problem is a normal reply with `error` set. A failed reply keeps the u
 3. On `completed`, read `status`. `planAccessMissing` means the user signed in but didn't allow plan use. Offer `connect` with `enablePlan:true`.
 4. If `showPlanWelcome` is true, show "You're using your ChatGPT plan" with a "Got it" button, once per `signIn.id`.
 
-Calling `connect` again replaces a sign-in that is still waiting. Signing in again only accepts the same ChatGPT account and workspace. To switch, `forget` first.
+Calling `connect` again replaces a sign-in that is still waiting. Signing in again only accepts the same ChatGPT account and workspace. To switch, `forget` first. This also clears the registration kept in memory for retrying an unfinished sign-in.
 
 ## Checking a model
 
-Being listed doesn't prove access, so a model has to pass `verify` before it can be used. First tell the user that this sends one short test message with none of their mail, and that it counts toward their plan. Send `consent:true` only from the button that agrees to that. The result lasts until Spoke restarts or the user signs in again.
+Being listed doesn't prove access, so a model has to pass `verify` before it can be used. First tell the user that this sends one short test message with none of their mail, and that it counts toward their plan. Send `consent:true` only from the button that agrees to that. A check lasts until Spoke restarts, the user signs in again, or the provider withdraws or changes that model.
+
+The response must identify the requested model or a dated version of it. Drafts must report the same version that passed the test. A missing or changed model discards the result, clears pending previews for that model and returns `chooseModel`. A new test requires another tap. Spoke never switches models automatically.
 
 ## Drafting
 
@@ -126,4 +128,4 @@ These come from its [interface guidelines](https://developers.openai.com/siwc/ui
 
 The mailbox names a record before the record is stored, so a crash can't leave a credential that nothing would delete. Removing a mailbox deletes its record first. If the store refuses, `remove` returns `unavailable` and the mailbox stays, so the user can try again.
 
-If the store fails in the last moment of a sign-in, OpenAI has already issued a session that Spoke could not keep or revoke. The user can end it in ChatGPT's settings.
+If OpenAI issued credentials before a canceled or failed sign-in, a session can remain active at OpenAI. Spoke drops rejected credentials locally. It cannot prove that revoking a new token would leave existing sign-ins intact. Review connected apps in ChatGPT settings to end any unwanted session.

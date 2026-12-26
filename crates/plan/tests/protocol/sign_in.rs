@@ -234,6 +234,33 @@ fn a_refused_code_keeps_the_registration_for_the_retry() {
 }
 
 #[test]
+fn discarding_only_an_unverified_registration_does_not_sign_out_a_valid_session() {
+    let world = World::new();
+    let first = world.sign_in();
+    world.client.discard_unverified(&sample(), &first);
+    assert!(world.session(&first).models(&never()).is_ok());
+    world.api.server().token.push_back(Reply::json(
+        400,
+        serde_json::json!({"error": "invalid_grant"}),
+    ));
+    let failure = world.try_sign_in(SignIn::new(sample())).unwrap_err();
+    let pending = failure.connection().unwrap().clone();
+    let other = spoke_plan::LocalAccount::sample("other").unwrap();
+    world.client.discard_unverified(&other, &pending);
+    assert!(world.client.connection(&sample(), &pending).is_ok());
+    world.client.discard_unverified(&sample(), &pending);
+    assert_eq!(
+        world
+            .client
+            .connection(&sample(), &pending)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UnknownConnection
+    );
+    assert!(world.session(&first).models(&never()).is_ok());
+}
+
+#[test]
 fn identity_without_plan_use_signs_in_but_cannot_run_models() {
     for scope in [
         "openid profile email offline_access",

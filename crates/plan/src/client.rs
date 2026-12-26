@@ -294,6 +294,19 @@ impl PlanClient {
         Ok(SignedOut { revocation })
     }
 
+    /// Drop a registration kept for a retry after sign-in failed before
+    /// verification. A verified connection always needs regular forget.
+    /// This operation never reads or changes the credential store.
+    pub fn discard_unverified(&self, account: &LocalAccount, id: &ConnectionId) {
+        let mut connections = lock(&self.0.connections);
+        if connections
+            .get(id)
+            .is_some_and(|c| c.discard_unverified(account))
+        {
+            connections.remove(id);
+        }
+    }
+
     /// Sign out and delete the whole record. Use when the Spoke account is
     /// removed.
     pub fn forget(

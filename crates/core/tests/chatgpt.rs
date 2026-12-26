@@ -524,6 +524,34 @@ fn the_mailbox_names_a_credential_before_it_is_stored() {
 }
 
 #[test]
+fn forgetting_drops_a_failed_registration_before_the_next_attempt() {
+    for forget in [false, true] {
+        let app = App::new();
+        app.world
+            .api
+            .server()
+            .token
+            .push_back(Reply::json(400, json!({"error":"invalid_grant"})));
+        visit(&app.begin());
+        assert_eq!(app.finished()["signIn"]["phase"], "failed");
+        assert!(app.wallet.records().is_empty());
+        if forget {
+            let reads = app.wallet.calls.load(Ordering::SeqCst);
+            assert_eq!(app.call("forget", json!({}))["status"], "notConnected");
+            assert_eq!(app.wallet.calls.load(Ordering::SeqCst), reads);
+        }
+        let state = app.call("connect", json!({}));
+        let url = url::Url::parse(state["signIn"]["url"].as_str().unwrap()).unwrap();
+        let fresh = url
+            .query_pairs()
+            .any(|(k, v)| k == "client_id" && v == "dynamic_agent_client");
+        assert_eq!(fresh, forget);
+        visit(&app.world.api.approve(url.as_str()));
+        assert_eq!(app.finished()["status"], "ready");
+    }
+}
+
+#[test]
 fn signing_out_keeps_the_registration_and_forgetting_deletes_it() {
     let app = App::ready();
     let record = app.wallet.records();
@@ -737,6 +765,36 @@ fn only_the_newest_preview_can_be_approved() {
     assert_eq!(state["preview"]["id"], new["id"]);
     app.world.reply(answer("Thank you."));
     assert_eq!(app.approve(&new)["error"], Value::Null);
+}
+
+#[test]
+fn a_different_model_invalidates_the_picker_and_can_be_checked_again() {
+    for served in ["model-b", "model-a-2026-12-02"] {
+        let app = App::ready();
+        let mut end = fixture::completed("Wrong model");
+        end["response"]["model"] = json!(served);
+        let id = app.start(Reply::events(&[
+            created(),
+            message_added(),
+            delta("Wrong model"),
+            end,
+        ]));
+        let draft = wait("model check", || {
+            let draft = app.poll(&id, &json!(0));
+            (draft["phase"] != "running").then_some(draft)
+        });
+        assert_eq!(draft["phase"], "failed");
+        assert_eq!(draft["error"]["recovery"], "chooseModel");
+        assert!(!draft.to_string().contains("Wrong model"));
+        for page in [app.status(), app.call("models", json!({}))] {
+            assert_eq!(page["models"][0]["verified"], false);
+            assert!(page["models"][0]["servedModel"].is_null());
+        }
+        assert_eq!(app.sent(), 2, "no automatic retry");
+        app.check_model();
+        assert_eq!(app.status()["models"][0]["verified"], true);
+        assert_eq!(app.preview()["model"], "model-a");
+    }
 }
 
 #[test]

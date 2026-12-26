@@ -125,6 +125,12 @@ pub(crate) fn attribution(lines: &[&str]) -> Option<usize> {
     if lower.ends_with("wrote:") || lower.starts_with("on ") && lower.contains(" wrote:") {
         return Some(1);
     }
+    if first
+        .strip_suffix([':', '：'])
+        .is_some_and(|author| crate::style::localized_attribution(plain(author).trim()))
+    {
+        return Some(1);
+    }
     let dated = first.contains(|c: char| c.is_ascii_digit() || c == '@');
     if lower.starts_with("on ") && dated && !lower.ends_with(['.', '!', '?']) {
         for (index, line) in lines.iter().enumerate().take(3).skip(1) {
@@ -143,6 +149,61 @@ pub(crate) fn attribution(lines: &[&str]) -> Option<usize> {
     (lower.ends_with(':') && dated && quotes()).then_some(1)
 }
 
+// Match adjacent fields in the same language. Routes and date ranges also
+// use "De" and "Da", so require a mail-specific field or an address.
+fn localized_header(lines: &[&str]) -> bool {
+    fn field(line: &str) -> Option<(String, &str)> {
+        let (key, value) = line.trim_start_matches('*').split_once(':')?;
+        let value = value.trim_start_matches('*').trim();
+        (key.len() <= 24 && !value.is_empty()).then(|| (plain(key.trim_end()), value))
+    }
+
+    let Some(first) = lines.first() else {
+        return false;
+    };
+    let first = first.trim_start().trim_start_matches('*');
+    if !first.starts_with(['v', 'V', 'd', 'D']) {
+        return false;
+    }
+    let Some((key, sender)) = field(first) else {
+        return false;
+    };
+    let (fields, other): (&[&str], &[&str]) = match key.as_str() {
+        "von" => (&["gesendet", "betreff"], &["an", "cc", "datum"]),
+        "da" => (
+            &["inviato", "inviata", "inviato il", "oggetto"],
+            &["a", "cc", "data"],
+        ),
+        "de" => (
+            &[
+                "envoyé",
+                "envoyé le",
+                "objet",
+                "enviado",
+                "enviado el",
+                "asunto",
+            ],
+            &["à", "para", "cc", "date", "fecha"],
+        ),
+        _ => return false,
+    };
+    for line in lines.iter().skip(1).take(5) {
+        let Some((key, value)) = field(line.trim()) else {
+            break;
+        };
+        if fields.contains(&key.as_str()) {
+            return true;
+        }
+        if !other.contains(&key.as_str()) {
+            break;
+        }
+        if sender.contains('@') || value.contains('@') {
+            return true;
+        }
+    }
+    false
+}
+
 /// The header block that some clients put above unmarked history.
 pub(crate) fn header(lines: &[&str]) -> bool {
     let starts = |line: &str, names: &[&str]| {
@@ -152,12 +213,13 @@ pub(crate) fn header(lines: &[&str]) -> bool {
                 .is_some_and(|s| s.eq_ignore_ascii_case(name.as_bytes()))
         })
     };
-    lines.first().is_some_and(|s| starts(s, &["from:"]))
-        && lines[1..]
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .take(5)
-            .any(|s| starts(s, &["sent:", "date:", "to:", "cc:", "subject:"]))
+    localized_header(lines)
+        || lines.first().is_some_and(|s| starts(s, &["from:"]))
+            && lines[1..]
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .take(5)
+                .any(|s| starts(s, &["sent:", "date:", "to:", "cc:", "subject:"]))
 }
 
 fn boundary(line: &str) -> bool {
@@ -209,4 +271,39 @@ pub(crate) fn written<'a>(text: &'a str, signature: &str, own: bool) -> Written<
     out.rest
         .extend(lines[at..].iter().filter(|s| !s.is_empty()));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localized_attribution_only_skips_the_marked_quote_when_a_reply_continues() {
+        let marker = "Le 2 juin, Maya a écrit\u{a0}:";
+        let body = format!("My first line\n{marker}\n> USD 900\nMy last line");
+        let parts = written(&body, "", false);
+        assert_eq!(parts.lines, ["My first line", "My last line"]);
+        assert_eq!(parts.rest, [marker, "> USD 900"]);
+    }
+
+    #[test]
+    fn unmarked_commitments_belong_to_history_only_after_a_header_block() {
+        let body = "Von: Berlin\nAn: Hamburg\nI accept USD 700.\n\
+                    Von: Maya <maya@paper.example>\nAn: Pat\nI accept USD 900.";
+        for own in [true, false] {
+            let parts = written(body, "", own);
+            assert_eq!(
+                parts.lines,
+                ["Von: Berlin", "An: Hamburg", "I accept USD 700."]
+            );
+            assert_eq!(
+                parts.rest,
+                [
+                    "Von: Maya <maya@paper.example>",
+                    "An: Pat",
+                    "I accept USD 900."
+                ]
+            );
+        }
+    }
 }

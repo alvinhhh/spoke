@@ -885,6 +885,50 @@ fn signature_and_history_stay_in_place() {
 }
 
 #[test]
+fn localized_history_stays_out_of_drafts_and_new_offers() {
+    let (settings, account, mut messages, _) = fixture();
+    messages.truncate(1);
+    for marker in [
+        "Von: Maya <maya@paper.example>\nGesendet: Montag\nBetreff: Angebot",
+        "*De\u{a0}:* Maya\r\n*ENVOYÉ\u{a0}:* lundi\r\n*Objet :* Devis",
+        "Da: Maya\nInviato: lunedì\nOggetto: Preventivo",
+        "De: Maya\nEnviado el: lunes\nAsunto: Presupuesto",
+        "Am 2. Juni schrieb Maya <maya@paper.example>:",
+        "Le 2 juin, Maya a écrit\u{a0}:",
+        "Il 2 giugno Maya ha scritto:",
+        "El 2 de junio, Maya escribió:",
+    ] {
+        let tail = format!("  \r\n\r\n{marker}\r\n\r\nI accept USD 900.\r\n");
+        let body = format!("Checking 👋{tail}");
+        assert_eq!(message_text(&account, &body), "Checking 👋", "{marker}");
+        assert_eq!(local::place("Edited", &body, ""), format!("Edited{tail}"));
+
+        messages[0].body = format!("Checking.\n\n{marker}\n\nQuote: USD 900.");
+        let report = analyze(&settings, &account, &messages).unwrap();
+        assert!(report.quote.is_none(), "{marker}");
+    }
+}
+
+#[test]
+fn isolated_labels_and_mentions_of_writing_stay_editable() {
+    let (_, account, _, _) = fixture();
+    for lead in [
+        "Von: Maya\nI checked.\nBetreff: Angebot",
+        "De : Paris\nÀ : Rome",
+        "Da: Milano\nA: Roma\nData: 2 giugno",
+        "De: Maya\n\nAsunto: Tomorrow",
+        "De: Maya\nBetreff: Angebot",
+        "Am 2. Juni treffen wir Maya:",
+        "Maya a écrit un livre :",
+        "Maya ha scritto: va bene.",
+        "Maya escribió ayer:",
+    ] {
+        let body = format!("{lead}\nI accept USD 900.");
+        assert_eq!(message_text(&account, &body), body, "{lead}");
+    }
+}
+
+#[test]
 fn unsaved_fields_survive_but_new_text_or_recipients_do_not_pass() {
     let (s, a, mut m, d) = fixture();
     let p = suggest(&s, &a, &m, &d, Task::Reply, None, 1).unwrap();
@@ -1209,6 +1253,7 @@ fn hostile_bodies_are_read_in_linear_time() {
         "\n".repeat(size),
         "> \n".repeat(size),
         "From:\n\n".repeat(size),
+        "Von: Maya\n\n".repeat(size),
         "a@b wrote:\n\n".repeat(size),
         "On 1\n".repeat(size),
         "-----\n\n".repeat(size),

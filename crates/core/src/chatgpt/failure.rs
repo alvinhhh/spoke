@@ -55,6 +55,15 @@ impl Failure {
             (kind.to_owned(), recovery.to_owned(), message.to_owned())
         };
         let (kind, recovery, message) = match (self, self.kind()) {
+            (Self::Plan(error), Some(ErrorKind::Protocol))
+                if error.reason() == Some("served_model") =>
+            {
+                own(
+                    "modelNotVerified",
+                    "chooseModel",
+                    "The response didn’t match the checked model. Check the model again.",
+                )
+            }
             (_, Some(kind)) => (camel(kind), camel(kind.recovery()), kind.to_string()),
             (Self::Locked, _) => own(
                 "credentialStoreLocked",

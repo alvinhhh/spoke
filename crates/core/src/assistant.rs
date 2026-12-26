@@ -114,6 +114,28 @@ impl Proposals {
         Ok(m.get(PROPOSALS)?.unwrap_or_default())
     }
 
+    // Drop prepared text before changing the style. Only the message IDs
+    // need to decode, even if an older suggestion format is unreadable.
+    fn invalidate_open(m: &Mailbox) -> spoke_store::Result<()> {
+        #[derive(Deserialize)]
+        struct History {
+            #[serde(default)]
+            closed: Vec<String>,
+        }
+        if let Some(History { closed }) = m.get(PROPOSALS)? {
+            if closed.is_empty() {
+                m.clear(PROPOSALS)?;
+            } else {
+                let history = Self {
+                    open: vec![],
+                    closed,
+                };
+                m.set(PROPOSALS, &history)?;
+            }
+        }
+        Ok(())
+    }
+
     fn add(&mut self, proposal: Proposal, clock: i64) {
         self.open.retain(|p| clock < p.suggestion.expires_at);
         self.open.push(proposal);
@@ -152,6 +174,20 @@ pub(crate) fn require(m: &Mailbox) -> Result<Settings> {
 
 fn styles(m: &Mailbox) -> Result<Vec<StyleProfile>> {
     Ok(m.get(STYLES)?.unwrap_or_default())
+}
+
+fn clear_style(m: &Mailbox) -> Result<()> {
+    let result = Proposals::invalidate_open(m);
+    match result {
+        Ok(()) => {}
+        // Unreadable history must not prevent explicit deletion. Report the
+        // loss of history, and never discard it on a transient storage error.
+        Err(spoke_store::Error::Invalid) => m.clear(PROPOSALS)?,
+        Err(error) => return Err(error.into()),
+    }
+    m.clear(STYLES)?;
+    result?;
+    Ok(())
 }
 
 fn conversation(m: &Mailbox, thread_id: Option<&str>) -> Result<Vec<Message>> {
@@ -303,17 +339,21 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
         } => {
             let m = state.store.mailbox(&account_id)?;
             let mut s = settings(m)?;
-            s.route = if enabled {
-                Route::Local
+            if enabled {
+                if s.route != Route::Local {
+                    // Finish any interrupted cleanup before restoring access.
+                    clear_style(m)?;
+                    s.predraft.enabled = false;
+                }
+                s.route = Route::Local;
+                m.set("assistant", &s)?;
             } else {
-                Route::Disabled
-            };
-            if !enabled {
+                // Each setting is a separate commit. Revoke both permissions first.
+                s.route = Route::Disabled;
                 s.predraft.enabled = false;
-                m.clear(STYLES)?;
-                m.clear(PROPOSALS)?;
+                m.set("assistant", &s)?;
+                clear_style(m)?;
             }
-            m.set("assistant", &s)?;
         }
         Suggest {
             account_id,
@@ -460,6 +500,7 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
             all.retain(|p| p.recipient() != profile.recipient());
             all.push(profile.clone());
             keep_last(&mut all, 50);
+            Proposals::invalidate_open(m)?;
             m.set(STYLES, &all)?;
             return value(&profile);
         }
@@ -480,14 +521,13 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
             saved.greeting = profile.greeting;
             saved.paragraph_break = profile.paragraph_break;
             let edited = value(saved)?;
+            Proposals::invalidate_open(m)?;
             m.set(STYLES, &all)?;
             return Ok(edited);
         }
         ClearStyle { account_id } => {
             let m = state.store.mailbox(&account_id)?;
-            m.clear(STYLES)?;
-            // Waiting text may already use the greeting.
-            m.clear(PROPOSALS)?;
+            clear_style(m)?;
         }
         GetAI { account_id } => return value(&settings(state.store.mailbox(&account_id)?)?),
         GetStyle { account_id } => {
@@ -1087,6 +1127,149 @@ mod tests {
             json!({"op":"setPredraft","accountId":"work","enabled":true,"paused":paused,
                 "dailyLimit":limit,"excludedSenders":excluded}),
         )
+    }
+
+    fn learn_greeting(state: &mut State) -> Value {
+        deliver(
+            state,
+            Message {
+                from: "alex@northwind.example".into(),
+                to: vec!["june@field.example".into()],
+                thread_id: "greeting".into(),
+                folder: "sent".into(),
+                ..vendor("greeting", "Hello June,\n\nThanks.")
+            },
+        );
+        run(
+            state,
+            json!({"op":"style","accountId":"work","messageIds":["greeting"],
+                "recipient":null,"consent":true}),
+        )
+    }
+
+    #[test]
+    fn style_changes_replace_waiting_text_and_keep_dismissals_and_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ready(&dir);
+        opt_in(&mut state, false, 3, json!(["elsewhere.example"])).unwrap();
+        let ask = |thread: &str| json!({"op":"predraft","accountId":"work","threadId":thread});
+        deliver(
+            &mut state,
+            Message {
+                thread_id: "ignored".into(),
+                at: NOW - 1,
+                unread: true,
+                ..vendor("ignored", "Can you confirm the date?")
+            },
+        );
+        let ignored = run(&mut state, ask("ignored"));
+        run(
+            &mut state,
+            json!({"op":"cancelSuggestion","accountId":"work","proposalId":ignored["proposalId"]}),
+        );
+        let other = compose(&state, "personal", "renewal");
+        let personal = suggest(&mut state, &other, "").unwrap();
+        let draft = compose(&state, "work", "quote");
+        let mut waiting = run(&mut state, ask("launch"));
+        let original = waiting["message"].clone();
+        let stored = |state: &State| {
+            let m = state.store.mailbox("work").unwrap();
+            m.get::<Value>("assistant").unwrap().unwrap()
+        };
+        // Two messages have counted towards the limit. Further preparations
+        // must leave that last slot free. At the cap even retries are paused.
+        let before = stored(&state);
+        assert_eq!(before["predraft"]["used"], 2);
+        let mut profile = Value::Null;
+        for change in ["style", "editStyle", "clearStyle"] {
+            let manual = suggest(&mut state, &draft, HOLD).unwrap();
+            match change {
+                "style" => profile = learn_greeting(&mut state),
+                "editStyle" => {
+                    profile["greeting"] = json!("hi");
+                    run(
+                        &mut state,
+                        json!({"op":change,"accountId":"work","profile":profile}),
+                    );
+                }
+                _ => {
+                    run(&mut state, json!({"op":change,"accountId":"work"}));
+                }
+            }
+            assert_eq!(
+                apply(&mut state, NOW, &manual["proposalId"], &draft),
+                Err(Error::Unavailable)
+            );
+            assert_eq!(at(&mut state, NOW, ask("ignored")), Err(Error::Unavailable));
+            let next = run(&mut state, ask("launch"));
+            assert_ne!(next["proposalId"], waiting["proposalId"]);
+            assert_ne!(next["message"], waiting["message"]);
+            assert_eq!(stored(&state), before);
+            waiting = next;
+        }
+        assert_eq!(waiting["message"], original);
+        let toggle = |on: bool| json!({"op":"setLocalAI","accountId":"work","enabled":on});
+        run(&mut state, toggle(true));
+        assert_eq!(run(&mut state, ask("launch")), waiting);
+        run(&mut state, toggle(false));
+        run(&mut state, toggle(true));
+        opt_in(&mut state, false, 3, json!(["elsewhere.example"])).unwrap();
+        assert_eq!(at(&mut state, NOW, ask("ignored")), Err(Error::Unavailable));
+        assert_eq!(stored(&state), before);
+        deliver(
+            &mut state,
+            Message {
+                thread_id: "third".into(),
+                unread: true,
+                ..vendor("third", "Can you confirm part three?")
+            },
+        );
+        run(&mut state, ask("third"));
+        run(&mut state, json!({"op":"clearStyle","accountId":"work"}));
+        assert_eq!(at(&mut state, NOW, ask("launch")), Err(Error::RateLimited));
+        run(
+            &mut state,
+            json!({"op":"checkSuggestion","accountId":"personal",
+                "proposalId":personal["proposalId"],"draft":other}),
+        );
+    }
+
+    #[test]
+    fn cleanup_failure_leaves_assistance_off_and_retries_before_enable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ready(&dir);
+        opt_in(&mut state, false, 1, json!([])).unwrap();
+        let profile = learn_greeting(&mut state);
+        let ask = json!({"op":"predraft","accountId":"work","threadId":"launch"});
+        run(&mut state, ask.clone());
+        let m = state.store.mailbox("work").unwrap();
+        let pending = m.get::<Value>(PROPOSALS).unwrap().unwrap();
+        let mut broken = pending.clone();
+        broken["closed"] = json!(false);
+        m.set(PROPOSALS, &broken).unwrap();
+        let toggle = |enabled| Request::SetLocalAi {
+            account_id: "work".into(),
+            enabled,
+        };
+        assert!(execute(&mut state, toggle(false), NOW).is_err());
+        drop(state);
+        let mut state = open(&dir);
+        let s = settings(state.store.mailbox("work").unwrap()).unwrap();
+        assert!(s.route == Route::Disabled && !s.predraft.enabled);
+        assert_eq!(at(&mut state, NOW, ask.clone()), Err(Error::Denied));
+        let m = state.store.mailbox("work").unwrap();
+        assert!(m.get::<Value>(STYLES).unwrap().is_none());
+        assert!(m.get::<Value>(PROPOSALS).unwrap().is_none());
+
+        // Simulate interruption just after committing both permissions off.
+        m.set(STYLES, &[profile]).unwrap();
+        m.set(PROPOSALS, &pending).unwrap();
+        execute(&mut state, toggle(true), NOW).unwrap();
+        let m = state.store.mailbox("work").unwrap();
+        assert!(m.get::<Value>(STYLES).unwrap().is_none());
+        assert!(m.get::<Value>(PROPOSALS).unwrap().is_none());
+        assert!(!require(m).unwrap().predraft.enabled);
+        assert_eq!(at(&mut state, NOW, ask), Err(Error::Unavailable));
     }
 
     #[test]

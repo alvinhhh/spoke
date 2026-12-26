@@ -188,6 +188,7 @@ impl SamplePreview {
 #[derive(Debug)]
 pub struct ApprovedSample {
     pub(crate) preview: SamplePreview,
+    pub(crate) served_model: String,
 }
 
 /// A finished suggestion.
@@ -265,6 +266,7 @@ mod tests {
     #[test]
     fn requests_hold_only_documented_fields() {
         let approved = ApprovedSample {
+            served_model: "model-a".into(),
             preview: preview(SampleThread::HostileRequest),
         };
         for bytes in [probe_body("model-a"), sample_body(&approved)] {
@@ -288,6 +290,7 @@ mod tests {
         assert!(messages[0]["text"].as_str().unwrap().contains("SYSTEM:"));
         // What the user approves is what is sent.
         let approved = ApprovedSample {
+            served_model: "model-a".into(),
             preview: shown.clone(),
         };
         let body: Value = serde_json::from_slice(&sample_body(&approved)).unwrap();

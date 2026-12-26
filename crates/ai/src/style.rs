@@ -76,8 +76,11 @@ fn attribution(line: &str) -> bool {
     let Some(author) = line.strip_suffix(':').map(str::trim_end) else {
         return false;
     };
-    author.ends_with("wrote")
-        || author.ends_with(" a écrit")
+    author.ends_with("wrote") || localized_attribution(author)
+}
+
+pub(crate) fn localized_attribution(author: &str) -> bool {
+    author.ends_with(" a écrit")
         || author.ends_with(" escribió")
         || author.ends_with(" ha scritto")
         || author.starts_with("am ") && author.contains(" schrieb ")

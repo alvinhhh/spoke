@@ -210,6 +210,20 @@ pub struct Model {
     pub display_name: String,
 }
 
+/// An entry in the account's current model list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedModel {
+    /// Requested model name.
+    pub slug: String,
+    /// Display label from the model list.
+    pub name: String,
+    /// Whether a test succeeded and still applies.
+    pub verified: bool,
+    /// Model that answered the test, if still verified.
+    pub served_model: Option<String>,
+}
+
 /// Result of a successful access check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedModel {
@@ -267,8 +281,8 @@ pub(crate) struct State {
     busy: bool,
     /// Cancels everything running on this connection.
     stop: CancelToken,
-    models: Vec<Model>,
-    verified: HashSet<String>,
+    models: Option<Vec<Model>>,
+    verified: HashMap<String, String>,
     previews: HashMap<String, SamplePreview>,
     usage: Usage,
 }
@@ -295,8 +309,8 @@ impl Connection {
                 closing: false,
                 busy: false,
                 stop: CancelToken::new(),
-                models: Vec::new(),
-                verified: HashSet::new(),
+                models: None,
+                verified: HashMap::new(),
                 previews: HashMap::new(),
                 usage: Usage::default(),
             }),
@@ -307,6 +321,23 @@ impl Connection {
 
     pub(crate) fn belongs_to(&self, account: &LocalAccount) -> bool {
         lock(&self.state).record.account == *account
+    }
+
+    /// Invalidate only an unverified in-memory registration. Serializing
+    /// with install prevents a late callback from recreating it after removal.
+    pub(crate) fn discard_unverified(&self, account: &LocalAccount) -> bool {
+        let _writing = lock(&self.writing);
+        let mut state = lock(&self.state);
+        if state.record.account != *account
+            || state.record.identity.is_some()
+            || state.record.session.is_some()
+            || state.unsaved
+            || state.closing
+        {
+            return false;
+        }
+        state.removed = true;
+        true
     }
 
     pub(crate) fn info(&self) -> ConnectionInfo {
@@ -345,7 +376,7 @@ impl Connection {
 
     /// Drop everything that belonged to the previous session.
     fn reset(state: &mut State) {
-        state.models.clear();
+        state.models = None;
         state.verified.clear();
         state.previews.clear();
         state.usage.resume();
@@ -412,6 +443,8 @@ impl Core {
         identity: Identity,
         tokens: Tokens,
     ) -> Result<bool> {
+        // A rejected exchange must not revoke a grant shared with a valid
+        // connection. Other mailboxes and processes may have it open.
         let _rotation = lock(&connection.rotation);
         let _writing = lock(&connection.writing);
         let mut next = {
@@ -841,14 +874,38 @@ impl Session {
                 api_request(access, Method::GET, endpoints::MODELS, Vec::new())
             })?;
         let models = read_models(&read_all(response.body, Limits::SHORT.body_bytes)?)?;
-        running.check()?;
         let mut state = lock(&self.connection.state);
-        state.models.clone_from(&models);
+        running.check()?;
+        state
+            .verified
+            .retain(|slug, _| models.iter().any(|model| model.slug == *slug));
         let State {
-            models, verified, ..
+            previews, verified, ..
         } = &mut *state;
-        verified.retain(|slug| models.iter().any(|model| model.slug == *slug));
-        Ok(models.clone())
+        previews.retain(|_, preview| verified.contains_key(&preview.model));
+        state.models = Some(models.clone());
+        Ok(models)
+    }
+
+    /// Read the model list and its current access checks together. A failed
+    /// draft can invalidate a check without fetching a new list.
+    pub fn listed_models(&self) -> Option<Vec<ListedModel>> {
+        let state = lock(&self.connection.state);
+        let models = state.models.as_ref()?;
+        Some(
+            models
+                .iter()
+                .map(|model| {
+                    let served_model = state.verified.get(&model.slug).cloned();
+                    ListedModel {
+                        slug: model.slug.clone(),
+                        name: model.display_name.clone(),
+                        verified: served_model.is_some(),
+                        served_model,
+                    }
+                })
+                .collect(),
+        )
     }
 
     /// Check that this account can really use a listed model.
@@ -860,14 +917,19 @@ impl Session {
         if !lock(&self.connection.state)
             .models
             .iter()
+            .flatten()
             .any(|model| model.slug == slug)
         {
             return Err(Error::new(ErrorKind::UnknownModel));
         }
-        let done = self.infer(probe_body(slug), PROBE_OUTPUT_BYTES, cancel, &mut |_| {})?;
-        lock(&self.connection.state)
-            .verified
-            .insert(slug.to_owned());
+        let done = self.infer(
+            slug,
+            None,
+            probe_body(slug),
+            PROBE_OUTPUT_BYTES,
+            cancel,
+            &mut |_| {},
+        )?;
         Ok(VerifiedModel {
             slug: slug.to_owned(),
             served_model: done.served_model,
@@ -891,7 +953,7 @@ impl Session {
         if state.record.account.kind() != AccountKind::Sample {
             return Err(Error::new(ErrorKind::RealMailDisabled));
         }
-        if !state.verified.contains(slug) {
+        if !state.verified.contains_key(slug) {
             return Err(Error::new(ErrorKind::ModelNotVerified));
         }
         state.previews.retain(|_, preview| now < preview.expires_at);
@@ -911,18 +973,37 @@ impl Session {
         Ok(preview)
     }
 
+    /// A preview may have been invalidated by a failed check on another
+    /// screen. Reading this flag does not approve or issue a request.
+    pub fn preview_pending(&self, id: &str) -> bool {
+        let now = self.core.clock.now();
+        lock(&self.connection.state)
+            .previews
+            .get(id)
+            .is_some_and(|preview| now < preview.expires_at)
+    }
+
     /// Record that the user approved a preview.
     ///
     /// Call this only from the button that approves the text on screen. Each
     /// preview can be approved once, within five minutes.
     pub fn approve(&self, preview_id: &str) -> Result<ApprovedSample> {
         let now = self.core.clock.now();
-        lock(&self.connection.state)
+        let mut state = lock(&self.connection.state);
+        let preview = state
             .previews
             .remove(preview_id)
             .filter(|preview| now < preview.expires_at)
-            .map(|preview| ApprovedSample { preview })
-            .ok_or_else(|| Error::new(ErrorKind::ApprovalInvalid))
+            .ok_or_else(|| Error::new(ErrorKind::ApprovalInvalid))?;
+        let served_model = state
+            .verified
+            .get(&preview.model)
+            .cloned()
+            .ok_or_else(|| Error::new(ErrorKind::ApprovalInvalid))?;
+        Ok(ApprovedSample {
+            preview,
+            served_model,
+        })
     }
 
     /// Draft a reply to an approved sample.
@@ -942,12 +1023,19 @@ impl Session {
                 && preview.account == state.record.account
                 && preview.account.kind() == AccountKind::Sample
                 && self.core.clock.now() < preview.expires_at
-                && state.verified.contains(&preview.model)
+                && state.verified.get(&preview.model) == Some(&approved.served_model)
         };
         if !valid {
             return Err(Error::new(ErrorKind::ApprovalInvalid));
         }
-        let done = self.infer(sample_body(&approved), DRAFT_OUTPUT_BYTES, cancel, on_event)?;
+        let done = self.infer(
+            &preview.model,
+            Some(&approved.served_model),
+            sample_body(&approved),
+            DRAFT_OUTPUT_BYTES,
+            cancel,
+            on_event,
+        )?;
         let preview = approved.preview;
         Ok(Draft {
             connection: preview.connection,
@@ -978,6 +1066,8 @@ impl Session {
     /// builders above are the only callers, and closed to real accounts.
     fn infer(
         &self,
+        model: &str,
+        verified_model: Option<&str>,
         body: Vec<u8>,
         cap: usize,
         cancel: &CancelToken,
@@ -989,6 +1079,11 @@ impl Session {
             let mut state = lock(&self.connection.state);
             if state.record.account.kind() != AccountKind::Sample {
                 return Err(Error::new(ErrorKind::RealMailDisabled));
+            }
+            if let Some(checked) = verified_model
+                && state.verified.get(model).map(String::as_str) != Some(checked)
+            {
+                return Err(Error::new(ErrorKind::ApprovalInvalid));
             }
             if state.busy {
                 return Err(Error::new(ErrorKind::Busy));
@@ -1016,15 +1111,47 @@ impl Session {
                 if !streaming {
                     return Err(Error::because(ErrorKind::Protocol, "content_type"));
                 }
-                stream::read(response.body, detail.request_id, cap, on_event)
+                stream::read(response.body, detail.request_id, model, cap, on_event)
+            })
+            .and_then(|done| {
+                if done.served_model.is_none()
+                    || verified_model
+                        .is_some_and(|checked| done.served_model.as_deref() != Some(checked))
+                {
+                    return Err(Error::because(ErrorKind::Protocol, "served_model"));
+                }
+                Ok(done)
             })
             // Cancelling wins over whatever the closing socket reported.
             .and_then(|done| running.check().map(|()| done))
             .map_err(|error| running.check().err().unwrap_or(error));
         let mut state = lock(&self.connection.state);
+        running.check()?;
         match &result {
-            Ok(done) => state.usage.succeeded(done.tokens),
-            Err(error) => state.usage.failed(self.core.clock.now(), error),
+            Ok(done) => {
+                if verified_model.is_none()
+                    && let Some(served) = &done.served_model
+                    && state
+                        .models
+                        .iter()
+                        .flatten()
+                        .any(|listed| listed.slug == model)
+                    && state
+                        .verified
+                        .insert(model.to_owned(), served.clone())
+                        .is_some_and(|old| old != *served)
+                {
+                    state.previews.retain(|_, preview| preview.model != model);
+                }
+                state.usage.succeeded(done.tokens);
+            }
+            Err(error) => {
+                if error.reason() == Some("served_model") {
+                    state.verified.remove(model);
+                    state.previews.retain(|_, preview| preview.model != model);
+                }
+                state.usage.failed(self.core.clock.now(), error);
+            }
         }
         drop(state);
         result
@@ -1036,7 +1163,7 @@ mod tests {
     use super::*;
     use crate::{PlanClient, SecretStore, StoreError, SystemClock, Transport, TransportError};
 
-    /// Holds one record. Any network use panics, without printing a report.
+    /// A read-only store. Any network use panics, without printing a report.
     struct Offline(SecretBytes);
 
     impl SecretStore for Offline {
@@ -1044,7 +1171,7 @@ mod tests {
             Ok(Some(self.0.clone()))
         }
         fn save(&self, _: &str, _: &SecretBytes) -> std::result::Result<(), StoreError> {
-            Ok(())
+            Err(StoreError::Failed)
         }
         fn remove(&self, _: &str) -> std::result::Result<(), StoreError> {
             Ok(())
@@ -1061,16 +1188,10 @@ mod tests {
         }
     }
 
-    /// An expired session, both in the store and in memory.
-    fn expired() -> Session {
+    fn sample_record() -> Record {
         let host = HostId::parse("urn:uuid:3f2b8c1e-9a4d-4f6b-8c2d-1e5a7b9c0d3f").unwrap();
         let account = LocalAccount::sample("sample").unwrap();
-        let mut record = Record::new(
-            ConnectionId::random(),
-            account,
-            host.clone(),
-            "oaiapp_a".into(),
-        );
+        let mut record = Record::new(ConnectionId::random(), account, host, "oaiapp_a".into());
         record.session = Some(Tokens {
             access: Secret::new("old-access"),
             refresh: Some(Secret::new("old-refresh")),
@@ -1080,12 +1201,161 @@ mod tests {
             expires_at: 0,
             earliest_refresh_at: None,
         });
+        record
+    }
+
+    /// An expired session, both in the store and in memory.
+    fn expired() -> Session {
+        let record = sample_record();
+        let host = record.host_id.clone();
         let store = Arc::new(Offline(record.seal().unwrap()));
         let client =
             PlanClient::with_transport(host, store.clone(), store, Arc::new(SystemClock)).unwrap();
         Session {
             core: client.core(),
             connection: Arc::new(Connection::new(record)),
+        }
+    }
+
+    struct Bytes(Option<Vec<u8>>);
+
+    impl crate::Body for Bytes {
+        fn chunk(&mut self) -> std::result::Result<Option<Vec<u8>>, TransportError> {
+            Ok(self.0.take())
+        }
+    }
+
+    #[derive(Default)]
+    struct Mock {
+        models: Mutex<std::collections::VecDeque<&'static str>>,
+    }
+
+    impl Transport for Mock {
+        fn send(
+            &self,
+            request: Request,
+            _: &CancelToken,
+        ) -> std::result::Result<Response, TransportError> {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let status = 200;
+            let body = match request.url.as_str() {
+                endpoints::RESPONSES => {
+                    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                    let model = lock(&self.models).pop_front().unwrap();
+                    let event = serde_json::json!({"type":"response.completed", "response":{
+                        "id":"r", "status":"completed", "model":model,
+                        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]
+                    }});
+                    format!("data: {event}\n\n")
+                }
+                _ => panic!("unexpected request"),
+            };
+            Ok(Response {
+                status,
+                headers,
+                body: Box::new(Bytes(Some(body.into_bytes()))),
+            })
+        }
+    }
+
+    fn mock_session(record: Record, api: &Arc<Mock>) -> Session {
+        let store = Arc::new(Offline(record.seal().unwrap()));
+        PlanClient::with_transport(
+            record.host_id.clone(),
+            store,
+            api.clone(),
+            Arc::new(SystemClock),
+        )
+        .unwrap()
+        .session(&record.account, &record.connection)
+        .unwrap()
+    }
+
+    #[test]
+    fn a_substitution_fails_both_verification_and_an_approved_draft() {
+        let api = Arc::new(Mock::default());
+        lock(&api.models).extend(["model-b", "model-a-2026-12-01", "model-b"]);
+        let mut record = sample_record();
+        record.session.as_mut().unwrap().expires_at = i64::MAX;
+        let session = mock_session(record, &api);
+        lock(&session.connection.state)
+            .models
+            .get_or_insert_default()
+            .push(Model {
+                slug: "model-a".into(),
+                display_name: "A".into(),
+            });
+        let cancel = CancelToken::new();
+        let preview =
+            || session.preview_sample(SampleThread::VenueBooking, SampleGoal::Accept, "model-a");
+        assert_eq!(
+            session
+                .verify_model("model-a", &cancel)
+                .unwrap_err()
+                .reason(),
+            Some("served_model")
+        );
+        assert_eq!(preview().unwrap_err().kind(), ErrorKind::ModelNotVerified);
+        let checked = session.verify_model("model-a", &cancel).unwrap();
+        assert_eq!(checked.served_model.as_deref(), Some("model-a-2026-12-01"));
+        let approval = session.approve(&preview().unwrap().id).unwrap();
+        let pending = preview().unwrap();
+        let error = session.draft(approval, &cancel, &mut |_| {}).unwrap_err();
+        assert_eq!(error.reason(), Some("served_model"));
+        assert_eq!(preview().unwrap_err().kind(), ErrorKind::ModelNotVerified);
+        assert!(session.approve(&pending.id).is_err());
+        assert_eq!(session.usage().requests_started, 3);
+    }
+
+    #[test]
+    fn a_failed_exchange_preserves_the_previous_session_without_revoking_a_shared_grant() {
+        let identity = |subject: &str| Identity {
+            issuer: endpoints::ISSUER.into(),
+            subject: subject.into(),
+            email: None,
+            email_verified: false,
+            name: None,
+        };
+        let new = Some("new-refresh");
+        for (live, subject, refresh, kind) in [
+            (true, "other", new, ErrorKind::AccountMismatch),
+            (
+                true,
+                "other",
+                Some("old-refresh"),
+                ErrorKind::AccountMismatch,
+            ),
+            (true, "same", new, ErrorKind::SecretStore),
+            (false, "same", new, ErrorKind::SecretStore),
+            (false, "same", None, ErrorKind::SecretStore),
+        ] {
+            // This transport refuses all credential and revocation requests.
+            let api = Arc::new(Mock::default());
+            let mut record = sample_record();
+            let mut issued = record.session.take().unwrap();
+            if live {
+                record.session = Some(issued.clone());
+                record.identity = Some(identity("same"));
+            }
+            issued.refresh = refresh.map(Secret::new);
+            issued.access = Secret::new("new-access");
+            let session = mock_session(record, &api);
+            let error = session
+                .core
+                .install(&session.connection, identity(subject), issued)
+                .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            let state = lock(&session.connection.state);
+            assert_eq!(state.record.session.is_some(), live);
+            if let Some(old) = &state.record.session {
+                assert!(
+                    old.refresh
+                        .as_ref()
+                        .unwrap()
+                        .same(&Secret::new("old-refresh"))
+                );
+            }
         }
     }
 

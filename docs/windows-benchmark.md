@@ -2,6 +2,51 @@
 
 How to measure Spoke for Windows on 50,000 synthetic messages, and what the numbers mean. The mailbox, the names and the sync are those of the [core benchmark](benchmark.md).
 
+## Cached opens and visible changes
+
+The [26 December run on b4ee06f](https://github.com/alvinhhh/spoke/actions/runs/51982030681/job/160724398434) measured the first screen copy containing the result in a 960 × 670 window at 100% and 64 Hz. The virtual machine ran Windows Server 2025 on four logical AMD EPYC 9V74 processors with 16 GB RAM and Hyper-V Video. Windows animations were off. Build `a084c56f`, fixture `842f6e55`, 50,000 messages, no network.
+
+| Operation | Idle p95 (ms) | Sync p95 (ms) |
+|---|---:|---:|
+| Cached open, 120 messages | 102.8 | 101.9 |
+| Slowest other open | 82.5 | 83.5 |
+| Archive, 50 loaded rows | 88.6 | 91.3 |
+| Archive, 200 loaded rows | 90.4 | 93.5 |
+| Undo, 50 loaded rows | 71.5 | 80.7 |
+| Undo, 200 loaded rows | 75.5 | 82.0 |
+| Slowest submitted search | 118.5 | 127.0 |
+| Typed search | 148.8 | 150.7 |
+| Durable Archive, 200 loaded rows | 56.7 | 251.8 |
+| Durable Undo, 200 loaded rows | 53.4 | 92.9 |
+
+The first inbox took 1,849.6 ms idle and 814.9 ms with sync. Peak working sets were 240 and 261 MB. In the 120-message group, the 23rd of 24 opens exceeded the 100 ms target in both modes. During sync, 17 opens still lacked a visible result in the first screen copy. The screen copy showing the result took 45.3 ms at p95. This upper bound includes capture. A physical Windows PC is still needed for input and display checks.
+
+Earlier hosted runs of the same workload show the variation across machines. The slowest group of cached opens during sync took [96.3 ms](https://github.com/alvinhhh/spoke/actions/runs/51971286859/job/160686560666), [101.7 ms](https://github.com/alvinhhh/spoke/actions/runs/51975329931/job/160699293039) and [86.6 ms](https://github.com/alvinhhh/spoke/actions/runs/51977897500/job/160712162124). These separate runs cannot isolate the effects of changes to the reader.
+
+A row can leave the list before the local write finishes. For Archive with 200 loaded rows, the p95 wait for the engine lock was 238.3 ms during sync. The 2,795 backfill pages held the lock for 146.9 ms at p95. Of those, 61 commits reached the automatic checkpoint threshold with all frames copied. These took 876.7 ms at p95, compared with 104.3 ms for the others. The slow writes warrant further testing even where visible feedback met the target.
+
+## Archive during backfill
+
+The [26 December profile of a16194c](https://github.com/alvinhhh/spoke/actions/runs/51956290861/job/160639280672) ran the complete 50,000-message workload once per mode in the compact window. Windows Server 2025 reported an AMD EPYC 9V45 with four logical processors, 16 GB of memory and 64 Hz Hyper-V Video. The 960 × 670 window used 100% scaling and animations were off. The release build ID began with `f6bc6b0c` and the fixture ID with `41ebb82c`. This run records timing on a hosted VM. Release qualification still needs repeated runs on a physical display.
+
+| Operation | Idle p95 (ms) | Sync p95 (ms) |
+|---|---:|---:|
+| Slowest group of cached thread opens | 98.4 | 106.7 |
+| Archive, 50 loaded rows | 104.1 | 108.3 |
+| Archive, 200 loaded rows | 105.5 | 108.3 |
+| Undo, 50 loaded rows | 83.2 | 96.1 |
+| Undo, 200 loaded rows | 92.0 | 101.1 |
+| Slowest submitted search | 113.1 | 124.8 |
+| Typed search | 152.8 | 160.4 |
+| Durable Archive, 200 loaded rows | 16.0 | 133.2 |
+| Durable Undo, 200 loaded rows | 11.9 | 34.6 |
+
+Time to first inbox was 1,645.1 ms idle and 684.2 ms with sync. Peak working sets were 234 and 261 MB. Screen measurements include the cost of observing the frame. During sync, 109 of 120 Archive attempts at 200 rows needed more than one screen copy. The last miss and the first hit put the p95 between 29.9 and 108.3 ms. These observations cannot establish that the 100 ms limit was met. Both kinds of search met 250 ms.
+
+A separate measurement covers the write that makes Archive survive a restart. During sync the p95 wait for the engine lock was 123.8 ms for the 200-row case. Over 3,222 sync pages the lock was held for 85.6 ms at p95 and 931.2 ms at most. Preparing a page took 4.4 ms at p95 and its transaction took 78.9 ms. The 131 transactions reaching the automatic checkpoint threshold with all frames copied took 786.1 ms at p95. The other 3,091 took 30.8 ms. The worker recorded 546 complete and 26 partial checkpoints with no busy or failed attempts.
+
+A reader may keep already copied frames in the log while the writer adds a few more. The next measurement counts passive checkpoints attempted with fewer than 384 frames left to copy once the log has reached 768 frames. This keeps the automatic checkpoint at 1,000 frames and full commit durability. Compare the time spent in the transaction, the writer wait and observed screen times separately.
+
 ## Background checkpoints
 
 The [26 December profile of b7159dc](https://github.com/alvinhhh/spoke/actions/runs/51948083775/job/160613501818) ran a release build on 50,000 messages. Windows Server 2025 reported four logical Xeon 6973P-C processors, 16 GB of RAM and Hyper-V Video at 64 Hz. The window was 960 × 670 at 100% with animations off. The build ID began with `7f477536` and the fixture ID with `41ebb82c`. Each workload ran once. The earlier profile used a different CPU, so a timing difference alone cannot establish what the worker saved.
@@ -246,6 +291,10 @@ When archive or Undo redraws from memory, the visible phases are `received`, `ap
 Spoke starts a local lookup after 35 ms without another edit. While an input method is composing characters, it waits 140 ms and searches only the local cache. It uses the text property directly. The delayed TextChanged event from WinUI still handles saved-search suggestions. The typed search clock starts at the last keypress, so it includes the 40 ms wait and any delay before WinUI delivers the edit.
 
 When there are at least three older messages, the reader initially shows the latest message and a control for the earlier ones. The test checks the full ordered message list, the count behind the closed control, the latest body text and its position in the viewport. The smoke run also opens both pages of a 40-message conversation using UI Automation, reads the oldest body and closes the history. Those interactions are outside the timing sample.
+
+**Sync lock timing.** A page can hold the engine lock three times. The worker looks up the mailbox, writes the page, then records the sync result. The write includes two message counts, one on either side of the page commit. Adding those counts to the write would double-count that time.
+
+New receipts include all three intervals in `lockTiming`. For each Archive and Undo variant, the report selects the measured attempt with the longest lock wait and shows which parts of sync overlapped its native calls. The CSV includes overlaps for each attempt in nanoseconds. Each call runs from `encodedNs` to `returnedNs`. This window includes work after the wait, so overlap alone does not establish which operation caused a delay. Missing intervals in older receipts or an unavailable shared clock leave these fields empty. None of these timings affects the screen target.
 
 ## Workload
 

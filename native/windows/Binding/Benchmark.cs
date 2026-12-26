@@ -86,9 +86,17 @@ public sealed record BenchmarkPageTiming(
     [property: JsonRequired] uint? AutomaticAt,
     BenchmarkMaintenance? Maintenance = null);
 
+// Absolute ticks converted to nanoseconds on the same clock as CommitStartNs.
+public sealed record BenchmarkLockTiming(
+    [property: JsonRequired] long LookupStartNs, [property: JsonRequired] long LookupEndNs,
+    [property: JsonRequired] long WriteStartNs, [property: JsonRequired] long BeforeCountStartNs,
+    [property: JsonRequired] long BeforeCountEndNs, [property: JsonRequired] long AfterCountStartNs,
+    [property: JsonRequired] long AfterCountEndNs, [property: JsonRequired] long WriteEndNs,
+    [property: JsonRequired] long StatusStartNs, [property: JsonRequired] long StatusEndNs);
+
 // A page of older mail. The commit times are 0 from an engine that cannot read the performance counter.
 public sealed record BenchmarkFill(string AccountId, int Next, int Messages, bool DebugAssertions, long CommitStartNs, long CommitEndNs,
-    long WaitNs, long HoldNs, long StartNs = 0, long EndNs = 0, BenchmarkPageTiming? PageTiming = null);
+    long WaitNs, long HoldNs, long StartNs = 0, long EndNs = 0, BenchmarkPageTiming? PageTiming = null, BenchmarkLockTiming? LockTiming = null);
 
 public sealed partial class Mail
 {

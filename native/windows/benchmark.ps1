@@ -216,6 +216,23 @@ function Assert-PageTiming($Timing, [long] $Window) {
     }
 }
 
+# Old captures did not separate the three times the sync worker held the lock.
+# Clockless engines send all zeroes. Do not substitute wall time in either case.
+function Assert-LockTiming($Page, $Timing) {
+    $shared = $Page.commitStartNs -gt 0
+    $last = $shared ? $Page.startNs : 0L
+    foreach ($field in 'lookupStartNs', 'lookupEndNs', 'writeStartNs', 'beforeCountStartNs', 'beforeCountEndNs',
+             'commitStartNs', 'commitEndNs', 'afterCountStartNs', 'afterCountEndNs', 'writeEndNs', 'statusStartNs', 'statusEndNs') {
+        $source = $field.StartsWith('commit') ? $Page : $Timing
+        $value = $source.PSObject.Properties[$field]?.Value
+        if (($value -isnot [long] -and $value -isnot [int]) -or $value -lt $last -or
+            $value -gt $Page.endNs -or (-not $shared -and $value -ne 0)) {
+            throw "Invalid $field in lockTiming."
+        }
+        $last = $value
+    }
+}
+
 # When the engine wrote each page of older mail. Empty if its clock was not the one of the app.
 function Get-Commits($Run) {
     $pages = @($Run.backfill)
@@ -228,6 +245,7 @@ function Get-Commits($Run) {
     $clocks = @($pages | Where-Object { $_.commitStartNs -gt 0 }).Count
     Assert-That ($clocks -in 0, $pages.Count) 'Only some pages say when they were written.'
     $timed = $null -ne $pages[0].PSObject.Properties['pageTiming']?.Value
+    $locks = $null -ne $pages[0].PSObject.Properties['lockTiming']?.Value
     for ($i = 0; $i -lt $pages.Count; $i++) {
         $page = $pages[$i]
         if ($page.accountId -cne ('work', 'personal')[$i % 2] -or $page.messages -ne 12 -or $page.next -ne 25000 + 12 * (1 + ($i -shr 1)) -or
@@ -242,6 +260,9 @@ function Get-Commits($Run) {
             $window = $clocks ? ($page.commitEndNs - $page.commitStartNs) : ($page.endNs - $page.startNs)
             Assert-PageTiming $timing $window
         }
+        $phases = $page.PSObject.Properties['lockTiming']?.Value
+        Assert-That ($locks -eq ($null -ne $phases)) 'Only some pages have lockTiming.'
+        if ($locks) { Assert-LockTiming $page $phases }
         if ($clocks -eq 0) { continue }
         if ($page.startNs -gt $page.commitStartNs -or $page.commitStartNs -ge $page.commitEndNs -or $page.commitEndNs -gt $page.endNs) {
             throw "Page $($i + 1) was written outside its call."
@@ -383,6 +404,33 @@ function Get-Copies($Sample, [int] $Schema) {
     $copies
 }
 
+# Intersections with the native call, not an assertion about lock ownership
+# at each instant of that call. Count and commit are subsets of the write.
+function Get-LockOverlap($Calls, $Pages, [int] $First) {
+    $overlap = [ordered]@{ lookup = 0L; write = 0L; countBefore = 0L; commit = 0L; countAfter = 0L; status = 0L }
+    foreach ($call in $Calls) {
+        $a = [long] $call.encodedNs
+        $b = [long] $call.returnedNs
+        for ($i = $First; $i -lt $Pages.Count -and $Pages[$i].startNs -lt $b; $i++) {
+            $p = $Pages[$i]
+            if ($p.endNs -le $a) { continue }
+            $t = $p.lockTiming
+            foreach ($span in @(
+                ('lookup', $t.lookupStartNs, $t.lookupEndNs),
+                ('write', $t.writeStartNs, $t.writeEndNs),
+                ('countBefore', $t.beforeCountStartNs, $t.beforeCountEndNs),
+                ('commit', $p.commitStartNs, $p.commitEndNs),
+                ('countAfter', $t.afterCountStartNs, $t.afterCountEndNs),
+                ('status', $t.statusStartNs, $t.statusEndNs)
+            )) {
+                $duration = [Math]::Min($b, [long]$span[2]) - [Math]::Max($a, [long]$span[1])
+                if ($duration -gt 0) { $overlap[$span[0]] += $duration }
+            }
+        }
+    }
+    $overlap
+}
+
 # Refuses a receipt that is incomplete, contradicts itself or comes from another kind of build. Returns its attempts.
 function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Compact) {
     Assert-That (($Run.schema -is [int] -or $Run.schema -is [long]) -and $Run.schema -in 1, 2, 3, 4, 5 -and
@@ -410,6 +458,8 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
         $Run.openedNs -le $first.drawnNs) 'The times of the start contradict each other.'
     $commits = @(Get-Commits $Run)
     $clock = $commits.Count -gt 0
+    $lockClock = $clock -and $null -ne $Run.backfill[0].PSObject.Properties['lockTiming']?.Value
+    $pageIndex = 0
     $previous = $next = 0
     for ($n = 0; $n -lt $schedule.Count; $n++) {
         $sample = $Run.samples[$n]
@@ -456,6 +506,14 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
         foreach ($phase in $phases) { $row[$phase] = $parts[$phase] }
         $row['lockWait'] = $lockWait
         $row['active'] = $active
+        $overlap = $null
+        if ($lockClock) {
+            while ($pageIndex -lt $Run.backfill.Count -and $Run.backfill[$pageIndex].endNs -le $sample.startNs) { $pageIndex++ }
+            $overlap = Get-LockOverlap $sample.calls $Run.backfill $pageIndex
+        }
+        foreach ($field in 'lookup', 'write', 'countBefore', 'commit', 'countAfter', 'status') {
+            $row["overlap_$field"] = $lockClock ? $overlap[$field] : $null
+        }
         foreach ($part in 'capture', 'missCapture', 'gap') { $row[$part] = $copies[$part] }
         $row['drawn'] = $sample.drawnNs - $sample.startNs
         if ($Run.schema -ge 5) {
@@ -626,6 +684,16 @@ function Get-PageTimes($Runs) {
         wait = @($pages.ForEach({ $_.waitNs }))
         hold = @($pages.ForEach({ $_.holdNs }))
         commit = @($pages.Where({ $_.commitStartNs -gt 0 }).ForEach({ $_.commitEndNs - $_.commitStartNs }))
+    }
+    $locks = @($pages.Where({ $null -ne $_.PSObject.Properties['lockTiming']?.Value }))
+    if ($locks.Count) {
+        Assert-That ($locks.Count -eq $pages.Count) 'Only some sync launches have lockTiming.'
+        $shared = @($locks.Where({ $_.commitStartNs -gt 0 }))
+        if ($shared.Count) {
+            foreach ($stage in 'lookup', 'write', 'beforeCount', 'afterCount', 'status') {
+                $times[$stage] = @($shared.ForEach({ $_.lockTiming."${stage}EndNs" - $_.lockTiming."${stage}StartNs" }))
+            }
+        }
     }
     $timed = @($pages.Where({ $null -ne $_.PSObject.Properties['pageTiming']?.Value }))
     if ($timed.Count) {
@@ -816,6 +884,21 @@ function Write-Report([object[]] $Items) {
             '"at threshold, copied" means the WAL reached or exceeded the enabled automatic checkpoint threshold and all frames were copied. Correlation only.'
         }
         Format-Lines $pageTimes
+        if ($pageTimes.page -ccontains 'lookup') {
+            $longest = @(foreach ($group in $rows | Where-Object {
+                $_.trial -ge 0 -and $null -ne $_.overlap_lookup -and $null -ne $_.lockWait -and $_.name -cmatch '^(archive|undo)'
+            } | Group-Object name) {
+                $worst = $group.Group | Sort-Object lockWait -Descending | Select-Object -First 1
+                [pscustomobject]@{action = $worst.name; lockWait = $worst.lockWait; lookup = $worst.overlap_lookup;
+                    write = $worst.overlap_write; countBefore = $worst.overlap_countBefore; commit = $worst.overlap_commit;
+                    countAfter = $worst.overlap_countAfter; status = $worst.overlap_status}
+            })
+            if ($longest.Count) {
+                'Longest lock wait per action in ms, with sync intervals overlapping its native calls. Counts and commit are inside write.'
+                'Overlap includes time outside the wait and does not establish which operation blocked the action.'
+                Format-Lines $longest
+            }
+        }
         if ($pageTimes.page -ccontains 'transaction') { Format-Maintenance $runs }
     }
     if ($Csv) { $rows | Export-Csv -LiteralPath $Csv -NoClobber }
@@ -961,6 +1044,54 @@ function Test-Observer {
         $reason = try { [void] @(Test-Receipt $bad $true); 'none' } catch { $_.Exception.Message }
         Assert-That ($reason.Contains($case[0])) "Self-test: expected $($case[0]), got $reason."
     }
+}
+
+function Test-LockTiming($Report) {
+    $run = New-Receipt sync
+    foreach ($page in $run.backfill) {
+        $start = $page.startNs
+        $page | Add-Member -NotePropertyName lockTiming -NotePropertyValue ([pscustomobject]@{
+            lookupStartNs = $start + 200000L; lookupEndNs = $start + 300000L
+            writeStartNs = $start + 1500000L; beforeCountStartNs = $start + 1550000L
+            beforeCountEndNs = $start + 1650000L; afterCountStartNs = $start + 5050000L
+            afterCountEndNs = $start + 5150000L; writeEndNs = $start + 5250000L
+            statusStartNs = $start + 6500000L; statusEndNs = $start + 6650000L
+        })
+    }
+    [void] @(Test-Receipt $run $true)
+    $text = & $Report $run
+    Assert-That ($text.Contains('Longest lock wait per action') -and $text.Contains('countBefore')) 'The overlap table is missing.'
+    $stages = @(Get-PageTimes $run)
+    Assert-That (($stages | Where-Object page -CEQ write).p95 -eq 3750000L) 'Incorrect sync lock duration.'
+    $calls = @(
+        @{encodedNs = $start + 1600000L; returnedNs = $start + 2500000L},
+        @{encodedNs = $start + 4500000L; returnedNs = $start + 6550000L}
+    )
+    $parts = Get-LockOverlap $calls $run.backfill 0
+    Assert-That ($parts.lookup -eq 0 -and $parts.write -eq 1650000L -and $parts.countBefore -eq 50000L -and
+        $parts.commit -eq 1000000L -and $parts.countAfter -eq 100000L -and $parts.status -eq 50000L) 'Incorrect overlap with two calls.'
+    $page = $run.backfill[0]
+    # Reject missing, partial and inverted intervals.
+    $old = $page.lockTiming
+    foreach ($case in @(
+        ('Invalid lookupEndNs', { $args[0].lockTiming.lookupEndNs = 0L }),
+        ('Invalid commitStartNs', { $args[0].lockTiming.beforeCountEndNs = $args[0].commitStartNs + 1 }),
+        ('Invalid afterCountStartNs', { $args[0].lockTiming.PSObject.Properties.Remove('afterCountStartNs') }),
+        ('Invalid statusEndNs', { $args[0].lockTiming.statusEndNs = $args[0].endNs + 1 }),
+        ('Only some pages', { $args[0].lockTiming = $null })
+    )) {
+        $page.lockTiming = $old.PSObject.Copy()
+        & $case[1] $page
+        $reason = try { [void] @(Get-Commits $run); 'none' } catch { $_.Exception.Message }
+        Assert-That ($reason.Contains($case[0])) "Self-test: expected $($case[0]), got $reason."
+    }
+    $page.lockTiming = $old
+    foreach ($page in $run.backfill) {
+        $page.commitStartNs = $page.commitEndNs = 0L
+        foreach ($field in $page.lockTiming.PSObject.Properties.Name) { $page.lockTiming.$field = 0L }
+    }
+    [void] @(Test-Receipt $run $true)
+    Assert-That ((Get-PageTimes $run).page -cnotcontains 'lookup') 'Invented lock intervals without a shared clock.'
 }
 
 function Test-PageTiming($Report) {
@@ -1307,6 +1438,7 @@ function Test-Script {
         ($lines -join "`n").Replace("`r", '')
     }
     Test-PageTiming $report
+    Test-LockTiming $report
     $measured = New-PreviewReceipt
     foreach ($field in 'restoredNs', 'confirmedNs', 'drawnNs', 'hiddenNs', 'hiddenEndNs', 'visibleStartNs', 'visibleNs', 'settledNs') {
         $measured.samples[18].$field = $measured.samples[18].startNs + ($measured.samples[6].$field - $measured.samples[6].startNs)

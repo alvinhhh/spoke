@@ -149,10 +149,13 @@ impl Engine {
         let state = self.lock()?;
         let mut wait = timer.elapsed();
         let timer = Instant::now();
+        // Sample inside each guard so the intervals exclude time waiting for the lock.
+        let lookup_start = uptime_ns();
         let mailbox = state.store.mailbox(id)?;
         let start = next(mailbox)?;
         let account = mailbox.account.clone();
         let generation = mailbox.generation.clone();
+        let lookup_end = uptime_ns();
         drop(state);
         let mut hold = timer.elapsed();
         let page = fixture_page(&account, start, PAGE, ANCHOR);
@@ -160,34 +163,63 @@ impl Engine {
         let mut state = self.lock()?;
         wait += timer.elapsed();
         let timer = Instant::now();
+        let write_start = uptime_ns();
         check(cancel)?;
         let mailbox = state.store.mailbox(id)?;
         if mailbox.generation != generation || next(mailbox)? != start {
             return Err(Error::Conflict);
         }
+        let before_count_start = uptime_ns();
         let count = mailbox.count()?;
+        let before_count_end = uptime_ns();
         let cursor = cursor(start + PAGE);
         let commit_start = uptime_ns();
         online::commit_page(&mut state, id, &page, &cursor, true)?;
         let commit_end = uptime_ns();
         let mailbox = state.store.mailbox(id)?;
         let page_timing = mailbox.take_page_timing().ok_or(Error::Internal)?;
-        let inserted = mailbox.count()? - count;
+        let after_count_start = uptime_ns();
+        let new_count = mailbox.count()?;
+        let after_count_end = uptime_ns();
+        let inserted = new_count - count;
         if inserted != PAGE as i64 {
             return Err(Error::Internal);
         }
+        let write_end = uptime_ns();
         drop(state);
         hold += timer.elapsed();
         let timer = Instant::now();
         let mut state = self.lock()?;
         wait += timer.elapsed();
         let timer = Instant::now();
+        let status_start = uptime_ns();
         online::record_result(&mut state, id, &generation, &Ok(Value::Null))?;
+        let status_end = uptime_ns();
         drop(state);
         hold += timer.elapsed();
-        Ok(json!({"accountId":id,"next":start+PAGE,"messages":inserted,
-                  "debugAssertions":cfg!(debug_assertions),"commitStartNs":commit_start,"commitEndNs":commit_end,
-                  "pageTiming":page_timing, "waitNs":wait.as_nanos() as u64, "holdNs":hold.as_nanos() as u64}))
+        Ok(json!({
+            "accountId": id,
+            "next": start + PAGE,
+            "messages": inserted,
+            "debugAssertions": cfg!(debug_assertions),
+            "commitStartNs": commit_start,
+            "commitEndNs": commit_end,
+            "lockTiming": {
+                "lookupStartNs": lookup_start,
+                "lookupEndNs": lookup_end,
+                "writeStartNs": write_start,
+                "beforeCountStartNs": before_count_start,
+                "beforeCountEndNs": before_count_end,
+                "afterCountStartNs": after_count_start,
+                "afterCountEndNs": after_count_end,
+                "writeEndNs": write_end,
+                "statusStartNs": status_start,
+                "statusEndNs": status_end,
+            },
+            "pageTiming": page_timing,
+            "waitNs": wait.as_nanos() as u64,
+            "holdNs": hold.as_nanos() as u64,
+        }))
     }
 }
 
@@ -242,10 +274,29 @@ mod tests {
             assert_eq!(receipt["next"], ACCOUNT_MESSAGES + PAGE);
             assert_eq!(receipt["messages"], PAGE);
             assert_eq!(receipt["debugAssertions"], cfg!(debug_assertions));
-            #[cfg(any(target_vendor = "apple", target_os = "android", windows))]
-            {
-                assert!(receipt["commitStartNs"].as_u64().unwrap() > 0);
+            let locks = &receipt["lockTiming"];
+            assert_eq!(locks.as_object().unwrap().len(), 10);
+            let timestamps = [
+                &locks["lookupStartNs"],
+                &locks["lookupEndNs"],
+                &locks["writeStartNs"],
+                &locks["beforeCountStartNs"],
+                &locks["beforeCountEndNs"],
+                &receipt["commitStartNs"],
+                &receipt["commitEndNs"],
+                &locks["afterCountStartNs"],
+                &locks["afterCountEndNs"],
+                &locks["writeEndNs"],
+                &locks["statusStartNs"],
+                &locks["statusEndNs"],
+            ]
+            .map(|value| value.as_u64().unwrap());
+            if cfg!(any(target_vendor = "apple", target_os = "android", windows)) {
+                assert!(timestamps[0] > 0);
+                assert!(timestamps.is_sorted(), "{timestamps:?}");
                 assert!(receipt["commitEndNs"].as_u64() > receipt["commitStartNs"].as_u64());
+            } else {
+                assert_eq!(timestamps, [0; 12]);
             }
             let timing = &receipt["pageTiming"];
             let prepare = timing["prepareNs"].as_u64().unwrap();

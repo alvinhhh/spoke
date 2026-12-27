@@ -834,17 +834,33 @@ function Test-ArchiveAndUndo([switch] $Twice) {
     Wait-Until "the selected work quote to receive $keys" $StepSeconds {
         $script:ui.ArchiveAndUndo([bool]$Twice, $quote)
     }
-    # Once per launch. The original list could look right even if no key was handled.
-    Wait-Until "confirmation that $keys completed an undo" $StepSeconds { $script:ui.Shows($text, 'Undone.') }
     if ($Twice) {
         # Only the second archive is undone. Dropping either E would bring back the work quote.
-        Wait-Until 'the work quote to stay archived and the personal message to return selected' $StepSeconds {
-            $script:ui.RowSelected($weekend) -and $script:ui.RowAbsent($quote) -and $script:ui.FocusedQuote($false, $weekend)
+        # The earlier receipt may not exist when the keys enqueue. Its notice and Undo
+        # must be offered again before another Z can claim it.
+        Wait-Until 'the personal message restored with the work archive available to undo' $StepSeconds {
+            $script:ui.RowSelected($weekend) -and $script:ui.RowAbsent($quote) -and $script:ui.FocusedQuote($false, $weekend) -and
+                $script:ui.Shows($text, 'Undone. Archive 1: Conversation archived.') -and $script:ui.Shows($button, 'Undo')
         }
     } else {
+        # The original list could look right even if no key was handled.
+        Wait-Until "confirmation that $keys completed an undo" $StepSeconds { $script:ui.Shows($text, 'Undone.') }
         Wait-Until 'the work quote to return selected beside the personal message' $StepSeconds {
             $script:ui.RowSelected($quote) -and $script:ui.ShowsParts($row, $weekend) -and $script:ui.FocusedQuote($false, $quote)
         }
+    }
+}
+
+function Test-RapidArchiveAndUndo {
+    Open-Quote
+    Test-ArchiveAndUndo -Twice
+    # Test-ArchiveAndUndo waits for both the restored row and the fresh Undo notice.
+    # Send no additional keys while the first undo is still waiting for receipts.
+    Send-SpokeKeys 'z' -OnRow $weekend
+    Wait-Until 'the second Z to restore the original work selection beside the personal message' $StepSeconds {
+        $script:ui.Shows($text, 'Undone.') -and $script:ui.Absent($button, 'Undo') -and
+            $script:ui.RowSelected($quote) -and -not $script:ui.RowSelected($weekend) -and
+            $script:ui.ShowsParts($row, $weekend) -and $script:ui.FocusedQuote($false, $quote)
     }
 }
 
@@ -987,6 +1003,8 @@ try {
     Write-Output 'Passed: the untouched reply closes and the quote is back.'
     Test-ArchiveAndUndo
     Write-Output 'Passed: E Z restores and selects the work quote.'
+    Test-RapidArchiveAndUndo
+    Write-Output 'Passed: E E Z restores only the personal message with a fresh Undo action, then Z restores and selects the work quote.'
     Test-ReadingPane
     Write-Output 'Passed: P opens and closes the reading pane without losing focus on the restored Work row.'
     Test-LinkReview

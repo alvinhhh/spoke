@@ -14,13 +14,22 @@ internal sealed partial class Workspace
 
     private void ForgetOtherAccountUndo(string? account)
     {
-        if (account == null || last is not Reversal { Account: string previous } || previous == account) return;
-        last = null;
-        if (notice.ActionButton is Button { Content: "Undo" or "Retry" }) notice.IsOpen = false;
+        bool conversations = changes.ForgetOtherMailbox(mail, account);
+        if (conversations || !MatchesMailbox(last))
+        {
+            last = null;
+            if (notice.ActionButton is Button { Content: "Undo" or "Retry" }) notice.IsOpen = false;
+        }
+        else if (notice.ActionButton is Button { Tag: IUndoStep shown } && !MatchesMailbox(shown))
+            notice.IsOpen = false;
     }
 
-    private bool MatchesMailbox(IUndoStep? step) =>
-        step is not Reversal { Account: string account } || chosen == null || chosen == account;
+    private bool MatchesMailbox(IUndoStep? step) => step switch
+    {
+        ConversationChange change => change.Matches(mail, chosen),
+        Reversal { Account: string account } => chosen == null || chosen == account,
+        _ => true
+    };
 
     private readonly ChangeQueue changes = new();
     private ArchivedRow<Entry>? archived;
@@ -121,7 +130,8 @@ internal sealed partial class Workspace
         // A draft on the page gives way. One beside the list can stay open.
         if (alone || (composer != null && !panes && !await Leave())) return;
         // Saving the draft takes time, in which other work can start or the store can change.
-        if (closing || alone || store != mail || changes.Add(store, keys, done, reread: !leaves) is not ConversationChange change) return;
+        if (closing || alone || store != mail || keys.Any(key => chosen != null && key.AccountId != chosen) ||
+            changes.Add(store, keys, done, reread: !leaves, archive: archive, unified: chosen == null) is not ConversationChange change) return;
         archived = null;
         await InTurn(change, async () =>
         {
@@ -147,7 +157,7 @@ internal sealed partial class Workspace
                 UpdateCommands();
                 int count = await writing;
                 if (count > 0) Changed(change, count, done);
-                else if (store == mail && !change.Overshadowed) Notify("Nothing to change.");
+                else if (change.Current && MatchesMailbox(change) && !change.Overshadowed) Notify("Nothing to change.");
             }
             finally { if (hold != null) pages.Finish(hold); }
         });
@@ -165,8 +175,18 @@ internal sealed partial class Workspace
                 // A preview has already selected the row. A later selection or new list takes precedence.
                 bool previewed = write == restoring;
                 if (previewed) restoring = null;
-                if (write.End() is not ListRefresh next) UpdateCommands();
-                else if (write.Store == mail) await Load(reread: next.Reread, restore: previewed ? null : results.RestoreSelection(origin, next.Restore));
+                var refresh = write.End();
+                // A timed reversal can expire while hidden behind an edit
+                // that eventually fails or changes nothing.
+                if (last is Reversal reversal && (reversal.Until <= Now || !MatchesMailbox(reversal))) last = null;
+                if (refresh is not ListRefresh next) UpdateCommands();
+                else if (write.Store == mail)
+                {
+                    var restore = previewed ? null : results.RestoreSelection(origin, next.Restore);
+                    if (write is ConversationUndo undo)
+                        await changes.RefreshAfterUndo(undo, () => Load(reread: next.Reread, restore: restore));
+                    else await Load(reread: next.Reread, restore: restore);
+                }
             }
         }
         catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
@@ -176,15 +196,25 @@ internal sealed partial class Workspace
         }
     }
 
-    private void OfferChange(Receipt result, ThreadKey[] keys, string done) =>
-        Changed(changes.Offer(mail, keys, result.ReceiptId), result.Changed, done);
+    private void OfferChange(Receipt result, ThreadKey[] keys, string done)
+    {
+        if (closing) return;
+        if (chosen != null && keys.Any(key => key.AccountId != chosen))
+        {
+            Notify(result.Changed == 1 ? $"Conversation {done} in another account."
+                : $"{result.Changed} conversations {done} in another account.");
+            return;
+        }
+        Changed(changes.Offer(mail, keys, result.ReceiptId, archive: done == "archived", unified: chosen == null), result.Changed, done);
+    }
 
     // Silent if Undo has moved on to a later step or already claimed this one, because the button would promise the wrong thing.
     private void Changed(ConversationChange change, int count, string done)
     {
+        var message = change.Describe(count, done);
         lastLabelUndo = null;
-        if (last != change) return;
-        if (!change.Overshadowed) NotifyUndo(count == 1 ? $"Conversation {done}." : $"{count} conversations {done}.", change);
+        if (last != change || !MatchesMailbox(change)) return;
+        if (!change.Overshadowed) NotifyUndo(message, change);
         UpdateCommands();
     }
 
@@ -201,23 +231,32 @@ internal sealed partial class Workspace
     }
 
     // The button takes back what its notice names, even while a later change waits.
-    private void NotifyUndo(string message, IUndoStep step, long? until = null, int noticeSeconds = 20) =>
+    private void NotifyUndo(string message, IUndoStep step, long? until = null, int noticeSeconds = 20)
+    {
         Notify(message, action: "Undo", run: () => Undo(step), until: Math.Min(until ?? long.MaxValue, Now + noticeSeconds));
+        if (notice.ActionButton is Button button) button.Tag = step;
+    }
 
     private Task Undo() => Undo(last);
 
     private async Task Undo(IUndoStep? step)
     {
-        if (closing || alone) return;
-        if (step is ConversationChange change && changes.TakeBack(change) is ConversationUndo undo)
+        if (closing || alone || (step == null && changes.UndoPending)) return;
+        if (step is ConversationChange change)
         {
-            await TakeBack(undo);
+            if (MatchesMailbox(change) && changes.TakeBack(change) is ConversationUndo undo) await TakeBack(undo);
+            else if (step == last)
+            {
+                last = null;
+                UpdateCommands();
+                Notify("Nothing to undo.");
+            }
             return;
         }
         if (acting) return;
         if (step is not Reversal(var run, var until, var completion, var retryMessage) || step != last || !MatchesMailbox(step) || until <= Now)
         {
-            if (step == last) last = null;
+            if (step != null && step == last) last = null;
             UpdateCommands();
             Notify("Nothing to undo.");
             return;
@@ -291,7 +330,16 @@ internal sealed partial class Workspace
                 }
             }
         });
-        if (undone && undo.Store == mail && !undo.Overshadowed) Notify(Undone);
+        if (undone && !closing && undo.Store == mail && undo.Current && !changes.Busy && !undo.Overshadowed)
+        {
+            if (last is ConversationChange previous && MatchesMailbox(previous) && previous.Notice is string message)
+            {
+                if (previous.ArchiveNumber == 1) message = "Archive 1: " + message;
+                NotifyUndo(Undone + " " + message, previous);
+                UpdateCommands();
+            }
+            else Notify(Undone);
+        }
     }
 
     // Drafts deleted from the list. Their text and files are kept until Undo is no longer possible.

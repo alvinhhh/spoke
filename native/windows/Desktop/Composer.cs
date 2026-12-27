@@ -994,7 +994,7 @@ internal sealed partial class Workspace
             finally
             {
                 Notify("Send status unknown. Check Outbox and Sent before sending again.", InfoBarSeverity.Warning,
-                    "Open Outbox", () => Go(Kind.Outbox));
+                    "Open Outbox", () => OpenSendingOutbox(store, draft.AccountId));
             }
             return;
         }
@@ -1002,8 +1002,23 @@ internal sealed partial class Workspace
         try { await Finish(open.Origin); }
         catch (Exception e) { message += " Couldn’t refresh the list. " + Explain(e); }
         if (closing || store != mail) return;
-        if (item.Due > Now) Offer(message, () => Reopen(item), item.Due);
-        else Notify("Check Outbox and Sent for delivery status.", action: "Open Outbox", run: () => Go(Kind.Outbox));
+        if (item.Due > Now && (chosen == null || chosen == item.AccountId))
+            Offer(message, () => Reopen(item), item.Due, account: item.AccountId);
+        else Notify(item.Due > Now ? "Message queued in another account." : "Check Outbox and Sent for delivery status.",
+            action: "Open Outbox", run: () => OpenSendingOutbox(store, item.AccountId));
+    }
+
+    private async Task OpenSendingOutbox(Mail store, string account)
+    {
+        if (closing || mail != store || !await Leave()) return;
+        if (closing || mail != store || !accounts.Any(a => a.Id == account)) return;
+        if (chosen != null && chosen != account)
+        {
+            chosen = account;
+            ForgetOtherAccountUndo(chosen);
+        }
+        Select(Places.First(p => p.Kind == Kind.Outbox));
+        await Load(reset: true, focus: true);
     }
 
     private static StackPanel SendSummary(Editing open, Draft draft, TrackingSettings? asks, DeliveryIssues issues)

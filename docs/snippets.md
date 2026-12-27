@@ -2,6 +2,14 @@
 
 Short texts the user keeps to insert into messages. Each mailbox has its own list, encrypted with its mail on this device. Snippets work on every system and without AI. Nothing sends or syncs the list, and no assistant reads it.
 
+## Insert text in a draft
+
+In a draft, press **Option + Command + K** on Mac or **Ctrl + Shift + K** on Windows. On a phone, open the composer menu and choose **Insert snippet**.
+
+Search by name or a few words of the saved text. Name matches appear first. On desktop, use the arrow keys to choose a result and Return or Enter to insert it. On a phone, tap a result. Insertion replaces the selected text or adds the snippet at the cursor.
+
+## Mailbox commands
+
 Every request is `{"op":"snippets","accountId":String,"action":…}` and follows [bindings.md](bindings.md).
 
 | action | Fields | Effect |

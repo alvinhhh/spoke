@@ -8,41 +8,48 @@ A failure before the timing report is written can leave a diagnostic in the temp
 
 ## Latest compact diagnostic
 
-In the [26 December run on d4cd2141](https://github.com/alvinhhh/spoke/actions/runs/52052668238/job/160947153921), typed and submitted search stayed under 250 ms. The screen measurements could not establish a sub-100 ms p95 for every cached open and Archive. A [previous run on 84e134b1](https://github.com/alvinhhh/spoke/actions/runs/52049193610/job/160937120598) put every full group below its target. Both used the same 50,000-message fixture (`b380f29e`) on different virtual machines.
+The [26 December run on d92e1955](https://github.com/alvinhhh/spoke/actions/runs/52069543088/job/161000950392) met the screen targets in each full group. It also measured how long an open spent waiting, preparing the body and rendering. Writing changes to disk took longer than showing them, especially during sync.
+
+In the [26 December run on d4cd2141](https://github.com/alvinhhh/spoke/actions/runs/52052668238/job/160947153921), typed and submitted search stayed under 250 ms. The screen measurements could not establish a sub-100 ms p95 for every cached open and Archive. A [previous run on 84e134b1](https://github.com/alvinhhh/spoke/actions/runs/52049193610/job/160937120598) put every full group below its target. All three used the same 50,000-message fixture (`b380f29e`) on different virtual machines.
 
 Each column gives p95 in milliseconds from input to the end of the first screen copy showing the result. That is an upper bound on presentation time. Each mode had one launch, with 24 measured attempts per thread size, 120 each for Archive and Undo at each list size, 20 per submitted query and 120 for typed search.
 
-| Operation | d4cd2141 idle | d4cd2141 sync | 84e134b1 idle | 84e134b1 sync |
-|---|---:|---:|---:|---:|
-| Cached open, single message | 91.4 | 89.5 | 80.2 | 80.0 |
-| Cached open, typical thread | 91.5 | 125.3 | 78.1 | 96.9 |
-| Cached open, medium thread | 99.6 | 93.9 | 83.1 | 71.4 |
-| Cached open, long thread | 93.1 | 99.1 | 78.1 | 86.3 |
-| Cached open, 120 messages | 96.8 | 101.3 | 84.6 | 95.9 |
-| Archive, 50 loaded rows | 94.6 | 95.2 | 82.5 | 83.5 |
-| Archive, 200 loaded rows | 102.6 | 105.5 | 89.7 | 89.3 |
-| Undo, 50 loaded rows | 89.8 | 93.1 | 65.1 | 78.6 |
-| Undo, 200 loaded rows | 87.0 | 90.7 | 79.4 | 79.5 |
-| Slowest submitted search | 128.2 | 120.4 | 111.5 | 119.2 |
-| Typed search | 156.7 | 164.3 | 143.5 | 150.2 |
+| Operation | d92e1955 idle | d92e1955 sync | d4cd2141 idle | d4cd2141 sync | 84e134b1 idle | 84e134b1 sync |
+|---|---:|---:|---:|---:|---:|---:|
+| Cached open, single message | 81.0 | 75.9 | 91.4 | 89.5 | 80.2 | 80.0 |
+| Cached open, typical thread | 77.6 | 90.4 | 91.5 | 125.3 | 78.1 | 96.9 |
+| Cached open, medium thread | 78.7 | 75.2 | 99.6 | 93.9 | 83.1 | 71.4 |
+| Cached open, long thread | 82.3 | 91.2 | 93.1 | 99.1 | 78.1 | 86.3 |
+| Cached open, 120 messages | 84.4 | 87.8 | 96.8 | 101.3 | 84.6 | 95.9 |
+| Archive, 50 loaded rows | 78.0 | 79.9 | 94.6 | 95.2 | 82.5 | 83.5 |
+| Archive, 200 loaded rows | 87.5 | 89.0 | 102.6 | 105.5 | 89.7 | 89.3 |
+| Undo, 50 loaded rows | 73.0 | 72.9 | 89.8 | 93.1 | 65.1 | 78.6 |
+| Undo, 200 loaded rows | 75.3 | 83.3 | 87.0 | 90.7 | 79.4 | 79.5 |
+| Slowest submitted search | 108.2 | 125.0 | 128.2 | 120.4 | 111.5 | 119.2 |
+| Typed search | 144.6 | 149.8 | 156.7 | 164.3 | 143.5 | 150.2 |
 
-Both Windows Server 2025 runners reported OS build `10.0.26100.34034`, four logical processors, 16 GB RAM and Hyper-V Video. Each used a 960 × 670 window at 100% and 64 Hz with animations off, mailboxes visible and the contact pane closed. Startup runs followed a fixture copy without a reboot.
+All three Windows Server 2025 runners reported OS build `10.0.26100.34034`, four logical processors, 16 GB RAM and Hyper-V Video. Each used a 960 × 670 window at 100% and 64 Hz with animations off, mailboxes visible and the contact pane closed. Startup runs followed a fixture copy without a reboot.
 
 | Build and CPU | First inbox, idle / sync | Peak working set, idle / sync | Matching capture p95 across 1,920 attempts |
 |---|---:|---:|---:|
+| `d0085664`, EPYC 9V74 | 962 / 902 ms | 242 / 285 MB | 46.4 ms |
 | `67c495b5`, EPYC 9V45 | 880 / 757 ms | 245 / 280 MB | 59.8 ms |
 | `abc0880b`, EPYC 9V74 | 1,569 / 1,094 ms | 244 / 278 MB | 46.3 ms |
 
+On d92e1955 the slowest group of opens during sync was the long thread. At p95 it spent 0.1 ms in the queue, 0.5 ms decoding the result, under 0.1 ms preparing the body, 3.1 ms returning to the UI, 22.4 ms rendering and 57.6 ms from submission through the matching screen copy. This fixture exercises the plain text path. It gives no estimate for rendering complex HTML. The three runs used different VMs and cannot isolate the effect of a code change.
+
 On the 9V45, the p95 bounds for opening a typical thread during sync were 52.4–125.3 ms. The engine took 0.4 ms at p95, the app applied the change in 35.3 ms and the screen measurement took 87.0 ms. Those percentiles can come from different attempts. Subtracting the capture time would give an unreliable estimate. A physical Windows PC is still needed.
 
-| Input to durable change, p95 in ms | d4cd2141 idle | d4cd2141 sync | 84e134b1 idle | 84e134b1 sync |
-|---|---:|---:|---:|---:|
-| Archive, 50 loaded rows | 11.4 | 53.2 | 22.4 | 33.5 |
-| Archive, 200 loaded rows | 13.2 | 34.1 | 40.6 | 63.1 |
-| Undo, 50 loaded rows | 9.2 | 31.6 | 18.3 | 39.9 |
-| Undo, 200 loaded rows | 14.4 | 38.8 | 13.7 | 31.3 |
+| Input to durable change, p95 in ms | d92e1955 idle | d92e1955 sync | d4cd2141 idle | d4cd2141 sync | 84e134b1 idle | 84e134b1 sync |
+|---|---:|---:|---:|---:|---:|---:|
+| Archive, 50 loaded rows | 107.0 | 171.4 | 11.4 | 53.2 | 22.4 | 33.5 |
+| Archive, 200 loaded rows | 61.7 | 266.7 | 13.2 | 34.1 | 40.6 | 63.1 |
+| Undo, 50 loaded rows | 51.9 | 175.5 | 9.2 | 31.6 | 18.3 | 39.9 |
+| Undo, 200 loaded rows | 85.4 | 216.6 | 14.4 | 38.8 | 13.7 | 31.3 |
 
-All full groups reached storage within 100 ms at p95. In the smaller group of paged Archive attempts that overlapped a sync write, storage took 169.7 ms at p95 on the 9V45 (18 attempts) and 167.7 ms on the 9V74 (19 attempts). The 9V45 committed 3,268 backfill pages at 42.5 ms p95, with a maximum of 541.7 ms.
+On d92e1955, the 2,664 backfill commits took 185.5 ms at p95 and 728.5 ms at most. Of the 120 paged Archive attempts, 51 overlapped a sync write. In this subset, p95 to visible feedback was 88.8 ms and p95 to durable storage was 329.7 ms. Neither feedback nor local persistence confirms a provider update.
+
+On d4cd2141 and 84e134b1 all full groups reached storage within 100 ms at p95. In the smaller group of paged Archive attempts that overlapped a sync write, storage took 169.7 ms at p95 on the 9V45 (18 attempts) and 167.7 ms on the 9V74 (19 attempts). The 9V45 committed 3,268 backfill pages at 42.5 ms p95, with a maximum of 541.7 ms.
 
 ### Earlier storage delays
 

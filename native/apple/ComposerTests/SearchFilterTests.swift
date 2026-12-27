@@ -50,3 +50,66 @@ final class SearchFilterTests: XCTestCase {
         XCTAssertNil(translated(long + "x"))
     }
 }
+
+final class SnippetPickerSelectionTests: XCTestCase {
+    private let snippets = (0..<100).map {
+        ComposerSnippet(id: "snippet-\($0)", name: "Reply \($0)", text: "Saved response \($0)")
+    }
+
+    func testArrowSelectionUsesTheExactFilteredResultAndStopsAtBounds() {
+        var picker = SnippetPickerState()
+        picker.query = "  response  \n"
+        let matches = picker.matches(in: snippets)
+        XCTAssertEqual(matches.count, 100)
+        for _ in 0..<80 { XCTAssertTrue(picker.move(1, among: snippets)) }
+        XCTAssertEqual(picker.chosen(in: matches), snippets[80])
+        for _ in 0..<30 { XCTAssertTrue(picker.move(1, among: snippets)) }
+        XCTAssertEqual(picker.chosen(in: matches), snippets.last)
+        for _ in 0..<110 { XCTAssertTrue(picker.move(-1, among: snippets)) }
+        XCTAssertEqual(picker.chosen(in: matches), snippets.first)
+    }
+
+    func testImmediateSubmitAndArrowsUseCurrentNameMatchesBeforeBodyMatches() {
+        let rows = [
+            ComposerSnippet(id: "a", name: "Find a time", text: "What time works best for you?"),
+            ComposerSnippet(id: "b", name: "Follow up", text: "Following up"),
+            ComposerSnippet(id: "c", name: "Thank you", text: "Thanks for the update.")
+        ]
+        var picker = SnippetPickerState()
+        XCTAssertEqual(picker.submission(from: rows), rows[0])
+        picker.query = "fo"
+        XCTAssertEqual(picker.submission(from: rows), rows[1])
+        picker.query = "for"
+        XCTAssertTrue(picker.move(1, among: rows))
+        XCTAssertEqual(picker.submission(from: rows), rows[2])
+        picker.query = "no results"
+        XCTAssertNil(picker.submission(from: rows))
+    }
+
+    func testQueryEditsResetSelectionEvenWhenTheOldChoiceStillMatches() {
+        var picker = SnippetPickerState()
+        for _ in 0..<12 { XCTAssertTrue(picker.move(1, among: snippets)) }
+        picker.query = "Reply 1"
+        let matches = picker.matches(in: snippets)
+        XCTAssertTrue(matches.contains(snippets[12]))
+        XCTAssertEqual(picker.chosen(in: matches), snippets[1])
+        XCTAssertTrue(picker.move(1, among: snippets))
+        XCTAssertEqual(picker.chosen(in: matches), snippets[10])
+        picker.query = ""
+        XCTAssertEqual(picker.chosen(in: picker.matches(in: snippets)), snippets.first)
+    }
+
+    func testEmptyResultsHaveNoSelectionAndWhitespaceRestoresTheLibrary() {
+        var picker = SnippetPickerState()
+        picker.query = "missing"
+        let matches = picker.matches(in: snippets)
+        XCTAssertTrue(matches.isEmpty)
+        XCTAssertNil(picker.chosen(in: matches))
+        XCTAssertFalse(picker.move(1, among: snippets))
+        XCTAssertFalse(picker.move(-1, among: snippets))
+        picker.query = " \n\t "
+        XCTAssertEqual(picker.matches(in: snippets), snippets)
+        XCTAssertEqual(picker.chosen(in: picker.matches(in: snippets)), snippets.first)
+        XCTAssertNil(picker.chosen(in: []))
+    }
+}

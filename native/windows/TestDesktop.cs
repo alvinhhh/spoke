@@ -252,6 +252,17 @@ public sealed class SpokeTestWindow
         });
     }
 
+    public bool FocusedEdit(string label, string text)
+    {
+        return Try(delegate
+        {
+            var box = Focused();
+            return box != null && Visible(box) && Equals(box.GetCurrentPropertyValue(ControlType), Edit)
+                && Equals(box.GetCurrentPropertyValue(Name), label)
+                && Equals(box.GetCurrentPropertyValue(Value), text);
+        });
+    }
+
     public bool FocusedButton(string label) { return FocusedControl(Button, label); }
 
     public bool FocusedLink(string label) { return FocusedControl(Hyperlink, label); }

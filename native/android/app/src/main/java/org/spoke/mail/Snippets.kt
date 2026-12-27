@@ -1,16 +1,19 @@
 package org.spoke.mail
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.*
@@ -19,10 +22,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -126,14 +131,29 @@ internal class SnippetSession(private val engine: Engine, private val accountId:
     }
 }
 
+private fun findSnippets(rows: List<Snippet>, query: String): List<Snippet> {
+    if (query.isEmpty()) return rows
+    val names = mutableListOf<Snippet>()
+    val bodies = mutableListOf<Snippet>()
+    for (row in rows) {
+        if (row.name.contains(query, ignoreCase = true)) names.add(row)
+        else if (row.text.contains(query, ignoreCase = true)) bodies.add(row)
+    }
+    return names + bodies
+}
+
 @Composable internal fun Snippets(engine: Engine, accountId: String, modifier: Modifier, dismiss: () -> Unit, insert: (String) -> Unit) {
     key(engine, accountId) {
         val session = remember { SnippetSession(engine, accountId) }
         val scope = rememberCoroutineScope()
+        var search by remember { mutableStateOf(TextFieldValue()) }
+        val listState = rememberLazyListState()
         fun run(command: SnippetCommand) { scope.launch { session.request(command) } }
         LaunchedEffect(session) { session.request(SnippetCommand.List) }
-
         val rows = session.rows
+        val query = search.text.trim()
+        val matches = remember(rows, query) { findSnippets(rows.orEmpty(), query) }
+        LaunchedEffect(query) { listState.scrollToItem(0) }
         val ready = !session.busy && rows != null
         val form = session.edit
         val stale = session.stale
@@ -151,6 +171,19 @@ internal class SnippetSession(private val engine: Engine, private val accountId:
         }
         fun save() {
             if (form != null && canSave) run(SnippetCommand.Save(form.name, form.text, if (creating) null else form.original))
+        }
+        fun insertFirstMatch() {
+            // The keyboard can commit new text and submit before the next composition.
+            if (session.edit != null || session.busy) return
+            val current = session.rows ?: return
+            val words = search.text.trim().ifEmpty { return }
+            val first = findSnippets(current, words).firstOrNull() ?: return
+            if (words == query && listState.firstVisibleItemIndex > 0) {
+                scope.launch { listState.scrollToItem(0) }
+                return
+            }
+            insert(first.text)
+            dismiss()
         }
 
         BackHandler(onBack = ::close)
@@ -211,10 +244,46 @@ internal class SnippetSession(private val engine: Engine, private val accountId:
                             label = { Text("Text") }, keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),
                             minLines = 3, maxLines = 8)
                     } else if (rows != null) {
+                        if (rows.size > 1 || search.text.isNotEmpty()) {
+                            val searchFocus = remember { FocusRequester() }
+                            var searchFocused by remember { mutableStateOf(false) }
+                            var accepting by remember { mutableStateOf(false) }
+                            TextField(search, { search = it }, Modifier.fillMaxWidth().focusRequester(searchFocus)
+                                .onFocusChanged {
+                                    searchFocused = it.isFocused
+                                    if (!searchFocused) accepting = false
+                                }
+                                .onPreviewKeyEvent { event ->
+                                    if (searchFocused && (event.key == Key.Enter || event.key == Key.NumPadEnter) &&
+                                        !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed && !event.isShiftPressed) {
+                                        if (event.type == KeyEventType.KeyDown) {
+                                            accepting = search.composition == null
+                                            accepting
+                                        } else if (event.type == KeyEventType.KeyUp && accepting) {
+                                            accepting = false
+                                            if (search.composition == null) insertFirstMatch()
+                                            true
+                                        } else false
+                                    } else false
+                                },
+                                label = { Text("Find a snippet") }, singleLine = true,
+                                trailingIcon = if (search.text.isNotEmpty()) {
+                                    {
+                                        IconButton(onClick = { search = TextFieldValue(); searchFocus.requestFocus() }) {
+                                            Icon(Icons.Outlined.Close, contentDescription = "Clear search")
+                                        }
+                                    }
+                                } else null,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = { insertFirstMatch() }))
+                            Spacer(Modifier.height(8.dp))
+                        }
                         if (rows.isEmpty()) Text("No snippets")
-                        else LazyColumn {
-                            items(rows, key = { it.id }) { row ->
-                                SnippetRow(row, ready, insert = { insert(row.text); dismiss() },
+                        else if (matches.isEmpty()) Text("No matches.", notice)
+                        else LazyColumn(state = listState) {
+                            items(matches, key = { it.id }) { row ->
+                                SnippetRow(row, ready, highlighted = query.isNotEmpty() && row.id == matches.first().id,
+                                    insert = { insert(row.text); dismiss() },
                                     edit = { session.show(SnippetSession.Edit(row)) }, delete = { run(SnippetCommand.Delete(row)) })
                             }
                         }
@@ -225,11 +294,16 @@ internal class SnippetSession(private val engine: Engine, private val accountId:
     }
 }
 
-@Composable private fun SnippetRow(row: Snippet, enabled: Boolean, insert: () -> Unit, edit: () -> Unit, delete: () -> Unit) {
+@Composable private fun SnippetRow(
+    row: Snippet, enabled: Boolean, highlighted: Boolean, insert: () -> Unit, edit: () -> Unit, delete: () -> Unit,
+) {
     var deleting by remember { mutableStateOf(false) }
     HStack(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).clickable(enabled, onClickLabel = "Insert snippet", role = Role.Button, onClick = insert)
-            .heightIn(min = 48.dp).padding(vertical = 8.dp)) {
+        val mark = if (highlighted) Modifier.background(MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.shapes.small).semantics { selected = true } else Modifier
+        Column(Modifier.weight(1f).then(mark)
+            .clickable(enabled, onClickLabel = "Insert snippet", role = Role.Button, onClick = insert)
+            .heightIn(min = 48.dp).padding(8.dp)) {
             Text(row.name, style = MaterialTheme.typography.titleSmall)
             Text(row.text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)

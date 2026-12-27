@@ -777,7 +777,54 @@ function Test-OpenConversationDraft {
     }
     Assert-WorkReply $draftSubject $draftBody
     Save-Screenshot 'reopened-draft'
+    Test-SnippetInsertion $draftSubject $draftBody
     Close-Reply
+}
+
+function Test-SnippetInsertion([string] $DraftSubject, [string] $DraftBody) {
+    # Append to the reopened draft, then undo so the existing journey keeps its original text.
+    Wait-Until 'the saved Work draft before inserting a snippet' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $DraftBody)
+    }
+    Send-SpokeKeys '^{END}'
+    Send-SpokeKeys '^+k'
+    Wait-Until 'the Work snippet search to have keyboard focus' $StepSeconds {
+        $script:ui.FocusedEdit('Find a snippet', '')
+    }
+    Send-SpokeKeys 'fo'
+    Wait-Until 'a matching name to outrank a match in the previously selected body' $StepSeconds {
+        $script:ui.FocusedEdit('Find a snippet', 'fo') -and
+            $script:ui.RowSelected([string[]] @('Follow up, Just checking in.'))
+    }
+    # Both bodies contain "for". Backspace brings "Follow up" back into the list.
+    Send-SpokeKeys 'r'
+    $snippet = [string[]] @('Thank you, Thanks for the update.')
+    Wait-Until 'two matching snippets, with Find a time selected' $StepSeconds {
+        $script:ui.FocusedEdit('Find a snippet', 'for') -and
+            $script:ui.RowSelected([string[]] @('Find a time, What time works best for you?')) -and
+            $script:ui.RowAbsent([string[]] @('Follow up, Just checking in.'))
+    }
+    Send-SpokeKeys '{DOWN}'
+    Wait-Until 'Down to select Thank you while the search keeps focus' $StepSeconds {
+        $script:ui.RowSelected($snippet) -and $script:ui.FocusedEdit('Find a snippet', 'for')
+    }
+    Send-SpokeKeys '{BACKSPACE}'
+    Wait-Until 'Thank you to stay selected when the list grows' $StepSeconds {
+        $script:ui.FocusedEdit('Find a snippet', 'fo') -and
+            $script:ui.Shows([SpokeTestWindow]::ListItem, 'Follow up, Just checking in. Is there anything else you need from me?') -and
+            $script:ui.RowSelected($snippet)
+    }
+    Send-SpokeKeys '{ENTER}'
+    Wait-Until 'the intended snippet appended without changing the Work draft' $StepSeconds {
+        $script:ui.Absent($edit, 'Find a snippet') -and
+            $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, ($DraftBody + 'Thanks for the update.'))
+    }
+    Send-SpokeKeys '^z'
+    Wait-Until 'undo to restore and save the original draft' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $DraftBody) -and
+            $script:ui.Shows($text, 'Draft saved')
+    }
+    Write-Output 'Passed: Ctrl+Shift+K finds a snippet by partial query, Down and Enter insert its text, and undo preserves the Work draft.'
 }
 
 function Test-ArchiveAndUndo([switch] $Twice) {

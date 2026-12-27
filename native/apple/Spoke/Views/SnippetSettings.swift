@@ -52,6 +52,8 @@ struct SnippetSettings: View {
     @Environment(\.dismiss) private var dismiss
     let account: MailAccount
     @State private var list = [SavedSnippet]()
+    @State private var query = ""
+    @FocusState private var searching: Bool
     @State private var selected: SavedSnippet?
     @State private var name = ""
     @State private var text = ""
@@ -68,6 +70,12 @@ struct SnippetSettings: View {
     }
 
     private var full: Bool { selected == nil && list.count >= Self.limit }
+
+    private var searchQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func matchesSearch(_ item: SavedSnippet) -> Bool {
+        searchQuery.isEmpty || item.name.localizedStandardContains(searchQuery) || item.text.localizedStandardContains(searchQuery)
+    }
 
     var body: some View {
         SheetFrame(editing ? (selected == nil ? "New snippet" : "Edit snippet") : "Snippets",
@@ -103,6 +111,9 @@ struct SnippetSettings: View {
                         }
                     }
                 } else if loaded {
+                    if list.count > 5 || !query.isEmpty {
+                        Section { SnippetSearch(query: $query, focus: $searching) }
+                    }
                     Section {
                         Button("New snippet", systemImage: "plus") { edit(nil) }
                             .keyboardShortcut("n", modifiers: [.command, .shift])
@@ -110,18 +121,12 @@ struct SnippetSettings: View {
                     } footer: {
                         if full { Text(SnippetIssue.full.rawValue) }
                     }
+                    let matchingSnippets = list.filter(matchesSearch)
                     Section {
-                        ForEach(list) { item in
-                            Button { edit(item) } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(verbatim: item.name).font(.body.weight(.medium)).foregroundStyle(.primary)
-                                    Text(verbatim: item.text).foregroundStyle(MailColor.secondary).font(.callout).lineLimit(2)
-                                }
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading).contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+                        if !searchQuery.isEmpty && matchingSnippets.isEmpty {
+                            Text("No matches").foregroundStyle(MailColor.secondary)
                         }
+                        ForEach(matchingSnippets) { item in snippetRow(item) }
                     }
                 } else if let failure {
                     Section {
@@ -149,6 +154,18 @@ struct SnippetSettings: View {
             }
             Button("Cancel", role: .cancel) {}
         }
+    }
+
+    private func snippetRow(_ item: SavedSnippet) -> some View {
+        Button { edit(item) } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: item.name).font(.body.weight(.medium)).foregroundStyle(.primary)
+                Text(verbatim: item.text).foregroundStyle(MailColor.secondary).font(.callout).lineLimit(2)
+            }
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func close() {
@@ -197,7 +214,16 @@ struct SnippetSettings: View {
         failure = nil
         defer { busy = false }
         do {
-            list = try await request.run(engine)
+            let latest = try await request.run(engine)
+            if request.action == .save, !searchQuery.isEmpty {
+                // Keep the result visible even when the edit removed the search words.
+                if let id = request.id {
+                    if !latest.contains(where: { $0.id == id && matchesSearch($0) }) { query = "" }
+                } else {
+                    query = ""
+                }
+            }
+            list = latest
             loaded = true
             cancelEdit()
         } catch let error as MailFailure where request.action != .list &&

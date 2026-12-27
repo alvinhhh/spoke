@@ -44,7 +44,7 @@ struct TimeSheet: View {
     }
 
     var body: some View {
-        ComposerSheetFrame(title: title) {
+        ComposerSheetFrame(title: title, header: { EmptyView() }) {
             Text(explanation)
                 .font(.callout)
                 .foregroundStyle(MailColor.secondary)
@@ -130,31 +130,27 @@ struct SnippetSheet: View {
     let onInsert: (ComposerSnippet) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
-    @State private var selection: ComposerSnippet.ID?
+    @State private var picker = SnippetPickerState()
     @FocusState private var isSearching: Bool
 
-    private var matches: [ComposerSnippet] {
-        query.isEmpty ? snippets : snippets.filter {
-            $0.name.localizedStandardContains(query) || $0.text.localizedStandardContains(query)
-        }
-    }
-
-    private var chosen: ComposerSnippet? { matches.first { $0.id == selection } ?? matches.first }
-
     var body: some View {
-        ComposerSheetFrame(title: "Insert snippet") {
-            if snippets.isEmpty {
-                Text("There are no snippets for this account yet.").foregroundStyle(MailColor.secondary)
-            } else {
-                TextField("Search snippets", text: $query)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($isSearching)
-                    .onSubmit { chosen.map(insert) }
-                    .onKeyPress(.downArrow) { move(1) }
-                    .onKeyPress(.upArrow) { move(-1) }
-                if matches.isEmpty {
-                    Text("No snippets match “\(query)”.").foregroundStyle(MailColor.secondary)
+        let matches = picker.matches(in: snippets)
+        let chosen = picker.chosen(in: matches)
+        ScrollViewReader { scroll in
+            ComposerSheetFrame(title: "Insert snippet", header: {
+                if !snippets.isEmpty {
+                    SnippetSearch(query: $picker.query, focus: $isSearching)
+                        .onSubmit { if let row = picker.submission(from: snippets) { insert(row) } }
+                        .onKeyPress(.downArrow) { picker.move(1, among: snippets) ? .handled : .ignored }
+                        .onKeyPress(.upArrow) { picker.move(-1, among: snippets) ? .handled : .ignored }
+                        .padding(.horizontal)
+                        .padding(.top, 8)
+                }
+            }) {
+                if snippets.isEmpty {
+                    Text("No snippets for this account.").foregroundStyle(MailColor.secondary)
+                } else if matches.isEmpty {
+                    Text("No matches").foregroundStyle(MailColor.secondary)
                 }
                 ForEach(matches) { snippet in
                     Button { insert(snippet) } label: {
@@ -170,18 +166,19 @@ struct SnippetSheet: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .id(snippet.id)
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(snippet.id == chosen?.id ? .isSelected : [])
                 }
             }
+            .onChange(of: chosen?.id) {
+                if let chosen { scroll.scrollTo(chosen.id) }
+            }
+            .onChange(of: picker.query) {
+                if let first = matches.first { scroll.scrollTo(first.id, anchor: .top) }
+            }
         }
         .onAppear { isSearching = true }
-    }
-
-    private func move(_ step: Int) -> KeyPress.Result {
-        guard let chosen, let index = matches.firstIndex(of: chosen) else { return .ignored }
-        selection = matches[min(max(index + step, 0), matches.count - 1)].id
-        return .handled
     }
 
     private func insert(_ snippet: ComposerSnippet) {
@@ -190,8 +187,77 @@ struct SnippetSheet: View {
     }
 }
 
-private struct ComposerSheetFrame<Content: View>: View {
+struct SnippetPickerState {
+    var query = "" {
+        didSet {
+            if query != oldValue { selection = nil }
+        }
+    }
+    private(set) var selection: ComposerSnippet.ID?
+
+    func matches(in snippets: [ComposerSnippet]) -> [ComposerSnippet] {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !search.isEmpty else { return snippets }
+        var names: [ComposerSnippet] = []
+        var bodies: [ComposerSnippet] = []
+        for row in snippets {
+            if row.name.localizedStandardContains(search) { names.append(row) }
+            else if row.text.localizedStandardContains(search) { bodies.append(row) }
+        }
+        return names + bodies
+    }
+
+    func chosen(in matches: [ComposerSnippet]) -> ComposerSnippet? {
+        matches.first { $0.id == selection } ?? matches.first
+    }
+
+    // Return and arrow events can arrive before the view redraws for a text edit.
+    func submission(from snippets: [ComposerSnippet]) -> ComposerSnippet? {
+        chosen(in: matches(in: snippets))
+    }
+
+    mutating func move(_ step: Int, among snippets: [ComposerSnippet]) -> Bool {
+        let matches = matches(in: snippets)
+        guard let chosen = chosen(in: matches), let index = matches.firstIndex(of: chosen) else { return false }
+        selection = matches[min(max(index + step, 0), matches.count - 1)].id
+        return true
+    }
+}
+
+struct SnippetSearch: View {
+    @Binding var query: String
+    let focus: FocusState<Bool>.Binding
+
+    var body: some View {
+        HStack(spacing: 4) {
+            TextField("Find a snippet", text: $query)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                .focused(focus)
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                    focus.wrappedValue = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(MailColor.secondary)
+                        #if os(iOS)
+                        .frame(width: 44, height: 44)
+                        #else
+                        .frame(width: 26, height: 26)
+                        #endif
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Clear search")
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+private struct ComposerSheetFrame<Header: View, Content: View>: View {
     let title: String
+    @ViewBuilder let header: Header
     @ViewBuilder let content: Content
     @Environment(\.dismiss) private var dismiss
 
@@ -204,6 +270,7 @@ private struct ComposerSheetFrame<Content: View>: View {
             }
             .padding()
             Divider()
+            header
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) { content }
                     .frame(maxWidth: .infinity, alignment: .leading)

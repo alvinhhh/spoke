@@ -71,25 +71,49 @@ internal sealed partial class Workspace
         var window = new ContentDialog
         {
             Title = "Snippets for " + account.Email, PrimaryButtonText = inserting ? "Insert" : "Edit",
-            CloseButtonText = inserting ? "Cancel" : "Done", DefaultButton = ContentDialogButton.Primary
+            CloseButtonText = inserting ? "Cancel" : "Done", DefaultButton = ContentDialogButton.None
         };
         Step step = Step.Close, accept = inserting ? Step.Insert : Step.Edit;
         Button add = null!, edit = null!, delete = null!, undo = null!;
         Snippet[] found = [];
         string words = "";
-        bool busy = false;
+        bool busy = false, composing = false, picked = false, filling = false;
         Snippet? Chosen() => found.ElementAtOrDefault(rows.SelectedIndex);
-        Func<Task> Leave(Step next) => Do(() => { step = next; window.Hide(); });
+        Func<Task> Leave(Step next) => Do(() =>
+        {
+            if (busy || composing) return;
+            if (next is Step.Insert or Step.Edit)
+            {
+                bool changed = Refresh();
+                if (Chosen() == null || (changed && !HasFocus(filter))) return;
+            }
+            step = next;
+            window.Hide();
+        });
+
+        // Text can change before its notification arrives. Never act on results for older text.
+        bool Refresh()
+        {
+            if (filter.Text.Trim() == words) return false;
+            Fill(picked ? Chosen() : null);
+            return true;
+        }
 
         // Selects the given snippet, or the row at the given place if it is not listed.
         void Fill(Snippet? select = null, int place = 0)
         {
             words = filter.Text.Trim();
             found = saved.Find(words);
-            rows.Items.Clear();
-            foreach (var snippet in found) rows.Items.Add(Row(snippet));
-            int at = Array.FindIndex(found, s => s.Id == select?.Id);
-            rows.SelectedIndex = at >= 0 ? at : Math.Min(place, found.Length - 1);
+            filling = true;
+            try
+            {
+                rows.Items.Clear();
+                foreach (var snippet in found) rows.Items.Add(Row(snippet));
+                int at = Array.FindIndex(found, s => s.Id == select?.Id);
+                picked = at >= 0;
+                rows.SelectedIndex = picked ? at : Math.Min(place, found.Length - 1);
+            }
+            finally { filling = false; }
             if (rows.SelectedItem != null) rows.ScrollIntoView(rows.SelectedItem);
             none.Text = saved.Items.Length == 0 ? "No snippets yet." : "No matches.";
             none.Visibility = Shown(found.Length == 0);
@@ -105,7 +129,12 @@ internal sealed partial class Workspace
             var row = new ListViewItem { Content = Column(0, name, text), Padding = new(12, 6, 12, 6) };
             AutomationProperties.SetName(row, $"{name.Text}, {text.Text}");
             ToolTipService.SetToolTip(row, Hint(inserting ? "Insert snippet" : "Edit snippet", "Enter"));
-            row.DoubleTapped += async (_, _) => await Run(Leave(accept));
+            row.Tapped += (_, _) => { if (Chosen()?.Id == snippet.Id) picked = true; };
+            row.DoubleTapped += async (_, e) =>
+            {
+                e.Handled = true;
+                if (!Refresh() && Chosen()?.Id == snippet.Id) await Run(Leave(accept));
+            };
             return row;
         }
 
@@ -140,6 +169,7 @@ internal sealed partial class Workspace
 
         Task Delete() => Attempt(async () =>
         {
+            if (composing || Refresh()) return;
             if (Chosen() is not Snippet snippet) return;
             var (place, inside) = (rows.SelectedIndex, HasFocus(rows));
             await saved.Delete(snippet);
@@ -167,13 +197,20 @@ internal sealed partial class Workspace
         Name(delete, "Delete snippet", "Delete");
         Name(undo, "Undo", "Ctrl+Z");
 
-        // Typing selects the best match. Text set above raises the same event later, when there is nothing left to do.
-        filter.TextChanged += (_, _) => { if (filter.Text.Trim() != words) Fill(); };
-        Steer(filter, rows);
+        // Only a deliberate choice outranks a better name match as the query changes.
+        rows.SelectionChanged += (_, _) => { if (!filling) picked = Chosen() != null; };
+        filter.TextChanged += (_, _) => Refresh();
+        filter.TextCompositionStarted += (_, _) => composing = true;
+        filter.TextCompositionEnded += (_, _) => composing = false;
+        window.PrimaryButtonClick += (_, e) =>
+        {
+            if (busy || composing || Refresh() || Chosen() == null) e.Cancel = true;
+        };
         window.PreviewKeyDown += async (_, e) =>
         {
             if (e.Handled || Down(VirtualKey.Shift) || Down(VirtualKey.Menu) ||
                 Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows)) return;
+            if (composing) return;
             if (e.Key == VirtualKey.F && Down(VirtualKey.Control) && filter.Visibility == Visibility.Visible)
             {
                 e.Handled = true;
@@ -181,9 +218,21 @@ internal sealed partial class Workspace
                 filter.SelectAll();
                 return;
             }
+            if (!Down(VirtualKey.Control) && HasFocus(filter) && e.Key is VirtualKey.Up or VirtualKey.Down)
+            {
+                e.Handled = true;
+                Refresh();
+                if (found.Length > 0)
+                {
+                    picked = true;
+                    rows.SelectedIndex = Math.Clamp(rows.SelectedIndex + (e.Key == VirtualKey.Down ? 1 : -1), 0, found.Length - 1);
+                    rows.ScrollIntoView(rows.SelectedItem);
+                }
+                return;
+            }
             Func<Task>? run = (e.Key, Down(VirtualKey.Control)) switch
             {
-                (VirtualKey.Enter, false) when HasFocus(rows) && Chosen() != null => Leave(accept),
+                (VirtualKey.Enter, false) when HasFocus(rows) || HasFocus(filter) => Leave(accept),
                 (VirtualKey.N, true) => Leave(Step.Add),
                 (VirtualKey.F2, false) when Chosen() != null => Leave(Step.Edit),
                 (VirtualKey.Delete, false) when HasFocus(rows) => Delete,

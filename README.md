@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/icon.svg" width="80" height="80" alt="Spoke icon">
+  <img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/assets/icon.svg" width="80" height="80" alt="Spoke icon">
 </p>
 
 <h1 align="center">Spoke</h1>
@@ -16,8 +16,8 @@
 
 <p align="center">
   <a href="./docs/gallery.md#inbox"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/mac-split-dark.png">
-    <img width="100%" src="./.github/readme/mac-split.png" alt="The Mac inbox with mailboxes on the left, a revised quote open in the middle and Maya’s Work conversations on the right">
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/mac-split-dark.png">
+    <img width="100%" src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/mac-split.png" alt="The Mac inbox with mailboxes on the left, a revised quote open in the middle and Maya’s Work conversations on the right">
   </picture></a>
 </p>
 
@@ -28,15 +28,15 @@ Spoke connects directly to your mail server. Search works offline. The mail cach
 ## Screenshots
 
 <p align="center">
-  <a href="./.github/readme/windows-quote.png"><img src="./.github/readme/windows-quote.png" width="49%" alt="Reading the corrected quote and its attachment details on Windows"></a>
-  <a href="./.github/readme/mac-search.png"><img src="./.github/readme/mac-search.png" width="49%" alt="Finding an annual filing renewal across all accounts"></a>
+  <a href="./.github/readme/windows-quote.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/windows-quote.png" width="49%" alt="Reading the corrected quote and its attachment details on Windows"></a>
+  <a href="./.github/readme/mac-search.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/mac-search.png" width="49%" alt="Finding an annual filing renewal across all accounts"></a>
 </p>
 
 <p align="center">
-  <a href="./.github/readme/iphone-earlier-match.png"><img src="./.github/readme/iphone-earlier-match.png" width="23%" alt="Finding the first quote and its correction on iPhone"></a>
-  <a href="./.github/readme/iphone-changes.png"><img src="./.github/readme/iphone-changes.png" width="23%" alt="Reviewing a local rewrite of the reply on iPhone, with the source linked"></a>
-  <a href="./.github/readme/android-changes.png"><img src="./.github/readme/android-changes.png" width="23%" alt="Reviewing a proposed change to a draft on Android"></a>
-  <a href="./.github/readme/android-conversation.png"><img src="./.github/readme/android-conversation.png" width="23%" alt="Checking both messages in the quote thread on Android"></a>
+  <a href="./.github/readme/iphone-earlier-match.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/iphone-earlier-match.png" width="23%" alt="Finding the first quote and its correction on iPhone"></a>
+  <a href="./.github/readme/iphone-changes.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/iphone-changes.png" width="23%" alt="Reviewing a local rewrite of the reply on iPhone, with the source linked"></a>
+  <a href="./.github/readme/android-changes.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/android-changes.png" width="23%" alt="Reviewing a proposed change to a draft on Android"></a>
+  <a href="./.github/readme/android-conversation.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/android-conversation.png" width="23%" alt="Checking both messages in the quote thread on Android"></a>
 </p>
 
 <p align="center"><a href="./docs/gallery.md#commands-and-search">Search</a> · <a href="./docs/gallery.md#saved-drafts">Drafts</a> · <a href="./docs/gallery.md#follow-ups">Follow-ups</a> · <a href="./docs/README.md#writing-tools">Writing tools</a></p>

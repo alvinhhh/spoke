@@ -25,56 +25,52 @@ internal sealed partial class Workspace
           <Style x:Key="MailboxIcon" TargetType="FontIcon">
             <Setter Property="Foreground" Value="{ThemeResource MutedBrush}" />
           </Style>
-          <!-- Scoped to Compose so other sidebar commands retain their native subtle states. -->
-          <ResourceDictionary x:Key="ComposeResources">
-            <ResourceDictionary.ThemeDictionaries>
-              <ResourceDictionary x:Key="Light">
-                <SolidColorBrush x:Key="ButtonBackground" Color="#12665F" />
-                <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#105B55" />
-                <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#0E504B" />
-                <SolidColorBrush x:Key="ButtonForeground" Color="#FFFFFF" />
-                <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FFFFFF" />
-                <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FFFFFF" />
-                <SolidColorBrush x:Key="ButtonBorderBrush" Color="#12665F" />
-                <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#105B55" />
-                <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#0E504B" />
-              </ResourceDictionary>
-              <ResourceDictionary x:Key="Dark">
-                <SolidColorBrush x:Key="ButtonBackground" Color="#74D4C8" />
-                <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#96E1D7" />
-                <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#50B7A9" />
-                <SolidColorBrush x:Key="ButtonForeground" Color="#093F3B" />
-                <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#093F3B" />
-                <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#093F3B" />
-                <SolidColorBrush x:Key="ButtonBorderBrush" Color="#74D4C8" />
-                <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#96E1D7" />
-                <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#50B7A9" />
-              </ResourceDictionary>
-              <ResourceDictionary x:Key="HighContrast">
-                <SolidColorBrush x:Key="ButtonBackground" Color="{ThemeResource SystemColorButtonFaceColor}" />
-                <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
-                <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="{ThemeResource SystemColorHighlightColor}" />
-                <SolidColorBrush x:Key="ButtonForeground" Color="{ThemeResource SystemColorButtonTextColor}" />
-                <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}" />
-                <SolidColorBrush x:Key="ButtonForegroundPressed" Color="{ThemeResource SystemColorHighlightTextColor}" />
-                <SolidColorBrush x:Key="ButtonBorderBrush" Color="{ThemeResource SystemColorButtonTextColor}" />
-                <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}" />
-                <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="{ThemeResource SystemColorHighlightTextColor}" />
-              </ResourceDictionary>
-            </ResourceDictionary.ThemeDictionaries>
-          </ResourceDictionary>
-          <Style x:Key="Compose" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
-            <Setter Property="Background" Value="{ThemeResource ButtonBackground}" />
-            <Setter Property="Foreground" Value="{ThemeResource ButtonForeground}" />
-            <Setter Property="BorderBrush" Value="{ThemeResource ButtonBorderBrush}" />
+          <Style x:Key="Compose" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
             <Setter Property="CornerRadius" Value="9" />
-            <Setter Property="UseSystemFocusVisuals" Value="True" />
-            <Setter Property="FocusVisualPrimaryBrush" Value="{ThemeResource AccentBrush}" />
-            <Setter Property="FocusVisualSecondaryBrush" Value="{ThemeResource SidebarBrush}" />
-            <Setter Property="FocusVisualPrimaryThickness" Value="2" />
-            <Setter Property="FocusVisualSecondaryThickness" Value="1" />
-            <Setter Property="FocusVisualMargin" Value="2" />
           </Style>
+        </ResourceDictionary>
+        """;
+
+    // Give Compose its own theme resources. A dictionary already owned by the
+    // sidebar cannot be assigned to a second WinUI element.
+    private const string ComposeResources = """
+        <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+          <ResourceDictionary.ThemeDictionaries>
+            <ResourceDictionary x:Key="Light">
+              <SolidColorBrush x:Key="AccentButtonBackground" Color="#12665F" />
+              <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#105B55" />
+              <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#0E504B" />
+              <SolidColorBrush x:Key="AccentButtonForeground" Color="#FFFFFF" />
+              <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#FFFFFF" />
+              <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#FFFFFF" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrush" Color="#12665F" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushPointerOver" Color="#105B55" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushPressed" Color="#0E504B" />
+            </ResourceDictionary>
+            <ResourceDictionary x:Key="Dark">
+              <SolidColorBrush x:Key="AccentButtonBackground" Color="#74D4C8" />
+              <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#96E1D7" />
+              <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#50B7A9" />
+              <SolidColorBrush x:Key="AccentButtonForeground" Color="#093F3B" />
+              <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#093F3B" />
+              <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#093F3B" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrush" Color="#74D4C8" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushPointerOver" Color="#96E1D7" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushPressed" Color="#50B7A9" />
+            </ResourceDictionary>
+            <ResourceDictionary x:Key="HighContrast">
+              <SolidColorBrush x:Key="AccentButtonBackground" Color="{ThemeResource SystemColorButtonFaceColor}" />
+              <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
+              <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="{ThemeResource SystemColorHighlightColor}" />
+              <SolidColorBrush x:Key="AccentButtonForeground" Color="{ThemeResource SystemColorButtonTextColor}" />
+              <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}" />
+              <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="{ThemeResource SystemColorHighlightTextColor}" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrush" Color="{ThemeResource SystemColorButtonTextColor}" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushPressed" Color="{ThemeResource SystemColorHighlightTextColor}" />
+            </ResourceDictionary>
+          </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>
         """;
 
@@ -178,8 +174,8 @@ internal sealed partial class Workspace
 
         MailboxLink MailboxRow(Button button, string label, string glyph, FrameworkElement? suffix = null, bool compose = false)
         {
-            if (compose) button.Resources = (ResourceDictionary)styles["ComposeResources"];
             button.Style = compose ? (Style)styles["Compose"] : Theme.Get<Style>(Theme.Subtle);
+            if (compose) button.Resources = (ResourceDictionary)XamlReader.Load(ComposeResources);
             button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             button.Padding = new(0);
             button.MinHeight = 34;

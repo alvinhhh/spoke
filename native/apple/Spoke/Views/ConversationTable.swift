@@ -702,6 +702,13 @@ private struct DayHeading: View, Equatable {
     let locale: Locale
     let now: Date
 
+    // Marking the first message read or changing its draft leaves the sticky date intact.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row.listDate == rhs.row.listDate && lhs.row.followUp == rhs.row.followUp &&
+            lhs.leading == rhs.leading && lhs.trailing == rhs.trailing &&
+            lhs.locale == rhs.locale && lhs.now == rhs.now
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             Text(row.followUp?.dayName(at: now, locale: locale) ?? row.dayName(locale: locale))

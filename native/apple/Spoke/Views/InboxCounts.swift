@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct InboxCounts: Decodable, Sendable {
+struct InboxCounts: Decodable, Equatable, Sendable {
     let inbox, important, needsReply, waiting, newsletters: Int
     let incomplete: Bool
 
@@ -63,8 +63,8 @@ struct InboxCountSource: ViewModifier {
                     try await Task.sleep(for: .milliseconds(loaded == current ? 320 : 90))
                     let result: InboxCounts = try await engine.call(.init(op: "inboxCounts", accountId: current.accountId))
                     guard !Task.isCancelled, current == scope else { return }
-                    loaded = current
-                    counts = result
+                    if loaded != current { loaded = current }
+                    if counts != result { counts = result }
                 } catch {
                     if !Task.isCancelled, current == scope { counts = nil }
                 }

@@ -326,11 +326,11 @@ struct DesktopMail: View {
                 } else {
                     mailboxPicker(includesAccounts: !mailboxes)
                 }
-                if model.syncing || model.fetching { InboxActivity() }
-                else if model.isSample && mailboxes && !columns.rail {
+                if model.isSample && mailboxes && !columns.rail {
                     Text("Sample").font(.system(size: 12)).foregroundStyle(MailColor.secondary)
                         .lineLimit(1).layoutPriority(-1)
                 }
+                InboxActivity()
                 Spacer(minLength: 0)
                 if !mailboxes {
                     icon("Compose  C", "square.and.pencil") { model.compose() }

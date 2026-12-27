@@ -32,13 +32,11 @@ struct ContactSidebar: View {
     var body: some View {
         let row = model.marked.isEmpty && !model.selecting ? model.selectedRow : nil
         let visit = row.flatMap { model.contactVisit(for: $0.id) }
-        let lookup = Lookup(visit: visit, refresh: model.followUpRefresh, retry: retry)
+        let lookup = pane == .contact
+            ? Lookup(visit: visit, refresh: model.followUpRefresh, retry: retry) : nil
         VStack(spacing: 0) {
             header
             if let row, let visit {
-                let files = model.messages.filter {
-                    $0.accountId == row.accountId && $0.threadId == row.threadId && $0.folder != "drafts" && !$0.attachments.isEmpty
-                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         switch pane {
@@ -59,7 +57,10 @@ struct ContactSidebar: View {
                                 Text(verbatim: row.sender).font(.system(size: 16, weight: .semibold)).lineLimit(2)
                             }
                         case .files:
-                            attachments(files)
+                            attachments(model.messages.filter {
+                                $0.accountId == row.accountId && $0.threadId == row.threadId &&
+                                    $0.folder != "drafts" && !$0.attachments.isEmpty
+                            })
                         case .actions:
                             actions(row, visit: visit)
                         }
@@ -78,7 +79,8 @@ struct ContactSidebar: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Conversation sidebar")
         .task(id: lookup) {
-            guard let visit else {
+            guard !Task.isCancelled else { return }
+            guard let visit = lookup?.visit else {
                 loaded = nil
                 completed = nil
                 return
@@ -88,7 +90,7 @@ struct ContactSidebar: View {
                 try await Task.sleep(for: .milliseconds(70))
                 let next = try await model.contactContext(visit.key)
                 guard !Task.isCancelled, visit == model.contactVisit(for: visit.key) else { return }
-                loaded = next
+                if loaded != next { loaded = next }
                 failed = false
             } catch {
                 guard !Task.isCancelled, visit == model.contactVisit(for: visit.key) else { return }

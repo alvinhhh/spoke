@@ -22,13 +22,12 @@ extension MailRow {
         return repeated
     }
 
-    var dayName: String { dayName(locale: .autoupdatingCurrent) }
-
-    func dayName(locale: Locale) -> String {
-        let c = Calendar.current
-        if c.isDateInToday(date) { return "Today" }
-        if c.isDateInYesterday(date) { return "Yesterday" }
-        if c.isDate(date, equalTo: Date(), toGranularity: .year) {
+    func dayName(at now: Date, calendar c: Calendar = .current, locale: Locale = .autoupdatingCurrent) -> String {
+        if c.isDate(date, inSameDayAs: now) { return "Today" }
+        if let yesterday = c.date(byAdding: .day, value: -1, to: now), c.isDate(date, inSameDayAs: yesterday) {
+            return "Yesterday"
+        }
+        if c.isDate(date, equalTo: now, toGranularity: .year) {
             return date.formatted(.dateTime.locale(locale).weekday(.wide).month(.abbreviated).day())
         }
         return date.formatted(.dateTime.locale(locale).year().month(.abbreviated).day())
@@ -61,7 +60,7 @@ struct InboxDay: View {
     let first: Bool
     let now: Date
     var body: some View {
-        Text(row.followUp?.dayName(at: now) ?? row.dayName)
+        Text(row.followUp?.dayName(at: now) ?? row.dayName(at: now))
             #if os(macOS)
             .font(.system(size: 12, weight: .medium)).padding(.top, 9).padding(.bottom, 5)
             #else
@@ -564,7 +563,7 @@ private final class InboxScroll: NSScrollView {
             columns = InboxListColumns(width: width, locale: page.locale, accountCount: marks.count)
         }
         guard let columns else { return }
-        // Only follow-ups advance the clock. It can move rows between their groups.
+        // Midnight changes the headings. A due follow-up can also move between groups.
         let rowsChanged = previous?.rows != page.rows || previous?.now != page.now
         if rowsChanged || accountsChanged {
             sharedNames = marks.isEmpty ? [] : MailRow.sharedNames(page.rows)
@@ -711,7 +710,7 @@ private struct DayHeading: View, Equatable {
 
     var body: some View {
         HStack(spacing: 10) {
-            Text(row.followUp?.dayName(at: now, locale: locale) ?? row.dayName(locale: locale))
+            Text(row.followUp?.dayName(at: now, locale: locale) ?? row.dayName(at: now, locale: locale))
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(MailColor.secondary)
                 .lineLimit(1).layoutPriority(1)

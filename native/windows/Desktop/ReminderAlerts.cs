@@ -132,7 +132,7 @@ internal sealed class WindowsAlerts(string folder) : IAlertPort
         File.WriteAllBytes(Marker(store), []);
         var alert = new AppNotificationBuilder()
             .AddArgument(ReminderClick.Key, ReminderClick.Value(store, id))
-            .AddText("Follow-up due").AddText("Open Reminders to review.").BuildNotification();
+            .AddText("Follow-up due").AddText("Open Follow-ups to review.").BuildNotification();
         (alert.Group, alert.Tag) = (store, id);
         var manager = AppNotificationManager.Default;
         if (validity.IsCancellationRequested) return false;
@@ -155,7 +155,7 @@ internal sealed class WindowsAlerts(string folder) : IAlertPort
 
 internal sealed partial class Workspace
 {
-    private const string DueNow = "Follow-up due. Open Reminders to review.";
+    private const string DueNow = "Follow-up due. Open Follow-ups to review.";
     // Null in a benchmark, which has no alerts.
     private readonly IAlertPort? alertPort;
     private ReminderAlerts? alerts;
@@ -197,7 +197,7 @@ internal sealed partial class Workspace
     private bool TellDue()
     {
         if (closing || notice.IsOpen) return false;
-        Notify(DueNow, action: "Open Reminders", run: async () =>
+        Notify(DueNow, action: "Open Follow-ups", run: async () =>
         {
             if (!await Leave()) return;
             // The follow-up can be in any mailbox.

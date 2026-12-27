@@ -12,6 +12,7 @@ enum MobileInboxMetrics {
 /// Search, mailboxes and accounts share one field. The mailbox title sits below it.
 struct MobileInboxHeader: View {
     @Environment(Workspace.self) private var model
+    @Environment(\.dynamicTypeSize) private var textSize
     @FocusState.Binding var search: Bool
     @Binding var searchOpen: Bool
 
@@ -80,7 +81,11 @@ struct MobileInboxHeader: View {
     }
 
     private var searchField: some View {
-        HStack(spacing: 10) {
+        // Keep the same field and focus when the type size changes mid-search.
+        let layout = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 2))
+            : AnyLayout(HStackLayout(spacing: 10))
+        return layout {
             HStack(spacing: 9) {
                 SearchFilterIcon { search = true }
                 TextField("Search " + model.searchScope, text: Binding(get: { model.query }, set: { model.search($0) }))

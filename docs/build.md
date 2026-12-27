@@ -12,6 +12,24 @@ scripts/run-macos.sh --sample
 
 This sample uses a temporary mailbox and skips Keychain. Quitting resets the sample, including its drafts. Run `scripts/run-macos.sh --build-only` to build the ordinary app and print its path, or `scripts/run-macos.sh` to launch it. In the ordinary build, choose **Try sample inbox** for the same temporary store or **Open saved mail** to use the login Keychain and keep drafts between launches. Rebuilding an ad hoc signed copy can cause macOS to ask for access again.
 
+### UI edit and test loop
+
+For Swift-only changes, build the Rust engine once. Repeat this step when the Rust code, dependencies, bridge headers or build settings change.
+
+```sh
+scripts/build-rust.sh macos release
+```
+
+After editing the UI, quit the previous sample with Command+Q. From the repository root, run the focused tests and open the updated sample.
+
+```sh
+scripts/build-apple.sh test Debug CommandPaletteTests &&
+  SPOKE_SAMPLE=1 scripts/build-apple.sh macos Debug &&
+  open target/apple-sample-Debug/Build/Products/Debug/Spoke.app
+```
+
+Replace `CommandPaletteTests` with one or more classes or `TestClass/testMethod` names. Omit the names to run the full Mac suite. The test host and sample are isolated from saved mail. These commands reuse the Rust library and helper without invoking Cargo.
+
 ## Sample walkthrough
 
 If prompted, choose **Try sample inbox** or **Open sample mail**. The two accounts use fictional mail. Delivery is simulated locally.
@@ -19,6 +37,8 @@ If prompted, choose **Try sample inbox** or **Open sample mail**. The two accoun
 On a phone, open **Revised quote for the print run** and tap **Reply**. Check that the sender is the Work address. Open the conversation from the draft to compare Maya’s second message (USD 650) with her first (USD 800). Return to the draft and close it to save your text.
 
 On desktop, the left sidebar lists accounts and folders. Select the two messages from Maya Patel with J and K. The right sidebar shows recent conversations from Work or Personal, depending on which message is selected. Open an older message, then close it to return to the same list. On iPhone, tap the contact icon beside the subject. On Android, open **More actions** and choose **Contact**.
+
+Press Command+K on Mac or Ctrl+K on Windows. Type **split** for the reading pane, **left sidebar** for mailboxes or **right sidebar** for contact details. Press Return to apply the selected command.
 
 Use Command+B and Command+period on Mac or Ctrl+B and Ctrl+period on Windows to toggle the left and right sidebars. In a smaller Mac split view the mailbox names collapse to icons. Hover over an icon to see its name and shortcut. The contact panel can open over the list when there is too little room beside it.
 
@@ -31,7 +51,7 @@ Try these shortcuts from the inbox.
 5. Close the saved reply. The thread shows **Draft**. Press R again to continue. If you changed recipients, choose whether to keep that draft or start another reply.
    When there are [multiple drafts](gallery.md#saved-drafts), choose one by its text and recipients. Check the sending address, To, Cc and Bcc before editing.
 6. On Mac, use **Send later** (Option+Command+S) to pick a time, then **Remind me** (Option+Command+R) to set a follow-up for after that time. Both settings stay with the draft until you choose **Schedule sample**. Press R again and choose **Open Outbox** to find and cancel the scheduled reply.
-7. Open **Follow-ups** on Mac or **Reminders** on Windows. Find **Delivery window for proofs** in Work. Move the reminder to a different time or mark it done. Press Z to undo.
+7. Open **Follow-ups** on Mac or Windows. Find **Delivery window for proofs** in Work. Move the reminder to a different time or mark it done. Press Z to undo.
 8. Enable local templates for Work. Try a suggestion and open the linked source. Applying it changes only the draft.
 
 ## Connect a mailbox
@@ -63,13 +83,7 @@ cargo build -p spoke-bridge --locked
 
 On Mac, run `scripts/test-swift.sh debug` against the debug library. Build the Mac release library before `scripts/build-apple.sh test Debug`. On a .NET 11 host, run the [managed binding checks](../native/windows/README.md). The Android instrumentation tests need a matching emulator or test device. To check recovery after a process exits, run `cargo test --locked -p spoke-store --test recovery` with synthetic mail.
 
-For a fast focused Mac run, replace `TestClass/testMethod` with the test to run:
-
-```sh
-scripts/build-apple.sh test Debug TestClass/testMethod
-```
-
-Use just `TestClass` to run a class, or pass multiple selectors separated by spaces. The script adds the `SpokeTests/` prefix. If simultaneous source edits and compilation leave stale Swift objects or layout failures, stop builds using the same DerivedData directory, remove only `target/apple-Debug` from the repository root, then rerun the test. This is the default Mac Debug DerivedData path; refresh it only when needed.
+For focused Mac tests and an isolated sample build, use the [UI edit and test loop](#ui-edit-and-test-loop). If simultaneous source edits and compilation leave stale Swift objects or layout failures, stop builds using the same DerivedData directory, remove only `target/apple-Debug` from the repository root, then rerun the test.
 
 For iPhone tests, first run `scripts/build-rust.sh simulator`. Choose an installed iPhone in Xcode’s Devices and Simulators window and copy its identifier. Run `SPOKE_SIMULATOR_ID=<identifier> scripts/build-apple.sh test-simulator Debug` with that identifier. These tests use a separate host app, temporary mailboxes and synthetic credentials. They exercise native commands and database recovery without signing in.
 

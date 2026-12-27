@@ -119,9 +119,23 @@ final class FollowUpTests: XCTestCase {
         XCTAssertEqual(groups.flatMap(\.rows), rows)
     }
 
-    func testClockWaitsForTheNextDueTimeOrMidnightInThisFolderOnly() {
+    func testOrdinaryInboxHeadingsRollOverWithoutNewMail() throws {
+        var local = calendar
+        local.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        // The clocks go back on this Sunday. 24 hours from the start is still Sunday.
+        let morning = try Date("2026-11-01T07:00:00Z", strategy: .iso8601)
+        let midnight = try Date("2026-11-02T08:00:00Z", strategy: .iso8601)
+        let message = row("a", nil, at: morning.unixSeconds)
+        XCTAssertEqual(FollowUp.nextChange(in: [message], after: morning, calendar: local), midnight)
+        XCTAssertEqual(message.dayName(at: midnight.addingTimeInterval(-1), calendar: local), "Today")
+        XCTAssertEqual(message.dayName(at: midnight, calendar: local), "Yesterday")
+        XCTAssertNotEqual(message.dayName(at: midnight.addingTimeInterval(86400), calendar: local), "Yesterday")
+    }
+
+    func testClockWaitsForTheNextDueTimeOrMidnight() {
         XCTAssertNil(FollowUp.nextChange(in: [], after: now, calendar: calendar))
-        XCTAssertNil(FollowUp.nextChange(in: [row("a", nil)], after: now, calendar: calendar))
+        XCTAssertEqual(FollowUp.nextChange(in: [row("a", nil)], after: now, calendar: calendar),
+                       now.addingTimeInterval(12 * 3600))
         let rows = [row("a", followUp(-hour)), row("b", followUp(2 * hour)), row("c", followUp(40 * hour))]
         let first = FollowUp.nextChange(in: rows, after: now, calendar: calendar)
         XCTAssertEqual(first, now.addingTimeInterval(7200))

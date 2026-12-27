@@ -151,6 +151,38 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    private struct AccountSearch: View {
+        @FocusState private var focused: Bool
+
+        var body: some View {
+            MobileInboxHeader(search: $focused, searchOpen: .constant(true))
+        }
+    }
+
+    func testAccountSearchMovesCancelBelowTheFieldAtAccessibilitySizes() async throws {
+        try await withInbox { mail, _ in
+            mail.navigate(.inbox, account: "work")
+            try await settle(mail)
+            mail.search("from:maya@paper.example")
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "work")
+            XCTAssertFalse(mail.query.isEmpty) // The save button also occupies space.
+            for width in [CGFloat(320), 375] {
+                for size in [DynamicTypeSize.large, .accessibility1, .accessibility5] {
+                    let bar = AccountSearch().environment(mail).environment(\.dynamicTypeSize, size)
+                    let host = UIHostingController(rootView: bar)
+                    let fit = host.sizeThatFits(in: CGSize(width: width, height: 600))
+                    XCTAssertLessThanOrEqual(fit.width, width + 1)
+                    if size.isAccessibilitySize {
+                        XCTAssertGreaterThanOrEqual(fit.height, 50 + 44)
+                    } else {
+                        XCTAssertLessThan(fit.height, 50 + 44)
+                    }
+                }
+            }
+        }
+    }
+
     func testPreviewKeepsAmountsTogetherWithoutChangingSourceTextOrOffsets() {
         let source = "🌿 Use USD 650, not GBP 800. Send PDF 2 and 42USD 10."
         let display = PreviewTypography.groupedAmounts(source)

@@ -63,13 +63,14 @@ extension FollowUp {
 
     /// When a visible row next becomes due, or the day names change.
     static func nextChange(in rows: [MailRow], after now: Date, calendar: Calendar = .current) -> Date? {
-        guard rows.first?.followUp != nil else { return nil }
+        guard let first = rows.first else { return nil }
+        if first.followUp == nil { return calendar.dateInterval(of: .day, for: now)?.end }
         return nextChange(for: rows.compactMap(\.followUp), after: now, calendar: calendar)
     }
 
     static func nextChange(for items: [FollowUp], after now: Date, calendar: Calendar = .current) -> Date? {
         guard !items.isEmpty else { return nil }
-        let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))
+        let midnight = calendar.dateInterval(of: .day, for: now)?.end
         let due = items.map(\.date).filter { $0 > now }.min()
         return [midnight, due].compactMap { $0 }.min()
     }
@@ -218,7 +219,7 @@ extension Workspace {
 }
 
 extension View {
-    /// Moves rows from upcoming to due while they stay on screen. Other folders start no timer.
+    /// Refresh the day headings at midnight and move upcoming follow-ups when due.
     func followUpClock(_ rows: [MailRow], now: Binding<Date>) -> some View {
         followUpClock(next: FollowUp.nextChange(in: rows, after: now.wrappedValue), now: now)
     }

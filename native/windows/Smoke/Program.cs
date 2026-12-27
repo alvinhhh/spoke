@@ -19,6 +19,7 @@ tests.Add(("load one message", MessageLoadTests.Requests));
 tests.Add(("message load refusals", MessageLoadTests.Refused));
 tests.Add(("canceled message load while syncing", MessageLoadTests.CanceledWhileWaiting));
 tests.Add(("contact history", ContactTests.Run));
+tests.Add(("command palette aliases", PaletteTests.Run));
 tests.Add(("sidebar preferences", SidebarLayoutTests.Run));
 tests.Add(("unread inbox counts", InboxCountsTests.Run));
 tests.Add(("follow-ups across mailboxes", FollowUpTests.Page));

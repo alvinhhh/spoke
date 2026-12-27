@@ -782,6 +782,19 @@ public sealed class SpokeTestWindow
         return true;
     }
 
+    public bool Hover(int x, int y)
+    {
+        if (GetForegroundWindow() != window || !Covers(new Spot { X = x, Y = y })) return false;
+        // Place the cursor inside the row, then deliver real mouse motion.
+        // Setting the position alone need not raise a PointerMoved event.
+        if (!SetCursorPos(x, y)) { Problem = "Could not position the mouse."; return false; }
+        if (GetForegroundWindow() != window || !Covers(new Spot { X = x + 1, Y = y })) return false;
+        var move = new Input { MouseX = 1, MouseFlags = 1 }; // INPUT_MOUSE, MOUSEEVENTF_MOVE
+        if (SendInput(1, new[] { move }, Marshal.SizeOf(typeof(Input))) == 1) return true;
+        Problem = "Windows refused mouse movement.";
+        return false;
+    }
+
     private bool Click(IUIAutomationElement row)
     {
         var place = (double[])row.GetCurrentPropertyValue(BoundingRectangle);
@@ -821,13 +834,15 @@ public sealed class SpokeTestWindow
     [StructLayout(LayoutKind.Sequential)]
     private struct Bounds { public int Left, Top, Right, Bottom; }
 
-    // Windows x64 INPUT with the KEYBDINPUT member of its union.
+    // Windows x64 INPUT with the KEYBDINPUT and MOUSEINPUT members of its union.
     [StructLayout(LayoutKind.Explicit, Size = 40)]
     private struct Input
     {
         [FieldOffset(0)] public uint Type;
         [FieldOffset(8)] public ushort Key;
         [FieldOffset(12)] public uint Flags;
+        [FieldOffset(8)] public int MouseX;
+        [FieldOffset(20)] public uint MouseFlags;
     }
 
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();

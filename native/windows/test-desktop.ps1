@@ -38,20 +38,6 @@ if ($ScreenshotFolder) {
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -LiteralPath (Join-Path $PSScriptRoot 'TestDesktop.cs') -ReferencedAssemblies System.Drawing
-# UI Automation reports physical pixels. Check both the foreground window and the target under the pointer.
-Add-Type -Name InboxPointer -Namespace SpokeTest -ReferencedAssemblies System.Drawing -MemberDefinition @'
-    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] private static extern IntPtr WindowFromPhysicalPoint(System.Drawing.Point point);
-    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
-    [DllImport("user32.dll")] private static extern bool SetPhysicalCursorPos(int x, int y);
-
-    public static bool Move(IntPtr window, int x, int y) {
-        const uint GA_ROOT = 2;
-        return window != IntPtr.Zero &&
-            GetAncestor(WindowFromPhysicalPoint(new System.Drawing.Point(x, y)), GA_ROOT) == window &&
-            GetForegroundWindow() == window && SetPhysicalCursorPos(x, y);
-    }
-'@
 
 # ---- Steps
 
@@ -81,7 +67,7 @@ function Wait-Until([string] $What, [int] $Seconds, [scriptblock] $Test) {
     }
     if ($script:ui -and $What -like '*personal sample message*') {
         $loaded = -not $script:ui.RowAbsent($weekend)
-        $combined = $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample'))
+        $combined = (Test-CombinedScope)
         $editing = $script:ui.Shows($button, 'Close search')
         $selected = $script:ui.RowSelected($quote)
         $reason += " Personal row present=$loaded, combined scope=$combined, search=$editing, work row selected=$selected."
@@ -142,6 +128,11 @@ function Stop-Spoke {
     if (-not $script:app.WaitForExit($StepSeconds * 1000)) { throw "Spoke did not close within $StepSeconds seconds." }
     if ($script:app.ExitCode -ne 0) { throw "Spoke closed with exit code $($script:app.ExitCode)." }
     $script:ui = $null
+}
+
+function Test-CombinedScope {
+    if ($script:ui.Shows($button, 'All accounts') -and $script:ui.Shows($text, 'Sample')) { return $true }
+    return $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample'))
 }
 
 function Assert-SampleInbox([int] $Seconds) {
@@ -231,9 +222,9 @@ function Assert-InboxHover([switch] $Dismissed) {
     $scope = [System.Windows.Automation.TreeScope]::Descendants
     $items = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)
-    $pointer = @{ moves = 0 }
+    $pointer = @{ moves = 0; found = $false; labels = 0; tools = 0 }
     $what = if ($Dismissed) { 'J to dismiss the layout row tools and mailbox' } else { 'the mailbox and hover tools on the unselected layout row' }
-    Wait-Until $what $StepSeconds {
+    try { Wait-Until $what $StepSeconds {
         try {
             $handle = $script:app.MainWindowHandle
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
@@ -243,6 +234,7 @@ function Assert-InboxHover([switch] $Dismissed) {
                 if ($info.IsOffscreen -or -not $info.IsEnabled -or $info.ProcessId -ne $script:app.Id -or
                     $info.Name -notlike '*Sam Rivera, Page layouts for review*' -or
                     $info.Name -notmatch ', Mailbox alex@(northwind|harbor)\.example(,|$)') { continue }
+                $pointer.found = $true
                 $mailbox = if ($Matches[1] -eq 'northwind') { 'Work' } else { 'Personal' }
                 $selection = $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
                 if ($selection.Current.IsSelected) { throw 'Hover selected the layout proof.' }
@@ -262,6 +254,8 @@ function Assert-InboxHover([switch] $Dismissed) {
                         $tools += $part.Name
                     }
                 }
+                $pointer.labels = $labels.Count
+                $pointer.tools = $tools.Count
                 if ($Dismissed) {
                     $select = [System.Windows.Automation.PropertyCondition]::new(
                         [System.Windows.Automation.AutomationElement]::NameProperty, 'Select conversation')
@@ -273,14 +267,16 @@ function Assert-InboxHover([switch] $Dismissed) {
                     $tools -contains 'Select conversation' -and $tools -contains 'Archive' -and
                     ($tools -contains 'Mark as read' -or $tools -contains 'Mark as unread')) { return $true }
 
-                # Retry inside the row if the cursor already occupied the first point.
-                if ($pointer.moves -ge 2 -or [System.Windows.Forms.Control]::MouseButtons -ne [System.Windows.Forms.MouseButtons]::None) { return $false }
-                $x = $bounds.Left + $bounds.Width / (2 + $pointer.moves)
-                if ([SpokeTest.InboxPointer]::Move($handle, $x, ($bounds.Top + $bounds.Height / 2))) { $pointer.moves++ }
+                # Scrolling to the selection can clear a first hover. Stay inside this row while the list settles.
+                if ([System.Windows.Forms.Control]::MouseButtons -ne [System.Windows.Forms.MouseButtons]::None) { return $false }
+                $x = $bounds.Left + $bounds.Width / (2 + ($pointer.moves % 2))
+                if ($script:ui.Hover($x, ($bounds.Top + $bounds.Height / 2))) { $pointer.moves++ }
                 return $false
             }
             return $false
         } catch [System.Windows.Automation.ElementNotAvailableException] { return $false }
+    } } catch {
+        throw "$($_.Exception.Message) Row present=$($pointer.found), moves=$($pointer.moves), mailbox labels=$($pointer.labels), tools=$($pointer.tools)."
     }
 }
 
@@ -345,7 +341,7 @@ function Test-InboxSidebars {
     Switch-InboxMailbox 'alex@harbor.example' 'All accounts'
     Assert-SampleInbox $StepSeconds
     Wait-Until 'the unified inbox with the work quote selected and focused' $StepSeconds {
-        $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample')) -and
+        (Test-CombinedScope) -and
             $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote)
     }
     if (-not $folded) { Assert-ContactHistory }
@@ -892,7 +888,7 @@ try {
         $script:ui.Shows($button, 'Commands and shortcuts')
     }
     Wait-Until 'the combined account scope' $StepSeconds {
-        $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample'))
+        (Test-CombinedScope)
     }
     Wait-Until 'the focused work quote to be the keyboard target' $StepSeconds {
         $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote)

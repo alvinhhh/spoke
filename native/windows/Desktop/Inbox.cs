@@ -175,6 +175,8 @@ internal sealed partial class Workspace
         outbox = Action("", () => Go(Kind.Outbox), quiet: true);
         outbox.Visibility = Visibility.Collapsed;
         find = Command("Search", "\uE721", "/", OpenSearch);
+        AutomationProperties.SetName(find, "Search");
+        AutomationProperties.SetAcceleratorKey(find, "/");
         pane = Command("Show reading pane", "\uE90D", "P", TogglePane);
         newMessage = Command("New message", "\uE70F", "C", () => Compose(ComposeMode.New));
         settingsCommand = Command("Settings", "\uE713", "", ShowSettings);
@@ -461,8 +463,10 @@ internal sealed partial class Workspace
         chooserScope.Visibility = Shown(stacked || searching && (multipleMailboxes || units >= 545));
         heading.MaxWidth = stacked ? 120 * scale : double.PositiveInfinity;
         // Reserve the caption, chevron, padding and gaps before fitting icons.
-        tools.IsDynamicOverflowEnabled = stacked;
-        tools.MaxWidth = stacked ? Math.Max(44, (units - 120) * scale - 72) : double.PositiveInfinity;
+        bool compactTools = !searching && units < 485;
+        tools.IsDynamicOverflowEnabled = compactTools;
+        tools.MaxWidth = compactTools ? Math.Max(44, (units - 120) * scale - 72) : double.PositiveInfinity;
+        ArrangeSearchOpener(units);
 
         // Give the input the full line when sharing it with the chooser would
         // leave little space after the filter and Cancel buttons.
@@ -480,6 +484,19 @@ internal sealed partial class Workspace
         }
     }
 
+    private void ArrangeSearchOpener(double units)
+    {
+        // Keep one command and focus target as the list resizes. The bar places
+        // its label beside the icon and measures it at the Windows text size.
+        // With the sidebar folded, leave space for the address, Compose and any pending Outbox.
+        double reserve = (MailboxInline ? 0 : 96) + (outbox.Visibility == Visibility.Visible ? 112 : 0);
+        bool labelled = units >= 550 + reserve;
+        if (labelled == (find.LabelPosition == CommandBarLabelPosition.Default)) return;
+        find.LabelPosition = labelled ? CommandBarLabelPosition.Default : CommandBarLabelPosition.Collapsed;
+        find.Width = labelled ? double.NaN : 44;
+        find.Label = labelled ? "Search mail\u2003/" : "Search";
+    }
+
     private void UpdateMailboxScope()
     {
         RefreshMailboxSidebar();
@@ -489,10 +506,21 @@ internal sealed partial class Workspace
             double scale = display.TextScaleFactor;
             ArrangeMailbox((listPane.ActualWidth - 2 * toolbar.Margin.Right) / scale, scale);
         }
+        bool unified = accounts.Length > 1 && AccountId == null;
+        if (unified)
+        {
+            // A sidebar toggle can change the caption without reloading mail.
+            // Only swap account captions, leaving transient sync status alone.
+            string full = sample ? "All accounts · Sample" : "All accounts";
+            string brief = sample ? "Sample" : "";
+            if (MailboxInline && mailboxNote.Text == full) mailboxNote.Text = brief;
+            else if (!MailboxInline && mailboxNote.Text == brief) mailboxNote.Text = full;
+        }
         if (chooserScope.Visibility != Visibility.Visible) return;
         string scope = AccountId is string id ? compactLabels.GetValueOrDefault(id) ?? accounts.FirstOrDefault(a => a.Id == id)?.Email ?? "Account unavailable"
             : accounts.Length == 1 ? accounts[0].Email : "All accounts";
-        if (!searching && sample) scope += " · Sample";
+        if (!searching && unified && MailboxInline) scope = sample ? "Sample" : "";
+        else if (!searching && sample) scope += " · Sample";
         if (chooserScope.Text != scope) chooserScope.Text = scope;
     }
 
@@ -653,7 +681,13 @@ internal sealed partial class Workspace
     private void ShowOutboxCount()
     {
         int count = unsent;
-        outbox.Visibility = Shown(!MailboxInline && count > 0 && place.Kind != Kind.Outbox);
+        var visible = Shown(!MailboxInline && count > 0 && place.Kind != Kind.Outbox);
+        if (outbox.Visibility != visible)
+        {
+            outbox.Visibility = visible;
+            if (listPane.ActualWidth > 0)
+                ArrangeSearchOpener((listPane.ActualWidth - 2 * toolbar.Margin.Right) / display.TextScaleFactor);
+        }
         string badge = count > 0 ? count.ToString() : "";
         if (badge == outboxCount.Text) return;
         outbox.Content = $"{count} in Outbox";

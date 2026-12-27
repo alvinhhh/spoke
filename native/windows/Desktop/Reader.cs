@@ -988,15 +988,22 @@ internal sealed partial class Workspace
 
     private async Task Reopen(Outgoing item)
     {
-        var draft = await mail.CancelSend(item);
-        last = null;
-        await Rewrite(draft);
+        var store = mail;
+        var editor = composer;
+        var undo = last;
+        var draft = await store.CancelSend(item);
+        if (closing || store != mail) return;
+        if (ReferenceEquals(last, undo)) last = null;
+        await Rewrite(store, editor, draft);
     }
 
     // The provider may have the message already, so nothing here happens without a warning.
     private async Task Abandon(Outgoing item)
     {
-        var issues = await mail.DeliveryIssues(item.AccountId);
+        var store = mail;
+        var editor = composer;
+        var issues = await store.DeliveryIssues(item.AccountId);
+        if (closing || store != mail || !ReferenceEquals(composer, editor)) return;
         if (issues.Uncertain.FirstOrDefault(s => s.DraftId == item.DraftId) is not UncertainSend send)
         {
             await Load(reread: true);
@@ -1005,16 +1012,34 @@ internal sealed partial class Workspace
         }
         if (!await Ask("Edit this message again?", "The provider may already have delivered it. Check Sent first. Sending it again can deliver a second copy.",
             "Edit again", safe: false)) return;
-        await mail.Abandon(item.AccountId, item.DraftId, send.InternetId);
-        await Rewrite(await mail.OpenDraft(item.AccountId, item.DraftId));
+        if (closing || store != mail || !ReferenceEquals(composer, editor)) return;
+        await store.Abandon(item.AccountId, item.DraftId, send.InternetId);
+        if (closing || store != mail) return;
+        await Rewrite(store, editor, await store.OpenDraft(item.AccountId, item.DraftId));
     }
 
-    private async Task Rewrite(Draft draft)
+    private async Task Rewrite(Mail store, Editing? editor, Draft draft)
     {
+        if (closing || store != mail) return;
+        // Undo can leave the editor that was open when clicked, but never a later one.
+        bool superseded = false;
+        bool Here()
+        {
+            superseded |= closing || store != mail || preparing || !ReferenceEquals(composer, editor) ||
+                Seen(draft.AccountId, draft.Id, draft.Revision) != draft.Revision;
+            return !superseded;
+        }
         var origin = Under;
         await CountOutbox();
+        if (closing || store != mail) return;
         await Load();
-        await Edit(draft, origin);
+        if (Here()) await Edit(draft, origin, here: Here);
+        if (closing || store != mail || !superseded && !ReferenceEquals(composer, editor)) return;
+
+        // Leave reports save and attachment failures itself. Keep Undo's generic confirmation
+        // from replacing that feedback or the location of a draft we skipped opening.
+        if (superseded) Notify("Check Drafts for the message.", action: "Open Drafts", run: () => Go(Kind.Drafts));
+        throw new OperationCanceledException();
     }
 
     // Reads the same version of the file that Save would. Nothing is written, and the message or dialog it belongs to must still be open.

@@ -1,0 +1,21 @@
+namespace Spoke;
+
+public static class PaletteSearch
+{
+    public static bool Matches(string name, string query)
+    {
+        var aliases = name switch
+        {
+            "Show reading pane" or "Hide reading pane" => "split view preview side by side layout",
+            "Show context sidebar" or "Hide context sidebar" => "contacts contact details right sidebar layout",
+            "Show mailbox sidebar" or "Hide mailbox sidebar" => "mailboxes folders left sidebar layout",
+            "Show shortcut bar" or "Hide shortcut bar" => "layout",
+            _ => ""
+        };
+        query = query.Trim();
+        if (aliases.Length == 0) return name.Contains(query, StringComparison.CurrentCultureIgnoreCase);
+        return query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).All(term =>
+            name.Contains(term, StringComparison.CurrentCultureIgnoreCase) ||
+            aliases.Contains(term, StringComparison.CurrentCultureIgnoreCase));
+    }
+}

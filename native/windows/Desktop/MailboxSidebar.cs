@@ -25,8 +25,55 @@ internal sealed partial class Workspace
           <Style x:Key="MailboxIcon" TargetType="FontIcon">
             <Setter Property="Foreground" Value="{ThemeResource MutedBrush}" />
           </Style>
-          <Style x:Key="Compose" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
+          <!-- Scoped to Compose so other sidebar commands retain their native subtle states. -->
+          <ResourceDictionary x:Key="ComposeResources">
+            <ResourceDictionary.ThemeDictionaries>
+              <ResourceDictionary x:Key="Light">
+                <SolidColorBrush x:Key="ButtonBackground" Color="#12665F" />
+                <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#105B55" />
+                <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#0E504B" />
+                <SolidColorBrush x:Key="ButtonForeground" Color="#FFFFFF" />
+                <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FFFFFF" />
+                <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FFFFFF" />
+                <SolidColorBrush x:Key="ButtonBorderBrush" Color="#12665F" />
+                <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#105B55" />
+                <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#0E504B" />
+              </ResourceDictionary>
+              <ResourceDictionary x:Key="Dark">
+                <SolidColorBrush x:Key="ButtonBackground" Color="#74D4C8" />
+                <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#96E1D7" />
+                <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#50B7A9" />
+                <SolidColorBrush x:Key="ButtonForeground" Color="#093F3B" />
+                <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#093F3B" />
+                <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#093F3B" />
+                <SolidColorBrush x:Key="ButtonBorderBrush" Color="#74D4C8" />
+                <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#96E1D7" />
+                <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#50B7A9" />
+              </ResourceDictionary>
+              <ResourceDictionary x:Key="HighContrast">
+                <SolidColorBrush x:Key="ButtonBackground" Color="{ThemeResource SystemColorButtonFaceColor}" />
+                <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
+                <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="{ThemeResource SystemColorHighlightColor}" />
+                <SolidColorBrush x:Key="ButtonForeground" Color="{ThemeResource SystemColorButtonTextColor}" />
+                <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}" />
+                <SolidColorBrush x:Key="ButtonForegroundPressed" Color="{ThemeResource SystemColorHighlightTextColor}" />
+                <SolidColorBrush x:Key="ButtonBorderBrush" Color="{ThemeResource SystemColorButtonTextColor}" />
+                <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}" />
+                <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="{ThemeResource SystemColorHighlightTextColor}" />
+              </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+          </ResourceDictionary>
+          <Style x:Key="Compose" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+            <Setter Property="Background" Value="{ThemeResource ButtonBackground}" />
+            <Setter Property="Foreground" Value="{ThemeResource ButtonForeground}" />
+            <Setter Property="BorderBrush" Value="{ThemeResource ButtonBorderBrush}" />
             <Setter Property="CornerRadius" Value="9" />
+            <Setter Property="UseSystemFocusVisuals" Value="True" />
+            <Setter Property="FocusVisualPrimaryBrush" Value="{ThemeResource AccentBrush}" />
+            <Setter Property="FocusVisualSecondaryBrush" Value="{ThemeResource SidebarBrush}" />
+            <Setter Property="FocusVisualPrimaryThickness" Value="2" />
+            <Setter Property="FocusVisualSecondaryThickness" Value="1" />
+            <Setter Property="FocusVisualMargin" Value="2" />
           </Style>
         </ResourceDictionary>
         """;
@@ -70,8 +117,8 @@ internal sealed partial class Workspace
         Place(head, collapse, 0, 1);
 
         var composeLink = Link("Compose", "\uE70F", () => Compose(ComposeMode.New), compose: true);
-        Name(composeLink.Button, "New message", "C");
-        composeLink.Button.MinHeight = 36;
+        Name(composeLink.Button, "Compose", "C");
+        composeLink.Button.MinHeight = 38;
         composeLink.Label.FontWeight = FontWeights.SemiBold;
         var header = Column(8, head, composeLink.Button);
         header.Margin = new(8, 6, 8, 16);
@@ -131,6 +178,7 @@ internal sealed partial class Workspace
 
         MailboxLink MailboxRow(Button button, string label, string glyph, FrameworkElement? suffix = null, bool compose = false)
         {
+            if (compose) button.Resources = (ResourceDictionary)styles["ComposeResources"];
             button.Style = compose ? (Style)styles["Compose"] : Theme.Get<Style>(Theme.Subtle);
             button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             button.Padding = new(0);
@@ -139,8 +187,8 @@ internal sealed partial class Workspace
             // Leave room for the collapse control alongside the account switcher.
             var content = new Grid
             {
-                ColumnSpacing = button.Flyout == null ? 9 : 6,
-                Padding = new(9, 4, button.Flyout == null ? 9 : 4, 4)
+                ColumnSpacing = compose ? 10 : button.Flyout == null ? 9 : 6,
+                Padding = compose ? new(10, 7, 10, 7) : new(9, 4, button.Flyout == null ? 9 : 4, 4)
             };
             content.ColumnDefinitions.Add(new() { Width = new(16) });
             content.ColumnDefinitions.Add(new());

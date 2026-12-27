@@ -256,7 +256,7 @@ internal sealed partial class Workspace
         }
         void Filter()
         {
-            matches = commands.Where(c => c.Name.Contains(filter.Text.Trim(), StringComparison.CurrentCultureIgnoreCase)).ToList();
+            matches = commands.Where(c => PaletteSearch.Matches(c.Name, filter.Text)).ToList();
             choices.ItemsSource = matches.Select(c => c.Keys.Length > 0 ? $"{c.Name}  ({c.Keys})" : c.Name).ToArray();
             choices.SelectedIndex = matches.Count > 0 ? 0 : -1;
             form.IsPrimaryButtonEnabled = CanRun();

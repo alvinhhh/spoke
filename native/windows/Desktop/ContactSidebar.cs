@@ -11,7 +11,11 @@ namespace Spoke.Desktop;
 
 internal sealed partial class Workspace
 {
-    private readonly ScrollViewer contactScroll = new() { HorizontalScrollMode = ScrollMode.Disabled };
+    private readonly ScrollViewer contactScroll = new()
+    {
+        HorizontalScrollMode = ScrollMode.Disabled, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        VerticalContentAlignment = VerticalAlignment.Top
+    };
     private readonly QuerySlot contactReads = new(), contactOpens = new();
     private (ThreadKey Key, ContentDialog? Viewer)? contactPreview;
     private bool contactVisible;
@@ -195,9 +199,10 @@ internal sealed partial class Workspace
     {
         var label = Theme.Text(heading, Theme.Secondary);
         label.FontWeight = FontWeights.SemiBold;
-        label.Margin = new(8, 0, 8, 5);
+        label.Margin = new(8, 0, 8, 4);
         label.TextTrimming = TextTrimming.CharacterEllipsis;
-        label.TextWrapping = TextWrapping.NoWrap;
+        label.TextWrapping = TextWrapping.Wrap;
+        label.MaxLines = 2;
         ToolTipService.SetToolTip(label, heading);
         AutomationProperties.SetHeadingLevel(label, AutomationHeadingLevel.Level3);
         return Column(2, label);
@@ -205,8 +210,8 @@ internal sealed partial class Workspace
 
     private void DrawContact(ContactVisit visit)
     {
-        var content = Column(18);
-        content.Margin = new(10, 18, 10, 24);
+        var content = Column(20);
+        content.Margin = new(10, 16, 10, 24);
         var mailbox = compactLabels.GetValueOrDefault(visit.Row.AccountId, Owner(visit.Row.AccountId).Email);
         if (visit.Profile is { } profile)
         {
@@ -245,6 +250,14 @@ internal sealed partial class Workspace
         contactScroll.Content = content;
     }
 
+    private static void StyleContactButton(Button button)
+    {
+        button.UseSystemFocusVisuals = true;
+        button.FocusVisualMargin = new(0);
+        button.CornerRadius = new(6);
+        button.MinHeight = 34;
+    }
+
     private FrameworkElement ContactIdentity(ContactVisit visit, ContactProfile profile)
     {
         string name = Flat(profile.Name);
@@ -252,34 +265,47 @@ internal sealed partial class Workspace
         var words = (hasName ? name : profile.Email).Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string initial = StringInfo.GetNextTextElement(words[0]);
         if (words.Length > 1) initial += StringInfo.GetNextTextElement(words[^1]);
-        var avatar = new PersonPicture { Initials = initial.ToUpperInvariant(), Width = 36, Height = 36,
-            HorizontalAlignment = HorizontalAlignment.Left };
+        var avatar = new PersonPicture { Initials = initial.ToUpperInvariant(), Width = 32, Height = 32,
+            Margin = new(8, 2, 2, 0), VerticalAlignment = VerticalAlignment.Top };
         AutomationProperties.SetAccessibilityView(avatar, AccessibilityView.Raw);
         var label = Theme.Text(hasName ? name : profile.Email, Theme.Strong);
         label.FontSize = hasName ? 15 : 14;
-        label.MaxLines = hasName ? 2 : 1;
-        label.TextWrapping = hasName ? TextWrapping.WrapWholeWords : TextWrapping.NoWrap;
+        label.MaxLines = hasName ? 2 : 3;
+        label.TextWrapping = TextWrapping.Wrap;
         label.TextTrimming = TextTrimming.CharacterEllipsis;
         var identity = Column(2, label);
-        identity.VerticalAlignment = VerticalAlignment.Center;
+        identity.Margin = new(8, 0, 8, 0);
+        identity.VerticalAlignment = hasName ? VerticalAlignment.Top : VerticalAlignment.Center;
         if (hasName)
         {
             var address = Theme.Text(profile.Email, Theme.Secondary);
             address.TextTrimming = TextTrimming.CharacterEllipsis;
-            address.TextWrapping = TextWrapping.NoWrap;
+            address.TextWrapping = TextWrapping.Wrap;
+            address.MaxLines = 3;
             identity.Children.Add(address);
         }
         ToolTipService.SetToolTip(identity, hasName ? name + "\n" + profile.Email : profile.Email);
-        var person = new Grid { ColumnSpacing = 10, Margin = new(8, 0, 8, 0) };
+        var person = new Grid { RowSpacing = 4 };
         person.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         person.ColumnDefinitions.Add(new());
+        person.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        person.RowDefinitions.Add(new() { Height = GridLength.Auto });
         Place(person, avatar, 0);
         Place(person, identity, 0, 1);
+        // Give narrow overlays the full text column before wrapping the actions.
+        double initialsWidth = avatar.Width + avatar.Margin.Left + avatar.Margin.Right;
+        person.SizeChanged += (_, e) =>
+            avatar.Visibility = Shown(e.NewSize.Width - initialsWidth >= 164 * display.TextScaleFactor);
+
         var compose = Action("Compose", () => ComposeContact(visit, profile), quiet: true);
+        StyleContactButton(compose);
         compose.HorizontalAlignment = compose.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         compose.Padding = new(7, 4, 4, 4);
         var write = Theme.Text("New message");
-        write.TextWrapping = TextWrapping.NoWrap;
+        write.FontSize = 13;
+        write.FontWeight = FontWeights.SemiBold;
+        write.TextWrapping = TextWrapping.Wrap;
+        write.MaxLines = 2;
         write.TextTrimming = TextTrimming.CharacterEllipsis;
         var action = new Grid { ColumnSpacing = 7 };
         action.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -292,6 +318,8 @@ internal sealed partial class Workspace
         AutomationProperties.SetHelpText(compose, from);
         ToolTipService.SetToolTip(compose, from + " to " + profile.Email);
         var copy = IconButton("\uE8C8", "Copy email address");
+        StyleContactButton(copy);
+        copy.Width = copy.Height = 34;
         copy.Click += (_, _) =>
         {
             if (!OnContact(visit) || visit.Profile != profile) return;
@@ -308,12 +336,13 @@ internal sealed partial class Workspace
             catch (Exception) { }
             Notify("Couldn’t copy the email address.", InfoBarSeverity.Error);
         };
-        var actions = new Grid { Margin = new(0, 0, 6, 0) };
+        var actions = new Grid { ColumnSpacing = 4 };
         actions.ColumnDefinitions.Add(new());
         actions.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         Place(actions, compose, 0);
         Place(actions, copy, 0, 1);
-        return Column(7, person, actions);
+        Place(person, actions, 1, 1);
+        return person;
     }
 
     private async Task ComposeContact(ContactVisit visit, ContactProfile profile)
@@ -350,6 +379,7 @@ internal sealed partial class Workspace
         subject.TextTrimming = TextTrimming.CharacterEllipsis;
         subject.MaxLines = 2;
         subject.FontSize = 13;
+        subject.VerticalAlignment = VerticalAlignment.Top;
         var culture = CultureInfo.CurrentCulture;
         var date = Theme.Text(Timeline.Local(item.At, culture) is DateTime at
             ? at.ToString(at.Date == DateTime.Today ? "t" : at.Year == DateTime.Today.Year
@@ -358,11 +388,22 @@ internal sealed partial class Workspace
         var line = new Grid { ColumnSpacing = 8 };
         line.ColumnDefinitions.Add(new());
         line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        line.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        line.RowDefinitions.Add(new() { Height = GridLength.Auto });
         Place(line, subject, 0);
         Place(line, date, 0, 1);
+        line.SizeChanged += (_, e) =>
+        {
+            bool below = e.NewSize.Width < 168 * display.TextScaleFactor;
+            Grid.SetRow(date, below ? 1 : 0);
+            Grid.SetColumn(date, below ? 0 : 1);
+            Grid.SetColumnSpan(date, below ? 2 : 1);
+            Grid.SetColumnSpan(subject, below ? 2 : 1);
+        };
         var button = Action(title, () => OpenContactThread(visit, item), quiet: true);
+        StyleContactButton(button);
         button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        button.Padding = new(7, 6, 7, 6);
+        button.Padding = new(7);
         button.Content = line;
         Name(button, (item.Unread ? "Unread · " : "") + title + " · " + When(item.At), "");
         return button;

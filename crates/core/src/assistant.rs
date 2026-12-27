@@ -800,6 +800,36 @@ mod tests {
     }
 
     #[test]
+    fn an_edited_reply_cannot_reuse_the_old_price_from_the_correction_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ready(&dir);
+        let mut offer = state.store.mailbox("work").unwrap().message("q2").unwrap();
+        offer.body = "Updated quote: USD 650 (was USD 800).".into();
+        deliver(&mut state, offer);
+        let draft = compose(&state, "work", "quote");
+        let proposal = suggest(
+            &mut state,
+            &draft,
+            "Reply asking whether they can hold the corrected quote through Friday.",
+        )
+        .unwrap();
+        assert_eq!(proposal["sourceIds"], json!(["q2"]));
+        assert!(proposal["message"].as_str().unwrap().contains("USD 650"));
+        let edit = |text: &str| {
+            json!({
+                "op":"suggestionWarnings", "accountId":"work", "proposalId":proposal["proposalId"],
+                "draft":draft, "editedBody":text
+            })
+        };
+        assert_eq!(
+            run(&mut state, edit("Can you hold USD 800?")),
+            json!([{"kind":"amount", "text":"USD 800"}])
+        );
+        assert_eq!(run(&mut state, edit("Can you hold USD 650?")), json!([]));
+        assert!(saved(&state).is_empty());
+    }
+
+    #[test]
     fn edited_text_keeps_one_signature() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = ready(&dir);

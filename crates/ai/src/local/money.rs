@@ -629,6 +629,12 @@ fn message(lines: &[&str]) -> Reading {
     out
 }
 
+/// The USD price that the author explicitly replaced, in cents. Use the same
+/// correction rules for reviewing an edit as for proposing the reply.
+pub fn superseded_usd_cents(authored: &str) -> Option<u64> {
+    message(&authored.lines().collect::<Vec<_>>()).superseded
+}
+
 /// A correction can explicitly retire a price even in a partial thread.
 /// Other amounts below a boundary can cast doubt, never establish a price.
 pub(crate) fn read(account: &Account, thread: &[&Message]) -> Vec<Reading> {

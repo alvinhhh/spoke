@@ -7,6 +7,7 @@ pub mod plan;
 mod style;
 
 pub use extract::*;
+pub use local::superseded_usd_cents;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spoke_model::{Account, Draft, Message};

@@ -168,17 +168,40 @@ impl Known {
     /// `mail` is oldest first. Only the newest prices in it count, because a later message can
     /// correct an earlier one.
     fn new(own: &str, mail: &[&str]) -> Self {
-        let has_price = |text: &&str| numbers(text).iter().any(|n| n.currency != Currency::None);
-        let newest = mail.iter().rposition(has_price).unwrap_or(0);
         let mut known = Self {
             numbers: HashSet::new(),
             amounts: HashSet::new(),
         };
-        let mail = mail.iter().enumerate().map(|(i, text)| (*text, i < newest));
-        for (text, replaced) in [(own, false)].into_iter().chain(mail) {
-            for number in numbers(text) {
+        let mut newer_price = false;
+        let mut retired = None;
+        // Read each source once, newest first. A single correction may name both
+        // prices. An earlier draft repeating the withdrawn price cannot revive it.
+        for (text, from_mail) in mail.iter().rev().map(|&s| (s, true)).chain([(own, false)]) {
+            let values = numbers(text);
+            let replaced = from_mail && newer_price;
+            if from_mail && !newer_price && values.iter().any(|n| n.currency != Currency::None) {
+                newer_price = true;
+                if values
+                    .iter()
+                    .filter(|n| n.currency == Currency::Code("usd"))
+                    .nth(1)
+                    .is_some()
+                {
+                    retired = spoke_ai::superseded_usd_cents(text).map(|cents| {
+                        let decimal = format!("{}.{:02}", cents / 100, cents % 100);
+                        decimal
+                            .trim_end_matches('0')
+                            .trim_end_matches('.')
+                            .to_owned()
+                    });
+                }
+            }
+            for number in values {
                 match number.currency {
                     Currency::None => {}
+                    Currency::Code("usd") if retired.as_ref() == Some(&number.values[0]) => {
+                        continue;
+                    }
                     Currency::Code(code) if !replaced => {
                         known.amounts.insert((number.values[0].clone(), code));
                     }

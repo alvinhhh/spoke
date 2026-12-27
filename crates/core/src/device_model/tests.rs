@@ -657,6 +657,33 @@ fn amounts_keep_the_sign_and_explicit_currency() {
 }
 
 #[test]
+fn a_price_withdrawn_within_the_same_message_is_not_a_valid_source() {
+    let app = App::new();
+    for source in [
+        "Updated quote: USD 650 (was USD 800).",
+        "Changed from USD 800 to USD 650.",
+        "Quote: USD 650, down from USD 800.",
+    ] {
+        assert_eq!(
+            app.warnings(source, "$800 or $650?"),
+            ["amount: $800"],
+            "{source}"
+        );
+    }
+    assert_eq!(
+        app.warnings(
+            "Changed from USD 1,900.50 to USD 650.",
+            "Could you hold $1,900.50?"
+        ),
+        ["amount: $1,900.50"]
+    );
+    assert!(
+        app.warnings("Option A: USD 800. Option B: USD 650.", "$800 or $650?")
+            .is_empty()
+    );
+}
+
+#[test]
 fn dates_do_not_supply_prices_or_revive_superseded_amounts() {
     let app = App::new();
     for source in [

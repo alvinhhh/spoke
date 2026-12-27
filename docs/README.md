@@ -1,10 +1,10 @@
-# Spoke documentation
+# Spoke
 
 [Gallery](gallery.md) · [Build and test](build.md) · [Platform status](verification.md) · [Support](support.md)
 
-## Using Spoke
+## Mail
 
-- [Try both sample accounts](build.md#sample-walkthrough)
+- [Sample inbox](build.md#sample-walkthrough)
 - [IMAP, POP3 and SMTP settings](mail-servers.md)
 - [Automatic labels and sender cleanup](rules.md)
 - [Reusable snippets](snippets.md)
@@ -14,15 +14,15 @@
 
 ## Writing tools
 
-Writing assistance is optional for each mailbox. Local templates, summaries and search work without an external service. A suggestion stays separate until you accept it. You control the recipients, attachments and send action.
+Enable writing tools separately for each mailbox. Templates, summaries and search work offline. You can edit a suggested reply before adding it to a draft.
 
 [On-device drafting](device-model.md) uses Apple Intelligence on supported Apple devices, Phi Silica on eligible Windows PCs with the MSIX installed, or a local model in the optional Android build.
 
-These development builds limit [ChatGPT](chatgpt-api.md), [model endpoints](endpoints.md), [Claude Code handoff](handoff-api.md) and [desktop pairing](pairing.md) to synthetic mail. Read [how each route uses data](privacy.md) and [why installed Codex is disabled](local-codex.md).
+[ChatGPT](chatgpt-api.md), [model endpoints](endpoints.md), [Claude Code](handoff-api.md) and [desktop pairing](pairing.md) are limited to sample mail. [Local Codex](local-codex.md) is disabled.
 
-## Developing Spoke
+## Development
 
-- [Client and engine setup](build.md) and [the source tree](build.md#project-layout)
+- [Build instructions](build.md) and [source tree](build.md#project-layout)
 - [Native bindings](bindings.md), [provider adapters](../crates/sync/README.md) and [AI policy](../crates/ai/README.md)
 - [Interface design](../DESIGN.md) and [mail client research](research.md)
 - [Performance measurements](benchmark.md), [Android](android-benchmark.md) and [Windows](windows-benchmark.md)

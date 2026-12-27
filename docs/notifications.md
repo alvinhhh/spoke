@@ -29,9 +29,9 @@ Measure delays on [real phones](#checks-before-release) for a week before adding
 3. **Gmail**, for people with their own Google project and their own build.
 4. **iPhone.** It needs a paid Apple team, and Apple advises against more than two or three silent wakes an hour.
 
-## What works today
+## Background sync
 
-| App | When it syncs | What holds it back |
+| App | Sync schedule | Requirements |
 |---|---|---|
 | Android ([`Spoke.kt`](../native/android/app/src/main/java/org/spoke/mail/Spoke.kt), [`Sync.kt`](../native/android/app/src/main/java/org/spoke/mail/Sync.kt)) | About every minute while visible. In the background every 30 minutes, with a network | Android [postpones this work](https://developer.android.com/training/monitoring-device-state/doze-standby) while the phone sleeps, and [limits it further](https://developer.android.com/topic/performance/power/power-details) for apps that are rarely opened |
 | iPhone ([`SpokeApp.swift`](../native/apple/Spoke/SpokeApp.swift)) | About every minute while open. In the background [when iOS chooses](https://developer.apple.com/documentation/backgroundtasks/bgtaskrequest/earliestbegindate), 15 minutes after leaving at the earliest | A locked phone, see below |

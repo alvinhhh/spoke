@@ -1,30 +1,19 @@
-# Public release and provider registration
+# Google and Microsoft sign-in
 
-What a maintainer has to register, decide and check before a public build of Spoke connects to real mailboxes. Provider and store rules were read on 24 December 2026. Read the linked page again before acting on it.
+Maintainers register the app once per environment. Each user signs in to their own mailbox through Google or Microsoft. The device exchanges the authorization code, stores credentials in the OS credential store and syncs directly with the provider. No Spoke callback server or shared mailbox is involved.
 
-This repository contains no client IDs, and no provider or store approval is on record. A development registration can show that sign-in works. It does not permit a public release.
+Source builds omit OAuth client IDs by default. [IMAP, POP3 and SMTP](mail-servers.md) work independently.
 
-## Status
+## Development setup
 
-| | |
-| --- | --- |
-| Covered by automated tests | Google's desktop callback, PKCE, cancellation and token errors. The account ID and address the engine reads. Android denial, wrong account and cleanup. Windows account binding. |
-| Built without live accounts | Both Apple targets with pinned provider SDKs. Each app links to the development privacy and support pages. |
-| Not tested | Sign-in, renewal and removal using real provider registrations. Provisioned Keychain access and any store-delivered client. |
-| Missing | Release identities and provisioning, a Microsoft Store package, a verified project domain and approved store disclosures. |
+1. In [Google Cloud](https://console.cloud.google.com/), enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) in a development project. In [Google Auth Platform](https://console.cloud.google.com/auth/overview), enter the support and developer contact addresses. Select **External**, keep the project in **Testing**, and add the test accounts. Configure [scopes and clients](#clients).
+2. In [Microsoft Entra](https://entra.microsoft.com/), create one [public client](#registration) for all four platforms. Use the **Application (client) ID**. Check the saved redirects against the [platform table](#registration-values).
+3. Configure the [build](#building-with-client-ids) with the two Google desktop client IDs, the iOS client ID and its reversed scheme, the registered Android signing certificate hash and the Microsoft client ID. Keep signing keys and credential downloads out of the repository.
+4. Use dedicated test mailboxes for [sign-in and renewal](#live-checks). The [test matrix](verification.md) distinguishes simulated callbacks from live provider tests.
 
-While the project is in development, use the repository's [privacy page](privacy.md) and [support page](support.md). Review them and replace the in-app links with the project URLs before submitting for verification.
+The [privacy](privacy.md) and [support](support.md) pages on GitHub cover development builds. Public verification requires project-owned URLs.
 
-See also the [verification matrix](verification.md). These points are open, and their sections say how to settle them:
-
-- Google's [Desktop client secret](#desktop-client-secret). Test code exchange and refresh first with a development client.
-- Google's [security assessment](#security-assessment)
-- Google's rules for [stored mail and removal](#stored-mail-and-removal)
-- Sending mail to a [cloud model](#cloud-ai)
-
-## Owner actions
-
-These need a legal identity, an account or money.
+## Distribution
 
 1. Confirm the permanent names: `org.spoke.mail.mac` on the Mac, `org.spoke.mail` on iPhone and Android, and the name Spoke. Redirects, keychains, store listings and saved mail depend on them.
 2. Choose a domain you control for the home page, privacy policy and support address.
@@ -64,7 +53,7 @@ For the code behind these values, see [Apple](../native/apple/Identity.md), [And
 ### Clients
 
 1. Create a production project and a separate development project. Google [requires the split](https://developers.google.com/identity/protocols/oauth2/policies).
-2. Enable the Gmail API, choose **External**, and declare `openid`, `email` and `https://www.googleapis.com/auth/gmail.modify`.
+2. Enable the Gmail API, choose **External**, and declare `openid`, `email` and `https://www.googleapis.com/auth/gmail.modify`. The iOS SDK also requests `profile`. Google lists the email and profile scopes as `userinfo.email` and `userinfo.profile` in [Data Access](https://developers.google.com/workspace/guides/configure-oauth-consent).
 3. Create the clients from the table. Google shows a client secret [only once](https://support.google.com/cloud/answer/15549257), so keep the Desktop ones in the project's password manager. Spoke does not use them today.
 
 `gmail.modify` covers reading, changing, drafting and sending mail, and the mailbox address. `openid` lets the engine read the permanent account ID, `sub`, because [an address can change](https://developers.google.com/identity/openid-connect/openid-connect). The desktop and Android flows ask for `email` alongside `openid` as in Google's [basic request](https://developers.google.com/identity/openid-connect/openid-connect#sendauthrequest). On iPhone, Google's library requests the basic profile. Test each platform with a reassigned address and a denied mail scope.
@@ -189,7 +178,9 @@ All clients describe mail access and the local copy before sign-in. Verify the d
 
 Keep the IDs in a private build environment. Google's [API terms](https://developers.google.com/terms) do not allow them in open source projects. Build the engine first with `scripts/build-rust.sh` for Apple and Android, or `native/windows/build-engine.ps1` on Windows. The commands below have not been run with real IDs.
 
-**macOS and iPhone** need different Google IDs. Use the pinned packages in `native/apple/Package.resolved` and the checked build script. From the repository root, export the Microsoft application ID and the ten-character development team ID. Supply the corresponding Google client ID for each target.
+For development, omit `SPOKE_DISTRIBUTION=1`, `-Pspoke.distribution=true` and `-Distribution` in the examples below. Use `:app:assembleDebug` for the Android debug certificate. The Mac sample launcher intentionally clears OAuth settings.
+
+**macOS and iPhone** use different Google IDs. From the repository root, export the Microsoft application ID and the ten-character development team ID. Supply the corresponding Google client ID for each target.
 
 ```sh
 export SPOKE_APPLE_SPEC=registered.yml SPOKE_DISTRIBUTION=1

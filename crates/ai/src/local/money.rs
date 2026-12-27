@@ -264,7 +264,17 @@ struct Money<'a> {
     value: Option<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Compose,
+    Review,
+}
+
 fn money<'a>(words: &[Token<'a>]) -> Vec<Money<'a>> {
+    amounts_for(words, Purpose::Compose)
+}
+
+fn amounts_for<'a>(words: &[Token<'a>], purpose: Purpose) -> Vec<Money<'a>> {
     let mut out = Vec::new();
     let mut at = 0;
     while at < words.len() {
@@ -280,7 +290,11 @@ fn money<'a>(words: &[Token<'a>]) -> Vec<Money<'a>> {
                     *at += 1;
                 } else if foreign(t.text) {
                     other = true;
-                } else if t.text != "$" {
+                } else if t.text == "$" {
+                    // Review uses the same convention as the editor. Never invent
+                    // an explicit currency when writing an offer into a reply.
+                    usd |= purpose == Purpose::Review;
+                } else {
                     break;
                 }
                 *at += 1;
@@ -558,9 +572,14 @@ fn sentences<'t, 'a>(words: &'t [Token<'a>]) -> Vec<&'t [Token<'a>]> {
 }
 
 fn message(lines: &[&str]) -> Reading {
+    read_prices(lines, Purpose::Compose)
+}
+
+fn read_prices(lines: &[&str], purpose: Purpose) -> Reading {
     let mut out = Reading::default();
     let mut stated = None;
     let mut retired = None;
+    let mut multiple_withdrawals = false;
     let (mut corrected, mut fault) = (false, false);
     let signed = lines.iter().position(|s| signoff(s)).unwrap_or(lines.len());
     let (body, footer) = lines.split_at(signed);
@@ -568,7 +587,7 @@ fn message(lines: &[&str]) -> Reading {
     let footer = paragraphs(footer).into_iter().map(|p| (p, false));
     for (paragraph, in_body) in body.chain(footer) {
         for words in sentences(&tokens(&paragraph)) {
-            let amounts = money(words);
+            let amounts = amounts_for(words, purpose);
             let found = in_body.then(|| statement(words, &amounts)).flatten();
             let named = has(words, &NOUNS) || has(words, &ALSO_NOUNS);
             out.talk |= named || !amounts.is_empty();
@@ -593,13 +612,13 @@ fn message(lines: &[&str]) -> Reading {
                 && let Some(value) = old.value
                 && withdrawn(words, old)
             {
-                out.doubt |= retired.replace(value).is_some();
+                multiple_withdrawals |= retired.replace(value).is_some();
             } else if let Some(mut price) = found {
                 if let [a, b] = amounts.as_slice()
                     && let (Some(first), Some(last)) = (a.value, b.value)
                 {
                     let old = if first == price.cents { last } else { first };
-                    out.doubt |= retired.replace(old).is_some();
+                    multiple_withdrawals |= retired.replace(old).is_some();
                 }
                 price.corrected |= corrected;
                 fault &= !price.corrected;
@@ -620,19 +639,24 @@ fn message(lines: &[&str]) -> Reading {
         out.money.push(Some(old));
         out.doubt = true;
     }
-    out.doubt |= fault;
+    out.doubt |= fault || multiple_withdrawals;
     let same = |p: &Price| out.money.iter().all(|v| *v == Some(p.cents));
     out.price = stated.filter(|p| !out.doubt && !out.stray && same(p));
-    if out.price.is_some() {
-        out.superseded = retired;
-    }
+    // An expiry date can rule out offering a price without undoing an
+    // explicit correction. A separate charge for the old amount still counts.
+    out.superseded = match purpose {
+        Purpose::Review => {
+            retired.filter(|old| !multiple_withdrawals && !out.money.contains(&Some(*old)))
+        }
+        Purpose::Compose => out.price.as_ref().and(retired),
+    };
     out
 }
 
-/// The USD price that the author explicitly replaced, in cents. Use the same
-/// correction rules for reviewing an edit as for proposing the reply.
+/// For review only. An explicit withdrawal can warrant a warning even when
+/// the replacement is unsuitable for composing. Bare dollar signs match USD.
 pub fn superseded_usd_cents(authored: &str) -> Option<u64> {
-    message(&authored.lines().collect::<Vec<_>>()).superseded
+    read_prices(&authored.lines().collect::<Vec<_>>(), Purpose::Review).superseded
 }
 
 /// A correction can explicitly retire a price even in a partial thread.
@@ -879,6 +903,30 @@ mod tests {
             let price = message(&[body]).price.unwrap_or_else(|| panic!("{body}"));
             assert_eq!(price.amount, "USD 650", "{body}");
             assert!(price.corrected, "{body}");
+        }
+    }
+
+    #[test]
+    fn reviewing_a_withdrawal_does_not_authorize_stating_a_new_price() {
+        for body in [
+            "Updated quote: $650 (was $800).",
+            "Updated quote: USD 650 (was USD 800). Valid until Friday.",
+            "Changed from USD 800 to USD 650. Deposit required.",
+        ] {
+            assert_eq!(superseded_usd_cents(body), Some(80_000), "{body}");
+            let read = message(&[body]);
+            assert!(read.price.is_none() && read.superseded.is_none(), "{body}");
+        }
+        for body in [
+            "Changed from CAD $800 to CAD $650.",
+            "Changed from $800 to $650 AUD.",
+            "Changed from $800 to $800.",
+            "Changed from $800 to $650. Setup is $800.",
+            "Changed from $800 to $650. Changed from $300 to $200.",
+            "Has the quote changed from $800 to $650?",
+            "Changed from $800 to $650 if approved.",
+        ] {
+            assert_eq!(superseded_usd_cents(body), None, "{body}");
         }
     }
 

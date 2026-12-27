@@ -98,7 +98,7 @@ pub fn warnings(message: &str, context: &Context, order: &Order, files: bool) ->
         found.push(warning);
     };
 
-    let known = Known::new(&own, &mail);
+    let known = Known::new(&order.instruction, &context.draft, &mail);
     for number in numbers(message) {
         if !known.covers(&number) {
             let kind = match number.currency {
@@ -167,7 +167,7 @@ struct Known {
 impl Known {
     /// `mail` is oldest first. Only the newest prices in it count, because a later message can
     /// correct an earlier one.
-    fn new(own: &str, mail: &[&str]) -> Self {
+    fn new(instruction: &str, draft: &str, mail: &[&str]) -> Self {
         let mut known = Self {
             numbers: HashSet::new(),
             amounts: HashSet::new(),
@@ -176,10 +176,10 @@ impl Known {
         let mut retired = None;
         // Read each source once, newest first. A single correction may name both
         // prices. An earlier draft repeating the withdrawn price cannot revive it.
-        for (text, from_mail) in mail.iter().rev().map(|&s| (s, true)).chain([(own, false)]) {
+        for &text in mail.iter().rev() {
             let values = numbers(text);
-            let replaced = from_mail && newer_price;
-            if from_mail && !newer_price && values.iter().any(|n| n.currency != Currency::None) {
+            let replaced = newer_price;
+            if !newer_price && values.iter().any(|n| n.currency != Currency::None) {
                 newer_price = true;
                 if values
                     .iter()
@@ -196,21 +196,26 @@ impl Known {
                     });
                 }
             }
-            for number in values {
-                match number.currency {
-                    Currency::None => {}
-                    Currency::Code("usd") if retired.as_ref() == Some(&number.values[0]) => {
-                        continue;
-                    }
-                    Currency::Code(code) if !replaced => {
-                        known.amounts.insert((number.values[0].clone(), code));
-                    }
-                    _ => continue,
-                }
-                known.numbers.extend(number.values);
-            }
+            known.record(values, replaced, retired.as_deref());
         }
+        known.record(numbers(draft), false, retired.as_deref());
+        // A user can explicitly ask the sender to honor a previous quote.
+        known.record(numbers(instruction), false, None);
         known
+    }
+
+    fn record(&mut self, values: Vec<Number<'_>>, replaced: bool, retired: Option<&str>) {
+        for number in values {
+            match number.currency {
+                Currency::None => {}
+                Currency::Code("usd") if retired == Some(number.values[0].as_str()) => continue,
+                Currency::Code(code) if !replaced => {
+                    self.amounts.insert((number.values[0].clone(), code));
+                }
+                _ => continue,
+            }
+            self.numbers.extend(number.values);
+        }
     }
 
     fn covers(&self, number: &Number<'_>) -> bool {

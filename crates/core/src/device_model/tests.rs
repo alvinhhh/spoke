@@ -660,6 +660,8 @@ fn amounts_keep_the_sign_and_explicit_currency() {
 fn a_price_withdrawn_within_the_same_message_is_not_a_valid_source() {
     let app = App::new();
     for source in [
+        "Updated quote: USD 650 (was USD 800). Valid until Friday.",
+        "Updated quote: $650 (was $800).",
         "Updated quote: USD 650 (was USD 800).",
         "Changed from USD 800 to USD 650.",
         "Quote: USD 650, down from USD 800.",
@@ -681,6 +683,28 @@ fn a_price_withdrawn_within_the_same_message_is_not_a_valid_source() {
         app.warnings("Option A: USD 800. Option B: USD 650.", "$800 or $650?")
             .is_empty()
     );
+}
+
+#[test]
+fn only_a_fresh_request_can_reintroduce_the_price_in_a_stale_draft() {
+    let app = App::new();
+    app.deliver(vec![mail("only", 0, "Changed from USD 800 to USD 950.")]);
+    let mut draft = app.reply("plans");
+    draft.body = "Would you honor USD 800?".into();
+    let check = |instruction: &str| {
+        let request = app
+            .run(json!({
+                "op":"deviceModel","action":"begin","accountId":"work","draft":draft,
+                "task":"write","instruction":instruction
+            }))
+            .unwrap();
+        app.finish(&request, &draft, "Can you honor $800?").unwrap()["warnings"].clone()
+    };
+    assert_eq!(
+        check("Ask about the new quote."),
+        json!([{"kind":"amount","text":"$800"}])
+    );
+    assert_eq!(check("Ask whether they will honor USD 800."), json!([]));
 }
 
 #[test]

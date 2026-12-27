@@ -33,7 +33,7 @@ Spoke connects directly to your mail provider. There’s no Spoke account, serve
 - **[One inbox](docs/gallery.md#inbox).** Switch accounts on the left. See recent conversations with the sender on the right, scoped to the account that received the message. Search cached mail offline.
 - **[Keyboard](docs/gallery.md#commands-and-search) and swipe controls.** Move with <kbd>J</kbd> and <kbd>K</kbd>, reply with <kbd>R</kbd> and undo with <kbd>Z</kbd>. On a phone, choose what a swipe does.
 - **[Replies in context](docs/gallery.md#earlier-matches).** Search can open an older message. Compare it with the latest reply, check attachments and [reopen a saved draft](docs/gallery.md#saved-drafts) with its original recipients.
-- **Follow-ups.** Snooze a thread, schedule a message or set a reminder that cancels when a reply arrives. [Delivery and reminders](docs/notifications.md)
+- **[Follow-ups](docs/gallery.md#follow-ups).** Snooze a thread, schedule a message or set a reminder that cancels when a reply arrives. [Delivery and reminders](docs/notifications.md)
 - **Optional writing tools.** Ask for an editable draft or a summary with links to the conversation. Choose which accounts can use them. [Supported options and limits](docs/README.md#writing-tools)
 
 ## Gallery

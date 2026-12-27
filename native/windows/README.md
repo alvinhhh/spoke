@@ -12,7 +12,7 @@ pwsh -NoProfile -File native/windows/run.ps1
 
 This builds the engine and opens a self-contained app. Add `-BuildOnly` to print the executable path without starting it. Close Spoke before rebuilding. To make a ZIP with the full package checks, use the commands below.
 
-A [Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/51996547375/job/160766623647) built the MSVC engine and ZIP, passed 244 contract and 284 native checks, opened the corrected quote and restored sample selection after a restart. Notification delivery, saved-account credentials, accessibility and installation still need an interactive Windows PC.
+A [Windows Server 2025 run](https://github.com/alvinhhh/spoke/actions/runs/52052668216/job/160947154441) built the MSVC engine and ZIP, passed 272 contract and 313 native checks, opened the corrected quote and restored a saved reply after a restart. The desktop test also checked row hover, switching the contact between accounts, and undoing a completed follow-up. Notification delivery, saved-account credentials, accessibility and installation still need an interactive Windows PC.
 
 ## Build the package
 
@@ -65,6 +65,20 @@ dotnet build native/windows/Desktop/Spoke.Desktop.csproj -c Release --no-restore
 ```
 
 This skips restore and smoke tests, reuses intermediate files and leaves existing ZIPs untouched. It does not publish a runnable app or validate a package. Rerun `-CompileOnly` after changing the SDK, project references or package dependencies, and run the full build for engine and package checks.
+
+For binding and UI logic changes, run the host checks without building the WinUI app or loading a native engine:
+
+```powershell
+dotnet run --project native/windows/Smoke -c Release -- --contract-only
+```
+
+This tests command palette search and binding contracts with synthetic responses. To include native-engine tests on Windows, pass the matching locally built library instead of `--contract-only`:
+
+```powershell
+dotnet run --project native/windows/Smoke -c Release -- "$PWD/target/x86_64-pc-windows-msvc/release/spoke.dll"
+```
+
+For local visual checks, use `run.ps1` and **Try sample inbox**. `test-desktop.ps1` requires a disposable GitHub-hosted runner; it cannot run against local desktop data.
 
 The Windows CI job builds the package after the compile-only check. Publishing uses its own intermediate files so the earlier build cannot change the embedded WinUI manifest. On a fresh GitHub-hosted desktop, `test-desktop.ps1` runs the extracted app in Windows PowerShell 5.1. It looks for the first launch screen, opens the sample inbox and corrected quote, verifies the work sender, recipient and subject in a reply, closes the editor without sending and verifies sample selection on restart. The From row shows the original message on request, also available with Ctrl+Shift+O. The test checks both amounts in the conversation and returns to the same reply with Esc. It reveals Cc and Bcc beside To and verifies that Cc has focus. An optional conversation screenshot is kept only if it differs from the reply editor. Search checks type a query in the empty field, verify that only matching results remain, move focus to the work result with Enter and return to the same inbox row with Esc. The other keyboard checks open the earlier estimate with Tab and Space, start a reply with R, then verify which conversation comes back after `E Z` and `E E Z`. Each sequence is sent in one burst. The test maximizes the window, presses P twice and checks that keyboard focus stays on the restored conversation as the list changes width. Searching for 800 opens the earlier estimate. Reply must quote the later price of 650 and use the work address. The test refuses machines with existing Spoke data.
 
@@ -144,3 +158,18 @@ Removing a mailbox deletes its mail and saved sign-in from this device, and asks
 ## Measuring the inbox
 
 Use the [Windows benchmark](../../docs/windows-benchmark.md) to build an isolated client and measure search, reading, archive and undo against 50,000 synthetic messages. The package check rejects that engine for distribution.
+
+For benchmark changes, check the receipt reader separately from the WinUI compile and portable measurement checks:
+
+```powershell
+pwsh -NoProfile -File native/windows/benchmark.ps1 check
+pwsh -NoProfile -File native/windows/benchmark.ps1 compile
+```
+
+Both commands work on any supported build host. On Windows, this short synthetic UI run builds an isolated app and checks its published binding before opening it:
+
+```powershell
+pwsh -NoProfile -File native/windows/benchmark.ps1 run -Smoke -Launches 1
+```
+
+It covers the portable checks from `compile`, so a separate `compile` is unnecessary before this run. With `-App`, the script reuses that app without building or running the portable checks. Smoke timings do not qualify performance targets.

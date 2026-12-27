@@ -12,7 +12,7 @@ Maya sent a print quote to Work and a ceramics invitation to Personal. Press <kb
   <a href="../.github/readme/mac-split.png"><img src="../.github/readme/mac-split.png" width="100%" alt="Mac split view showing two accounts and a corrected print quote"></a>
 </p>
 
-*Mac, with the reading pane open.* [Dark appearance](../.github/readme/mac-split-dark.png) · [Small window](../.github/readme/mac-split-narrow.png)
+*Mac, with the reading pane open.* [Dark appearance](../.github/readme/mac-split-dark.png) · [Compact navigation](../.github/readme/mac-split-narrow.png) · [Both sidebars in a smaller window](../.github/readme/mac-split-narrow-contact.png)
 
 Toggle mailboxes with <kbd>⌘</kbd> + <kbd>B</kbd> and contact details with <kbd>⌘</kbd> + <kbd>.</kbd> on Mac. Use <kbd>Ctrl</kbd> in place of <kbd>⌘</kbd> on Windows.
 
@@ -24,11 +24,28 @@ Toggle mailboxes with <kbd>⌘</kbd> + <kbd>B</kbd> and contact details with <kb
 *Mac and Windows.* [Dark Mac inbox](../.github/readme/mac-inbox-dark.png) · [Windows reading pane](../.github/readme/windows-split.png) · [Windows account setup](../.github/readme/windows-first-connect.png)
 
 <p align="center">
+  <a href="../.github/readme/windows-contact-history.png"><img src="../.github/readme/windows-contact-history.png" width="80%" alt="Windows contact history showing Press proof timing from Maya’s recent Work conversations"></a>
+</p>
+
+*Windows contact history.* Choose **Press proof timing** under **Recent in Work** to read the earlier conversation. Choose **Close conversation** to return to the selected quote. Press <kbd>Ctrl</kbd> + <kbd>.</kbd> to hide or show contact details.
+
+<p align="center">
   <a href="../.github/readme/iphone-inbox.png"><img src="../.github/readme/iphone-inbox.png" width="38%" alt="iPhone inbox with two-line previews for Work and Personal mail"></a>
   <a href="../.github/readme/android-inbox.png"><img src="../.github/readme/android-inbox.png" width="37%" alt="Android inbox with the starred Work quote above a Personal invitation"></a>
 </p>
 
-*iPhone and Android.* The account name stays beside each message. Open the starred quote to reply from Work.
+*iPhone and Android.* Check the account beside each sender. Open the starred quote to reply from Work.
+
+<p align="center">
+  <a href="../.github/readme/iphone-mailboxes.png"><img src="../.github/readme/iphone-mailboxes.png" width="23%" alt="Switching accounts and folders on iPhone"></a>
+  <a href="../.github/readme/iphone-contact.png"><img src="../.github/readme/iphone-contact.png" width="23%" alt="Maya’s recent conversations and a new message from Work on iPhone"></a>
+  <a href="../.github/readme/android-mailboxes.png"><img src="../.github/readme/android-mailboxes.png" width="23%" alt="Accounts and folders on Android"></a>
+  <a href="../.github/readme/android-contact.png"><img src="../.github/readme/android-contact.png" width="23%" alt="Maya’s Work contact sheet on Android"></a>
+</p>
+
+*Mailboxes and contacts.* On iPhone, tap the contact icon beside the subject. On Android, choose **More → Contact**. Open **Press proof timing** on [iPhone](../.github/readme/iphone-proof.png) or [Android](../.github/readme/android-proof.png) and go back to the quote.
+
+Switch to Maya’s ceramics invitation. The [iPhone](../.github/readme/iphone-contact-personal.png) and [Android](../.github/readme/android-contact-personal.png) contact sheets now show her Personal conversations. [Start a message](../.github/readme/android-compose-personal.png) to see the Personal address and signature.
 
 ## Commands and search
 
@@ -171,17 +188,29 @@ Tap Maya’s name to open the message used for the suggestion. Open **Conversati
 ## Follow-ups
 
 <p align="center">
+  <a href="../.github/readme/mac-composer-times.png"><img src="../.github/readme/mac-composer-times.png" width="84%" alt="A saved Work reply with a scheduled time and a later reminder if nobody replies"></a>
+</p>
+
+**Send later** and **Remind me** save times with the draft. Choose **Schedule** to put it in the outbox. Keep Spoke running and online when the message is due.
+
+<p align="center">
   <a href="../.github/readme/mac-follow-ups.png"><img src="../.github/readme/mac-follow-ups.png" width="100%" alt="Mac follow-ups for Work and Personal, with the delivery reminder open beside its message"></a>
 </p>
 
 *Mac.* Choose **Done** to clear the selected reminder or **Later** to reschedule it. Press <kbd>Z</kbd> to undo. An incoming reply can clear the reminder automatically.
 
 <p align="center">
+  <a href="../.github/readme/windows-follow-ups.png"><img src="../.github/readme/windows-follow-ups.png" width="100%" alt="Windows follow-ups with the Work delivery reminder selected above the Personal birthday reminder"></a>
+</p>
+
+*Windows.* Press <kbd>Ctrl</kbd> + <kbd>K</kbd>, type **go to reminders** and press <kbd>Enter</kbd>. Press <kbd>K</kbd> to select the Work reminder. Open commands again and choose **Done with reminder** to [clear it](../.github/readme/windows-follow-up-done.png) while keeping Personal. Press <kbd>Z</kbd> to [restore the Work reminder and its selection](../.github/readme/windows-follow-up-undone.png).
+
+<p align="center">
   <a href="../.github/readme/android-follow-up.png"><img src="../.github/readme/android-follow-up.png" width="37%" alt="Android sample message from Work with a reminder set for 11:26"></a>
   <a href="../.github/readme/android-reminders.png"><img src="../.github/readme/android-reminders.png" width="37%" alt="At 11:26 the reminder opens the Work list with the paper stock conversation"></a>
 </p>
 
-*Android.* Set a reminder in the composer and choose **Simulate send**. The sample stays on the device. With [follow-up alerts](notifications.md#follow-up-alerts) enabled, tapping the notification opens Reminders for the sending account.
+*Android.* Set a reminder in the composer and choose **Simulate send**. The sample stays on the device. With [follow-up alerts](notifications.md#follow-up-alerts) enabled, tapping the notification opens **Follow-ups** for the sending account.
 
 ## Account setup
 
@@ -192,6 +221,6 @@ Tap Maya’s name to open the message used for the suggestion. Open **Conversati
   <a href="../.github/readme/windows-server-review.png"><img src="../.github/readme/windows-server-review.png" width="49%" alt="Windows shows which two servers will receive the app password, with the password field empty"></a>
 </p>
 
-*Windows.* Check both server names, ports and usernames before entering an app password. [Supported settings](mail-servers.md)
+*Windows.* Review both server names, ports and usernames before entering an app password. Spoke flags [a port that doesn’t match the selected encryption](../.github/readme/windows-server-port-error.png) before connecting. [Supported settings](mail-servers.md)
 
 [Back to Spoke](../README.md) · [Build the apps](build.md) · [Platform status](verification.md)

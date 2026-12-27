@@ -11,6 +11,22 @@ export JAVA_HOME=/opt/homebrew/opt/openjdk@21
 export ANDROID_HOME="$HOME/Library/Android/sdk"
 ```
 
+### UI development
+
+For Kotlin/Compose-only edits, run the affected host test from `native/android`, then edit and repeat:
+
+```sh
+./gradlew :app:testDebugUnitTest --tests org.spoke.mail.ContactsScreenTest
+```
+
+`ContactsScreenTest` exercises Compose layout and input under Robolectric with `TestApp` and `FakeEngine`; it needs neither a device nor a Rust library. Replace the class name with the relevant test. Add `--offline` once the wrapper, dependencies and Robolectric runtime are cached.
+
+Rebuild Rust before checking the packaged engine whenever Rust code, JNI or the binding contract changes: run `scripts/build-rust.sh android` from the repository root (requires cargo-ndk and NDK 28.2.13676358). Compose layout, copy and styling changes can reuse the existing library. For a debug APK check, run `./gradlew :app:verifyDebugNative`; it depends on `assembleDebug` and checks the packaged native libraries. Host tests alone do not verify the packaged engine or device behavior.
+
+### Native packaging and release checks
+
+Use the full checks below before release. `verifyReleaseNative` builds both release formats through `assembleRelease` and `bundleRelease`.
+
 1. Build the engine for the `aarch64-linux-android` release target from the current source, and leave it at `target/aarch64-linux-android/release/libspoke.so` in the repository root. An older library answers `invalid` to operations it does not know, which this app shows as failed drafts, deliveries or suggestions. A library staged at `app/src/main/jniLibs/arm64-v8a/libspoke.so` takes precedence, so remove a stale one.
 2. Run the checks and builds from `native/android`:
 

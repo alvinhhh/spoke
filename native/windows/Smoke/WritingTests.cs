@@ -513,6 +513,15 @@ internal static class WritingTests
 
     public static async Task NativeReplies()
     {
+        // The native engine charges by UTC day and uses the system clock. Only a
+        // midnight crossing invalidates the running totals. Start with fresh mail
+        // in that case, without retrying a failed offer or dismissal assertion.
+        if (!await RepliesInOneDay())
+            That(await RepliesInOneDay(), "The UTC day changed twice during the daily limit test");
+    }
+
+    private static async Task<bool> RepliesInOneDay()
+    {
         await using var store = await Store.Sample();
         var mail = store.Mail;
         var client = mail.Writing(store.Work);
@@ -525,11 +534,14 @@ internal static class WritingTests
         await mail.SetLocalAI("work", true);
         That(await Ask(form) == null, "Local suggestions alone prepare nothing");
         await client.Configure(new(true, false, 2, []));
+        var day = DateTimeOffset.UtcNow.Date;
         var ready = (await Ask(form))!;
         That(ready.Message.Length > 0 && ready.Proposal.Result.Text == ready.Message + form.Session.Current.Body &&
             Review.Sources(ready.Proposal.Result, ready.Proposal.Thread).Length > 0, "Ready with its source and this mailbox’s signature");
-        That((await Ask(form))!.Proposal.Result.ProposalId == ready.Proposal.Result.ProposalId && (await client.State()).Used == 1,
-            "Asked for twice, counted once");
+        That((await Ask(form))!.Proposal.Result.ProposalId == ready.Proposal.Result.ProposalId, "Asked for twice, same proposal");
+        var state = await client.State();
+        if (DateTimeOffset.UtcNow.Date != day) return false;
+        That(state.Used == 1, $"Asked for twice, expected one charge, got {state.Used}");
         That((await mail.Drafts()).Rows.Length == 0 && store.Engine.Count("save") == 0 && form.Session is { Saved: 0, Dirty: false },
             "Nothing is stored before the review");
         That(await form.Session.Apply(ready.Proposal, null, default), "Used after the review");
@@ -540,18 +552,31 @@ internal static class WritingTests
             "Stored as a draft and not sent");
         That(await Ask(await Open("layouts")) == null, "Not offered again once it was used");
 
-        form = await Open("marks");
-        await form.Session.Reject((await Ask(form))!.Proposal);
-        That(await Ask(form) == null && (await client.State()).Used == 2, "Not offered again once it was dismissed");
+        var marks = await Open("marks");
+        var dismissed = (await Ask(marks))!.Proposal;
+        await marks.Session.Reject(dismissed);
+        var offered = await Ask(marks);
+        That(offered == null, offered?.Proposal.Result.ProposalId == dismissed.Result.ProposalId
+            ? "The dismissed proposal was offered again" : "A new proposal replaced the dismissed reply");
+        state = await client.State();
+        if (DateTimeOffset.UtcNow.Date != day) return false;
+        That(state.Used == 2, $"After dismissal, expected two charges, got {state.Used}");
 
         form = await Open("launch");
-        That(await Ask(form) == null, "The daily limit");
+        var atLimit = await Ask(form);
+        if (DateTimeOffset.UtcNow.Date != day) return false;
+        That(atLimit == null, "The daily limit");
         await client.Configure(new(true, false, 3, []));
+        That(await Ask(marks) == null, "The daily limit must not hide a replacement for the dismissed reply");
         That(await Ask(form) != null, "A higher limit");
         await client.Pause(true);
         That(await Ask(form) == null, "A pause also holds back what was ready");
         await client.Pause(false);
-        That(await Ask(form) != null && await client.State() is { Used: 3, Rules: { Enabled: true, DailyLimit: 3 } }, "Goes on as before");
+        That(await Ask(form) != null, "The prepared reply returns after a pause");
+        state = await client.State();
+        That(state.Rules is { Enabled: true, DailyLimit: 3 }, "Resuming keeps the higher limit");
+        if (DateTimeOffset.UtcNow.Date != day) return false;
+        That(state.Used == 3, $"After resuming, expected three charges, got {state.Used}");
         await Fails("invalid", () => client.Configure(new(true, false, 3, ["not an entry"])));
         await client.Configure(new(true, false, 3, ["northwind.example"]));
         That(await Ask(form) == null, "An excluded domain");
@@ -562,5 +587,6 @@ internal static class WritingTests
 
         await mail.SetLocalAI("work", false);
         That(await client.State() is { Local: false, Rules.Enabled: false }, "Turning suggestions off ends it");
+        return true;
     }
 }

@@ -20,8 +20,12 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     private readonly CommandBar commands = Toolbar();
-    private readonly StackPanel reader = new() { Spacing = 16 };
-    private readonly ScrollViewer reading = new() { Padding = new(16, 12, 16, 32), IsTabStop = true };
+    private readonly StackPanel reader = new() { Spacing = 16, MaxWidth = 760 };
+    private readonly ScrollViewer reading = new()
+    {
+        Padding = new(16, 12, 16, 32), IsTabStop = true, UseSystemFocusVisuals = true,
+        HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+    };
     private readonly Rectangle edge = new() { Style = Theme.Get<Style>("LineStyle"), VerticalAlignment = VerticalAlignment.Top };
     private readonly RowDefinition composeRow = new() { Height = new(0) }, readingRow = new();
     private readonly QuerySlot threads = new(), previews = new(), draftReads = new();
@@ -754,10 +758,11 @@ internal sealed partial class Workspace
             return current;
         var name = Theme.Text(next.Title, Theme.Heading);
         name.IsTextSelectionEnabled = true;
+        name.TextWrapping = TextWrapping.Wrap;
         var header = Column(4, name);
         header.Tag = next;
-        if (address.Length > 0) header.Children.Add(Theme.Text(address, Theme.Secondary));
-        if (note.Length > 0) header.Children.Add(Theme.Text(note, Theme.Secondary));
+        if (address.Length > 0) header.Children.Add(ReaderMetadata(address));
+        if (note.Length > 0) header.Children.Add(ReaderMetadata(note));
         return header;
     }
 
@@ -778,8 +783,12 @@ internal sealed partial class Workspace
         head.ColumnDefinitions.Add(new());
         head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         var sender = Sender(message);
-        Place(head, Theme.Text(replyTarget ? "Replying to " + sender : sender, Theme.Strong), 0);
+        var identity = Theme.Text(replyTarget ? "Replying to " + sender : sender, Theme.Strong);
+        identity.TextWrapping = TextWrapping.Wrap;
+        identity.IsTextSelectionEnabled = true;
+        Place(head, identity, 0);
         var timestamp = Theme.Text(time, Theme.Secondary);
+        timestamp.VerticalAlignment = VerticalAlignment.Top;
         var full = When(message.At);
         AutomationProperties.SetName(timestamp, full);
         ToolTipService.SetToolTip(timestamp, full);
@@ -787,13 +796,21 @@ internal sealed partial class Workspace
         return head;
     }
 
+    private static TextBlock ReaderMetadata(string text)
+    {
+        var block = Theme.Text(text, Theme.Secondary);
+        block.TextWrapping = TextWrapping.Wrap;
+        block.IsTextSelectionEnabled = true;
+        return block;
+    }
+
     // Everything below the sender and the time.
     private IEnumerable<UIElement> Details(Letter row)
     {
         var message = row.Message;
-        yield return Theme.Text("To " + string.Join(", ", message.To), Theme.Secondary);
-        if (message.Cc.Length > 0) yield return Theme.Text("Cc " + string.Join(", ", message.Cc), Theme.Secondary);
-        if (message.Bcc is { Length: > 0 } hidden) yield return Theme.Text("Bcc " + string.Join(", ", hidden), Theme.Secondary);
+        yield return ReaderMetadata("To " + string.Join(", ", message.To));
+        if (message.Cc.Length > 0) yield return ReaderMetadata("Cc " + string.Join(", ", message.Cc));
+        if (message.Bcc is { Length: > 0 } hidden) yield return ReaderMetadata("Bcc " + string.Join(", ", hidden));
         var notice = message.PrivacyNotice();
         if (notice.Length > 0)
         {
@@ -826,7 +843,7 @@ internal sealed partial class Workspace
             AutomationProperties.SetAccessibilityView(clip, AccessibilityView.Raw);
             Place(row, clip, 0);
 
-            var name = Theme.Text("");
+            var name = Theme.Text(file.Name);
             name.FontWeight = FontWeights.SemiBold;
             name.TextWrapping = TextWrapping.NoWrap;
             name.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -836,14 +853,14 @@ internal sealed partial class Workspace
             var fileInfo = Column(2, name, size);
             if (part is { CanPreviewText: true })
             {
-                var link = new Microsoft.UI.Xaml.Documents.Underline();
-                link.Inlines.Add(new TextRun { Text = file.Name });
-                name.Inlines.Add(link);
                 Button preview = null!;
                 preview = Action(file.Name, "Preview " + file.Name, () => PreviewText(preview, message, index, current));
                 preview.Style = Theme.Get<Style>(Theme.Subtle);
                 preview.Content = fileInfo;
-                preview.Padding = new(4, 2, 4, 2);
+                preview.Padding = new(6, 4, 6, 4);
+                preview.MinHeight = 40;
+                preview.UseSystemFocusVisuals = true;
+                preview.FocusVisualMargin = new(0);
                 preview.HorizontalContentAlignment = HorizontalAlignment.Stretch;
                 AutomationProperties.SetHelpText(preview, size.Text);
                 ToolTipService.SetToolTip(preview, "Preview " + file.Name);
@@ -851,7 +868,6 @@ internal sealed partial class Workspace
             }
             else
             {
-                name.Text = file.Name;
                 ToolTipService.SetToolTip(name, file.Name);
                 Place(row, fileInfo, 0, 1);
             }
@@ -860,7 +876,11 @@ internal sealed partial class Workspace
                 row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                 var save = Action("Save", "Save " + file.Name, () => Download(message, index, current));
                 save.Style = Theme.Get<Style>(Theme.Subtle);
+                save.MinHeight = 32;
+                save.UseSystemFocusVisuals = true;
+                save.FocusVisualMargin = new(0);
                 save.VerticalAlignment = VerticalAlignment.Center;
+                ToolTipService.SetToolTip(save, "Save " + file.Name);
                 Place(row, save, 0, 2);
                 // Keep the filename readable at large text sizes in a narrow pane.
                 row.SizeChanged += (_, e) =>
@@ -882,6 +902,8 @@ internal sealed partial class Workspace
         var body = Theme.Text("");
         body.IsTextSelectionEnabled = true;
         body.TextWrapping = TextWrapping.Wrap;
+        body.FontSize = 15;
+        body.LineHeight = 24;
         body.Margin = new(0, 10, 0, 4);
         FontFamily? code = null, quote = null;
         Hyperlink? link = null;

@@ -786,6 +786,16 @@ internal static class ContractTests
 
     private static Task Labels()
     {
+        var loaded = new List<(string Name, string Account)>
+        {
+            ("Maya Patel", "work"), ("Theo Grant", "work"), ("Maya Patel", "work")
+        };
+        That(Mailboxes.SharedNames(loaded).Count == 0, "Repeated names within one account need no label");
+        loaded.Add(("Maya Patel", "home"));
+        That(Mailboxes.SharedNames(loaded).SetEquals(["Maya Patel"]), "An older page can make an earlier sender ambiguous");
+        loaded.RemoveAt(loaded.Count - 1);
+        That(Mailboxes.SharedNames(loaded).Count == 0, "Removing the last cross-account match clears the label");
+
         Account At(string id, string email) => Work with { Id = id, Email = email };
         That(Mailboxes.Labels([Work, Home]) is var plain && plain["w"] == "work" && plain["h"] == "home", "The shortest part that differs");
         var same = Mailboxes.Labels([At("a", "alex@gmail.com"), At("b", "studio@gmail.com")]);

@@ -26,11 +26,16 @@ internal sealed partial class Workspace
         Place(face, text, 0, 1);
         Button button = null!;
         button = Action(label, () => ReviewLinks(row, button), quiet: true);
+        button.Style = Theme.Get<Style>(Theme.Subtle);
         button.Content = face;
         button.HorizontalAlignment = HorizontalAlignment.Left;
         button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        button.Padding = new(4, 2, 4, 2);
+        button.Padding = new(6, 4, 6, 4);
+        button.MinHeight = 32;
+        button.UseSystemFocusVisuals = true;
+        button.FocusVisualMargin = new(0);
         AutomationProperties.SetName(button, links.Count == 1 ? $"Review link to {label}" : label);
+        ToolTipService.SetToolTip(button, links.Count == 1 ? $"Review link to {label}" : label);
         return button;
     }
 
@@ -40,6 +45,7 @@ internal sealed partial class Workspace
         var inline = new Hyperlink { IsTabStop = true };
         AutomationProperties.SetName(inline, $"Review link {index + 1} to {link.Host}");
         AutomationProperties.SetHelpText(inline, link.Url);
+        ToolTipService.SetToolTip(inline, $"Review link to {link.Host}\n{link.Url}");
         inline.Click += async (_, _) =>
         {
             if (links.Equals(row.Message.WebLinks)) await ReviewLinks(row, body, (inline, index));
@@ -108,6 +114,7 @@ internal sealed partial class Workspace
             var host = Theme.Text(links.Count == 1 ? link.Host : $"{index + 1} of {links.Count}  ·  {link.Host}", Theme.Strong);
             var address = Theme.Text(link.Url);
             host.TextWrapping = address.TextWrapping = TextWrapping.Wrap;
+            address.IsTextSelectionEnabled = true;
             host.FlowDirection = address.FlowDirection = FlowDirection.LeftToRight;
             var status = Theme.Text("", Theme.Secondary);
             status.TextWrapping = TextWrapping.Wrap;

@@ -431,40 +431,83 @@ internal sealed partial class Workspace : Window
 
     private void Welcome()
     {
-        var icon = new Image { Width = 36, Height = 36 };
+        var icon = new Image { Width = 32, Height = 32 };
         AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
-        var name = Theme.Text("Spoke", "TitleTextBlockStyle");
+        var name = Theme.Text("Spoke", Theme.Body);
+        name.FontSize = 22;
+        name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
         name.VerticalAlignment = VerticalAlignment.Center;
-        var brand = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { icon, name } };
+        var brand = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { icon, name } };
+
+        Button WelcomeAction(string label, string glyph, Func<Task> run, bool primary = false, string? detail = null)
+        {
+            var button = Action(label, run);
+            if (primary) button.Style = Theme.Get<Style>("AccentButtonStyle");
+            button.HorizontalAlignment = HorizontalAlignment.Stretch;
+            button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            button.VerticalContentAlignment = VerticalAlignment.Center;
+            button.MinHeight = 52;
+            button.Padding = new(16, 14, 16, 14);
+            button.CornerRadius = new(8);
+            AutomationProperties.SetName(button, label);
+
+            var symbol = Theme.Icon(glyph);
+            var arrow = Theme.Icon("\uE76C");
+            arrow.FontSize = 12;
+            AutomationProperties.SetAccessibilityView(symbol, AccessibilityView.Raw);
+            AutomationProperties.SetAccessibilityView(arrow, AccessibilityView.Raw);
+            var title = new TextBlock
+            {
+                Text = label, TextWrapping = TextWrapping.Wrap,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+            };
+            var copy = Column(4, title);
+            if (detail != null)
+            {
+                var note = Theme.Text(detail, Theme.Secondary);
+                note.TextWrapping = TextWrapping.Wrap;
+                copy.Children.Add(note);
+                AutomationProperties.SetHelpText(button, detail);
+            }
+            var content = new Grid { ColumnSpacing = 12 };
+            content.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            content.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
+            content.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            Place(content, symbol, 0);
+            Place(content, copy, 0, 1);
+            Place(content, arrow, 0, 2);
+            button.Content = content;
+            return button;
+        }
 
         bool google = Accounts.Configured(Provider.Gmail), microsoft = Accounts.Configured(Provider.Graph);
-        var connect = Column(8);
-        if (google) connect.Children.Add(Action("Connect Google", () => SignIn(Provider.Gmail)));
-        if (microsoft) connect.Children.Add(Action("Connect Microsoft", () => SignIn(Provider.Graph)));
-        var email = Action("Connect by email address", ConnectOther);
-        if (!google && !microsoft) email.Style = Theme.Get<Style>("AccentButtonStyle");
-        connect.Children.Add(email);
-        foreach (var button in connect.Children.OfType<Button>())
-        {
-            button.HorizontalAlignment = HorizontalAlignment.Stretch;
-            button.MinHeight = 40;
-        }
+        var connect = Column(10);
+        if (google) connect.Children.Add(WelcomeAction("Connect Google", "\uE77B", () => SignIn(Provider.Gmail), primary: true));
+        if (microsoft) connect.Children.Add(WelcomeAction("Connect Microsoft", "\uE77B", () => SignIn(Provider.Graph), primary: !google));
+        connect.Children.Add(WelcomeAction("Connect by email address", "\uE8F2", ConnectOther, primary: !google && !microsoft));
 
         string availability = (google, microsoft) switch
         {
-            (true, true) => "For IMAP or POP, choose Connect by email address.",
-            (true, false) => "Microsoft sign-in is unavailable in this build. Other mailboxes can use IMAP or POP.",
-            (false, true) => "Google sign-in is unavailable in this build. Other mailboxes can use IMAP or POP.",
-            _ => "Use IMAP or POP. Google and Microsoft sign-in are unavailable in this build."
+            (true, true) => "IMAP or POP: connect by email address.",
+            (true, false) => "Microsoft sign-in is unavailable in this build. Use IMAP or POP for other mailboxes.",
+            (false, true) => "Google sign-in is unavailable in this build. Use IMAP or POP for other mailboxes.",
+            _ => "IMAP or POP. Google and Microsoft sign-in are unavailable in this build."
         };
-        connect.Children.Add(Theme.Text(availability, Theme.Secondary));
-        var sampleButton = Action("Try sample inbox", () => Open(true));
-        var sampleNote = Theme.Text("Fictional mail. Sending is disabled.", Theme.Secondary);
-        sampleNote.VerticalAlignment = VerticalAlignment.Center;
+        var availabilityNote = Theme.Text(availability, Theme.Secondary);
+        availabilityNote.TextWrapping = TextWrapping.Wrap;
+        availabilityNote.Margin = new(2, 2, 2, 0);
+        connect.Children.Add(availabilityNote);
+        var sampleButton = WelcomeAction("Try sample inbox", "\uE8A5", () => Open(true),
+            detail: "Fictional mail. Sending is disabled.");
+        var heading = Theme.Text("Connect a mailbox", Theme.Heading);
+        heading.FontSize = 30;
+        heading.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        heading.TextWrapping = TextWrapping.Wrap;
+        var description = Theme.Text("Mail is kept on this device.", Theme.Secondary);
+        description.FontSize = 14;
+        description.TextWrapping = TextWrapping.Wrap;
         var divider = new Microsoft.UI.Xaml.Shapes.Rectangle { Style = Theme.Get<Style>("LineStyle") };
-        StartPage(Column(20, brand, Column(6, Theme.Text("Connect a mailbox", Theme.Heading),
-            Theme.Text("Spoke reads and organizes mail, keeps a copy on this device and sends messages you write.")),
-            connect, divider, Line(sampleButton, sampleNote), HelpLinks()));
+        StartPage(Column(24, brand, Column(8, heading, description), connect, divider, sampleButton, HelpLinks()));
         _ = ShowMark(icon);
     }
 

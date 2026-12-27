@@ -19,20 +19,13 @@ internal sealed partial class Workspace
     private const string MailboxStyles = """
         <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-          <ResourceDictionary.ThemeDictionaries>
-            <ResourceDictionary x:Key="HighContrast">
-              <SolidColorBrush x:Key="SelectionBrush" Color="{ThemeResource SystemColorWindowColor}" />
-            </ResourceDictionary>
-          </ResourceDictionary.ThemeDictionaries>
           <Style x:Key="Sidebar" TargetType="Grid">
             <Setter Property="Background" Value="{ThemeResource SidebarBrush}" />
           </Style>
           <Style x:Key="MailboxIcon" TargetType="FontIcon">
             <Setter Property="Foreground" Value="{ThemeResource MutedBrush}" />
           </Style>
-          <Style x:Key="Compose" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}">
-            <Setter Property="Foreground" Value="{ThemeResource AccentBrush}" />
-            <Setter Property="Background" Value="{ThemeResource SelectionBrush}" />
+          <Style x:Key="Compose" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
             <Setter Property="CornerRadius" Value="9" />
           </Style>
         </ResourceDictionary>

@@ -85,6 +85,16 @@ public sealed record DraftLine(string Heading, string Time, string Edited, strin
 
 public static class Mailboxes
 {
+    // Compare the names as displayed, across all loaded pages and day headings.
+    public static HashSet<string> SharedNames(IEnumerable<(string Name, string Account)> rows)
+    {
+        var owners = new Dictionary<string, string>();
+        var shared = new HashSet<string>();
+        foreach (var (name, account) in rows)
+            if (!owners.TryAdd(name, account) && owners[name] != account) shared.Add(name);
+        return shared;
+    }
+
     // The shortest part of the addresses that tells the mailboxes apart, by account ID.
     public static Dictionary<string, string> Labels(Account[] accounts)
     {

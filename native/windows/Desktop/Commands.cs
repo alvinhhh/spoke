@@ -61,9 +61,9 @@ internal sealed partial class Workspace
     {
         windowInput++;
         if (dialog != null || closing || !stage.Children.Contains(desk)) return;
-        draftReads.Cancel();
-        if (!e.GetCurrentPoint(root).Properties.IsXButton1Pressed) return;
+        if (e.GetCurrentPoint(root).Properties.PointerUpdateKind != PointerUpdateKind.XButton1Pressed) return;
         if (StepBack() is not Func<Task> run) return;
+        draftReads.Cancel();
         e.Handled = true;
         await Run(run);
     }
@@ -234,28 +234,67 @@ internal sealed partial class Workspace
                 ("Later – choose a time…", "", ChooseFollowUpTime)
             });
         commands.AddRange(Places.Select(p => ("Go to " + p.Name, "", (Func<Task>)(() => Go(p)))));
+        // Match the sidebar label while retaining the existing Reminders command and automation name.
+        commands.AddRange(Places.Where(p => p.Kind == Kind.Reminders)
+            .Select(p => ("Go to Follow-ups", "", (Func<Task>)(() => Go(p)))));
         var filter = Input("Find a command");
-        var choices = new ListView { MaxHeight = 360 };
+        var choices = new ListView { MaxHeight = 360, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.Single };
         AutomationProperties.SetName(choices, "Commands");
         var matches = commands;
+        var form = new ContentDialog
+        {
+            Title = "Commands", Content = Column(8, filter, choices), PrimaryButtonText = "Run",
+            CloseButtonText = "Close", DefaultButton = ContentDialogButton.Primary
+        };
+        Func<Task>? chosen = null;
+        bool CanRun() => choices.SelectedIndex >= 0 && choices.SelectedIndex < matches.Count;
+        void Choose(int index)
+        {
+            if (index < 0 || index >= matches.Count || chosen != null) return;
+            chosen = matches[index].Run;
+            form.Hide();
+        }
         void Filter()
         {
             matches = commands.Where(c => c.Name.Contains(filter.Text.Trim(), StringComparison.CurrentCultureIgnoreCase)).ToList();
             choices.ItemsSource = matches.Select(c => c.Keys.Length > 0 ? $"{c.Name}  ({c.Keys})" : c.Name).ToArray();
-            if (matches.Count > 0) choices.SelectedIndex = 0;
+            choices.SelectedIndex = matches.Count > 0 ? 0 : -1;
+            form.IsPrimaryButtonEnabled = CanRun();
+            if (CanRun()) choices.ScrollIntoView(choices.SelectedItem);
         }
+        choices.SelectionChanged += (_, _) => form.IsPrimaryButtonEnabled = CanRun();
+        choices.ItemClick += (_, e) => Choose(choices.Items.IndexOf(e.ClickedItem));
+        choices.PreviewKeyDown += (_, e) =>
+        {
+            if (Down(VirtualKey.Control) || Down(VirtualKey.Menu) || Down(VirtualKey.Shift)) return;
+            if (e.Key == VirtualKey.Enter)
+            {
+                e.Handled = true;
+                if (!e.KeyStatus.WasKeyDown) Choose(choices.SelectedIndex);
+            }
+            else if (e.Key == VirtualKey.Up && choices.SelectedIndex <= 0)
+                e.Handled = filter.Focus(FocusState.Keyboard);
+        };
+        form.PrimaryButtonClick += (_, e) =>
+        {
+            if (!CanRun()) { e.Cancel = true; return; }
+            chosen = matches[choices.SelectedIndex].Run;
+        };
+        form.Opened += (_, _) => filter.Focus(FocusState.Keyboard);
         filter.TextChanged += (_, _) => Filter();
         Filter();
         Steer(filter, choices);
-        if (await Ask("Commands", Column(8, filter, choices), "Run", "Close") && choices.SelectedIndex >= 0 && choices.SelectedIndex < matches.Count && check())
-            await matches[choices.SelectedIndex].Run();
+        await Show(form);
+        if (chosen != null && check()) await chosen();
     }
 
     // The arrow keys move the selection of a list while the focus stays in the field that filters it.
     private static void Steer(TextBox field, ListView choices) => field.PreviewKeyDown += (_, e) =>
     {
+        if (Down(VirtualKey.Control) || Down(VirtualKey.Menu) || Down(VirtualKey.Shift)) return;
         if (e.Key is not (VirtualKey.Up or VirtualKey.Down) || choices.Items.Count == 0) return;
-        choices.SelectedIndex = Math.Clamp(choices.SelectedIndex + (e.Key == VirtualKey.Up ? -1 : 1), 0, choices.Items.Count - 1);
+        choices.SelectedIndex = choices.SelectedIndex < 0 ? (e.Key == VirtualKey.Up ? choices.Items.Count - 1 : 0) :
+            Math.Clamp(choices.SelectedIndex + (e.Key == VirtualKey.Up ? -1 : 1), 0, choices.Items.Count - 1);
         choices.ScrollIntoView(choices.SelectedItem);
         e.Handled = true;
     };

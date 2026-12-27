@@ -210,7 +210,7 @@ internal sealed partial class Workspace
         var mailbox = compactLabels.GetValueOrDefault(visit.Row.AccountId, Owner(visit.Row.AccountId).Email);
         if (visit.Profile is { } profile)
         {
-            content.Children.Add(ContactIdentity(visit, profile, mailbox));
+            content.Children.Add(ContactIdentity(visit, profile));
         }
         else
         {
@@ -245,18 +245,18 @@ internal sealed partial class Workspace
         contactScroll.Content = content;
     }
 
-    private FrameworkElement ContactIdentity(ContactVisit visit, ContactProfile profile, string mailbox)
+    private FrameworkElement ContactIdentity(ContactVisit visit, ContactProfile profile)
     {
         string name = Flat(profile.Name);
         bool hasName = name.Length > 0 && !name.Equals(profile.Email, StringComparison.OrdinalIgnoreCase);
         var words = (hasName ? name : profile.Email).Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string initial = StringInfo.GetNextTextElement(words[0]);
         if (words.Length > 1) initial += StringInfo.GetNextTextElement(words[^1]);
-        var avatar = new PersonPicture { Initials = initial.ToUpperInvariant(), Width = 48, Height = 48,
+        var avatar = new PersonPicture { Initials = initial.ToUpperInvariant(), Width = 36, Height = 36,
             HorizontalAlignment = HorizontalAlignment.Left };
         AutomationProperties.SetAccessibilityView(avatar, AccessibilityView.Raw);
         var label = Theme.Text(hasName ? name : profile.Email, Theme.Strong);
-        label.FontSize = hasName ? 17 : 14;
+        label.FontSize = hasName ? 15 : 14;
         label.MaxLines = hasName ? 2 : 1;
         label.TextWrapping = hasName ? TextWrapping.WrapWholeWords : TextWrapping.NoWrap;
         label.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -270,12 +270,15 @@ internal sealed partial class Workspace
             identity.Children.Add(address);
         }
         ToolTipService.SetToolTip(identity, hasName ? name + "\n" + profile.Email : profile.Email);
-        var person = Column(10, avatar, identity);
-        person.Margin = new(8, 0, 8, 0);
+        var person = new Grid { ColumnSpacing = 10, Margin = new(8, 0, 8, 0) };
+        person.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        person.ColumnDefinitions.Add(new());
+        Place(person, avatar, 0);
+        Place(person, identity, 0, 1);
         var compose = Action("Compose", () => ComposeContact(visit, profile), quiet: true);
         compose.HorizontalAlignment = compose.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         compose.Padding = new(7, 4, 4, 4);
-        var write = Theme.Text("Write from " + mailbox);
+        var write = Theme.Text("New message");
         write.TextWrapping = TextWrapping.NoWrap;
         write.TextTrimming = TextTrimming.CharacterEllipsis;
         var action = new Grid { ColumnSpacing = 7 };
@@ -285,7 +288,7 @@ internal sealed partial class Workspace
         Place(action, write, 0, 1);
         compose.Content = action;
         Name(compose, "Compose to " + profile.Email, "");
-        string from = "Write from " + Owner(visit.Row.AccountId).Email;
+        string from = "New message from " + Owner(visit.Row.AccountId).Email;
         AutomationProperties.SetHelpText(compose, from);
         ToolTipService.SetToolTip(compose, from + " to " + profile.Email);
         var copy = IconButton("\uE8C8", "Copy email address");

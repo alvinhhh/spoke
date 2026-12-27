@@ -28,7 +28,6 @@ internal static class Theme
               <SolidColorBrush x:Key="MutedBrush" Color="#626D79" />
               <SolidColorBrush x:Key="StarBrush" Color="#AC6800" />
               <SolidColorBrush x:Key="AccentBrush" Color="#12665F" />
-              <SolidColorBrush x:Key="SelectionBrush" Color="#E4F1EF" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="Dark">
               <Color x:Key="SystemAccentColor">#74D4C8</Color>
@@ -44,7 +43,6 @@ internal static class Theme
               <SolidColorBrush x:Key="MutedBrush" Color="#AAB6C3" />
               <SolidColorBrush x:Key="StarBrush" Color="#EEC069" />
               <SolidColorBrush x:Key="AccentBrush" Color="#74D4C8" />
-              <SolidColorBrush x:Key="SelectionBrush" Color="#203F40" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="HighContrast">
               <SolidColorBrush x:Key="CanvasBrush" Color="{ThemeResource SystemColorWindowColor}" />
@@ -52,7 +50,6 @@ internal static class Theme
               <SolidColorBrush x:Key="SidebarBrush" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="MutedBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
               <SolidColorBrush x:Key="AccentBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
-              <SolidColorBrush x:Key="SelectionBrush" Color="{ThemeResource SystemColorHighlightColor}" />
               <SolidColorBrush x:Key="StarBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             </ResourceDictionary>
           </ResourceDictionary.ThemeDictionaries>
@@ -102,32 +99,34 @@ internal static class Theme
             <ResourceDictionary x:Key="Light">
               <Thickness x:Key="RowFocusOuter">2</Thickness>
               <Thickness x:Key="RowFocusInner">0</Thickness>
-              <Thickness x:Key="RowFocusMargin">-2</Thickness>
               <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">False</x:Boolean>
+              <SolidColorBrush x:Key="RowMutedBrush" Color="#596572" />
               <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="#12665F" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#F4F7F9" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="#EBEFF3" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#F2F5F7" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="#E7ECF0" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#E4F1EF" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#DCF3F0" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#D5F5F1" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#DBEDE9" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#D1E6E2" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="Dark">
               <Thickness x:Key="RowFocusOuter">2</Thickness>
               <Thickness x:Key="RowFocusInner">0</Thickness>
-              <Thickness x:Key="RowFocusMargin">-2</Thickness>
               <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">False</x:Boolean>
+              <SolidColorBrush x:Key="RowMutedBrush" Color="#AAB6C3" />
               <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="#74D4C8" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#20272F" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="#29323D" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#203F40" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#234545" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#254B4A" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#212830" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="#2A333D" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#203B3B" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#254342" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#2A4A48" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="HighContrast">
               <Thickness x:Key="RowFocusOuter">2</Thickness>
               <Thickness x:Key="RowFocusInner">1</Thickness>
-              <Thickness x:Key="RowFocusMargin">-3</Thickness>
               <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">True</x:Boolean>
+              <SolidColorBrush x:Key="RowMutedBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+              <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+              <SolidColorBrush x:Key="ListViewItemFocusVisualSecondaryBrush" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="{ThemeResource SystemColorWindowColor}" />
@@ -151,7 +150,7 @@ internal static class Theme
             <Setter Property="VerticalContentAlignment" Value="Center" />
             <Setter Property="FocusVisualPrimaryThickness" Value="{ThemeResource RowFocusOuter}" />
             <Setter Property="FocusVisualSecondaryThickness" Value="{ThemeResource RowFocusInner}" />
-            <Setter Property="FocusVisualMargin" Value="{ThemeResource RowFocusMargin}" />
+            <Setter Property="FocusVisualMargin" Value="0" />
           </Style>
           <Style x:Key="RowTextStyle" TargetType="TextBlock" BasedOn="{StaticResource BodyTextBlockStyle}">
             <Setter Property="Foreground" Value="{ThemeResource InkBrush}" />
@@ -160,6 +159,7 @@ internal static class Theme
             <Setter Property="VerticalAlignment" Value="Center" />
           </Style>
           <Style x:Key="RowNoteStyle" TargetType="TextBlock" BasedOn="{StaticResource SecondaryTextStyle}">
+            <Setter Property="Foreground" Value="{ThemeResource RowMutedBrush}" />
             <Setter Property="FontSize" Value="12" />
             <Setter Property="TextWrapping" Value="NoWrap" />
             <Setter Property="VerticalAlignment" Value="Center" />
@@ -212,7 +212,7 @@ internal static class Theme
               <TextBlock x:Name="From" Grid.Column="1" Margin="0,0,6,0" TextTrimming="CharacterEllipsis" Style="{StaticResource RowTextStyle}" />
               <TextBlock x:Name="Mailbox" Grid.Column="3" TextAlignment="Right"
                          Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
-              <TextBlock x:Name="Subject" TextTrimming="CharacterEllipsis" Grid.Column="2" Style="{StaticResource RowTextStyle}"><Run /><Run FontWeight="Normal" FontSize="13" Foreground="{ThemeResource MutedBrush}" /></TextBlock>
+              <TextBlock x:Name="Subject" TextTrimming="CharacterEllipsis" Grid.Column="2" Style="{StaticResource RowTextStyle}"><Run /><Run FontWeight="Normal" FontSize="13" Foreground="{ThemeResource RowMutedBrush}" /></TextBlock>
               <StackPanel x:Name="End" Grid.Column="4" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
                 <TextBlock x:Name="Marks" Style="{StaticResource RowMarkStyle}" Text="&#xE723;" />
                 <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
@@ -266,7 +266,8 @@ internal static class Theme
               <TextBlock x:Name="From" Grid.Column="1" TextTrimming="CharacterEllipsis" Style="{StaticResource RowTextStyle}" />
               <TextBlock x:Name="Mailbox" Grid.Column="2" TextAlignment="Right"
                          Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
-              <StackPanel x:Name="End" Grid.Column="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+              <!-- A timestamp on its own line still reserves the strip's measured height. -->
+              <StackPanel x:Name="End" Grid.Column="3" MinHeight="18" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
                 <TextBlock x:Name="Marks" Style="{StaticResource RowMarkStyle}" Text="&#xE723;" />
                 <TextBlock x:Name="Star" Style="{StaticResource RowMarkStyle}" Foreground="{ThemeResource StarBrush}" Text="&#xE735;" />
                 <TextBlock x:Name="Time" Style="{StaticResource RowNoteStyle}" TextAlignment="Right" Typography.NumeralAlignment="Tabular" />

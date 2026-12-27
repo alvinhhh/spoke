@@ -18,6 +18,8 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val lostReplies = mutableSetOf<String>()
     /** Fixed answers, by operation. */
     val answers = mutableMapOf<String, JsonElement>()
+    /** Limit each subsequent mutation to this many requested conversations. */
+    val mutationCounts = ArrayDeque<Int>()
 
     val accounts = mutableListOf<Account>()
     val messages = mutableListOf<Message>()
@@ -137,7 +139,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             json(ReplySource(mail[index], newer = mail.lastIndex - index, earlier = index))
         }
         "attachment" -> json(messages.first { it.id == request.text("messageId") }.attachments[request.long("index").toInt()])
-        "mutate" -> mutate(request.keys(), request.getValue("action").jsonObject)
+        "mutate" -> mutate(request.keys(), request.getValue("action").jsonObject, mutationCounts.removeFirstOrNull())
         "snooze" -> {
             val keys = request.keys()
             val before = keys.associateWith { snoozed[it] ?: 0 }
@@ -459,9 +461,12 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         return json(Page(ordered.drop(offset).take(limit), rows.size > offset + limit, incomplete, offline = false, version = history.size + 1L))
     }
 
-    fun mutate(keys: List<ThreadKey>, action: JsonObject): JsonElement {
-        if (keys.isEmpty() || keys.size > 500) throw MailError("invalid")
-        if (keys.any { key -> messages.none { it.key == key } }) throw MailError("unavailable")
+    fun mutate(requested: List<ThreadKey>, action: JsonObject, changedLimit: Int? = null): JsonElement {
+        if (requested.isEmpty() || requested.size > 500) throw MailError("invalid")
+        if (requested.any { key -> messages.none { it.key == key } }) throw MailError("unavailable")
+        // The server accepted the full batch, but some rows may already be archived.
+        val keys = if (changedLimit == null) requested else requested.take(changedLimit)
+        if (keys.isEmpty()) return receipt(keys, 0) {}
         val value = action["value"] == JsonPrimitive(true)
         val before = messages.filter { it.key in keys }
         val after = before.map { mail ->

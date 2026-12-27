@@ -82,10 +82,17 @@ JVM tests need neither a device nor the engine. `FakeEngine` keeps the mail from
   -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.VaultTest
 ```
 
-With the writer build, include `org.spoke.mail.IsolatedWriterTest` in the instrumentation class list. It checks missing and invalid input, process separation and cancellation. Two optional runner arguments enable additional checks in an isolated test installation.
+With the writer build, include both `org.spoke.mail.IsolatedWriterTest` and `org.spoke.mail.SampleSmokeTest` in the instrumentation class list. `IsolatedWriterTest` checks missing and invalid input, process separation and idle cancellation. Model generation, cancellation during inference and the corrected-quote workflow are skipped unless `spokeTestModel=1` is set. With the [exact test model](../../docs/device-model.md#android) at `no_backup/spoke-test.litertlm` in the debug app's private directory, run:
 
-- `spokeTestModel=1` runs real CPU generation, cancellation during inference and a corrected-quote reply against synthetic mail. First put the [exact test model](../../docs/device-model.md#android) at `no_backup/spoke-test.litertlm` in the debug app's private directory. The tests use their own model store and do not overwrite the installed model.
-- `spokeTestDownload=1` on Android 14 or later downloads 331 MiB from Hugging Face, checks the complete digest and verifies that the installation enables neither sample mailbox. It removes its own copy. This test requires network access.
+```sh
+./gradlew -Pspoke.writer=true :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.IsolatedWriterTest,org.spoke.mail.SampleSmokeTest \
+  -Pandroid.testInstrumentationRunnerArguments.spokeTestModel=1
+```
+
+`IsolatedWriterTest.writesAShortEmail` and `cancelEndsARunningGeneration` exercise real CPU generation and cancellation. `SampleSmokeTest.approvedModelWritesAReviewableReplyFromTheCorrectedQuote` uses the real isolated CPU writer against synthetic mail, checks USD 650 replaces USD 800, and checks review and an edited reply without saving or queueing mail. The corrected-quote test uses its own model store and does not overwrite the installed model. These tests read the supplied local model without downloading weights; a missing or incomplete model fails when the flag is enabled.
+
+Separately, `SampleSmokeTest.pinnedModelDownloadDoesNotGrantMailboxAccess` needs `-Pandroid.testInstrumentationRunnerArguments.spokeTestDownload=1` and Android 14 or later. It downloads 331 MiB from Hugging Face, checks the complete digest and verifies that the installation enables neither sample mailbox, then removes its own copy. It requires network access and does not exercise generation. It is skipped by the command above.
 
 By hand, check what these tests cannot see: TalkBack order, scrolling, swipes with haptics, predictive back, the keyboard over the composer, the file picker, and contrast and text size settings. A registered build also needs denial, cancellation, a revoked grant and a reconnect with another account for each provider. Use test mailboxes only.
 

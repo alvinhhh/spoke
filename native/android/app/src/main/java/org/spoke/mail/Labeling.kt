@@ -64,7 +64,8 @@ internal class Labeling(
     private val notify: (Notice) -> Unit,
     /** Runs after mail got or lost labels. */
     private val changed: () -> Unit,
-    private val archived: (Receipt, List<ThreadKey>) -> Unit,
+    private val beginArchive: () -> Long,
+    private val archived: (Long, Receipt, List<ThreadKey>) -> Unit,
 ) {
     companion object { const val RULES = 100 }
 
@@ -185,10 +186,13 @@ internal class Labeling(
     fun confirm() {
         val current = review ?: return
         val chosen = current.chosen
-        if (chosen.isEmpty()) return
+        if (chosen.isEmpty() || busy) return
+        // Reserve the number at confirmation, before another archive can overtake this one.
+        val number = if (current.rule == null) beginArchive() else null
         finish {
             try {
-                if (current.rule != null) label(current.rule, chosen) else archive(current.sender, chosen.map { it.threadId })
+                if (current.rule != null) label(current.rule, chosen)
+                else archive(checkNotNull(number), current.sender, chosen.map { it.threadId })
                 // The rest can only show up now that these are dealt with.
                 if (review === current) { if (current.found?.hasMore == true) find() else review = null }
             } catch (e: MailError) {
@@ -202,8 +206,8 @@ internal class Labeling(
         notify(Notice("${messageCount(chosen.size)} labeled “${rule.label}”", "Undo") { undo(receipt, rule.label) })
         changed()
     }
-    private suspend fun archive(sender: String, threads: List<String>) =
-        archived(organizer.archive(account.id, sender, threads), threads.map { ThreadKey(account.id, it) })
+    private suspend fun archive(number: Long, sender: String, threads: List<String>) =
+        archived(number, organizer.archive(account.id, sender, threads), threads.map { ThreadKey(account.id, it) })
 }
 
 internal fun messageCount(count: Int) = if (count == 1) "1 message" else "$count messages"

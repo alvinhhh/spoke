@@ -132,12 +132,13 @@ class MainActivity : ComponentActivity() {
     val notice = vm.notice
     LaunchedEffect(notice) {
         if (notice == null) return@LaunchedEffect
-        val result = messages.showSnackbar(notice.text, notice.action, duration = when {
+        val result = messages.showSnackbar(NoticeVisuals(notice, when {
             notice === vm.followUpUndo -> SnackbarDuration.Indefinite
             notice.action == null -> SnackbarDuration.Short
             else -> SnackbarDuration.Long
-        })
+        }))
         if (vm.notice !== notice) return@LaunchedEffect
+        if (vm.finishArchiveNotice(notice, result == SnackbarResult.ActionPerformed)) return@LaunchedEffect
         // A follow-up receipt is valid only while its original offer is still showing.
         if (notice !== vm.followUpUndo) vm.notice = null
         if (result == SnackbarResult.ActionPerformed) notice.perform()

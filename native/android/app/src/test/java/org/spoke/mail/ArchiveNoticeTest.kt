@@ -1,0 +1,181 @@
+package org.spoke.mail
+
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.core.app.ActivityScenario
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(application = TestApp::class, qualifiers = "w320dp-h640dp-mdpi")
+class ArchiveNoticeTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private val host get() = (RuntimeEnvironment.getApplication() as TestApp).host
+    private val fake get() = host.fake
+    private lateinit var activity: ActivityScenario<MainActivity>
+    private lateinit var vm: Mailbox
+    private val quote = ThreadKey("work", "quote")
+    private val weekend = ThreadKey("personal", "weekend")
+
+    private fun start(sample: Boolean = true, preview: InboxPreview = InboxPreview.One, prepare: () -> Unit = {}) {
+        fake.install(sample)
+        host.settings = Settings(sample = sample, preview = preview)
+        prepare()
+        activity = ActivityScenario.launch(MainActivity::class.java)
+        rule.waitForIdle()
+        activity.onActivity { vm = ViewModelProvider(it)[Shell::class.java].mailbox!! }
+    }
+
+    @After fun stop() {
+        if (::activity.isInitialized) activity.close()
+        RuntimeEnvironment.setFontScale(1f)
+    }
+
+    private fun archive(key: ThreadKey) {
+        rule.runOnIdle { vm.act(Target.One(key), Mutation.archive) }
+        rule.waitForIdle()
+    }
+    private fun undo(text: String) = rule.onNode(hasText("Undo") and hasContentDescription("Undo: $text") and hasClickAction())
+    private fun notice(): String = rule.runOnIdle { vm.notice!!.text }
+
+    @Test fun adjacentArchivesKeepBothNamedUndoActionsReachableAtLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        start(prepare = {
+            fake.messages.replaceAll { message ->
+                if (message.threadId == weekend.threadId) message.copy(subject = "Studio arrangements ".repeat(20)) else message
+            }
+        })
+        archive(quote)
+        val first = notice()
+        assertEquals("Archived · #1: Revised quote for the print run", first)
+        rule.onNodeWithText(first).assertIsDisplayed()
+        val staleClick = undo(first).fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+
+        archive(weekend)
+        assertEquals(first, notice())
+        undo(first).performTouchInput { click() }
+        rule.waitForIdle()
+        assertEquals(1, fake.operations("undo").size)
+        assertTrue(fake.thread(quote).all { it.folder == "inbox" })
+        assertTrue(fake.thread(weekend).all { it.folder == "archive" })
+        val latest = notice()
+        assertNotEquals(first, latest)
+        assertTrue(latest.startsWith("Archived · #2: Studio arrangements"))
+        assertTrue(latest.length <= "Archived · #2: ".length + 40)
+        rule.onNodeWithText(latest).assertIsDisplayed()
+        val button = undo(latest).assertIsDisplayed()
+        val bounds = button.getBoundsInRoot()
+        val root = rule.onRoot().getBoundsInRoot()
+        assertTrue(bounds.left >= root.left && bounds.right <= root.right)
+        assertTrue(bounds.top >= root.top && bounds.bottom <= root.bottom)
+        assertTrue(bounds.right - bounds.left >= 48.dp && bounds.bottom - bounds.top >= 48.dp)
+
+        // An outgoing snackbar's captured action cannot restore the newly offered receipt.
+        rule.runOnIdle { staleClick() }
+        rule.waitForIdle()
+        assertEquals(1, fake.operations("undo").size)
+        button.performTouchInput { click() }
+        rule.waitForIdle()
+        assertEquals(2, fake.operations("undo").size)
+        assertTrue(fake.thread(quote).all { it.folder == "inbox" })
+        assertTrue(fake.thread(weekend).all { it.folder == "inbox" })
+    }
+
+    @Test fun repeatedSendersUseTheSubjectAndNeverIncludeMessageBody() {
+        start(prepare = {
+            fake.messages.replaceAll { it.copy(senderName = "Same sender", body = "Private body marker") }
+        })
+        archive(quote)
+        val text = notice()
+        assertEquals("Archived · #1: Revised quote for the print run", text)
+        assertFalse(text.contains("Private body marker"))
+        undo(text).assertIsDisplayed()
+    }
+
+    @Test fun connectedMailKeepsItsNoticeAndAccessibleActionGeneric() {
+        start(sample = false)
+        checkPrivateOffers()
+    }
+
+    @Test fun disabledPreviewsKeepSampleConversationDetailsOutOfTheNoticeAndAction() {
+        start(preview = InboxPreview.None)
+        checkPrivateOffers()
+    }
+
+    private fun checkPrivateOffers() {
+        archive(quote)
+        archive(weekend)
+        assertEquals("Archived · #1", notice())
+        undo("Archived · #1").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertTrue(fake.thread(quote).all { it.folder == "inbox" })
+        assertTrue(fake.thread(weekend).all { it.folder == "archive" })
+        assertEquals("Archived · #2", notice())
+        undo("Archived · #2").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(2, fake.operations("undo").size)
+        assertTrue(fake.thread(weekend).all { it.folder == "inbox" })
+    }
+
+    @Test fun disablingPreviewsRedactsTheCurrentAndQueuedOffersWithoutChangingTheirReceipts() {
+        start()
+        archive(quote)
+        val named = notice()
+        val staleClick = undo(named).fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        archive(weekend)
+        rule.runOnIdle { vm.change(vm.settings.copy(preview = InboxPreview.None)) }
+        rule.waitForIdle()
+        assertEquals("Archived · #1", notice())
+        rule.onNodeWithText(named).assertDoesNotExist()
+        rule.runOnIdle { staleClick() }
+        rule.waitForIdle()
+        assertTrue(fake.operations("undo").isEmpty())
+        undo("Archived · #1").performClick()
+        rule.waitForIdle()
+        assertEquals("Archived · #2", notice())
+        undo("Archived · #2").assertIsDisplayed()
+        assertTrue(fake.thread(quote).all { it.folder == "inbox" })
+        assertTrue(fake.thread(weekend).all { it.folder == "archive" })
+    }
+
+    @Test fun groupedArchivesHaveDistinctOffersAndRestoreOnlyTheirOwnKeys() {
+        start()
+        fun archivePair(): Set<ThreadKey> {
+            val keys = rule.runOnIdle { vm.page!!.rows.take(2).map { it.key }.toSet() }
+            assertEquals(2, keys.size)
+            rule.runOnIdle {
+                keys.forEach(vm::toggle)
+                vm.act(Target.Selection, Mutation.archive)
+            }
+            rule.waitForIdle()
+            return keys
+        }
+        val firstKeys = archivePair()
+        val first = notice()
+        assertEquals("2 threads archived · #1", first)
+        val latestKeys = archivePair()
+        assertEquals(first, notice())
+        undo(first).performClick()
+        rule.waitForIdle()
+        assertTrue(firstKeys.all { key -> fake.thread(key).all { it.folder == "inbox" } })
+        assertTrue(latestKeys.all { key -> fake.thread(key).all { it.folder == "archive" } })
+        val latest = notice()
+        assertEquals("2 threads archived · #2", latest)
+        undo(latest).performClick()
+        rule.waitForIdle()
+        assertTrue(firstKeys.all { key -> fake.thread(key).all { it.folder == "inbox" } })
+        assertTrue(latestKeys.all { key -> fake.thread(key).all { it.folder == "inbox" } })
+        assertEquals(2, fake.operations("undo").size)
+    }
+}

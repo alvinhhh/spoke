@@ -129,7 +129,7 @@ class OrganizationScreenTest {
         tap("Archive"); rule.onAllNodes(hasText("Archive") and hasClickAction()).onLast().performClick()
         assertEquals("archive", fake.messages.first { it.id == "old1" }.folder)
         assertEquals("inbox", fake.messages.first { it.id == "old2" }.folder)
-        shown("Archived"); tap("Undo")
+        shown("Archived · #1"); tap("Undo")
         assertEquals("inbox", fake.messages.first { it.id == "old1" }.folder)
     }
 

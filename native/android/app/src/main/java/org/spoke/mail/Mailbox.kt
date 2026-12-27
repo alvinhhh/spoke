@@ -176,7 +176,15 @@ internal class Mailbox(
     val labels by derivedStateOf { accountLabels(this.accounts) }
     var place by mutableStateOf(Place.Mail); private set
     private var beneath = Place.Mail
-    var notice by mutableStateOf<Notice?>(null)
+    private var otherNotice by mutableStateOf<Notice?>(null)
+    private val archiveNotices = ArchiveNotices { notice === it }
+    var notice: Notice?
+        get() = otherNotice ?: archiveNotices.current
+        set(value) {
+            if (value != null || otherNotice != null) otherNotice = value
+            else archiveNotices.current?.let(archiveNotices::dismiss)
+        }
+    fun finishArchiveNotice(shown: Notice, performed: Boolean) = archiveNotices.finish(shown, performed)
     /** An error code for a local problem that is not tied to one account. */
     var problem by mutableStateOf<String?>(null); private set
     val pairing by lazy { PairingSetup(host, engine.pairing, scope) { accounts } }
@@ -553,6 +561,7 @@ internal class Mailbox(
         val moves = action.kind in setOf("archive", "trash", "move")
         perform(target, one, many, hides = moves && action.folder != Folder.inbox.name,
             closes = moves || (action.kind == "read" && action.value == false),
+            archive = action.kind == "archive",
             preview = { row -> when (action.kind) {
                 "read" -> row.copy(unread = action.value == false)
                 "star" -> row.copy(starred = action.value == true)
@@ -574,10 +583,26 @@ internal class Mailbox(
         })
     }
 
-    private fun perform(target: Target, one: String, many: String, hides: Boolean, closes: Boolean,
+    private fun canNameArchive(key: ThreadKey?) = key != null && sample &&
+        settings.preview != InboxPreview.None && account(key.accountId)?.sample == true
+
+    /** Read only the affected conversation's text before its optimistic removal. */
+    private fun archiveName(key: ThreadKey): String? {
+        if (!canNameArchive(key)) return null
+        val row = page?.rows?.firstOrNull { it.key == key }
+        val message = if (row != null) null else messages.lastOrNull { it.accountId == key.accountId && it.threadId == key.threadId }
+        val text = row?.let { it.subject.ifBlank { it.listSender } } ?: message?.let { it.subject.ifBlank { it.sender } } ?: return null
+        val bounded = text.take(256).replace(Regex("[\\s\\p{Cc}\\p{Cf}]+"), " ").trim()
+        return bounded.takeIf { it.isNotBlank() }?.let { if (it.length <= 40) it else it.take(39) + "…" }
+    }
+
+    private fun perform(target: Target, one: String, many: String, hides: Boolean, closes: Boolean, archive: Boolean = false,
                         preview: (Row) -> Row = { it }, run: suspend (List<ThreadKey>) -> Receipt) {
         val keys = keys(target)
         if (keys.isEmpty()) { notice = Notice("The selected mail is no longer in this list."); return }
+        val number = if (archive) archiveNotices.submit() else null
+        val namedKey = keys.singleOrNull()?.takeIf { archive }
+        val name = namedKey?.let(::archiveName)
         if (target == Target.Selection) selected = null
         if (closes && opened in keys) closeThread()
         // A read started before this edit must not undo its preview.
@@ -596,7 +621,12 @@ internal class Mailbox(
             finally {
                 val done = receipts.filter { it.changed > 0 }
                 val count = done.sumOf { it.changed }
-                if (count > 0) notice = Notice(if (count == 1) one else "$count threads $many", "Undo") { undo(done) }
+                if (count > 0) {
+                    if (number != null) {
+                        archiveNotices.complete(number, count,
+                            name = name.takeIf { count == keys.size }, eligible = { canNameArchive(namedKey) }) { undo(done) }
+                    } else notice = Notice(if (count == 1) one else "$count threads $many", "Undo") { undo(done) }
+                }
                 pendingEdits--
                 if (pendingEdits == 0) reload()
                 if (opened in keys) loadThread()
@@ -932,9 +962,10 @@ internal class Mailbox(
         val account = account(accountId) ?: return
         val thread = opened?.takeIf { it.accountId == accountId && place != Place.Settings }
         cancelThreadDraft()
-        labeling = Labeling(organizer, scope, account, thread, { notice = it }, { reload(); loadThread() }) { receipt, keys ->
+        labeling = Labeling(organizer, scope, account, thread, { notice = it }, { reload(); loadThread() },
+            archiveNotices::submit) { number, receipt, keys ->
             if (opened in keys) closeThread()
-            if (receipt.changed > 0) notice = Notice(if (receipt.changed == 1) "Archived" else "${receipt.changed} threads archived", "Undo") { undo(listOf(receipt)) }
+            archiveNotices.complete(number, receipt.changed) { undo(listOf(receipt)) }
             reload(); records.refresh()
         }
     }

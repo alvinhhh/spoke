@@ -35,6 +35,7 @@ internal sealed partial class Workspace
     private ThreadKey? replyAllThread;
     private AppBarButton[] conversation = [], single = [];
     private Entry? shown;
+    private bool ReaderMatchesSelection => shown != null && list.SelectedItems.Count == 1 && Selected?.Key == shown.Key;
     private DateTime readerDate = DateTime.Today;
 
     private void BuildReader()
@@ -165,6 +166,7 @@ internal sealed partial class Workspace
 
     private void UpdateCommands()
     {
+        RefreshQuickActions();
         RefreshVisibleContext();
         var targets = Targets;
         var rows = targets.Where(r => r.Thread != null).ToArray();
@@ -196,7 +198,9 @@ internal sealed partial class Workspace
     private async Task OpenEntry(Entry row)
     {
         LeaveConfirmation();
-        bool open = composer is Editing editing ? row.Source is DraftRow && editing.Session.Current.Id == row.Key.Id : panes && shown?.Key == row.Key;
+        bool open = composer is Editing editing
+            ? row.Source is DraftRow && (editing.Session.Current.AccountId, editing.Session.Current.Id) == row.Key
+            : panes && ReaderMatchesSelection && shown?.Key == row.Key;
         if (!open)
         {
             if (list.SelectedItems.Count != 1 || !ReferenceEquals(Selected, row))
@@ -236,6 +240,17 @@ internal sealed partial class Workspace
         }
     }
 
+    private void ClearReader()
+    {
+        shown = null;
+        replyAllThread = null;
+        readerFollowUps = null;
+        followUpReads.Cancel();
+        draftReads.Cancel();
+        reader.Children.Clear();
+        reading.ClearValue(AutomationProperties.NameProperty);
+    }
+
     // False means that an unsaved draft stays open instead, or that a later row took over.
     private async Task<bool> Read(Entry? entry, bool deferStart = false)
     {
@@ -248,10 +263,11 @@ internal sealed partial class Workspace
         Task<Message[]>? opening = null;
         try
         {
-            // Start the local read before dismantling the old XAML tree. Drafts
-            // and outgoing rows have their own loaders, as does multi-selection.
+            // The selection count is a summary, never an open copy of the first row.
             int selected = list.SelectedItems.Count;
-            if ((!panes || selected <= 1) && entry is { Thread: ThreadKey requested, Source: not (DraftRow or Outgoing) })
+            if (panes && selected > 1) entry = null;
+            // Start the local read before dismantling the old XAML tree.
+            if (entry is { Thread: ThreadKey requested, Source: not (DraftRow or Outgoing) })
                 opening = Messages(requested, source.Token);
 
             // A refresh keeps what is unfolded. Coming back from the list is a new visit and starts at the newest message, or at
@@ -261,19 +277,14 @@ internal sealed partial class Workspace
             bool same = entry != null && shown != null && entry.Key == shown.Key && (panes || detail) &&
                 (entry.Thread == null || reader.Children.FirstOrDefault() is StackPanel { Tag: ReaderHeading heading } &&
                     heading.Thread == entry.Thread);
+            if (same) followUpReads.Cancel();
+            else ClearReader();
             shown = entry;
-            followUpReads.Cancel();
-            if (!same)
-            {
-                readerFollowUps = null;
-                draftReads.Cancel();
-                reader.Children.Clear();
-            }
             if (panes || detail) UpdateCommands();
-            if (entry == null || (panes && selected > 1))
+            if (entry == null)
             {
-                reader.Children.Clear();
                 reader.Children.Add(Theme.Text(selected > 1 ? $"{selected} selected" : "Nothing selected", Theme.Secondary));
+                return false;
             }
             else if (entry.Source is DraftRow row)
                 await Edit(await mail.OpenDraft(row.AccountId, row.Id, Seen(row.AccountId, row.Id, row.Revision), source.Token), source: source);

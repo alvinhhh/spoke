@@ -377,9 +377,17 @@ internal sealed partial class Workspace
         pane.Visibility = Shown(room);
         Relabel(pane, look.ReadingPane ? "Hide reading pane" : "Show reading pane");
         panes = look.ReadingPane && room;
+        // A full-page message can outlive its list row. Drop it before split
+        // view exposes commands for the replacement, even if Load fails.
+        if (!before && panes && composer == null && !ReaderMatchesSelection)
+        {
+            detail = false;
+            threads.Cancel();
+            ClearReader();
+        }
+        // Only a single selected message can follow focus into a full page.
+        if (before && !panes) detail = composer != null || (ReaderMatchesSelection && HasFocus(readerPane));
         ArrangeSidebars(width, scale);
-        // The window became too narrow for both. Keep the side that is in use.
-        if (before && !panes) detail = composer != null || (shown != null && HasFocus(readerPane));
         // In single-pane mode both pages occupy the same column. Opening
         // and closing a message only needs to swap their visibility.
         Grid.SetColumn(readerPane, panes ? 2 : 0);

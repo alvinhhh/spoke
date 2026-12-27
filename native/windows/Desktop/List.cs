@@ -85,7 +85,8 @@ internal sealed partial class Workspace
         HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
         Margin = new(-13, -5, -5, -5), IsTabStop = false, AllowFocusOnInteraction = false
     };
-    private (ListViewItem Item, Grid Cell, Grid Slot, UIElement End, Entry Row)? hover;
+    private sealed record HoverActions(ListViewItem Item, Grid Cell, Grid Slot, UIElement End, Entry Row, Entry Target);
+    private HoverActions? hover;
     private DateTime today = DateTime.Today;
     private DataTemplate matchTemplate = null!;
     private bool rebuilding;
@@ -99,6 +100,13 @@ internal sealed partial class Workspace
     // Ctrl and the arrow keys can move the keyboard focus away from the selection.
     private Entry? FocusedRow => root.XamlRoot != null && FocusManager.GetFocusedElement(root.XamlRoot) is ListViewItem item
         ? list.ItemFromContainer(item) as Entry : null;
+
+    // A thread fetch can be newer than its list row. A new page replaces
+    // the source object, so it takes precedence again.
+    private Entry CurrentFlags(Entry row) =>
+        shown is { Thread: not null } read && row.Key == read.Key && row.Thread == read.Thread &&
+        ReferenceEquals(row.Source, read.Source) ? read : row;
+
     // What a command acts on: the open message, or the rows selected in the list.
     private Entry[] Targets
     {
@@ -106,10 +114,7 @@ internal sealed partial class Workspace
         {
             if (!panes && detail) return shown is Entry open ? [open] : [];
             var rows = list.SelectedItems.OfType<Entry>().ToArray();
-            // A thread fetch can be newer than its list row. A new list page
-            // replaces the source object, so it takes precedence again.
-            if (panes && rows is [var row] && shown is { Thread: not null } read &&
-                row.Key == read.Key && ReferenceEquals(row.Source, read.Source)) rows[0] = read;
+            if (panes && rows is [var row]) rows[0] = CurrentFlags(row);
             return rows;
         }
     }
@@ -174,10 +179,10 @@ internal sealed partial class Workspace
         UseLayout(InboxLayout.SingleLine);
 
         AutomationProperties.SetName(quickSelect, "Select conversation");
-        quickStar = Quick("\uE734", "Star", "S", ToggleStar);
-        quickRead = Quick("\uE8C3", "Mark as read", "U", ToggleRead);
-        quickTrash = Quick("\uE74D", "Move to trash", "Delete", Trash);
-        foreach (var button in new[] { Quick("\uE7B8", "Archive", "E", Archive), quickStar, quickRead, quickTrash })
+        quickStar = Quick("\uE734", "Star", ToggleStar);
+        quickRead = Quick("\uE8C3", "Mark as read", ToggleRead);
+        quickTrash = Quick("\uE74D", "Move to trash", Trash);
+        foreach (var button in new[] { Quick("\uE7B8", "Archive", Archive), quickStar, quickRead, quickTrash })
             strip.Children.Add(button);
 
         list.ContainerContentChanging += (_, e) =>
@@ -492,7 +497,7 @@ internal sealed partial class Workspace
                 Return();
             UpdateCommands();
             if (composer != null) return true;
-            if (panes ? reread || Selected?.Key != shown?.Key || list.SelectedItems.Count > 1 : detail && reread && shown != null)
+            if (panes ? reread || !ReaderMatchesSelection : detail && reread && shown != null)
                 await Read(panes ? Selected : shown);
             return Current();
         }
@@ -1011,30 +1016,63 @@ internal sealed partial class Workspace
             if (list.ContainerFromItem(row) is ListViewItem item) Fill(item, row);
     }
 
-    private Button Quick(string glyph, string name, string keys, Func<Entry[], Task> run)
+    private Button Quick(string glyph, string name, Func<Entry[], Task> run)
     {
-        var button = IconButton(glyph, name, keys);
+        // Keyboard shortcuts act on the selection, so omit them from row-only tooltips.
+        var button = IconButton(glyph, name);
         button.MinWidth = button.MinHeight = 0;
         button.Padding = new(0);
         ((FontIcon)button.Content).FontSize = 14;
-        // The row keeps the keyboard focus. Its own keys and menu do the same, so Tab need not stop at buttons that come and go.
+        // The row keeps the keyboard focus.
         (button.Width, button.Height, button.IsTabStop, button.AllowFocusOnInteraction) = (32, 28, false, false);
+        // The same buttons move between rows. A press must not follow the strip
+        // to a different conversation or a new action while the pointer is down.
+        HoverActions? pressed = null;
+        button.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => pressed = hover), true);
+        button.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => pressed = null), true);
         button.Click += async (_, _) =>
         {
-            if (hover is not { } current || !ReferenceEquals(list.ItemFromContainer(current.Item), current.Row)) return;
-            var row = current.Row;
-            // A row inside a larger selection stands for all of it.
-            var rows = list.SelectedItems.Contains(row) ? list.SelectedItems.OfType<Entry>().ToArray() : [row];
-            await Run(() => run(rows));
+            var expected = pressed ?? hover;
+            pressed = null;
+            if (QuickRows(expected) is { Length: 1 } rows) await Run(() => run(rows));
         };
         return button;
+    }
+
+    private Entry[] QuickRows(HoverActions? expected)
+    {
+        RefreshQuickActions();
+        if (hover is not { } current || !ReferenceEquals(current, expected) ||
+            !ReferenceEquals(current.Item.ContentTemplateRoot, current.Cell) ||
+            !ReferenceEquals(list.ItemFromContainer(current.Item), current.Row) ||
+            !MailShown || listPane.Visibility != Visibility.Visible || !results.Matches(mail, accounts, AccountId, Query) ||
+            !Scope.Any(account => account.Id == current.Row.Key.Account) ||
+            !Rows.Any(row => ReferenceEquals(row, current.Row))) return [];
+        return [current.Target];
+    }
+
+    private void RefreshQuickActions()
+    {
+        if (hover is not { } current) return;
+        var target = CurrentFlags(current.Row);
+        if (target.Starred == current.Target.Starred && target.Unread == current.Target.Unread) return;
+        hover = current with { Target = target };
+        LabelQuickActions(target);
+    }
+
+    private void LabelQuickActions(Entry target)
+    {
+        Name(quickStar, StarLabel([target]), "");
+        ((FontIcon)quickStar.Content).Glyph = target.Starred ? "\uE735" : "\uE734";
+        Name(quickRead, ReadLabel([target]), "");
     }
 
     // Touch has no hover. A long press opens the same actions as a menu.
     private void Hover(object sender, PointerRoutedEventArgs e)
     {
-        if (e.Pointer.PointerDeviceType != PointerDeviceType.Touch && !e.Pointer.IsInContact && !Equals(hover?.Item, sender))
-            Reveal(sender as ListViewItem);
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Touch || e.Pointer.IsInContact) return;
+        if (Equals(hover?.Item, sender)) RefreshQuickActions();
+        else Reveal(sender as ListViewItem);
     }
 
     private void Unhover(object sender, PointerRoutedEventArgs e)
@@ -1046,7 +1084,7 @@ internal sealed partial class Workspace
     // visible when deciding which conversation to archive or trash.
     private void Reveal(ListViewItem? item)
     {
-        if (hover is (var oldItem, var previous, var slot, var end, var oldRow))
+        if (hover is (var oldItem, var previous, var slot, var end, var oldRow, _))
         {
             hover = null;
             previous.Children.Remove(quickSelect);
@@ -1058,10 +1096,8 @@ internal sealed partial class Workspace
                 UpdateMailbox(oldItem, oldRow);
         }
         if (item?.ContentTemplateRoot is not Grid cell || list.ItemFromContainer(item) is not Entry { Source: Row { FollowUp: null } } row) return;
-        Name(quickStar, row.Starred ? "Remove star" : "Star", "S");
-        ((FontIcon)quickStar.Content).Glyph = row.Starred ? "\uE735" : "\uE734";
-        Name(quickRead, row.Unread ? "Mark as read" : "Mark as unread", "U");
-        var next = (Item: item, Cell: cell, Slot: (Grid)cell.FindName("Slot"), End: (UIElement)cell.FindName("End"), Row: row);
+        var next = new HoverActions(item, cell, (Grid)cell.FindName("Slot"), (UIElement)cell.FindName("End"), row, CurrentFlags(row));
+        LabelQuickActions(next.Target);
         // The list owns selection, including changes made through the checkbox.
         quickSelect.SetBinding(CheckBox.IsCheckedProperty, new Binding
         {

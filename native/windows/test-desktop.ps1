@@ -38,6 +38,20 @@ if ($ScreenshotFolder) {
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -LiteralPath (Join-Path $PSScriptRoot 'TestDesktop.cs') -ReferencedAssemblies System.Drawing
+# UI Automation reports physical pixels. Check both the foreground window and the target under the pointer.
+Add-Type -Name InboxPointer -Namespace SpokeTest -ReferencedAssemblies System.Drawing -MemberDefinition @'
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPhysicalPoint(System.Drawing.Point point);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] private static extern bool SetPhysicalCursorPos(int x, int y);
+
+    public static bool Move(IntPtr window, int x, int y) {
+        const uint GA_ROOT = 2;
+        return window != IntPtr.Zero &&
+            GetAncestor(WindowFromPhysicalPoint(new System.Drawing.Point(x, y)), GA_ROOT) == window &&
+            GetForegroundWindow() == window && SetPhysicalCursorPos(x, y);
+    }
+'@
 
 # ---- Steps
 
@@ -211,6 +225,65 @@ function Switch-InboxMailbox([string] $Current, [string] $Target) {
     }
 }
 
+function Assert-InboxHover([switch] $Dismissed) {
+    # Unlike Maya, Sam appears in only one mailbox. The row name always includes
+    # the address, so check the visible account label inside the row separately.
+    $scope = [System.Windows.Automation.TreeScope]::Descendants
+    $items = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)
+    $pointer = @{ moves = 0 }
+    $what = if ($Dismissed) { 'J to dismiss the layout row tools and mailbox' } else { 'the mailbox and hover tools on the unselected layout row' }
+    Wait-Until $what $StepSeconds {
+        try {
+            $handle = $script:app.MainWindowHandle
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+            if ($window.Current.ProcessId -ne $script:app.Id) { return $false }
+            foreach ($item in $window.FindAll($scope, $items)) {
+                $info = $item.Current
+                if ($info.IsOffscreen -or -not $info.IsEnabled -or $info.ProcessId -ne $script:app.Id -or
+                    $info.Name -notlike '*Sam Rivera, Page layouts for review*' -or
+                    $info.Name -notmatch ', Mailbox alex@(northwind|harbor)\.example(,|$)') { continue }
+                $mailbox = if ($Matches[1] -eq 'northwind') { 'Work' } else { 'Personal' }
+                $selection = $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+                if ($selection.Current.IsSelected) { throw 'Hover selected the layout proof.' }
+                $bounds = $info.BoundingRectangle
+                if ($bounds.Width -le 0 -or $bounds.Height -le 0) { return $false }
+
+                $labels = @()
+                $tools = @()
+                foreach ($child in $item.FindAll($scope, [System.Windows.Automation.Condition]::TrueCondition)) {
+                    $part = $child.Current
+                    $rect = $part.BoundingRectangle
+                    if ($part.IsOffscreen -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+                    if ($part.ControlType -eq [System.Windows.Automation.ControlType]::Text -and $part.Name -in 'Work','Personal') {
+                        $labels += $part.Name
+                    }
+                    if ($part.ControlType -in [System.Windows.Automation.ControlType]::Button,[System.Windows.Automation.ControlType]::CheckBox) {
+                        $tools += $part.Name
+                    }
+                }
+                if ($Dismissed) {
+                    $select = [System.Windows.Automation.PropertyCondition]::new(
+                        [System.Windows.Automation.AutomationElement]::NameProperty, 'Select conversation')
+                    return $tools.Count -eq 0 -and $labels.Count -eq 0 -and -not $window.FindFirst($scope, $select)
+                }
+                if (-not ($script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote))) { return $false }
+                # Narrow rows omit Star and Trash. Archive and the read toggle are always available.
+                if ($pointer.moves -gt 0 -and $labels.Count -eq 1 -and $labels[0] -eq $mailbox -and
+                    $tools -contains 'Select conversation' -and $tools -contains 'Archive' -and
+                    ($tools -contains 'Mark as read' -or $tools -contains 'Mark as unread')) { return $true }
+
+                # Retry inside the row if the cursor already occupied the first point.
+                if ($pointer.moves -ge 2 -or [System.Windows.Forms.Control]::MouseButtons -ne [System.Windows.Forms.MouseButtons]::None) { return $false }
+                $x = $bounds.Left + $bounds.Width / (2 + $pointer.moves)
+                if ([SpokeTest.InboxPointer]::Move($handle, $x, ($bounds.Top + $bounds.Height / 2))) { $pointer.moves++ }
+                return $false
+            }
+            return $false
+        } catch [System.Windows.Automation.ElementNotAvailableException] { return $false }
+    }
+}
+
 function Test-InboxSidebars {
     Wait-Until 'the mailbox sidebar beside the inbox' $StepSeconds {
         $script:ui.Shows($button, 'Hide mailbox sidebar') -and $script:ui.Absent($button, 'Show mailbox sidebar') -and
@@ -248,10 +321,13 @@ function Test-InboxSidebars {
     Send-SpokeKeys '^.' -OnRow $quote
     Assert-ContactHistory
 
+    Assert-InboxHover
     Send-SpokeKeys 'j' -OnRow $quote
     Wait-Until 'J to select and focus the personal message' $StepSeconds {
         $script:ui.RowSelected($weekend) -and $script:ui.FocusedQuote($false, $weekend)
     }
+    Assert-InboxHover -Dismissed
+    Write-Output 'Passed: hovering the layout proof showed its mailbox and tools without moving selection. J dismissed them.'
     Assert-ContactHistory -Personal
     Send-SpokeKeys 'k' -OnRow $weekend
     Assert-ContactHistory

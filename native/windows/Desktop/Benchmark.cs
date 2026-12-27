@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Win32;
@@ -266,6 +267,7 @@ internal sealed partial class Workspace
                 {
                     await CheckSearchPosition();
                     CheckMenuSelection();
+                    CheckQuickActions();
                     await CheckReaderCommands();
                 }
             }
@@ -376,6 +378,62 @@ internal sealed partial class Workspace
             await app.mail.Undo(star.ReceiptId);
         }
 
+        // A row button must keep its own account and flags even inside a
+        // combined inbox selection. Simulate a thread refresh during a press.
+        private void CheckQuickActions()
+        {
+            var row = app.Rows.First();
+            var other = app.Rows.First(r => r.Key.Account != row.Key.Account);
+            var selection = app.Selected;
+            if (app.list.ContainerFromItem(row) is not ListViewItem item ||
+                app.list.ContainerFromItem(app.Rows.ElementAt(1)) is not ListViewItem neighbor)
+                throw new BenchmarkStop("Expected two visible inbox rows.");
+            var previous = app.shown;
+            app.Quietly(() =>
+            {
+                app.Choose(row);
+                app.list.SelectedItems.Add(other);
+            });
+            try
+            {
+                app.shown = row with { Starred = false, Unread = true };
+                app.Reveal(item);
+                var pressed = app.hover;
+                if (app.QuickRows(pressed) is not [{ Starred: false, Unread: true }] ||
+                    AutomationProperties.GetName(app.quickStar) != "Star" ||
+                    AutomationProperties.GetName(app.quickRead) != "Mark as read")
+                    throw new BenchmarkStop("Row actions missed the latest conversation flags.");
+
+                app.shown = row with { Starred = true, Unread = false };
+                if (app.QuickRows(pressed).Length != 0 ||
+                    app.QuickRows(app.hover) is not [var target] || target.Thread != row.Thread ||
+                    !target.Starred || target.Unread || AutomationProperties.GetName(app.quickStar) != "Remove star" ||
+                    AutomationProperties.GetName(app.quickRead) != "Mark as unread" ||
+                    app.Targets.Length != 2 || !app.Targets.Contains(other))
+                    throw new BenchmarkStop("A row action changed direction or followed the selection.");
+
+                pressed = app.hover;
+                var scope = app.chosen;
+                try
+                {
+                    app.chosen = other.Key.Account;
+                    if (app.QuickRows(pressed).Length != 0)
+                        throw new BenchmarkStop("A row action survived a mailbox switch.");
+                }
+                finally { app.chosen = scope; }
+
+                app.Reveal(neighbor);
+                if (app.QuickRows(pressed).Length != 0 || app.QuickRows(app.hover).Length != 1)
+                    throw new BenchmarkStop("A press followed the buttons to another conversation.");
+            }
+            finally
+            {
+                app.Reveal(null);
+                app.shown = previous;
+                app.Quietly(() => app.Choose(selection ?? row));
+            }
+        }
+
         // A sync can replace the selection while the person is choosing
         // a snooze time. Exercise the same guard the menus and chooser use.
         private void CheckMenuSelection()
@@ -438,9 +496,12 @@ internal sealed partial class Workspace
             if (app.FocusedRow?.Key != key) throw new BenchmarkStop("The row did not take the focus.");
             var calls = await Measure("thread." + BenchmarkFixture.Conversations[ordinal], key.Item2,
                 () => Reading(key, BenchmarkFixture.Lengths[ordinal]), Beside(app.list, app.list.ActualHeight), t => screen.Press(t, VirtualKey.Enter));
-            if (calls[0].Data is not Message[] mail || !BenchmarkFixture.Holds(mail, account, ordinal) ||
-                !BenchmarkFixture.Holds(Displayed(), account, ordinal) || Body(app.reader.Children[^1]) != Plain(mail[^1].Body))
+            if (calls[0].Data is not Message[] mail || !BenchmarkFixture.Holds(mail, account, ordinal))
+                throw new BenchmarkStop("The cached thread did not match the fixture.");
+            if (!BenchmarkFixture.Holds(Displayed(), account, ordinal))
                 throw new BenchmarkStop("The window shows other messages.");
+            if (Body(app.reader.Children[^1]) != Plain(mail[^1].Body))
+                throw new BenchmarkStop("The visible body is not the latest message.");
             // Exercise the actual controls outside all timed operations, only in the short test.
             if (run.Smoke && run.Scenario == "idle" && round == SmokeRounds - 1)
                 await ExerciseHistory(app.reader.Children.OfType<History>().Single(), mail[..^1]);
@@ -864,11 +925,29 @@ internal sealed partial class Workspace
             else if (history != null || app.reader.Children.OfType<Letter>().Count() != count) return false;
             double top = newest.TransformToVisual(app.reading).TransformPoint(default).Y;
             double text = body.TransformToVisual(app.reading).TransformPoint(default).Y;
-            return top > -2 && text >= top && text < app.reading.ActualHeight - 16;
+            if (!(top > -2 && text >= top && text < app.reading.ActualHeight - 16)) return false;
+
+            // A new sender and subject can paint ahead of the body. Only count
+            // changed pixels in the visible part of the message text.
+            if (trial is not { Place: { } crop } current || !current.Name.StartsWith("thread.", StringComparison.Ordinal))
+                return true;
+            var origin = body.TransformToVisual(null).TransformPoint(default);
+            var area = screen.OnScreen(origin.X, origin.Y, body.ActualWidth,
+                Math.Min(body.ActualHeight, app.reading.ActualHeight - text));
+            int first = Math.Max(area.Y, crop.Y), last = Math.Min(area.Y + area.Height, crop.Y + crop.Height);
+            if (last <= first || area.X >= crop.X + crop.Width || area.X + area.Width <= crop.X)
+            {
+                current.LastFrame = "body outside capture";
+                return false;
+            }
+            current.Lines = [new(first - crop.Y, last - crop.Y)];
+            return true;
         }
 
-        private static TextBlock? BodyBlock(UIElement panel) => panel is Letter row
-            ? row.Children.OfType<TextBlock>().FirstOrDefault(t => t.IsTextSelectionEnabled) : null;
+        // Sender and recipient text can also be selectable. Check the actual
+        // body, and only while it belongs to the displayed message.
+        private static TextBlock? BodyBlock(UIElement panel) =>
+            panel is Letter { Body: TextBlock body } row && row.Children.Contains(body) ? body : null;
 
         private static string Body(UIElement panel) => BodyBlock(panel) is TextBlock text
             ? Plain(string.Concat(text.Inlines.OfType<TextRun>().Select(r => r.Text))) : "";

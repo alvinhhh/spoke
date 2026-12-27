@@ -154,8 +154,6 @@ jobs:
           retention-days: 1
       - run: ./native/windows/benchmark.ps1 check
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
-      - run: ./native/windows/benchmark.ps1 compile
-        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
       - run: ./native/windows/installer/test.ps1
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
       - run: ./native/windows/installer/test-registration.ps1 -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll

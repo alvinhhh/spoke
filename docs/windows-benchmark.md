@@ -6,29 +6,44 @@ The warm-up reuses the same row for a search result, an ordinary message and the
 
 A failure before the timing report is written can leave a diagnostic in the temporary benchmark folder. The runner prints the exception type, code and local method names. It omits the exception message and arguments. A launch without a report fails even if the process returns zero.
 
-## Cached opens and visible changes
+## Latest compact diagnostic
 
-The [26 December run on 6dbe1f96](https://github.com/alvinhhh/spoke/actions/runs/52019151229/job/160839159107) used 50,000 synthetic messages, build `43ffe94b` and fixture `ef9ec1d1`. The Windows Server 2025 VM had four logical Intel Xeon Platinum 8573C processors, 16 GB RAM and Hyper-V Video. The window was 960 × 670 at 100% and 64 Hz, animations off, mailboxes visible and the contact pane closed. First inbox display took 2,134.4 ms idle and 1,903.5 ms on the second launch with sync. Peak working sets were 308 and 354 MB.
+The [26 December (Pacific) run on 89a93d31](https://github.com/alvinhhh/spoke/actions/runs/52032964728/job/160883583473) used 50,000 synthetic messages, build `8acbeabd` and fixture `ef9ec1d1`. The Windows VM reported OS build `10.0.26100.34034`, an AMD EPYC 9V74 with four logical processors, 16 GB RAM and Hyper-V Video. The window was 960 × 670 at 100% and 64 Hz, animations off, mailboxes visible and the contact pane closed. Each mode ran once. This compact virtual diagnostic cannot qualify a release or establish latency on a physical desktop.
 
-| Operation | Idle p95 (ms) | Sync p95 (ms) |
+Each p95 measures from input to the end of the first matching screen capture. This includes the cost of capture and puts an upper bound on the time to the first visible result. Each thread size has 24 measured attempts per mode; Archive, Undo and typed search have 120 each, and each submitted query has 20.
+
+| Operation | Idle upper p95 (ms) | Sync upper p95 (ms) |
 |---|---:|---:|
-| Cached open, single message | 89.6 | 103.3 |
-| Cached open, typical thread | 96.3 | 94.4 |
-| Cached open, medium thread | 115.0 | 90.5 |
-| Cached open, long thread | 95.4 | 97.7 |
-| Cached open, 120 messages | 110.5 | 127.9 |
-| Archive, 50 loaded rows | 95.2 | 89.2 |
-| Archive, 200 loaded rows | 95.4 | 97.5 |
-| Undo, 50 loaded rows | 80.0 | 87.3 |
-| Undo, 200 loaded rows | 81.9 | 81.8 |
-| Slowest submitted search | 139.8 | 147.4 |
-| Typed search | 155.3 | 177.3 |
-| Durable Archive, 200 loaded rows | 20.6 | 34.1 |
-| Durable Undo, 200 loaded rows | 8.9 | 30.3 |
+| Cached open, single message | 75.3 | 77.3 |
+| Cached open, typical thread | 78.7 | 82.0 |
+| Cached open, medium thread | 79.7 | 96.2 |
+| Cached open, long thread | 82.3 | 80.7 |
+| Cached open, 120 messages | 86.1 | 86.4 |
+| Archive, 50 loaded rows | 90.3 | 90.0 |
+| Archive, 200 loaded rows | 78.7 | 90.9 |
+| Undo, 50 loaded rows | 69.1 | 80.6 |
+| Undo, 200 loaded rows | 70.2 | 75.6 |
+| Slowest submitted search | 108.0 | 113.3 |
+| Typed search | 147.3 | 154.6 |
 
-Archive, Undo and search met the targets. Four cached-open groups exceeded 100 ms including screen capture. Their lower bounds were below 100 ms, so the run cannot establish whether the user saw a delay above that threshold. The 120-message thread during sync had p95 bounds of 76.5–127.9 ms. Individual p95s were 6.0 ms in the engine, 2.9 ms in the bridge, 2.1 ms decoding, 31.5 ms applying the result and 46.1 ms copying the first matching screen. The percentiles come from different attempts and cannot be added.
+All these visible p95 upper bounds were below their respective 100 ms or 250 ms limits. That does not mean every attempt met its limit. For Archive with 200 rows during sync, 96 of 120 attempts lacked the result in the first screen copy; these are capture misses, not established target misses. Its p95 bounds were 24.3–90.9 ms. Across all 1,920 measured attempts, the matching copy itself took 46.2 ms at p95; subtracting that percentile cannot establish presentation time.
 
-This is the baseline before removing repeated message encoding and decoding work. The [previous run](https://github.com/alvinhhh/spoke/actions/runs/52014165179/job/160823222669) used the same fixture on an AMD EPYC 7763 VM. Its 120-message opens had p95 upper bounds of 103.4 ms idle and 106.3 ms during sync. Runner differences limit comparisons between builds. A desktop at normal size with animations enabled still needs a separate check.
+The first inbox appeared in 1,026.7 ms idle and 1,677.7 ms with sync. Each start followed a fixture copy without rebooting. Peak working sets were 243 and 287 MB.
+
+A separate timer measures when each change reaches storage.
+
+| Input to durable change | Idle p95 (ms) | Sync p95 (ms) |
+|---|---:|---:|
+| Archive, 50 loaded rows | 29.1 | 177.8 |
+| Archive, 200 loaded rows | 39.1 | 175.7 |
+| Undo, 50 loaded rows | 16.4 | 112.5 |
+| Undo, 200 loaded rows | 12.0 | 62.7 |
+
+During sync, both Archive sizes and the 50-row Undo exceeded the separate 100 ms durable-write target at p95. Among just the 18 paged Archive attempts whose native calls overlapped a sync write, durable p95 was 770.7 ms while visible p95 was 64.8 ms. That subset is small and overlap alone does not identify the blocking operation. The 2,915 backfill page writes took 86.7 ms at p95 and 1,233.9 ms at most.
+
+### Previous cached-open baseline
+
+The [26 December run on 6dbe1f96](https://github.com/alvinhhh/spoke/actions/runs/52019151229/job/160839159107), before removing repeated message encoding and decoding, used the same fixture on an Intel Xeon Platinum 8573C VM. Its 120-message opens had p95 upper bounds of 110.5 ms idle and 127.9 ms during sync; the latter had bounds of 76.5–127.9 ms, leaving the 100 ms threshold unresolved. The [preceding AMD EPYC 7763 run](https://github.com/alvinhhh/spoke/actions/runs/52014165179/job/160823222669) recorded 103.4 and 106.3 ms. Different runners prevent attributing the timing differences to code changes alone.
 
 ### Earlier Windows run
 
@@ -108,7 +123,7 @@ A [Windows profile of 9769357](https://github.com/alvinhhh/spoke/actions/runs/51
 
 With 200 rows loaded, Archive took 107.5 ms idle and 109.0 ms during sync to reach the first matching screen copy at p95. Its durable write took 19.3 ms and 228.4 ms respectively. Cached thread opens reached 125.7 ms idle and 120.6 ms during sync in the slowest group. Search reached 170.3 and 188.9 ms, including the typed update. First inbox times were 1,183.4 and 1,235.3 ms. Peak memory was 229 and 264 MB. The VM missed the 100 ms gate for some actions and opens.
 
-This profile predates the background checkpoint worker. The Windows writer now signals a separate connection after page commits. It requests a [passive checkpoint](https://www.sqlite.org/wal.html#checkpointing) once 384 frames remain to copy. Readers can keep an older snapshot, so the log can grow past the automatic checkpoint threshold. A later page can retry. Both connections use full synchronization. The ordinary automatic checkpoint stays enabled.
+This profile predates the background checkpoint worker. The Windows writer now signals a separate connection after page commits. It requests a [passive checkpoint](https://www.sqlite.org/wal.html#checkpointing) once 384 frames remain to copy. Readers can keep an older snapshot, so the log can grow past the automatic checkpoint threshold. A later page can retry. Both connections use full synchronization. The automatic checkpoint stays enabled. After the run on 89a93d31, writers with an active maintenance connection began using a 2,048-frame [automatic checkpoint threshold](https://sqlite.org/pragma.html#pragma_wal_autocheckpoint) so more pages can arrive during a background copy. The worker still retries short tails at 768 frames. Other writers keep the default. The threshold triggers an attempt and does not cap file size.
 
 Timing builds report worker outcomes collected between successive samples for the same mailbox. An attempt that finishes after the last sample is outside the report. A worker may finish during a later page, so its elapsed time cannot be subtracted from that page’s commit time.
 
@@ -278,6 +293,10 @@ The list has 200 rows for `.paged` and 50 otherwise. Every attempt has these tim
 | `stored` | the engine has confirmed the change |
 
 The targets apply to `visible`. For archive and undo, `stored` must meet the same limit.
+
+The report pools raw measured attempts by action and mode across launches, then sorts each timing column independently. Its p95 is the value at rank ⌈95 × n / 100⌉, without interpolation or averaging launch percentiles. Warm-ups and startup are excluded from action percentiles and diagnostic attempt counts, including archive reappearances. Slow attempts remain in the sample. The `writing` rows are a separate subset of attempts that overlapped a timed sync commit; they do not replace the `all` rows. Visible and durable times come from the same attempts, but their p95s can come from different attempts.
+
+The instrument checks that Spoke is in front before injecting keys and when checking the capture region. A detected foreground change, covered region, failed action or incomplete receipt rejects the whole launch; the report does not keep just its successful attempts. Valid elapsed times include scheduling delays and other programs' work. The report flags excess competing CPU use rather than subtracting it.
 
 **Screen observer (schema 5).** `drawnNs` marks the Rendered callback before the UI check. `readyNs` follows the successful check and precedes the signal to the observer. The report gives input to `ready`, the callback work (`uiCheck`), the delay until copying begins (`handoff`) and the full time from ready to visible (`observer`). `firstCopyStartNs` and `firstCopyEndNs` bracket the first post-check capture, whether it matched or missed.
 

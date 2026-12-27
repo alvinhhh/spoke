@@ -93,6 +93,15 @@ function Build-App {
     $folder
 }
 
+function Test-Binding([string] $Binding) {
+    if (-not (Test-Path -LiteralPath $Binding -PathType Leaf)) { throw "$Binding is missing." }
+    # Run under the project's runtime. The host PowerShell can use an older .NET.
+    $runner = Join-Path $PSScriptRoot 'BenchmarkChecks/Spoke.BenchmarkChecks.csproj'
+    $out = Join-Path $work 'checks'
+    Invoke-Tool dotnet @('build', $runner, '-c', 'Release', '--artifacts-path', $out, "-p:BenchmarkBinding=$Binding")
+    Invoke-Tool dotnet @((Join-Path $out 'bin/Spoke.BenchmarkChecks/release/Spoke.BenchmarkChecks.dll'))
+}
+
 # ---- Launches
 
 function Get-App {
@@ -889,7 +898,7 @@ function Write-Report([object[]] $Items) {
             'Copies of the screen in ms, all actions. MissCapture is the last copy without the result, gap the time until the next copy began.'
             Format-Lines $copyTimes
         }
-        $back = @($rows | Where-Object { $_.name -clike 'archive*' -and $_.returned }).Count
+        $back = @($rows | Where-Object { $_.trial -ge 0 -and $_.name -clike 'archive*' -and $_.returned }).Count
         if ($back -gt 0) { "An archived conversation was in the list again for a moment in $back attempts." }
         if ($rows | Where-Object { $_.load -ceq 'sync' -and $null -eq $_.writing } | Select-Object -First 1) {
             'This engine does not say when it wrote a page of the sync, so nobody knows which attempts met one.'
@@ -1474,6 +1483,13 @@ function Test-Script {
         $lines = Write-Report @(@{ Name = 'made-up'; Run = $args[0]; Json = $args[0] | ConvertTo-Json -Depth 6 })
         ($lines -join "`n").Replace("`r", '')
     }
+    $returned = New-Receipt idle
+    foreach ($sample in $returned.samples | Where-Object { $_.trial -lt 0 -and $_.name -ceq 'archive' }) { $sample.returned = $true }
+    Assert-That (-not (& $report $returned).Contains('An archived conversation')) 'Self-test: warm-up archive reappearances must not count.'
+    $changed = $returned.samples | Where-Object { $_.trial -eq 0 -and $_.name -ceq 'archive' }
+    $changed.returned = $true
+    Assert-That ((& $report $returned).Contains('An archived conversation was in the list again for a moment in 1 attempts.')) `
+        'Self-test: only measured archive reappearances count.'
     Test-PageTiming $report
     Test-LockTiming $report
     $measured = New-PreviewReceipt
@@ -1525,16 +1541,13 @@ switch ($Command) {
     'build' { Build-App }
     'compile' {
         Invoke-Project build @('-p:WindowsAppSDKSelfContained=false', '-t:Compile')
-        # Run under the project's runtime. The host PowerShell can use an older .NET.
-        $binding = Join-Path $work 'artifacts/bin/Spoke.Binding/release/Spoke.Binding.dll'
-        $runner = Join-Path $PSScriptRoot 'BenchmarkChecks/Spoke.BenchmarkChecks.csproj'
-        $out = Join-Path $work 'checks'
-        Invoke-Tool dotnet @('build', $runner, '-c', 'Release', '--artifacts-path', $out, "-p:BenchmarkBinding=$binding")
-        Invoke-Tool dotnet @((Join-Path $out 'bin/Spoke.BenchmarkChecks/release/Spoke.BenchmarkChecks.dll'))
+        Test-Binding (Join-Path $work 'artifacts/bin/Spoke.Binding/release/Spoke.Binding.dll')
         'It compiles, and the portable part of the measurement passes its checks.'
     }
     'run' {
         $folder = Get-App
+        # Publishing already compiled WinUI and the binding. Test that binding without another app compile.
+        if ($Smoke -and -not $App) { Test-Binding (Join-Path $folder 'Spoke.Binding.dll') }
         $build = Get-Build $folder
         $output = New-Output
         # The folders of this run in the temporary folder all start with a name that nobody else uses.

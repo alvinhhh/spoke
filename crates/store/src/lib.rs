@@ -341,7 +341,7 @@ impl Store {
                         account,
                         generation,
                         #[cfg(any(windows, test))]
-                        checkpoints: checkpoint::Worker::start(&path, &key),
+                        checkpoints: checkpoint::Worker::attach(&db, &path, &key),
                         db,
                     },
                 );
@@ -404,7 +404,7 @@ impl Store {
                 account,
                 generation,
                 #[cfg(any(windows, test))]
-                checkpoints: checkpoint::Worker::start(&path, key.as_slice()),
+                checkpoints: checkpoint::Worker::attach(&db, &path, key.as_slice()),
                 db,
             },
         );

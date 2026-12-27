@@ -10,16 +10,19 @@ use std::{
     time::Duration,
 };
 
-// About 1.5 MiB with the bundled 4 KiB pages. Leave headroom for incoming
-// pages while a checkpoint runs, below SQLite's 1,000-frame safety net.
+// Start at about 1.5 MiB with the bundled 4 KiB pages. Once the log
+// reaches 3 MiB, retry even a small tail left behind a reader.
 const BATCH: u32 = 384;
-const NEAR_LIMIT: u32 = 768;
+const SHORT_TAIL: u32 = 768;
+// A checkpoint can take several sync pages to finish on Windows. Leave
+// room for those pages before the mail writer has to do the work itself.
+const WRITER_THRESHOLD: i32 = 2048;
 
 fn needs_checkpoint(frames: u32, copied: u32) -> bool {
     // SQLite counts the whole log for automatic checkpoints. A reader
     // can keep a copied prefix alive while another page adds a short tail.
     let pending = frames.saturating_sub(copied);
-    pending >= BATCH || (frames >= NEAR_LIMIT && pending > 0)
+    pending >= BATCH || (frames >= SHORT_TAIL && pending > 0)
 }
 
 enum Request {
@@ -79,7 +82,17 @@ fn connection(path: &Path, key: &[u8]) -> crate::Result<Connection> {
 
 impl Worker {
     // Failure to start just leaves the writer's ordinary policy in charge.
-    pub(super) fn start(path: &Path, key: &[u8]) -> Option<Self> {
+    pub(super) fn attach(writer: &Connection, path: &Path, key: &[u8]) -> Option<Self> {
+        let worker = Self::start(path, key)?;
+        // This is a connection setting. The catalog, maintenance handle and
+        // writers without a worker retain SQLite's normal automatic policy.
+        writer
+            .pragma_update(None, "wal_autocheckpoint", WRITER_THRESHOLD)
+            .ok()?;
+        Some(worker)
+    }
+
+    fn start(path: &Path, key: &[u8]) -> Option<Self> {
         if rusqlite::version_number() < 3_051_003 {
             return None;
         }
@@ -215,7 +228,7 @@ mod tests {
         assert!(frames >= BATCH);
         for (sql, expected) in [
             ("PRAGMA synchronous", 2),
-            ("PRAGMA wal_autocheckpoint", 1000),
+            ("PRAGMA wal_autocheckpoint", WRITER_THRESHOLD),
         ] {
             assert_eq!(
                 writer
@@ -270,18 +283,32 @@ mod tests {
     }
 
     #[test]
+    fn failed_worker_start_keeps_the_original_writer_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Connection::open_in_memory().unwrap();
+        writer
+            .pragma_update(None, "wal_autocheckpoint", 1100)
+            .unwrap();
+        assert!(Worker::attach(&writer, &dir.path().join("missing.db"), &[42; 32]).is_none());
+        let threshold: i32 = writer
+            .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(threshold, 1100);
+    }
+
+    #[test]
     fn maintenance_distinguishes_a_long_log_from_a_large_batch() {
         assert!(!needs_checkpoint(BATCH - 1, 0));
         assert!(needs_checkpoint(BATCH, 0));
-        assert!(!needs_checkpoint(NEAR_LIMIT - 1, NEAR_LIMIT - 2));
-        assert!(needs_checkpoint(NEAR_LIMIT, NEAR_LIMIT - 1));
-        assert!(!needs_checkpoint(NEAR_LIMIT, NEAR_LIMIT));
+        assert!(!needs_checkpoint(SHORT_TAIL - 1, SHORT_TAIL - 2));
+        assert!(needs_checkpoint(SHORT_TAIL, SHORT_TAIL - 1));
+        assert!(!needs_checkpoint(SHORT_TAIL, SHORT_TAIL));
         assert!(needs_checkpoint(900, 800));
         assert!(!needs_checkpoint(0, 0));
     }
 
     #[test]
-    fn after_a_reader_leaves_the_worker_copies_even_a_short_tail_near_the_limit() {
+    fn after_a_reader_leaves_the_worker_copies_even_a_short_tail() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path(), &[27; 32]).unwrap();
         store.register(account()).unwrap();
@@ -307,7 +334,7 @@ mod tests {
             .execute_batch("PRAGMA wal_checkpoint(PASSIVE)")
             .unwrap();
         let (frames, copied) = wal_progress(&writer.db).unwrap();
-        assert!((NEAR_LIMIT..990).contains(&frames), "{frames}");
+        assert!((SHORT_TAIL..990).contains(&frames), "{frames}");
         assert!((1..BATCH).contains(&(frames - copied)));
         assert_eq!(length(), 3_200_000);
         old.commit().unwrap();

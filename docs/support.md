@@ -12,6 +12,7 @@ For help or a reproducible bug, [search existing issues](https://github.com/alvi
 
 - The development build has no Google or Microsoft registration. If a provider is unavailable, pick **Try sample inbox**. The project owner handles [provider registration](registration.md). People using an official build should never need a developer console.
 - For other services, check that the provider supports IMAP or POP3 over TLS and permits SMTP submission. Check both [server names, ports and encryption settings](mail-servers.md) against the provider’s instructions. Use an app password if required. Stop on certificate errors.
+- For custom IMAP and POP3 accounts, Spoke uses the incoming app password for SMTP by default, even when the usernames differ. If outgoing mail needs a separate app password, select **Use a different password for SMTP** and enter it. **Connect** checks incoming access and SMTP sign-in without sending a message.
 - An organization can restrict sign-in or require an administrator. Review any prompt from the provider with your administrator. Do not give support an authorization link, a password or a one-time code.
 
 ## Missing mail
@@ -25,7 +26,9 @@ For help or a reproducible bug, [search existing issues](https://github.com/alvi
 
 Look in Drafts and Outbox on the device where you wrote the message. Keep any unsynced text before resolving a conflict. Compare the provider copy and the local one before choosing which to keep.
 
-**Delivery uncertain** means the provider may have accepted the message. Check the sending account’s Sent folder and refresh before doing anything else. Sending a second copy can produce a duplicate. Undo Send works only while Spoke still holds the message.
+If outgoing sign-in fails with mail in Outbox, reconnect the same mailbox. Check the SMTP server, username, port and encryption against the provider’s instructions, then enter the correct app password. Use the separate SMTP password option if required. Keep the queued messages in Outbox; do not remove the account or compose another copy to resolve the sign-in failure. After reconnecting, check Outbox for each message’s status. Successful sign-in does not confirm delivery.
+
+**Delivery uncertain** means the provider may have accepted the message. Check the sending account’s Sent folder and refresh before doing anything else. Some SMTP services do not save a Sent copy, so an empty folder does not prove failure. Do not send another copy while delivery is uncertain. Undo Send works only while Spoke still holds the message.
 
 Leave the device online and the app running for scheduled work. Mobile operating systems can defer background work. Reopen the app and sync before relying on the absence of a reply or reminder. [Background delivery limits](notifications.md)
 

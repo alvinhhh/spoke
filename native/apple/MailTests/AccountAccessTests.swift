@@ -115,6 +115,7 @@ private final class Desk: IdentityProviding, AccountEngine {
     var canForce = true
     var address = "https://accounts.google.com/o/oauth2/v2/auth"
     var password = "app-password"
+    var outgoingPassword: String?
     var servers = [String: MailServerSettings]()
     var refusals = [String: Error]()
     var held = Set<String>()
@@ -132,6 +133,13 @@ private final class Desk: IdentityProviding, AccountEngine {
     func requests(_ op: String) -> [NSDictionary] { sent.filter { $0["op"] as? String == op }.map { $0 as NSDictionary } }
 
     private func refuse(_ op: String) throws { if let error = refusals[op] { throw error } }
+
+    private func accepts(_ value: Any?) -> Bool {
+        if let outgoingPassword {
+            return value as? [String: String] == ["incoming": password, "outgoing": outgoingPassword]
+        }
+        return value as? String == password
+    }
 
     private func perform(_ op: String, _ detail: String = "") async throws {
         log.append((op, detail))
@@ -228,7 +236,7 @@ private final class Desk: IdentityProviding, AccountEngine {
         case "connectStandard":
             var settings = try JSONDecoder().decode(MailServerSettings.self, from: JSONSerialization.data(withJSONObject: request["settings"]!))
             settings.incomingHost = settings.incomingHost.lowercased()
-            guard request["appPassword"] as? String == password else { throw MailFailure(code: "unauthorized") }
+            guard accepts(request["appPassword"]) else { throw MailFailure(code: "unauthorized") }
             let account = Self.person("\(settings.provider)-\(settings.incomingHost)", settings.provider, settings.email)
             guard request["expectedId"] as? String ?? account.id == account.id else { throw MailFailure(code: "wrongAccount") }
             servers[account.id] = settings
@@ -239,7 +247,7 @@ private final class Desk: IdentityProviding, AccountEngine {
             guard let settings = servers[detail] else { throw MailFailure(code: "wrongAccount") }
             return settings
         case "sync", "backgroundSync", "syncStandard", "checkReplies", "loadMessage":
-            guard !rejected.contains(detail), op != "syncStandard" || request["appPassword"] as? String == password else {
+            guard !rejected.contains(detail), op != "syncStandard" || accepts(request["appPassword"]) else {
                 throw MailFailure(code: "unauthorized")
             }
             return Page()
@@ -995,6 +1003,179 @@ final class AccountAccessTests: XCTestCase {
         for op in ["signIn", "renew", "connect", "googleStart", "googleRefresh", "sync", "backgroundSync"] { XCTAssertEqual(desk.calls(op), [], op) }
     }
 
+    func testSeparatePasswordsReachOnlyTheOperationsThatCanSend() async throws {
+        var pop = server
+        (pop.provider, pop.incomingPort, pop.smtpUsername) = (.pop3, 995, "sender")
+        let incoming = "  in:päss  ", outgoing = "out/密碼"
+        let pair = ["incoming": incoming, "outgoing": outgoing]
+        desk.password = incoming
+        desk.outgoingPassword = outgoing
+        for settings in [server, pop] {
+            let access = try launch()
+            let account = try await access.connect(settings, password: incoming, outgoingPassword: outgoing, engine: desk)
+            let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings))
+            XCTAssertEqual(desk.requests("connectStandard").last, ["op": "connectStandard", "settings": sent, "appPassword": pair])
+            XCTAssertTrue(try XCTUnwrap(secret(account)).hasPrefix("\n"))
+
+            let restored = try launch()
+            for background in [false, true] {
+                _ = try await restored.sync(account, background: background, engine: desk)
+                XCTAssertEqual(desk.requests("syncStandard").last,
+                               ["op": "syncStandard", "accountId": account.id, "appPassword": pair, "background": background])
+            }
+            _ = try await restored.checkReplies(account, engine: desk)
+            XCTAssertEqual(desk.requests("checkReplies").last,
+                           ["op": "checkReplies", "accountId": account.id, "appPassword": incoming])
+            let target = try XCTUnwrap(MessageLoad(partial(account, revision: ""), account: account))
+            _ = try await restored.loadMessage(target, engine: desk)
+            XCTAssertEqual(desk.requests("loadMessage").last,
+                           ["op": "loadMessage", "accountId": account.id, "threadId": "t1",
+                            "messageId": "m2", "messageRevision": "", "appPassword": incoming])
+
+            desk.servers[account.id]?.smtpUsername = "other"
+            let refused = await code { try await restored.sync(account, engine: desk) }
+            XCTAssertEqual(refused, "unauthorized")
+            try await restored.remove(account, discard: true, engine: desk)
+            XCTAssertTrue(keychain.names("account.").isEmpty)
+        }
+        XCTAssertEqual(desk.calls("syncStandard").count, 4)
+    }
+
+    func testReconnectReadsOnlyTheStoredPasswordModeForTheReviewedServers() async throws {
+        let access = try launch()
+        let shared = try await connect(access, password: desk.password)
+        var pop = server
+        pop.provider = .pop3
+        pop.incomingHost = "pop.example.test"
+        pop.incomingPort = 995
+        // Equal values still belong to a pair when saved as separate passwords.
+        desk.outgoingPassword = desk.password
+        let pair = try await access.connect(pop, password: desk.password, outgoingPassword: desk.password, engine: desk)
+        let reopened = try launch()
+        let writes = keychain.writes
+        let saved = try XCTUnwrap(desk.servers[shared.id])
+        let sharedMode = try await reopened.usesSeparateSMTPPassword(for: shared, settings: saved)
+        let pairMode = try await reopened.usesSeparateSMTPPassword(for: pair, settings: pop)
+        XCTAssertFalse(sharedMode)
+        XCTAssertTrue(pairMode)
+        var changed = pop
+        changed.smtpHost = "different.example.test"
+        let mismatch = await code { try await reopened.usesSeparateSMTPPassword(for: pair, settings: changed) }
+        XCTAssertEqual(mismatch, "wrongAccount")
+        XCTAssertEqual(keychain.writes, writes)
+        XCTAssertEqual(desk.calls("connectStandard").count, 2)
+        XCTAssertTrue(desk.calls("syncStandard").isEmpty)
+    }
+
+    func testUnreadableSignInDoesNotSelectSharedMode() async throws {
+        let access = try launch()
+        let account = try await connect(access)
+        let saved = try XCTUnwrap(desk.servers[account.id])
+        var entry = try XCTUnwrap(record(account))
+        keychain.refuse { action, _ in action == .copy ? errSecInteractionNotAllowed : nil }
+        let locked = await code { try await access.usesSeparateSMTPPassword(for: account, settings: saved) }
+        XCTAssertEqual(locked, "storage")
+        keychain.allow()
+        for bytes in [Data(), Data([0xff]), Data("broken\nshared".utf8)] {
+            entry["credential"] = bytes.base64EncodedString()
+            try vault().store(accountId: account.id, value: JSONSerialization.data(withJSONObject: entry))
+            let separate = try await access.usesSeparateSMTPPassword(for: account, settings: saved)
+            XCTAssertTrue(separate)
+        }
+        try vault().store(accountId: account.id, value: Data([0xff]))
+        let corrupt = await code { try await access.usesSeparateSMTPPassword(for: account, settings: saved) }
+        XCTAssertEqual(corrupt, "storage")
+        try vault().remove(accountId: account.id)
+        let missing = try await access.usesSeparateSMTPPassword(for: account, settings: saved)
+        XCTAssertTrue(missing)
+        XCTAssertEqual(desk.calls("connectStandard").count, 1)
+        desk.outgoingPassword = "replacement"
+        _ = try await access.connect(saved, password: desk.password, outgoingPassword: "replacement",
+                                     engine: desk, existing: account)
+        let restored = try await launch().usesSeparateSMTPPassword(for: account, settings: saved)
+        XCTAssertTrue(restored)
+    }
+
+    func testPasswordReplacementIsAtomicAcrossRelaunchAndReturnToSharedMode() async throws {
+        let access = try launch()
+        desk.outgoingPassword = "first"
+        let account = try await access.connect(server, password: desk.password, outgoingPassword: "first", engine: desk)
+        let original = try XCTUnwrap(vault().load(accountId: account.id))
+        XCTAssertEqual(keychain.names("account.").count, 1)
+        desk.outgoingPassword = "second"
+        keychain.refuse { action, _ in action == .update ? errSecNotAvailable : nil }
+        let failed = await code {
+            try await access.connect(server, password: desk.password, outgoingPassword: "second", engine: desk, existing: account)
+        }
+        keychain.allow()
+        XCTAssertEqual(failed, "storage")
+        XCTAssertEqual(try vault().load(accountId: account.id), original)
+        desk.outgoingPassword = "first"
+        _ = try await launch().sync(account, engine: desk)
+
+        desk.outgoingPassword = desk.password
+        _ = try await access.connect(server, password: desk.password, outgoingPassword: desk.password, engine: desk, existing: account)
+        _ = try await launch().sync(account, engine: desk)
+        desk.outgoingPassword = nil
+        desk.password = #"{"incoming":"looks","outgoing":"structured"}"#
+        _ = try await connect(access, password: desk.password, existing: account)
+        XCTAssertEqual(try secret(account), desk.password)
+        _ = try await launch().sync(account, engine: desk)
+        XCTAssertEqual(keychain.names("account.").count, 1)
+    }
+
+    func testInvalidPasswordsNeverReachTheEngine() async throws {
+        let access = try launch()
+        for invalid in ["", "  ", "\nreserved", "a\u{0}b", "bad\r", String(repeating: "é", count: 513)] {
+            let incoming = await code { try await access.connect(server, password: invalid, outgoingPassword: "out", engine: desk) }
+            let outgoing = await code { try await access.connect(server, password: desk.password, outgoingPassword: invalid, engine: desk) }
+            XCTAssertEqual([incoming, outgoing], ["invalid", "invalid"])
+        }
+        XCTAssertTrue(desk.calls("connectStandard").isEmpty)
+        XCTAssertTrue(keychain.names("account.").isEmpty)
+    }
+
+    func testDamagedPairsNeverFallBackToSharedOrIncomingOnly() async throws {
+        let access = try launch()
+        desk.outgoingPassword = "out"
+        let account = try await access.connect(server, password: desk.password, outgoingPassword: "out", engine: desk)
+        let saved = try XCTUnwrap(record(account))
+        let pair = try XCTUnwrap(secret(account))
+        let tag = "\nSpoke-Mail-Password-1\n"
+        let broken = ["", "\n", "\nunknown\nin\nout\n", tag, tag + "\nout\n", tag + "in\n\n",
+                      String(pair.dropLast()), pair + "extra\n", tag + pair + "out\n", tag + "in\n" + pair]
+        let invalidUTF8 = [Data([0xff]), Data((tag + "in\n").utf8) + Data([0xff, 10])]
+        var damaged = (broken.map { Data($0.utf8) } + invalidUTF8).map { bytes in
+            var entry = saved
+            entry["credential"] = bytes.base64EncodedString()
+            return (entry, true)
+        }
+        var conflicting = saved
+        conflicting["provider"] = "pop3"
+        damaged.append((conflicting, false))
+        let settings = try XCTUnwrap(desk.servers[account.id])
+        for (entry, expectsPair) in damaged {
+            try vault().store(accountId: account.id, value: JSONSerialization.data(withJSONObject: entry))
+            if expectsPair {
+                let separate = try await access.usesSeparateSMTPPassword(for: account, settings: settings)
+                XCTAssertTrue(separate)
+            } else {
+                let failure = await code { try await access.usesSeparateSMTPPassword(for: account, settings: settings) }
+                XCTAssertTrue(["wrongAccount", "storage"].contains(failure))
+            }
+            let sync = await code { try await access.sync(account, engine: desk) }
+            let replies = await code { try await access.checkReplies(account, engine: desk) }
+            XCTAssertEqual([sync, replies], ["unauthorized", "unauthorized"])
+        }
+        XCTAssertTrue(desk.calls("syncStandard").isEmpty)
+        XCTAssertTrue(desk.calls("checkReplies").isEmpty)
+        _ = try await access.connect(server, password: desk.password, outgoingPassword: "out", engine: desk, existing: account)
+        _ = try await launch().sync(account, engine: desk)
+        desk.mailboxes = []
+        try await launch().reconcile(engine: desk)
+        XCTAssertTrue(keychain.names("account.").isEmpty)
+    }
+
     func testAPasswordStaysWithTheServersItWasEnteredFor() async throws {
         let access = try launch()
         let ida = try await connect(access)
@@ -1074,13 +1255,22 @@ final class AccountAccessTests: XCTestCase {
         XCTAssertEqual(keychain.names("account."), [])
     }
 
-    func testRequestsNeverPrintTheirSecrets() {
-        let request = MailRequest(op: "syncStandard", token: "secret", refreshToken: "secret", appPassword: "secret")
+    func testRequestsNeverPrintTheirSecrets() throws {
+        let password = try XCTUnwrap(MailPassword(incoming: "secret-in", outgoing: "secret-out"))
+        let request = MailRequest(op: "syncStandard", token: "secret", refreshToken: "secret", appPassword: password)
         var dumped = ""
         dump(request, to: &dumped)
         for text in ["\(request)", String(reflecting: request), dumped] {
             XCTAssertTrue(text.contains("syncStandard"))
             XCTAssertFalse(text.contains("secret"), text)
+        }
+        for value in [password, password.incomingOnly] {
+            var details = ""
+            dump(value, to: &details)
+            XCTAssertTrue(Mirror(reflecting: value).children.isEmpty)
+            for text in ["\(value)", String(reflecting: value), details] {
+                XCTAssertFalse(text.contains("secret"))
+            }
         }
     }
 

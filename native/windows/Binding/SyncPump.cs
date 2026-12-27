@@ -160,6 +160,20 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         catch (MailException) { return null; }
     }
 
+    private async Task<SyncPage> StandardPage(Account account, CancellationToken ct)
+    {
+        // Take the locks in sign-in order: account changes, then the refresh lane.
+        // A reconnect can replace the password between pages, but not between reading and using it.
+        await mail.accountChanges.WaitAsync(ct);
+        try
+        {
+            var password = await secret(account, ct);
+            ct.ThrowIfCancellationRequested();
+            return await mail.SyncStandard(account.Id, password, ct: ct);
+        }
+        finally { mail.accountChanges.Release(); }
+    }
+
     private async Task Pull(Account account, Lane lane, Func<Task> changed, CancellationToken ct)
     {
         string? problem = null;
@@ -167,10 +181,12 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         bool more = true;
         try
         {
-            var access = await secret(account, ct);
+            string? token = null;
             for (int page = 0; more && page < Pages; page++)
             {
-                var result = await (account.Standard ? mail.SyncStandard(account.Id, access, ct: ct) : mail.Sync(account.Id, access, ct));
+                var result = account.Standard
+                    ? await StandardPage(account, ct)
+                    : await mail.Sync(account.Id, token ??= await secret(account, ct), ct);
                 more = result.More;
                 outgoing = result.OutgoingError;
                 if (result.Changed > 0) await changed();

@@ -3,6 +3,23 @@
 use super::*;
 use spoke_sync::standard::{MailProtocol, MailServerSettings};
 
+impl ServerPassword {
+    pub(crate) fn server(
+        self,
+        settings: MailServerSettings,
+        deadline: Instant,
+        cancel: Cancel,
+    ) -> spoke_sync::Result<spoke_sync::standard::Server> {
+        let (incoming, outgoing) = match self {
+            Self::Shared(password) => (password, None),
+            Self::Separate { incoming, outgoing } => (incoming, Some(outgoing)),
+        };
+        spoke_sync::standard::Server::with_outgoing_password(
+            settings, incoming, outgoing, deadline, cancel,
+        )
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Checkpoint {
     anchor: Option<String>,
@@ -211,13 +228,12 @@ impl Engine {
     pub(crate) fn sync_servers(
         &self,
         id: &str,
-        app_password: String,
+        app_password: ServerPassword,
         mode: SyncMode,
         cancel: &Cancel,
     ) -> Result<Value> {
-        let secret = Zeroizing::new(app_password);
         self.refresh_servers(id, mode, cancel, |settings, deadline| {
-            spoke_sync::standard::Server::new(settings, secret, deadline, cancel.clone())
+            app_password.server(settings, deadline, cancel.clone())
         })
     }
 

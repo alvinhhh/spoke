@@ -35,7 +35,8 @@ public sealed partial class Mail
         Call<Unit>(new { op = "reminderAlerts", action = "acknowledge", alert.AccountId, alert.Id, alert.Revision }, lane: edits);
     // Reads incoming mail and nothing else. It shares the lane of sync. A failure must never lead to a sync instead.
     public Task<SyncPage> CheckReplies(Account account, string secret, CancellationToken ct = default) => account.Standard
-        ? Call<SyncPage>(new { op = "checkReplies", accountId = account.Id, appPassword = secret }, ct, refresh)
+        ? Call<SyncPage>(new { op = "checkReplies", accountId = account.Id, appPassword = ServerPassword.Stored(secret, incomingOnly: true) },
+            ct, refresh, sensitive: true)
         : Call<SyncPage>(new { op = "checkReplies", accountId = account.Id, token = secret }, ct, refresh);
 }
 

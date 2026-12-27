@@ -48,3 +48,116 @@ final class ServerRoutingTests: XCTestCase {
         XCTAssertNil(cloud.pop3Settings)
     }
 }
+
+@MainActor
+final class ServerSetupCredentialsTests: XCTestCase {
+    func testReconnectPreselectsOnlyTheModeAndRequiresFreshPasswords() {
+        for separate in [true, false] {
+            var credentials = ServerSetupCredentials(separateSMTP: separate)
+            XCTAssertEqual(credentials.separateSMTP, separate)
+            XCTAssertEqual(credentials.password, "")
+            XCTAssertEqual(credentials.outgoingPassword, "")
+            XCTAssertFalse(credentials.ready)
+            XCTAssertNil(credentials.take())
+            credentials.password = "fresh password"
+            XCTAssertEqual(credentials.ready, !separate)
+            credentials.selectSeparateSMTP(!separate)
+            XCTAssertFalse(credentials.ready)
+            XCTAssertNil(credentials.take())
+        }
+    }
+
+    func testPasswordDestinationsIdentifyBothHostsAndPorts() {
+        var settings = MailServerSettings(
+            provider: .imap, email: "ada@example.test", username: "ada", incomingHost: "mail.example.test", incomingPort: 993,
+            smtpUsername: "ada", smtpHost: "smtp.example.test", smtpPort: 465, startTls: false)
+        XCTAssertEqual(settings.passwordDestinations(separateSMTP: false),
+                       "Spoke sends the same app password to mail.example.test:993 and smtp.example.test:465.")
+        XCTAssertEqual(settings.passwordDestinations(separateSMTP: true),
+                       "Spoke sends the IMAP password to mail.example.test:993 and the SMTP password to smtp.example.test:465.")
+        settings.provider = .pop3
+        settings.incomingPort = 995
+        settings.smtpHost = settings.incomingHost
+        XCTAssertEqual(settings.passwordDestinations(separateSMTP: true),
+                       "Spoke sends the POP3 password to mail.example.test:995 and the SMTP password to mail.example.test:465.")
+    }
+
+    func testSharedPasswordIsTheDefaultAndIsNotTrimmed() throws {
+        var credentials = ServerSetupCredentials()
+        XCTAssertFalse(credentials.separateSMTP)
+        XCTAssertFalse(credentials.ready)
+        credentials.password = "  incoming secret  "
+        // A hidden outgoing value must never override the explicitly shared mode.
+        credentials.outgoingPassword = "unused secret"
+
+        let attempt = try XCTUnwrap(credentials.take())
+        XCTAssertEqual(attempt.password, "  incoming secret  ")
+        XCTAssertNil(attempt.outgoingPassword)
+        XCTAssertEqual(credentials.password, "")
+        XCTAssertEqual(credentials.outgoingPassword, "")
+        XCTAssertFalse(credentials.ready)
+    }
+
+    func testSeparateModeRequiresBothPasswordsAndPreservesTheirMapping() throws {
+        var credentials = ServerSetupCredentials()
+        credentials.selectSeparateSMTP(true)
+        credentials.password = "incoming secret"
+        XCTAssertFalse(credentials.ready)
+        credentials.outgoingPassword = " \n\t "
+        XCTAssertFalse(credentials.ready)
+        credentials.outgoingPassword = "  outgoing secret  "
+        credentials.password = " \n "
+        XCTAssertFalse(credentials.ready)
+        credentials.password = "incoming secret"
+        XCTAssertTrue(credentials.ready)
+
+        let attempt = try XCTUnwrap(credentials.take())
+        XCTAssertEqual(attempt.password, "incoming secret")
+        XCTAssertEqual(attempt.outgoingPassword, "  outgoing secret  ")
+        XCTAssertEqual(credentials.password, "")
+        XCTAssertEqual(credentials.outgoingPassword, "")
+        XCTAssertTrue(credentials.separateSMTP)
+        XCTAssertFalse(credentials.ready)
+    }
+
+    func testChangingPasswordModeRequiresFreshEntryInBothDirections() {
+        var credentials = ServerSetupCredentials()
+        credentials.password = "shared secret"
+        credentials.selectSeparateSMTP(true)
+        XCTAssertEqual(credentials.password, "")
+        XCTAssertEqual(credentials.outgoingPassword, "")
+        XCTAssertFalse(credentials.ready)
+
+        credentials.password = "incoming secret"
+        credentials.outgoingPassword = "outgoing secret"
+        credentials.selectSeparateSMTP(false)
+        XCTAssertEqual(credentials.password, "")
+        XCTAssertEqual(credentials.outgoingPassword, "")
+        XCTAssertFalse(credentials.ready)
+
+        credentials.password = "new shared secret"
+        credentials.selectSeparateSMTP(true)
+        XCTAssertEqual(credentials.password, "")
+        XCTAssertEqual(credentials.outgoingPassword, "")
+        XCTAssertFalse(credentials.ready)
+    }
+
+    func testClearingKeepsSeparateModeAndInvalidAttemptsDiscardBothValues() {
+        var credentials = ServerSetupCredentials()
+        credentials.selectSeparateSMTP(true)
+        credentials.password = "incoming secret"
+        credentials.outgoingPassword = "outgoing secret"
+        credentials.clear()
+        XCTAssertTrue(credentials.separateSMTP)
+        XCTAssertEqual(credentials.password, "")
+        XCTAssertEqual(credentials.outgoingPassword, "")
+        XCTAssertFalse(credentials.ready)
+
+        credentials.password = "incoming secret"
+        XCTAssertNil(credentials.take())
+        XCTAssertEqual(credentials.password, "")
+        XCTAssertEqual(credentials.outgoingPassword, "")
+        XCTAssertTrue(credentials.separateSMTP)
+        XCTAssertFalse(credentials.ready)
+    }
+}

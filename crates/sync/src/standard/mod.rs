@@ -14,7 +14,7 @@ use crate::{Client, Coverage, Error, Request, Response, Result, Transport};
 use spoke_model::{Account, Draft, Message, Mutation, Page, Provider};
 
 /// Operations at a mail server. The protocol owns the connection, user names
-/// and in-memory secret. Its caller never turns those into an HTTP request.
+/// and in-memory passwords. Its caller never turns those into an HTTP request.
 pub trait MailProtocol: Send + Sync {
     fn settings(&self) -> &MailServerSettings;
     fn probe(&self) -> Result<()>;

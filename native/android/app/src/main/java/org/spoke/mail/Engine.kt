@@ -448,6 +448,7 @@ internal class Engine internal constructor(
     }
     private fun JsonObjectBuilder.receiveFrom(mailbox: Account, credential: String) {
         if (mailbox.sample) throw MailError("wrongAccount")
+        if (mailbox.provider.standard) ServerPasswords.validate(credential)
         account(mailbox.id)
         put(if (mailbox.provider.standard) "appPassword" else "token", credential)
     }
@@ -464,18 +465,30 @@ internal class Engine internal constructor(
     }
     /** What this device knows about an address. Nothing is sent anywhere. */
     suspend fun mailSettings(email: String) = request<MailSettings>("mailSettings") { put("email", email) }
+    private fun JsonObjectBuilder.appPassword(passwords: ServerPasswords) {
+        val outgoing = passwords.outgoing
+        if (outgoing == null) put("appPassword", passwords.incoming)
+        else putJsonObject("appPassword") {
+            put("incoming", passwords.incoming)
+            put("outgoing", outgoing)
+        }
+    }
+    suspend fun connectStandard(settings: MailServerSettings, password: String, expectedId: String? = null) =
+        connectStandard(settings, ServerPasswords(password), expectedId)
     /** Signs in at both servers before anything is stored. */
-    suspend fun connectStandard(settings: MailServerSettings, password: String, expectedId: String? = null) = request<Account>("connectStandard", refresh) {
-        put("settings", codec.encodeToJsonElement(settings)); put("appPassword", password)
+    suspend fun connectStandard(settings: MailServerSettings, passwords: ServerPasswords, expectedId: String? = null) = request<Account>("connectStandard", refresh) {
+        put("settings", codec.encodeToJsonElement(settings)); appPassword(passwords)
         if (expectedId != null) put("expectedId", expectedId)
     }.also {
         if (it.sample || it.provider != settings.provider || (expectedId != null && expectedId != it.id)) throw MailError("wrongAccount")
         device?.invalidate(it.id)
     }
     suspend fun serverSettings(id: String) = request<MailServerSettings>("serverSettings") { account(id) }
+    suspend fun syncStandard(id: String, password: String, background: Boolean) =
+        syncStandard(id, ServerPasswords(password), background)
     /** Like [sync], or like [backgroundSync] with [background]. */
-    suspend fun syncStandard(id: String, password: String, background: Boolean) = request<SyncResult>("syncStandard", refresh) {
-        account(id); put("appPassword", password); put("background", background)
+    suspend fun syncStandard(id: String, passwords: ServerPasswords, background: Boolean) = request<SyncResult>("syncStandard", refresh) {
+        account(id); appPassword(passwords); put("background", background)
     }
     suspend fun remoteSearch(id: String, token: String, query: String) = request<SyncResult>("remoteSearch", refresh) {
         account(id); put("token", token); put("query", query)

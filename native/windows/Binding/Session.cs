@@ -342,16 +342,16 @@ public static class Connection
             ? Commit(mail, provider, () => mail.Connect(provider, token, expectedId, ct), expectedId, saveCredential, ct)
             : throw new MailException("unavailable");
 
-    // Signs in at the two servers the user has confirmed. The app password goes to them and, under the ID of its account, into the vault.
+    // Sign in at both confirmed servers before replacing the account's single vault entry.
     public static async Task<Account> SignIn(Mail mail, Vault vault, MailServerSettings settings, string appPassword, string? expectedId,
-        CancellationToken ct)
+        CancellationToken ct, string? outgoingPassword = null)
     {
         if (settings.Provider is not (Provider.Imap or Provider.Pop3)) throw new MailException("unavailable");
         if (settings.Problem is string problem) throw new MailException(problem);
-        if (string.IsNullOrWhiteSpace(appPassword)) throw new MailException("serverPassword");
+        var password = ServerPassword.Supplied(appPassword, outgoingPassword);
         async Task<Account> Connect()
         {
-            try { return await mail.ConnectStandard(settings, appPassword, expectedId, ct); }
+            try { return await mail.ConnectStandard(settings, password, expectedId, ct); }
             // The usual words for these codes are about a mailbox that is already connected.
             catch (MailException e)
             {
@@ -362,7 +362,7 @@ public static class Connection
                 });
             }
         }
-        return await Commit(mail, settings.Provider, Connect, expectedId, id => vault.Save(id, Encoding.UTF8.GetBytes(appPassword), ct), ct);
+        return await Commit(mail, settings.Provider, Connect, expectedId, id => vault.Save(id, password.Encode(), ct), ct);
     }
 
     // The servers of a connected mailbox, for signing in there again. They stay as they are, because other servers make another mailbox.
@@ -374,12 +374,12 @@ public static class Connection
             ? settings : throw new MailException("wrongAccount");
     }
 
-    // The app password of an IMAP or POP3 mailbox. What is stored for a Google or Microsoft account never leaves through here.
+    // Opaque credential for sync, reply checks and message loading. Only standard mailboxes use this format.
     public static async Task<string> AppPassword(Vault vault, Account account, CancellationToken ct)
     {
         if (account.Sample || !account.Standard) throw new MailException("wrongAccount");
         var secret = await Task.Run(() => vault.Load(account.Id), ct);
-        try { return Encoding.UTF8.GetString(secret); }
+        try { return ServerPassword.Decode(secret); }
         finally { CryptographicOperations.ZeroMemory(secret); }
     }
 

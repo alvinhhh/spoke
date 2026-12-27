@@ -2,6 +2,7 @@
 use serde::Deserialize;
 use spoke_model::{Draft, Mutation, Provider, ThreadKey};
 use spoke_store::View;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -12,13 +13,25 @@ pub enum Mode {
     Forward,
 }
 
+/// Legacy clients send one string. A paired login must carry both fields in
+/// the same value, so an older engine rejects it instead of sharing the first.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ServerPassword {
+    Shared(Zeroizing<String>),
+    Separate {
+        incoming: Zeroizing<String>,
+        outgoing: Zeroizing<String>,
+    },
+}
+
 /// A read uses the registered mailbox's own transport. Reject a payload
 /// that contains more than one kind of credential before opening any socket.
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
-pub enum ReplyAccess {
+pub enum ReplyAccess<Password = String> {
     Provider { token: String },
-    Standard { app_password: String },
+    Standard { app_password: Password },
 }
 
 #[derive(Deserialize)]
@@ -256,12 +269,12 @@ pub enum Request {
     },
     ConnectStandard {
         settings: spoke_sync::standard::MailServerSettings,
-        app_password: String,
+        app_password: ServerPassword,
         expected_id: Option<String>,
     },
     SyncStandard {
         account_id: String,
-        app_password: String,
+        app_password: ServerPassword,
         #[serde(default)]
         background: bool,
     },

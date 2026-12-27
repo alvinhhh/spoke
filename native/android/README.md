@@ -89,11 +89,13 @@ By hand, check what these tests cannot see: TalkBack order, scrolling, swipes wi
 
 - Google and Microsoft addresses go on to their own sign-in. Services without IMAP or POP3 get an explanation.
 - Servers that are not known are typed in, with a choice between IMAP and POP3.
-- The last page shows both servers with port and encryption, and takes the app password. **Connect** sends it to exactly these servers. The engine signs in at both before it stores the mailbox.
+- The last page shows both servers with port and encryption, and takes the app password. By default both servers receive it. **Use a different password for SMTP** adds a separate outgoing app password; each server then receives only its own password. **Connect** signs in at both before the engine stores the mailbox.
 
-The app password is encrypted under the mailbox's ID once both servers have accepted it. It is never part of saved window state or a log, and no other sign-in stands in for it. A password that belongs to no mailbox is deleted after a removal, at the next start and in background work.
+The shared password or both separate passwords are encrypted in one credential record under the mailbox's ID once both servers have accepted them. Neither password is part of saved window state or a log, and no other sign-in stands in for them. A credential record that belongs to no mailbox is deleted after a removal, at the next start and in background work.
 
-If a server refuses the password, the engine stops signing in by itself, because repeated failures can lock an account. The inbox then offers **Sign in again**, which shows the stored servers and takes a new password or tries the saved one. A mailbox belongs to its servers and user names. To change them, remove it and add it again.
+If a server refuses a password, the engine stops signing in by itself, because repeated failures can lock an account. The inbox then offers **Sign in again**, which shows the stored servers and takes replacement passwords or tries the saved credentials. A mailbox belongs to its servers and user names. To change them, remove it and add it again.
+
+To verify reconnect, connect a test mailbox with separate incoming and SMTP app passwords, then restart the app. In Settings, choose **Sign in again** for that mailbox, leave the password field empty and **Use a different password for SMTP** off, then choose **Connect** to retry both saved credentials. Confirm that the connection succeeds and mail refreshes; this checks both server sign-ins without sending a message. Repeat with a shared-password test mailbox. Record only the result and any error code, without copying passwords or credential records into logs.
 
 Drafts of these mailboxes stay on this device. So do all changes in a POP3 mailbox. Search covers only downloaded mail. An IMAP label is a keyword without spaces or accents, and the label dialog says so. Mail servers need not keep a copy in Sent, so the outbox does not send people there to check an unconfirmed message.
 

@@ -72,10 +72,10 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | syncStandard | accountId, appPassword, background?:Bool | Sync the account using its stored IMAP or POP3 and SMTP settings. |
 | connect | provider (gmail or graph), token:String, expectedId?:String | Account verified by profile. Token lives only in memory. |
 | sync | accountId, token:String | {more:Bool,changed:Int,incomplete?:Bool,partial?:Bool} for one page. Graph checks overdue inbox mail first, then continues the saved folder rotation. A partial result means one folder failed while other folders can still load. |
-| checkReplies | accountId and exactly one of token or appPassword | Read incoming mail using the mailbox’s own provider. Uses the background page and time limits, with no submission, draft upload or remote mailbox edits. The response has the same shape as sync. Never fall back to sync if this operation fails. |
+| checkReplies | accountId and exactly one of token:String or appPassword:String (incoming only) | Read incoming mail using the mailbox’s own provider. Uses the background page and time limits, with no submission, draft upload or remote mailbox edits. The response has the same shape as sync. Never fall back to sync if this operation fails. |
 | backgroundSync | accountId, token:String | Same response as sync. Call once per mailbox per background wake. Checks the inbox before resuming other folders, using up to eight pages and a 20-second HTTP budget. Commits each completed page separately. A write interrupted after dispatch can require reconciliation. |
 | remoteSearch | accountId, token:String, query:String | {more:Bool,changed:Int,incomplete:Bool,limited?:Bool}. Relist even if changed is zero. |
-| loadMessage | accountId, threadId, messageId, messageRevision and exactly one of token or appPassword | {more:false,changed:Int}. Refresh the selected thread and search results on success. |
+| loadMessage | accountId, threadId, messageId, messageRevision and exactly one of token:String or appPassword:String (incoming only) | {more:false,changed:Int}. Refresh the selected thread and search results on success. |
 | chatgpt | accountId, action, action-specific fields | [ChatGPT sign-in and sample requests](chatgpt-api.md), desktop only |
 | handoff | action, action-specific fields | [Claude Code connector](handoff-api.md), desktop only |
 | getAI | accountId | Mailbox settings with route and pre-draft preferences |
@@ -94,6 +94,14 @@ A Page is {rows:Row[],more:Bool,incomplete:Bool,offline:Bool,version:Long}. A Ro
 
 For first-run smoke tests, use an isolated directory. Call sample, list(limit 2), thread, mutate(archive), undo, list, compose(reply), save, close and reopen, drafts. First row is work/quote, corrected price USD 650. Personal/renewal is in newsletters and searchable across accounts. Never pass real credentials into sample mode.
 
+## Standard mailbox credentials
+
+For custom IMAP and POP3 providers, review the incoming and SMTP server names, usernames, ports and encryption choices before accepting either credential. The default is one shared app password. **Use a different password for SMTP** lets the user supply a separate SMTP app password.
+
+Only `connectStandard` and `syncStandard` accept both forms of `appPassword`: a plain `String` for a shared password, or an object `{incoming:String,outgoing:String}` for separate passwords. Keep the shared form as a plain string on the wire. In the object form, `incoming` is the IMAP or POP3 app password and `outgoing` is the SMTP app password. `checkReplies` and `loadMessage` receive only the incoming password as a plain `appPassword:String`, including when SMTP uses a separate password.
+
+Keep the shared password or both separate passwords in one protected native credential record per mailbox. Supply them from that record for each operation; do not store passwords in the mail database.
+
 ## Online search and message details
 
 A cached search can return a `searchMatch` on a conversation. Its `messageId`, `at`, `folder` and `earlier` describe the source of the match. The row's sender, date and preview still describe the latest message. A match in a draft is labelled separately. A true `quoted` flag means the first body match falls inside detected quoted or forwarded text. The engine uses HTML quote formatting, plain-text quote markers and recognizable reply headers. It cannot infer every boundary in pasted text. The flag defaults to false when absent. It can be true even in the latest message.
@@ -104,7 +112,7 @@ Use one `remoteSearch` per eligible Gmail or Microsoft mailbox. IMAP and POP3 us
 
 `incomplete` covers pending pages, missing bodies and provider limits at the time of the call. `limited` marks a provider cap, an approximate filter or message IDs the provider could not return after retries. A later `list` reads current coverage, including bodies recovered since the last search. A row with `searchMatch.field` equal to `provider` has no matching passage to highlight yet. Attachment searches may show a provider match before the file list is available. Display the source and let the reader open the exact message. Local search can replace the provisional result when the body arrives.
 
-For a missing body use `loadMessage` with the selected message’s ID and revision as strings. Pass a current OAuth token for Gmail or Microsoft, or the app password for the registered IMAP or POP3 server. This read cannot advance sync, submit a draft or drain the outbox. A stale selection, changed identity or missing message requires a fresh read. A completed download may also change the set of matching rows.
+For a missing body use `loadMessage` with the selected message’s ID and revision as strings. Pass a current OAuth token for Gmail or Microsoft, or only the incoming app password as a plain string for the registered IMAP or POP3 server. This read cannot advance sync, submit a draft or drain the outbox. A stale selection, changed identity or missing message requires a fresh read. A completed download may also change the set of matching rows.
 
 A message in `thread` may contain `webLinks`, an array of unique destinations with `{start,length,host,url}`. The optional `repeats` array contains later start offsets of the same exact address, in order. Offsets and lengths use UTF-16 code units in the visible plain text. Rust returns at most 32 distinct literal HTTPS destinations and 32 more occurrences across the first 256 KiB of each message. Drafts and unavailable bodies have none. Validate every range, including repeats, against the text and reject overlaps. All visible copies lead to the same entry in the review list. Display the destination for review. Before copying or opening a link recheck the account, thread, message, revision and exact text range. Never fetch a preview.
 

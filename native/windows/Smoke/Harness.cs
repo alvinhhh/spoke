@@ -176,17 +176,29 @@ internal class Recorder(IEngine inner) : IEngine
     public (string Op, JsonElement Request)[] Calls => [.. calls];
     public int Count(string op) => calls.Count(c => c.Op == op);
     public void Clear() => calls.Clear();
-    // Never retain a model request in the recorder.
-    public string CallBytes(ulong id, byte[] json) => inner.CallBytes(id, json);
+    // Only scripted server requests use synthetic passwords. Never retain model or native requests here.
+    public string CallBytes(ulong id, byte[] json)
+    {
+        if (inner is Script)
+        {
+            using var document = JsonDocument.Parse(json.AsMemory(0, Array.IndexOf(json, (byte)0)));
+            var request = document.RootElement;
+            if (request.TryGetProperty("appPassword", out _)) Record(request);
+        }
+        return inner.CallBytes(id, json);
+    }
 
     public string Call(ulong id, string json)
     {
         using var document = JsonDocument.Parse(json);
-        var request = document.RootElement.Clone();
-        var op = request.GetProperty("op").GetString()!;
-        calls.Enqueue((op, request));
-        Before?.Invoke(op);
+        Record(document.RootElement);
         return inner.Call(id, json);
+    }
+    private void Record(JsonElement request)
+    {
+        var op = request.GetProperty("op").GetString()!;
+        calls.Enqueue((op, request.Clone()));
+        Before?.Invoke(op);
     }
     public void Cancel(ulong id) => inner.Cancel(id);
     public void Close() { Closed = true; inner.Close(); }

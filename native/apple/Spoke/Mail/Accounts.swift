@@ -59,16 +59,20 @@ struct AccountHost {
     }
 }
 
-/// The OS store holds SDK account identifiers and refresh material. Only short
-/// lived access tokens enter individual Rust provider requests.
+/// The OS store holds SDK account identifiers, refresh material and server
+/// passwords. Provider requests receive only the credentials they need.
 @MainActor
 final class AccountAccess {
-    private struct Credential: Codable, Equatable, Sendable {
+    private struct Credential: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
         let provider: MailProvider
         let client: String
         let subject: String
         let credential: Data?
         var server: MailServerSettings?
+
+        var description: String { "Credential(redacted)" }
+        var debugDescription: String { description }
+        var customMirror: Mirror { Mirror(self, children: [:]) }
     }
 
     private struct Attempt: Codable, Sendable {
@@ -154,14 +158,16 @@ final class AccountAccess {
         }
     }
 
-    func connect(_ settings: MailServerSettings, password: String, engine: any AccountEngine,
-                 existing: MailAccount? = nil) async throws -> MailAccount {
-        guard settings.provider.isStandard, !password.isEmpty else { throw MailFailure(code: "invalid") }
+    func connect(_ settings: MailServerSettings, password: String, outgoingPassword: String? = nil,
+                 engine: any AccountEngine, existing: MailAccount? = nil) async throws -> MailAccount {
+        guard settings.provider.isStandard, let secret = MailPassword(incoming: password, outgoing: outgoingPassword) else {
+            throw MailFailure(code: "invalid")
+        }
         return try await exclusively {
-            let request = MailRequest(op: "connectStandard", expectedId: existing?.id, settings: settings, appPassword: password)
+            let request = MailRequest(op: "connectStandard", expectedId: existing?.id, settings: settings, appPassword: secret)
             return try await self.register(request, settings.provider, nil, existing, engine) { id in
                 let server = try await self.server(of: id, engine)
-                return Credential(provider: settings.provider, client: "", subject: "", credential: Data(password.utf8), server: server)
+                return Credential(provider: settings.provider, client: "", subject: "", credential: secret.stored, server: server)
             }
         }
     }
@@ -213,7 +219,8 @@ final class AccountAccess {
                         isCurrent: @MainActor () -> Bool = { true }) async throws -> ProviderResult {
         var request = command
         if account.provider.isStandard {
-            request.appPassword = try await password(for: account, engine)
+            let secret = try await password(for: account, engine)
+            request.appPassword = command.op == "syncStandard" ? secret : secret.incomingOnly
         } else {
             request.token = try await access(account, engine: engine)
         }
@@ -361,15 +368,34 @@ final class AccountAccess {
         try await engine.extensionCall(MailRequest(op: "serverSettings", accountId: id), lane: .read)
     }
 
+    func usesSeparateSMTPPassword(for account: MailAccount, settings: MailServerSettings) async throws -> Bool {
+        guard !account.sample, account.provider.isStandard, settings.provider == account.provider,
+              settings.email == account.email else { throw MailFailure(code: "wrongAccount") }
+        try Task.checkCancellation()
+        do {
+            return try await queue(account.id) {
+                // An absent entry can be replaced. A locked vault still throws.
+                // Only a valid shared entry may suggest reusing a password.
+                guard let record = try await self.load(account.id) else { return true }
+                guard record.provider == account.provider, record.client.isEmpty, record.subject.isEmpty,
+                      record.server == settings else { throw MailFailure(code: "wrongAccount") }
+                guard let data = record.credential else { return true }
+                return MailPassword.hasPairPrefix(data) || MailPassword(stored: data) == nil
+            }.value
+        } catch { throw Self.failure(for: error) ?? MailFailure(code: "internal") }
+    }
+
     // MARK: Renewal
 
-    private func password(for account: MailAccount, _ engine: any AccountEngine) async throws -> String {
+    private func password(for account: MailAccount, _ engine: any AccountEngine) async throws -> MailPassword {
         guard !account.sample else { throw MailFailure(code: "wrongAccount") }
         do {
             return try await queue(account.id) {
-                guard let record = try await self.load(account.id), let secret = record.credential,
+                guard let record = try await self.load(account.id), record.provider == account.provider,
+                      record.client.isEmpty, record.subject.isEmpty, record.server?.provider == account.provider,
+                      let data = record.credential, let secret = MailPassword(stored: data),
                       record.server == (try await self.server(of: account.id, engine)) else { throw MailFailure(code: "unauthorized") }
-                return String(decoding: secret, as: UTF8.self)
+                return secret
             }.value
         } catch { throw Self.failure(for: error) ?? MailFailure(code: "internal") }
     }

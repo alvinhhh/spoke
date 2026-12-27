@@ -212,6 +212,128 @@ class SetupTest {
         assertTrue(host.fake.operations("connectStandard").isEmpty())
     }
 
+    @Test fun switchingToSeparateSmtpPasswordsRequiresBothFieldsEvenWhenReconnecting() = runTest {
+        for (reconnect in listOf(false, true)) {
+            val host = testHost()
+            val setup = setup(host, if (reconnect) host.atServers() else null)
+            host.fake.smtpPassword = "smtp-only"
+            if (!reconnect) find(setup, FASTMAIL.email)
+            assertFalse(setup.differentSmtpPassword)
+            assertEquals(reconnect, setup.ready)
+            setup.useDifferentSmtpPassword(true)
+            assertFalse(setup.ready)
+            setup.connect(); runCurrent()
+            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            setup.password.type(host.fake.accepted)
+            assertFalse(setup.ready)
+            setup.connect(); runCurrent()
+            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            setup.outgoingPassword.type(" \n")
+            assertFalse(setup.ready)
+            setup.outgoingPassword.type("smtp-only")
+            setup.password.type(" \n")
+            assertFalse(setup.ready)
+            setup.connect(); runCurrent()
+            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            setup.password.type(" ${host.fake.accepted}\n")
+            assertTrue(setup.ready)
+            val incoming = setup.password
+            val outgoing = setup.outgoingPassword
+            setup.connect(incoming, outgoing); runCurrent()
+            val pair = host.fake.operations("connectStandard").single().getValue("appPassword").jsonObject
+            assertEquals(host.fake.accepted, pair.getValue("incoming").jsonPrimitive.content)
+            assertEquals("smtp-only", pair.getValue("outgoing").jsonPrimitive.content)
+            assertEquals("", incoming.text.toString())
+            assertEquals("", outgoing.text.toString())
+            assertFalse(setup.ready)
+        }
+        assertEquals(2, done.size)
+    }
+
+    @Test fun changingPasswordModeErasesBothFieldsAndRejectsQueuedTapsFromEitherMode() = runTest {
+        val host = testHost()
+        val setup = setup(host)
+        find(setup, FASTMAIL.email)
+        val shared = setup.password
+        val hidden = setup.outgoingPassword
+        shared.type("shared")
+        setup.useDifferentSmtpPassword(true)
+        assertEquals("", shared.text.toString())
+        assertNotSame(shared, setup.password)
+        assertNotSame(hidden, setup.outgoingPassword)
+        val incoming = setup.password
+        val outgoing = setup.outgoingPassword
+        incoming.type(host.fake.accepted)
+        outgoing.type("smtp-only")
+        setup.connect(shared, hidden); runCurrent()
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        setup.useDifferentSmtpPassword(false)
+        assertEquals("", incoming.text.toString())
+        assertEquals("", outgoing.text.toString())
+        assertNotSame(incoming, setup.password)
+        assertNotSame(outgoing, setup.outgoingPassword)
+        assertFalse(setup.ready)
+        setup.password.type(host.fake.accepted)
+        setup.connect(setup.password, outgoing); runCurrent()
+        setup.connect(incoming, setup.outgoingPassword); runCurrent()
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        setup.connect(); runCurrent()
+        assertEquals(FASTMAIL.email, done.single().email)
+    }
+
+    @Test fun bothPasswordsAreErasedOnServerEditsBackAndDismissal() = runTest {
+        val host = testHost()
+        val setup = setup(host)
+        find(setup, FASTMAIL.email)
+        for (leave in listOf<() -> Unit>({ setup.edit() }, { setup.back() }, { setup.stop() })) {
+            setup.useDifferentSmtpPassword(true)
+            val incoming = setup.password
+            val outgoing = setup.outgoingPassword
+            incoming.type("incoming")
+            outgoing.type("outgoing")
+            leave()
+            assertEquals("", incoming.text.toString())
+            assertEquals("", outgoing.text.toString())
+            assertNotSame(incoming, setup.password)
+            assertNotSame(outgoing, setup.outgoingPassword)
+            setup.connect(incoming, outgoing); runCurrent()
+            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            if (setup.step == Setup.Step.Servers) setup.review()
+        }
+    }
+
+    @Test fun separatePasswordsCannotFollowACancelledAttemptOrAnotherSignInRoute() = runTest {
+        val host = testHost()
+        val setup = setup(host)
+        find(setup, FASTMAIL.email)
+        setup.useDifferentSmtpPassword(true)
+        val incoming = setup.password
+        val outgoing = setup.outgoingPassword
+        incoming.type(host.fake.accepted)
+        outgoing.type("smtp-only")
+        setup.connect(incoming, outgoing)
+        assertTrue(setup.back())
+        runCurrent()
+        assertEquals("", incoming.text.toString())
+        assertEquals("", outgoing.text.toString())
+        assertFalse(setup.ready)
+        setup.password.type(host.fake.accepted)
+        assertFalse(setup.ready)
+        setup.outgoingPassword.type("smtp-again")
+        assertTrue(setup.ready)
+        setup.connect(incoming, outgoing); runCurrent()
+        val nextIncoming = setup.password
+        val nextOutgoing = setup.outgoingPassword
+        assertTrue(setup.back())
+        assertEquals("", nextIncoming.text.toString())
+        assertEquals("", nextOutgoing.text.toString())
+        find(setup, "sam@gmail.com")
+        assertEquals(Provider.gmail, setup.route?.provider)
+        assertNull(setup.confirmation)
+        setup.connect(nextIncoming, nextOutgoing); runCurrent()
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+    }
+
     @Test fun changedAddressOrServersInvalidatePendingWork() = runTest {
         val host = testHost()
         val setup = setup(host)
@@ -229,13 +351,25 @@ class SetupTest {
         setup.password.type("first")
         setup.address.type("other@icloud.com")
         assertFalse(setup.ready)
+        assertEquals("", setup.password.text.toString())
+        assertNull(setup.confirmation)
         setup.connect(); runCurrent()
         setup.address.type(FASTMAIL.email)
+        setup.edit(); setup.review()
+        setup.useDifferentSmtpPassword(true)
+        val incoming = setup.password
+        val outgoing = setup.outgoingPassword
+        incoming.type(host.fake.accepted)
+        outgoing.type("smtp-only")
         setup.connect()
         setup.form!!.smtpHost.type("different.example")
         runCurrent()
         assertFalse(setup.ready)
-        assertEquals(FASTMAIL, setup.confirmation)
+        assertNull(setup.confirmation)
+        assertEquals("", incoming.text.toString())
+        assertEquals("", outgoing.text.toString())
+        setup.form!!.smtpHost.type(FASTMAIL.smtpHost)
+        assertFalse(setup.ready)
         setup.connect(); runCurrent()
         assertTrue(host.fake.operations("connectStandard").isEmpty())
     }
@@ -250,18 +384,22 @@ class SetupTest {
         assertTrue(setup.back())
         runCurrent()
         assertTrue(host.fake.operations("connectStandard").isEmpty())
-        assertSame(field, setup.password)
+        assertEquals("", field.text.toString())
+        assertNotSame(field, setup.password)
+        assertFalse(setup.ready)
+        val retry = setup.password
+        retry.type(host.fake.accepted)
         assertTrue(setup.ready)
         host.fake.failures["connectStandard"] = "offline"
         setup.connect(); runCurrent()
         assertEquals("unreachable", setup.problem)
-        assertSame(field, setup.password)
-        assertEquals(host.fake.accepted, field.text.toString())
+        assertSame(retry, setup.password)
+        assertEquals(host.fake.accepted, retry.text.toString())
         host.fake.failures.remove("connectStandard")
         setup.connect(); runCurrent()
         assertEquals(FASTMAIL.email, done.single().email)
-        assertEquals("", field.text.toString())
-        assertNotSame(field, setup.password)
+        assertEquals("", retry.text.toString())
+        assertNotSame(retry, setup.password)
         assertFalse(setup.ready)
     }
 
@@ -401,5 +539,83 @@ class SetupTest {
         val request = host.fake.operations("connectStandard").single()
         assertEquals(account.id to host.fake.accepted, request.getValue("expectedId").jsonPrimitive.content to request.getValue("appPassword").jsonPrimitive.content)
         assertFalse(setup.back())
+    }
+
+    @Test fun savedPairRetriesWithEmptyFieldsButNeverWithJustOneReplacement() = runTest {
+        val host = testHost()
+        val account = host.atServers()
+        host.fake.smtpPassword = "smtp-only"
+        val record = ServerPasswords(host.fake.accepted, "smtp-only").vaultRecord()
+        host.ledger.passwords.write(account.id, record)
+        val setup = setup(host, account)
+        assertTrue(setup.differentSmtpPassword)
+        assertTrue(setup.password.text.isEmpty() && setup.outgoingPassword.text.isEmpty())
+        assertTrue(setup.ready)
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        for (field in listOf(setup.password, setup.outgoingPassword)) {
+            field.type("replacement")
+            assertFalse(setup.ready)
+            setup.connect(); runCurrent()
+            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            field.type("")
+        }
+        assertTrue(setup.ready)
+        setup.connect(); runCurrent()
+        assertEquals(account.id, done.single().id)
+        assertEquals(record, host.ledger.passwords.read(account.id))
+        assertEquals(1, host.fake.operations("connectStandard").size)
+    }
+
+    @Test fun changingFromPairedToSharedRequiresAnExplicitReplacement() = runTest {
+        val host = testHost()
+        val account = host.atServers()
+        host.ledger.passwords.write(account.id, ServerPasswords("old-incoming", "old-outgoing").vaultRecord())
+        val setup = setup(host, account)
+        setup.useDifferentSmtpPassword(false)
+        assertFalse(setup.ready)
+        setup.connect(); runCurrent()
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        setup.password.type(host.fake.accepted)
+        assertTrue(setup.ready)
+        setup.connect(); runCurrent()
+        assertEquals(account.id, done.single().id)
+        assertEquals(host.fake.accepted, host.ledger.passwords.read(account.id))
+    }
+
+    @Test fun damagedPairStillRequestsSeparatePasswordsAndCanBeReplaced() = runTest {
+        val host = testHost()
+        val account = host.atServers()
+        host.ledger.passwords.write(account.id, "\nunknown-format")
+        val setup = setup(host, account)
+        assertTrue(setup.differentSmtpPassword)
+        assertTrue(setup.password.text.isEmpty() && setup.outgoingPassword.text.isEmpty())
+        setup.connect(); runCurrent()
+        assertEquals("appPassword", setup.problem)
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        host.fake.smtpPassword = "smtp-only"
+        setup.password.type(host.fake.accepted)
+        setup.outgoingPassword.type("smtp-only")
+        setup.connect(); runCurrent()
+        assertEquals(account.id, done.single().id)
+    }
+
+    @Test fun unreadableRecordAllowsReplacementButNoBlankRetry() = runTest {
+        val host = testHost()
+        val account = host.atServers()
+        host.ledger.passwords.unreadable += account.id
+        val setup = setup(host, account)
+        assertEquals(FASTMAIL, setup.confirmation)
+        assertTrue(setup.differentSmtpPassword)
+        assertFalse(setup.ready)
+        setup.connect(); runCurrent()
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        setup.password.type(host.fake.accepted)
+        assertFalse(setup.ready)
+        setup.useDifferentSmtpPassword(false)
+        assertTrue(setup.password.text.isEmpty())
+        assertFalse(setup.ready)
+        setup.password.type(host.fake.accepted)
+        setup.connect(); runCurrent()
+        assertEquals(account.id, done.single().id)
     }
 }

@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Show both credential destinations before unlocking the password field.
-/// Going back to edit either one clears the previous credential.
+/// Going back to edit either one clears both credentials.
 struct ServerSetup: View {
     @Environment(Workspace.self) private var model
     let existing: MailAccount?
@@ -9,13 +9,15 @@ struct ServerSetup: View {
     @State private var settings: MailServerSettings?
     @State private var otherIncoming: MailServerSettings.IncomingDraft?
     @State private var connected: MailAccount?
-    @State private var password = ""
+    @State private var credentials = ServerSetupCredentials()
     @State private var reviewing = false
     @State private var issue: String?
     @State private var loading = false
     @State private var task: Task<Void, Never>?
+    @State private var operationID = UUID()
+    @State private var connectionInProgress = false
     @FocusState private var focus: Field?
-    private enum Field { case email, password }
+    private enum Field { case email, password, smtpPassword }
 
     private var busy: Bool { loading || model.working }
     private var retrying: Bool { connected != nil || (existing != nil && settings == nil) }
@@ -58,11 +60,33 @@ struct ServerSetup: View {
                              : "Drafts stay on this device.")
                     }
                     Section {
-                        SecureField("App password", text: $password).focused($focus, equals: .password)
+                        SecureField(credentials.separateSMTP ? "\(value.provider.title) app password" : "App password",
+                                    text: $credentials.password)
+                            .focused($focus, equals: .password)
                             .accessibilityIdentifier("server-password")
-                            .onSubmit { if ready { connect(value) } }
+                            .submitLabel(credentials.separateSMTP ? .next : .go)
+                            .onSubmit {
+                                if credentials.separateSMTP { focus = .smtpPassword }
+                                else if ready { connect(value) }
+                            }
+                        Toggle("Use a different password for SMTP", isOn: Binding(
+                            get: { credentials.separateSMTP },
+                            set: {
+                                credentials.selectSeparateSMTP($0)
+                                issue = nil
+                                focus = .password
+                            }
+                        )).accessibilityIdentifier("server-separate-smtp-password")
+                        if credentials.separateSMTP {
+                            SecureField("SMTP app password", text: $credentials.outgoingPassword)
+                                .focused($focus, equals: .smtpPassword)
+                                .accessibilityIdentifier("server-smtp-password")
+                                .submitLabel(.go)
+                                .onSubmit { if ready { connect(value) } }
+                        }
                     } footer: {
-                        Text("Check both server names. Spoke sends the same app password to both.")
+                        Text(verbatim: value.passwordDestinations(separateSMTP: credentials.separateSMTP))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 } else if let bound = Binding($settings) {
                     ServerFields(server: bound, otherIncoming: $otherIncoming)
@@ -75,7 +99,6 @@ struct ServerSetup: View {
                             #if os(iOS)
                             .textInputAutocapitalization(.never).keyboardType(.emailAddress)
                             #endif
-                            .onChange(of: email) { issue = nil }
                             .onSubmit { if ready { lookup() } }
                     } footer: {
                         Text("For iCloud, Yahoo, Fastmail and other IMAP or POP3 accounts.")
@@ -110,8 +133,24 @@ struct ServerSetup: View {
             else if settings == nil { focus = .email }
         }
         .onDisappear {
-            task?.cancel()
-            password = ""
+            cancelOperation()
+            credentials.clear()
+        }
+        .onChange(of: settings) { credentials.clear() }
+        .onChange(of: email) {
+            credentials.clear()
+            issue = nil
+        }
+        .onChange(of: existing) {
+            cancelOperation()
+            credentials = ServerSetupCredentials()
+            settings = nil
+            otherIncoming = nil
+            connected = nil
+            reviewing = false
+            issue = nil
+            if let existing { loadSettings(existing) }
+            else { email = ""; focus = .email }
         }
     }
 
@@ -126,7 +165,7 @@ struct ServerSetup: View {
     private var ready: Bool {
         if busy { return false }
         if retrying { return issue != nil }
-        if reviewing { return !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if reviewing { return credentials.ready }
         return settings != nil || !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -135,14 +174,16 @@ struct ServerSetup: View {
         if let connected {
             loading = true
             issue = nil
+            let operation = beginOperation()
             task = Task {
-                defer { loading = false }
+                defer { if operationID == operation { loading = false } }
                 await finish(connected)
             }
         } else if let settings {
             if reviewing { connect(settings); return }
             issue = settings.setupIssue
             guard issue == nil else { return }
+            credentials.clear()
             reviewing = true
             focus = .password
         } else if let existing {
@@ -154,11 +195,13 @@ struct ServerSetup: View {
 
     private func loadSettings(_ account: MailAccount) {
         guard !loading else { return }
+        credentials.clear()
         guard let engine = model.engine else { issue = "Couldn’t open the mail cache."; return }
         issue = nil
         loading = true
+        let operation = beginOperation()
         task = Task {
-            defer { loading = false }
+            defer { if operationID == operation { loading = false } }
             do {
                 let saved: MailServerSettings = try await engine.call(.init(op: "serverSettings", accountId: account.id))
                 try Task.checkCancellation()
@@ -170,37 +213,63 @@ struct ServerSetup: View {
                     issue = problem
                     return
                 }
+                let separate = try await model.access.usesSeparateSMTPPassword(for: account, settings: saved)
+                try Task.checkCancellation()
+                guard operationID == operation else { return }
+                credentials = ServerSetupCredentials(separateSMTP: separate)
                 settings = saved
                 reviewing = true
                 focus = .password
             } catch {
                 guard !Task.isCancelled else { return }
-                issue = "Couldn’t load the saved mail servers for \(account.email)."
+                switch (error as? MailFailure)?.code {
+                case "storage": issue = "Can’t read the saved sign-in. Unlock this device and try again."
+                case "wrongAccount": issue = "These settings don’t match the account. Reopen it in Settings."
+                default: issue = "Couldn’t load the saved mail servers for \(account.email)."
+                }
             }
         }
     }
 
     private func close() {
-        password = ""
-        task?.cancel()
-        if model.signingIn { model.access.cancelSignIn() }
+        credentials.clear()
+        cancelOperation()
         model.sheet = nil
+    }
+
+    private func beginOperation() -> UUID {
+        operationID = UUID()
+        return operationID
+    }
+
+    private func cancelOperation() {
+        operationID = UUID()
+        task?.cancel()
+        task = nil
+        loading = false
+        if connectionInProgress {
+            model.access.cancelSignIn()
+            connectionInProgress = false
+        }
     }
 
     private func back() {
         issue = nil
-        password = ""
+        credentials.clear()
+        focus = nil
         if reviewing { reviewing = false }
         else { settings = nil; otherIncoming = nil; focus = .email }
     }
 
     private func lookup() {
         guard ready, existing == nil, settings == nil else { return }
+        credentials.clear()
         guard let engine = model.engine else { issue = "Couldn’t open the mail cache."; return }
         issue = nil
         loading = true
+        let operation = beginOperation()
         task = Task {
-            defer { loading = false }
+            defer { if operationID == operation { loading = false } }
             do {
                 let route: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: email))
                 try Task.checkCancellation()
@@ -231,22 +300,36 @@ struct ServerSetup: View {
 
     private func connect(_ value: MailServerSettings) {
         guard ready, reviewing, connected == nil, value == settings else { return }
-        guard let engine = model.engine else { issue = "Couldn’t open the mail cache."; return }
-        let secret = password
-        password = ""
+        guard let (secret, separateSecret) = credentials.take() else { return }
+        focus = nil
+        guard let engine = model.engine else {
+            issue = "Couldn’t open the mail cache."
+            focus = .password
+            return
+        }
         issue = nil
         loading = true
         model.working = true
         model.signingIn = true
+        connectionInProgress = true
+        let operation = beginOperation()
         task = Task {
-            defer { loading = false; model.working = false; model.signingIn = false }
+            defer {
+                if operationID == operation { loading = false }
+                connectionInProgress = false
+                model.working = false
+                model.signingIn = false
+            }
             do {
-                let account = try await model.access.connect(value, password: secret, engine: engine, existing: existing)
+                let account = try await model.access.connect(value, password: secret, outgoingPassword: separateSecret,
+                                                             engine: engine, existing: existing)
                 await finish(account)
             } catch {
                 guard !Task.isCancelled else { return }
+                credentials.clear()
+                focus = .password
                 switch (error as? MailFailure)?.code {
-                case "unauthorized": issue = "Sign-in failed. Check both usernames and the app password."
+                case "unauthorized": issue = "Sign-in failed. Check both usernames and app passwords."
                 case "denied": issue = "The server refused access. Check that your provider allows \(value.provider.title) and SMTP."
                 case "rateLimited": issue = "Too many sign-in attempts. Wait before trying again."
                 case "certificate": issue = "Can’t verify the server certificate. Check the server name and device clock."
@@ -254,9 +337,9 @@ struct ServerSetup: View {
                 case "wrongAccount": issue = existing == nil
                     ? "These servers don’t match the saved account. Open Settings and choose Sign in again."
                     : "These settings don’t match the account. Reopen it in Settings."
-                case "invalid": issue = "Check the app password and server settings."
+                case "invalid": issue = "Check the app passwords and server settings."
                 case "unavailable": issue = "These servers don’t support this sign-in method. Check your provider’s mail settings."
-                case "storage": issue = "Can’t save the app password. Unlock this device and try again."
+                case "storage": issue = "Can’t save the app passwords. Unlock this device and try again."
                 case "conflict": issue = "This account is refreshing. Try again when it finishes."
                 case "cancelled": issue = "The connection timed out. Try again."
                 default: issue = "Couldn’t establish a secure connection. Check the TLS settings and provider’s access rules."
@@ -283,6 +366,39 @@ struct ServerSetup: View {
     }
 }
 
+// Credentials live only in this form's state, never in server settings or restoration.
+struct ServerSetupCredentials {
+    var password = ""
+    var outgoingPassword = ""
+    private(set) var separateSMTP: Bool
+
+    init(separateSMTP: Bool = false) {
+        self.separateSMTP = separateSMTP
+    }
+
+    var ready: Bool {
+        !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (!separateSMTP || !outgoingPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    mutating func selectSeparateSMTP(_ enabled: Bool) {
+        guard enabled != separateSMTP else { return }
+        clear()
+        separateSMTP = enabled
+    }
+
+    mutating func clear() {
+        password = ""
+        outgoingPassword = ""
+    }
+
+    mutating func take() -> (password: String, outgoingPassword: String?)? {
+        defer { clear() }
+        guard ready else { return nil }
+        return (password, separateSMTP ? outgoingPassword : nil)
+    }
+}
+
 extension MailServerSettings {
     struct Destination: Equatable {
         let title, address, user: String
@@ -298,6 +414,13 @@ extension MailServerSettings {
     var smtpDestination: Destination {
         Destination(title: "SMTP · \(startTls ? "STARTTLS" : "TLS")",
                     address: "\(smtpHost):\(smtpPort)", user: smtpUsername)
+    }
+
+    func passwordDestinations(separateSMTP: Bool) -> String {
+        if separateSMTP {
+            return "Spoke sends the \(provider.title) password to \(incomingDestination.address) and the SMTP password to \(smtpDestination.address)."
+        }
+        return "Spoke sends the same app password to \(incomingDestination.address) and \(smtpDestination.address)."
     }
 
     private var defaultIncomingPort: Int {

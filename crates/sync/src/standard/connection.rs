@@ -13,28 +13,51 @@ use zeroize::Zeroizing;
 /// in the mailbox or shared between accounts.
 pub struct Server {
     settings: MailServerSettings,
-    secret: Zeroizing<String>,
+    incoming_password: Zeroizing<String>,
+    outgoing_password: Option<Zeroizing<String>>,
     deadline: Instant,
     stop: Arc<AtomicBool>,
 }
 
 impl Server {
+    /// Use the same password for incoming mail and SMTP.
     pub fn new(
         settings: MailServerSettings,
         secret: Zeroizing<String>,
         deadline: Instant,
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
+        Self::with_outgoing_password(settings, secret, None, deadline, stop)
+    }
+
+    /// SMTP shares the incoming password only when `outgoing` is `None`.
+    pub fn with_outgoing_password(
+        settings: MailServerSettings,
+        incoming: Zeroizing<String>,
+        outgoing: Option<Zeroizing<String>>,
+        deadline: Instant,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let settings = settings.validated()?;
-        if secret.trim().is_empty() || secret.len() > 1024 || secret.contains(char::is_control) {
-            return Err(Error::Invalid);
+        for secret in std::iter::once(&incoming).chain(outgoing.as_ref()) {
+            if secret.trim().is_empty() || secret.len() > 1024 || secret.contains(char::is_control)
+            {
+                return Err(Error::Invalid);
+            }
         }
         Ok(Self {
             settings,
-            secret,
+            incoming_password: incoming,
+            outgoing_password: outgoing,
             deadline,
             stop,
         })
+    }
+
+    fn smtp_password(&self) -> &str {
+        self.outgoing_password
+            .as_ref()
+            .unwrap_or(&self.incoming_password)
     }
 
     fn check(&self) -> Result<()> {
@@ -106,14 +129,14 @@ impl MailProtocol for Server {
     fn probe(&self) -> Result<()> {
         let s = &self.settings;
         match s.provider {
-            Provider::Imap => imap::probe(self.imap()?, &s.username, &self.secret)?,
-            Provider::Pop3 => pop3::probe(self.incoming()?, &s.username, &self.secret)?,
+            Provider::Imap => imap::probe(self.imap()?, &s.username, &self.incoming_password)?,
+            Provider::Pop3 => pop3::probe(self.incoming()?, &s.username, &self.incoming_password)?,
             _ => return Err(Error::Invalid),
         }
         smtp::probe(
             self.outgoing()?,
             &s.smtp_username,
-            &self.secret,
+            self.smtp_password(),
             s.start_tls,
         )
     }
@@ -130,7 +153,7 @@ impl MailProtocol for Server {
             Provider::Imap => imap::page(
                 self.imap()?,
                 &s.username,
-                &self.secret,
+                &self.incoming_password,
                 account_id,
                 cursor,
                 limit,
@@ -139,7 +162,7 @@ impl MailProtocol for Server {
             Provider::Pop3 => pop3::page(
                 self.incoming()?,
                 &s.username,
-                &self.secret,
+                &self.incoming_password,
                 account_id,
                 cursor,
                 limit,
@@ -152,14 +175,25 @@ impl MailProtocol for Server {
         if self.settings.provider != Provider::Imap {
             return Err(Error::Unsupported);
         }
-        imap::mutate(self.imap()?, &self.settings.username, &self.secret, id, op)
+        imap::mutate(
+            self.imap()?,
+            &self.settings.username,
+            &self.incoming_password,
+            id,
+            op,
+        )
     }
 
     fn imap_present(&self, _account_id: &str, id: &str) -> Result<bool> {
         if self.settings.provider != Provider::Imap {
             return Err(Error::Unsupported);
         }
-        imap::present(self.imap()?, &self.settings.username, &self.secret, id)
+        imap::present(
+            self.imap()?,
+            &self.settings.username,
+            &self.incoming_password,
+            id,
+        )
     }
 
     fn imap_change(
@@ -174,7 +208,7 @@ impl MailProtocol for Server {
         imap::mutate_checked(
             self.imap()?,
             &self.settings.username,
-            &self.secret,
+            &self.incoming_password,
             id,
             op,
             Some(expected_internet_id),
@@ -184,13 +218,17 @@ impl MailProtocol for Server {
     fn find(&self, account_id: &str, id: &str) -> Result<Message> {
         let s = &self.settings;
         match s.provider {
-            Provider::Imap => {
-                imap::message(self.imap()?, &s.username, &self.secret, account_id, id)
-            }
+            Provider::Imap => imap::message(
+                self.imap()?,
+                &s.username,
+                &self.incoming_password,
+                account_id,
+                id,
+            ),
             Provider::Pop3 => pop3::find(
                 || self.incoming(),
                 &s.username,
-                &self.secret,
+                &self.incoming_password,
                 account_id,
                 id,
             ),
@@ -218,7 +256,7 @@ impl MailProtocol for Server {
         smtp::submit(
             self.outgoing()?,
             &s.smtp_username,
-            &self.secret,
+            self.smtp_password(),
             s.start_tls,
             account,
             draft,
@@ -234,6 +272,63 @@ mod tests {
     use super::*;
     use crate::standard::mail_settings;
     use std::time::Duration;
+
+    #[test]
+    fn shared_password_is_borrowed_for_smtp() {
+        let settings = mail_settings("test@icloud.com").unwrap().settings.unwrap();
+        let server = Server::new(
+            settings,
+            Zeroizing::new("shared".to_owned()),
+            Instant::now(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        assert!(std::ptr::eq(
+            server.smtp_password(),
+            server.incoming_password.as_str()
+        ));
+    }
+
+    #[test]
+    fn separate_passwords_preserve_incoming_and_smtp_values() {
+        let settings = mail_settings("test@icloud.com").unwrap().settings.unwrap();
+        for provider in [Provider::Imap, Provider::Pop3] {
+            let mut settings = settings.clone();
+            settings.provider = provider;
+            let server = Server::with_outgoing_password(
+                settings,
+                Zeroizing::new(" incoming ".to_owned()),
+                Some(Zeroizing::new(" outgoing ".to_owned())),
+                Instant::now(),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+            assert!(server.incoming_password.as_str() == " incoming ");
+            assert!(server.smtp_password() == " outgoing ");
+        }
+    }
+
+    #[test]
+    fn both_passwords_must_pass_validation_before_connecting() {
+        let settings = mail_settings("test@icloud.com").unwrap().settings.unwrap();
+        let build = |incoming: &str, outgoing: &str| {
+            Server::with_outgoing_password(
+                settings.clone(),
+                Zeroizing::new(incoming.to_owned()),
+                Some(Zeroizing::new(outgoing.to_owned())),
+                Instant::now(),
+                Arc::new(AtomicBool::new(true)),
+            )
+        };
+        let limit = "é".repeat(512);
+        assert!(build(&limit, &limit).is_ok());
+        let over_limit = format!("{limit}x");
+        for invalid in ["", "   ", "a\nb", "a\0b", "a\u{85}b", &over_limit] {
+            assert!(matches!(build(invalid, "send"), Err(Error::Invalid)));
+            assert!(matches!(build("receive", invalid), Err(Error::Invalid)));
+        }
+    }
+
     #[test]
     fn cancelled_authentication_does_no_io() {
         let settings = mail_settings("test@icloud.com").unwrap().settings.unwrap();

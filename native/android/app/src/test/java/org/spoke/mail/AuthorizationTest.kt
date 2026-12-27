@@ -17,8 +17,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.boolean
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -346,6 +345,107 @@ class AuthorizationTest {
         host.fake.refused += account.id
         assertEquals(account.id, host.auth.connect(host.engine, FASTMAIL, null, account).id)
         assertTrue(host.fake.refused.isEmpty())
+    }
+
+    @Test fun separatePasswordsSurviveRestartAndOnlyIncomingIsUsedForReading() = runTest {
+        val host = testHost()
+        val account = host.atServers()
+        val calls = mutableListOf<JsonObject>()
+        val bridge = object : Bridge by host.fake {
+            override fun call(handle: Long, requestId: Long, json: String): String {
+                val request = Json.parseToJsonElement(json).jsonObject
+                val data = when (request.getValue("op").jsonPrimitive.content) {
+                    "connectStandard" -> Json.encodeToString(Account.serializer(), account)
+                    "syncStandard", "checkReplies", "loadMessage" -> """{"more":false,"changed":0}"""
+                    else -> return host.fake.call(handle, requestId, json)
+                }
+                calls += request
+                return """{"ok":true,"data":$data}"""
+            }
+        }
+        val engine = Engine(bridge, 1, StandardTestDispatcher(testScheduler))
+        val incoming = " read \"📬\" "
+        val outgoing = " send \\ ⛵ "
+        host.auth.connect(engine, FASTMAIL, incoming, account, outgoing)
+        val record = host.ledger.passwords.secrets.getValue(account.id)
+        assertTrue(record.startsWith('\n'))
+        assertEquals(setOf(account.id), host.ledger.passwords.ids())
+        val restored = restarted(host)
+        restored.connect(engine, FASTMAIL, null, account)
+        restored.refresh(engine, account)
+        restored.refresh(engine, account, background = true)
+        assertEquals(listOf("connectStandard", "connectStandard", "syncStandard", "syncStandard"),
+            calls.map { it.getValue("op").jsonPrimitive.content })
+        val pair = buildJsonObject { put("incoming", incoming); put("outgoing", outgoing) }
+        calls.forEach { assertEquals(pair, it["appPassword"]) }
+        assertEquals(listOf(false, true), calls.takeLast(2).map { it.getValue("background").jsonPrimitive.boolean })
+
+        calls.clear()
+        val message = Message(account.id, "message", "thread", from = "", senderName = "", to = emptyList(), cc = emptyList(),
+            subject = "", body = "", at = 1, unread = true, starred = false, folder = "inbox",
+            labels = listOf("spoke:body-unavailable"), attachments = emptyList(), revision = "r1")
+        restored.checkReplies(engine, account) { true }
+        restored.loadMessage(engine, account, message) { true }
+        assertEquals(listOf("checkReplies", "loadMessage"), calls.map { it.getValue("op").jsonPrimitive.content })
+        val fields = setOf("op", "accountId", "appPassword")
+        assertEquals(fields, calls.first().keys)
+        assertEquals(fields + setOf("threadId", "messageId", "messageRevision"), calls.last().keys)
+        calls.forEach { assertEquals(JsonPrimitive(incoming), it["appPassword"]) }
+
+        host.ledger.writable = false
+        assertEquals("storage", code { restored.connect(engine, FASTMAIL, "new", account, "other") })
+        assertEquals(record, host.ledger.passwords.read(account.id))
+        host.ledger.writable = true
+        assertTrue(restored.remove(engine, account, discardUnsent = false))
+        assertTrue(host.ledger.passwords.ids().isEmpty())
+    }
+
+    @Test fun savedModeUsesOnlyTheRecordMarkerEvenForDamagedOrEqualPairs() = runTest {
+        val host = testHost()
+        val account = host.atServers()
+        assertEquals(false, host.auth.savedSmtpMode(account.id))
+        val equal = ServerPasswords("same", "same").vaultRecord()
+        for (record in listOf(equal, equal.dropLast(1), "\n", "\nunknown")) {
+            host.ledger.passwords.write(account.id, record)
+            assertEquals(true, host.auth.savedSmtpMode(account.id))
+        }
+        host.ledger.passwords.unreadable += account.id
+        assertNull(host.auth.savedSmtpMode(account.id))
+    }
+
+    @Test fun savedRetryRejectsAChangedPasswordModeBeforeContactingEitherServer() = runTest {
+        val host = testHost()
+        val account = host.atServers()
+        assertEquals("appPassword", code { host.auth.connect(host.engine, FASTMAIL, null, account, retrySeparate = true) })
+        host.ledger.passwords.write(account.id, ServerPasswords("read", "send").vaultRecord())
+        assertEquals("appPassword", code { host.auth.connect(host.engine, FASTMAIL, null, account, retrySeparate = false) })
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+    }
+
+    @Test fun invalidPasswordsAndForgedRecordsNeverReachTheEngine() = runTest {
+        val host = testHost()
+        val account = host.atServers()
+        val pair = ServerPasswords("receive", "submit")
+        val record = pair.vaultRecord()
+        assertEquals("ServerPasswords(<redacted>)", pair.toString())
+        ServerPasswords("x".repeat(1024), "é".repeat(512))
+        for (value in listOf("", "  ", "a\u0000b", "a\u009fb", "\tword", "bad\r", "\uD800", record,
+            "x".repeat(1025), "é".repeat(513))) {
+            assertEquals("appPassword", code { host.auth.connect(host.engine, FASTMAIL, value, account) })
+            assertEquals("appPassword", code { host.auth.connect(host.engine, FASTMAIL, value, account, "ok") })
+            assertEquals("appPassword", code { host.auth.connect(host.engine, FASTMAIL, "ok", account, value) })
+        }
+        assertEquals("appPassword", code { host.auth.connect(host.engine, FASTMAIL, null, account, "submit") })
+        assertEquals(host.fake.accepted, host.ledger.passwords.read(account.id))
+        for (damaged in listOf("", "  ", "bad\u0000", record.dropLast(1), record.drop(1), record + "extra\n",
+            record.replace("v1", "v2"), record.replace("receive", " "), record.replace("submit", "bad\r"))) {
+            host.ledger.passwords.write(account.id, damaged)
+            assertEquals("appPassword", code { host.auth.connect(host.engine, FASTMAIL, null, account) })
+            assertEquals("appPassword", code { host.auth.refresh(host.engine, account, background = true) })
+            assertEquals("appPassword", code { host.auth.checkReplies(host.engine, account) { true } })
+            assertEquals(damaged, host.ledger.passwords.read(account.id))
+        }
+        for (op in listOf("connectStandard", "syncStandard", "checkReplies")) assertTrue(host.fake.operations(op).isEmpty())
     }
 
     @Test fun mailServersOnlyEverGetTheirOwnAppPassword() = runTest {

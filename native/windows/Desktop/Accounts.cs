@@ -27,8 +27,12 @@ internal sealed class Accounts(Mail mail, Vault vault)
         .WithRedirectUri("http://localhost").Build();
 
     // IMAP and POP3 mailboxes sign in at their own servers, without a browser.
-    public Task<Account> Connect(MailServerSettings settings, string appPassword, Account? expected, CancellationToken ct) =>
-        Connection.SignIn(mail, vault, settings, appPassword, expected?.Id, ct);
+    public Task<Account> Connect(MailServerSettings settings, string appPassword, Account? expected, CancellationToken ct,
+        string? outgoingPassword = null) =>
+        Connection.SignIn(mail, vault, settings, appPassword, expected?.Id, ct, outgoingPassword);
+
+    public Task<bool> PreferSeparatePasswords(Account account, CancellationToken ct) =>
+        ServerPasswordMode.PreferSeparate(vault, account, ct);
 
     // What a sync needs: the app password of an IMAP or POP3 mailbox, otherwise an access token. Neither ever stands in for the other.
     public Task<string> Secret(Account account, CancellationToken ct) =>

@@ -3,6 +3,7 @@ package org.spoke.mail
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -16,10 +17,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.heading
@@ -107,6 +110,10 @@ internal class Setup(
     var step by mutableStateOf(if (expected == null) Step.Address else Step.Connect); private set
     val address = TextFieldState()
     var password by mutableStateOf(TextFieldState()); private set
+    var outgoingPassword by mutableStateOf(TextFieldState()); private set
+    var differentSmtpPassword by mutableStateOf(false); private set
+    private var savedSeparate by mutableStateOf<Boolean?>(null)
+    val canRetrySaved get() = savedSeparate == differentSmtpPassword
     var confirmation by mutableStateOf<MailServerSettings?>(null); private set
     private var formAddress by mutableStateOf<String?>(null)
     var form by mutableStateOf<ServerForm?>(null); private set
@@ -132,9 +139,10 @@ internal class Setup(
         load = Load.Loading
         work {
             val saved = engine.serverSettings(account.id)
+            val separate = host.auth.savedSmtpMode(account.id)
             if (!current()) return@work
             form = ServerForm(saved)
-            confirm()
+            confirm(separate)
             load = if (confirmation == null) Load.Failed else Load.Idle
         }
     }
@@ -159,6 +167,7 @@ internal class Setup(
     }
 
     private fun discardForm() {
+        clearConfirmation()
         form = null
         formAddress = null
         visitedServers = false
@@ -190,16 +199,33 @@ internal class Setup(
         }
     }
 
-    private fun clearConfirmation() {
-        confirmation = null
+    private fun clearPasswords() {
         password.setTextAndPlaceCursorAtEnd("")
+        outgoingPassword.setTextAndPlaceCursorAtEnd("")
         password = TextFieldState()
+        outgoingPassword = TextFieldState()
     }
 
-    private fun confirm() {
+    private fun clearConfirmation() {
+        confirmation = null
+        savedSeparate = null
+        differentSmtpPassword = false
+        clearPasswords()
+    }
+
+    fun useDifferentSmtpPassword(different: Boolean) {
+        if (step != Step.Connect || connecting || different == differentSmtpPassword) return
+        clearPasswords()
+        differentSmtpPassword = different
+        problem = null
+    }
+
+    private fun confirm(savedMode: Boolean? = null) {
         val servers = form?.settings ?: return
         if (expected == null && formAddress != typed) return
         clearConfirmation()
+        savedSeparate = savedMode
+        differentSmtpPassword = expected != null && savedMode != false
         confirmation = servers
         problem = null
         step = Step.Connect
@@ -214,23 +240,32 @@ internal class Setup(
     }
     fun review() { if (step == Step.Servers) confirm() }
 
-    private fun confirmed(field: TextFieldState): MailServerSettings? {
-        if (step != Step.Connect || field !== password || (expected == null && formAddress != typed)) return null
-        if (expected == null && field.text.isBlank()) return null
-        return confirmation?.takeIf { it == form?.settings }
+    private fun confirmed(field: TextFieldState, outgoingField: TextFieldState): MailServerSettings? {
+        if (step != Step.Connect || field !== password || outgoingField !== outgoingPassword) return null
+        val servers = confirmation ?: return null
+        if ((expected == null && formAddress != typed) || servers != form?.settings) {
+            clearConfirmation()
+            return null
+        }
+        if (field.text.isBlank()) return servers.takeIf { canRetrySaved && outgoingField.text.isBlank() }
+        if (differentSmtpPassword && outgoingField.text.isBlank()) return null
+        return servers
     }
 
-    val ready get() = !connecting && confirmed(password) != null
+    val ready get() = !connecting && confirmed(password, outgoingPassword) != null
     /** A queued tap must still belong to the confirmation that displayed these servers. */
-    fun connect(field: TextFieldState = password) {
+    fun connect(field: TextFieldState = password, outgoingField: TextFieldState = outgoingPassword) {
         if (connecting) return
-        val servers = confirmed(field) ?: return
+        val servers = confirmed(field, outgoingField) ?: return
         connecting = true
         work {
             try {
-                if (confirmed(field) != servers) return@work
+                if (confirmed(field, outgoingField) != servers) return@work
                 // Copying often adds a space or a line break, which is never part of an app password.
-                val account = host.auth.connect(engine, servers, field.text.trim().toString().ifEmpty { null }, expected)
+                val incoming = field.text.trim().toString().ifEmpty { null }
+                val account = host.auth.connect(engine, servers, incoming, expected,
+                    outgoingPassword = if (differentSmtpPassword && incoming != null) outgoingField.text.trim().toString() else null,
+                    retrySeparate = savedSeparate)
                 if (!current()) return@work
                 clearConfirmation()
                 done(account)
@@ -243,6 +278,7 @@ internal class Setup(
         previous?.cancel()
         load = Load.Idle
         connecting = false
+        clearPasswords()
     }
 
     /** Returns false when there is no step before this one. */
@@ -332,7 +368,8 @@ internal fun Throwable.connecting() = MailError(when (code) {
                 Setup.Step.Servers -> MainButton("Continue", edge, setup.form?.settings != null, setup::review)
                 Setup.Step.Connect -> {
                     val field = setup.password
-                    MainButton("Connect", edge, setup.ready) { setup.connect(field) }
+                    val outgoingField = setup.outgoingPassword
+                    MainButton("Connect", edge, setup.ready) { setup.connect(field, outgoingField) }
                 }
             }
         }
@@ -410,9 +447,12 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
     Input(user, "$direction user name", KeyboardType.Email, Modifier.fillMaxWidth().padding(top = 8.dp), last)
 }
 
-/** Both servers in full, then the password. Nothing has been sent to them yet. */
+/** Both servers in full, then their credentials. Nothing has been sent to them yet. */
 @Composable private fun ConnectStep(setup: Setup, servers: MailServerSettings) {
-    var visible by remember(setup.password) { mutableStateOf(false) }
+    val field = setup.password
+    val outgoingField = setup.outgoingPassword
+    val separate = setup.differentSmtpPassword
+    val outgoingFocus = remember { FocusRequester() }
     @Composable fun Destination(title: String, host: String, how: String, user: String) {
         Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
             Heading(title, Modifier.padding(top = 16.dp))
@@ -422,23 +462,43 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
         }
     }
     Text(servers.email, style = MaterialTheme.typography.titleMedium)
-    Note("Both servers receive your app password." +
+    Note((if (separate) "Each server receives only its own app password."
+        else "Both servers receive the same app password.") +
         if (setup.expected == null) "" else " To change servers, remove this account and add it again.")
     val incoming = encryption(servers.incomingStartTls, servers.provider)
     Destination("Incoming mail", servers.incomingHost, "${servers.provider.protocol}, port ${servers.incomingPort}, $incoming", servers.username)
     Destination("Outgoing mail", servers.smtpHost, "SMTP, port ${servers.smtpPort}, ${encryption(servers.startTls)}", servers.smtpUsername)
     if (setup.expected == null) Note(if (servers.provider == Provider.pop3) "Drafts, archiving, labels and other changes stay on this device." else "Drafts stay on this device.",
         Modifier.padding(top = 8.dp))
-    OutlinedSecureTextField(setup.password, Modifier.fillMaxWidth().padding(top = 16.dp), enabled = !setup.connecting, label = { Text("App password") },
-        supportingText = {
-            Text("Create one in your provider’s security settings. Do not use your normal password." +
-                if (setup.expected == null) "" else " Leave this empty to try the saved one again.")
-        }, trailingIcon = {
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp).toggleable(separate, enabled = !setup.connecting, role = Role.Checkbox,
+        onValueChange = setup::useDifferentSmtpPassword).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(separate, onCheckedChange = null, enabled = !setup.connecting)
+        Text("Use a different password for SMTP", Modifier.weight(1f).padding(start = 8.dp, top = 12.dp, bottom = 12.dp),
+            style = MaterialTheme.typography.bodyMedium)
+    }
+    val support = "Create app passwords in your provider’s security settings. Do not use your normal password." +
+        when {
+            !setup.canRetrySaved -> ""
+            separate -> " Leave both fields empty to retry the saved passwords."
+            else -> " Leave this field empty to retry the saved password."
+        }
+    PasswordInput(field, if (separate) "Incoming app password" else "App password", support, !setup.connecting,
+        if (separate) ImeAction.Next else ImeAction.Done, next = if (separate) { { outgoingFocus.requestFocus() } } else null)
+    if (separate) PasswordInput(outgoingField, "SMTP app password", null, !setup.connecting, ImeAction.Done,
+        Modifier.focusRequester(outgoingFocus))
+}
+
+@Composable private fun PasswordInput(state: TextFieldState, label: String, support: String?, enabled: Boolean,
+                                     action: ImeAction, modifier: Modifier = Modifier, next: (() -> Unit)? = null) {
+    var visible by remember(state) { mutableStateOf(false) }
+    OutlinedSecureTextField(state, modifier.fillMaxWidth().padding(top = 16.dp), enabled = enabled, label = { Text(label) },
+        supportingText = support?.let { { Text(it) } }, trailingIcon = {
             val action = if (visible) "Hide" else "Show"
             TextButton(onClick = { visible = !visible }, Modifier.padding(end = 4.dp).semantics {
-                contentDescription = "$action app password"
+                contentDescription = "$action ${label.lowercase()}"
             }) { Text(action) }
         },
         textObfuscationMode = if (visible) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped,
-        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password, imeAction = ImeAction.Done))
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password, imeAction = action),
+        onKeyboardAction = next?.let { { _ -> it() } })
 }

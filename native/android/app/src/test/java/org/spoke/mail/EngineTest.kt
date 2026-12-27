@@ -149,6 +149,17 @@ class EngineTest {
             """{"op":"connectStandard","settings":$known,"appPassword":"secret","expectedId":"imap-1"}""",
             """{"op":"serverSettings","accountId":"imap-1"}""",
             """{"op":"syncStandard","accountId":"imap-1","appPassword":"secret","background":false}""").map(Json::parseToJsonElement), requests)
+        requests.clear()
+        val pair = """{"incoming":"same","outgoing":"same"}"""
+        val separate = ServerPasswords("same", "same")
+        engine.connectStandard(servers, separate, "imap-1")
+        engine.syncStandard("imap-1", separate, background = true)
+        assertEquals(listOf(
+            """{"op":"connectStandard","settings":$known,"appPassword":$pair,"expectedId":"imap-1"}""",
+            """{"op":"syncStandard","accountId":"imap-1","appPassword":$pair,"background":true}""").map(Json::parseToJsonElement), requests)
+        // An old shared password can contain arbitrary JSON and must stay a string.
+        engine.syncStandard("imap-1", ServerPasswords.restore(pair), background = false)
+        assertEquals(JsonPrimitive(pair), requests.last()["appPassword"])
         val upgraded = servers.copy(incomingPort = 143, incomingStartTls = true, smtpPort = 465, startTls = false)
         engine.connectStandard(upgraded, "secret")
         val sent = requests.last().getValue("settings").jsonObject

@@ -408,10 +408,12 @@ public sealed partial class Mail : IAsyncDisposable
     public Task<MailSettings> MailSettings(string email) => Call<MailSettings>(new { op = "mailSettings", email });
     // For IMAP and POP3. The engine signs in at both servers before it stores anything.
     public Task<Account> ConnectStandard(MailServerSettings settings, string appPassword, string? expectedId, CancellationToken ct = default) =>
-        Call<Account>(new { op = "connectStandard", settings, appPassword, expectedId }, ct, refresh, stored: true);
+        ConnectStandard(settings, ServerPassword.Supplied(appPassword), expectedId, ct);
+    internal Task<Account> ConnectStandard(MailServerSettings settings, ServerPassword appPassword, string? expectedId, CancellationToken ct) =>
+        Call<Account>(new { op = "connectStandard", settings, appPassword, expectedId }, ct, refresh, stored: true, sensitive: true);
     public Task<MailServerSettings> ServerSettings(string accountId) => Call<MailServerSettings>(new { op = "serverSettings", accountId });
     public Task<SyncPage> SyncStandard(string accountId, string appPassword, bool background = false, CancellationToken ct = default) =>
-        Call<SyncPage>(new { op = "syncStandard", accountId, appPassword, background }, ct, refresh);
+        Call<SyncPage>(new { op = "syncStandard", accountId, appPassword = ServerPassword.Stored(appPassword), background }, ct, refresh, sensitive: true);
     public Task<SyncPage> RemoteSearch(string accountId, string token, string query, CancellationToken ct) =>
         Call<SyncPage>(new { op = "remoteSearch", accountId, token, query }, ct, refresh);
     public Task SetLocalAI(string accountId, bool enabled) =>

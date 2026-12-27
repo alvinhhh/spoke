@@ -471,6 +471,68 @@ struct MailAction: Encodable, Sendable {
     static func star(_ star: Bool) -> Self { MailAction(kind: "star", value: star) }
 }
 
+struct MailPassword: Encodable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    private let incoming: String
+    private var outgoing: String?
+
+    init?(incoming: String, outgoing: String? = nil) {
+        guard Self.valid(incoming), outgoing.map(Self.valid) ?? true else { return nil }
+        self.incoming = incoming
+        self.outgoing = outgoing
+    }
+
+    private static func valid(_ value: String) -> Bool {
+        value.utf8.count <= 1024 && value.unicodeScalars.contains { !$0.properties.isWhitespace }
+            && !value.unicodeScalars.contains { $0.properties.generalCategory == .control }
+    }
+
+    var incomingOnly: Self {
+        var copy = self
+        copy.outgoing = nil
+        return copy
+    }
+
+    // The original record is raw UTF-8. LF cannot occur in a password, so it
+    // reserves the version tag, separates fields and detects a truncated pair.
+    private static let tag = Data("\nSpoke-Mail-Password-1\n".utf8)
+
+    // A damaged or unknown pair still needs two fresh passwords on reconnect.
+    static func hasPairPrefix(_ stored: Data) -> Bool { stored.first == 0x0A }
+
+    var stored: Data {
+        guard let outgoing else { return Data(incoming.utf8) }
+        return Self.tag + Data("\(incoming)\n\(outgoing)\n".utf8)
+    }
+
+    init?(stored: Data) {
+        if Self.hasPairPrefix(stored) {
+            guard stored.starts(with: Self.tag) else { return nil }
+            let payload = stored.dropFirst(Self.tag.count)
+            let fields: [Data] = payload.split(separator: 0x0A, maxSplits: 2, omittingEmptySubsequences: false)
+            guard fields.count == 3, fields[2].isEmpty,
+                  let incoming = String(bytes: fields[0], encoding: .utf8),
+                  let outgoing = String(bytes: fields[1], encoding: .utf8) else { return nil }
+            self.init(incoming: incoming, outgoing: outgoing)
+        } else {
+            guard let shared = String(data: stored, encoding: .utf8) else { return nil }
+            self.init(incoming: shared)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        if let outgoing {
+            try value.encode(["incoming": incoming, "outgoing": outgoing])
+        } else {
+            try value.encode(incoming)
+        }
+    }
+
+    var description: String { "MailPassword(redacted)" }
+    var debugDescription: String { description }
+    var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 /// Typed envelope shared by the worker queues. Secrets are never persisted in a request log.
 struct MailRequest: Encodable, Sendable {
     let op: String
@@ -496,7 +558,7 @@ struct MailRequest: Encodable, Sendable {
     var hasAttachments: Bool?
     var confirmed: Bool?
     var settings: MailServerSettings?
-    var appPassword: String?
+    var appPassword: MailPassword?
     var background: Bool?
     var email: String?
     var previousAddress, newAddress, challenge: String?

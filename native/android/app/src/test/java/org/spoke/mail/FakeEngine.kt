@@ -38,6 +38,14 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     var sync: (String) -> SyncResult = { SyncResult(more = false, changed = 0) }
     /** The app password that mail servers accept here. */
     var accepted = "abcd-efgh"
+    var smtpPassword: String? = null
+    private fun acceptsLogin(request: JsonObject): Boolean {
+        val outgoing = smtpPassword ?: return request["appPassword"] == JsonPrimitive(accepted)
+        return request["appPassword"] == buildJsonObject {
+            put("incoming", accepted)
+            put("outgoing", outgoing)
+        }
+    }
     val servers = mutableMapOf<String, MailServerSettings>()
     /** Mailboxes whose app password was refused. The engine does not try these again unasked. */
     val refused = mutableSetOf<String>()
@@ -313,7 +321,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             val wanted = codec.decodeFromJsonElement<MailServerSettings>(request.getValue("settings"))
             val id = "${wanted.provider}-${wanted.hashCode()}"
             if (request.maybe("expectedId").let { it != null && it != id } || accounts.any { it.email == wanted.email && it.id != id }) throw MailError("wrongAccount")
-            if (request.text("appPassword") != accepted) throw MailError("unauthorized")
+            if (!acceptsLogin(request)) throw MailError("unauthorized")
             if (accounts.none { it.id == id }) accounts += Account(id, wanted.provider, wanted.email, wanted.email, emptyList(), "", false)
             servers[id] = wanted; refused -= id
             json(account(id))
@@ -321,7 +329,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         "serverSettings" -> json(servers[request.text("accountId")] ?: throw MailError("unavailable"))
         "syncStandard" -> {
             val id = account(request.text("accountId")).id
-            if (request.text("appPassword") != accepted) refused += id
+            if (!acceptsLogin(request)) refused += id
             if (id in refused) throw MailError("unauthorized")
             json(sync(id))
         }

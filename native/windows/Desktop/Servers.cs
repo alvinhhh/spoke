@@ -55,16 +55,18 @@ internal sealed partial class Workspace
     // Incomplete servers are filled in first. Connecting starts only from the dialog that shows both of them.
     private async Task ConnectServers(Mail owner, MailServerSettings settings, Account? expected = null, MailServerSettings? pop3 = null)
     {
+        if (!CanConnect(owner)) return;
+        bool preferSeparate = expected != null && await auth.PreferSeparatePasswords(expected, work.Token);
         var servers = new ServerForm(settings, pop3);
         bool edit = settings.Problem != null;
-        while (CanConnect(owner))
+        while (CanConnect(owner) && !Removing())
         {
             if (edit)
             {
                 if (await EditServers(servers) is not MailServerSettings edited || !CanConnect(owner)) return;
                 settings = edited;
             }
-            (var account, edit) = await ConfirmServers(owner, settings, expected);
+            (var account, edit) = await ConfirmServers(owner, settings, expected, preferSeparate);
             if (account != null) { await Connected(owner, account); return; }
             if (!edit) return;
         }
@@ -228,17 +230,24 @@ internal sealed partial class Workspace
         return result == ContentDialogResult.Primary ? edited : null;
     }
 
-    // Shows where the app password goes and connects only when told to. Problems leave the dialog open, with the password still in it.
-    // A different confirmation starts with an empty field, even after a minor edit.
-    private async Task<(Account? Account, bool Edit)> ConfirmServers(Mail owner, MailServerSettings settings, Account? expected)
+    // Shows where each app password goes and connects only when told to. Credentials are cleared after every attempt or edit.
+    private async Task<(Account? Account, bool Edit)> ConfirmServers(Mail owner, MailServerSettings settings, Account? expected, bool preferSeparate)
     {
         var servers = settings.Destinations;
         var places = Column(8, servers.Select(s => Column(0, ServerText(s.Server), ServerText(s.User, Theme.Secondary))).ToArray());
-        var password = new PasswordBox { Header = "App password" };
+        var password = new PasswordBox();
+        var separatePassword = new CheckBox
+        {
+            Content = ServerText("Use a different password for SMTP"), MinHeight = 32, Padding = new(0), IsChecked = preferSeparate
+        };
+        AutomationProperties.SetName(separatePassword, "Use a different password for SMTP");
+        var outgoingPassword = new PasswordBox { Header = "SMTP app password" };
+        AutomationProperties.SetName(outgoingPassword, "SMTP app password");
         // The focus starts in this field, so a screen reader names both servers and user names there.
-        AutomationProperties.SetHelpText(password, string.Join(" ", servers.Select(s => $"{s.Server}. {s.User}.")));
+        var destinations = string.Join(" ", servers.Select(s => $"{s.Server}. {s.User}."));
+        var routing = ServerText("");
         var note = DialogNote();
-        var content = Column(12, ServerText("Check both server names. Each receives the same app password."), places, password,
+        var content = Column(12, ServerText("Check both server names."), places, routing, password, separatePassword, outgoingPassword,
             ServerText("Create an app password in your provider’s security settings.", Theme.Secondary),
             ServerText(settings.Provider == Provider.Pop3 ? "Drafts and changes such as archiving stay on this device."
                 : "Changes such as archiving also reach the provider. Drafts stay on this device.", Theme.Secondary));
@@ -253,29 +262,62 @@ internal sealed partial class Workspace
         CancellationTokenSource? active = null;
         Account? connected = null;
         bool dismissed = false;
+        void ClearPasswords()
+        {
+            password.Password = "";
+            outgoingPassword.Password = "";
+        }
         void Dismiss()
         {
             if (connected != null || dismissed) return;
             dismissed = true;
             active?.Cancel();
+            ClearPasswords();
+            UpdateConnect();
         }
         void UpdateConnect() => window.IsPrimaryButtonEnabled = !dismissed && active == null
-            && connected == null && !string.IsNullOrWhiteSpace(password.Password);
+            && connected == null && !string.IsNullOrWhiteSpace(password.Password)
+            && (separatePassword.IsChecked != true || !string.IsNullOrWhiteSpace(outgoingPassword.Password));
         password.PasswordChanged += (_, _) => UpdateConnect();
+        outgoingPassword.PasswordChanged += (_, _) => UpdateConnect();
+        void ShowPasswordMode()
+        {
+            bool separate = separatePassword.IsChecked == true;
+            routing.Text = separate ? "Each server receives only its own password." : "Both servers receive the same password.";
+            var label = separate ? "Incoming app password" : "App password";
+            password.Header = label;
+            AutomationProperties.SetName(password, label);
+            AutomationProperties.SetHelpText(password, routing.Text + " " + destinations);
+            AutomationProperties.SetHelpText(outgoingPassword, routing.Text + " " + destinations);
+            outgoingPassword.Visibility = separate ? Visibility.Visible : Visibility.Collapsed;
+            outgoingPassword.IsEnabled = separate && !dismissed && active == null;
+            UpdateConnect();
+        }
+        ShowPasswordMode();
+        void ChangePasswordMode(object sender, RoutedEventArgs e)
+        {
+            active?.Cancel();
+            ClearPasswords();
+            ShowPasswordMode();
+        }
+        separatePassword.Checked += ChangePasswordMode;
+        separatePassword.Unchecked += ChangePasswordMode;
         // Cancel before the closing animation. Hide on success has already set connected.
         window.Closing += (_, _) => Dismiss();
         window.PrimaryButtonClick += (_, e) =>
         {
             e.Cancel = true;
             if (dismissed || active != null || !window.IsPrimaryButtonEnabled || !CanConnect(owner)) return;
-            submission = Submit(password.Password.Trim());
+            submission = Submit(password.Password.Trim(), separatePassword.IsChecked == true ? outgoingPassword.Password.Trim() : null);
         };
 
-        async Task Submit(string secret)
+        async Task Submit(string secret, string? outgoingSecret)
         {
-            bool typing = password.FocusState != FocusState.Unfocused;
+            PasswordBox? typing = password.FocusState != FocusState.Unfocused ? password
+                : outgoingPassword.FocusState != FocusState.Unfocused ? outgoingPassword : null;
             var source = active = login.Start();
-            password.IsEnabled = window.IsSecondaryButtonEnabled = false;
+            password.IsEnabled = outgoingPassword.IsEnabled = separatePassword.IsEnabled = window.IsSecondaryButtonEnabled = false;
+            ClearPasswords();
             UpdateConnect();
             try
             {
@@ -283,8 +325,8 @@ internal sealed partial class Workspace
                 online.Cancel();
                 try { await signing; } catch (Exception) { }
                 source.Token.ThrowIfCancellationRequested();
-                if (!CanConnect(owner)) return;
-                var attempt = auth.Connect(settings, secret, expected, source.Token);
+                if (dismissed || !CanConnect(owner)) return;
+                var attempt = auth.Connect(settings, secret, expected, source.Token, outgoingSecret);
                 signing = attempt;
                 var account = await attempt;
                 source.Token.ThrowIfCancellationRequested();
@@ -296,13 +338,17 @@ internal sealed partial class Workspace
             catch (Exception problem) { if (!dismissed) Say(note, Explain(problem), InfoBarSeverity.Error); }
             finally
             {
+                secret = "";
+                outgoingSecret = null;
+                ClearPasswords();
                 active = null;
                 login.Finish(source);
                 if (!dismissed && connected == null && dialog == window)
                 {
-                    password.IsEnabled = window.IsSecondaryButtonEnabled = true;
+                    password.IsEnabled = separatePassword.IsEnabled = window.IsSecondaryButtonEnabled = true;
+                    outgoingPassword.IsEnabled = separatePassword.IsChecked == true;
                     UpdateConnect();
-                    if (typing) password.Focus(FocusState.Programmatic);
+                    if (typing?.IsEnabled == true) typing.Focus(FocusState.Programmatic);
                 }
             }
         }
@@ -312,7 +358,7 @@ internal sealed partial class Workspace
         finally
         {
             Dismiss();
-            password.Password = "";
+            ClearPasswords();
             // A late response may still need to remove a newly registered account.
             if (submission is { IsCompleted: false })
             {

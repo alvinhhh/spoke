@@ -21,7 +21,7 @@ mod sample;
 mod snippets;
 
 use online::SyncMode;
-pub use request::{Mode, ReplyAccess, Request};
+pub use request::{Mode, ReplyAccess, Request, ServerPassword};
 use serde::Serialize;
 use serde_json::{Value, json};
 pub use spoke_model as model;
@@ -427,12 +427,21 @@ impl Engine {
         &self,
         r: Request,
         cancel: Cancel,
-        refresh: impl FnOnce(&str, ReplyAccess, SyncMode, &Cancel) -> Result<Value>,
+        refresh: impl FnOnce(&str, ReplyAccess<ServerPassword>, SyncMode, &Cancel) -> Result<Value>,
     ) -> Result<Value> {
         use Request::*;
         check(&cancel)?;
         let (id, access, mode) = match r {
-            CheckReplies { account_id, access } => (account_id, access, SyncMode::ReceiveOnly),
+            CheckReplies { account_id, access } => {
+                // A receive-only request has no field for a separate SMTP secret.
+                let access = match access {
+                    ReplyAccess::Provider { token } => ReplyAccess::Provider { token },
+                    ReplyAccess::Standard { app_password } => ReplyAccess::Standard {
+                        app_password: ServerPassword::Shared(zeroize::Zeroizing::new(app_password)),
+                    },
+                };
+                (account_id, access, SyncMode::ReceiveOnly)
+            }
             Sync { account_id, token } => (
                 account_id,
                 ReplyAccess::Provider { token },
@@ -487,9 +496,8 @@ impl Engine {
                 app_password,
                 expected_id,
             } => {
-                let server = spoke_sync::standard::Server::new(
+                let server = app_password.server(
                     settings,
-                    zeroize::Zeroizing::new(app_password),
                     std::time::Instant::now() + std::time::Duration::from_secs(90),
                     cancel.clone(),
                 )?;

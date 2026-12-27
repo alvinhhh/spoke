@@ -18,7 +18,7 @@ public sealed partial class Mail
         return Call<SyncPage>(new
         {
             op = "loadMessage", key.AccountId, key.ThreadId, messageId = message.Id, messageRevision = message.Revision,
-            token = account.Standard ? null : secret, appPassword = account.Standard ? secret : null
+            token = account.Standard ? null : secret, appPassword = account.Standard ? ServerPassword.Stored(secret, incomingOnly: true) : null
         }, ct, refresh, sensitive: true);
     }
 }

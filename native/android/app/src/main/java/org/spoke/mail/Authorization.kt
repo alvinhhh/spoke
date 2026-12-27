@@ -84,11 +84,28 @@ internal class Authorization(
         }
     }
 
-    /** Signs in at both mail servers, and stores the app password once they have accepted it. Without a [password], the stored one is tried again. */
-    suspend fun connect(engine: Engine, servers: MailServerSettings, password: String?, expected: Account? = null): Account = lock.withLock {
-        val secret = password ?: password(requireNotNull(expected).id)
-        enroll(engine, servers.provider, expected, ledger.passwords, secret) {
-            engine.connectStandard(servers, secret, expected?.id)
+    /** Only the mode leaves the IO worker. An unreadable record can still be replaced. */
+    suspend fun savedSmtpMode(id: String): Boolean? = lock.withLock {
+        withContext(io) {
+            try { ServerPasswords.usesSeparateSmtpPassword(ledger.passwords.read(id)) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null }
+        }
+    }
+
+    /** Retry the stored credentials when neither password is supplied. Replace both only after sign-in. */
+    suspend fun connect(engine: Engine, servers: MailServerSettings, password: String?, expected: Account? = null,
+                        outgoingPassword: String? = null, retrySeparate: Boolean? = null): Account = lock.withLock {
+        val credentials = when {
+            password != null -> ServerPasswords(password, outgoingPassword)
+            outgoingPassword == null && expected != null -> passwords(expected.id).also {
+                // The record may have changed since the user reviewed the two destinations.
+                if (retrySeparate != null && retrySeparate != (it.outgoing != null)) throw MailError("appPassword")
+            }
+            else -> throw MailError("appPassword")
+        }
+        enroll(engine, servers.provider, expected, ledger.passwords, credentials.vaultRecord()) {
+            engine.connectStandard(servers, credentials, expected?.id)
         }
     }
 
@@ -130,8 +147,9 @@ internal class Authorization(
             throw failure
         }
     }
-    private suspend fun password(id: String) = withContext(io) {
-        runCatching { ledger.passwords.read(id) }.getOrElse { throw MailError("appPassword") }
+    private suspend fun passwords(id: String) = withContext(io) {
+        val record = runCatching { ledger.passwords.read(id) }.getOrElse { throw MailError("appPassword") }
+        ServerPasswords.restore(record)
     }
 
     /** A sync already in flight may replace the offer. Wait for it to finish,
@@ -148,8 +166,8 @@ internal class Authorization(
         val current = connected(engine, account)
         val id = current.id
         if (current.provider.standard) {
-            val password = password(id)
-            try { engine.syncStandard(id, password, background) } catch (e: MailError) {
+            val credentials = passwords(id)
+            try { engine.syncStandard(id, credentials, background) } catch (e: MailError) {
                 throw when (e.code) { "unauthorized" -> MailError("appPassword"); "denied" -> MailError("serverDenied"); else -> e }
             }
         } else withToken(current) { token -> if (background) engine.backgroundSync(id, token) else engine.sync(id, token) }
@@ -168,7 +186,7 @@ internal class Authorization(
         } && needed()
         if (!current()) return@withLock null
         suspend fun submit(credential: String) = if (current()) request(credential) else null
-        if (account.provider.standard) submit(password(account.id)) else withToken(account, ::submit)
+        if (account.provider.standard) submit(passwords(account.id).incoming) else withToken(account, ::submit)
     }
 
     /** Asks the provider for matches that are not on this device yet. Mail servers offer no such search. */

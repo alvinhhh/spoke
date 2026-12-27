@@ -12,7 +12,10 @@ internal static class ServerTests
     [
         ("server requests", Requests), ("server encryption and ports", Encryption), ("servers of each protocol", Protocols), ("sign-in by address", Address), ("both servers before connecting", Destinations),
         ("app password stays with its account", Passwords), ("server sign-in canceled or refused", Refusals), ("signing in at the servers again", Again),
-        ("cancel while servers respond", LateReply), ("sync by provider", Sync)
+        ("separate SMTP password", SeparatePasswords), ("password mode on reconnect", ReconnectMode),
+        ("invalid server credentials", InvalidPasswords),
+        ("cancel while servers respond", LateReply), ("sync by provider", Sync),
+        ("reconnect during paged sync", ReconnectDuringSync), ("cancel standard sync", CancelStandardSync)
     ];
 
     private const string Secret = "made-up app password", Email = "sam@mail.example";
@@ -219,6 +222,8 @@ internal static class ServerTests
                 })
                 .On("serverSettings", _ => Servers)
                 .On("syncStandard", _ => new SyncPage(false, 0))
+                .On("checkReplies", _ => new SyncPage(false, 0))
+                .On("loadMessage", _ => new SyncPage(false, 0))
                 .On("status", _ => new { failed = 0, incomplete = false, localAI = false, offline = false, pending = 0, retryAfter = (long?)null })
                 .On("remove", r =>
                 {
@@ -258,6 +263,106 @@ internal static class ServerTests
         That(host.Engine.Calls.Where(c => c.Request.GetRawText().Contains(Secret)).Select(c => c.Op).SequenceEqual(["connectStandard", "syncStandard"]) &&
             host.Engine.Count("serverSettings") == 1 && host.Engine.Count("remove") == 1, "Only signing in and syncing carry the password");
         That(!Directory.GetFiles(root).Any(f => File.ReadAllBytes(f).AsSpan().IndexOf(Encoding.UTF8.GetBytes(Secret)) >= 0), "Nothing on the disk shows it");
+    });
+
+    private static Task SeparatePasswords() => WithVault(async (root, vault) =>
+    {
+        const string incoming = " read \"λ\" ", outgoing = " send \\📫 ";
+        foreach (var (account, settings) in new[] { (Imap, Servers), (Pop, PopServers) })
+        {
+            var host = new Host { Connects = () => account };
+            await using var mail = host.Mail;
+            await Connection.SignIn(mail, vault, settings, incoming, null, default, outgoing);
+            var stored = await Connection.AppPassword(vault, account, default);
+            That(stored == $"\n1\n{incoming}\n{outgoing}\n" && Directory.GetFiles(root).Length == 1, "One versioned vault entry");
+            That(await ServerPasswordMode.PreferSeparate(vault, account, default), "Reconnect defaults to separate passwords for a pair");
+            That(ServerPassword.Stored(stored).ToString() == "[redacted]" &&
+                ServerPassword.Stored(stored, incomingOnly: true).ToString() == "[redacted]", "Formatting does not reveal passwords");
+
+            await new SyncPump(mail, (a, ct) => Connection.AppPassword(vault, a, ct)).Run([account], () => Task.CompletedTask, default);
+            await mail.SyncStandard(account.Id, stored, background: true);
+            var requests = host.Engine.Calls.Where(c => c.Op is "connectStandard" or "syncStandard").ToArray();
+            That(requests.Select(c => c.Op).SequenceEqual(["connectStandard", "syncStandard", "syncStandard"]) &&
+                requests.All(c => c.Request.GetProperty("appPassword").GetRawText() == Wire.Encode(new { incoming, outgoing }) &&
+                    c.Request.EnumerateObject().Count() == (c.Op == "connectStandard" ? 3 : 4)) &&
+                !requests[1].Request.GetProperty("background").GetBoolean() && requests[2].Request.GetProperty("background").GetBoolean(),
+                "Sign-in and both sync modes send exactly the two supplied passwords");
+
+            await mail.CheckReplies(account, stored);
+            var message = new Message(account.Id, "m", "t", "", "", [], Email, "", [], [], "", "", "", 0, false, false,
+                "inbox", ["spoke:body-unavailable"], [], "");
+            await mail.LoadMessage(account, new(account.Id, "t"), message, stored);
+            var reads = host.Engine.Calls.Where(c => c.Op is "checkReplies" or "loadMessage").ToArray();
+            That(reads.Select(c => c.Op).SequenceEqual(["checkReplies", "loadMessage"]) &&
+                reads.All(c => c.Request.GetProperty("appPassword").GetString() == incoming &&
+                    c.Request.EnumerateObject().Count() == (c.Op == "checkReplies" ? 3 : 6)), "Read-only calls receive only the incoming password");
+
+            var failing = new Vault(root, (_, _) => throw new IOException(), (_, _) => throw new InvalidOperationException());
+            try
+            {
+                await Connection.SignIn(mail, failing, settings, "new incoming", account.Id, default, "new outgoing");
+                throw new InvalidOperationException("Expected the vault write to fail");
+            }
+            catch (IOException) { }
+            That(await Connection.AppPassword(vault, account, default) == stored && Directory.GetFiles(root).Length == 1 &&
+                host.Removed.Count == 0, "A failed replacement keeps both previous passwords");
+            const string literal = """{"incoming":"a","outgoing":"b"}""";
+            await Connection.SignIn(mail, vault, settings, literal, account.Id, default);
+            That(!await ServerPasswordMode.PreferSeparate(vault, account, default), "Replacing a pair with a shared password resets the mode");
+            That(await Connection.AppPassword(vault, account, default) == literal &&
+                host.Engine.Calls.Last(c => c.Op == "connectStandard").Request.GetProperty("appPassword").GetString() == literal,
+                "A shared password stays literal even when it looks like JSON");
+            vault.Forget(account.Id);
+            That(Directory.GetFiles(root).Length == 0, "No separate SMTP file remains");
+        }
+    });
+
+    private static Task ReconnectMode() => WithVault(async (root, vault) =>
+    {
+        That(await ServerPasswordMode.PreferSeparate(vault, Imap, default), "Missing credentials do not assume sharing");
+        foreach (var other in new[] { Google, Imap with { Sample = true } })
+            await Fails("wrongAccount", () => ServerPasswordMode.PreferSeparate(vault, other, default));
+
+        vault.Save(Imap.Id, Encoding.UTF8.GetBytes(Secret), default);
+        var unreadable = new Vault(root, Mask, (_, _) => throw new System.Security.Cryptography.CryptographicException());
+        That(await ServerPasswordMode.PreferSeparate(unreadable, Imap, default), "An unreadable record does not assume sharing");
+        await Canceled(ServerPasswordMode.PreferSeparate(vault, Imap, new CancellationToken(canceled: true)));
+
+        async Task CheckMode(byte[] bytes, bool separate)
+        {
+            var probe = new Vault(root, Mask, (_, _) =>
+            {
+                That(Thread.CurrentThread.IsThreadPoolThread && SynchronizationContext.Current == null, "Mode lookup runs off the dispatcher");
+                return bytes;
+            });
+            That(await ServerPasswordMode.PreferSeparate(probe, Imap, default) == separate, "Only a valid shared record defaults to sharing");
+            That(bytes.All(b => b == 0), "Mode lookup clears the decrypted buffer");
+        }
+        await CheckMode([0x0a, 0xff], separate: true);
+        await CheckMode([0xff], separate: true);
+        await CheckMode(Encoding.UTF8.GetBytes(" read λ 📫 "), separate: false);
+    });
+
+    private static Task InvalidPasswords() => WithVault(async (_, vault) =>
+    {
+        var host = new Host();
+        await using var mail = host.Mail;
+        foreach (var bad in new[] { "", " ", "a\0b", "\u0085test", "a\rb", "\n1\nread\nsend\n", "\ud800", new string('é', 513) })
+        {
+            await Fails("serverPassword", () => Connection.SignIn(mail, vault, Servers, bad, null, default, Secret));
+            await Fails("serverPassword", () => Connection.SignIn(mail, vault, Servers, Secret, null, default, bad));
+        }
+        foreach (var bad in new[] { "", " ", "x\ty", "\n", "\n2\na\nb\n", "\n1\na\nb", "\n1\na\n \n", "\n1\na\nb\nc\n", "\n1\na\nb\0\n" })
+        {
+            vault.Save(Imap.Id, Encoding.UTF8.GetBytes(bad), default);
+            That(await ServerPasswordMode.PreferSeparate(vault, Imap, default), "Damaged credentials do not assume sharing");
+            await Fails("unauthorized", () => Connection.AppPassword(vault, Imap, default));
+            await Fails("unauthorized", () => mail.SyncStandard(Imap.Id, bad, background: true));
+            await Fails("unauthorized", () => mail.CheckReplies(Imap, bad));
+        }
+        vault.Save(Imap.Id, [0xff], default);
+        await Fails("unauthorized", () => Connection.AppPassword(vault, Imap, default));
+        That(host.Engine.Calls.Length == 0, "Malformed input or storage never reaches a server");
     });
 
     private static Task Refusals() => WithVault(async (root, vault) =>
@@ -366,6 +471,68 @@ internal static class ServerTests
         That(host.Removed is ["pop3-1"] && host.Stored is [{ Id: "imap-1" }] && await Connection.AppPassword(vault, Imap, default) == "newer" &&
             Directory.GetFiles(root).Length == 1, "Another mailbox does not take its place");
     });
+
+    private static Task ReconnectDuringSync() => WithVault(async (_, vault) =>
+    {
+        foreach (var (account, settings) in new[] { (Imap, Servers), (Pop, PopServers) })
+        {
+            int pages = 0;
+            var engine = new Recorder(new Script()
+                .On("accounts", _ => new[] { account })
+                .On("connectStandard", _ => account)
+                .On("syncStandard", _ => new SyncPage(++pages < 3, 1)));
+            await using var mail = new Mail(engine);
+            Task<Account> SignIn(string password) => Connection.SignIn(mail, vault, settings, password, account.Id, default);
+            await SignIn(Secret);
+            engine.Clear();
+
+            bool lockedDuringRead = true, lockedDuringSync = true;
+            engine.Before = op =>
+            {
+                if (op == "syncStandard") lockedDuringSync &= mail.accountChanges.CurrentCount == 0;
+            };
+            Task reconnect = Task.CompletedTask;
+            var pump = new SyncPump(mail, async (owner, ct) =>
+            {
+                lockedDuringRead &= mail.accountChanges.CurrentCount == 0;
+                var password = await Connection.AppPassword(vault, owner, ct);
+                // Queue a reconnect after the read, before the pump submits the page.
+                if (pages < 2) reconnect = SignIn(pages == 0 ? "second" : "third");
+                return password;
+            });
+            // The change callback must be free to wait for sign-in before the next page.
+            await pump.Run([account], () => reconnect, default).WaitAsync(TimeSpan.FromSeconds(10));
+            That(lockedDuringRead && lockedDuringSync, "Each read and sync holds the sign-in lock");
+            That(pump.Problem(account.Id) == null && engine.Calls.Where(c => c.Op is "syncStandard" or "connectStandard")
+                .Select(c => (c.Op, c.Request.GetProperty("appPassword").GetString())).SequenceEqual([
+                    ("syncStandard", Secret), ("connectStandard", "second"), ("syncStandard", "second"),
+                    ("connectStandard", "third"), ("syncStandard", "third")]),
+                "A reconnect waits for the current page and the next page uses its replacement password");
+        }
+    });
+
+    private static async Task CancelStandardSync()
+    {
+        var engine = new Recorder(new Script().On("syncStandard", _ => new SyncPage(false, 0)));
+        await using var mail = new Mail(engine);
+        using var stop = new CancellationTokenSource();
+        int reads = 0;
+        var pump = new SyncPump(mail, (_, _) => { reads++; stop.Cancel(); return Task.FromResult(Secret); });
+        Task Run(CancellationToken ct) => pump.Run([Imap], () => Task.CompletedTask, ct);
+        using var waiting = new CancellationTokenSource();
+        await mail.accountChanges.WaitAsync();
+        try
+        {
+            var run = Run(waiting.Token);
+            waiting.Cancel();
+            await Canceled(run.WaitAsync(TimeSpan.FromSeconds(10)));
+            That(reads == 0 && mail.accountChanges.CurrentCount == 0, "A canceled waiter neither reads nor releases the sign-in lock");
+        }
+        finally { mail.accountChanges.Release(); }
+        await Canceled(Run(stop.Token));
+        That(reads == 1 && engine.Count("syncStandard") == 0 && mail.accountChanges.CurrentCount == 1 && !pump.Running,
+            "Canceling during the read releases the lock without submitting a page");
+    }
 
     private static async Task Sync()
     {

@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicUsize;
 
 mod imap;
 mod parent;
+mod reauth;
 
 #[derive(Clone)]
 struct Fake {
@@ -152,6 +153,78 @@ impl Fake {
                 Ok(self.clone())
             },
         )
+    }
+}
+
+#[test]
+fn separate_passwords_travel_together_only_for_setup_and_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &[21; 32]).unwrap();
+    let pair = json!({"incoming":"receive", "outgoing":"submit"});
+    let settings = fake(Provider::Imap).settings;
+    let login: Request = serde_json::from_value(json!({
+        "op":"connectStandard", "settings":settings, "appPassword":pair
+    }))
+    .unwrap();
+    assert!(matches!(login, Request::ConnectStandard {
+        app_password: ServerPassword::Separate { incoming, outgoing }, ..
+    } if *incoming == "receive" && *outgoing == "submit"));
+    for background in [false, true] {
+        let request = serde_json::from_value(json!({
+            "op":"syncStandard", "accountId":"work", "background":background, "appPassword":pair
+        }))
+        .unwrap();
+        app.dispatch(request, Arc::default(), |id, access, mode, _| {
+            assert_eq!(id, "work");
+            assert!(
+                mode == if background {
+                    SyncMode::Background
+                } else {
+                    SyncMode::Foreground
+                }
+            );
+            assert!(matches!(access, ReplyAccess::Standard {
+                app_password: ServerPassword::Separate { incoming, outgoing }
+            } if *incoming == "receive" && *outgoing == "submit"));
+            Ok(Value::Null)
+        })
+        .unwrap();
+    }
+    for op in ["checkReplies", "loadMessage"] {
+        let mut request = json!({"op":op, "accountId":"work", "appPassword":"receive"});
+        if op == "loadMessage" {
+            request["threadId"] = json!("thread");
+            request["messageId"] = json!("message");
+            request["messageRevision"] = json!("revision");
+        }
+        assert!(serde_json::from_value::<Request>(request.clone()).is_ok());
+        request["appPassword"] = pair.clone();
+        assert!(serde_json::from_value::<Request>(request).is_err());
+    }
+}
+
+#[test]
+fn partial_or_ambiguous_smtp_credentials_never_select_the_shared_login() {
+    for bad in [
+        json!({"incoming":"receive"}),
+        json!({"outgoing":"submit"}),
+        json!({"incoming":"receive","outgoing":null}),
+        json!({"incoming":"receive","outgoing":"submit","token":"other"}),
+        json!(["receive", "submit"]),
+    ] {
+        let request = json!({"op":"syncStandard", "accountId":"work","appPassword":bad});
+        assert!(serde_json::from_value::<Request>(request).is_err());
+    }
+    let settings = fake(Provider::Imap).settings;
+    for invalid in ["", "  ", "one\ntwo"] {
+        let credentials: ServerPassword = serde_json::from_value(json!({
+            "incoming":"receive", "outgoing":invalid
+        }))
+        .unwrap();
+        assert!(matches!(
+            credentials.server(settings.clone(), Instant::now(), Arc::default()),
+            Err(Remote::Invalid)
+        ));
     }
 }
 
@@ -509,7 +582,7 @@ fn reply_check_reads_imap_and_pop3_without_smtp_or_imap_edits() {
         .unwrap();
         let page = app.dispatch(request, Arc::default(), |account, access, mode, cancel| {
             assert_eq!(account, id);
-            assert!(matches!(access, ReplyAccess::Standard { app_password } if app_password == "fixture"));
+            assert!(matches!(access, ReplyAccess::Standard { app_password: ServerPassword::Shared(password) } if *password == "fixture"));
             assert!(mode == SyncMode::ReceiveOnly);
             app.refresh_servers(account, mode, cancel, |_, _| Ok(server.clone()))
         }).unwrap();

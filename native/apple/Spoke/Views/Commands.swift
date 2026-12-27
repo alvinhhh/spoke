@@ -3,6 +3,10 @@ import SwiftUI
 
 enum MailCommand: String, CaseIterable, Identifiable {
     case compose, reply, replyAll, forward, replyFrom, replyAllFrom, forwardFrom, archive, star, read, snooze, followUpDone, followUpLater, trash, move, undo, search, next, previous, summarize, drafts, outbox, all, settings, help
+    case inbox, sent, snoozed, starred, reminders
+    #if os(macOS)
+    case readingPane, mailboxSidebar, contactSidebar
+    #endif
     var id: String { rawValue }
     var spec: (String, String, String) {
         switch self {
@@ -29,6 +33,16 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .drafts: return ("Drafts", "doc", "")
         case .outbox: return ("Outbox", "tray.and.arrow.up", "")
         case .all: return ("All Mail", "tray.full", "")
+        case .inbox: return ("Go to Inbox", MailView.inbox.icon, "")
+        case .sent: return ("Go to Sent", MailView.sent.icon, "")
+        case .snoozed: return ("Go to Snoozed", MailView.snoozed.icon, "")
+        case .starred: return ("Go to Starred", MailView.starred.icon, "")
+        case .reminders: return ("Go to Follow-ups", MailView.reminders.icon, "")
+        #if os(macOS)
+        case .readingPane: return ("Reading pane", "rectangle.split.2x1", "⌥⌘2")
+        case .mailboxSidebar: return ("Mailbox sidebar", "sidebar.left", "⌘B")
+        case .contactSidebar: return ("Contact sidebar", "sidebar.right", "⌘.")
+        #endif
         case .settings: return ("Settings", "gearshape", "⌘,")
         case .help: return ("Commands and shortcuts", "command", "?")
         }
@@ -38,7 +52,10 @@ enum MailCommand: String, CaseIterable, Identifiable {
         return model.rows.filter { model.marked.contains($0.id) }
     }
 
-    @MainActor func label(in model: Workspace) -> String {
+    @MainActor func label(in model: Workspace, isShown: Bool? = nil) -> String {
+        if let isShown {
+            return (isShown ? "Hide " : "Show ") + spec.0.lowercased()
+        }
         switch self {
         case .reply: return model.selectedRow?.replyLabel ?? spec.0
         case .replyAll: return model.selectedRow?.replyAllLabel ?? spec.0
@@ -53,9 +70,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
         }
     }
 
-    @MainActor func matches(_ terms: [Substring], in model: Workspace) -> Bool {
+    @MainActor func matches(_ terms: [Substring], in model: Workspace, isShown: Bool? = nil) -> Bool {
         guard !terms.isEmpty else { return true }
-        let name = label(in: model)
+        let name = label(in: model, isShown: isShown)
         if self == .read {
             // Searching for “mark read” must not offer “Mark as unread”.
             let words = name.split(separator: " ")
@@ -69,6 +86,13 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .trash: aliases = "Delete"
         case .settings: aliases = "Preferences"
         case .star: aliases = spec.0
+        case .reminders: aliases = "Reminders follow ups"
+        case .all, .drafts, .outbox: aliases = "Go to"
+        #if os(macOS)
+        case .readingPane: aliases = "Split view preview side by side layout"
+        case .mailboxSidebar: aliases = "Left navigation folders mailboxes"
+        case .contactSidebar: aliases = "Right contacts people details"
+        #endif
         default: aliases = ""
         }
         return terms.allSatisfy { term in
@@ -95,7 +119,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         default: return true
         }
     }
-    @MainActor func run(in model: Workspace) {
+    @MainActor func run(in model: Workspace, visibility: Binding<Bool>? = nil) {
         guard available(in: model) else { return }
         switch self {
         case .compose: model.compose()
@@ -132,6 +156,14 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .drafts: model.sheet = .drafts
         case .outbox: model.sheet = .outbox
         case .all: model.navigate(.all, account: model.accountId)
+        case .inbox: model.navigate(.inbox, account: model.accountId)
+        case .sent: model.navigate(.sent, account: model.accountId)
+        case .starred: model.navigate(.starred, account: model.accountId)
+        case .snoozed: model.navigate(.snoozed, account: model.accountId)
+        case .reminders: model.navigate(.reminders, account: model.accountId)
+        #if os(macOS)
+        case .readingPane, .mailboxSidebar, .contactSidebar: visibility?.wrappedValue.toggle()
+        #endif
         case .settings: model.sheet = .options
         case .help: model.sheet = .commands
         }
@@ -228,9 +260,26 @@ struct Palette: View {
     @State private var selected: MailCommand?
     #if os(macOS)
     @State private var hover = PaletteHover()
+    @AppStorage("readerBesideList") private var split = false
+    @AppStorage("showMailboxSidebar") private var mailboxes = true
+    @FocusedValue(\.contactSidebar) private var contact
     #else
     @FocusState private var focused: Bool
     #endif
+
+    private func visibility(_ command: MailCommand) -> Binding<Bool>? {
+        #if os(macOS)
+        switch command {
+        case .readingPane: return $split
+        case .mailboxSidebar: return $mailboxes
+        // DesktopMail chooses a separate preference in a narrow split.
+        case .contactSidebar: return contact
+        default: return nil
+        }
+        #else
+        return nil
+        #endif
+    }
 
     private func clearHover() {
         #if os(macOS)
@@ -258,6 +307,7 @@ struct Palette: View {
             commands.removeAll { $0 == .followUpDone || $0 == .followUpLater }
         }
         #if os(macOS)
+        if contact == nil { commands.removeAll { $0 == .contactSidebar } }
         if model.activeKeys.count == 1 {
             // Keep the order stable while a selected conversation is loading.
             commands.removeAll { $0 == .compose }
@@ -270,7 +320,7 @@ struct Palette: View {
             commands.append(.trash)
         }
         return commands.filter {
-            $0 != .help && $0.matches(terms, in: model)
+            $0 != .help && $0.matches(terms, in: model, isShown: visibility($0)?.wrappedValue)
         }
     }
 
@@ -364,7 +414,7 @@ struct Palette: View {
     }
 
     private func row(_ command: MailCommand, active: Bool) -> some View {
-        let name = command.label(in: model)
+        let name = command.label(in: model, isShown: visibility(command)?.wrappedValue)
         let enabled = command.available(in: model)
         return Button { run(command) } label: {
             HStack(spacing: 10) {
@@ -415,7 +465,7 @@ struct Palette: View {
         let index = selected.flatMap { enabled.firstIndex(of: $0) } ?? 0
         let next = enabled[(index + delta + enabled.count) % enabled.count]
         selected = next
-        AccessibilityNotification.Announcement(next.label(in: model)).post()
+        AccessibilityNotification.Announcement(next.label(in: model, isShown: visibility(next)?.wrappedValue)).post()
     }
 
     private func submit() {
@@ -426,8 +476,9 @@ struct Palette: View {
     private func run(_ command: MailCommand) {
         guard model.sheet == .commands, filtered.contains(command), command.available(in: model) else { return }
         #if os(macOS)
+        let target = visibility(command)
         model.sheet = nil
-        command.run(in: model)
+        command.run(in: model, visibility: target)
         #else
         model.afterSheet = command
         model.sheet = nil

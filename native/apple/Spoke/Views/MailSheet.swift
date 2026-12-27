@@ -32,7 +32,8 @@ struct SheetFrame<Content: View>: View {
 struct MailSheet: View {
     @Environment(Workspace.self) private var model
     let screen: Workspace.Screen
-    @State private var date = Date(timeIntervalSinceNow: 3600)
+    @State private var date = TimeSheet.minute(Date(timeIntervalSinceNow: 3600))
+    @State private var snoozeProblem: String?
     @State private var label = ""
     @State private var uncertain: DeliveryIssues.Unconfirmed?
     private func close() { model.sheet = nil }
@@ -154,17 +155,27 @@ struct MailSheet: View {
                             snoozeUntil(nine)
                         }
                     }
-                    if model.folder == .snoozed { Button("Return to Inbox") { snoozeUntil(.init(timeIntervalSince1970: 0)) } }
+                    if model.folder == .snoozed { Button("Return to Inbox") { snoozeUntil(nil) } }
                 }
                 Section {
-                    DatePicker("Until", selection: $date, in: Date()...)
-                    Button("Snooze until \(date.formatted())") { snoozeUntil(date) }.disabled(date <= Date())
-                } footer: { Text("Snooze applies on this device.") }
+                    DatePicker("Until", selection: $date, in: min(date, Date())...)
+                        .onChange(of: date) { snoozeProblem = nil }
+                    Button("Snooze until \(date.formatted())") { snoozeUntil(TimeSheet.minute(date)) }
+                        .keyboardShortcut(.defaultAction)
+                } footer: {
+                    if let snoozeProblem { Text(snoozeProblem) }
+                    else { Text("Snooze applies on this device.") }
+                }
             }.formStyle(.grouped)
         }
     }
-    private func snoozeUntil(_ date: Date) {
-        model.snooze(to: date, keys: model.snoozeKeys)
+    private func snoozeUntil(_ date: Date?) {
+        if let message = TimeSheet.timeProblem(for: date, now: Date()) {
+            snoozeProblem = message
+            AccessibilityNotification.Announcement(message).post()
+            return
+        }
+        model.snooze(to: date ?? Date(timeIntervalSince1970: 0), keys: model.snoozeKeys)
         close()
     }
 

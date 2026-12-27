@@ -109,7 +109,7 @@ private struct MobileInboxTitle: View {
     /// With one account there is no account menu, so its name appears here.
     private var scope: String {
         let name = model.accounts.count == 1 ? model.accounts[0].shortName : model.searchScope
-        return model.isSample ? name + " · Sample" : name
+        return model.isSample ? name + " · Sample mail" : name
     }
 
     var body: some View {

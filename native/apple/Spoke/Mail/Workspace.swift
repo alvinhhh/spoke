@@ -438,6 +438,7 @@ final class Workspace {
     private var departing = Set<MailKey>()
     private var navigableRows: [MailRow] { departing.isEmpty ? rows : rows.filter { !departing.contains($0.id) } }
     @ObservationIgnored private var needsReload = false
+    @ObservationIgnored private var localSearchRead: LocalSearchRead?
     @ObservationIgnored private var pendingEnd: MailKey?
     private var pendingRead: MailKey?
     @ObservationIgnored private var refreshAfterRead: MailKey?
@@ -864,6 +865,7 @@ final class Workspace {
         loadTask?.cancel()
         sequence += 1
         needsReload = false
+        localSearchRead = nil
         guard let engine, !accounts.isEmpty else { rows = []; fetching = false; return }
         let expected = sequence
         let focusVersion = selectionVersion
@@ -883,13 +885,15 @@ final class Workspace {
                                  adding: adding, retaining: retain, dueOnly: dueOnly)
         let deadline: ContinuousClock.Instant? = searchChange && !query.isEmpty ? .now.advanced(by: .milliseconds(15)) : nil
         if !fetching { fetching = true }
-        loadTask = engine.read(request, after: deadline) { [weak self] (response: Result<MailPage, Error>) in
+        let finish: @MainActor @Sendable (Result<MailPage, Error>) -> Void = { [weak self] response in
             guard let self else { return }
             defer {
                 if expected == sequence {
                     // Keep the list busy across consecutive reads. Only the
                     // last snapshot can decide whether to load another page.
-                    if needsReload {
+                    let refreshSearch = localSearchRead?.needsReload == true
+                    localSearchRead = nil
+                    if needsReload || refreshSearch {
                         reload()
                     } else {
                         fetching = false
@@ -964,6 +968,8 @@ final class Workspace {
                 prepareReplies()
             } catch { if expected == sequence { show(error) } }
         }
+        localSearchRead = deadline.map { _ in LocalSearchRead() }
+        loadTask = engine.read(request, after: deadline, search: localSearchRead, completion: finish)
     }
 
     func open(_ key: MailKey, showMobile: Bool = false) {
@@ -1561,7 +1567,8 @@ final class Workspace {
 
     // A sync page must not cancel a user's active search, archive or undo.
     private func refreshVisiblePage() {
-        if fetching { needsReload = true }
+        if let localSearchRead { localSearchRead.invalidate() }
+        else if fetching { needsReload = true }
         else { reload() }
     }
 
@@ -2021,7 +2028,8 @@ extension Workspace {
         return ContactVisit(store: ObjectIdentifier(engine), account: account, key: key,
                             selection: selectionVersion, readerVisible: readerVisible,
                             sender: row.sender, at: row.at, count: row.count,
-                            messageID: messages.last(where: { $0.folder != "drafts" })?.id)
+                            messageID: messages.last(where: { $0.folder != "drafts" })?.id,
+                            readerAddress: readerVisible ? MailContact.readerAddress(messages, account: account, key: key) : nil)
     }
 
     // Once opened, a related thread has its own lifetime. Changes to the
@@ -2170,7 +2178,7 @@ extension Workspace {
             return
         }
         try await present(draft, selectionAtStart: version, expectedSender: start.replyContext?.sender,
-                          fromThread: true, validate: validate)
+                          trackDraftVisit: true, validate: validate)
     }
 
     // Showing the sheet starts a new visit. The list belongs to that one.
@@ -2337,7 +2345,7 @@ extension Workspace {
 
     func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil,
                  selectionAtStart: UInt64? = nil, expectedSender: String? = nil, isForward: Bool = false,
-                 fromThread: Bool = false, validate: @MainActor () throws -> Void = {}) async throws {
+                 trackDraftVisit: Bool = false, validate: @MainActor () throws -> Void = {}) async throws {
         guard let engine, let account = accounts.first(where: { $0.id == d.accountId }), editor == nil else {
             throw MailFailure(code: "wrongAccount")
         }
@@ -2364,13 +2372,13 @@ extension Workspace {
         try validate()
         guard self.engine === engine, editor == nil, pendingEditor == nil,
               visit == sheetGeneration, scope == scopeGeneration, accounts.contains(account),
-              canPresentEditor(selectionAtStart, savedDraft: fromThread),
+              canPresentEditor(selectionAtStart, savedDraft: trackDraftVisit),
               existing || d.threadId == nil || (selection?.accountId == d.accountId && selection?.threadId == d.threadId) else { return }
         if presentedSheet != nil {
             pendingEditor = PendingEditor(session: session, selectionAtStart: selectionAtStart)
             sheet = nil
             // Closing the sheet ends its visit. Anything after that is a departure.
-            if fromThread {
+            if trackDraftVisit {
                 pendingEditor = PendingEditor(session: session, selectionAtStart: selectionAtStart, draftVisit: draftVisit)
             }
         } else {
@@ -2432,12 +2440,32 @@ extension Workspace {
         try await present(d)
     }
 
-    func restore(_ item: MailQueue) async throws {
+    func restore(
+        _ item: MailQueue,
+        cancel: @MainActor (MailEngine, MailRequest) async throws -> ComposeDraft = { try await $0.call($1, lane: .write) }
+    ) async throws {
         guard let engine else { return }
-        let d: ComposeDraft = try await engine.call(item.cancellation, lane: .write)
+        let visit = draftVisit
+        let account = accounts.first { $0.id == item.accountId }
+        let d = try await cancel(engine, item.cancellation)
         guard d.id == item.draftId, d.accountId == item.accountId else { throw MailFailure(code: "wrongAccount") }
-        try await loadSideLists()
-        try await present(d)
+        guard engine === self.engine else { return }
+        @MainActor func current() -> Bool {
+            guard let account, accounts.contains(account) else { return false }
+            return !Task.isCancelled && visit == draftVisit && sheet == .outbox && afterSheet == nil &&
+                !working && editor == nil && pendingEditor == nil && replyReview == nil
+        }
+        do {
+            // Refresh Drafts even if the user has left Outbox. Only the original visit can reopen the editor.
+            try await loadSideLists()
+            guard current() else { return }
+            try await present(d, trackDraftVisit: true) {
+                guard current() else { throw CancellationError() }
+            }
+        } catch {
+            guard current() else { return }
+            throw error
+        }
     }
 }
 

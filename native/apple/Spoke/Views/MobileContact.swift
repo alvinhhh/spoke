@@ -18,6 +18,7 @@ extension EnvironmentValues {
 /// the system turns into a sheet on iPhone and in narrow windows.
 struct ContactButton: View {
     @Environment(\.contactPane) private var pane
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var presented = false
     @State private var next: (() -> Void)?
 
@@ -40,7 +41,7 @@ struct ContactButton: View {
                 presented = false
             }
             .frame(idealWidth: 340, idealHeight: 480)
-            .presentationDetents([.medium, .large])
+            .presentationDetents(textSize.isAccessibilitySize ? [.large] : [.medium, .large])
             .presentationBackground(MailColor.paper)
             .onDisappear {
                 // The composer can't open until this presentation is gone.
@@ -56,6 +57,8 @@ struct ContactButton: View {
 struct MobileContact: View {
     @Environment(Workspace.self) private var model
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.horizontalSizeClass) private var width
+    @Environment(\.verticalSizeClass) private var height
     let close: () -> Void
     var perform: (@escaping () -> Void) -> Void = { $0() }
     @State private var loaded: MailContact?
@@ -73,6 +76,9 @@ struct MobileContact: View {
     var body: some View {
         let row = model.marked.isEmpty && !model.selecting ? model.selectedRow : nil
         let visit = row.flatMap { model.contactVisit(for: $0.id) }
+        let contact = visit.flatMap { loaded?.visit == $0 ? loaded : nil }
+        // Leave the full height for scrolling in landscape and at accessibility sizes.
+        let pinCompose = width == .compact && height == .regular && !textSize.isAccessibilitySize
         VStack(spacing: 0) {
             HStack {
                 Text("Contact").font(.headline).accessibilityAddTraits(.isHeader)
@@ -87,23 +93,27 @@ struct MobileContact: View {
             .padding(.leading, 18).padding(.trailing, 6)
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 16) {
                     if let row, let visit {
-                        if let contact = loaded, contact.visit == visit {
+                        if let contact {
                             identity(contact, visit: visit)
+                            if !pinCompose { compose(contact, visit: visit) }
                             recent(contact, visit: visit)
                         } else if completed != visit {
                             Text(verbatim: row.sender).font(.title3.weight(.semibold))
                         } else if failed {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Couldn’t load this contact.").foregroundStyle(MailColor.secondary)
-                                Button("Try again") { retry += 1 }.touchTarget()
+                                Button { retry += 1 } label: { Text("Try again").touchTarget() }
                             }
                         } else {
                             Text("No contact for this conversation.").foregroundStyle(MailColor.secondary)
                         }
-                    } else if model.hasNewMessage {
-                        Button("Show new message") { model.revealLatest() }.touchTarget()
+                    } else if let row, model.hasNewMessage {
+                        Button {
+                            guard model.selectedRow?.id == row.id, !model.selecting, model.marked.isEmpty else { return }
+                            model.revealLatest()
+                        } label: { Text("Show new message").touchTarget() }
                     } else if row != nil {
                         if model.threadFailure != nil {
                             Text("Contact unavailable").foregroundStyle(MailColor.secondary)
@@ -116,6 +126,10 @@ struct MobileContact: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .id(visit?.key)
+            if pinCompose, let visit, let contact {
+                compose(contact, visit: visit)
+                    .padding(.horizontal, 18).padding(.vertical, 8)
+            }
         }
         .foregroundStyle(MailColor.ink)
         .background(MailColor.paper)
@@ -144,11 +158,12 @@ struct MobileContact: View {
     }
 
     private func identity(_ contact: MailContact, visit: ContactVisit) -> some View {
-        let account = visit.account
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             Text(verbatim: contact.name).mailAddressLayout().font(.title3.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
             Button {
+                guard model.canActOnContact(visit) else { return }
                 UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: contact.email]],
                                               options: [.localOnly: true])
                 copied = visit
@@ -159,29 +174,42 @@ struct MobileContact: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Image(systemName: copied == visit ? "checkmark" : "doc.on.doc").font(.footnote)
                 }
-                .font(.callout).foregroundStyle(MailColor.secondary).touchTarget()
+                .font(.callout).foregroundStyle(MailColor.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading).touchTarget()
             }
             .buttonStyle(.plain)
+            .disabled(!model.canActOnContact(visit))
             .accessibilityLabel("Copy address, " + contact.email)
-            Button { perform { model.writeTo(contact, for: visit.key) } } label: {
-                Label("New message · " + account.shortName, systemImage: "square.and.pencil")
-                    .lineLimit(2).truncationMode(.middle)
-                    .font(.callout.weight(.semibold)).padding(.horizontal, 10)
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .background(MailColor.field, in: RoundedRectangle(cornerRadius: 12))
-                    .contentShape(Rectangle())
+            .task(id: copied) {
+                guard copied == visit else { return }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                copied = nil
             }
-            .buttonStyle(.plain).padding(.top, 16)
-            .disabled(!model.canActOnContact(visit) || model.working)
-            .accessibilityLabel("New message to \(contact.email) from \(account.email)")
-            .accessibilityIdentifier("contact.compose")
         }
+    }
+
+    private func compose(_ contact: MailContact, visit: ContactVisit) -> some View {
+        let account = visit.account
+        return Button { perform { model.writeTo(contact, for: visit.key) } } label: {
+            Label("New message · " + account.shortName, systemImage: "square.and.pencil")
+                .lineLimit(textSize.isAccessibilitySize ? nil : 2).truncationMode(.middle)
+                .multilineTextAlignment(.center).mailAddressLayout()
+                .font(.callout.weight(.semibold)).padding(.horizontal, 10).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(MailColor.field, in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!model.canActOnContact(visit) || model.working)
+        .accessibilityLabel("New message to \(contact.email) from \(account.email)")
+        .accessibilityIdentifier("contact.compose")
     }
 
     private func recent(_ contact: MailContact, visit: ContactVisit) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: "Recent in " + visit.account.shortName)
-                .lineLimit(2).truncationMode(.middle).font(.footnote.weight(.medium))
+                .lineLimit(textSize.isAccessibilitySize ? nil : 2).truncationMode(.middle)
+                .mailAddressLayout().font(.footnote.weight(.medium))
                 .foregroundStyle(MailColor.secondary).accessibilityAddTraits(.isHeader)
             if contact.recent.isEmpty {
                 Text("No other conversations in this mailbox.")

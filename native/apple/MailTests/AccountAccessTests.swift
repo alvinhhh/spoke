@@ -119,7 +119,8 @@ private final class Desk: IdentityProviding, AccountEngine {
     var servers = [String: MailServerSettings]()
     var refusals = [String: Error]()
     var held = Set<String>()
-    var registered: () -> Void = {}
+    var registered: @MainActor () async -> Void = {}
+    var syncingStandard: @MainActor () async -> Void = {}
     private var log = [(op: String, detail: String)]()
     private var sent = [[String: Any]]()
     private var tokens = [String: NativeToken]()
@@ -222,7 +223,7 @@ private final class Desk: IdentityProviding, AccountEngine {
             let account = Self.people[String(detail.prefix { $0 != "." })]!
             guard request["expectedId"] as? String ?? account.id == account.id else { throw MailFailure(code: "wrongAccount") }
             if !mailboxes.contains(account) { mailboxes.append(account) }
-            registered()
+            await registered()
             return account
         case "remove":
             guard mailboxes.contains(where: { $0.id == detail }) else { throw MailFailure(code: "wrongAccount") }
@@ -241,7 +242,7 @@ private final class Desk: IdentityProviding, AccountEngine {
             guard request["expectedId"] as? String ?? account.id == account.id else { throw MailFailure(code: "wrongAccount") }
             servers[account.id] = settings
             if !mailboxes.contains(account) { mailboxes.append(account) }
-            registered()
+            await registered()
             return account
         case "serverSettings":
             guard let settings = servers[detail] else { throw MailFailure(code: "wrongAccount") }
@@ -250,6 +251,7 @@ private final class Desk: IdentityProviding, AccountEngine {
             guard !rejected.contains(detail), op != "syncStandard" || accepts(request["appPassword"]) else {
                 throw MailFailure(code: "unauthorized")
             }
+            if op == "syncStandard" { await syncingStandard() }
             return Page()
         default: throw MailFailure(code: "invalid")
         }
@@ -1195,6 +1197,57 @@ final class AccountAccessTests: XCTestCase {
         try vault().store(accountId: ida.id, value: saved)
         _ = try await access.sync(ida, engine: desk)
         XCTAssertEqual(desk.requests("syncStandard").count, 1)
+    }
+
+    func testRefreshIsBusyUntilServerReconnectSavesTheNewPassword() async throws {
+        let access = try launch()
+        let account = try await connect(access)
+        desk.password = "new-password"
+        var refresh: String?
+        desk.registered = {
+            // The server accepted the replacement, but connectStandard hasn't returned yet.
+            refresh = await self.code { try await access.sync(account, engine: self.desk) }
+        }
+        defer { desk.registered = {} }
+
+        _ = try await connect(access, password: desk.password, existing: account)
+        XCTAssertEqual(refresh, "syncBusy")
+        XCTAssertEqual(desk.requests("syncStandard"), [])
+
+        _ = try await access.sync(account, engine: desk)
+        XCTAssertEqual(desk.requests("syncStandard").last?["appPassword"] as? String, "new-password")
+    }
+
+    func testCancelledReconnectWaitsForTheCurrentSyncAndKeepsItsPassword() async throws {
+        let access = try launch()
+        let account = try await connect(access)
+        let reads = desk.calls("accounts").count
+        var reconnect: Task<MailAccount, Error>?
+        desk.syncingStandard = {
+            self.desk.password = "replacement"
+            await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+                reconnect = Task {
+                    started.resume()
+                    // Match by mailbox email alone, without an existing account ID.
+                    return try await self.connect(access, password: "replacement")
+                }
+            }
+            // The outer connect has queued its sign-in task on the main actor.
+            await withCheckedContinuation { ready in DispatchQueue.main.async { ready.resume() } }
+            let refresh = await self.code { try await access.checkReplies(account, engine: self.desk) }
+            XCTAssertEqual(refresh, "syncBusy")
+            XCTAssertEqual(self.desk.calls("accounts").count, reads)
+            access.cancelSignIn()
+        }
+        defer { desk.syncingStandard = {} }
+
+        _ = try await access.sync(account, engine: desk)
+        let attempt = try XCTUnwrap(reconnect)
+        let result = await code { try await attempt.value }
+        XCTAssertEqual(result, "cancelled")
+        XCTAssertEqual(desk.calls("accounts").count, reads)
+        XCTAssertEqual(desk.calls("connectStandard").count, 1)
+        XCTAssertEqual(try secret(account), "app-password")
     }
 
     func testAFailedServerSignInKeepsTheSavedPassword() async throws {

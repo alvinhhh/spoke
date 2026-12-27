@@ -84,6 +84,38 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertEqual(issues(draft), [])
     }
 
+    func testPickerRechecksTheTimeWhenTheActionIsInvoked() {
+        let choice = now.addingTimeInterval(3600)
+        XCTAssertNil(TimeSheet.timeProblem(for: choice, now: now))
+        XCTAssertNotNil(TimeSheet.timeProblem(for: choice, now: choice))
+        XCTAssertNotNil(TimeSheet.timeProblem(for: choice, now: choice.addingTimeInterval(1)))
+        XCTAssertNotNil(TimeSheet.timeProblem(for: choice.addingTimeInterval(0.5), now: choice))
+        XCTAssertNil(TimeSheet.timeProblem(for: nil, now: choice, earliest: choice, before: now))
+    }
+
+    func testPickerKeepsTheSendTimeBeforeTheReminder() {
+        let send = now.addingTimeInterval(3600)
+        let reminder = send.addingTimeInterval(60)
+        XCTAssertNil(TimeSheet.timeProblem(for: send, now: now, before: reminder))
+        XCTAssertNotNil(TimeSheet.timeProblem(for: reminder, now: now, before: reminder))
+        XCTAssertNotNil(TimeSheet.timeProblem(for: reminder.addingTimeInterval(60), now: now, before: reminder))
+        XCTAssertNotNil(TimeSheet.timeProblem(for: send, now: now, earliest: reminder))
+        XCTAssertNil(TimeSheet.timeProblem(for: reminder, now: now, earliest: reminder))
+        XCTAssertEqual(TimeSheet.timeProblem(for: send, now: now, earliest: send, before: send),
+                       "Move or remove the reminder first.")
+    }
+
+    func testCustomTimeKeepsTheSelectedLocalMinuteAcrossTheRepeatedHour() throws {
+        var local = Calendar(identifier: .gregorian)
+        local.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        for time in ["2026-11-01T08:30:00Z", "2026-11-01T09:30:00Z"] {
+            let minute = try Date(time, strategy: .iso8601)
+            let picked = TimeSheet.minute(minute.addingTimeInterval(42), calendar: local)
+            XCTAssertEqual(picked, minute)
+            XCTAssertNotNil(TimeSheet.timeProblem(for: picked, now: minute.addingTimeInterval(10)))
+        }
+    }
+
     func testAttachmentLimitUsesDecodedSize() {
         let file = ComposeAttachment(name: "a", mime: "text/plain", data: Data(count: 100).base64EncodedString())
         let draft = ComposeDraft(id: "d", accountId: "work", to: "a@b.co", attachments: [file])

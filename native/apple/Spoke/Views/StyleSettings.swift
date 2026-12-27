@@ -67,6 +67,7 @@ struct StyleRequest: Encodable, Sendable {
 /// A message this account sent, which can serve as an example.
 struct StyleExample: Identifiable, Equatable, Sendable {
     let id: String
+    let accountId: String
     let date: Date
     let to: String
     /// The only recipient, or nil if there were several.
@@ -78,14 +79,20 @@ struct StyleExample: Identifiable, Equatable, Sendable {
     init?(_ message: MailMessage, account: MailAccount) {
         let own = [account.email] + account.aliases
         let from = Recipient(message.from).address
-        let sent = ["sent", "sentitems"].contains(message.folder.lowercased()) || message.labels.contains("SENT")
-        text = MessageBody(message.body).message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard sent, !text.isEmpty, message.accountId == account.id,
+        let folder = message.folder.lowercased()
+        let sent = ["sent", "sentitems"].contains(folder) || message.labels.contains("SENT")
+        guard sent, message.accountId == account.id,
+              !["spam", "junk", "trash", "drafts", "outbox"].contains(folder),
+              !message.labels.contains(where: { ["DRAFT", "TRASH", "SPAM"].contains($0) }),
               own.contains(where: { $0.caseInsensitiveCompare(from) == .orderedSame }) else { return nil }
+        text = MessageBody(message.body).message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
         id = message.id
+        accountId = account.id
         date = message.date
         to = message.to.joined(separator: ", ")
-        person = message.to.count == 1 && message.cc.isEmpty ? Recipient(message.to[0]).address.lowercased() : nil
+        person = message.to.count == 1 && message.cc.isEmpty && message.bcc?.isEmpty != false
+            ? Recipient(message.to[0]).address.lowercased() : nil
     }
 
     /// The first lines, which hold the greeting.
@@ -131,7 +138,7 @@ final class StoredSetting<Value: Equatable & Sendable>: Identifiable {
     private var shown: Value
     private var stored: Value
     private(set) var failure: Error?
-    @ObservationIgnored private var saving: Task<Void, Never>?
+    private var saving: Task<Void, Never>?
     @ObservationIgnored private let write: @MainActor (Value) async throws -> Void
 
     init(_ value: Value, write: @escaping @MainActor (Value) async throws -> Void) {
@@ -150,7 +157,8 @@ final class StoredSetting<Value: Equatable & Sendable>: Identifiable {
         }
     }
 
-    var isSaving: Bool { shown != stored }
+    // Reverting an edit can still require a second write after the first completes.
+    var isSaving: Bool { saving != nil }
 
     /// Waits for a change that is still being stored. False if it failed.
     func settle() async -> Bool {
@@ -194,6 +202,7 @@ final class StyleStore {
     private(set) var styles: [StoredSetting<StyleProfile>]?
     private(set) var predraft: StoredSetting<PredraftSettings>?
     private(set) var stylesFailed = false
+    private(set) var isClearing = false
     private(set) var predraftFailed = false
     private(set) var entryRefused = false
     private var typed = ""
@@ -210,7 +219,10 @@ final class StyleStore {
         set { typed = newValue; entryRefused = false }
     }
 
-    var isFinished: Bool { typed.isEmpty && predraft?.isSaving != true && styles?.contains(where: \.isSaving) != true }
+    var isFinished: Bool { !isClearing && typed.isEmpty && predraft?.isSaving != true && styles?.contains(where: \.isSaving) != true }
+
+    // Erasure does not require decoding a damaged profile.
+    var canClear: Bool { !isClearing && (stylesFailed || styles?.isEmpty == false) }
 
     func loadStyles() async {
         stylesFailed = false
@@ -239,11 +251,18 @@ final class StyleStore {
                     StyleRequest(op: "setPredraft", accountId: account.id, enabled: next.enabled, paused: next.paused,
                                  dailyLimit: next.dailyLimit, excludedSenders: next.excludedSenders), lane: .write)
             }
-        } catch { predraftFailed = !(error is CancellationError) }
+        } catch {
+            guard !(error is CancellationError) else { return }
+            predraft = nil
+            predraftFailed = true
+        }
     }
 
     nonisolated func sent(from offset: Int) async throws -> MailPage {
-        try await engine.extensionCall(MailRequest(op: "list", accountId: account.id, view: .sent, limit: 40, offset: offset), lane: .read)
+        let page: MailPage = try await engine.extensionCall(
+            MailRequest(op: "list", accountId: account.id, view: .sent, limit: 40, offset: offset), lane: .read)
+        guard page.rows.allSatisfy({ $0.accountId == account.id }) else { throw MailFailure(code: "wrongAccount") }
+        return page
     }
 
     nonisolated func examples(in threadId: String) async throws -> [StyleExample] {
@@ -254,6 +273,7 @@ final class StyleStore {
 
     /// Call only when the person has confirmed these messages.
     func learn(from examples: [StyleExample], for person: String?) async throws {
+        guard examples.allSatisfy({ $0.accountId == account.id }) else { throw MailFailure(code: "wrongAccount") }
         _ = await settle()
         var command = request("style")
         command.messageIds = examples.map(\.id)
@@ -264,9 +284,19 @@ final class StyleStore {
     }
 
     func clear() async throws {
+        guard !isClearing else { return }
+        isClearing = true
+        defer { isClearing = false }
         _ = await settle()
-        try await engine.extensionPerform(request("clearStyle"), lane: .write)
+        do {
+            try await engine.extensionPerform(request("clearStyle"), lane: .write)
+        } catch {
+            // Clearing unreadable suggestion history can report an error after erasing the style.
+            await loadStyles()
+            throw error
+        }
         styles = []
+        stylesFailed = false
     }
 
     /// Excludes the sender that was typed. If it is refused, it goes back in the field.
@@ -316,9 +346,14 @@ struct StyleSettings: View {
     @Environment(Workspace.self) private var model
     @Environment(\.dismiss) private var dismiss
     let account: MailAccount
-    @State private var store: StyleStore?
+    @State private var loaded: StyleStore?
 
     private var isOn: Bool { model.enabledAI.contains(account.id) }
+    // The new account renders before its loading task starts.
+    private var store: StyleStore? {
+        guard isOn, let loaded, loaded.account.id == account.id else { return nil }
+        return loaded
+    }
 
     var body: some View {
         SheetFrame("Writing style", done: close) {
@@ -326,18 +361,20 @@ struct StyleSettings: View {
                 ContentUnavailableView("AI is off for this account", systemImage: "text.badge.xmark",
                                        description: Text(verbatim: account.email))
             } else if let store {
-                StyleForm(store: store)
+                StyleForm(store: store).id(ObjectIdentifier(store))
             } else {
                 ProgressView()
             }
         }
+        .disabled(store?.isClearing == true)
         .interactiveDismissDisabled(store?.isFinished == false)
         // Turning AI off erases the style, so read it again when AI comes back.
         .task(id: isOn ? account.id : nil) {
-            store = nil
+            guard !Task.isCancelled else { return }
+            loaded = nil
             guard isOn, let engine = model.engine else { return }
             let store = StyleStore(engine: engine, account: account)
-            self.store = store
+            loaded = store
             async let styles: Void = store.loadStyles()
             async let predraft: Void = store.loadPredraft()
             _ = await (styles, predraft)
@@ -345,7 +382,10 @@ struct StyleSettings: View {
     }
 
     private func close() {
-        Task { if await store?.finish() ?? true { dismiss() } }
+        guard let store else { dismiss(); return }
+        Task {
+            if await store.finish(), loaded === store, !store.isClearing { dismiss() }
+        }
     }
 }
 
@@ -362,15 +402,17 @@ private struct StyleForm: View {
             }
             if let styles = store.styles {
                 ForEach(styles) { StyleSection(setting: $0) }
+            } else {
+                Section("Greeting") { LoadingRow(failed: store.stylesFailed) { await store.loadStyles() } }
+            }
+            if store.styles != nil || store.stylesFailed {
                 Section {
-                    Button("Choose sent messages…") { choosing = true }
-                    if !styles.isEmpty {
+                    if store.styles != nil { Button("Choose sent messages…") { choosing = true } }
+                    if store.canClear {
                         Button("Clear style…", role: .destructive) { clearing = true }
                     }
                     if let failure { Text(failure).foregroundStyle(.red) }
                 }
-            } else {
-                Section("Greeting") { LoadingRow(failed: store.stylesFailed) { await store.loadStyles() } }
             }
             if let predraft = store.predraft {
                 PredraftSections(store: store, setting: predraft)
@@ -385,12 +427,18 @@ private struct StyleForm: View {
                 failure = nil
                 Task {
                     do { try await store.clear() }
-                    catch { failure = StyleStore.explain(error, otherwise: "Couldn’t clear the style. Try again.") }
+                    catch {
+                        if store.styles?.isEmpty == true {
+                            failure = "No style remains. Couldn’t verify suggestion history."
+                        } else {
+                            failure = StyleStore.explain(error, otherwise: "Couldn’t clear the style. Try again.")
+                        }
+                    }
                 }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This erases every saved greeting and any suggestions waiting for review.")
+            Text("Erases saved greetings, example counts and pending suggestions. Sent mail stays intact.")
         }
     }
 }
@@ -403,7 +451,9 @@ private struct StyleSection: View {
             Picker("Greeting", selection: $setting.value.greeting) {
                 ForEach(StyleGreeting.allCases) { Text($0.title).tag($0) }
             }
+            .accessibilityLabel("Greeting for \(setting.value.recipient ?? "everyone")")
             Toggle("Blank line after greeting", isOn: $setting.value.paragraphBreak)
+                .accessibilityLabel("Blank line after greeting for \(setting.value.recipient ?? "everyone")")
                 .disabled(setting.value.greeting == .none)
             LabeledContent("Examples", value: setting.value.counts)
             if let failure = setting.failure { Text(StyleStore.explain(failure)).foregroundStyle(.red) }
@@ -533,8 +583,7 @@ private struct ExamplePicker: View {
             if examples.isEmpty { Text("No usable text from this account.").foregroundStyle(.secondary) }
             ForEach(examples) { example in
                 let isChosen = selection.contains(example)
-                ExampleRow(example: example, isChosen: isChosen) { selection.toggle(example) }
-                    .disabled(selection.isFull && !isChosen)
+                ExampleRow(example: example, isChosen: isChosen, isFull: selection.isFull) { selection.toggle(example) }
             }
         } else {
             ProgressView().controlSize(.small).task { await read(threadId) }
@@ -550,7 +599,7 @@ private struct ExamplePicker: View {
             }
             if let failure { Text(failure).foregroundStyle(.red) }
             if selection.isFull { Text("\(ExampleSelection.limit) messages at most.") }
-            Text("Spoke keeps the greeting and spacing, not the messages.").foregroundStyle(.secondary)
+            Text("The style saves only greeting types and spacing.").foregroundStyle(.secondary)
         }.font(.callout)
     }
 
@@ -649,6 +698,7 @@ private struct SentRow: View {
 private struct ExampleRow: View {
     let example: StyleExample
     let isChosen: Bool
+    let isFull: Bool
     let toggle: () -> Void
     @State private var showsAll = false
 
@@ -672,6 +722,7 @@ private struct ExampleRow: View {
             .buttonStyle(.plain)
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(isChosen ? .isSelected : [])
+            .disabled(isFull && !isChosen)
             if example.opening != example.text {
                 Button(showsAll ? "Show less" : "Show all") { showsAll.toggle() }
                     .buttonStyle(.borderless).font(.callout).padding(.leading, 28)

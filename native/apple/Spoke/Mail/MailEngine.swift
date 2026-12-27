@@ -92,11 +92,13 @@ final class MailEngine: @unchecked Sendable {
     }
 
     func read(
-        _ window: MailWindow, after deadline: ContinuousClock.Instant?,
+        _ window: MailWindow, after deadline: ContinuousClock.Instant?, search: LocalSearchRead? = nil,
         completion: @escaping @MainActor @Sendable (Result<MailPage, Error>) -> Void
     ) -> Task<Void, Never> {
         read(after: deadline, operation: {
-            try await window.load { try await self.call($0) }
+            let fetch: @Sendable (MailRequest) async throws -> MailPage = { try await self.call($0) }
+            if let search { return try await search.load(window, fetch: fetch) }
+            return try await window.load(fetch)
         }, completion: completion)
     }
 

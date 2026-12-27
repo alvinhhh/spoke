@@ -116,6 +116,7 @@ enum ChatGPT {
         let showPlanWelcome: Bool
         let error: Failure?
         var isRunning: Bool { phase == .starting || phase == .waiting }
+        var expiry: Date? { expiresAt.map { Date(timeIntervalSince1970: Double($0)) } }
     }
 
     struct Model: Decodable, Identifiable, Sendable {
@@ -152,6 +153,10 @@ enum ChatGPT {
         let draft: Draft?
         let revocation: String?
         var error: Failure?
+
+        var allowsSignIn: Bool {
+            status != .locked && status != .unreadable && status != .unavailable
+        }
     }
 
     /// An https address on exactly this host, or nothing. The prefix ends the host's name, so what
@@ -169,8 +174,12 @@ private extension ChatGPT.Failure {
 
     /// The command itself failed, so there is no reply with a message.
     init(_ error: Error) {
-        self.init((error as? MailFailure)?.code == "wrongAccount"
-            ? "This account changed. Close this page and open it again." : "Spoke couldn’t do that. Try again.")
+        switch (error as? MailFailure)?.code {
+        case "wrongAccount": self.init("The mailbox changed. Check the connection again.")
+        case "unavailable": self.init("ChatGPT is unavailable. Try again.")
+        case "denied": self.init("Access was denied. Try again to review the request.")
+        default: self.init("Spoke couldn’t do that. Try again.")
+        }
     }
 }
 
@@ -282,6 +291,17 @@ final class ChatGPTPage {
     }
     var isSigningIn: Bool { step == .connecting || state?.signIn?.isRunning == true }
     var isBusy: Bool { isSigningIn || step?.isQuick == false }
+    var needsSignIn: Bool {
+        guard account.sample, let state else { return false }
+        switch state.status {
+        case .notConnected, .signedOut, .planAccessMissing: return true
+        case .ready:
+            guard let problem, problem.place == .connection else { return false }
+            return problem.failure.recovery == .signIn || problem.failure.recovery == .enablePlanUsage
+                || (state.signIn?.phase == .failed && problem.failure.recovery == .retry)
+        case .locked, .unreadable, .unavailable: return false
+        }
+    }
 
     /// The text to approve. It leaves the page as soon as the choices above it say something else.
     var review: ChatGPT.Preview? {
@@ -307,6 +327,7 @@ final class ChatGPTPage {
 
     /// Whether a button at `place` may ask OpenAI for something.
     func canAsk(at place: Place) -> Bool {
+        if place != .connection && needsSignIn { return false }
         if let problem, problem.place == place, let retryAt = problem.retryAt, retryAt > now { return false }
         return !isBusy && unfinished == nil
     }
@@ -323,6 +344,7 @@ final class ChatGPTPage {
 
     func reload() {
         guard step == nil else { return }
+        if state?.status == .unavailable { problem = nil }
         act(.loading, at: .connection) { [self] in try await ask(.init(action: .status)) }
     }
 
@@ -341,13 +363,17 @@ final class ChatGPTPage {
 
     /// Signs in, or asks again to use the plan if the user has only signed in.
     func connect() {
-        guard isSigned, unfinished == nil else { return }
+        guard isSigned, needsSignIn, step == nil, canAsk(at: .connection) else { return }
         let enablePlan = state?.status == .planAccessMissing || problem?.failure.recovery == .enablePlanUsage
         act(.connecting, at: .connection) { [self] in
             let reply = try await ask(.init(action: .connect, enablePlan: enablePlan ? true : nil))
-            guard let signIn = reply.signIn, signIn.phase == .waiting else { return reply }
-            let page = ChatGPT.page(signIn.url, on: "auth.openai.com")
             try Task.checkCancellation()
+            // A newer attempt can replace ours. Only our own reply includes its browser address.
+            guard reply.allowsSignIn, reply.error == nil, let signIn = reply.signIn, signIn.phase == .waiting,
+                  signIn.error == nil, let address = signIn.url,
+                  signIn.expiry.map({ $0 > host.now() }) ?? true else { return reply }
+            guard state?.identity?.tag == reply.identity?.tag else { throw MailFailure(code: "wrongAccount") }
+            let page = ChatGPT.page(address, on: "auth.openai.com")
             if let page, host.open(page) { return reply }
             var stopped = try await ask(.init(action: .cancel, id: signIn.id))
             stopped.error = page == nil
@@ -446,25 +472,44 @@ final class ChatGPTPage {
         return reply
     }
 
+    private func clearConnection() {
+        unfollowDraft()
+        state = nil
+        problem = nil
+        reviewing = nil
+        sent = nil
+        suggestion = nil
+        unsaved = nil
+        model = ""
+    }
+
+    private func handleAccountChange(_ error: Error) -> Bool {
+        guard (error as? MailFailure)?.code == "wrongAccount" else { return false }
+        clearConnection()
+        report(.init(error), at: .connection)
+        return true
+    }
+
     /// Runs one action and keeps its reply. It waits for a quick one before it. Only a cancellation
     /// can also follow a slow one.
     private func act(_ next: Step, at place: Place, _ work: @escaping @MainActor () async throws -> ChatGPT.State) {
         guard isOpen || next == .saving, step?.isQuick != false || next == .cancelling else { return }
         turn += 1
-        let mine = turn, earlier = action
+        let mine = turn, earlier = action, connection = state?.identity?.tag
         step = next
         if next != .loading || state == nil { problem = nil }
         signInWatch?.cancel()
         action = Task {
             await earlier?.value
             do {
+                if let connection, state?.identity?.tag != connection { throw MailFailure(code: "wrongAccount") }
                 let reply = try await work()
                 keep(reply)
                 if let error = reply.error { report(error, at: place) }
             } catch is CancellationError {
                 if let reply = await remains(of: next) { keep(reply) }
             } catch {
-                report(.init(error), at: place)
+                if !handleAccountChange(error) { report(.init(error), at: place) }
             }
             guard turn == mine else { return }
             step = nil
@@ -476,8 +521,8 @@ final class ChatGPTPage {
     private func remains(of step: Step) async -> ChatGPT.State? {
         await Task {
             guard let reply = try? await ask(.init(action: .status)) else { return nil }
-            // The page of this sign-in never opened, so nobody could finish it.
-            guard step == .connecting, let signIn = reply.signIn, signIn.isRunning else { return reply }
+            guard step == .connecting, isOpen, reply.allowsSignIn, state?.identity?.tag == reply.identity?.tag,
+                  let signIn = reply.signIn, signIn.isRunning else { return reply }
             return try? await ask(.init(action: .cancel, id: signIn.id))
         }.value
     }
@@ -485,13 +530,23 @@ final class ChatGPTPage {
     private func keep(_ reply: ChatGPT.State) {
         var reply = reply
         reply.signIn?.url = nil
+        if let previous = state?.identity, previous.tag != reply.identity?.tag {
+            clearConnection()
+        }
+        if !account.sample || !reply.allowsSignIn { reply.signIn = nil }
+        let attempt = reply.signIn
+        if let signIn = attempt, signIn.isRunning,
+                  settled.contains(signIn.id) || signIn.error != nil || reply.error != nil {
+            reply.signIn = nil
+        }
         state = reply
         let models = reply.models ?? []
         if !models.contains(where: { $0.slug == model }) {
             model = (models.first(where: \.verified) ?? models.first)?.slug ?? ""
         }
-        if let signIn = reply.signIn, let error = signIn.error, settled.insert(signIn.id).inserted {
-            report(error, at: .connection)
+        if let signIn = attempt, signIn.phase == .failed || signIn.error != nil,
+           settled.insert(signIn.id).inserted {
+            report(signIn.error ?? .init("Sign-in failed. Try again."), at: .connection)
         }
         if suggestion?.id != reply.draft?.id { suggestion = nil }
         if let draft = reply.draft { settle(draft) } else { unfollowDraft() }
@@ -514,7 +569,8 @@ final class ChatGPTPage {
         // Nothing to say when the user stopped it. A closed store has its own message.
         guard failure.recovery != .nothing, state?.status != .locked, state?.status != .unreadable else { return }
         let retryAt = failure.retryAfterSeconds.map { host.now().addingTimeInterval(Double($0)) }
-        problem = Problem(place: place, failure: failure, retryAt: retryAt)
+        let connection = state?.status != .ready || failure.recovery == .signIn || failure.recovery == .enablePlanUsage
+        problem = Problem(place: connection ? .connection : place, failure: failure, retryAt: retryAt)
         tick()
     }
 
@@ -535,22 +591,31 @@ final class ChatGPTPage {
     }
 
     private func watchSignIn(_ signIn: ChatGPT.SignIn) {
-        // Rust ends it at `expiresAt`. The rest is slack for a slow reply.
-        let end = signIn.expiresAt.map { Date(timeIntervalSince1970: Double($0) + 30) } ?? host.now().addingTimeInterval(930)
+        let fallback = host.now().addingTimeInterval(930)
         signInWatch = Task {
             do {
-                while state?.signIn?.isRunning == true {
-                    guard host.now() < end else { throw MailFailure(code: "timeout") }
+                while let current = state?.signIn, current.id == signIn.id, current.isRunning {
+                    guard host.now() < (current.expiry ?? fallback) else { throw MailFailure(code: "timeout") }
                     try await host.sleep(.milliseconds(500))
                     let reply = try await ask(.init(action: .status))
                     try Task.checkCancellation()
                     keep(reply)
+                    if let error = reply.error { report(error, at: .connection) }
+                    if let replacement = state?.signIn, replacement.isRunning, replacement.id != signIn.id {
+                        follow()
+                        return
+                    }
                 }
             } catch is CancellationError {
             } catch {
+                guard !Task.isCancelled, isOpen, state?.signIn?.id == signIn.id,
+                      !handleAccountChange(error) else { return }
                 settled.insert(signIn.id)
+                // A failed cancellation must not leave a stale browser wait on screen.
                 cancelSignIn()
-                report(.init("The sign-in stopped. Try again."), at: .connection)
+                state?.signIn = nil
+                let expired = (error as? MailFailure)?.code == "timeout"
+                report(expired ? .init("Sign-in expired. Try again.") : .init(error), at: .connection)
             }
         }
     }
@@ -580,6 +645,7 @@ final class ChatGPTPage {
                 reload()
             } catch is CancellationError {
             } catch {
+                guard !Task.isCancelled, state?.draft?.id == id else { return }
                 dropDraft()
                 report(.init("The draft stopped. Preview it again to retry."), at: .example)
             }
@@ -611,7 +677,11 @@ struct ChatGPTSettings: View {
     var body: some View {
         SheetFrame("ChatGPT", done: { dismiss() }) {
             if let engine = model.engine {
-                ChatGPTForm(page: ChatGPTPage(account: account, host: ChatGPTHost(engine: engine))).id(account.id)
+                ChatGPTForm(page: ChatGPTPage(account: account, host: ChatGPTHost(engine: engine)))
+                    .id(account.id).id(account.sample)
+            } else {
+                ContentUnavailableView("ChatGPT unavailable", systemImage: "exclamationmark.triangle",
+                                       description: Text("Reopen settings when the mailbox is available."))
             }
         }
         .frame(width: 540, height: 560)
@@ -629,7 +699,8 @@ struct ChatGPTForm: View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    ConnectionSection(page: page) { isRemoving = true }.padding(.vertical, 18)
+                    ConnectionSection(page: page) { isRemoving = true }
+                        .padding(.vertical, 18).id(ChatGPTPage.Place.connection)
                     if page.state?.status == .ready {
                         Divider()
                         ModelSection(page: page).padding(.vertical, 18)
@@ -648,6 +719,11 @@ struct ChatGPTForm: View {
                 guard page.review != nil else { return }
                 // The text has its size only after this update.
                 Task { scroll.scrollTo(ChatGPTPage.Place.example, anchor: .top) }
+            }
+            .onChange(of: page.problem?.failure) {
+                guard let problem = page.problem, problem.place == .connection else { return }
+                scroll.scrollTo(ChatGPTPage.Place.connection, anchor: .top)
+                AccessibilityNotification.Announcement(problem.failure.message).post()
             }
         }
         .onAppear { page.open() }
@@ -672,21 +748,21 @@ private struct ConnectionSection: View {
         VStack(alignment: .leading, spacing: 12) {
             if let state = page.state {
                 if let identity = state.identity { row(identity, state.status) }
-                if let unavailable = state.unavailable { reasons(unavailable) }
+                if state.status == .unavailable { reasons(state.unavailable) }
                 if let text = text(for: state) { paragraph(text) }
                 if state.revocation == "unconfirmed" {
                     ComposerNotice(symbol: "exclamationmark.triangle", text: "The sign-in is gone from this Mac, but OpenAI didn’t confirm that it ended. Check the connected apps in ChatGPT’s settings.", isProblem: true)
                 }
-                if let signIn = state.signIn, signIn.phase == .completed, signIn.showPlanWelcome {
+                if state.status == .ready, let signIn = state.signIn, signIn.phase == .completed, signIn.showPlanWelcome {
                     ComposerNotice(symbol: "checkmark.circle", text: "You’re using your ChatGPT plan") {
                         Button("Got it", action: page.cancelSignIn)
                     }
                 }
                 actions(state)
-            } else if page.problem == nil {
-                Working("Reading your ChatGPT sign-in…")
+            } else if page.step == .loading || page.problem == nil {
+                Working("Checking the connection…")
             } else {
-                Button("Try again", action: page.reload)
+                Button("Check again", action: page.reload)
             }
             Trouble(page: page, place: .connection)
         }
@@ -697,13 +773,13 @@ private struct ConnectionSection: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: identity.label).font(.headline)
                 if !identity.detail.isEmpty { note(identity.detail) }
-            }.textSelection(.enabled)
+            }.textSelection(.enabled).help(identity.full)
             Spacer(minLength: 8)
             if page.step == .leaving {
                 Working("Signing out…")
-            } else {
+            } else if status == .ready || status == .signedOut || status == .planAccessMissing {
                 if status != .signedOut { Button("Sign out", action: page.signOut) }
-                Button("Remove…", action: onRemove)
+                Button("Remove…", action: onRemove).help("Remove this connection to use another ChatGPT account")
             }
         }
         .buttonStyle(.borderless).disabled(page.isBusy)
@@ -712,48 +788,55 @@ private struct ConnectionSection: View {
     private func text(for state: ChatGPT.State) -> String? {
         switch state.status {
         case .notConnected:
-            return "ChatGPT can draft replies to Spoke’s built-in examples, using your own plan. It doesn’t work with real mail yet."
-        case .signedOut: return "You’re signed out."
-        case .planAccessMissing: return "You’re signed in. To draft replies, let Spoke use your ChatGPT plan."
-        case .locked, .unreadable: return state.error?.message
+            return "ChatGPT can draft replies to sample messages only. Requests use your ChatGPT plan."
+        case .signedOut: return "Sign in with the same ChatGPT account and workspace, or remove this connection to switch."
+        case .planAccessMissing: return "Allow Spoke to use your ChatGPT plan to draft replies."
+        case .locked: return state.error?.message ?? "Unlock the keychain to use this connection."
+        case .unreadable: return state.error?.message ?? "Remove the unreadable sign-in before connecting again."
         case .unavailable, .ready: return nil
         }
     }
 
-    @ViewBuilder private func reasons(_ unavailable: ChatGPT.State.Unavailable) -> some View {
-        if unavailable.reason == "realMailbox" {
-            paragraph("ChatGPT works only with the sample inbox for now. These questions have to be settled before it can read real mail:")
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(unavailable.pending, id: \.self) { question in
-                    switch question {
-                    case "retention": Text("How long OpenAI keeps the content")
-                    case "training": Text("Whether OpenAI trains models on it")
-                    case "mailProviderTerms": Text("What Google’s and Microsoft’s mail terms allow")
-                    default: EmptyView()
-                    }
-                }
-            }.foregroundStyle(MailColor.secondary)
-        } else {
-            paragraph("Spoke has no protected place to keep a ChatGPT sign-in on this computer.")
+    @ViewBuilder private func reasons(_ unavailable: ChatGPT.State.Unavailable?) -> some View {
+        if !page.account.sample || unavailable?.reason == "realMailbox" {
+            paragraph("ChatGPT is available only in the sample inbox.")
+        } else if unavailable?.reason == "unsupportedPlatform" {
+            paragraph("Spoke can’t store a ChatGPT sign-in on this Mac.")
+        } else if page.problem == nil {
+            paragraph("ChatGPT is unavailable.")
         }
     }
 
     @ViewBuilder private func actions(_ state: ChatGPT.State) -> some View {
         if page.step == .connecting {
             Working("Opening your browser…", stop: "Cancel", action: page.stop)
+        } else if page.step == .cancelling && state.signIn?.isRunning == true {
+            Working("Cancelling sign-in…")
         } else if state.signIn?.isRunning == true {
-            Working("Finish in your browser. This page updates by itself.", stop: "Cancel", action: page.cancelSignIn)
-            Button("Open the sign-in page again", action: page.connect).buttonStyle(.borderless)
+            Working("Waiting for browser sign-in…", stop: "Cancel", action: page.cancelSignIn)
+        } else if page.needsSignIn {
+            if page.isSigned {
+                ContinueButton(page: page)
+            } else {
+                note("Use a signed build of Spoke with keychain access to sign in.")
+            }
         } else {
             switch state.status {
-            case .notConnected, .signedOut, .planAccessMissing:
-                ContinueButton(page: page)
-                if !page.isSigned { note("This copy of Spoke isn’t signed, so it can’t sign in to ChatGPT.") }
             case .locked:
-                Button(state.error?.recovery == .unlock ? "Unlock" : "Try again", action: page.unlock).disabled(page.isBusy)
+                if page.step == .unlocking {
+                    Working("Unlocking…")
+                } else {
+                    Button("Unlock", action: page.unlock).disabled(page.isBusy)
+                }
             case .unreadable:
                 Button("Remove saved sign-in…", action: onRemove).disabled(page.isBusy)
-            case .unavailable, .ready:
+            case .unavailable where page.account.sample && state.unavailable?.reason != "realMailbox":
+                if page.step == .loading {
+                    Working("Checking the connection…")
+                } else {
+                    Button("Check again", action: page.reload).disabled(!page.canAsk(at: .connection))
+                }
+            default:
                 EmptyView()
             }
         }
@@ -951,9 +1034,6 @@ private struct Trouble: View {
                     } else if block == .limitReached {
                         Button("Allow requests again", action: page.resumeRequests)
                         ManageUsage(page: page).buttonStyle(.borderedProminent).tint(ComposerStyle.accentFill)
-                    } else if page.state?.status == .ready, failure?.recovery == .signIn || failure?.recovery == .enablePlanUsage {
-                        // In any other state the connection shows this button itself.
-                        ContinueButton(page: page)
                     }
                 }
             }
@@ -997,18 +1077,23 @@ private struct ManageUsage: View {
 /// OpenAI asks for this button wherever a sign-in starts. Its logo has to come from OpenAI.
 private struct ContinueButton: View {
     let page: ChatGPTPage
+    @State private var hovering = false
     var body: some View {
         Button("Continue with ChatGPT", action: page.connect)
-            .buttonStyle(Inverse()).disabled(!page.isSigned || !page.canAsk(at: .connection))
+            .buttonStyle(Inverse(hovering: hovering))
+            .onHover { hovering = $0 }
+            .help("Open ChatGPT sign-in in your browser")
+            .disabled(page.step != nil || !page.canAsk(at: .connection))
     }
 
     private struct Inverse: ButtonStyle {
         @Environment(\.isEnabled) private var isEnabled
+        let hovering: Bool
         func makeBody(configuration: Configuration) -> some View {
             configuration.label.fontWeight(.medium).foregroundStyle(MailColor.paper)
                 .padding(.horizontal, 14).frame(height: 30)
                 .background(Color(nsColor: .textColor), in: RoundedRectangle(cornerRadius: 6))
-                .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.4)
+                .opacity(isEnabled ? (configuration.isPressed ? 0.75 : hovering ? 0.88 : 1) : 0.4)
         }
     }
 }

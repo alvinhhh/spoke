@@ -24,7 +24,30 @@ struct SnippetRequest: Encodable, Sendable {
     }
 }
 
+private enum SnippetIssue: String {
+    case load = "Couldn’t load snippets."
+    case save = "Couldn’t save the snippet. Try again."
+    case delete = "Couldn’t delete the snippet. Try again."
+    case refresh = "Couldn’t check the latest snippets. Try again."
+    case duplicate = "That name is in use. Choose another."
+    case changed = "This snippet changed. Use a new name to save a copy."
+    case removed = "This snippet was deleted. Save to create a new snippet."
+    case full = "100 snippets saved. Delete one to add another."
+    case invalid = "Check for hidden characters or shorten the name (80 characters max) or text (10,000 max)."
+
+    static func conflict(action: SnippetRequest.Action, selected: SavedSnippet?, latest: [SavedSnippet]?) -> Self {
+        guard let latest else { return .refresh }
+        if let selected {
+            guard let current = latest.first(where: { $0.id == selected.id }) else { return .removed }
+            if current.revision != selected.revision { return .changed }
+        }
+        return action == .save ? .duplicate : .refresh
+    }
+}
+
 struct SnippetSettings: View {
+    private enum Field { case name, text }
+    private static let limit = 100
     @Environment(Workspace.self) private var model
     @Environment(\.dismiss) private var dismiss
     let account: MailAccount
@@ -36,38 +59,58 @@ struct SnippetSettings: View {
     @State private var deleting = false
     @State private var discarding = false
     @State private var busy = false
-    @State private var failure: String?
+    @State private var failure: SnippetIssue?
     @State private var loaded = false
-    @FocusState private var focusName: Bool
+    @FocusState private var focus: Field?
 
     private var changed: Bool {
         editing && (name != (selected?.name ?? "") || text != (selected?.text ?? ""))
     }
 
+    private var full: Bool { selected == nil && list.count >= Self.limit }
+
     var body: some View {
-        SheetFrame(editing ? (selected == nil ? "New snippet" : "Edit snippet") : "Snippets", done: close) {
+        SheetFrame(editing ? (selected == nil ? "New snippet" : "Edit snippet") : "Snippets",
+                   doneTitle: editing ? "Cancel" : "Done", done: close) {
             Form {
                 Section { Text(account.email).mailAddressLayout().foregroundStyle(MailColor.secondary).textSelection(.enabled) }
                 if editing {
                     Section {
-                        TextField("Name", text: $name).focused($focusName)
+                        TextField("Name", text: $name)
+                            .focused($focus, equals: .name)
+                            .submitLabel(.next)
+                            .onSubmit { focus = .text }
+                            .onChange(of: name) {
+                                if failure == .duplicate || failure == .invalid || failure == .changed { failure = nil }
+                            }
                         TextField("Snippet text", text: $text, axis: .vertical)
+                            .focused($focus, equals: .text)
                             .lineLimit(5...16)
                             .accessibilityLabel("Snippet text")
+                            .onChange(of: text) { if failure == .invalid { failure = nil } }
+                    } footer: {
+                        if let failure { Text(failure.rawValue).foregroundStyle(.red) }
                     }
                     Section {
                         Button("Save") { save() }
                             .keyboardShortcut("s", modifiers: .command)
-                            .disabled(!changed || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                            .disabled(full || !changed || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                                       text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        Button("Cancel") { cancelEdit() }
-                        if selected != nil {
+                    }
+                    if selected != nil {
+                        Section {
                             Button("Delete snippet", role: .destructive) { deleting = true }
                         }
                     }
                 } else if loaded {
                     Section {
-                        Button("New snippet", systemImage: "plus") { edit(nil) }.disabled(list.count >= 100)
+                        Button("New snippet", systemImage: "plus") { edit(nil) }
+                            .keyboardShortcut("n", modifiers: [.command, .shift])
+                            .disabled(full)
+                    } footer: {
+                        if full { Text(SnippetIssue.full.rawValue) }
+                    }
+                    Section {
                         ForEach(list) { item in
                             Button { edit(item) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -80,16 +123,16 @@ struct SnippetSettings: View {
                             .buttonStyle(.plain)
                         }
                     }
-                }
-                if let failure {
+                } else if let failure {
                     Section {
-                        Text(failure).foregroundStyle(.red)
-                        if !editing { Button("Retry") { Task { await load() } } }
+                        Text(failure.rawValue).foregroundStyle(.red)
+                        Button("Retry") { Task { await load() } }
                     }
                 }
                 if busy { ProgressView().controlSize(.small) }
             }
             .formStyle(.grouped).disabled(busy)
+            .onChange(of: editing) { if editing { focus = .name } }
         }
         .interactiveDismissDisabled(busy || changed)
         .task(id: account.id) { await load() }
@@ -110,7 +153,9 @@ struct SnippetSettings: View {
 
     private func close() {
         guard !busy else { return }
-        if changed { discarding = true } else { dismiss() }
+        if changed { discarding = true }
+        else if editing { cancelEdit() }
+        else { dismiss() }
     }
 
     private func edit(_ item: SavedSnippet?) {
@@ -119,10 +164,10 @@ struct SnippetSettings: View {
         text = item?.text ?? ""
         failure = nil
         editing = true
-        focusName = true
     }
 
     private func cancelEdit() {
+        focus = nil
         editing = false
         selected = nil
         failure = nil
@@ -141,25 +186,31 @@ struct SnippetSettings: View {
     }
 
     private func run(_ request: SnippetRequest) async {
-        guard !busy, let engine = model.engine else { return }
+        guard !busy else { return }
+        let fallback: SnippetIssue = switch request.action {
+        case .list: .load
+        case .save: .save
+        case .delete: .delete
+        }
+        guard let engine = model.engine else { failure = fallback; return }
         busy = true
+        failure = nil
         defer { busy = false }
         do {
             list = try await request.run(engine)
             loaded = true
             cancelEdit()
-        } catch let error as MailFailure where error.code == "invalid" {
-            failure = "Check for hidden characters. Use up to 80 characters for the name and 10,000 for the text."
-        } catch let error as MailFailure where error.code == "conflict" || error.code == "unavailable" {
-            if let latest = try? await SnippetRequest(accountId: account.id, action: .list).run(engine) {
-                list = latest
-                if let item = selected, !latest.contains(item) {
-                    selected = nil
-                    failure = "This snippet changed. Save your text with a new name or cancel to see the latest version."
-                    return
-                }
-            }
-            failure = "That name is in use. Choose another name."
-        } catch { failure = "Couldn’t open or save snippets. Try again." }
+        } catch let error as MailFailure where request.action != .list &&
+            (error.code == "conflict" || error.code == "unavailable" || error.code == "invalid") {
+            let latest = try? await SnippetRequest(accountId: account.id, action: .list).run(engine)
+            if let latest { list = latest }
+            let issue: SnippetIssue = error.code == "invalid" ? .invalid :
+                .conflict(action: request.action, selected: selected, latest: latest)
+            if issue == .changed || issue == .removed { selected = nil }
+            failure = full ? .full : issue
+            if !full && (issue == .duplicate || issue == .changed) { focus = .name }
+        } catch {
+            failure = fallback
+        }
     }
 }

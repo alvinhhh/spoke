@@ -19,7 +19,7 @@ struct AchievementSettings: View {
                     )).disabled(info == nil)
                 } header: { Text(verbatim: account.email) }
                 footer: {
-                    Text("Clear the full inbox once a day. Snoozed mail still counts. History stays on this device.")
+                    Text("Streaks count consecutive days you clear the inbox. Snoozed mail still counts. History stays on this device.")
                 }
                 if let info, info.enabled || info.days > 0 {
                     Section {
@@ -27,29 +27,20 @@ struct AchievementSettings: View {
                             if !info.complete {
                                 Label("Waiting for a full refresh", systemImage: "arrow.triangle.2.circlepath")
                             } else if info.today {
-                                Label("Inbox cleared today", systemImage: "checkmark")
+                                Label(info.inboxCount == 0 ? "Cleared today" : "Cleared earlier today", systemImage: "checkmark")
                             } else {
                                 LabeledContent("In inbox", value: info.inboxCount.formatted())
                             }
                         }
-                        LabeledContent("Current streak", value: days(info.streak))
-                        LabeledContent("Longest streak", value: days(info.best))
-                        LabeledContent("Total days cleared", value: info.days.formatted())
-                    }.monospacedDigit()
-                    Section("Milestones") {
-                        ForEach(info.milestones, id: \.days) { mark in
-                            HStack {
-                                Text(mark.days == 1 ? "First clear" : "\(mark.days) days in a row")
-                                Spacer()
-                                if mark.earned {
-                                    Image(systemName: "checkmark").fontWeight(.medium)
-                                        .foregroundStyle(MailColor.focus).accessibilityLabel("Reached")
-                                } else {
-                                    Text("\(info.best) / \(mark.days)").monospacedDigit().foregroundStyle(.secondary)
-                                        .accessibilityLabel("Best streak \(info.best) of \(mark.days) days")
-                                }
+                        if info.days > 0 {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .top, spacing: 16) { metrics(info) }
+                                VStack(alignment: .leading, spacing: 12) { metrics(info) }
                             }
                         }
+                    }.monospacedDigit()
+                    if !info.milestones.isEmpty {
+                        Section { milestones(info.milestones) }
                     }
                     if info.days > 0 {
                         Button("Erase history", role: .destructive) { resetting = true }
@@ -71,8 +62,57 @@ struct AchievementSettings: View {
         }
     }
 
+    @ViewBuilder
+    private func metrics(_ info: InboxHistory) -> some View {
+        metric("Current streak", days(info.streak))
+        metric("Longest streak", days(info.best))
+        metric("Days cleared", info.days.formatted())
+    }
+
+    private func metric(_ title: LocalizedStringKey, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.headline)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func milestones(_ marks: [InboxHistory.Milestone]) -> some View {
+        let earned = marks.filter(\.earned).count
+        return VStack(alignment: .leading, spacing: 10) {
+            ProgressView(value: Double(earned), total: Double(marks.count)) {
+                Text("Streak milestones")
+            } currentValueLabel: {
+                Text("\(earned) of \(marks.count)").monospacedDigit()
+            }
+            .progressViewStyle(.linear)
+            .tint(MailColor.focus)
+            .accessibilityValue("\(earned) of \(marks.count) earned")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 14) { milestoneLabels(marks) }
+                VStack(alignment: .leading, spacing: 8) { milestoneLabels(marks) }
+            }
+            .font(.callout)
+        }
+    }
+
+    private func milestoneLabels(_ marks: [InboxHistory.Milestone]) -> some View {
+        ForEach(marks, id: \.days) { mark in
+            HStack(spacing: 5) {
+                Image(systemName: mark.earned ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(mark.earned ? MailColor.focus : MailColor.secondary)
+                    .accessibilityHidden(true)
+                Text(mark.days == 1 ? "First clear" : days(mark.days))
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(mark.earned ? "Earned" : "Not earned")
+        }
+    }
+
     private func days(_ n: Int) -> String {
-        n == 1 ? "1 day" : "\(n) days"
+        n == 1 ? "1 day" : "\(n.formatted()) days"
     }
     private func update(_ action: InboxHistory.Action) { Task { await run(action) } }
     private func run(_ action: InboxHistory.Action) async {
@@ -95,37 +135,47 @@ struct AchievementSettings: View {
 /// engine for each visible account and keep the ordinary empty state on failure.
 struct ClearedInbox: View {
     @Environment(Workspace.self) private var model
-    @State private var summary: String?
+    @State private var verified: (accounts: [MailAccount], summary: String)?
     private var accounts: [MailAccount] {
         model.accounts.filter { model.accountId == nil || model.accountId == $0.id }
     }
 
     var body: some View {
+        let scope = accounts
+        let summary = verified?.accounts == scope ? verified?.summary : nil
         VStack(spacing: 9) {
-            Image(systemName: summary == nil ? "tray" : "checkmark")
+            Image(systemName: summary == nil ? "tray" : "checkmark.circle")
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(summary == nil ? MailColor.secondary : MailColor.focus)
                 .accessibilityHidden(true)
             Text(summary == nil ? "No conversations" : "Inbox clear")
                 .font(.title3.weight(.semibold))
-            if let summary { Text(summary).font(.callout).foregroundStyle(MailColor.secondary) }
+            if let summary {
+                let details = Text(summary).font(.callout).monospacedDigit()
+                    .foregroundStyle(MailColor.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                ViewThatFits(in: .vertical) {
+                    details
+                    ScrollView { details.frame(maxWidth: .infinity) }
+                }
+            }
         }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: accounts.map(\.id)) {
-            summary = nil
-            let scope = accounts
+        .task(id: scope) {
+            verified = nil
             guard !scope.isEmpty, let engine = model.engine else { return }
             var streaks = [String]()
             for box in scope {
                 guard let state = try? await InboxHistory.fetch(engine, accountId: box.id),
                       !Task.isCancelled, state.complete, state.inboxCount == 0 else { return }
-                if state.enabled && state.today {
-                    let count = state.streak == 1 ? "First day" : "\(state.streak) days in a row"
+                if state.enabled && state.today && state.streak > 0 {
+                    let count = "\(state.streak.formatted())-day streak"
                     streaks.append(scope.count == 1 ? count : "\(box.shortName) · \(count)")
                 }
             }
             guard scope == accounts, !Task.isCancelled else { return }
-            if !streaks.isEmpty { summary = streaks.joined(separator: "\n") }
+            if !streaks.isEmpty { verified = (scope, streaks.joined(separator: "\n")) }
         }
     }
 }

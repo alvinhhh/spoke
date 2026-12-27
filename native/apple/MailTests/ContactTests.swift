@@ -119,6 +119,23 @@ final class ContactTests: XCTestCase {
         XCTAssertFalse(mail.working)
         let stale = try await mail.contactContext(quote)
         XCTAssertNil(stale)
+
+        // A replacement can keep both the message ID and the list's display name.
+        mail.messages = [original]
+        let loaded = try await mail.contactContext(quote)
+        let previous = try XCTUnwrap(loaded)
+        let thread = try XCTUnwrap(previous.recent.first)
+        let visit = try XCTUnwrap(previous.visit)
+        XCTAssertTrue(mail.canActOnContact(visit))
+        mail.messages = [held]
+        XCTAssertEqual(held.id, original.id)
+        XCTAssertFalse(mail.canActOnContact(visit))
+        mail.openRelated(thread, for: quote)
+        XCTAssertNil(mail.sheet)
+        XCTAssertNil(mail.relatedThread)
+        mail.writeTo(previous, for: quote)
+        XCTAssertFalse(mail.working)
+
         mail.messages = rows
         let current = try await mail.contactContext(quote)
         XCTAssertEqual(current?.email, "maya@paper.example")

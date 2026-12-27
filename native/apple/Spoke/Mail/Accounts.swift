@@ -127,6 +127,11 @@ final class AccountAccess {
     private var renewals = [String: Renewal]()
     private var queues = [String: Task<Void, Never>]()
     private var signIn: Task<MailAccount, Error>?
+    // A reconnect can keep the same mailbox ID and change only the SMTP
+    // password. Drain requests using the old pair before probing its replacement.
+    private var serverRequests = [String: Int]()
+    private var connectingServer: String?
+    private var serverDrained: CheckedContinuation<Void, Never>?
     private var cleanup: Task<Void, Error>?
     private var removals = 0
 
@@ -164,6 +169,13 @@ final class AccountAccess {
             throw MailFailure(code: "invalid")
         }
         return try await exclusively {
+            let email = settings.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            self.connectingServer = email
+            defer { self.connectingServer = nil }
+            if self.serverRequests[email] != nil {
+                await withCheckedContinuation { self.serverDrained = $0 }
+                try Task.checkCancellation()
+            }
             let request = MailRequest(op: "connectStandard", expectedId: existing?.id, settings: settings, appPassword: secret)
             return try await self.register(request, settings.provider, nil, existing, engine) { id in
                 let server = try await self.server(of: id, engine)
@@ -219,15 +231,29 @@ final class AccountAccess {
                         isCurrent: @MainActor () -> Bool = { true }) async throws -> ProviderResult {
         var request = command
         if account.provider.isStandard {
+            let email = account.email.lowercased()
+            guard connectingServer != email else { throw MailFailure(code: "syncBusy") }
+            serverRequests[email, default: 0] += 1
+            defer {
+                serverRequests[email]? -= 1
+                if serverRequests[email] == 0 {
+                    serverRequests[email] = nil
+                    if connectingServer == email {
+                        serverDrained?.resume()
+                        serverDrained = nil
+                    }
+                }
+            }
             let secret = try await password(for: account, engine)
             request.appPassword = command.op == "syncStandard" ? secret : secret.incomingOnly
-        } else {
-            request.token = try await access(account, engine: engine)
+            guard isCurrent() else { throw CancellationError() }
+            return try await engine.extensionCall(request, lane: .sync)
         }
+        request.token = try await access(account, engine: engine)
         guard isCurrent() else { throw CancellationError() }
         do {
             return try await engine.extensionCall(request, lane: .sync)
-        } catch let error as MailFailure where error.code == "unauthorized" && !account.provider.isStandard {
+        } catch let error as MailFailure where error.code == "unauthorized" {
             invalidate(account.id)
             throw error
         }

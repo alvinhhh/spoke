@@ -72,6 +72,24 @@ final class SuggestionSessionTests: XCTestCase {
             .replaceMessage, into: draft, reviewedMessage: "First, then more", threadVersion: "v1"), "Suggested")
     }
 
+    func testLateSuggestionRequiresTheExactEditAndKeepsTheCurrentQuote() async throws {
+        let original = "Caf\u{e9}", edited = "Cafe\u{301}"
+        var draft = reply(original + "\n\n> Friday?")
+        begin(draft)
+        feed.yield(.text("How about "))
+        await wait { self.session.text == "How about " }
+        draft.body = edited + "\n\n> Monday?"
+        feed.yield(.text("noon?"))
+        feed.finish()
+        await wait { self.session.phase == .ready }
+
+        XCTAssertEqual(session.fit(with: draft, threadVersion: "v1"), .draftEdited)
+        XCTAssertNil(session.accept(.replaceMessage, into: draft, reviewedMessage: original, threadVersion: "v1"))
+        let added = try XCTUnwrap(session.accept(
+            .addBelowMessage, into: draft, reviewedMessage: edited, threadVersion: "v1"))
+        XCTAssertEqual(Array(added.utf8), Array((edited + "\n\nHow about noon?\n\n> Monday?").utf8))
+    }
+
     func testCannotAcceptWhileStreaming() async {
         let draft = reply("")
         begin(draft)
@@ -146,6 +164,38 @@ final class SuggestionSessionTests: XCTestCase {
         feed.finish()
         await wait { self.session.phase == .ready }
         XCTAssertEqual(session.text, "New")
+    }
+
+    func testCancelledHandlerCannotFinishARetryWithTheSameRequestID() async {
+        let request = SuggestionRequest(draft: reply("Mine"), threadVersion: "v1", action: .write, instruction: "")
+        for fails in [false, true] {
+            var release: CheckedContinuation<Void, Never>?
+            var returned = false
+            session.start(request) { _ in
+                await withCheckedContinuation { release = $0 }
+                returned = true
+                if fails { throw CancellationError() }
+                return Stream {
+                    $0.yield(.source(SuggestionSource(messageId: "old", label: "Dana", excerpt: "Old quote")))
+                    $0.yield(.reviewText("Old answer"))
+                    $0.finish()
+                }
+            }
+            await wait { release != nil }
+            session.stop()
+            let (retry, output) = Stream.makeStream()
+            session.start(request) { _ in retry }
+            output.yield(.text("New"))
+            await wait { self.session.text == "New" }
+            release?.resume()
+            await wait { returned }
+            output.yield(.text(" answer"))
+            output.finish()
+            await wait { self.session.phase != .streaming }
+            XCTAssertEqual(session.phase, .ready)
+            XCTAssertEqual(session.text, "New answer")
+            XCTAssertTrue(session.sources.isEmpty)
+        }
     }
 
     func testFailureIsShownAndCannotBeAccepted() async {

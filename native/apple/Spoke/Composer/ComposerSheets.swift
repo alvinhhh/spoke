@@ -12,11 +12,13 @@ struct TimeSheet: View {
     let options: [TimeOption]
     let earliest: Date
     let current: Date?
+    let before: Date?
     let removeTitle: String
     let onChoose: (Date?) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var customDate: Date
+    @State private var problem: String?
 
     init(
         title: String,
@@ -24,18 +26,21 @@ struct TimeSheet: View {
         options: [TimeOption],
         earliest: Date,
         current: Date?,
+        before: Date? = nil,
         removeTitle: String,
         onChoose: @escaping (Date?) -> Void
     ) {
         self.title = title
         self.explanation = explanation
         self.options = options
-        self.earliest = earliest
+        let minute = Self.minute(earliest)
+        self.earliest = minute < earliest ? minute.addingTimeInterval(60) : minute
         self.current = current
+        self.before = before
         self.removeTitle = removeTitle
         self.onChoose = onChoose
         let fallback = options.first?.date ?? earliest.addingTimeInterval(3_600)
-        _customDate = State(initialValue: max(current ?? fallback, earliest))
+        _customDate = State(initialValue: Self.minute(current ?? fallback))
     }
 
     var body: some View {
@@ -65,21 +70,56 @@ struct TimeSheet: View {
                 .accessibilityElement(children: .combine)
                 Divider()
             }
-            DatePicker("Another time", selection: $customDate, in: earliest...)
-            HStack {
-                if current != nil {
-                    Button(removeTitle, role: .destructive) { choose(nil) }
+            DatePicker("Another time", selection: $customDate, in: min(customDate, earliest)...)
+                .onChange(of: customDate) { problem = nil }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let problem {
+                    Text(problem).font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
-                Button("Set time") { choose(customDate) }
-                    .buttonStyle(.borderedProminent)
-                    .tint(ComposerStyle.accentFill)
-                    .keyboardShortcut(.defaultAction)
+                actions
             }
+            .padding(.horizontal)
+            .padding(.vertical, 10)
+            .background(.bar)
         }
     }
 
+    private var actions: some View {
+        HStack {
+            if current != nil {
+                Button(removeTitle, role: .destructive) { choose(nil) }
+            }
+            Spacer()
+            Button("Set time") { choose(Self.minute(customDate)) }
+                .buttonStyle(.borderedProminent)
+                .tint(ComposerStyle.accentFill)
+                .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    nonisolated static func minute(_ date: Date, calendar: Calendar = .current) -> Date {
+        calendar.dateInterval(of: .minute, for: date)?.start ?? date
+    }
+
+    nonisolated static func timeProblem(for date: Date?, now: Date, earliest: Date? = nil, before: Date? = nil) -> String? {
+        guard let date else { return nil }
+        if let before, before <= max(earliest ?? now, now) { return "Move or remove the reminder first." }
+        if date.unixSeconds <= now.unixSeconds { return "Choose a future time." }
+        if let before, date.unixSeconds >= before.unixSeconds {
+            return "Choose a send time before \(before.composerText)."
+        }
+        if let earliest, date < earliest { return "Choose \(earliest.composerText) or later." }
+        return nil
+    }
+
     private func choose(_ date: Date?) {
+        if let message = Self.timeProblem(for: date, now: Date(), earliest: earliest, before: before) {
+            problem = message
+            AccessibilityNotification.Announcement(message).post()
+            return
+        }
         onChoose(date)
         dismiss()
     }

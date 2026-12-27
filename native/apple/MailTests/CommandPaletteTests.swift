@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import SwiftUI
 import XCTest
 @testable import Spoke
 
@@ -15,6 +16,35 @@ final class CommandPaletteTests: XCTestCase {
         let monitor = KeyMonitor.Events()
         monitor.model = mail
         return (mail, monitor)
+    }
+
+    func testLayoutSearchTogglesThePresentedPreferenceAndNamesTheNextAction() {
+        let (model, _) = inbox()
+        let cases: [(MailCommand, String)] = [
+            (.readingPane, "split view"), (.readingPane, "reading pane"), (.readingPane, "side by side"),
+            (.mailboxSidebar, "left sidebar"), (.contactSidebar, "right sidebar"), (.contactSidebar, "contacts")
+        ]
+        for (command, query) in cases {
+            var shown = false
+            let value = Binding(get: { shown }, set: { shown = $0 })
+            let terms = query.split(separator: " ")
+            XCTAssertTrue(command.matches(["show"] + terms, in: model, isShown: shown))
+            XCTAssertFalse(command.matches(["hide"] + terms, in: model, isShown: shown))
+            command.run(in: model, visibility: value)
+            XCTAssertTrue(shown)
+            XCTAssertTrue(command.matches(["hide"] + terms, in: model, isShown: shown))
+            XCTAssertFalse(command.matches(["show"] + terms, in: model, isShown: shown))
+            command.run(in: model, visibility: value)
+            XCTAssertFalse(shown)
+        }
+    }
+
+    func testMailboxSearchIncludesCommonDestinations() {
+        let (model, _) = inbox()
+        for (query, command) in [("inbox", MailCommand.inbox), ("sent", .sent), ("snoozed", .snoozed),
+                                 ("starred", .starred), ("reminders", .reminders), ("follow ups", .reminders)] {
+            XCTAssertTrue(command.matches(("go to " + query).split(separator: " "), in: model))
+        }
     }
 
     private func key(_ characters: String, _ code: UInt16, modifiers: NSEvent.ModifierFlags = [],

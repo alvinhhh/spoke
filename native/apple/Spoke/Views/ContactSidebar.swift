@@ -148,6 +148,7 @@ struct ContactSidebar: View {
 
     private func identity(_ contact: MailContact, visit: ContactVisit) -> some View {
         let account = visit.account
+        let accountLabel = MailAccount.inboxLabels(model.accounts)[account.id] ?? account.shortName
         let color = account.color
         let isNamed = !contact.name.isEmpty && contact.name != contact.email
         let monogram = (isNamed ? contact.name : contact.email).split(whereSeparator: \.isWhitespace)
@@ -179,10 +180,11 @@ struct ContactSidebar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             Button { model.writeTo(contact, for: visit.key) } label: {
-                HStack(spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Image(systemName: "square.and.pencil").font(.system(size: 12))
-                    Text("New message")
-                        .lineLimit(1).truncationMode(.middle)
+                    Text("Write from " + accountLabel)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }.font(.system(size: 12, weight: .medium)).foregroundStyle(MailColor.accent)
                     .padding(.vertical, 7).padding(.horizontal, 4).contentShape(Rectangle())
             }

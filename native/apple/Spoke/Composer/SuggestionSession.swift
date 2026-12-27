@@ -99,9 +99,10 @@ final class SuggestionSession {
         phase = .streaming
         task = Task { [weak self] in
             // The task starts after this method returns, and it may have been cleared by then.
-            guard !Task.isCancelled, self?.isCurrent(newRequest) == true else { return }
+            guard self?.isCurrent(newRequest) == true else { return }
             do {
                 let stream = try await handler(newRequest)
+                guard self?.isCurrent(newRequest) == true else { return }
                 for try await event in stream {
                     guard let self, self.isCurrent(newRequest) else { return }
                     self.receive(event)
@@ -222,7 +223,7 @@ final class SuggestionSession {
             // The engine refuses its text for any other body, so don't offer to add it.
             return split.fits(draft.body) ? .unchanged : .outdated("Your message changed. Ask for a new suggestion.")
         }
-        return MessageBody(draft.body).message == request.text ? .unchanged : .draftEdited
+        return MessageBody(draft.body).message.utf8.elementsEqual(request.text.utf8) ? .unchanged : .draftEdited
     }
 
     /// Returns the new body, or nil if it is not safe to apply. `reviewedMessage` is the text
@@ -240,7 +241,7 @@ final class SuggestionSession {
         if case .outdated = fit(with: draft, threadVersion: threadVersion) { return nil }
         if let split { return split.ownText.utf8.elementsEqual(reviewedMessage.utf8) ? split.body(placement) : nil }
         let parts = MessageBody(draft.body)
-        guard parts.message == reviewedMessage else { return nil }
+        guard parts.message.utf8.elementsEqual(reviewedMessage.utf8) else { return nil }
 
         let body: String
         switch placement {
@@ -279,9 +280,9 @@ final class SuggestionSession {
         return acceptance.before
     }
 
-    /// Late events from a stopped or replaced request are ignored.
+    /// A retry can reuse the request ID while the cancelled handler is still returning.
     private func isCurrent(_ candidate: SuggestionRequest) -> Bool {
-        phase == .streaming && request?.id == candidate.id
+        !Task.isCancelled && phase == .streaming && request?.id == candidate.id
     }
 
     private func receive(_ event: SuggestionEvent) {

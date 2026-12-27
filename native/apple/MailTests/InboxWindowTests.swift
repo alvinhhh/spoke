@@ -1045,6 +1045,45 @@ final class InboxWindowTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testSlowCancelSendKeepsDraftWithoutReplacingNewComposeInAnotherMailbox() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let personal = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        var draft: ComposeDraft = try await engine.call(
+            .init(op: "compose", accountId: "work", threadId: "quote", mode: .reply), lane: .write)
+        draft.body = "Is delivery included?"
+        draft.revision += 1
+        let queued: MailQueue = try await engine.call(.init(op: "queue", draft: draft), lane: .write)
+        mail.sheet = .outbox
+        try await mail.loadSideLists()
+
+        try await mail.restore(queued) { store, request in
+            let restored: ComposeDraft = try await store.call(request, lane: .write)
+            // Hold the cancellation response until the new sender picker is on screen.
+            mail.sheet = nil
+            mail.sheetDismissed()
+            mail.navigate(.inbox, account: personal.id)
+            mail.chooseAddress(.new)
+            try await ready { !mail.working && !mail.fetching }
+            XCTAssertEqual(mail.sheet, .chooseFrom)
+            return restored
+        }
+        XCTAssertEqual(mail.sheet, .chooseFrom)
+        XCTAssertNil(mail.pendingEditor)
+        XCTAssertNil(mail.editor)
+        mail.compose(.new, from: personal, address: personal.email)
+        try await ready { !mail.working }
+        mail.sheetDismissed()
+        XCTAssertEqual(mail.editor?.draft.accountId, personal.id)
+        let saved: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: "work", draftId: draft.id))
+        XCTAssertEqual(saved.body, draft.body)
+        let remaining: [MailQueue] = try await engine.call(.init(op: "outbox", accountId: "work"))
+        XCTAssertTrue(remaining.isEmpty)
+        await engine.shutdown()
+    }
+
     func testUndoCannotCancelAReplacementAndAMissingRowIsNotProofOfDelivery() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1625,6 +1664,41 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertFalse(repeated)
         XCTAssertFalse(mail.fetching, "A second poll should not reload the same change")
         await engine.shutdown()
+    }
+
+    func testLocalSearchCoversOnlyRefreshesBeforeItsFirstListRead() async throws {
+        let window = MailWindow(accountId: "work", view: .inbox, query: "renewal", visible: 60, adding: nil)
+        let page = MailPage(rows: [], more: false, incomplete: false, offline: false, version: 1)
+        let debouncing = LocalSearchRead()
+        debouncing.invalidate()
+        debouncing.invalidate()
+        _ = try await debouncing.load(window) { request in
+            XCTAssertEqual(request.op, "list")
+            XCTAssertEqual(request.offset, 0)
+            return page
+        }
+        XCTAssertFalse(debouncing.needsReload)
+
+        let reading = LocalSearchRead()
+        reading.invalidate()
+        _ = try await reading.load(window) { _ in
+            reading.invalidate()
+            return page
+        }
+        XCTAssertTrue(reading.needsReload)
+    }
+
+    func testFailedLocalSearchKeepsTheRefreshRequestedDuringDebounce() async throws {
+        let window = MailWindow(accountId: "work", view: .inbox, query: "renewal", visible: 60, adding: nil)
+        let search = LocalSearchRead()
+        search.invalidate()
+        do {
+            _ = try await search.load(window) { _ in throw MailFailure(code: "storage") }
+            XCTFail("Expected the list read to fail")
+        } catch let error as MailFailure {
+            XCTAssertEqual(error.code, "storage")
+        }
+        XCTAssertTrue(search.needsReload)
     }
 
     func testForegroundSearchSurvivesAConcurrentChangeAndAccountSwitch() async throws {

@@ -695,47 +695,50 @@ struct ReplyTools: View {
     }
     #else
     var body: some View {
+        let accounts = model.accounts
+        let account = accounts.first { $0.id == row.accountId }
+        let label = accounts.count > 1 ? MailAccount.inboxLabels(accounts)[row.accountId] : nil
+        let latest = model.messages.last { $0.folder != "drafts" }
+        let showAll = !directReplyOnly(latest, account: account)
+        let reply = action(row.replyLabel + (label.map { " · " + $0 } ?? ""),
+                           icon: "arrowshape.turn.up.left", id: "reply", email: account?.email) {
+            model.compose(.reply)
+        }
+        let others = Group {
+            if showAll {
+                action(row.replyAllLabel, icon: "arrowshape.turn.up.left.2", id: "replyAll", email: account?.email) {
+                    model.compose(.replyAll)
+                }
+            }
+            if !besideList {
+                action(row.forwardLabel, icon: "arrowshape.turn.up.right", id: "forward", email: account?.email) {
+                    model.compose(.forward)
+                }
+            }
+        }
+        let spacing: CGFloat = besideList ? 4 : 6
+        let compact = HStack(spacing: spacing) {
+            reply
+            others.labelStyle(.iconOnly)
+        }
         ViewThatFits(in: .horizontal) {
-            actions()
-            actions(compact: true)
-            actions(compact: true).labelStyle(.iconOnly)
+            if showAll || !besideList {
+                HStack(spacing: spacing) {
+                    reply
+                    others.labelStyle(.titleAndIcon)
+                }
+            }
+            compact
+            compact.labelStyle(.iconOnly)
         }
         .font(.system(size: 13, weight: .medium))
         .foregroundStyle(.primary).buttonStyle(QuietButton())
         .disabled(model.working || model.selection != row.id || model.selecting || !MailCommand.reply.available(in: model))
     }
 
-    private func actions(compact: Bool = false) -> some View {
-        HStack(spacing: besideList ? 4 : 6) {
-            let account = model.accounts.first { $0.id == row.accountId }
-            let label = model.accounts.count > 1 ? MailAccount.inboxLabels(model.accounts)[row.accountId] : nil
-            let latest = model.messages.last { $0.folder != "drafts" }
-            action(row.replyLabel + (label.map { " · " + $0 } ?? ""), icon: "arrowshape.turn.up.left", id: "reply") {
-                model.compose(.reply)
-            }
-            Group {
-                if !directReplyOnly(latest, account: account) {
-                    action(row.replyAllLabel, icon: "arrowshape.turn.up.left.2", id: "replyAll") { model.compose(.replyAll) }
-                }
-                if !besideList {
-                    action(row.forwardLabel,
-                           icon: "arrowshape.turn.up.right", id: "forward") { model.compose(.forward) }
-                }
-            }
-            .labelStyle(ReplyLabelStyle(compact: compact))
-        }
-    }
-
-    private struct ReplyLabelStyle: LabelStyle {
-        let compact: Bool
-        func makeBody(configuration: Configuration) -> some View {
-            if compact { configuration.icon }
-            else { Label(configuration).labelStyle(.titleAndIcon) }
-        }
-    }
     #endif
 
-    private func action(_ title: String, icon: String, id: String, run: @escaping () -> Void) -> some View {
+    private func action(_ title: String, icon: String, id: String, email: String? = nil, run: @escaping () -> Void) -> some View {
         Button(action: run) {
             #if os(macOS)
             HStack(spacing: 7) {
@@ -765,8 +768,8 @@ struct ReplyTools: View {
         }
         .accessibilityIdentifier(id).accessibilityLabel(title)
         #if os(macOS)
-        .help(title + (model.accounts.first(where: { $0.id == row.accountId }).map { " · " + $0.email } ?? ""))
-        .accessibilityValue(model.accounts.first(where: { $0.id == row.accountId })?.email ?? "")
+        .help(title + (email.map { " · " + $0 } ?? ""))
+        .accessibilityValue(email ?? "")
         #endif
     }
 }

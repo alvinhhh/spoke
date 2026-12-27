@@ -1,4 +1,26 @@
 import Foundation
+import os
+
+/// A search can cover changes that arrived during its debounce. The worker
+/// takes that snapshot off the main actor, independently of UI scheduling.
+struct LocalSearchRead: Sendable {
+    private enum Refresh: Sendable { case none, pending, covered }
+    private let refresh = OSAllocatedUnfairLock(initialState: Refresh.none)
+
+    func invalidate() { refresh.withLock { $0 = .pending } }
+    var needsReload: Bool { refresh.withLock { $0 == .pending } }
+
+    func load(_ window: MailWindow, fetch: @Sendable (MailRequest) async throws -> MailPage) async throws -> MailPage {
+        refresh.withLock { if $0 == .pending { $0 = .covered } }
+        do {
+            return try await window.load(fetch)
+        } catch {
+            // A failed snapshot hasn't covered any of the pending changes.
+            refresh.withLock { if $0 == .covered { $0 = .pending } }
+            throw error
+        }
+    }
+}
 
 /// The binding returns at most 200 summaries at a time. A refresh must cover
 /// all the pages the reader has opened before replacing the visible rows.

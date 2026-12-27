@@ -25,6 +25,15 @@ struct SettingsPane: View {
         }
     }
 
+    private func accountButton(_ title: String, for account: MailAccount, role: ButtonRole? = nil,
+                               action: @escaping () -> Void) -> some View {
+        Button(role: role, action: action) {
+            Text(title).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityValue(Text(verbatim: account.email))
+        .help(Text(verbatim: account.email))
+    }
+
     var body: some View {
         SheetFrame("Settings", done: { model.sheet = nil }) {
             Form {
@@ -39,10 +48,12 @@ struct SettingsPane: View {
                 }
                 ForEach(model.accounts) { account in
                     Section {
-                        AccountMark(account: account)
-                        if account.sample { Text(account.email).mailAddressLayout().foregroundStyle(.secondary).textSelection(.enabled) }
+                        Text(account.email)
+                            .mailAddressLayout().font(.headline).textSelection(.enabled)
+                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                            .accessibilityAddTraits(.isHeader)
                         if let offer = model.addressChanges[account.id], offer.matches(account) {
-                            Button("Review address change…") { reviewing = offer }
+                            accountButton("Review address change…", for: account) { reviewing = offer }
                         } else if let message = model.syncIssues[account.id] {
                             Text(message).foregroundStyle(.orange)
                         }
@@ -50,28 +61,36 @@ struct SettingsPane: View {
                             if let lost = failures.lostEdits, lost > 0 {
                                 Text(lost == 1 ? "One change couldn’t be verified. The message moved or disappeared." :
                                         "\(lost) changes couldn’t be verified. Messages moved or disappeared.")
-                                Button("Dismiss notice") { resolve(account, missing: true) }
+                                accountButton("Dismiss notice", for: account) { resolve(account, missing: true) }
                             }
                             if failures.retryableChanges > 0 {
-                                Button("Retry failed changes") { resolve(account, missing: false) }
+                                accountButton("Retry failed changes", for: account) { resolve(account, missing: false) }
                             }
                         }
                         if !account.sample {
-                            Button("Sign in again") { model.signIn(account.provider, existing: account) }
+                            accountButton("Sign in again", for: account) { model.signIn(account.provider, existing: account) }
                             ReviewAccess(account: account)
+                                .accessibilityValue(Text(verbatim: account.email))
+                                .help(Text(verbatim: account.email))
                         }
-                        Button("Signature…") { editingSignature = account }
-                        Button("Snippets…") { editingSnippets = account }
-                        Button("Auto-labels…") { labelAccount = account }
-                        Button("Achievements…") { milestoneAccount = account }
-                        Button("Tracking and receipts…") { trackingAccount = account }
+                        accountButton("Signature…", for: account) { editingSignature = account }
+                        accountButton("Snippets…", for: account) { editingSnippets = account }
+                        accountButton("Auto-labels…", for: account) { labelAccount = account }
+                        accountButton("Achievements…", for: account) { milestoneAccount = account }
+                        accountButton("Tracking and receipts…", for: account) { trackingAccount = account }
                         if let alerts = model.alerts { ReminderAlertSetting(alerts: alerts, account: account) }
-                        Button(model.enabledAI.contains(account.id) || model.deviceMailboxes.contains(account.id) ? "AI settings" : "Set up AI") {
+                        accountButton(model.enabledAI.contains(account.id) || model.deviceMailboxes.contains(account.id)
+                                      ? "AI settings…" : "Set up AI…", for: account) {
                             model.setupAccount = account.id
                             model.sheet = .ai
                         }
-                        Button("Remove account", role: .destructive) { removing = account }
-                    } header: { Text(account.sample ? "Sample account" : account.provider.title) }
+                        accountButton("Remove account…", for: account, role: .destructive) { removing = account }
+                    } header: {
+                        Text(account.sample ? "Sample account · \(account.shortName)" : account.provider.title)
+                    } footer: {
+                        Text("Removing \(account.email) from this device also deletes local drafts, queued mail and scheduled mail.")
+                            .mailAddressLayout().fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 if !MailRun.sample {
                     Section {

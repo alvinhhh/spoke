@@ -129,6 +129,7 @@ struct MailboxSidebar: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10, weight: .medium)).foregroundStyle(MailColor.muted)
             }
+            .accessibilityElement(children: .combine)
         }
         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(SidebarButton())
         .disabled(!model.canChooseAccount)

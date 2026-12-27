@@ -133,6 +133,23 @@ final class StyleSettingsTests: XCTestCase {
         XCTAssertEqual(setting.value, 2)
     }
 
+    func testRevertingAnInFlightCorrectionStillNeedsAWrite() async {
+        var written: [StyleGreeting] = []
+        var resume: CheckedContinuation<Void, Never>?
+        let setting = StoredSetting(StyleGreeting.hi) { next in
+            written.append(next)
+            if next == .hey { await withCheckedContinuation { resume = $0 } }
+        }
+        setting.value = .hey
+        while resume == nil { await Task.yield() }
+        setting.value = .hi
+        XCTAssertTrue(setting.isSaving)
+        resume?.resume()
+        _ = await setting.settle()
+        XCTAssertEqual(written, [.hey, .hi])
+        XCTAssertFalse(setting.isSaving)
+    }
+
     // MARK: Choosing examples
 
     func testOnlyMailSentFromThisAccountCanBeAnExample() {
@@ -143,6 +160,8 @@ final class StyleSettingsTests: XCTestCase {
         // Rust refuses the whole selection for any one of these.
         let unusable = [
             message(account: "personal"), message(from: "maya@paper.example"), message(folder: "inbox"), message(body: " \n"),
+            message(labels: ["SENT"], folder: "Trash"), message(labels: ["SENT"], folder: "drafts"),
+            message(labels: ["DRAFT"]), message(labels: ["TRASH"]), message(labels: ["SPAM"]),
         ]
         for mail in unusable { XCTAssertNil(StyleExample(mail, account: account)) }
     }
@@ -167,7 +186,10 @@ final class StyleSettingsTests: XCTestCase {
         selection.toggle(try example("a", to: ["Maya <MAYA@paper.example>"]))
         selection.toggle(try example("b"))
         XCTAssertEqual(selection.person, "maya@paper.example")
+        var copied = message("bcc")
+        copied.bcc = ["june@field.example"]
         let others = [
+            try XCTUnwrap(StyleExample(copied, account: account)),
             try example("c", to: ["june@field.example"]),
             try example("d", cc: ["june@field.example"]),
             try example("e", to: ["maya@paper.example", "june@field.example"]),
@@ -217,6 +239,28 @@ final class StyleSettingsTests: XCTestCase {
         ])
     }
 
+    func testSentRowsAndChosenIDsCannotCrossAccounts() async throws {
+        let foreignRow = #"{"accountId":"personal","threadId":"t","sender":"Alex","subject":"Private","preview":"Example","at":0,"unread":false,"starred":false,"count":1,"hasAttachments":false,"folder":"sent","category":"","reason":""}"#
+        let page = #"{"rows":[\#(foreignRow)],"more":false,"incomplete":false,"offline":false,"version":1}"#
+        let (store, engine) = store(["list": page])
+        do {
+            _ = try await store.sent(from: 0)
+            XCTFail("Another account’s sent mail was offered")
+        } catch let failure as MailFailure {
+            XCTAssertEqual(failure.code, "wrongAccount")
+        }
+        let personal = MailAccount(id: "personal", provider: .graph, email: "alex@home.example", name: "Alex",
+                                   aliases: [], signature: "", sample: true)
+        let old = try XCTUnwrap(StyleExample(message(account: personal.id, from: personal.email), account: personal))
+        do {
+            try await store.learn(from: [old], for: nil)
+            XCTFail("An old message ID was reused on the current account")
+        } catch let failure as MailFailure {
+            XCTAssertEqual(failure.code, "wrongAccount")
+        }
+        XCTAssertEqual(engine.requests.count, 1)
+    }
+
     // MARK: Writing style
 
     func testLearningSendsTheChosenMessagesWithConsentAndReadsTheResult() async throws {
@@ -262,6 +306,32 @@ final class StyleSettingsTests: XCTestCase {
         XCTAssertEqual(engine.requests.last, #"{"accountId":"work","op":"clearStyle"}"#)
     }
 
+    func testUnreadableProfilesCanStillBeErased() async throws {
+        let (store, engine) = store(["getStyle": #"{"profiles":[{}]}"#, "clearStyle": "null"])
+        XCTAssertFalse(store.canClear)
+        await store.loadStyles()
+        XCTAssertNil(store.styles)
+        XCTAssertTrue(store.canClear)
+        try await store.clear()
+        XCTAssertEqual(engine.requests.last, #"{"accountId":"work","op":"clearStyle"}"#)
+        XCTAssertFalse(store.stylesFailed)
+        XCTAssertFalse(store.canClear)
+        XCTAssertEqual(store.styles?.count, 0)
+    }
+
+    func testClearErrorDoesNotLeaveErasedProfilesOnScreen() async {
+        let (store, engine) = store(["getStyle": saved(maya)])
+        await store.loadStyles()
+        engine.answer("getStyle", with: "null")
+        do {
+            try await store.clear()
+            XCTFail("The history error was not reported")
+        } catch {}
+        XCTAssertEqual(store.styles?.count, 0)
+        XCTAssertFalse(store.isClearing)
+        XCTAssertFalse(store.canClear)
+    }
+
     // MARK: Reading
 
     func testNothingSavedIsNotAFailure() async {
@@ -287,7 +357,13 @@ final class StyleSettingsTests: XCTestCase {
 
     func testAnotherAccountsSettingsAreNotShown() async {
         let foreign = maya.replacingOccurrences(of: "work", with: "personal")
-        let (store, _) = store(["getStyle": saved(everyone, foreign), "getAI": assistant("personal")])
+        let (store, engine) = store(["getStyle": saved(everyone), "getAI": assistant()])
+        await store.loadStyles()
+        await store.loadPredraft()
+        XCTAssertNotNil(store.styles)
+        XCTAssertNotNil(store.predraft)
+        engine.answer("getStyle", with: saved(everyone, foreign))
+        engine.answer("getAI", with: assistant("personal"))
         await store.loadStyles()
         await store.loadPredraft()
         XCTAssertNil(store.styles)

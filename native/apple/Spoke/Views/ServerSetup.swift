@@ -60,33 +60,34 @@ struct ServerSetup: View {
                              : "Drafts stay on this device.")
                     }
                     Section {
-                        SecureField(credentials.separateSMTP ? "\(value.provider.title) app password" : "App password",
-                                    text: $credentials.password)
-                            .focused($focus, equals: .password)
-                            .accessibilityIdentifier("server-password")
-                            .submitLabel(credentials.separateSMTP ? .next : .go)
-                            .onSubmit {
-                                if credentials.separateSMTP { focus = .smtpPassword }
-                                else if ready { connect(value) }
-                            }
-                        Toggle("Use a different password for SMTP", isOn: Binding(
+                        Toggle("Separate SMTP password", isOn: Binding(
                             get: { credentials.separateSMTP },
                             set: {
                                 credentials.selectSeparateSMTP($0)
                                 issue = nil
-                                focus = .password
                             }
-                        )).accessibilityIdentifier("server-separate-smtp-password")
+                        ))
+                        .accessibilityIdentifier("server-separate-smtp-password")
+                        .accessibilityHint("Changing this clears the password fields.")
+                        SecureField(credentials.separateSMTP ? "\(value.provider.title) app password" : "App password",
+                                    text: passwordBinding($credentials.password))
+                            .focused($focus, equals: .password)
+                            .accessibilityIdentifier("server-password")
+                            .submitLabel(credentials.separateSMTP ? .next : .go)
+                            .onSubmit { submitPassword(.password, for: value) }
                         if credentials.separateSMTP {
-                            SecureField("SMTP app password", text: $credentials.outgoingPassword)
+                            SecureField("SMTP app password", text: passwordBinding($credentials.outgoingPassword))
                                 .focused($focus, equals: .smtpPassword)
                                 .accessibilityIdentifier("server-smtp-password")
                                 .submitLabel(.go)
-                                .onSubmit { if ready { connect(value) } }
+                                .onSubmit { submitPassword(.smtpPassword, for: value) }
                         }
                     } footer: {
                         Text(verbatim: value.passwordDestinations(separateSMTP: credentials.separateSMTP))
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .onChange(of: loading ? nil : credentials.entryID, initial: true) { _, entry in
+                        if entry != nil { focus = .password }
                     }
                 } else if let bound = Binding($settings) {
                     ServerFields(server: bound, otherIncoming: $otherIncoming)
@@ -138,7 +139,7 @@ struct ServerSetup: View {
         }
         .onChange(of: settings) { credentials.clear() }
         .onChange(of: email) {
-            credentials.clear()
+            credentials = ServerSetupCredentials()
             issue = nil
         }
         .onChange(of: existing) {
@@ -185,7 +186,6 @@ struct ServerSetup: View {
             guard issue == nil else { return }
             credentials.clear()
             reviewing = true
-            focus = .password
         } else if let existing {
             loadSettings(existing)
         } else {
@@ -219,7 +219,6 @@ struct ServerSetup: View {
                 credentials = ServerSetupCredentials(separateSMTP: separate)
                 settings = saved
                 reviewing = true
-                focus = .password
             } catch {
                 guard !Task.isCancelled else { return }
                 switch (error as? MailFailure)?.code {
@@ -283,7 +282,7 @@ struct ServerSetup: View {
                     settings = value
                     otherIncoming = value.pop3Draft(route.pop3Settings)
                     reviewing = route.provider != nil && value.setupIssue == nil
-                    focus = reviewing ? .password : nil
+                    focus = nil
                 } else if route.restriction == "bridge" {
                     issue = "Proton Mail requires Bridge. Spoke can’t connect through Bridge yet."
                 } else {
@@ -298,13 +297,37 @@ struct ServerSetup: View {
         }
     }
 
+    private func passwordBinding(_ text: Binding<String>) -> Binding<String> {
+        // A dismissed field can finish editing after the passwords have been cleared.
+        let entry = credentials.entryID
+        return Binding(get: { text.wrappedValue }, set: { input in
+            guard reviewing, !busy, connected == nil, entry == credentials.entryID else { return }
+            text.wrappedValue = input
+            issue = nil
+        })
+    }
+
+    private func submitPassword(_ field: Field, for value: MailServerSettings) {
+        guard !busy, reviewing, connected == nil, settings == value else { return }
+        if credentials.needsIncomingPassword {
+            issue = credentials.separateSMTP ? "Enter the \(value.provider.title) app password." : "Enter the app password."
+            focus = .password
+        } else if credentials.separateSMTP && field == .password {
+            focus = .smtpPassword
+        } else if !credentials.ready {
+            issue = "Enter the SMTP app password."
+            focus = .smtpPassword
+        } else {
+            connect(value)
+        }
+    }
+
     private func connect(_ value: MailServerSettings) {
         guard ready, reviewing, connected == nil, value == settings else { return }
         guard let (secret, separateSecret) = credentials.take() else { return }
         focus = nil
         guard let engine = model.engine else {
             issue = "Couldn’t open the mail cache."
-            focus = .password
             return
         }
         issue = nil
@@ -327,9 +350,10 @@ struct ServerSetup: View {
             } catch {
                 guard !Task.isCancelled else { return }
                 credentials.clear()
-                focus = .password
                 switch (error as? MailFailure)?.code {
-                case "unauthorized": issue = "Sign-in failed. Check both usernames and app passwords."
+                case "unauthorized": issue = credentials.separateSMTP
+                    ? "Sign-in failed. Check both usernames and app passwords."
+                    : "Sign-in failed. Check the usernames and app password."
                 case "denied": issue = "The server refused access. Check that your provider allows \(value.provider.title) and SMTP."
                 case "rateLimited": issue = "Too many sign-in attempts. Wait before trying again."
                 case "certificate": issue = "Can’t verify the server certificate. Check the server name and device clock."
@@ -337,9 +361,11 @@ struct ServerSetup: View {
                 case "wrongAccount": issue = existing == nil
                     ? "These servers don’t match the saved account. Open Settings and choose Sign in again."
                     : "These settings don’t match the account. Reopen it in Settings."
-                case "invalid": issue = "Check the app passwords and server settings."
+                case "invalid": issue = credentials.separateSMTP
+                    ? "Check both app passwords and server settings."
+                    : "Check the app password and server settings."
                 case "unavailable": issue = "These servers don’t support this sign-in method. Check your provider’s mail settings."
-                case "storage": issue = "Can’t save the app passwords. Unlock this device and try again."
+                case "storage": issue = "Can’t save the sign-in. Unlock this device and try again."
                 case "conflict": issue = "This account is refreshing. Try again when it finishes."
                 case "cancelled": issue = "The connection timed out. Try again."
                 default: issue = "Couldn’t establish a secure connection. Check the TLS settings and provider’s access rules."
@@ -368,28 +394,31 @@ struct ServerSetup: View {
 
 // Credentials live only in this form's state, never in server settings or restoration.
 struct ServerSetupCredentials {
+    let entryID = UUID()
     var password = ""
     var outgoingPassword = ""
-    private(set) var separateSMTP: Bool
+    let separateSMTP: Bool
 
     init(separateSMTP: Bool = false) {
         self.separateSMTP = separateSMTP
     }
 
+    var needsIncomingPassword: Bool {
+        password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var ready: Bool {
-        !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !needsIncomingPassword
             && (!separateSMTP || !outgoingPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     mutating func selectSeparateSMTP(_ enabled: Bool) {
         guard enabled != separateSMTP else { return }
-        clear()
-        separateSMTP = enabled
+        self = Self(separateSMTP: enabled)
     }
 
     mutating func clear() {
-        password = ""
-        outgoingPassword = ""
+        self = Self(separateSMTP: separateSMTP)
     }
 
     mutating func take() -> (password: String, outgoingPassword: String?)? {

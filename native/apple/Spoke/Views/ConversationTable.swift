@@ -63,7 +63,7 @@ struct InboxDay: View {
     var body: some View {
         Text(row.followUp?.dayName(at: now) ?? row.dayName)
             #if os(macOS)
-            .font(.system(size: 12, weight: .medium)).padding(.top, first ? 18 : 26).padding(.bottom, 9)
+            .font(.system(size: 12, weight: .medium)).padding(.top, 9).padding(.bottom, 5)
             #else
             .font(.footnote.weight(.semibold)).padding(.top, first ? 5 : 15).padding(.bottom, 4)
             #endif

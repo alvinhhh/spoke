@@ -13,27 +13,25 @@ struct AutoLabels: View {
     @State private var review: Review?
     @State private var deleting: LocalRule?
     @State private var issue: String?
-    @State private var notice: String?
+    @State private var applied: (label: String, result: Labels.Applied)?
     @State private var working = false
     @State private var sender = ""
     @State private var cleanup = false
 
     fileprivate struct Review: Identifiable {
         enum Purpose { case apply(LocalRule), archive(String) }
+        enum Outcome { case applied(String, Labels.Applied), archived(MailReceipt) }
         var id = UUID()
         let purpose: Purpose
         let preview: Labels.Preview
     }
 
     var body: some View {
-        SheetFrame(heading, done: { if !working { dismiss() } }) {
+        SheetFrame(heading, doneTitle: editing != nil ? "Cancel" : cleanup ? "Back" : "Done", done: close) {
             Form {
                 Section { Text(verbatim: account.email).mailAddressLayout().foregroundStyle(MailColor.secondary).textSelection(.enabled) }
-                if let issue { Text(issue).foregroundStyle(MailColor.focus).accessibilityAddTraits(.isStaticText) }
-                if let notice { Text(notice).foregroundStyle(MailColor.secondary) }
-                if let editing {
-                    RuleFields(initial: editing, cancel: { self.editing = nil; issue = nil }, save: save, preview: preview)
-                        .id(editing.id ?? editing.label)
+                if let draft = Binding($editing) {
+                    RuleFields(rule: draft)
                 } else if cleanup {
                     Section {
                         TextField("Email address", text: $sender)
@@ -42,23 +40,34 @@ struct AutoLabels: View {
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
                             .keyboardType(.emailAddress)
+                            .submitLabel(.go)
                             #endif
-                        Button("Review conversations") { previewCleanup(sender) }.disabled(sender.isEmpty)
+                            .onSubmit { previewCleanup() }
+                        Button("Review conversations", action: previewCleanup).disabled(cleanupAddress.isEmpty)
                     } header: { Text("From") } footer: {
                         Text("Only conversations older than seven days. Starred mail, drafts, snoozes and active reminders are excluded.")
                     }
-                    Button("Back") { cleanup = false; issue = nil }
                 } else if let index {
                     if let context, let thread { threadSection(context, thread) }
                     ruleSection(index)
-                    if !index.undo.isEmpty { appliedSection(index) }
+                    let previous = index.undo.filter { $0.receipt != applied?.result.receipt }
+                    if !previous.isEmpty { appliedSection(previous) }
                 } else if issue != nil {
                     Button("Reload") { run { try await load($0) } }
                 } else {
                     ProgressView().controlSize(.small)
                 }
             }
-            .formStyle(.grouped).disabled(working)
+            .formStyle(.grouped)
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if issue != nil || applied != nil || editing != nil {
+                    actions
+                }
+            }
+            .disabled(working)
             .task(id: account.id) {
                 guard let engine = model.engine else { return }
                 do { try await load(engine) } catch is CancellationError {} catch { issue = "Couldn’t load labels." }
@@ -67,12 +76,13 @@ struct AutoLabels: View {
             .sheet(item: $review) { item in
                 LabelReview(account: account, source: item.preview, purpose: item.purpose) { result in
                     self.review = nil
-                    if let receipt = result {
+                    switch result {
+                    case let .archived(receipt):
                         model.recordCleanup(receipt, account: account.id)
                         model.sheet = nil
                         dismiss()
-                    } else {
-                        notice = "Labels applied. Undo is available under Recent changes."
+                    case let .applied(label, result):
+                        applied = (label, result)
                         model.reload()
                         run { try await load($0) }
                     }
@@ -86,6 +96,50 @@ struct AutoLabels: View {
                 }
             } message: { _ in Text("Existing labels will stay on their messages.") }
         }
+    }
+
+    private func close() {
+        guard !working else { return }
+        guard editing != nil || cleanup else { dismiss(); return }
+        editing = nil
+        cleanup = false
+        issue = nil
+    }
+
+    private var actions: some View {
+        VStack(spacing: 0) {
+            Divider()
+            if let issue {
+                Text(issue).foregroundStyle(MailColor.focus).padding(8)
+            }
+            if let (label, result) = applied {
+                if result.count > 0 {
+                    HStack {
+                        Text(result.count == 1 ? "Applied \(label) to 1 message" : "Applied \(label) to \(result.count) messages")
+                            .font(.callout).lineLimit(2)
+                        Spacer()
+                        undoButton(result.receipt, label: label, count: result.count)
+                    }.padding(.horizontal, 16).padding(.vertical, 4)
+                } else {
+                    Text("No labels changed.").font(.callout).padding(8)
+                }
+            }
+            if let editing {
+                HStack {
+                    Button { preview(editing) } label: { Text("Preview").touchTarget() }
+                        .accessibilityLabel("Preview existing mail")
+                    Spacer()
+                    Button { save(editing) } label: { Text("Save rule").touchTarget() }
+                        .buttonStyle(.borderedProminent)
+                        #if os(macOS)
+                        .keyboardShortcut(.defaultAction)
+                        #endif
+                }
+                .disabled(!editing.canSave)
+                .padding(.horizontal, 16).padding(.vertical, 8)
+            }
+        }
+        .background(.bar)
     }
 
     private var heading: String {
@@ -102,10 +156,11 @@ struct AutoLabels: View {
                             Text(verbatim: rule.label).foregroundStyle(.primary).fontWeight(.medium)
                             Text(verbatim: rule.summary).font(.callout).foregroundStyle(.secondary).lineLimit(2)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .touchTarget()
                     }.buttonStyle(.plain)
-                    Spacer()
+                        .accessibilityHint("Edit rule")
                     Menu {
-                        Button("Edit") { edit(rule) }
                         Button(rule.enabled ? "Pause" : "Enable") {
                             var updated = rule
                             updated.enabled.toggle()
@@ -115,7 +170,7 @@ struct AutoLabels: View {
                         Button("Show labeled mail") { search(rule.label) }
                         Divider()
                         Button("Delete rule", role: .destructive) { deleting = rule }
-                    } label: { Label(rule.enabled ? "On" : "Off", systemImage: "chevron.down") }
+                    } label: { Label(rule.enabled ? "On" : "Off", systemImage: "chevron.down").touchTarget() }
                         .menuStyle(.borderlessButton).fixedSize()
                         .accessibilityLabel("Options for \(rule.label), \(rule.enabled ? "on" : "off")")
                 }
@@ -134,11 +189,11 @@ struct AutoLabels: View {
                         Image(systemName: "chevron.right").font(.caption.weight(.medium))
                             .foregroundStyle(.secondary).accessibilityHidden(true)
                     }
-                    .contentShape(Rectangle())
+                    .touchTarget()
                 }.buttonStyle(.plain)
             }
         }
-        Button("Clean up a sender…") { issue = nil; notice = nil; cleanup = true }
+        Button("Clean up a sender…") { startCleanup() }
     }
 
     @ViewBuilder private func threadSection(_ context: LabelContext, _ thread: Labels.Thread) -> some View {
@@ -167,7 +222,7 @@ struct AutoLabels: View {
                         }
                         Menu("From \(message.from)") {
                             Button("Create rule…") { edit(LocalRule(sender: message.from)) }
-                            Button("Review older mail…") { sender = message.from; cleanup = true }
+                            Button("Review older mail…") { startCleanup(message.from) }
                         }.menuStyle(.borderlessButton)
                     }.buttonStyle(.borderless)
                 }
@@ -175,9 +230,21 @@ struct AutoLabels: View {
         }
     }
 
-    @ViewBuilder private func appliedSection(_ index: Labels.Index) -> some View {
+    private func undoButton(_ receipt: String, label: String, count: Int) -> some View {
+        Button {
+            change(.init(accountId: account.id, action: .undo, receipt: receipt))
+        } label: {
+            Text("Undo").touchTarget()
+        }
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .accessibilityLabel("Undo applying \(label)")
+        .accessibilityValue(count == 1 ? "1 message" : "\(count) messages")
+    }
+
+    @ViewBuilder private func appliedSection(_ batches: [Labels.Index.Batch]) -> some View {
         Section("Recent changes") {
-            ForEach(index.undo, id: \.receipt) { receipt in
+            ForEach(batches, id: \.receipt) { receipt in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(receipt.label) · \(receipt.count)")
@@ -185,7 +252,7 @@ struct AutoLabels: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Undo") { change(.init(accountId: account.id, action: .undo, receipt: receipt.receipt)) }
+                    undoButton(receipt.receipt, label: receipt.label, count: receipt.count)
                 }
             }
         }
@@ -193,7 +260,7 @@ struct AutoLabels: View {
 
     private func edit(_ rule: LocalRule) {
         issue = nil
-        notice = nil
+        applied = nil
         editing = rule
     }
 
@@ -233,8 +300,8 @@ struct AutoLabels: View {
     private func change(_ request: Labels.Request) {
         run { engine in
             try await engine.extensionPerform(request)
-            notice = nil
-            editing = nil
+            applied = nil
+            if request.action == .save { editing = nil }
             model.reload()
             try await load(engine)
         }
@@ -251,7 +318,18 @@ struct AutoLabels: View {
         }
     }
 
-    private func previewCleanup(_ address: String) {
+    private func startCleanup(_ address: String = "") {
+        issue = nil
+        applied = nil
+        sender = address
+        cleanup = true
+    }
+
+    private var cleanupAddress: String { sender.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func previewCleanup() {
+        let address = cleanupAddress
+        guard !address.isEmpty else { return }
         run { engine in
             let request = Labels.Request(accountId: account.id, action: .cleanup, sender: address)
             review = try await Review(purpose: .archive(address), preview: engine.extensionCall(request))
@@ -260,41 +338,65 @@ struct AutoLabels: View {
 }
 
 private struct RuleFields: View {
-    @State var initial: LocalRule
-    var cancel: () -> Void
-    var save, preview: (LocalRule) -> Void
+    @Binding var rule: LocalRule
+    private enum Field { case label, sender, domain, recipient, subject }
+    @FocusState private var focus: Field?
 
     private func field(_ path: WritableKeyPath<LocalRule, String?>) -> Binding<String> {
-        Binding(get: { initial[keyPath: path] ?? "" }, set: { initial[keyPath: path] = $0.isEmpty ? nil : $0 })
+        Binding(get: { rule[keyPath: path] ?? "" }, set: { rule[keyPath: path] = $0.isEmpty ? nil : $0 })
     }
 
     var body: some View {
         Section {
-            TextField("Label", text: $initial.label)
-            Toggle("Label incoming mail", isOn: $initial.enabled)
+            TextField("Label", text: $rule.label)
+                .focused($focus, equals: .label)
+                .defaultFocus($focus, .label)
+                .submitLabel(.next)
+                .onSubmit { focus = rule.domain == nil ? .sender : .domain }
+            Toggle("Label incoming mail", isOn: $rule.enabled)
         } footer: {
-            Text("Includes mail downloaded during sync. Preview to label mail already on this device.")
+            Text("Includes mail downloaded during sync. Use Preview to label existing mail.")
         }
         Section {
-            TextField("From address", text: field(\.sender)).disabled(initial.domain != nil)
-            TextField("Or exact domain", text: field(\.domain)).disabled(initial.sender != nil)
+            TextField("From address", text: field(\.sender))
+                .focused($focus, equals: .sender)
+                .disabled(rule.domain != nil)
+                #if os(iOS)
+                .keyboardType(.emailAddress)
+                #endif
+                .submitLabel(.next)
+                .onSubmit { focus = rule.sender == nil ? .domain : .recipient }
+            TextField("Or exact domain", text: field(\.domain))
+                .focused($focus, equals: .domain)
+                .disabled(rule.sender != nil)
+                #if os(iOS)
+                .keyboardType(.URL)
+                #endif
+                .submitLabel(.next)
+                .onSubmit { focus = .recipient }
             TextField("To or Cc address", text: field(\.recipient))
+                .focused($focus, equals: .recipient)
+                #if os(iOS)
+                .keyboardType(.emailAddress)
+                #endif
+                .submitLabel(.next)
+                .onSubmit { focus = .subject }
             TextField("Subject contains", text: field(\.subject))
-            Picker("Attachments", selection: $initial.hasAttachment) {
+                .focused($focus, equals: .subject)
+                .submitLabel(.done)
+                .onSubmit { focus = nil }
+            Picker("Attachments", selection: $rule.hasAttachment) {
                 Text("Any").tag(nil as Bool?)
                 Text("With files").tag(true as Bool?)
                 Text("Without files").tag(false as Bool?)
             }
-        } header: { Text("Match all conditions") }
+        } header: { Text("Match all conditions") } footer: {
+            if rule.summary.isEmpty { Text("Add at least one condition.") }
+        }
         .autocorrectionDisabled()
         #if os(iOS)
         .textInputAutocapitalization(.never)
         #endif
-        Section {
-            Button("Preview existing mail…") { preview(initial) }.disabled(!initial.canSave)
-            Button("Save rule") { save(initial) }.disabled(!initial.canSave).keyboardShortcut(.defaultAction)
-            Button("Cancel", role: .cancel, action: cancel)
-        }
     }
 }
 
@@ -304,7 +406,7 @@ private struct LabelReview: View {
     let account: MailAccount
     let source: Labels.Preview
     let purpose: AutoLabels.Review.Purpose
-    let finish: (MailReceipt?) -> Void
+    let finish: (AutoLabels.Review.Outcome) -> Void
     @State private var marked = Set<String>()
     @State private var confirm = false
     @State private var busy = false
@@ -316,26 +418,41 @@ private struct LabelReview: View {
         case .archive: return "Archive older mail"
         }
     }
+    private var actionTitle: String {
+        switch purpose {
+        case .apply: return "Apply"
+        case .archive: return "Archive…"
+        }
+    }
+
     private var selection: [Labels.Hit] {
         source.matches.filter { marked.contains($0.messageId) }
     }
 
+    private var allSelected: Bool { marked.count == source.matches.count }
+
     var body: some View {
-        SheetFrame(name, done: { if !busy { dismiss() } }) {
+        SheetFrame(name, doneTitle: "Back", done: { if !busy { dismiss() } }) {
             VStack(spacing: 0) {
                 HStack {
                     Text(verbatim: account.email).mailAddressLayout().foregroundStyle(MailColor.secondary).lineLimit(1)
                     Spacer()
                     if !source.matches.isEmpty {
-                        Button(marked.count == source.matches.count ? "Clear" : "Select all shown") {
-                            if marked.count == source.matches.count { marked.removeAll() }
+                        Button {
+                            if allSelected { marked.removeAll() }
                             else { marked = Set(source.matches.map(\.messageId)) }
-                        }.buttonStyle(.borderless)
+                        } label: {
+                            Text(allSelected ? "Clear" : source.hasMore ? "Select all shown" : "Select all")
+                                .touchTarget()
+                        }.buttonStyle(.borderless).layoutPriority(1)
                     }
-                }.padding(.horizontal, 16).padding(.vertical, 12)
+                }.padding(.horizontal, 16).padding(.vertical, 6)
                 if source.matches.isEmpty {
                     ContentUnavailableView("No matches", systemImage: "magnifyingglass")
                 } else {
+                    if source.hasMore {
+                        Text("Showing the first \(source.matches.count) matches.").font(.callout).foregroundStyle(.secondary)
+                    }
                     List {
                         ForEach(source.matches, id: \.messageId) { hit in
                             Button {
@@ -352,23 +469,24 @@ private struct LabelReview: View {
                                     }
                                     Spacer()
                                     Text(hit.date, style: .date).font(.caption).foregroundStyle(.secondary)
-                                }.contentShape(Rectangle()).padding(.vertical, 5)
+                                }.padding(.vertical, 5).touchTarget()
                             }
                             .buttonStyle(.plain)
                             .accessibilityAddTraits(marked.contains(hit.messageId) ? .isSelected : [])
                         }
-                        if source.hasMore { Text("Showing the first 100 matches.").font(.callout).foregroundStyle(.secondary) }
                     }.listStyle(.plain)
                     Divider()
                     if let issue { Text(issue).foregroundStyle(MailColor.focus).padding(.horizontal, 16) }
                     HStack {
                         Text("\(marked.count) selected").foregroundStyle(.secondary).monospacedDigit()
                         Spacer()
-                        Button(name) {
+                        Button {
                             switch purpose {
                             case .apply: submit()
                             case .archive: confirm = true
                             }
+                        } label: {
+                            Text(actionTitle).touchTarget()
                         }.buttonStyle(.borderedProminent).disabled(marked.isEmpty)
                     }.padding(16)
                 }
@@ -392,12 +510,12 @@ private struct LabelReview: View {
                 case let .apply(rule):
                     let request = Labels.Request(accountId: account.id, action: .apply, rule: rule,
                                                  messageIds: targets.map(\.messageId))
-                    let _: Labels.Applied = try await engine.extensionCall(request, lane: .write)
-                    finish(nil)
+                    let result: Labels.Applied = try await engine.extensionCall(request, lane: .write)
+                    finish(.applied(rule.label, result))
                 case let .archive(sender):
                     let request = Labels.Archive(accountId: account.id, sender: sender, threadIds: targets.map(\.threadId))
                     let reply: MailReceipt = try await engine.extensionCall(request, lane: .write)
-                    finish(reply)
+                    finish(.archived(reply))
                 }
             } catch let failure as MailFailure where failure.code == "conflict" {
                 issue = "These conversations changed. Close this list and preview again."

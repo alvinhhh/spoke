@@ -47,6 +47,7 @@ private enum InboxRowInsets {
     static let selectionSpacing: CGFloat = 6
     static let portrait: CGFloat = 36
     static let gap: CGFloat = 12
+    static let splitMargin: CGFloat = 6
     static let splitHorizontal: CGFloat = 14
 
     static func senderInset(selecting: Bool) -> CGFloat {
@@ -297,7 +298,7 @@ struct MailList: View {
                 .padding(.leading, InboxRowInsets.senderInset(selecting: model.selecting))
                 .padding(.trailing, InboxRowInsets.trailing)
                 #else
-                .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 22))
+                .padding(.horizontal, InboxRowInsets.splitMargin + InboxRowInsets.splitHorizontal)
                 #endif
         case .conversation:
             messageRow(row, showAccount: !query.isEmpty || sharedNames.contains(row.listName),
@@ -408,7 +409,7 @@ struct MailList: View {
             activateSplitRow(row, command: $0)
         })
         .modifier(SplitInboxRowSurface(selected: selected || checked))
-        .padding(.horizontal, 6)
+        .padding(.horizontal, InboxRowInsets.splitMargin)
         #endif
         .contextMenu {
             Button(checked ? "Deselect" : "Select") {

@@ -1860,6 +1860,7 @@ private struct ComposerContent: View {
                 options: TimeOption.sending(now: now),
                 earliest: now.addingTimeInterval(60),
                 current: sendDate,
+                before: draft.remindAt.map(Date.init(unixSeconds:)),
                 removeTitle: "Remove time"
             ) { date in
                 edit { $0.sendAt = date?.unixSeconds }

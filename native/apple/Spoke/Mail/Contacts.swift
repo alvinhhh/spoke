@@ -10,6 +10,7 @@ struct ContactVisit: Equatable, Sendable {
     let at: Int64
     let count: Int
     let messageID: String?
+    let readerAddress: String?
 }
 
 struct ContactThread: Decodable, Equatable, Sendable, Identifiable {
@@ -32,7 +33,11 @@ struct MailContact: Decodable, Equatable, Sendable {
     // A read from the cache can see a new sender before the window gets
     // its sync update. Only expose actions for a person in the open thread.
     func matchesReader(_ messages: [MailMessage], account: MailAccount, key: MailKey) -> Bool {
-        guard account.id == key.accountId else { return false }
+        Self.readerAddress(messages, account: account, key: key)?.caseInsensitiveCompare(email) == .orderedSame
+    }
+
+    static func readerAddress(_ messages: [MailMessage], account: MailAccount, key: MailKey) -> String? {
+        guard account.id == key.accountId else { return nil }
         let own = [account.email] + account.aliases
         func external(_ recipient: Recipient) -> Bool {
             recipient.isValid && !own.contains { $0.caseInsensitiveCompare(recipient.address) == .orderedSame }
@@ -40,7 +45,7 @@ struct MailContact: Decodable, Equatable, Sendable {
         var outgoing: String?
         var sentOnly = true
         for message in messages.reversed() {
-            guard message.accountId == key.accountId, message.threadId == key.threadId else { return false }
+            guard message.accountId == key.accountId, message.threadId == key.threadId else { return nil }
             let gmail = account.provider == .gmail
             if ["drafts", "spam", "trash"].contains(message.folder) ||
                 (gmail && message.labels.contains { $0.caseInsensitiveCompare("DRAFT") == .orderedSame }) { continue }
@@ -56,10 +61,10 @@ struct MailContact: Decodable, Equatable, Sendable {
             } else {
                 sentOnly = false
                 let sender = Recipient(message.from)
-                if external(sender) { return sender.address.caseInsensitiveCompare(email) == .orderedSame }
+                if external(sender) { return sender.address }
             }
         }
-        return sentOnly && outgoing?.caseInsensitiveCompare(email) == .orderedSame
+        return sentOnly ? outgoing : nil
     }
 }
 

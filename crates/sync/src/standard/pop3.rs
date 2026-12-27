@@ -68,7 +68,7 @@ pub(super) fn probe<S: Read + Write>(
     secret: &str,
 ) -> Result<()> {
     let mut session = Session::open(io, username, secret, LIMITS)?;
-    session.maildrop("")?;
+    session.visit_uidls("", |_, _| Ok(()))?;
     session.quit();
     Ok(())
 }
@@ -131,7 +131,7 @@ fn receive<S: Read + Write>(
         None => State::default(),
     };
     let mut session = Session::open(io, username, secret, limits)?;
-    let (listed, cut) = session.maildrop(account_id)?;
+    let (listed, cut) = session.maildrop(account_id, &state.done)?;
     let queue = state.queue(&listed);
     let mut page = Page::default();
     let mut more = false;
@@ -495,13 +495,15 @@ impl<S: Read + Write> Session<S> {
         let _ = self.ask("QUIT", "", Error::Server);
     }
 
-    /// Lists the messages, most recent first, and tells whether some are left out.
-    fn maildrop(&mut self, account_id: &str) -> Result<(Vec<Entry>, bool)> {
+    /// Lists the download window and any completed UIDLs still in the maildrop.
+    fn maildrop(&mut self, account_id: &str, done: &HashSet<Key>) -> Result<(Vec<Entry>, bool)> {
         let mut known = HashSet::new();
         let mut listed = Vec::new();
         self.visit_uidls(account_id, |entry, in_window| {
             // Identical copies of a message can share a unique-id.
-            if in_window && known.insert(entry.key) {
+            // Arrivals can push a download out of the window. Keep its key
+            // until it disappears from UIDL so a later deletion cannot replay it.
+            if (in_window || done.contains(&entry.key)) && known.insert(entry.key) {
                 listed.push(entry);
             }
             Ok(())

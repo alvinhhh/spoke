@@ -44,7 +44,8 @@ pub(super) struct Images {
 impl Images {
     /// Count elements, not alternative resolutions of the same image. The
     /// attributes and any identifying tokens stay local to this inspection.
-    fn inspect(&mut self, tag: &Tag, hidden: bool) {
+    /// Returns whether the source looks like a tracker.
+    fn inspect(&mut self, tag: &Tag, concealed: bool) -> bool {
         let mut remote = false;
         let mut suspicious = false;
         let mut inspect = |src: &str| {
@@ -99,10 +100,11 @@ impl Images {
         }
         if remote {
             self.remote += 1;
-            if hidden || suspicious || small_image(tag) {
+            if concealed || suspicious {
                 self.suspected += 1;
             }
         }
+        suspicious
     }
 }
 
@@ -188,6 +190,14 @@ pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Bod
         }
     }
     page.end_link();
+    if !page.image_labels.is_empty() && page.body.text.trim().is_empty() {
+        let mut fallback = Page::default();
+        for label in page.image_labels.lines() {
+            fallback.space(Gap::Line);
+            fallback.text(label);
+        }
+        return Ok(fallback.body.trimmed());
+    }
     Ok(page.body.trimmed())
 }
 
@@ -212,6 +222,13 @@ impl<'a> Tag<'a> {
     fn get(&self, name: &str) -> Option<Cow<'a, str>> {
         let index = ATTRIBUTES.iter().position(|a| *a == name)?;
         self.values[index].map(|value| decode(value, false))
+    }
+
+    fn label(&self) -> Option<Cow<'a, str>> {
+        ["alt", "aria-label", "title"]
+            .iter()
+            .filter_map(|name| self.get(name))
+            .find(|label| !label.trim().is_empty())
     }
 
     fn hidden(&self) -> bool {
@@ -397,6 +414,8 @@ struct Link {
 #[derive(Default)]
 struct Page {
     body: Body,
+    /// Unlinked image descriptions are only used when the body would be empty.
+    image_labels: String,
     gap: Gap,
     open: Vec<Element>,
     /// How many open elements hide their contents, keep white space or are foreign.
@@ -427,7 +446,11 @@ impl Page {
                     .get("type")
                     .is_some_and(|s| s.eq_ignore_ascii_case("image")))
         {
-            images.inspect(tag, !shown);
+            let concealed = !shown || small_image(tag);
+            let suspicious = images.inspect(tag, concealed);
+            if render && !concealed && name != "source" {
+                self.image(tag, suspicious);
+            }
         }
         if shown {
             self.surround(name);
@@ -590,16 +613,21 @@ impl Page {
             .filter(|&n| self.open[n].foreign)
     }
 
+    fn image(&mut self, tag: &Tag, suspicious: bool) {
+        if let Some(link) = &mut self.link {
+            link.image = true;
+            if link.label.is_none() {
+                link.label = tag.label().map(Cow::into_owned);
+            }
+        } else if !suspicious && let Some(label) = tag.label() {
+            self.image_labels.push_str(&label);
+            self.image_labels.push('\n');
+        }
+    }
+
     fn empty(&mut self, tag: &Tag) {
         match tag.name.as_str() {
             "br" => self.line(),
-            "img" => {
-                if let Some(link) = &mut self.link {
-                    link.image = true;
-                    let alt = tag.get("alt").filter(|alt| !alt.trim().is_empty());
-                    link.label = link.label.take().or(alt.map(Cow::into_owned));
-                }
-            }
             "area" => {
                 self.end_link();
                 self.start_link(tag);
@@ -624,15 +652,11 @@ impl Page {
         let Some(url) = tag.get("href").and_then(|href| destination(&href)) else {
             return;
         };
-        let label = ["alt", "aria-label", "title"]
-            .iter()
-            .filter_map(|name| tag.get(name))
-            .find(|label| !label.trim().is_empty());
         self.link = Some(Link {
             url,
             start: self.body.text.len(),
             depth: self.open.iter().rposition(|e| e.scope).map_or(0, |n| n + 1),
-            label: label.map(Cow::into_owned),
+            label: tag.label().map(Cow::into_owned),
             image: false,
         });
     }
@@ -900,7 +924,15 @@ fn repeats(label: &str, url: &str) -> bool {
             };
             digits(label) == digits(number)
         }
-        _ => label.trim_end_matches('/') == url.trim_end_matches('/'),
+        // Only a bare origin has an implicit slash. Paths and queries can
+        // identify different destinations with and without a trailing slash.
+        _ => {
+            label == url
+                || (url.strip_suffix('/') == Some(label)
+                    && label
+                        .split_once("://")
+                        .is_some_and(|(_, host)| !host.contains('/')))
+        }
     }
 }
 
@@ -978,6 +1010,45 @@ fn reference(text: &str, plain: bool) -> Option<(char, usize)> {
 #[cfg(test)]
 mod tests {
     use super::{Images, to_text};
+
+    #[test]
+    fn image_only_body_uses_visible_descriptions_without_sources() {
+        let html = concat!(
+            "<img hidden alt='Hidden' src='//cdn.example/secret'>",
+            "<img width=1 alt='Pixel' src='//cdn.example/id'>",
+            "<img src='cid:notice' alt='Gate &amp; time'>",
+            "<img src='//cdn.example/notice?token=secret' aria-label='A&#x202e;2 at noon'>",
+            "<input type=image src='cid:button' title='View ticket' value='secret'>",
+        );
+        let mut images = Images::default();
+        let body = to_text(html, &mut images, true).unwrap();
+        assert_eq!(body.text, "Gate & time\nA2 at noon\nView ticket");
+        assert_eq!((images.remote, images.suspected), (3, 2));
+
+        let mixed = format!("{html}<p>Schedule</p>");
+        let body = to_text(&mixed, &mut Images::default(), true).unwrap();
+        assert_eq!(body.text, "Schedule");
+        let mut images = Images::default();
+        assert!(to_text(html, &mut images, false).unwrap().text.is_empty());
+        assert_eq!((images.remote, images.suspected), (3, 2));
+    }
+
+    #[test]
+    fn linked_images_keep_action_labels_and_distinct_destinations() {
+        let html = concat!(
+            "<a href='https://bank.example@actual.example/pay/'>",
+            "<img src='//cdn.example/pixel' height=1 alt='Wrong label'>",
+            "<img alt='' aria-label='https://actual.example/pay'></a>",
+            "<a href='https://actual.example'><img title='View &amp; pay'></a>",
+            "<a href='https://actual.example/'><img alt='https://actual.example'></a>",
+        );
+        let body = to_text(html, &mut Images::default(), true).unwrap();
+        assert_eq!(
+            body.text,
+            "https://actual.example/pay <https://actual.example/pay/> \
+             View & pay <https://actual.example/> https://actual.example"
+        );
+    }
 
     #[test]
     fn quoted_destination_stays_in_the_quote() {

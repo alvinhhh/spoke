@@ -40,6 +40,36 @@ fn renumbering_waits_for_a_complete_search_even_across_missing_folders() {
 }
 
 #[test]
+fn a_late_status_cannot_mask_renumbering_before_an_interrupted_fetch() {
+    let server = shared(MODERN);
+    seed(&server, "INBOX", 1);
+    let mut store = Store::default();
+    store.sync(&server, 100);
+    server.borrow_mut().renumber("INBOX");
+    server.borrow_mut().deliver("INBOX", "New arrival");
+
+    // The old Inbox status arrives after its tagged completion, while Sent is pending.
+    let mut io = Connection::new(&server);
+    io.replace_reply = Some((
+        "STATUS \"Sent\"",
+        "* STATUS INBOX (MESSAGES 1 UIDNEXT 2 UIDVALIDITY 11 UNSEEN 1 HIGHESTMODSEQ 2)\r\n\
+         * STATUS Sent (MESSAGES 0 UIDNEXT 1 UIDVALIDITY 12 UNSEEN 0 HIGHESTMODSEQ 1)\r\n\
+         {tag} OK done",
+    ));
+    io.cut_after = Some("UID FETCH");
+    let (ids, coverage) = store.call(io, 1, false).unwrap();
+    assert!(ids.is_empty() && coverage.limited && !store.done);
+    assert!(covered_folders(store.cursor.as_deref().unwrap()).is_empty());
+    assert!(store.mail.contains_key(&id("INBOX", 11, 1)));
+
+    let (ids, _) = store.call(Connection::new(&server), 1, false).unwrap();
+    assert_eq!(ids, [id("INBOX", 111, 2)]);
+    assert!(!store.done && store.mail.contains_key(&id("INBOX", 11, 1)));
+    store.sync(&server, 1);
+    assert_same(&store, &server);
+}
+
+#[test]
 fn a_partial_fetch_keeps_renumbered_mail_until_replay() {
     for command in [
         "UID FETCH 1 (UID FLAGS INTERNALDATE RFC822.SIZE)",

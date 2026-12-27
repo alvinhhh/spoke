@@ -424,10 +424,11 @@ impl<S: Read + Write> Session<S> {
                         }
                     }
                     Response::Continue => return Err(Error::Protocol),
-                    // Results can come in any order, so only the name says whose it is.
+                    // Match by name only while the command is outstanding. Late
+                    // data must not replace a completed result or refusal.
                     other => {
                         if let Some((name, mark)) = state(&other)
-                            && let Some(&i) = chunk.iter().find(|&&i| names[i] == name)
+                            && let Some(&i) = waiting.values().find(|&&i| names[i] == name)
                         {
                             out[i] = Ok(mark);
                         }

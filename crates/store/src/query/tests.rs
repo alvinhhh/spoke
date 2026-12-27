@@ -135,6 +135,78 @@ fn checkpoint(query: &str) -> String {
 }
 
 #[test]
+fn partial_sync_finds_older_renewals_in_all_with_mailbox_local_labels() {
+    use crate::rules::{Rule, RulesCommand};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    let rule = Rule {
+        label: "Billing".into(),
+        enabled: true,
+        subject: Some("Filing".into()),
+        ..Default::default()
+    };
+    store
+        .mailbox("work")
+        .unwrap()
+        .rules(RulesCommand::Save { rule }, 0)
+        .unwrap();
+
+    // Both mailboxes reuse the same IDs. Inbox replies arrive before backfill.
+    for id in ["work", "personal"] {
+        let mailbox = store.mailbox_mut(id).unwrap();
+        let mut replies = Vec::new();
+        let mut notices = Vec::new();
+        for folder in ["archive", "spam"] {
+            let mut reply = header(id, &format!("reply-{folder}"), folder, 20);
+            reply.labels.clear();
+            reply.folder = "inbox".into();
+            reply.subject = "Confirmed".into();
+            replies.push(reply);
+            let mut notice = header(id, &format!("notice-{folder}"), folder, 10);
+            notice.labels.clear();
+            notice.folder = folder.into();
+            notice.body = format!("Renewal for {id}");
+            notices.push(notice);
+        }
+        mailbox
+            .apply_sync(&missing_page(replies), "1", false)
+            .unwrap();
+        mailbox
+            .apply_sync(&missing_page(notices), "2", false)
+            .unwrap();
+    }
+    let readers = store.inbox_readers().unwrap();
+    let pages = readers.pages().unwrap();
+    let search = |account: Option<&str>, query: &str| {
+        let result = pages
+            .list(account, View::All, query, 0, 0..10, Arc::default())
+            .unwrap();
+        assert!(result.incomplete);
+        result.rows
+    };
+    let all = search(None, "renewal");
+    assert_eq!(all.len(), 4);
+    for row in all {
+        let hit = row.search_match.unwrap();
+        assert!(hit.earlier);
+        assert_eq!(hit.folder, row.thread_id);
+        assert_eq!(hit.text, format!("Renewal for {}", row.account_id));
+    }
+    let labeled = "renewal label:billing";
+    assert!(search(Some("personal"), labeled).is_empty());
+    assert!(search(None, "confirmed label:billing").is_empty());
+    assert_eq!(search(None, labeled).len(), 2);
+    for folder in ["archive", "spam"] {
+        let rows = search(None, &format!("{labeled} in:{folder}"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].account_id, "work");
+        let hit = rows[0].search_match.as_ref().unwrap();
+        assert_eq!(hit.message_id, format!("notice-{folder}"));
+    }
+}
+
+#[test]
 fn legacy_previews_follow_the_newest_message_and_the_matching_message_without_writes() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = live_boxes(&dir);

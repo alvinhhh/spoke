@@ -68,24 +68,28 @@ fn thread_id(db: &Connection, m: &Message) -> Result<String> {
         return Ok(m.thread_id.clone());
     }
     // References stay inside this mailbox. Never merge on a subject alone.
+    let mut root = m.references.first().filter(|id| !id.is_empty());
     for reference in std::iter::once(&m.in_reply_to).chain(m.references.iter().rev()) {
         if reference.is_empty() {
             continue;
         }
-        let tid: Option<String> = db
-            .query_row(
-                "SELECT tid FROM messages WHERE internet_id=?1 LIMIT 1",
-                [reference],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(t) = tid {
-            return Ok(t);
+        // Folder copies may share a Message-ID. Only follow it if all copies
+        // agree on the conversation, including when using the root as a fallback.
+        let mut lookup =
+            db.prepare_cached("SELECT DISTINCT tid FROM messages WHERE internet_id=?1 LIMIT 2")?;
+        let mut rows = lookup.query([reference])?;
+        let Some(row) = rows.next()? else {
+            continue;
+        };
+        let tid: String = row.get(0)?;
+        if rows.next()?.is_none() {
+            return Ok(tid);
+        }
+        if root == Some(reference) {
+            root = None;
         }
     }
-    Ok(m.references
-        .first()
-        .filter(|id| !id.is_empty())
+    Ok(root
         .unwrap_or(if m.internet_id.is_empty() {
             &m.id
         } else {
@@ -915,6 +919,72 @@ mod checkpoint_tests {
         }
         store.register(work).unwrap();
         store
+    }
+
+    #[test]
+    fn a_reused_message_id_cannot_choose_between_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = mailbox(&dir, true);
+        let mailbox = store.mailbox_mut("work").unwrap();
+        let parent = Message {
+            id: "first".into(),
+            account_id: "work".into(),
+            internet_id: "<shared@example.test>".into(),
+            subject: "Update".into(),
+            from: "sender@example.test".into(),
+            folder: "inbox".into(),
+            ..Default::default()
+        };
+        let mut reply = Message {
+            id: "reply".into(),
+            internet_id: "<reply@example.test>".into(),
+            in_reply_to: parent.internet_id.clone(),
+            references: vec![parent.internet_id.clone()],
+            ..parent.clone()
+        };
+        let other = Message {
+            id: "other".into(),
+            internet_id: "<other@example.test>".into(),
+            ..parent.clone()
+        };
+        mailbox
+            .apply(
+                &Page {
+                    messages: vec![
+                        parent.clone(),
+                        Message {
+                            id: "copy".into(),
+                            folder: "archive".into(),
+                            ..parent.clone()
+                        },
+                        other.clone(),
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(thread_id(&mailbox.db, &reply).unwrap(), parent.internet_id);
+
+        let conflict = Message {
+            id: "conflict".into(),
+            in_reply_to: other.internet_id.clone(),
+            ..parent
+        };
+        mailbox
+            .apply(
+                &Page {
+                    messages: vec![conflict],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(thread_id(&mailbox.db, &reply).unwrap(), reply.internet_id);
+        reply.references.insert(0, other.internet_id.clone());
+        assert_eq!(thread_id(&mailbox.db, &reply).unwrap(), other.internet_id);
+        reply.thread_id = "provider".into();
+        assert_eq!(thread_id(&mailbox.db, &reply).unwrap(), "provider");
     }
 
     #[test]

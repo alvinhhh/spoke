@@ -260,7 +260,7 @@ fn addresses(s: &str) -> Result<Value> {
 enum Listing {
     Collection,
     FolderCollection,
-    Delta,
+    Delta(String),
     DeltaContinuation,
 }
 
@@ -678,12 +678,15 @@ impl<T: Transport> Client<T> {
         listing: Listing,
         limit: u16,
     ) -> Result<(Page, usize)> {
-        let delta = matches!(listing, Listing::Delta | Listing::DeltaContinuation);
+        let delta = matches!(listing, Listing::Delta(_) | Listing::DeltaContinuation);
         // Later pages can repeat an ID with state from before a move or deletion.
-        // A stored delta cursor starts a new round, unlike a page continuation.
-        let use_listed_state = match listing {
+        // Even the first page after a saved cursor can report an intermediate
+        // move. Check the immutable ID if the row belongs to another folder.
+        let use_listed_state = |item: &Value| match &listing {
             Listing::Collection | Listing::FolderCollection => next.is_none(),
-            Listing::Delta => true,
+            Listing::Delta(folder) => {
+                next.is_none() || item["parentFolderId"].as_str() == Some(folder.as_str())
+            }
             Listing::DeltaContinuation => false,
         };
         let expected = base.url.clone();
@@ -745,8 +748,8 @@ impl<T: Transport> Client<T> {
         self.load_page_ids(&mut page, &ids, |id, allow_request| {
             // A delta removal is scoped to a folder. A move may already have
             // arrived via its destination. Never erase it on the old folder's word.
-            if use_listed_state
-                && let Some(item) = listed[id]
+            if let Some(item) = listed[id]
+                && use_listed_state(item)
                 && item.get("@removed").is_none()
                 && STATE.iter().all(|field| item.get(field).is_some())
             {
@@ -767,13 +770,10 @@ impl<T: Transport> Client<T> {
                     }
                     return Err(Error::WindowClosed);
                 }
-                let folder = if delta {
-                    self.folder_key(parent)?
-                } else {
-                    let key = self.visible_folder(parent)?;
-                    resolved.insert(parent, key.clone());
-                    key
-                };
+                let folder = self.visible_folder(parent)?;
+                if !delta {
+                    resolved.insert(parent, folder.clone());
+                }
                 self.hydrate(item, folder, !delta)
             } else if allow_request {
                 self.message_by_id(id, !delta)
@@ -803,7 +803,7 @@ impl<T: Transport> Client<T> {
         let listing = if next.is_some() {
             Listing::DeltaContinuation
         } else {
-            Listing::Delta
+            Listing::Delta(id)
         };
         Ok(self.graph_page(req, next.or(cursor), listing, limit)?.0)
     }

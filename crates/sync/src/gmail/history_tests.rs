@@ -1,19 +1,21 @@
 use super::*;
 use std::collections::VecDeque;
 
+const HISTORY: &str = "history?startHistoryId=90";
+
 struct Script(Mutex<VecDeque<(&'static str, Value)>>);
 
 impl Transport for Script {
     fn execute(&self, request: Request) -> Result<Response> {
         assert_eq!(request.method(), Method::GET);
-        let (path, body) = self.0.lock().unwrap().pop_front().expect("unexpected read");
+        let (step, body) = self.0.lock().unwrap().pop_front().expect("unexpected read");
+        let (path, query) = step.split_once('?').unwrap_or((step, ""));
         let url = request.url();
         assert_eq!(url.path(), format!("/gmail/v1/users/me/{path}"));
-        if path == "history" {
-            assert!(
-                url.query_pairs()
-                    .any(|(k, v)| k == "startHistoryId" && v == "90")
-            );
+        for pair in query.split_terminator('&') {
+            let (key, expected) = pair.split_once('=').unwrap();
+            let actual = url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v);
+            assert_eq!(actual.as_deref(), Some(expected), "{key}");
         }
         Ok(Response {
             status: if body.is_null() { 404 } else { 200 },
@@ -49,6 +51,79 @@ fn message(id: &str, revision: &str, labels: &[&str]) -> Value {
 }
 
 #[test]
+fn expired_history_recovers_an_arrival_on_the_second_replay_page() {
+    let expired = client(vec![
+        ("history?startHistoryId=70&pageToken=stale", Value::Null),
+        ("profile", json!({"historyId":"80"})),
+        ("messages", json!({"nextPageToken":"old"})),
+        ("messages?pageToken=old", Value::Null),
+    ]);
+    assert_eq!(
+        expired.changes("all", Some("70"), Some("stale"), 1),
+        Err(Error::Expired)
+    );
+    let interrupted = expired.backfill("all", None, 1).unwrap();
+    assert_eq!(
+        expired.backfill("all", interrupted.next.as_deref(), 1),
+        Err(Error::Expired)
+    );
+    assert!(expired.transport.0.lock().unwrap().is_empty());
+
+    let first = client(vec![
+        ("profile", json!({"historyId":"90"})),
+        (
+            "messages",
+            json!({"messages":[{"id":"m"}],"nextPageToken":"older"}),
+        ),
+        ("messages/m", message("m", "87", &[])),
+    ])
+    .backfill("all", None, 1)
+    .unwrap();
+    // New mail arrives while the older list page is being fetched.
+    let resumed = client(vec![
+        (
+            "messages?pageToken=older",
+            json!({"messages":[{"id":"old"}]}),
+        ),
+        ("messages/old", message("old", "61", &[])),
+        (
+            HISTORY,
+            json!({"historyId":"110","nextPageToken":"more","history":[
+                {"id":"95","labelsAdded":[{"message":{"id":"m"}}]}
+            ]}),
+        ),
+        ("messages/m", message("m", "95", &["STARRED"])),
+    ]);
+    let last = resumed.backfill("all", first.next.as_deref(), 1).unwrap();
+    assert_eq!(last.cursor.as_deref(), Some("90"));
+    assert_eq!(last.messages[0].id, "old");
+    assert!(last.next.is_none());
+    let anchor = last.cursor.as_deref();
+    let page = resumed.changes("all", anchor, None, 1).unwrap();
+    assert_eq!(page.messages[0].id, "m");
+    assert!(page.cursor.is_none());
+    assert_eq!(page.next.as_deref(), Some("more"));
+
+    let replay = client(vec![
+        (
+            "history?startHistoryId=90&pageToken=more",
+            json!({"historyId":"110","history":[
+                {"id":"109","messages":[{"id":"new"}],"messagesAdded":[{"message":{"id":"new"}}]}
+            ]}),
+        ),
+        ("messages/new", message("new", "109", &["INBOX", "UNREAD"])),
+    ]);
+    let final_page = replay
+        .changes("all", anchor, page.next.as_deref(), 1)
+        .unwrap();
+    assert_eq!(final_page.messages.len(), 1);
+    assert_eq!(final_page.messages[0].id, "new");
+    assert!(final_page.messages[0].unread);
+    assert!(final_page.next.is_none());
+    assert_eq!(final_page.cursor.as_deref(), Some("110"));
+}
+
+#[test]
 fn backfill_replay_requires_the_newest_change_for_each_message() {
     let first = client(vec![
         ("profile", json!({"historyId":"90"})),
@@ -70,7 +145,7 @@ fn backfill_replay_requires_the_newest_change_for_each_message() {
     // change even though 99 was listed last and compares higher as text.
     let resumed = client(vec![
         ("messages", json!({})),
-        ("history", history.clone()),
+        (HISTORY, history.clone()),
         ("messages/m", message("m", "99", &[])),
         ("messages/other", message("other", "93", &[])),
     ]);
@@ -83,7 +158,7 @@ fn backfill_replay_requires_the_newest_change_for_each_message() {
     );
 
     let retry = client(vec![
-        ("history", history),
+        (HISTORY, history),
         ("messages/m", message("m", "112", &["STARRED"])),
         ("messages/other", message("other", "93", &[])),
     ]);
@@ -103,7 +178,7 @@ fn stale_metadata_cannot_advance_a_history_page() {
     ]});
     for revision in ["97", "invalid", "98"] {
         let sync = client(vec![
-            ("history", history.clone()),
+            (HISTORY, history.clone()),
             ("messages/m", json!({"id":"m","raw":"%"})),
             (
                 "messages/m",
@@ -134,7 +209,7 @@ fn incomplete_history_cannot_advance_the_checkpoint() {
         json!({"historyId":"100","history":[{"id":"101","messages":[{"id":"m"}]}]}),
         json!({"historyId":"100","history":[{"id":"bad","messages":[{"id":"m"}]}]}),
     ] {
-        let sync = client(vec![("history", history)]);
+        let sync = client(vec![(HISTORY, history)]);
         assert_eq!(
             sync.changes("all", Some("90"), None, 10),
             Err(Error::Protocol)
@@ -142,7 +217,7 @@ fn incomplete_history_cannot_advance_the_checkpoint() {
     }
     let sync = client(vec![
         (
-            "history",
+            HISTORY,
             json!({"historyId":"100","history":[{"id":"99","messagesDeleted":[{"message":{"id":"m"}}]}]}),
         ),
         ("messages/m", Value::Null),

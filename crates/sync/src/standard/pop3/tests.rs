@@ -747,6 +747,38 @@ fn pages_follow_the_unique_ids_while_the_maildrop_changes() {
 }
 
 #[test]
+fn a_disconnect_does_not_forget_downloads_outside_the_window() {
+    let limits = Limits {
+        messages: 2,
+        ..LIMITS
+    };
+    let mut server = Maildrop::new("xab");
+    let (first, coverage) = server.receive(None, 9, limits).unwrap();
+    assert_eq!(subjects(&first), "ba");
+    assert!(coverage.limited);
+
+    // The arrival pushes a out of the window and disconnects during RETR.
+    server.mail.push("c".into());
+    server.broken.push("c".into());
+    let (paused, _) = server.receive(first.cursor.as_deref(), 9, limits).unwrap();
+    assert!(paused.messages.is_empty() && paused.next.is_some());
+    server.broken.clear();
+    let (arrival, _) = server.receive(paused.next.as_deref(), 9, limits).unwrap();
+    assert_eq!(subjects(&arrival), "c");
+
+    // Another client removes b and c. Only x has never been downloaded.
+    server.mail.truncate(2);
+    let (older, coverage) = server
+        .receive(arrival.cursor.as_deref(), 9, limits)
+        .unwrap();
+    assert_eq!(subjects(&older), "x");
+    assert_eq!(server.commands[5..], ["RETR 1"]);
+    assert!(older.cursor.is_some() && coverage.is_complete());
+    let state = State::decode(older.cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(state.done.len(), 2);
+}
+
+#[test]
 fn another_account_inherits_neither_downloads_nor_retries() {
     let mut server = Maildrop::new("abc");
     server.refused.push("b".into());

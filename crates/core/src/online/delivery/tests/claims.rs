@@ -114,7 +114,8 @@ fn losing_the_source_of_a_replacement_requires_an_explicit_decision() {
             Ok(copy.clone())
         );
         f.restart();
-        f.queue(&copy);
+        f.assert_missing_review_required(&copy);
+        f.queue_after_review(&copy);
         f.push().unwrap();
         assert_eq!(f.server().sends(), 1);
     }
@@ -308,7 +309,7 @@ fn partial_proof_of_the_original_draft_must_be_reviewed_before_retry() {
 }
 
 #[test]
-fn a_contradictory_sender_requires_review_once_and_never_confirms_delivery() {
+fn a_contradictory_sender_cannot_confirm_delivery_or_approve_the_copy() {
     each(|mut f| {
         let source = f.uploaded();
         let copy = f
@@ -324,7 +325,8 @@ fn a_contradictory_sender_requires_review_once_and_never_confirms_delivery() {
         f.restart();
         f.mailbox(|m| m.abandon(&copy.id, &open.internet_id, true))
             .unwrap();
-        f.queue(&copy);
+        f.assert_missing_review_required(&copy);
+        f.queue_after_review(&copy);
         f.restart();
         f.push().unwrap();
         assert_eq!(f.server().sends(), 1);

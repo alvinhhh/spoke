@@ -44,7 +44,10 @@ impl Transport for Mailbox {
                 json!({"id":"Hidden"}).to_string().into_bytes()
             }
             "/v1.0/me/mailFolders/In/messages/delta" => {
-                assert!(matches!(req.url().as_str(), OLD | NEXT));
+                assert!(
+                    matches!(req.url().as_str(), OLD | NEXT)
+                        || req.url().query_pairs().any(|(key, _)| key == "$select")
+                );
                 if self.more {
                     json!({"value":self.entries, "@odata.nextLink":NEXT})
                 } else {
@@ -86,6 +89,10 @@ fn read_page(
 ) -> Result<Page> {
     let client = mailbox(entries, lookup, more);
     let result = client.changes("inbox", Some(OLD), next, 50);
+    assert_eq!(
+        client.transport.requests.lock().unwrap()[0].as_str(),
+        next.unwrap_or(OLD)
+    );
     assert!(client.transport.lookup.lock().unwrap().is_none());
     result
 }
@@ -493,6 +500,34 @@ fn conflicting_delta_entries_require_a_definitive_lookup() {
     assert_eq!(page.cursor.as_deref(), Some(NEW));
     assert_eq!(page.removed, ["m"]);
     assert!(page.messages.is_empty());
+}
+
+#[test]
+fn first_delta_page_rechecks_a_move_out_of_the_cursor_folder() {
+    let stale = json!([item("Out", "archived")]);
+    let page = resume(stale.clone(), Some(Ok(item("In", "restored")))).unwrap();
+    assert_eq!(page.cursor.as_deref(), Some(NEW));
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].folder, "inbox");
+    assert_eq!(page.messages[0].revision, "restored");
+    assert!(page.removed.is_empty());
+
+    let gone = resume(stale.clone(), Some(Ok(item("Hidden", "deleted")))).unwrap();
+    assert!(gone.messages.is_empty());
+    assert_eq!(gone.removed, ["m"]);
+    assert_eq!(
+        resume(stale, Some(Err(Error::Offline))),
+        Err(Error::Offline)
+    );
+}
+
+#[test]
+fn backfill_skips_a_message_already_in_recoverable_items() {
+    let client = mailbox(json!([item("Hidden", "deleted")]), None, false);
+    let page = client.backfill("inbox", None, 50).unwrap();
+    assert!(page.messages.is_empty());
+    assert_eq!(page.removed, ["m"]);
+    assert_eq!(page.cursor.as_deref(), Some(NEW));
 }
 
 #[test]

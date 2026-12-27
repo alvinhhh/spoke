@@ -49,14 +49,10 @@ fn client_signature(line: &str) -> bool {
     .any(|&name| client.starts_with(name))
 }
 
-fn boundary(line: &str) -> bool {
+fn forward_or_signature(line: &str) -> bool {
     let marker = line.trim_start_matches([' ', '*', '_', '-', '=']);
     let header = marker.split_once(':').map(|(key, _)| key.trim_end());
-    line.starts_with(['>', '|', '<'])
-        || line == "-"
-        || line.starts_with("--")
-        || line.starts_with("___")
-        || header == Some("from")
+    header == Some("from")
         || matches!(
             header
                 .unwrap_or(marker)
@@ -67,9 +63,17 @@ fn boundary(line: &str) -> bool {
                 | "forwarded conversation"
         )
         || marker.starts_with("forwarded by ")
+        || client_signature(line)
+}
+
+fn boundary(line: &str) -> bool {
+    line.starts_with(['>', '|', '<'])
+        || line == "-"
+        || line.starts_with("--")
+        || line.starts_with("___")
+        || forward_or_signature(line)
         || attribution(line)
         || line.starts_with("on ") && line.contains(" wrote:")
-        || client_signature(line)
 }
 
 fn attribution(line: &str) -> bool {
@@ -103,15 +107,36 @@ pub(crate) fn original_text<'a>(text: &'a str, signature: &str) -> impl Iterator
         .filter(|s| !s.is_empty())
 }
 
-fn opening(message: &Message, account: &Account) -> Option<String> {
-    let mut lines = local::before_quote(message)
-        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+fn opening_lines(text: &str) -> impl Iterator<Item = String> + Clone + '_ {
+    text.split(['\r', '\n', '\u{2028}', '\u{2029}'])
         .map(local::plain)
-        .filter(|line| !line.trim().is_empty());
+        .filter(|line| !line.trim().is_empty())
+}
+
+fn opening(message: &Message, account: &Account) -> Option<String> {
+    let mut lines = opening_lines(local::before_quote(message));
     let first = lines.next()?;
     let line = first.trim();
     if boundary(line) {
         return None;
+    }
+
+    // A mobile client can wrap a forward marker or its own signature.
+    // Don't apply the broader attribution check to joined lines. A short
+    // reply such as "Sent" can sit just above "On Monday, Lee wrote:".
+    let marker = line.trim_start_matches([' ', '*', '_', '-', '=']);
+    if matches!(
+        marker.split_whitespace().next(),
+        Some("begin" | "forwarded" | "original" | "get" | "sent")
+    ) {
+        let mut joined = line.to_owned();
+        for part in lines.clone().take(2) {
+            joined.push(' ');
+            joined.push_str(part.trim());
+            if forward_or_signature(&joined) {
+                return None;
+            }
+        }
     }
 
     // Gmail and Apple Mail wrap long attributions before the sender or
@@ -129,11 +154,7 @@ fn opening(message: &Message, account: &Account) -> Option<String> {
 
     // Match the whole configured block. Its first line may itself be a
     // perfectly good reply, e.g. "Thanks!" above a separate signature.
-    let mut signature = account
-        .signature
-        .lines()
-        .map(local::plain)
-        .filter(|s| !s.trim().is_empty());
+    let mut signature = opening_lines(&account.signature);
     if signature.next().is_some_and(|s| s.trim() == line)
         && signature.all(|s| lines.next().is_some_and(|next| next.trim() == s.trim()))
     {
@@ -343,6 +364,37 @@ mod tests {
                 "{body:?}"
             );
         }
+    }
+
+    #[test]
+    fn wrapped_mobile_forwards_and_signatures_are_not_examples() {
+        let mut account = account();
+        account.signature = "Hello,\u{2028}Pat\rExample Co".into();
+        let forward = "Begin forwarded\r\nmessage:\r\nFrom: Lee\r\nHey";
+        for body in [
+            forward,
+            "— Forwarded\u{2028}message —\nHello",
+            "Sent\r\nfrom my iPhone\r\nBegin forwarded message:\r\nHey",
+            "Sent\nwith\nProton Mail\n> Hello",
+            "Get\u{2029}Outlook for iOS\nFrom: Lee\nHi",
+            "Hello,\nPat\nExample Co\n> Hey",
+        ] {
+            assert_eq!(
+                StyleProfile::derive(&account, &[example(body)], None, true),
+                Err(Error::Empty),
+                "{body:?}"
+            );
+        }
+        let replies = [
+            example(&format!("Hi!\n{forward}")),
+            example("Sent\nOn Monday, Lee wrote:\n> Hey"),
+            example("Sent with\na courier."),
+        ];
+        let profile = StyleProfile::derive(&account, &replies, None, true).unwrap();
+        assert_eq!(
+            profile.examples,
+            [Greeting::Hi, Greeting::None, Greeting::None]
+        );
     }
 
     #[test]

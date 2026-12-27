@@ -69,17 +69,13 @@ pub fn execute(state: &mut State, command: Command) -> Result<Value> {
             name,
             text,
         } => {
-            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            let name = normalize_name(&name)?;
             let text = text
                 .replace("\r\n", "\n")
                 .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
-            for (part, limit) in [(&name, MAX_NAME), (&text, MAX_TEXT)] {
-                if part.trim().is_empty()
-                    || part.chars().count() > limit
-                    || part.contains(deceptive)
-                {
-                    return Err(Error::Invalid);
-                }
+            if text.trim().is_empty() || text.chars().count() > MAX_TEXT || text.contains(deceptive)
+            {
+                return Err(Error::Invalid);
             }
             let (id, revision) = match (id, revision) {
                 (None, None) => (spoke_store::random_id(), 1),
@@ -136,6 +132,18 @@ fn take(all: &mut Vec<Snippet>, id: &str, revision: i64) -> Result<Snippet> {
     Ok(all.remove(at))
 }
 
+fn normalize_name(name: &str) -> Result<String> {
+    // Check before splitting, since whitespace includes controls such as form feed.
+    if name.contains(|c| c != '\r' && deceptive(c)) {
+        return Err(Error::Invalid);
+    }
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() || name.chars().count() > MAX_NAME {
+        return Err(Error::Invalid);
+    }
+    Ok(name)
+}
+
 /// Names that differ only in case count as the same.
 fn folded(name: &str) -> String {
     name.to_lowercase()
@@ -149,4 +157,15 @@ fn deceptive(c: char) -> bool {
         '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}' => true,
         c => c.is_control(),
     }
+}
+
+#[test]
+fn name_cleanup_rejects_hidden_controls_before_collapsing_whitespace() {
+    for name in ["\u{b}Reply", "Quick\u{c}reply", "Reply\u{85}"] {
+        assert_eq!(normalize_name(name), Err(Error::Invalid));
+    }
+    assert_eq!(
+        normalize_name("\tQuick\r\n reply\u{a0}").unwrap(),
+        "Quick reply"
+    );
 }

@@ -115,19 +115,53 @@ fn decided(s: &str) -> bool {
     })
 }
 
-fn kind(line: &str) -> Option<Kind> {
-    let lower = local::plain(line);
+fn kind(line: &str, lower: &str) -> Option<Kind> {
     if local::priced(line) {
         Some(Kind::Quote)
     } else if question(line) {
         Some(Kind::Question)
-    } else if decided(&lower) {
+    } else if decided(lower) {
         Some(Kind::Decision)
-    } else if action(&lower) || contains_any(&lower, &[" will ", "owner:", "action:"]) {
+    } else if action(lower) || contains_any(lower, &[" will ", "owner:", "action:"]) {
         Some(Kind::Action)
     } else {
-        dated(&lower).then_some(Kind::Date)
+        dated(lower).then_some(Kind::Date)
     }
+}
+
+fn summary_lines<'a>(
+    lines: &[&'a str],
+    include_prices: bool,
+    limit: usize,
+) -> Vec<(Kind, &'a str)> {
+    let mut lines = lines.iter().copied().filter(|s| !s.is_empty()).peekable();
+    let mut excerpt = lines.peek().copied();
+    let mut facts = Vec::new();
+    for line in lines {
+        let lower = local::plain(line);
+        let correction = lower
+            .trim_start()
+            .strip_prefix("correction:")
+            .is_some_and(|value| !value.trim().is_empty());
+        // Keep the last explicit correction even in a long inline reply.
+        if facts.len() == limit && !correction {
+            continue;
+        }
+        let Some(kind) = kind(line, &lower).or(correction.then_some(Kind::Excerpt)) else {
+            continue;
+        };
+        // A superseded price must not come back as the fallback excerpt.
+        excerpt = None;
+        if kind == Kind::Quote && !include_prices {
+            continue;
+        }
+        if facts.len() == limit {
+            facts.pop();
+        }
+        facts.push((kind, line));
+    }
+    facts.extend(excerpt.map(|line| (Kind::Excerpt, line)));
+    facts
 }
 
 /// Fresh text that can support details in a suggestion. Quoted history and
@@ -219,19 +253,16 @@ pub fn analyze(settings: &Settings, account: &Account, messages: &[Message]) -> 
     });
 
     // Newest message first. Of each sender's prices, only the latest are shown.
+    const SUMMARY_LIMIT: usize = 12;
     let mut summary = Vec::new();
     let mut priced = std::collections::HashSet::new();
     for m in ordered.iter().rev() {
         let new = local::written(local::before_quote(m), &account.signature, own(account, m));
-        let mut lines = new.lines.iter().filter(|s| !s.is_empty()).peekable();
-        let first = lines.peek().copied();
-        let mut facts: Vec<_> = lines.filter_map(|l| Some((kind(l)?, *l))).collect();
-        if facts.is_empty() {
-            facts.extend(first.map(|line| (Kind::Excerpt, *line)));
-        }
         let from = mailbox(&m.from).unwrap_or(&m.from).to_ascii_lowercase();
-        if facts.iter().any(|(kind, _)| *kind == Kind::Quote) && !priced.insert(from) {
-            facts.retain(|(kind, _)| *kind != Kind::Quote);
+        let remaining = SUMMARY_LIMIT - summary.len();
+        let facts = summary_lines(&new.lines, !priced.contains(&from), remaining);
+        if facts.iter().any(|(kind, _)| *kind == Kind::Quote) {
+            priced.insert(from);
         }
         summary.extend(facts.into_iter().map(|(kind, line)| Fact {
             kind,
@@ -239,8 +270,7 @@ pub fn analyze(settings: &Settings, account: &Account, messages: &[Message]) -> 
             source: (*m).into(),
             sender: sender(account, m),
         }));
-        if summary.len() >= 12 {
-            summary.truncate(12);
+        if summary.len() == SUMMARY_LIMIT {
             break;
         }
     }
@@ -326,4 +356,33 @@ pub fn search_filters(input: &str) -> Filters {
     }
     filters.text = residual.join(" ");
     filters
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_inline_reply_keeps_the_correction_above_forwarded_history() {
+        let mut body = "> Old request?\nPlease check the proof.\n".repeat(100);
+        body.push_str(
+            "> Correction: USD 800.\nCorrection: USD 650.\n\
+             Begin forwarded message:\n-- \nCorrection: USD 900.",
+        );
+        let new = local::written(&body, "", false);
+        let facts = summary_lines(&new.lines, true, 12);
+        assert_eq!(facts.len(), 12);
+        assert_eq!(facts[11], (Kind::Quote, "Correction: USD 650."));
+        assert_eq!(facts[..11], [(Kind::Action, "Please check the proof."); 11]);
+    }
+
+    #[test]
+    fn superseded_corrections_do_not_displace_other_facts_or_become_excerpts() {
+        let old = "Correction: USD 800.";
+        assert!(summary_lines(&[old], false, 1).is_empty());
+        assert_eq!(
+            summary_lines(&["Please check.", old], false, 1),
+            [(Kind::Action, "Please check.")]
+        );
+    }
 }
